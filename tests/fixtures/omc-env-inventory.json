@@ -1618,7 +1618,23 @@
       "class": "public"
     },
     {
+      "name": "OMC_VOICE_REC_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_VOICE_REWRITE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_URL",
       "class": "public"
     },
     {

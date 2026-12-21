@@ -437,35 +437,42 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
-Read assistant replies aloud. Everything is off by default. `OMC_VOICE=1` turns on reading replies.
+Read assistant replies aloud, speak requests into a tmux pane, and start a turn with a wake word. Everything is off by default. `OMC_VOICE=1` turns on the voice feature.
 
 ### Commands
 
 - `omc voice status`: switch, engine, chosen voice.
 - `omc voice list [limit]`: up to 50 voices, 12 by default.
-- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`.
+- `omc voice listen [--pane <id>]`: records one utterance and types its text into the pane (`TMUX_PANE` by default) with Enter. The pane must run Claude Code: the text is typed into it, and a shell pane would run it as a command. The stop phrase (`voice.stopPhrase`, default `stop`) only interrupts speech.
+- `omc voice wake get|set <words...>`: trigger words, default `hey omc`; at most 32, 64 characters each.
+- `omc voice wake run [--pane <id>]`: runs `OMC_VOICE_WAKE_CMD`; a detector line that contains a trigger (lower case, after normalization) runs one `listen` turn. Other lines start nothing, and a line that arrives during a turn is dropped. A failed turn is printed at once and the detector keeps running. SIGINT, SIGTERM or SIGHUP to omc ends the detector. A detector ended by a signal is reported by that signal's name.
+- Hands-free needs SoX (`rec`) or `OMC_VOICE_REC_CMD`. Without them the ffmpeg fallback waits for ENTER on the terminal, so a wake turn does not start by itself.
 - `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status`; the speech engine does not receive it until the speech hook lands.
 
 ### Variables
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
-| `OMC_VOICE` | off | `1` reads the reply of a Stop aloud, except the Stops that the guards before the speech step end (context limit, critical context, user abort, auth error, scheduled wakeup, pending background work); those replies are not spoken. Read in `scripts/lib/voice-speak.mjs`. Only the plugin hook speaks: the standalone `persistent-mode.mjs` copy that the installer puts in `templates/hooks` has no voice code and stays silent. `omc voice status` also prints the switch. |
+| `OMC_VOICE` | off | `1` turns the voice feature on. It reads the reply of a Stop aloud, except the Stops that the guards before the speech step end (context limit, critical context, user abort, auth error, scheduled wakeup, pending background work); those replies are not spoken. Read in `scripts/lib/voice-speak.mjs`. Only the plugin hook speaks: the standalone `persistent-mode.mjs` copy that the installer puts in `templates/hooks` has no voice code and stays silent. `omc voice status` also prints the switch. It also adds a spoken-request note to prompts within 60 seconds of a spoken request, read by `scripts/keyword-detector.mjs`. The marker and the speech record are shared by all sessions of the state directory: the first prompt, in any session, that reaches the hook within 60 seconds takes the note and stops the speech, so with several Claude sessions open the note can land in another session than the one that heard the request. |
 | `OMC_VOICE_LANG` | `en` | Language for the speech text (`en` or `pl`). |
 | `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
-| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
+| `OMC_VOICE_TTS_CMD` | platform engine | Argv template that speaks a reply, with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
-| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` ; the caller passes the voice (no CLI sets one yet); run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
-| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}`; the caller passes the voice, and the saved `voice.voiceId` is not passed to it yet; run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
+| `OMC_VOICE_REC_CMD` | SoX `rec`, else ffmpeg | Argv template with `{audio_path}`; runs until it exits. |
+| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_WAKE_CMD` | none | Your detector process. It gets `OMC_VOICE_WAKE_TRIGGERS` (JSON) and prints one line per detection. The line must contain a trigger as a substring (after lower-casing and space normalization): a line with `hey_omc` or with no trigger does not start a turn, and a banner that repeats a trigger starts one. Print the matched trigger text. |
 
 The speech engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
+Speech stops when a spoken request arrives, or on the stop phrase.
 
 ### Implementation
 
-- Modules: `src/voice/` (`index.ts` barrel, `speech-text.ts`, `tts.ts`, `config.ts`, `voices.ts`); CLI: `src/cli/commands/voice.ts`.
-- Hooks: the Stop path of `scripts/persistent-mode.mjs` calls `scripts/lib/voice-speak.mjs`. It adds no hook entry and loads the compiled `dist/voice` modules only while `OMC_VOICE=1`.
-- Speech needs a built `dist/` (`npx tsc -p tsconfig.build.json`).
-- Modules: `src/voice/` (`speech-text.ts`). The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory, and kills its whole process group on timeout or on an over-long reply.
+- Modules: `src/voice/` (`index.ts` barrel, `speech-text.ts`, `tts.ts`, `config.ts`, `voices.ts`, `stt.ts`, `record.ts`, `listen.ts`, `pending.ts`, `wake.ts`); CLI: `src/cli/commands/voice.ts`.
+- Hooks: the Stop path of `scripts/persistent-mode.mjs` calls `scripts/lib/voice-speak.mjs`, and the prompt hook of `scripts/keyword-detector.mjs` calls `scripts/lib/voice-pending.mjs`. They add no hook entry and load the compiled `dist/voice` modules only while `OMC_VOICE=1`.
+- Speech and wake need a built `dist/` (`npx tsc -p tsconfig.build.json`).
+- The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory, and kills its whole process group on timeout or on an over-long reply.
 
 ## Jev Task-Size Configuration
 

@@ -5,6 +5,7 @@
 
 import type { Command } from "commander";
 import { readVoiceConfig, updateVoiceConfig } from "../../voice/config.js";
+import { listenOnce } from "../../voice/listen.js";
 import { describeEngine } from "../../voice/tts.js";
 import {
   DEFAULT_VOICE_LIST_LIMIT,
@@ -53,6 +54,18 @@ export function registerVoiceCommand(program: Command): void {
         const count = parseLimit(limit);
         const voices = await listVoices();
         for (const entry of voices.slice(0, count)) console.log(`${entry.id}\t${entry.name}`);
+      }),
+    );
+
+  voice
+    .command("listen")
+    .description("Record one utterance and type its text into a tmux pane")
+    .option("--pane <id>", "tmux pane id (default: TMUX_PANE); the pane must run Claude Code, the text is typed into it")
+    .action((options: { pane?: string }) =>
+      runAction(async () => {
+        const pane = options.pane ?? process.env.TMUX_PANE;
+        if (!pane) throw new Error("no pane: run inside tmux or pass --pane <id>");
+        console.log(`voice: ${await listenOnce(pane)}`);
       }),
     );
 
