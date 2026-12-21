@@ -17,14 +17,15 @@
  *   when the working tree is dirty, because it discards uncommitted work.
  */
 
-import { execFileSync } from "child_process";
-import { existsSync, mkdtempSync, rmSync } from "fs";
+import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
 const GIT_TIMEOUT_MS = 60_000;
 /** `git ls-files --stage` prints a line per tracked file, past Node's 1 MiB default at about 10,000 files. */
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
+let stderrCounter = 0;
 const REF_PREFIX = "refs/omc/checkpoints/";
 
 /** Author/committer identity for shadow commits (never uses user git config). */
@@ -49,24 +50,85 @@ interface GitOptions {
 
 /** Run git and return its raw stdout (paths in -z output are bytes, not UTF-8 text). */
 function gitBytes(args: readonly string[], options: GitOptions = {}): Buffer {
+  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  // stderr goes to a file, not a pipe: a clean filter that outlives git would otherwise keep the pipe open and
+  // block the timeout path from ever reaching the process-group kill below.
+  const stderrPath = join(tmpdir(), `omc-git-stderr-${process.pid}-${stderrCounter++}`);
+  const stderrFd = openSync(stderrPath, "w+");
+  // A synchronous spawn cannot signal its own process group before git exits. spawnSync's timeout therefore only
+  // bounds git itself; calls that may start clean filters use gitBytesGroupKilled below.
   try {
-    return execFileSync("git", args, {
+    const spawnOptions: SpawnSyncOptionsWithBufferEncoding & { detached: boolean } = {
       cwd: options.cwd ?? process.cwd(),
       env: options.env ?? process.env,
       input: options.input,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
-      timeout: options.timeoutMs ?? GIT_TIMEOUT_MS,
+      timeout: timeoutMs,
+      encoding: "buffer",
+      stdio: ["pipe", "pipe", stderrFd],
+      detached: process.platform !== "win32",
       windowsHide: true,
-    });
-  } catch (error) {
-    const err = error as { stderr?: Buffer; message: string };
-    const detail = (err.stderr?.toString("utf8") ?? err.message ?? "").trim();
-    throw new CheckpointError(`git ${args[0]} failed: ${detail}`, 1);
+    };
+    const result = spawnSync("git", args, spawnOptions);
+    const failure = result.error as { code?: unknown; message?: unknown } | undefined;
+    const timedOut = failure?.code === "ETIMEDOUT" || result.signal != null;
+    if (timedOut && process.platform !== "win32" && result.pid) {
+      try {
+        process.kill(-result.pid, "SIGKILL");
+      } catch {
+        // The group is already gone.
+      }
+    }
+    if (failure || result.status !== 0) {
+      const detail = readFileSync(stderrFd, "utf8").trim() || String(failure?.message ?? "");
+      const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
+      throw new CheckpointError(`git ${args[0]} failed: ${reason}`, 1);
+    }
+    return result.stdout ?? Buffer.alloc(0);
+  } finally {
+    closeSync(stderrFd);
+    rmSync(stderrPath, { force: true });
   }
 }
 
 function git(args: readonly string[], options: GitOptions = {}): string {
   return gitBytes(args, options).toString("utf8").trim();
+}
+
+/**
+ * Run git in its own session so a watchdog can kill the whole tree on timeout. Used for commands that may spawn
+ * clean/smudge filters, which otherwise survive a timed-out git and keep consuming CPU.
+ */
+function gitBytesGroupKilled(args: readonly string[], options: GitOptions = {}): Buffer {
+  if (process.platform === "win32" || !existsSync("/usr/bin/setsid")) return gitBytes(args, options);
+  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  const stderrPath = join(tmpdir(), `omc-git-stderr-${process.pid}-${stderrCounter++}`);
+  const stderrFd = openSync(stderrPath, "w+");
+  try {
+    const script =
+      'setsid git "$@" & g=$!; (sleep "$OMC_GIT_TIMEOUT"; kill -KILL -"$g" 2>/dev/null) >/dev/null 2>&1 & w=$!; ' +
+      'wait "$g"; r=$?; kill "$w" 2>/dev/null; exit $r';
+    const result = spawnSync("sh", ["-c", script, "sh", ...args], {
+      cwd: options.cwd ?? process.cwd(),
+      env: { ...(options.env ?? process.env), OMC_GIT_TIMEOUT: String(Math.max(timeoutMs / 1000, 0.1)) },
+      input: options.input,
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
+      encoding: "buffer",
+      stdio: ["pipe", "pipe", stderrFd],
+      windowsHide: true,
+    });
+    const timedOut = result.status === 137;
+    if (result.error || result.status !== 0) {
+      const detail =
+        readFileSync(stderrFd, "utf8").trim() || String((result.error as { message?: unknown } | undefined)?.message ?? "");
+      const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
+      throw new CheckpointError(`git ${args[0]} failed: ${reason}`, 1);
+    }
+    return result.stdout ?? Buffer.alloc(0);
+  } finally {
+    closeSync(stderrFd);
+    rmSync(stderrPath, { force: true });
+  }
 }
 
 /** Resolve the enclosing repository toplevel, failing closed outside git. */
@@ -96,20 +158,6 @@ function isSparseCheckout(toplevel: string, timeoutMs?: number): boolean {
   }
 }
 
-/** Splits `git -z` output into records without decoding the paths. */
-function splitNul(buffer: Buffer): Buffer[] {
-  const records: Buffer[] = [];
-  let start = 0;
-  for (let index = 0; index < buffer.length; index++) {
-    if (buffer[index] === 0) {
-      records.push(buffer.subarray(start, index));
-      start = index + 1;
-    }
-  }
-  if (start < buffer.length) records.push(buffer.subarray(start));
-  return records;
-}
-
 /**
  * Copies the skip-worktree bits of unmaterialized entries into the temporary index. Without them, `git add --sparse`
  * treats the files outside a sparse checkout's cone as deletions; a materialized file keeps the bit off so its
@@ -118,11 +166,24 @@ function splitNul(buffer: Buffer): Buffer[] {
 function copySkipWorktree(toplevel: string, env: NodeJS.ProcessEnv, timeoutMs?: number): void {
   if (!isSparseCheckout(toplevel, timeoutMs)) return;
   const paths: Buffer[] = [];
-  for (const record of splitNul(gitBytes(["ls-files", "-v", "-z"], { cwd: toplevel, timeoutMs }))) {
-    // "S <path>" marks a skip-worktree entry; other tags carry no flag this checkpoint needs.
-    if (record[0] !== 0x53 || record[1] !== 0x20) continue;
-    const path = record.subarray(2);
-    if (!existsSync(join(toplevel, path.toString("utf8")))) paths.push(path);
+  const output = gitBytes(["ls-files", "--debug", "-z"], { cwd: toplevel, timeoutMs });
+  // -z emits "<path>\0<debug block>\n" per entry. The block ends at the flags line, so the next path starts
+  // after that newline. Reading the raw flag keeps a skip-worktree file that is also assume-unchanged in the set.
+  let cursor = 0;
+  while (cursor < output.length) {
+    const nul = output.indexOf(0, cursor);
+    if (nul === -1) break;
+    const path = output.subarray(cursor, nul);
+    const flagsAt = output.indexOf("flags: ", nul);
+    if (flagsAt === -1) break;
+    const lineEnd = output.indexOf(0x0a, flagsAt);
+    const flags = output
+      .subarray(flagsAt + "flags: ".length, lineEnd === -1 ? output.length : lineEnd)
+      .toString("ascii");
+    if ((Number.parseInt(flags.trim(), 16) & 0x4000) !== 0 && !existsSync(join(toplevel, path.toString("utf8")))) {
+      paths.push(path);
+    }
+    cursor = lineEnd === -1 ? output.length : lineEnd + 1;
   }
   if (paths.length === 0) return;
   const input = Buffer.concat(paths.flatMap((path) => [path, Buffer.from([0])]));
@@ -147,6 +208,8 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
   const toplevel = repoToplevel(cwd, timeoutMs);
   const run = (args: readonly string[], gitOptions: GitOptions = {}): string => git(args, { ...gitOptions, timeoutMs });
   const runBytes = (args: readonly string[], gitOptions: GitOptions = {}): Buffer => gitBytes(args, { ...gitOptions, timeoutMs });
+  const runBytesGroupKilled = (args: readonly string[], gitOptions: GitOptions = {}): Buffer =>
+    gitBytesGroupKilled(args, { ...gitOptions, timeoutMs });
   // Build a tree from the live worktree using a temporary index so the
   // user's real index and HEAD are never touched.
   const tmpIndexDir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
@@ -166,7 +229,10 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
       input: trackedEntries,
     });
     copySkipWorktree(toplevel, tmpIndexEnv, timeoutMs);
-    run(["add", "-A", ...(isSparseCheckout(toplevel, timeoutMs) ? ["--sparse"] : []), "--"], { cwd: toplevel, env: tmpIndexEnv });
+    runBytesGroupKilled(["add", "-A", ...(isSparseCheckout(toplevel, timeoutMs) ? ["--sparse"] : []), "--"], {
+      cwd: toplevel,
+      env: tmpIndexEnv,
+    });
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, so removal from the index is the form that works whatever the ignore rules say. A sparse checkout keeps
     // these paths outside its cone, so their removal needs --sparse as well.

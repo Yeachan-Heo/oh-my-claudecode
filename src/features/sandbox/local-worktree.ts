@@ -337,6 +337,9 @@ function enableWorktreeConfig(root: string, timeoutMs?: number): void {
       .find((line) => line.startsWith('worktree '))
       ?.slice('worktree '.length) ?? root;
   const wasWorktreeConfig = shared('extensions.worktreeConfig') === 'true';
+  // An active per-worktree config already holds the authoritative overrides; migrating shared values over them
+  // would change the repository's behavior.
+  if (wasWorktreeConfig) return;
   git(root, ['config', 'extensions.worktreeConfig', 'true'], timeoutMs);
   const migrated: Array<readonly [string, string]> = [];
   try {
@@ -351,7 +354,7 @@ function enableWorktreeConfig(root: string, timeoutMs?: number): void {
     // again when this call enabled it.
     for (const [key, value] of migrated) {
       try {
-        git(root, ['config', '--local', key, value], timeoutMs);
+        git(root, ['config', '--local', '--replace-all', key, value], timeoutMs);
       } catch {
         // Keep rolling back the other setting.
       }

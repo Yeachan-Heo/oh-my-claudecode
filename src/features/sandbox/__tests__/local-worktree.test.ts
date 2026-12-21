@@ -317,6 +317,54 @@ describe('local_worktree sandbox provider', () => {
     }
   });
 
+  it('preserves an active per-worktree core.bare override during a sparse fork', () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-bare-')));
+    try {
+      const bare = join(base, 'bare.git');
+      git(base, ['init', '-q', '--bare', bare]);
+      const seed = join(base, 'seed');
+      mkdirSync(seed, { recursive: true });
+      initRepo(seed);
+      git(seed, ['remote', 'add', 'origin', bare]);
+      git(seed, ['push', '-q', 'origin', 'HEAD:main']);
+      const worktree = join(base, 'wt');
+      git(bare, ['worktree', 'add', '-q', '--detach', worktree, 'main']);
+      const gitDir = git(worktree, ['rev-parse', '--git-dir']);
+      mkdirSync(join(gitDir, 'info'), { recursive: true });
+      writeFileSync(join(gitDir, 'info', 'sparse-checkout'), '/a.txt\n');
+      git(worktree, ['config', 'core.sparseCheckout', 'true']);
+      git(worktree, ['config', 'core.sparseCheckoutCone', 'false']);
+      // The extension is already active and the main worktree has an override that differs from the shared value.
+      git(bare, ['config', 'extensions.worktreeConfig', 'true']);
+      git(bare, ['config', '--local', 'core.bare', 'false']);
+      git(bare, ['config', '--worktree', 'core.bare', 'true']);
+
+      const provider = createLocalWorktreeProvider(worktree);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      expect(git(bare, ['rev-parse', '--is-bare-repository'])).toBe('true');
+      provider.destroy(branch.branch_isolation_id);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps an out-of-cone file that is also assume-unchanged', () => {
+    mkdirSync(join(repo, 'omit'));
+    writeFileSync(join(repo, 'omit', 'o.txt'), 'omitted\n');
+    git(repo, ['add', 'omit/o.txt']);
+    git(repo, ['commit', '-q', '-m', 'add omit']);
+    git(repo, ['sparse-checkout', 'set', '--no-cone', '/a.txt']);
+    git(repo, ['update-index', '--assume-unchanged', 'omit/o.txt']);
+
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    const paths = git(repo, ['ls-tree', '-r', '--name-only', snapshot.rootfs_digest]).split('\n').sort();
+    expect(paths).toEqual(['a.txt', 'b.txt', 'omit/o.txt']);
+  });
+
   it('rejects a dirty submodule that staging re-adds after git rm --cached', () => {
     const subSource = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-sub-')));
     try {
@@ -359,17 +407,16 @@ describe('local_worktree sandbox provider', () => {
       git(worktree, ['config', 'core.sparseCheckoutCone', 'false']);
       const provider = createLocalWorktreeProvider(worktree);
       const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
-      const lock = join(bare, 'config.worktree.lock');
-      writeFileSync(lock, '');
+      // Two shared values make the unset fail after the first worktree write, so the rollback loop runs.
+      git(bare, ['config', '--local', '--add', 'core.bare', 'true']);
+      git(bare, ['config', '--local', '--add', 'core.bare', 'true']);
 
-      try {
-        expect(() => provider.fork(snapshot.snapshot_id)).toThrow();
-      } finally {
-        rmSync(lock, { force: true });
-      }
+      expect(() => provider.fork(snapshot.snapshot_id)).toThrow();
 
-      // The failed migration must leave the shared core.bare and the extension as they were.
+      // The failed migration must leave the shared core.bare, the worktree copy and the extension as they were.
       expect(git(worktree, ['config', '--local', '--get', 'core.bare'])).toBe('true');
+      const worktreeConfig = join(bare, 'config.worktree');
+      expect(existsSync(worktreeConfig) ? readFileSync(worktreeConfig, 'utf8') : '').not.toContain('bare = true');
       let extension: string | undefined;
       try {
         extension = git(worktree, ['config', '--local', '--get', 'extensions.worktreeConfig']);
@@ -479,17 +526,28 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
   });
 
-  it('forwards the configured git timeout to checkpoint creation', () => {
+  it('forwards the configured git timeout to checkpoint creation', async () => {
+    const startedMarker = join(repo, 'filter-started');
+    const finishedMarker = join(repo, 'filter-finished');
     writeFileSync(join(repo, '.gitattributes'), '*.txt filter=slow\n');
-    git(repo, ['config', 'filter.slow.clean', 'sleep 3; cat']);
     git(repo, ['add', '.gitattributes']);
     git(repo, ['commit', '-q', '-m', 'slow filter']);
+    // Configure the filter only after the setup commit so no earlier git command can start it.
+    git(repo, [
+      'config',
+      'filter.slow.clean',
+      `echo started > "${startedMarker}"; sleep 3; echo finished > "${finishedMarker}"; cat`,
+    ]);
     const provider = createLocalWorktreeProvider(repo, { gitTimeoutMs: 500 });
 
     const started = Date.now();
     expect(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' })).toThrow();
     // The checkpoint's git add must be bounded by the provider's timeout, not its 60 s default.
     expect(Date.now() - started).toBeLessThan(2500);
+    expect(existsSync(startedMarker)).toBe(true);
+    // And the filter must be killed with git's process group instead of finishing on its own.
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    expect(existsSync(finishedMarker)).toBe(false);
   });
 
   it('rejects a fork of an unknown snapshot', () => {
