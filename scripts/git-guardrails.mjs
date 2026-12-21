@@ -38,6 +38,7 @@ import {
 } from './lib/preserve-worktree.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import {
+  commandName,
   envSplitText,
   EXPANDED_COMMAND,
   INPUT_TEXT,
@@ -101,7 +102,6 @@ const RUNTIME_VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader'
 // The script of the omc command in a plugin-only install: the bridge (bridge/cli.cjs) and the bin (bin/oh-my-claudecode.js) of this package.
 const OMC_SCRIPT = /(^|[\\/])(bridge[\\/]cli\.cjs|bin[\\/]oh-my-claudecode\.js)$/i;
 // The command name of a word, as commandStart reads it: the last part of a path, in lower case.
-const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
 // A word that holds git as a word of its own: git, git.exe, a path that ends in one of them, or git between characters that are not word characters
 // (a column of a value that a split would make a word). A word that holds git as shell text is read as text (holdsGit).
 const GIT_WORD = /(^|[^A-Za-z0-9_])git(?![A-Za-z0-9_])/i;

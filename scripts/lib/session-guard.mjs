@@ -9,7 +9,8 @@ import { dirname, isAbsolute, join, relative, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 import {
-  envSplitText,
+  envSplitWords,
+  executableName,
   EXPANDED_COMMAND,
   INPUT_TEXT,
   isDescriptorName,
@@ -198,6 +199,7 @@ function collectSegments(tokens, source, segments, stdinTexts) {
         value: decodedValue(token, source),
         opaque: isOpaque(token),
         dynamic: isDynamic(token),
+        unquotedDynamic: token.parts.some((part) => DYNAMIC_KINDS.has(part.kind)),
         expanded: hasExpandedArgument(token),
       });
     } else if (token.type === 'redir') {
@@ -295,7 +297,7 @@ function unwrap(words) {
       index += words[index + 2]?.text === '{' ? 2 : 1;
       continue;
     }
-    const name = word.split('/').pop();
+    const name = executableName(word);
     if (!Object.hasOwn(DEV_WRAPPERS, name)) break;
     const wrapper = DEV_WRAPPERS[name];
     const spec = GIT_WRAPPERS[name];
@@ -308,6 +310,11 @@ function unwrap(words) {
     while (index < words.length) {
       const optionWord = readValue(words[index]);
       if (optionWord === null) return { unreadable: true };
+      if (spec.assign && ASSIGNMENT.test(optionWord)) {
+        if (words[index].unquotedDynamic || words[index].expanded) return { unreadable: true };
+        index += 1;
+        continue;
+      }
       if (!optionWord.startsWith('-')) break;
       if (words[index].dynamic || words[index].expanded) return { unreadable: true };
       if (spec.replace) {
@@ -323,12 +330,11 @@ function unwrap(words) {
         if (tail.some((word) => readValue(word) === null)) return { unreadable: true };
         const rest = tail.map((word) => (word.dynamic || word.expanded ? '${__OMC_GUARD_DYNAMIC}' : shellWord(readValue(word))));
         if (name === 'env') {
-          const split = envSplitText(option.text);
-          const parsed = tokenizeBash(split);
-          const firstToken = parsed.errors.length === 0 ? parsed.tokens.find((token) => token.type === 'word') : undefined;
-          const first = firstToken ? wordValue(firstToken, split) : '';
+          const splitWords = envSplitWords(option.text);
+          if (splitWords === null) return { unreadable: true };
+          const first = splitWords[0] ?? '';
           const prefix = first.startsWith('-') || first === 'time' ? 'env' : null;
-          return { script: [prefix, split, ...rest].filter((part) => part !== null).join(' ') };
+          return { script: [prefix, ...splitWords.map(shellWord), ...rest].filter((part) => part !== null).join(' ') };
         }
         return { script: [option.text, ...rest].join(' ') };
       }
@@ -390,7 +396,8 @@ function gitLabel(words) {
 // comment or a literal is not read as statement syntax. Handles -- line comments, # line comments for MySQL/MariaDB, /* */ block
 // comments, '...' strings (a doubled '' is a quote, and client escape-string/backslash rules when given), and "..." / `...` / [...]
 // quoted identifiers.
-function sqlCode(text, { nestedComments, hashComments, executableComments, mysqlDashComments, bracketIdentifiers, dollarQuotes, singleBackslash, doubleBackslash, eStringBackslash }) {
+function sqlCode(text, options) {
+  const { nestedComments, hashComments, executableComments, mysqlDashComments, bracketIdentifiers, dollarQuotes, singleBackslash, doubleBackslash, eStringBackslash } = options;
   let code = '';
   let index = 0;
   while (index < text.length) {
@@ -400,9 +407,17 @@ function sqlCode(text, { nestedComments, hashComments, executableComments, mysql
       const match = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(text.slice(index));
       if (match) {
         const delimiter = match[0];
-        code += '$$';
-        index += delimiter.length;
-        const close = text.indexOf(delimiter, index);
+        const bodyStart = index + delimiter.length;
+        const close = text.indexOf(delimiter, bodyStart);
+        const body = close === -1 ? text.slice(bodyStart) : text.slice(bodyStart, close);
+        const statement = code.slice(code.lastIndexOf(';') + 1);
+        const executableDo = /^\s*DO(?:\s+LANGUAGE\s+[A-Za-z_][A-Za-z0-9_]*)?\s*$/i.test(statement);
+        if (executableDo) {
+          const bodyCode = sqlCode(body, options);
+          code += ` ${bodyCode}${/\bEXECUTE\b/i.test(bodyCode) ? ' DROP TABLE __omc_dynamic_sql__ ' : ''} `;
+        } else {
+          code += '$$';
+        }
         index = close === -1 ? text.length : close + delimiter.length;
         continue;
       }
@@ -552,7 +567,7 @@ function classify(words, heredocs) {
   const [command, ...argWords] = rest;
   if (command.opaque || EXPANDED_COMMAND.test(command.text)) return UNREADABLE_LABEL;
   if (xargs && isReplaced(command.text, replace)) return UNREADABLE_LABEL;
-  const name = command.text.split('/').pop();
+  const name = executableName(command.text);
   const args = argWords.map((word) => word.value);
   if (name === 'rm') {
     if (args.some((arg) => arg !== null && isRecursiveRemoval(arg))) return 'rm -r (recursive delete)';

@@ -8,12 +8,96 @@ import { longOption } from './shell-wrappers.mjs';
 export const UNDECODED = '\u0000';
 // A shell text that the input of xargs or parallel completes: the words of the text are not known, so it is refused.
 export const INPUT_TEXT = '\u0001';
+export const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
+export const executableName = (word) => commandName(word).replace(/\.exe$/, '');
 export const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
 // A positional parameter ($0, $1, $@, $*, ${1}, ${@}...): its value is a word after the shell text, or the input of xargs.
 export const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
 
 // GNU env -S reads \_ outside quotes as an argument separator; other escapes stay as written.
 export const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
+const ENV_ESCAPES = { f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+// The argv words GNU env -S builds from its split string: quoting and the documented escapes (unquoted or in double quotes),
+// \_ as an argument separator outside quotes, \c stopping the scan. Returns null when the text needs expansion or an escape
+// the guard cannot read, so the caller asks.
+export function envSplitWords(text) {
+  const words = [];
+  let current = '';
+  let inWord = false;
+  let quote = null;
+  const pushWord = () => {
+    if (inWord) {
+      words.push(current);
+      current = '';
+      inWord = false;
+    }
+  };
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote === "'") {
+      if (char === "'") quote = null;
+      else {
+        current += char;
+        inWord = true;
+      }
+      continue;
+    }
+    if (char === '\\') {
+      if (index + 1 >= text.length) return null;
+      const next = text[index + 1];
+      index += 1;
+      if (next === '_') {
+        if (quote === '"') {
+          current += ' ';
+          inWord = true;
+        } else {
+          pushWord();
+        }
+        continue;
+      }
+      if (next === 'c') {
+        pushWord();
+        return words;
+      }
+      const decoded = ENV_ESCAPES[next] ?? (next === "'" || next === '"' || next === '\\' || next === '#' || next === '$' ? next : null);
+      if (decoded === null) return null;
+      current += decoded;
+      inWord = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (char === '"') {
+        quote = null;
+        inWord = true;
+      } else if (char === '$') {
+        return null;
+      } else {
+        current += char;
+        inWord = true;
+      }
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      inWord = true;
+      continue;
+    }
+    if (char === '$') return null;
+    if (char === ' ' || char === '\t' || char === '\n' || char === '\r') {
+      pushWord();
+      continue;
+    }
+    if (char === '#' && !inWord) {
+      while (index + 1 < text.length && text[index + 1] !== '\n') index += 1;
+      continue;
+    }
+    current += char;
+    inWord = true;
+  }
+  if (quote !== null) return null;
+  pushWord();
+  return words;
+}
 export const shellWord = (word) => `'${word.replace(/'/g, "'\\''")}'`;
 export const isReplaced = (word, replace) => word.includes('{') || (replace !== undefined && word.includes(replace));
 // A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
