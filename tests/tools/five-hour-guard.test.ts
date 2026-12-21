@@ -2916,7 +2916,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(await hookPasses(f, '\u00e9-session'), 'the excluded Unicode session passes').toBe(true);
   });
 
-  it('bounds intermediate parameter recovery variants while keeping a trailing Windows script path', () => {
+  it('bounds intermediate parameter recovery variants and their ranking while keeping a trailing Windows script path', () => {
     const f = fixture('bounded-parameter-recovery');
     const assignments = Array.from({ length: 600 }, (_, i) => `P=C:/hooks/v${i}`).join(' ');
     const operands = Array.from({ length: 600 }, (_, i) => `$P/s${i}.py`).join(' ');
@@ -2937,8 +2937,15 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '    calls[0] += 1',
       '    return real(piece, assigned, operators)',
       'guard["windows_literal_entries"].__globals__["literal_parameter_variants"] = counted',
+      'resolved = [0]',
+      'real_same_file = guard["same_file"]',
+      'def counted_same_file(a, b):',
+      '    resolved[0] += 1',
+      '    return real_same_file(a, b)',
+      'scan.__globals__["same_file"] = counted_same_file',
       'files = scan()',
       'assert calls[0] < 20, calls',
+      'assert resolved[0] < 1000, resolved',
       'paths = [p for role, p in files if role == guard["OTHER_PROGRAM"]]',
       'assert len(paths) <= guard["MAX_COMMAND_PROGRAMS"], len(paths)',
       'assert any(ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for p in paths), paths[:10]',

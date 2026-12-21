@@ -50,7 +50,9 @@ jobs:
     runs-on: windows-2022
     # informational: the job is not a required check, so a failing test shows as a red check here without blocking a merge. The failures are
     # not classified yet: the log of the run shows them
-    timeout-minutes: 30
+    # 60 minutes: the tests start a bash and a python3 for most of them, and windows-2022 had run for 28 minutes without finishing the suite (the macOS
+    # job needs 17 to 30 minutes); the 30 minute limit cut the run at the end of the suite, which reads as a failure of the job
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:

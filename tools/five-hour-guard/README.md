@@ -722,7 +722,7 @@ The macOS tests run in their own workflow, `.github/workflows/five-hour-guard-ma
 to `dev` and `main` only when the tool, its test files, the provider slot scripts the tests run, the test runner
 configuration, the lockfile or that workflow change, and on manual dispatch once the workflow is on the default branch.
 
-The Windows tests run in `.github/workflows/five-hour-guard-windows.yml` on push and on pull requests to `main` and `dev`, and on manual dispatch. Its paths filter is the macOS filter without `package-lock.json`, which is dropped on purpose. The job is informational: it is not a required check, so a failing test shows as a red check without blocking a merge.
+The Windows tests run in `.github/workflows/five-hour-guard-windows.yml` on push and on pull requests to `main` and `dev`, and on manual dispatch. Its paths filter is the macOS filter without `package-lock.json`, which is dropped on purpose. The job is informational: it is not a required check, so a failing test shows as a red check without blocking a merge. The job allows 60 minutes: the tests start a `bash` and a `python3` for most of them, and windows-2022 had run for 28 minutes without finishing the suite (the macOS job needs 17 to 30 minutes); a 30 minute limit cut the run at the end of the suite, which reads as a failure of the job.
 
 The weekly limit and the model buckets are tested on real data from `tests/tools/five-hour-guard-golden/`: the usage
 cache of one morning of an account that had hit its weekly limit (with the field that identifies the credentials

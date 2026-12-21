@@ -1073,7 +1073,7 @@ def msys_drive(text):
     as a root-relative path, so it becomes C:/x (C:/ for /c). The same for every path that a word of a command or an entry of a PATH names
     (word_files, session_dependent, the directories a command names, is_directory, path_entries, the PATH= words of a command). Any other text,
     and every text on the other systems, is unchanged."""
-    if os.name != 'nt':
+    if os.name != 'nt' or not text.startswith('/'):
         return text
     m = re.fullmatch(r'/([A-Za-z])(/.*)?', text)
     return f'{m.group(1).upper()}:{m.group(2) or "/"}' if m else text
@@ -2966,6 +2966,15 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     excluded = set(exclude)
     search = list(search) if search else process_search_dirs()
     output_paths = [path for _label, path in written_files() if path]
+    # The names of the files the guard writes: output_candidate_rank tells a candidate that carries none of them and is no existing file without
+    # resolving the guard's files for it (see the skip there). The sets keep a word of 600 parameter values from resolving them 600 times.
+    output_basenames, output_text_basenames = set(), set()
+    for path in output_paths:
+        try:
+            output_basenames.add(os.path.basename(os.path.normcase(os.path.normpath(path))))
+            output_text_basenames.add(os.path.basename(path))
+        except (TypeError, ValueError):
+            pass
     cwd_dirs = list(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
 
     assigned = {}
@@ -3074,9 +3083,16 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                     candidates.append(os.path.join(directory, resolved))
         basename_match = False
         for candidate in candidates:
+            try:
+                normalized = os.path.normcase(os.path.normpath(msys_drive(candidate)))
+            except (TypeError, ValueError):
+                continue
+            if (not any(c in normalized for c in '*?[') and os.path.basename(normalized) not in output_basenames
+                    and text not in output_text_basenames
+                    and not os.path.exists(candidate) and not os.path.exists(candidate.replace('\\', '/'))):
+                continue   # none of the names the guard writes and no file here: every check below would only say that too (a hard link is a file)
             for path in output_paths:
                 try:
-                    normalized = os.path.normcase(os.path.normpath(msys_drive(candidate)))
                     normalized_path = os.path.normcase(os.path.normpath(path))
                     if candidate == path or normalized == normalized_path:
                         return 0
@@ -3429,46 +3445,30 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             if not expand_operators:
                 return 2
             try:
-                variants = literal_parameter_variants(piece, snapshot, expand_operators)
+                candidates = literal_parameter_variants(piece, snapshot, expand_operators)
             except ScanIncomplete:
                 return 2
-            best = 2
-            for variant in variants:
-                best = min(best, output_candidate_rank(variant))
-                if best == 0:
-                    return 0
-                for word in variant.split():
-                    best = min(best, output_candidate_rank(word))
-                    if best == 0:
-                        return 0
-            return best
-        candidates = [piece]
-        truncated = False
-        for m in matches:
-            values = snapshot.get(m.group(1) or m.group(2), [])
-            if not values:
-                return 2
-            token = m.group(0)
-            grown = []
-            for base in candidates:
-                for value in values:
-                    if len(grown) >= MAX_COMMAND_PROGRAMS:
-                        truncated = True
-                        break
-                    grown.append(base.replace(token, value, 1))
-                if truncated:
-                    break
-            candidates = grown
+        else:
+            candidates = [piece]
+            for m in matches:
+                values = snapshot.get(m.group(1) or m.group(2), [])
+                if not values:
+                    return 2
+                token = m.group(0)
+                grown = []
+                for base in candidates:
+                    for value in values:
+                        if len(grown) >= MAX_COMMAND_PROGRAMS:
+                            return 0   # the list is cut: the expansion it holds back may name an output
+                        grown.append(base.replace(token, value, 1))
+                candidates = grown
         best = 2
         for candidate in candidates:
-            best = min(best, output_candidate_rank(candidate))
-            if best == 0:
-                return 0
-            for word in candidate.split():
+            for word in dict.fromkeys((candidate, *candidate.split())):
                 best = min(best, output_candidate_rank(word))
                 if best == 0:
                     return 0
-        return 0 if truncated else best
+        return best
 
     param_budget = MAX_COMMAND_PROGRAMS
     for piece, at in sorted(param_candidates, key=lambda candidate: (param_output_priority(candidate[0], candidate[1]), param_rank(candidate[0]))):
