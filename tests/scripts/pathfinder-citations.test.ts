@@ -509,6 +509,41 @@ describe('pathfinder check-citations.mjs', () => {
     );
   });
 
+  it('validates Mermaid diagrams inside Markdown blockquotes', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '```',
+        '',
+        '> ```mermaid',
+        '> flowchart TD',
+        '>   Uncited --> B["Done<br/>src/a.ts:3"]',
+        '> ```',
+        '',
+      ].join('\n'),
+    });
+    const uncited = run();
+    expect(uncited.status).toBe(1);
+    expect(uncited.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: [
+        '> ```mermaid',
+        '> flowchart TD',
+        '>   A["Start<br/>src/a.ts:1"]',
+        '> ```',
+        '',
+      ].join('\n'),
+    });
+    const accepted = run();
+    expect(accepted.status).toBe(0);
+    expect(accepted.report).toEqual({ ok: true, problems: [] });
+  });
+
   it('tracks non-Mermaid fences so Mermaid code samples are not parsed as diagrams', () => {
     writeArtifacts({
       flowchart: [

@@ -517,51 +517,97 @@ function closeMermaidBlock(file, block, problems) {
   }
 }
 
+function parseBlockquoteLine(line) {
+  let rest = line;
+  let depth = 0;
+  for (;;) {
+    const match = rest.match(/^ {0,3}>[ \t]?(.*)$/);
+    if (match === null) return { raw: line, content: rest, depth };
+    depth += 1;
+    rest = match[1];
+  }
+}
+
+function stripBlockquotePrefixes(line, count) {
+  let rest = line;
+  for (let i = 0; i < count; i += 1) {
+    const match = rest.match(/^ {0,3}>[ \t]?(.*)$/);
+    if (match === null) return rest;
+    rest = match[1];
+  }
+  return rest;
+}
+
 function checkFlowchartLabels(file, lines, problems, ctx) {
   let block = null;
   let outerFenceChar = null;
   let outerFenceLength = 0;
+  let outerFenceDepth = 0;
   let fenceChar = null;
   let fenceLength = 0;
+  let fenceDepth = 0;
   let content = '';
   let contentStart = 0;
   let flowchartBlocks = 0;
-  lines.forEach((text, index) => {
-    if (block === null) {
-      const fence = text.match(FENCE_LINE);
-      if (outerFenceChar !== null) {
-        if (fence && fence[1][0] === outerFenceChar && fence[1].length >= outerFenceLength && fence[2].trim() === '') {
-          outerFenceChar = null;
-          outerFenceLength = 0;
+  lines.map(parseBlockquoteLine).forEach((node, index) => {
+    const text = node.content;
+    if (block !== null) {
+      if (fenceDepth > 0 && node.depth < fenceDepth) {
+        parseMermaidBlock(content, contentStart, block, ctx);
+        closeMermaidBlock(file, block, problems);
+        block = null;
+        fenceChar = null;
+        fenceLength = 0;
+        fenceDepth = 0;
+        content = '';
+      } else {
+        const candidate = fenceDepth > 0 ? stripBlockquotePrefixes(node.raw, fenceDepth) : node.raw;
+        const fence = candidate.match(FENCE_LINE);
+        if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
+          parseMermaidBlock(content, contentStart, block, ctx);
+          closeMermaidBlock(file, block, problems);
+          block = null;
+          fenceChar = null;
+          fenceLength = 0;
+          fenceDepth = 0;
+          content = '';
+        } else {
+          content += `${candidate}\n`;
         }
         return;
       }
-      if (!fence) return;
-      const open = text.match(MERMAID_OPEN);
-      if (open) {
-        block = { defs: [], refs: [], subgraphs: new Set() };
-        flowchartBlocks += 1;
-        fenceChar = open[1][0];
-        fenceLength = open[1].length;
-        content = '';
-        contentStart = index + 2;
-      } else {
-        outerFenceChar = fence[1][0];
-        outerFenceLength = fence[1].length;
+    }
+    if (outerFenceChar !== null) {
+      if (!(outerFenceDepth > 0 && node.depth < outerFenceDepth)) {
+        const candidate = outerFenceDepth > 0 ? stripBlockquotePrefixes(node.raw, outerFenceDepth) : node.raw;
+        const fence = candidate.match(FENCE_LINE);
+        if (fence && fence[1][0] === outerFenceChar && fence[1].length >= outerFenceLength && fence[2].trim() === '') {
+          outerFenceChar = null;
+          outerFenceLength = 0;
+          outerFenceDepth = 0;
+        }
+        return;
       }
-      return;
+      outerFenceChar = null;
+      outerFenceLength = 0;
+      outerFenceDepth = 0;
     }
     const fence = text.match(FENCE_LINE);
-    if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
-      parseMermaidBlock(content, contentStart, block, ctx);
-      closeMermaidBlock(file, block, problems);
-      block = null;
-      fenceChar = null;
-      fenceLength = 0;
+    if (!fence) return;
+    const open = text.match(MERMAID_OPEN);
+    if (open) {
+      block = { defs: [], refs: [], subgraphs: new Set() };
+      flowchartBlocks += 1;
+      fenceChar = open[1][0];
+      fenceLength = open[1].length;
+      fenceDepth = node.depth;
       content = '';
-      return;
+      contentStart = index + 2;
+    } else {
+      outerFenceChar = fence[1][0];
+      outerFenceLength = fence[1].length;
+      outerFenceDepth = node.depth;
     }
-    content += `${text}\n`;
   });
   if (block !== null) {
     parseMermaidBlock(content, contentStart, block, ctx);

@@ -351,6 +351,22 @@ describe('learn-codebase list-sources.mjs in a git repository', () => {
     expect((JSON.parse(r.stdout) as Manifest).header.files_text).toBe(3);
   });
 
+  it('fails closed with a git rev-parse diagnostic when git is not on PATH', () => {
+    const dir = makeRepo();
+    const state = stateOf(dir);
+    expect(run(dir, ['--done', 'a.ts'], state).status).toBe(0);
+    const progressFile = progressOf(dir);
+    const before = readFileSync(progressFile, 'utf8');
+    const emptyBin = mkdtempSync(join(tmpdir(), 'learn-codebase-bin-'));
+    dirs.push(emptyBin);
+
+    const r = run(dir, ['--manifest'], state, { PATH: emptyBin });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('git rev-parse failed');
+    expect(r.stdout).toBe('');
+    expect(readFileSync(progressFile, 'utf8')).toBe(before);
+  });
+
   it('reports a git listing failure instead of walking untracked files when the index is corrupt', () => {
     const dir = makeGitRepo();
     writeFileSync(join(dir, '.git', 'index'), 'corrupt index');

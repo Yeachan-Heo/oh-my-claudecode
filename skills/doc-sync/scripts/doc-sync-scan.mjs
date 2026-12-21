@@ -210,6 +210,14 @@ function stripListItemPrefix(line) {
   return stripListItemPrefixWithWidth(line).content;
 }
 
+function normalizeListContinuation(line, listIndent) {
+  if (listIndent > 0) {
+    const leading = line.match(/^ */)[0].length;
+    if (line.trim() !== '' && leading >= listIndent) return line.slice(listIndent);
+  }
+  return stripListItemPrefix(line);
+}
+
 function riskyHeadings(text) {
   const risky = [];
   const nodes = text.split(/\r?\n/).map(parseBlockquoteLine);
@@ -284,10 +292,11 @@ function riskyHeadings(text) {
         break;
       }
       const next = lines[j];
+      const nextContainer = normalizeListContinuation(next, listIndent);
       if (
         next.trim() === '' ||
-        /^ {0,3}#{1,6}[ \t]+/.test(stripListItemPrefix(next)) ||
-        /^ {0,3}(`{3,}|~{3,})/.test(stripListItemPrefix(next))
+        /^ {0,3}#{1,6}[ \t]+/.test(nextContainer) ||
+        /^ {0,3}(`{3,}|~{3,})/.test(nextContainer)
       ) break;
       paragraph.push(next.trim());
       j++;
