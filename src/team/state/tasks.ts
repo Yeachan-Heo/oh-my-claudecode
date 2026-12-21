@@ -180,7 +180,7 @@ interface ClaimTaskDeps extends TaskReadDeps {
   cwd: string;
   readTeamConfig: (teamName: string, cwd: string) => Promise<{
     workers: Array<{ name: string }>;
-    active_recovery?: { worker_name: string };
+    active_recovery?: { recovery_id: string; worker_name: string };
   } | null>;
   withTaskClaimLock: <T>(teamName: string, taskId: string, cwd: string, fn: () => Promise<T>) => Promise<{ ok: true; value: T } | { ok: false }>;
   normalizeTask: (task: TeamTask) => TeamTaskV2;
@@ -696,7 +696,17 @@ export async function releaseRecoveryReservation(taskId: string, recoveryId: str
       return { ok: true as const, task };
     }
     if (reservation && reservation.recovery_id !== recoveryId) return { ok: false as const, error: 'claim_conflict' as const };
-    if (!reservation && adoption && adoption.recovery_id !== recoveryId) return { ok: false as const, error: 'claim_conflict' as const };
+    if (!reservation && adoption && adoption.recovery_id !== recoveryId) {
+      const config = await deps.readTeamConfig(deps.teamName, deps.cwd);
+      const historicalWorkerAdoption = workerName !== undefined &&
+        task.status === 'in_progress' &&
+        task.owner === workerName &&
+        task.claim?.owner === workerName &&
+        adoption.replacement_worker === workerName &&
+        config?.active_recovery?.recovery_id === recoveryId &&
+        config.active_recovery.worker_name === workerName;
+      if (!historicalWorkerAdoption) return { ok: false as const, error: 'claim_conflict' as const };
+    }
     const updated: TeamTaskV2 = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1, recovery_reservation: undefined, recovery_adoption: undefined };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
     return { ok: true as const, task: updated };

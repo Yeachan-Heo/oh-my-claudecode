@@ -6193,6 +6193,41 @@ describe('runtime v2 startup inbox dispatch', () => {
       return { binaryPath, fixture, splitPath };
     }
 
+    it('releases a historical adopted claim owned by the retired worker during refusal settlement', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('historical-adoption-released');
+        const task1Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1'));
+        const before = JSON.parse(await readFile(task1Path, 'utf8'));
+        expect(before).toMatchObject({ status: 'in_progress', owner: 'worker-1', recovery_adoption: { recovery_id: fixture.recoveryId } });
+        await writeFile(task1Path, JSON.stringify({
+          ...before,
+          recovery_adoption: {
+            ...before.recovery_adoption,
+            recovery_id: 'earlier-recovery',
+            request_id: 'earlier-request',
+            replacement_generation: 1,
+          },
+        }, null, 2));
+        await replaceCodexBinary(binaryPath);
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(task1Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: before.version + 1 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('releases an adopted task back to the queue when a retried recovery refuses the changed binary', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
