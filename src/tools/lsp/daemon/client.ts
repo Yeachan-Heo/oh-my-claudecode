@@ -84,6 +84,8 @@ export class LspDaemonConnection {
       this.failAll(new LspDaemonUnavailableError(`LSP daemon connection error: ${error.message}`)),
     );
     socket.on('close', () => this.failAll(new LspDaemonUnavailableError('LSP daemon connection closed')));
+    // An idle connection must not keep an SDK process alive; call() refs it while a call is pending.
+    socket.unref();
   }
 
   get isClosed(): boolean {
@@ -169,6 +171,7 @@ export class LspDaemonConnection {
         clearTimeout(timer);
         options.signal?.removeEventListener('abort', onAbort);
         this.pending.delete(id);
+        this.updateSocketRef();
         if (outcome instanceof Error) {
           reject(outcome);
           return;
@@ -193,6 +196,7 @@ export class LspDaemonConnection {
 
       this.pending.set(id, settle);
       options.signal?.addEventListener('abort', onAbort, { once: true });
+      this.updateSocketRef();
       try {
         this.send({ id, method: 'call', tool, args: resolvePathArguments(args, options.context.cwd), context: options.context });
       } catch (error) {
@@ -205,6 +209,7 @@ export class LspDaemonConnection {
     if (this.closed) return;
     this.socket.end();
     this.failAll(new LspDaemonUnavailableError('LSP daemon connection closed'));
+    this.socket.unref();
   }
 
   private onData(chunk: Buffer): void {
@@ -234,6 +239,12 @@ export class LspDaemonConnection {
 
   private send(message: LspDaemonRequest): void {
     this.socket.write(encodeMessage(message));
+  }
+
+  private updateSocketRef(): void {
+    if (this.closed) return;
+    if (this.pending.size > 0) this.socket.ref();
+    else this.socket.unref();
   }
 
   private failAll(error: Error): void {

@@ -299,6 +299,38 @@ describe('LSP daemon server and client', () => {
     raw.socket.destroy();
   });
 
+  it('unrefs an idle daemon socket and refs it while a call is pending', async () => {
+    const paths = pathsIn('socket-ref');
+    let release!: (result: LspToolResult) => void;
+    const slow: LspDaemonTool = {
+      name: 'lsp_slow',
+      handler: () => new Promise<LspToolResult>((resolve) => {
+        release = resolve;
+      }),
+    };
+    await serve(paths, [slow]);
+    const refSpy = vi.spyOn(net.Socket.prototype, 'ref');
+    const unrefSpy = vi.spyOn(net.Socket.prototype, 'unref');
+    try {
+      const connection = await connect(paths);
+      expect(unrefSpy).toHaveBeenCalled();
+
+      refSpy.mockClear();
+      unrefSpy.mockClear();
+      const pending = connection.call('lsp_slow', {}, { context: CALLER });
+      await until(() => release !== undefined);
+      expect(refSpy).toHaveBeenCalled();
+
+      unrefSpy.mockClear();
+      release({ content: [{ type: 'text', text: 'done' }] });
+      await pending;
+      expect(unrefSpy).toHaveBeenCalled();
+    } finally {
+      refSpy.mockRestore();
+      unrefSpy.mockRestore();
+    }
+  });
+
   it('a daemon that goes away during a call rejects the call as unavailable', async () => {
     const paths = pathsIn('dropped');
     const hanging: LspDaemonTool = {
