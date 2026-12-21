@@ -2286,9 +2286,21 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if names_one_of(run_names, {'eval', 'source', '.', 'trap', 'enable', 'builtin', 'command'}):   # a parameterized dispatcher may run code or switch a builtin/declaration off: no later declaration settles a name
                 builtins_disabled = True
                 unmodeled_effects = True
-        if run is not None and words[run] in exported_functions and not command_bypasses_functions(words, run):   # an inherited function runs in this shell's context and may change readonly/builtin state
-            builtins_disabled = True
-            unmodeled_effects = True
+            if names_one_of(run_names, {'break', 'continue'}):   # a loop control transfer skips the rest of the loop condition/body
+                for scope_index in range(len(compound_scopes) - 1, -1, -1):
+                    if compound_scopes[scope_index][0] == 'done':
+                        for nested_index in range(scope_index, len(compound_scopes)):
+                            closer, _, before = compound_scopes[nested_index]
+                            compound_scopes[nested_index] = (closer, True, before)
+                        break
+        if run is not None and not command_bypasses_functions(words, run):
+            try:
+                call_names = program_names(words[run], assigned)
+            except ScanIncomplete:
+                call_names = [words[run]]
+            if any(name in exported_functions for name in call_names):   # an inherited function runs in this shell's context and may change readonly/builtin state
+                builtins_disabled = True
+                unmodeled_effects = True
     code_later = defined or heredoc or any(token in ('while', 'until', 'for', 'select') for token in tokens) or any('()' in token or token in ('function', 'trap', 'alias') for token in tokens) or any(a == '(' and b == ')' for a, b in zip(tokens, tokens[1:]))   # code that the shell runs at a later point than its place in the text (a function body, a trap, an alias, a here-document's text): a bare name in such a command is looked up on a PATH that the text does not show; a loop (`while`, `until`, `for`, `select`) runs its text again, where a PATH or a directory that one pass changes is not the one of the next
     defines = code_later or any(token in DEFINERS for token in tokens) or any(unknown_run(words) for words in simple)   # a function, a trap, an alias, eval or source of the command (a `()` in a word too, `( )` as two words), or a program that the scan cannot read: one of them may cd or define a function that cds at any later point, so no cd of the command counts
     # The cd rule is an allow-list. A cd moves the directory of the scan as a known one only when every word before it is a plain simple
@@ -2553,8 +2565,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     bash_startup = False
                     if prog is not None:
                         for option_word in words[prog + 1:index]:
-                            if option_word.split('=', 1)[0] in ('--login', '--interactive', '--rcfile', '--init-file') or re.fullmatch(r'-[A-Za-z]*[il][A-Za-z]*', option_word):
+                            try:
+                                flag_names = [name for variant in parameter_variants(option_word, assigned) for name in brace_variants(variant)]
+                            except ScanIncomplete:
                                 bash_startup = True
+                                break
+                            if any('$' in flag_name or '`' in flag_name or flag_name.split('=', 1)[0] in ('--login', '--interactive', '--rcfile', '--init-file') or re.fullmatch(r'-[A-Za-z]*[il][A-Za-z]*', flag_name) for flag_name in flag_names):
+                                bash_startup = True
+                                break
                     found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises, child_bash, exported_here if child_bash else (), (startup_unmodeled or bash_startup) if child_bash else False) if t not in found]
                 except ScanIncomplete as e:
                     if type(e) in (ScanIncomplete, UnknownProgram):
