@@ -134,6 +134,54 @@ export function decodeRegexString(text: string, matcher: TermMatcher): string {
   });
 }
 
+function decodePointerSegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment).replace(/~1/g, '/').replace(/~0/g, '~');
+  } catch {
+    return null;
+  }
+}
+
+function encodePointerSegment(text: string): string {
+  const pointer = text.replace(/~/g, '~0').replace(/\//g, '~1');
+  let encoded = '';
+  for (const char of pointer) {
+    if (/^[A-Za-z0-9\-._~!$&'()*+,;=:@?]$/.test(char)) {
+      encoded += char;
+    } else {
+      for (const byte of Buffer.from(char, 'utf8')) encoded += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+    }
+  }
+  return encoded;
+}
+
+// A local JSON Pointer reference ("#/...") names schema members by their keys. Decode each segment with the URI fragment
+// and JSON Pointer escaping rules, transform the segment as a key, then escape it again, so a reference to an encoded key
+// stays valid. Other references are filtered as ordinary text.
+function rewriteReference(ref: string, matcher: TermMatcher, encode: boolean): string {
+  if (!ref.startsWith('#/')) return encode ? encodeString(ref, matcher) : decodeString(ref, matcher);
+  let changed = false;
+  const segments = ref.slice(2).split('/').map((raw) => {
+    const decoded = decodePointerSegment(raw);
+    if (decoded === null || PROTOCOL_KEYS.has(decoded) || /^(?:0|[1-9]\d*)$/.test(decoded)) return raw;
+    const transformed = encode ? encodeString(decoded, matcher) : decodeString(decoded, matcher);
+    if (transformed === decoded) return raw;
+    changed = true;
+    return encodePointerSegment(transformed);
+  });
+  return changed ? `#/${segments.join('/')}` : ref;
+}
+
+/** Encodes the terms of a local JSON Pointer $ref / $dynamicRef alongside the keys it names. */
+export function encodeRefString(text: string, matcher: TermMatcher): string {
+  return rewriteReference(text, matcher, true);
+}
+
+/** Decodes the terms of a local JSON Pointer $ref / $dynamicRef written by encodeRefString. */
+export function decodeRefString(text: string, matcher: TermMatcher): string {
+  return rewriteReference(text, matcher, false);
+}
+
 function isBinaryBlock(record: Record<string, unknown>): boolean {
   return record.type === 'image' || record.type === 'audio';
 }
@@ -148,7 +196,10 @@ type MapContext =
   | 'schemaMap'
   | 'schemaArray'
   | 'schemaRegex'
+  | 'schemaRef'
   | 'patternProperties';
+
+type TextKind = 'plain' | 'regex' | 'ref';
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -180,6 +231,7 @@ function childContextOf(record: Record<string, unknown>, key: string, item: unkn
   if (context === 'schema') {
     if (key === 'patternProperties') return isObject(item) ? 'patternProperties' : 'plain';
     if (key === 'pattern' && typeof item === 'string') return 'schemaRegex';
+    if ((key === '$ref' || key === '$dynamicRef') && typeof item === 'string') return 'schemaRef';
     if (SCHEMA_MAP_KEYS.has(key)) return isObject(item) ? 'schemaMap' : 'plain';
     if (SCHEMA_ARRAY_KEYS.has(key) || (key === 'items' && Array.isArray(item))) return 'schemaArray';
     if (SCHEMA_KEYS.has(key)) return isObject(item) ? 'schema' : 'plain';
@@ -221,8 +273,11 @@ function adjustSchemaConstraints(record: Record<string, unknown>, out: Record<st
   Object.defineProperty(out, 'maxLength', { value: needed, enumerable: true, writable: true, configurable: true });
 }
 
-function mapValue(value: unknown, transform: (text: string, regex: boolean) => string, context: MapContext = 'root'): unknown {
-  if (typeof value === 'string') return transform(value, context === 'schemaRegex');
+function mapValue(value: unknown, transform: (text: string, kind: TextKind) => string, context: MapContext = 'root'): unknown {
+  if (typeof value === 'string') {
+    const kind: TextKind = context === 'schemaRegex' ? 'regex' : context === 'schemaRef' ? 'ref' : 'plain';
+    return transform(value, kind);
+  }
   if (Array.isArray(value)) {
     const itemContext: MapContext = context === 'schemaArray' ? 'schema' : context;
     return value.map((item) => mapValue(item, transform, itemContext));
@@ -231,8 +286,7 @@ function mapValue(value: unknown, transform: (text: string, regex: boolean) => s
     const record = value;
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(record)) {
-      const isRegexKey = context === 'patternProperties';
-      const outKey = PROTOCOL_KEYS.has(key) ? key : transform(key, isRegexKey);
+      const outKey = PROTOCOL_KEYS.has(key) ? key : transform(key, context === 'patternProperties' ? 'regex' : 'plain');
       const childContext = childContextOf(record, key, item, context);
       const keepWhole = typeof item === 'string' && (isOpaqueField(key, context) || isBinaryField(record, key, context));
       const outValue = keepWhole ? item : mapValue(item, transform, childContext);
@@ -250,10 +304,14 @@ function mapValue(value: unknown, transform: (text: string, regex: boolean) => s
  * content, or under `data` of an image or audio block, is kept whole; an object there is filtered like any other value.
  */
 export function encodeValue(value: unknown, matcher: TermMatcher): unknown {
-  return mapValue(value, (text, regex) => (regex ? encodeRegexString(text, matcher) : encodeString(text, matcher)));
+  return mapValue(value, (text, kind) => (
+    kind === 'regex' ? encodeRegexString(text, matcher) : kind === 'ref' ? encodeRefString(text, matcher) : encodeString(text, matcher)
+  ));
 }
 
 /** Decodes every string in a payload, including object keys, except a protocol key (see encodeValue). */
 export function decodeValue(value: unknown, matcher: TermMatcher): unknown {
-  return mapValue(value, (text, regex) => (regex ? decodeRegexString(text, matcher) : decodeString(text, matcher)));
+  return mapValue(value, (text, kind) => (
+    kind === 'regex' ? decodeRegexString(text, matcher) : kind === 'ref' ? decodeRefString(text, matcher) : decodeString(text, matcher)
+  ));
 }

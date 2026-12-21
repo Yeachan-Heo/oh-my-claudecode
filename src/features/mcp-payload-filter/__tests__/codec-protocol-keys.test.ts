@@ -52,4 +52,24 @@ describe('payload codec and protocol words', () => {
     expect(new RegExp(valuePattern).test('[[x:41636d65]]-id')).toBe(true);
     expect(decodeValue(encoded, matcher)).toEqual(schema);
   });
+
+  it('rewrites JSON Pointer $ref segments together with encoded $defs keys, with pointer and URI-fragment escaping', () => {
+    const matcher = createTermMatcher(['Acme/Widget'])!;
+    const schema = {
+      inputSchema: {
+        $defs: { 'Acme/Widget': { type: 'string' } },
+        $ref: '#/$defs/Acme~1Widget',
+      },
+    };
+    const encoded = encodeValue(schema, matcher) as {
+      inputSchema: { $defs: Record<string, unknown>; $ref: string };
+    };
+    const encodedKey = Object.keys(encoded.inputSchema.$defs)[0]!;
+    expect(encodedKey).toBe('[[x:41636d652f576964676574]]');
+    expect(encoded.inputSchema.$ref).toBe('#/$defs/%5B%5Bx:41636d652f576964676574%5D%5D');
+    // A schema-resolving client percent-decodes the fragment and JSON-Pointer-unescapes its segments.
+    const segment = decodeURIComponent(encoded.inputSchema.$ref.slice('#/$defs/'.length)).replace(/~1/g, '/').replace(/~0/g, '~');
+    expect(segment).toBe(encodedKey);
+    expect(decodeValue(encoded, matcher)).toEqual(schema);
+  });
 });
