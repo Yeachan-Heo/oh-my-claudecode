@@ -1,7 +1,7 @@
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const cryptoState = vi.hoisted(() => ({ nextBranchBytes: null as Buffer | null }));
@@ -12,13 +12,14 @@ vi.mock('crypto', async (importOriginal) => {
     randomBytes: (size: number) => cryptoState.nextBranchBytes ?? actual.randomBytes(size),
   };
 });
-const lockHook = vi.hoisted(() => ({ onAcquire: null as (() => void) | null }));
+const lockHook = vi.hoisted(() => ({ onAcquire: null as (() => void) | null, observed: [] as string[] }));
 vi.mock('../../../lib/file-lock.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../lib/file-lock.js')>();
   return {
     ...actual,
     acquireFileLockSync: (path: string, opts?: Parameters<typeof actual.acquireFileLockSync>[1]) => {
       const handle = actual.acquireFileLockSync(path, opts);
+      lockHook.observed.push(path);
       const hook = lockHook.onAcquire;
       if (hook) {
         lockHook.onAcquire = null;
@@ -588,6 +589,68 @@ describe('local_worktree sandbox provider', () => {
     const branch = provider.fork(snapshot.snapshot_id);
 
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+  });
+
+  for (const setting of [null, 'true'] as const) {
+    it.skipIf(process.platform === 'win32')(`forks a symlink snapshot when core.symlinks is ${setting ?? 'unset'}`, () => {
+      if (setting !== null) git(repo, ['config', 'core.symlinks', setting]);
+      writeFileSync(join(repo, 'target.txt'), 'target\n');
+      git(repo, ['add', 'target.txt']);
+      symlinkSync('target.txt', join(repo, 'link.txt'));
+      git(repo, ['add', 'link.txt']);
+      git(repo, ['-c', 'user.name=owner', '-c', 'user.email=owner@example.invalid', 'commit', '-q', '-m', 'add symlink']);
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+      const branch = provider.fork(snapshot.snapshot_id);
+      expect(lstatSync(join(branch.location, 'link.txt')).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(join(branch.location, 'link.txt'))).toBe('target.txt');
+      expect(readFileSync(join(branch.location, 'link.txt'), 'utf8')).toBe('target\n');
+      provider.destroy(branch.branch_isolation_id);
+      provider.release(snapshot.snapshot_id);
+    });
+  }
+
+  it.skipIf(process.platform === 'win32')('shares one lock path for symlinked aliases of a registry', () => {
+    const stateParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-lock-alias-'));
+    const realState = join(stateParent, 'real');
+    mkdirSync(realState);
+    const linkState = join(stateParent, 'link');
+    symlinkSync(realState, linkState);
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    try {
+      process.env.OMC_STATE_DIR = realState;
+      const realRegistry = registryPathFor(repo);
+      process.env.OMC_STATE_DIR = linkState;
+      const linkRegistry = registryPathFor(repo);
+      expect(linkRegistry).not.toBe(realRegistry);
+      expect(sandboxLockPathFor(linkRegistry)).toBe(sandboxLockPathFor(realRegistry));
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      rmSync(stateParent, { recursive: true, force: true });
+    }
+  });
+
+  it('uses a user-scoped temporary lock directory', () => {
+    const parent = basename(dirname(sandboxLockPathFor('/tmp/example-registry.json')));
+    if (typeof process.getuid === 'function') expect(parent).toBe(`omc-sandbox-locks-uid-${process.getuid()}`);
+    else expect(parent).toMatch(/^omc-sandbox-locks-/);
+  });
+
+  it('locks nested child repository registries before their first snapshot', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    const child = join(outer.location, 'child');
+    mkdirSync(child, { recursive: true });
+    git(child, ['init', '-q']);
+    const childLock = sandboxLockPathFor(registryPathFor(child));
+    lockHook.observed.length = 0;
+
+    expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+    expect(lockHook.observed).toContain(childLock);
     expect(provider.release(snapshot.snapshot_id)).toBe(true);
   });
 

@@ -57,8 +57,12 @@ export function registryPathFor(root: string): string {
 
 /** Registry locks live outside every checkout so deleting a worktree cannot unlink a held lock. */
 export function sandboxLockPathFor(registryPath: string): string {
-  const key = createHash('sha256').update(registryPath).digest('hex');
-  return join(tmpdir(), 'omc-sandbox-locks', `${key}.lock`);
+  const key = createHash('sha256').update(canonicalPath(registryPath)).digest('hex');
+  const scope =
+    typeof process.getuid === 'function'
+      ? `uid-${process.getuid()}`
+      : createHash('sha256').update(process.env.USER ?? process.env.USERNAME ?? 'user').digest('hex').slice(0, 16);
+  return join(tmpdir(), `omc-sandbox-locks-${scope}`, `${key}.lock`);
 }
 
 /** Whether `path` is strictly below `parent`. */
@@ -152,10 +156,12 @@ function assertNoNestedWorktrees(root: string, location: string): void {
   }
 }
 
-/** Nested sandbox registries below a checkout (default or OMC_STATE_DIR state layouts). */
-function nestedSandboxRegistries(location: string): string[] {
+/** Nested sandbox registries and nested Git repository roots below a checkout. */
+function nestedSandboxState(location: string): { registries: string[]; roots: string[] } {
   const registries: string[] = [];
-  if (!existsSync(location)) return registries;
+  const roots = new Set<string>();
+  if (!existsSync(location)) return { registries, roots: [location] };
+  roots.add(location);
   const pending = [location];
   while (pending.length > 0) {
     const dir = pending.pop() as string;
@@ -171,13 +177,18 @@ function nestedSandboxRegistries(location: string): string[] {
     } catch {
       continue;
     }
+    let isGitRoot = false;
     for (const entry of entries) {
+      if (entry.name === '.git') {
+        isGitRoot = true;
+        continue;
+      }
       if (!entry.isDirectory()) continue;
-      if (entry.name === '.git') continue;
       pending.push(join(dir, entry.name));
     }
+    if (isGitRoot) roots.add(dir);
   }
-  return registries;
+  return { registries, roots: [...roots] };
 }
 
 /**
@@ -185,14 +196,18 @@ function nestedSandboxRegistries(location: string): string[] {
  * handles are held through checkout removal so a nested snapshot cannot start in the middle of deletion.
  */
 function lockNestedSandboxes(location: string): FileLockHandle[] {
-  const roots = [location, canonicalPath(location)];
-  const candidateRegistries = new Set(roots.map((rootPath) => registryPathFor(rootPath)));
-  const initialRegistries = nestedSandboxRegistries(location);
+  const initialState = nestedSandboxState(location);
+  const roots = new Set<string>([location, canonicalPath(location)]);
+  for (const rootPath of initialState.roots) {
+    roots.add(rootPath);
+    roots.add(canonicalPath(rootPath));
+  }
+  const candidateRegistries = new Set([...roots].map((rootPath) => registryPathFor(rootPath)));
   const lockPaths = new Set<string>();
   if (existsSync(location)) {
     for (const registryPath of candidateRegistries) lockPaths.add(sandboxLockPathFor(registryPath));
   }
-  for (const registryPath of initialRegistries) lockPaths.add(sandboxLockPathFor(registryPath));
+  for (const registryPath of initialState.registries) lockPaths.add(sandboxLockPathFor(registryPath));
 
   const handles: FileLockHandle[] = [];
   try {
@@ -216,7 +231,8 @@ function lockNestedSandboxes(location: string): FileLockHandle[] {
         );
       }
     };
-    for (const registryPath of [...candidateRegistries, ...initialRegistries, ...nestedSandboxRegistries(location)]) {
+    const finalState = nestedSandboxState(location);
+    for (const registryPath of [...candidateRegistries, ...initialState.registries, ...finalState.registries]) {
       inspectOnce(registryPath);
     }
     return handles;
