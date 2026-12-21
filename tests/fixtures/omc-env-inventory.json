@@ -62,6 +62,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ANNOTATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_ANTIGRAVITY_DEFAULT_MODEL",
       "class": "public"
     },
@@ -124,6 +128,14 @@
     {
       "name": "OMC_BRIDGE_SCRIPT",
       "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL_STREAM",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CHANNEL_TYPING_INTERVAL_S",
+      "class": "internal"
     },
     {
       "name": "OMC_CLI_SKIP_PARSE",
@@ -339,6 +351,14 @@
     },
     {
       "name": "OMC_GRAPH_WAITS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
       "class": "public"
     },
     {
@@ -826,6 +846,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_REPLY_STOP",
+      "class": "public"
+    },
+    {
       "name": "OMC_REPORT_METRIC",
       "class": "public"
     },
@@ -884,6 +908,10 @@
     {
       "name": "OMC_SESSION_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
     },
     {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",

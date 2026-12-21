@@ -97,6 +97,14 @@ export OMC_SKIP_HOOKS="keyword-detector,notepad"
 
 Separate hook names with commas to skip only those hooks.
 
+## Record commands (opt-in, OMC_OFF_RECORD=1)
+
+With `OMC_OFF_RECORD=1` (default off), a prompt whose first line is one of these commands is handled by the hooks:
+
+- `omc: off-record` / `omc: on-record`: an off-record session sends nothing out (notifications, Jev) and writes no `<remember>` entry or wiki capture. The state is kept per session.
+- `omc: no-recall <prompt>`: this prompt gets no learned skills, and the hook adds a note saying so. Project memory, the wiki index, auto-memory and CLAUDE.md still load for it. The rest of the prompt is handled as usual.
+- `omc: help`: blocks the prompt with the list of these forms and the session's state. The host keeps the prompt in its transcript.
+
 ## Five-hour limit guard (opt-in, not part of the plugin hook set)
 
 `tools/five-hour-guard/` holds a guard process and a `PreToolUse` hook for people who run many sessions on one Claude subscription. It works only with a Claude subscription (OAuth login) and only while something keeps OMC's usage cache fresh: the OMC status line with rate limits shown (`elements.rateLimits` is not `false`) or a running `omc wait`; without that the guard holds nothing and says so in its log. The guard reads the five-hour usage that OMC already caches (`.usage-cache-anthropic.json` under `plugins/oh-my-claudecode/` in the Claude Code configuration directory). At a threshold (97 % by default) it writes a pause file, and the hook makes every tool call of every session that loads it wait until the window resets plus a margin. Nothing is denied and no signal is sent, so sessions stay alive and keep their id. A dead guard releases the sessions after a heartbeat deadline, and a missing, unreadable or expired pause file means "not paused" (fail-open).
@@ -211,8 +219,19 @@ Fires when a permission request arises during Bash tool execution.
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `permission-handler.mjs` | `Bash` | Handles Bash command permissions | 5s |
+| `session-events.mjs deck` | `*` | Records the pending permission for the Stream Deck control while `deck.enabled` is true | 5s |
 
-Only processes permission requests for the Bash tool.
+`permission-handler.mjs` only processes permission requests for the Bash tool. `session-events.mjs deck` records the request of every tool and does nothing while `deck.enabled` is off (default). See [docs/STREAMDECK.md](STREAMDECK.md).
+
+### Notification
+
+Fires when Claude Code sends a notification.
+
+| Script | Matcher | Role | Timeout |
+|--------|---------|------|---------|
+| `session-events.mjs deck` | `idle_prompt` | Records the idle prompt for the Stream Deck control while `deck.enabled` is true | 5s |
+
+The host sends an idle notification with a delay, so the idle entry can appear after the prompt it describes.
 
 ### PostToolUse
 
@@ -1037,6 +1056,25 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 | `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
 | `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
 
+## Grep context hook (`post-tool-grep-context.mjs`)
+
+A PostToolUse hook on Bash and Grep results. For each search hit it adds the function, method or class that holds the line as extra context. The tool output itself is not changed. A grep line without a line number adds nothing.
+
+- Switch: `OMC_GREP_CONTEXT=1` turns the hook on. Default off: without it no child process is started for these calls.
+- `OMC_GREP_GRAPH=1` adds the callers and callees of those symbols from the CodeGraph index, under the context switch. Default off. The graph is dropped for a file newer than the `.codegraph` index, and when the index or the `codegraph` CLI is missing.
+- Repeat rule: the same search within 10 minutes of an annotated one adds nothing, so a model that repeats it gets the raw result.
+- Requirements: the built `dist/` (`npm run build`) and `@ast-grep/napi`. Without them the hook adds nothing.
+- Budget: the annotation has 2500 ms of the hook's 5 s limit.
+- State: `last.json` and one file per session, in `omc-grep-context-<uid>` under the OS temp directory. The directory is private to the user (mode 0700); files older than a day are removed.
+- `omc doctor grep-context` reports the two switches, whether CodeGraph runs, the index age and the status of the last search.
+
+## Channel stream hook (`channel-stream-hook.mjs`)
+
+Registered under `Interrupt` and `StopFailure` in `hooks/hooks.json`. It records the interrupt row or the error row of the channel stream, which the reply daemon reads to remove or keep the progress draft. It writes nothing to stdout.
+
+- Switch: `OMC_CHANNEL_STREAM`, empty by default. It names the parts of the stream to turn on, separated by commas: `progress`, `blocks`, `typing`.
+- Default off: `scripts/run.cjs` exits before it starts the script when the variable is unset or empty. Each event then starts only the runner's node process, with no child, no input read and no state written. With the switch set, the script runs as a child of the runner (two node processes per event on Linux, three on Windows).
+
 ## Magic Keywords
 
 Magic keywords automatically activate OMC skills or execution modes when specific words or patterns are detected in the user's natural language prompt. No slash command is needed — include a keyword in your prompt and the feature activates automatically.
@@ -1214,7 +1252,7 @@ Five opt-in additions around the Jev hooks; each is off unless its variable is s
 | `OMC_JEV_LOOP_WARNING_STATE_DAYS` | `2` | Age in days after which a state file in `OMC_JEV_LOOP_WARNING_STATE_DIR` is swept (every 100th call; the session state files are not swept). |
 | `OMC_JEV_LOOP_WARNING_MCP_SUFFIXES` | `__state_list_active,__state_get_status,__state_read` | Comma-separated name suffixes of MCP tools treated as status polling. |
 | `OMC_JEV_LOOP_WARNING_STATE_DIR` | (unset) | Directory for the state files, named by the digest of the context, instead of the session state path; the warnings journal `tool-loop-warnings.jsonl` sits in its parent (with the variable unset, in `~/.omc/state`). Unset, each context's state is `<state root>/state/sessions/<session>/tool-loop-<main or agent id>.json`, resolved by the canonical session path helper like the other session files, and stays in the session directory (it is not swept); a session id the helper does not accept has no state (the hook passes and writes an error row). |
-| `OMC_JEV_STOP_FAILURE` | (unset) | Set to `1` to make `scripts/stop-failure-record.mjs` record the error code and class of a session's last API failure (an `error.json` in the session's state directory, `<state root>/state/sessions/<session>/error.json` from the canonical session path helper, and a line in `errors.jsonl`). `StopFailure` is registered in `hooks/hooks.json`, where it runs `accounts-notice.mjs` (see the accounts-notice section). The script `stop-failure-record.mjs` is **not registered** by default: register it yourself under `StopFailure` only if you want this record; it then runs next to the plugin's `StopFailure` hook. |
+| `OMC_JEV_STOP_FAILURE` | (unset) | Set to `1` to make `scripts/stop-failure-record.mjs` record the error code and class of a session's last API failure (an `error.json` in the session's state directory, `<state root>/state/sessions/<session>/error.json` from the canonical session path helper, and a line in `errors.jsonl`). `StopFailure` is registered in `hooks/hooks.json`, where it runs `accounts-notice.mjs` (see the accounts-notice section) and `channel-stream-hook.mjs` (see the channel stream section). The script `stop-failure-record.mjs` is **not registered** by default: register it yourself under `StopFailure` only if you want this record; it then runs next to the plugin's `StopFailure` hook. |
 | `OMC_JEV_STOP_FAILURE_DIR` | (unset) | Directory for both records, the files `<session>.error.json` and `errors.jsonl`, instead of the session state path and the Jev log directory. |
 | `OMC_JEV_STOP_FAILURE_MAX_B` | `1048576` | Size at which `errors.jsonl` is rotated to `errors.jsonl.1`. |
 | `OMC_JEV_BREAKER_TIMEOUT_LOW` | (unset) | Set to `1` (with `OMC_JEV_BREAKER=1`) to count requests without a response by the priority of their point: three within a minute of medium- or high-priority points hold back every point as before, three within a minute of any points hold back only the low-priority points (the breaker file then carries `scope: "low"`), every opening of the breaker is logged as a file in `<breaker dir>/openings/`, and the one-time outage notice is shown for a no-response outage only when it holds back every point and lasts more than 10 minutes (an outage of low-priority points only never shows it). |

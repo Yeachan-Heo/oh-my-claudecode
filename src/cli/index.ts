@@ -55,6 +55,7 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
+import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
@@ -88,6 +89,7 @@ import {
   sessionPruneCommand,
   sessionRestoreCommand,
 } from './commands/session-archive.js';
+import { annotateRenderCommand } from './commands/annotate.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { teamCommand } from './commands/team.js';
@@ -285,6 +287,7 @@ program
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
   });
+
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -1355,6 +1358,31 @@ teleportCmd
     if (exitCode !== 0) process.exit(exitCode);
   });
 
+/**
+ * Annotate command - Turn notes on a file or on the last reply into feedback text
+ */
+const annotateCmd = program
+  .command('annotate')
+  .description('Turn notes on a file or on your last reply into feedback text (requires OMC_ANNOTATE=1)');
+
+annotateCmd
+  .command('render [parts...]')
+  .description('Print feedback for <file> <notes-file>, or for --last-reply <notes-file>')
+  .option('--last-reply', 'Annotate the last assistant reply of --session instead of a file')
+  .option('--session <id>', 'Session whose last assistant reply is annotated (with --last-reply)')
+  .option('--include-source', 'Include the annotated file text as a Source section')
+  .option('--context <file>', 'Include a file as generated context, marked as not instructions')
+  .action(async (parts: string[], options) => {
+    const code = await annotateRenderCommand({
+      parts,
+      lastReply: options.lastReply,
+      session: options.session,
+      includeSource: options.includeSource,
+      context: options.context,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
 
 /**
  * Session command - Search prior local session history
@@ -1956,6 +1984,19 @@ Examples:
     process.exit(exitCode);
   });
 
+doctorCmd
+  .command('grep-context')
+  .description('Show the state of the grep context hook: switches, ast-grep, CodeGraph binary and index, last search status')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor grep-context                     Show the state of the grep context hook
+  $ omc doctor grep-context --json              Output the state as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
 // Jev judgment points: the state of this machine, read from files only (no request is sent).
 const jevCmd = program
   .command('jev')
@@ -2382,6 +2423,20 @@ program
   .action(async (subcommand: string | undefined, args: string[] | undefined) => {
     const { sessionCoordinatorCommand } = await import('./commands/session-coordinator.js');
     process.exitCode = await sessionCoordinatorCommand(subcommand, args ?? []);
+  });
+
+/**
+ * Stream Deck control of interactive cmux sessions: status | reply (see docs/STREAMDECK.md)
+ */
+program
+  .command('deck [subcommand] [args...]')
+  .description('Stream Deck control: status | reply (see docs/STREAMDECK.md)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
+    const { deckCommand } = await import('./commands/deck.js');
+    process.exitCode = await deckCommand(subcommand, args ?? []);
   });
 
 /**
