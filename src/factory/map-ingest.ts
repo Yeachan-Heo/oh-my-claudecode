@@ -116,6 +116,16 @@ const TRACKED_GH_SCRIPT = [
   "  fs.writeFileSync(tmp, JSON.stringify({ pid, start, token }));",
   "  fs.renameSync(tmp, pidFile);",
   "}",
+  "function markChildExited() {",
+  "  try {",
+  "    const current = JSON.parse(fs.readFileSync(pidFile, 'utf8'));",
+  "    if (current && typeof current === 'object') {",
+  "      const tmp = pidFile + '.done.tmp';",
+  "      fs.writeFileSync(tmp, JSON.stringify({ ...current, cleanupPending: false }));",
+  "      fs.renameSync(tmp, pidFile);",
+  "    }",
+  "  } catch {}",
+  "}",
   "let child = null;",
   "let timedOut = false;",
   "let publishFailed = false;",
@@ -153,7 +163,7 @@ const TRACKED_GH_SCRIPT = [
   "  child.stdout.on('data', (chunk) => process.stdout.write(chunk));",
   "  child.stderr.on('data', (chunk) => process.stderr.write(chunk));",
   "  child.on('error', (err) => { fail(err); });",
-  "  child.on('close', (code) => { if (timer !== null) clearTimeout(timer); process.exitCode = (publishFailed || timedOut) ? 1 : (typeof code === 'number' ? code : 1); });",
+  "  child.on('close', (code) => { if (timer !== null) clearTimeout(timer); if (!publishFailed && !timedOut) markChildExited(); process.exitCode = (publishFailed || timedOut) ? 1 : (typeof code === 'number' ? code : 1); });",
   "}",
 ].join('\n');
 
@@ -232,7 +242,8 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
   try {
     const raw = readFileSync(pidFile, 'utf8');
     try {
-      const parsed = JSON.parse(raw) as { pid?: unknown; start?: unknown; token?: unknown } | null;
+      const parsed = JSON.parse(raw) as { pid?: unknown; start?: unknown; token?: unknown; cleanupPending?: unknown } | null;
+      if (parsed && typeof parsed === 'object' && parsed.cleanupPending === false) return true;
       if (parsed && typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
         pid = parsed.pid;
         if (typeof parsed.start === 'string' && parsed.start.length > 0) start = parsed.start;

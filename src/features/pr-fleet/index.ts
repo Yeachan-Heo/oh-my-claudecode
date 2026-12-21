@@ -59,7 +59,7 @@ function configuredGhHosts(env: NodeJS.ProcessEnv): string[] {
   }
   const hosts: string[] = [];
   for (const line of raw.split(/\r?\n/)) {
-    const match = /^([^\s:#][^:]*):\s*(?:#.*)?$/.exec(line);
+    const match = /^([^\s#].*?):\s*(?:#.*)?$/.exec(line);
     if (match) hosts.push(match[1]!.trim().replace(/^['"]|['"]$/g, '').toLowerCase());
   }
   return hosts;

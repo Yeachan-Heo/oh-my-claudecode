@@ -532,6 +532,42 @@ describe('tracked gh cleanup', () => {
     }
   });
 
+  it.skipIf(process.platform !== 'linux')('records completion when a published Windows child exits nonzero normally', () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-win-normal-fail-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 3\n');
+    chmodSync(join(bin, 'gh'), 0o755);
+    const pidFile = join(root, 'gh.pid');
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    const readdirMock = fsModule.readdirSync as unknown as ReturnType<typeof vi.fn>;
+    const actualReaddir = readdirMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    readdirMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === '/proc') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return actualReaddir(...args);
+    });
+    try {
+      const result = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(result.status).toBe(3);
+      expect(result.stderr).toBe('');
+      const sidecar = JSON.parse(readFileSync(pidFile, 'utf8')) as { cleanupPending?: boolean };
+      expect(sidecar.cleanupPending).toBe(false);
+    } finally {
+      readdirMock.mockImplementation(actualReaddir);
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')('enforces the Windows child deadline while the identity probe blocks', async () => {
     const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     const root = mkdtempSync(join(tmpdir(), 'gh-win-identity-deadline-'));
