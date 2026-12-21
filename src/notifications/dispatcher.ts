@@ -119,6 +119,15 @@ function getTelegramProxyUrl(): URL | undefined {
   }
 }
 
+/** Decodes a proxy URL credential; a bare '%' that is not an escape is kept as typed. */
+function decodeProxyCredential(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function createTelegramProxyConnection(
   proxyUrl: URL,
   timeoutMs: number = SEND_TIMEOUT_MS,
@@ -127,12 +136,17 @@ function createTelegramProxyConnection(
     _options: unknown,
     callback: (err: Error | null, socket?: Socket) => void,
   ) => {
-    const proxyHost = proxyUrl.hostname;
+    // URL.hostname keeps the brackets of an IPv6 literal; the socket needs them without.
+    const proxyHost = proxyUrl.hostname.replace(/^\[(.*)\]$/, "$1");
     const proxyPort = Number(
       proxyUrl.port || (proxyUrl.protocol === "https:" ? 443 : 80),
     );
     const connectSocket = proxyUrl.protocol === "https:"
-      ? tlsConnect({ host: proxyHost, port: proxyPort, servername: proxyHost })
+      ? tlsConnect({
+        host: proxyHost,
+        port: proxyPort,
+        servername: proxyHost.includes(":") ? undefined : proxyHost,
+      })
       : netConnect({ host: proxyHost, port: proxyPort });
 
     let tlsSocket: Socket | undefined;
@@ -153,7 +167,7 @@ function createTelegramProxyConnection(
     connectSocket.once(proxyUrl.protocol === "https:" ? "secureConnect" : "connect", () => {
       const auth = proxyUrl.username || proxyUrl.password
         ? `Proxy-Authorization: Basic ${Buffer.from(
-            `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`,
+            `${decodeProxyCredential(proxyUrl.username)}:${decodeProxyCredential(proxyUrl.password)}`,
           ).toString("base64")}\r\n`
         : "";
       connectSocket.write(

@@ -666,6 +666,42 @@ describe("sendTelegram", () => {
     expect(stalledSocket.destroy).toHaveBeenCalledOnce();
   });
 
+  it("keeps proxy credentials literal when they contain a bare percent sign", async () => {
+    vi.stubEnv("HTTPS_PROXY", "http://user:p%ss@proxy.example:8080");
+    const { connect } = await import("net");
+    const EventEmitter = require("events");
+    const proxySocket = new EventEmitter();
+    proxySocket.write = vi.fn(() => {
+      setImmediate(() => proxySocket.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\n")));
+    });
+    proxySocket.destroy = vi.fn();
+    vi.mocked(connect).mockImplementationOnce(() => {
+      setImmediate(() => proxySocket.emit("connect"));
+      return proxySocket as ReturnType<typeof connect>;
+    });
+
+    const result = await sendTelegram({
+      enabled: true, botToken: "123456:ABCdef", chatId: "999",
+    }, basePayload);
+
+    expect(result.success).toBe(true);
+    expect(proxySocket.write).toHaveBeenCalledWith(
+      expect.stringContaining(`Proxy-Authorization: Basic ${Buffer.from("user:p%ss").toString("base64")}`),
+    );
+  });
+
+  it("passes an IPv6 proxy host to net.connect without brackets", async () => {
+    vi.stubEnv("HTTPS_PROXY", "http://[::1]:8080");
+    const { connect } = await import("net");
+    const result = await sendTelegram({
+      enabled: true, botToken: "123456:ABCdef", chatId: "999",
+    }, basePayload);
+
+    expect(result.success).toBe(true);
+    const options = vi.mocked(connect).mock.calls.at(-1)![0] as unknown as Record<string, unknown>;
+    expect(options).toMatchObject({ host: "::1", port: 8080 });
+  });
+
   it("handles response parse failure gracefully", async () => {
     const { request } = await import("https");
     const EventEmitter = require("events");
