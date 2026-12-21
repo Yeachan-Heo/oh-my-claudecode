@@ -136,8 +136,11 @@ export async function resolveOmcStateRoot(directory) {
   if (pluginRoot) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
-      const { getOmcRoot } = await import(pathToFileURL(distPath).href);
-      return getOmcRoot(directory);
+      const { getGitTopLevel, getOmcRoot, getWorktreeRoot } = await import(pathToFileURL(distPath).href);
+      const anchor = process.env.OMC_STATE_DIR
+        ? getGitTopLevel(directory) ?? directory
+        : getWorktreeRoot(directory) ?? directory;
+      return getOmcRoot(anchor);
     }
   }
 

@@ -71,6 +71,38 @@ describe('state-root resolver git probe', () => {
     expect(resolved).toBe(join(homedir(), '.omc'));
   });
 
+  it('normalizes a packaged hook subdirectory to the same git-root anchor as the CLI', async () => {
+    const repo = freshGitRepo();
+    const subdir = join(repo, 'docs');
+    mkdirSync(subdir, { recursive: true });
+    const pluginRoot = mkdtempSync(join(longTmp, 'omc-plugin-root-'));
+    fixtures.push(pluginRoot);
+    mkdirSync(join(pluginRoot, 'dist', 'lib'), { recursive: true });
+    writeFileSync(
+      join(pluginRoot, 'dist', 'lib', 'worktree-paths.js'),
+      [
+        `export function getGitTopLevel(cwd) { return ${JSON.stringify(repo)}; }`,
+        `export function getWorktreeRoot(cwd) { return ${JSON.stringify(repo)}; }`,
+        'export function getOmcRoot(root) { return `${root}/.omc`; }',
+        '',
+      ].join('\n'),
+    );
+    const savedPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+    delete process.env.OMC_STATE_DIR;
+    try {
+      const { resolveOmcStateRoot } = await import('../../scripts/lib/state-root.mjs');
+      const resolved = await (resolveOmcStateRoot as (d: string) => Promise<string>)(subdir);
+      expect(resolved).toBe(join(repo, '.omc'));
+    } finally {
+      if (savedPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = savedPluginRoot;
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+
   it('keeps both mirrors behaviorally identical on a git repo', async () => {
     const script = await import('../../scripts/lib/state-root.mjs');
     const mirror = await import('../../scripts/lib/state-root.mjs');
