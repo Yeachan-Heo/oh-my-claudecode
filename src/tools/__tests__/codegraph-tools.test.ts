@@ -928,7 +928,31 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     }
   }, 30_000);
 
-  it('falls back when the asynchronous Windows taskkill exits nonzero without killing the child', async () => {
+  it('hardens Windows executable lookup before spawning the CLI', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const envFile = join(dir, 'hardened-env.txt');
+    const saved = process.env.NoDefaultCurrentDirectoryInExePath;
+    delete process.env.NoDefaultCurrentDirectoryInExePath;
+    const file = join(dir, 'hardened-cli');
+    writeFileSync(
+      file,
+      `#!${process.execPath}\nrequire('fs').writeFileSync(${JSON.stringify(envFile)}, String(process.env.NoDefaultCurrentDirectoryInExePath));\nprocess.stdout.write('ok');\n`,
+    );
+    chmodSync(file, 0o755);
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      const result = await runCodegraphCli(file, [], dir);
+      expect(result.code).toBe(0);
+      expect(readFileSync(envFile, 'utf8')).toBe('1');
+      expect(process.env.NoDefaultCurrentDirectoryInExePath).toBe('1');
+    } finally {
+      Object.defineProperty(process, 'platform', platform!);
+      if (saved === undefined) delete process.env.NoDefaultCurrentDirectoryInExePath;
+      else process.env.NoDefaultCurrentDirectoryInExePath = saved;
+    }
+  });
+
+  it('falls back when Windows taskkill exits nonzero without killing the child', async () => {
     const binDir = join(dir, 'taskkill-exit1');
     mkdirSync(binDir);
     const taskkill = join(binDir, 'taskkill');

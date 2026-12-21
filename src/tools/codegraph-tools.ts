@@ -9,6 +9,7 @@ import { statSync } from 'fs';
 import { isAbsolute, resolve } from 'path';
 import { z } from 'zod';
 import { getGitTopLevel, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 const CODEGRAPH_TIMEOUT_MS = 60_000;
@@ -203,6 +204,8 @@ export function runCodegraphCli(
   cwd: string,
   timeoutMs = CODEGRAPH_TIMEOUT_MS,
 ): Promise<CodegraphRun> {
+  // Bare `codegraph` (and taskkill) lookups on Windows must not search the project directory first.
+  hardenWindowsExeSearch();
   return new Promise((resolve, reject) => {
     let settled = false;
     const stdoutChunks: Buffer[] = [];
