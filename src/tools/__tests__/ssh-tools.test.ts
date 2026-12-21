@@ -174,6 +174,38 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     expect(Date.now() - started).toBeLessThan(4000);
   });
 
+  it('reports a timeout when ssh catches SIGTERM and exits with a numeric status', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh("trap 'exit 255' TERM\nprintf 'partial\\n'\nwhile :; do sleep 1; done");
+    const result = await sshExec.handler({ host: 'prod', command: 'slow', timeout: 1 });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('timed out');
+    expect(result.content[0].text).toContain('partial');
+    expect(result.content[0].text).not.toContain('exit code: 255');
+  });
+
+  it('returns a structured isError when ssh cannot be launched (ENOENT)', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    const emptyBin = join(root, 'empty-bin');
+    mkdirSync(emptyBin);
+    process.env.PATH = emptyBin;
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ssh could not run for "prod"');
+    expect(result.content[0].text).toContain('ENOENT');
+  });
+
+  it('returns a structured isError when ssh cannot be executed (EACCES)', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    writeFileSync(join(bin, 'ssh'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(bin, 'ssh'), 0o644);
+    process.env.PATH = bin;
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ssh could not run for "prod"');
+    expect(result.content[0].text).toContain('EACCES');
+  });
+
   it('returns the remote exit code as a normal result, with the exit code line', async () => {
     installFakeSsh('echo boom; exit 3');
     const result = await sshExec.handler({ host: 'prod', command: 'false' });

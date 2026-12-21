@@ -168,10 +168,11 @@ function runSsh(executable: string, args: string[], timeoutMs: number): Promise<
         const code = (error as NodeJS.ErrnoException).code;
         if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
           resolve({ stdout, stderr, timedOut: false, outputCut: true });
+        } else if (error.killed) {
+          // A timed-out ssh can exit with a numeric status after its own signal handling; the kill still means timeout.
+          resolve({ stdout, stderr, timedOut: true, outputCut: false });
         } else if (typeof code === 'number') {
           resolve({ exitCode: code, stdout, stderr, timedOut: false, outputCut: false });
-        } else if (typeof code !== 'string' && error.killed) {
-          resolve({ stdout, stderr, timedOut: true, outputCut: false });
         } else {
           resolve({ stdout, stderr, timedOut: false, outputCut: false, failure: error.message });
         }
