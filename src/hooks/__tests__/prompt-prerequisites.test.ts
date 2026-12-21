@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   buildPromptPrerequisiteDenyReason,
   buildPromptPrerequisiteReminder,
@@ -160,19 +160,53 @@ describe('prompt prerequisite parser', () => {
     ]);
   });
 
-  it('does not treat a bare slash command as a file path', () => {
-    expect(extractFilePaths('Use /ralph and /verify skills')).toEqual([]);
-    expect(extractFilePaths('Open /repo/src/a.ts and /ralph')).toEqual(['/repo/src/a.ts']);
-  });
 
   it('drops trailing sentence punctuation from file paths', () => {
     expect(extractFilePaths('Read ./docs/plan.md.')).toEqual(['./docs/plan.md']);
     expect(extractFilePaths('Read src/hooks/bridge.ts.')).toEqual(['src/hooks/bridge.ts']);
   });
 
-  it('drops an extensionless single-segment absolute name but keeps the ./ form', () => {
-    expect(extractFilePaths('Run /Makefile first')).toEqual([]);
-    expect(extractFilePaths('Run ./Makefile first')).toEqual(['./Makefile']);
+  describe('OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS', () => {
+    const SWITCH = 'OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS';
+    let saved: string | undefined;
+
+    beforeEach(() => {
+      saved = process.env[SWITCH];
+      delete process.env[SWITCH];
+    });
+
+    afterEach(() => {
+      if (saved === undefined) {
+        delete process.env[SWITCH];
+      } else {
+        process.env[SWITCH] = saved;
+      }
+    });
+
+    it('unset: a single-segment absolute name is a required path, as before', () => {
+      expect(extractFilePaths('Use /ralph and /verify skills')).toEqual(['/ralph', '/verify']);
+      expect(extractFilePaths('Run /Makefile first')).toEqual(['/Makefile']);
+      expect(extractFilePaths('Open /repo/src/a.ts and /ralph')).toEqual(['/repo/src/a.ts', '/ralph']);
+    });
+
+    it('set to 1: a single-segment absolute name without extension is a slash command, not a path', () => {
+      process.env[SWITCH] = '1';
+      expect(extractFilePaths('Use /ralph and /verify skills')).toEqual([]);
+      expect(extractFilePaths('Run /Makefile first')).toEqual([]);
+      expect(extractFilePaths('Open /repo/src/a.ts and /ralph')).toEqual(['/repo/src/a.ts']);
+    });
+
+    it('set to 1: a multi-segment or extensioned absolute path and the ./ form stay paths', () => {
+      process.env[SWITCH] = '1';
+      expect(extractFilePaths('Run ./Makefile first')).toEqual(['./Makefile']);
+      expect(extractFilePaths('Open /repo/src/a.ts first')).toEqual(['/repo/src/a.ts']);
+      expect(extractFilePaths('Open /etc/hosts.d/x first')).toEqual(['/etc/hosts.d/x']);
+    });
+
+    it('any value other than 1 keeps the default', () => {
+      process.env[SWITCH] = '0';
+      expect(extractFilePaths('Run /Makefile first')).toEqual(['/Makefile']);
+    });
   });
 
   it('builds reminder and deny text', () => {
