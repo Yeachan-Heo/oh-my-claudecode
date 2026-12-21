@@ -64,7 +64,7 @@ function deps(overrides: Partial<NotifySendDeps> = {}): NotifySendDeps {
   };
 }
 
-const ENV_KEYS = ["OMC_NOTIFY_SEND", "OMC_TELEGRAM", "OMC_SLACK"] as const;
+const ENV_KEYS = ["OMC_NOTIFY_SEND", "OMC_NOTIFY_SEND_FILE_IN_PROJECT", "OMC_TELEGRAM", "OMC_SLACK"] as const;
 let saved: Record<string, string | undefined>;
 
 beforeEach(() => {
@@ -72,6 +72,7 @@ beforeEach(() => {
   process.env.OMC_NOTIFY_SEND = "1";
   process.env.OMC_TELEGRAM = "1";
   delete process.env.OMC_SLACK;
+  delete process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT;
   telegram.requests.length = 0;
   telegram.status = 200;
   telegram.responseBody = JSON.stringify({ ok: true, result: { message_id: 7 } });
@@ -160,6 +161,33 @@ describe("runNotifySend", () => {
 
     expect(outcome.code).toBe(0);
     expect(sentText()).toBe("from file");
+  });
+
+  it("reads a --file outside the project as given when OMC_NOTIFY_SEND_FILE_IN_PROJECT is off", async () => {
+    const checkFile = vi.fn((path: string) => {
+      throw new Error(`File refused: ${path} is outside the project`);
+    });
+    const outcome = await runNotifySend(
+      { to: "telegram", file: "/tmp/notes.txt" },
+      deps({ checkFile, readFile: (path) => (path === "/tmp/notes.txt" ? "from tmp\n" : "") }),
+    );
+
+    expect(outcome.code).toBe(0);
+    expect(checkFile).not.toHaveBeenCalled();
+    expect(sentText()).toBe("from tmp");
+  });
+
+  it("reads the path that the file check returns when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1", async () => {
+    process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT = "1";
+    const checkFile = vi.fn((path: string) => `/project/${path}`);
+    const outcome = await runNotifySend(
+      { to: "telegram", file: "notes.txt" },
+      deps({ checkFile, readFile: (path) => (path === "/project/notes.txt" ? "from project\n" : "") }),
+    );
+
+    expect(outcome.code).toBe(0);
+    expect(checkFile).toHaveBeenCalledWith("notes.txt");
+    expect(sentText()).toBe("from project");
   });
 
   it("prefers the message argument over stdin", async () => {
@@ -258,7 +286,8 @@ describe("runNotifySend", () => {
     }
   });
 
-  it("refuses a --file that the file check rejects, and reads nothing", async () => {
+  it("refuses a --file that the file check rejects, and reads nothing, when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1", async () => {
+    process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT = "1";
     let read = false;
     const outcome = await runNotifySend(
       { to: "telegram", file: "~/.ssh/id_rsa" },
