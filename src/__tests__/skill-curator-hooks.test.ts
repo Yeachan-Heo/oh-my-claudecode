@@ -95,6 +95,14 @@ function runPreTool(toolName: string, filePath: string, extra: Record<string, st
   });
 }
 
+function lockSkill(path: string): void {
+  const savedHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = omcHome;
+  setSkillFlag(path, 'locked', true, Date.now());
+  if (savedHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedHome;
+}
+
 function decisionOf(result: ReturnType<typeof runPreTool>): string | undefined {
   expect(result.status, result.stderr).toBe(0);
   const text = result.stdout.trim();
@@ -145,6 +153,48 @@ describe('skill curator lock guard through a symlink', () => {
 
     expect(decisionOf(result)).toBe('deny');
     expect(result.stdout).toMatch(/omc skill-curator unlock/);
+  });
+});
+
+describe('skill curator lock guard on a copied compatibility entry', () => {
+  it('denies Edit on the file-copy fallback of a locked learned skill', () => {
+    // Without symlink permission the learner copies the skill to ~/.claude/skills/<name>/SKILL.md instead of linking
+    // it. The copy has its own real path, so the lock must match it by the compat path.
+    const learnedDir = join(homeDir, '.claude', 'skills', 'omc-learned');
+    const learned = join(learnedDir, 'copied.md');
+    const body = '---\nid: copied\nname: copied\ndescription: d\ntriggers: [copied]\nsource: extracted\n---\n\n# copied\n';
+    mkdirSync(learnedDir, { recursive: true });
+    writeFileSync(learned, body);
+    const compat = join(homeDir, '.claude', 'skills', 'copied', 'SKILL.md');
+    mkdirSync(dirname(compat), { recursive: true });
+    writeFileSync(compat, body);
+    lockSkill(learned);
+
+    const result = runPreTool('Edit', compat, { OMC_SKILL_CURATOR: '1' });
+
+    expect(decisionOf(result)).toBe('deny');
+    expect(result.stdout).toMatch(/omc skill-curator unlock/);
+  });
+});
+
+describe('skill curator lock guard with unreadable usage state', () => {
+  it('denies edits to learned skills when usage.json does not parse', () => {
+    const corruptHome = join(tmp, 'omc-home-corrupt');
+    const usageFile = join(corruptHome, 'state', 'skill-curator', 'usage.json');
+    mkdirSync(dirname(usageFile), { recursive: true });
+    writeFileSync(usageFile, '{ not json');
+    const learned = join(homeDir, '.claude', 'skills', 'omc-learned', 'corrupt-state.md');
+    mkdirSync(dirname(learned), { recursive: true });
+    writeFileSync(learned, '# learned\n');
+    const free = join(projectDir, 'unrelated.md');
+    writeFileSync(free, '# unrelated\n');
+
+    const denied = runPreTool('Edit', learned, { OMC_SKILL_CURATOR: '1', OMC_HOME: corruptHome });
+    const allowed = runPreTool('Edit', free, { OMC_SKILL_CURATOR: '1', OMC_HOME: corruptHome });
+
+    expect(decisionOf(denied)).toBe('deny');
+    expect(denied.stdout).toMatch(/usage file cannot be read/);
+    expect(decisionOf(allowed)).not.toBe('deny');
   });
 });
 

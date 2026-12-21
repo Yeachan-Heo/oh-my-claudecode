@@ -6,14 +6,18 @@
  *
  * The usage file is read with the global OMC state root that src/utils/paths.ts resolves: OMC_HOME/state when set,
  * $XDG_STATE_HOME/omc (default ~/.local/state/omc) on Linux, ~/.omc/state on macOS and Windows. Keep both in step.
+ * When the file exists but cannot be read or parsed, the lock state is unknown, so writes to learned skills are
+ * denied (fail closed) instead of silently unlocking them.
  */
 
-import { readFileSync, realpathSync } from 'fs';
+import { existsSync, readFileSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { basename, dirname, join, resolve } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { getClaudeConfigDir } from './config-dir.mjs';
 
 const LOCK_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
 const PATH_FIELDS = ['file_path', 'filePath', 'path'];
+const SKILL_FILENAME = 'SKILL.md';
 
 // Real path of a file, following symlinks. A path that does not exist yet keeps its last name under the real path of
 // its directory, so a new file is compared the same way as an existing one.
@@ -26,6 +30,49 @@ function canonicalPath(path) {
   }
 }
 
+function isWithin(dir, path) {
+  const rel = relative(dir, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function claudeSkillsDir() {
+  return join(getClaudeConfigDir(), 'skills');
+}
+
+function omcLearnedDir() {
+  return join(claudeSkillsDir(), 'omc-learned');
+}
+
+// The compat name of a learned source file, mirroring omcLearnedCompatName in src/utils/user-skill-compat.ts. The
+// learner exposes a skill as `<claude>/skills/<name>/SKILL.md`, either a symlink or a file copy.
+function learnedSkillName(path) {
+  const learned = omcLearnedDir();
+  if (dirname(path) === learned && path.endsWith('.md')) return basename(path, '.md');
+  if (basename(path) === SKILL_FILENAME && dirname(dirname(path)) === learned) return basename(dirname(path));
+  return null;
+}
+
+function compatPathOf(skillName) {
+  return join(claudeSkillsDir(), skillName, SKILL_FILENAME);
+}
+
+// A path that belongs to a learned skill: the source under omc-learned, or the compat entry the learner made for it.
+// Used only when the usage file is unreadable, so a failed read cannot be treated as "nothing is locked".
+function isLearnedSkillPath(path) {
+  const learned = omcLearnedDir();
+  const candidates = [path, canonicalPath(path)];
+  for (const candidate of candidates) {
+    if (isWithin(learned, candidate) || isWithin(canonicalPath(learned), candidate)) return true;
+  }
+  for (const candidate of candidates) {
+    if (basename(candidate) !== SKILL_FILENAME || dirname(dirname(candidate)) !== claudeSkillsDir()) continue;
+    const name = basename(dirname(candidate));
+    if (name === 'omc-learned') continue;
+    if (existsSync(join(learned, `${name}.md`)) || existsSync(join(learned, name, SKILL_FILENAME))) return true;
+  }
+  return false;
+}
+
 function globalOmcStateRoot(env) {
   const explicitRoot = env.OMC_HOME?.trim();
   if (explicitRoot) return join(explicitRoot, 'state');
@@ -35,12 +82,21 @@ function globalOmcStateRoot(env) {
 }
 
 function readUsage(env) {
+  const usageFile = join(globalOmcStateRoot(env), 'skill-curator', 'usage.json');
+  let text;
   try {
-    const parsed = JSON.parse(readFileSync(join(globalOmcStateRoot(env), 'skill-curator', 'usage.json'), 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
+    text = readFileSync(usageFile, 'utf8');
+  } catch (error) {
+    // Only a missing file means "no locks". Any other read error leaves the lock state unknown.
+    return { usage: {}, unreadable: error?.code !== 'ENOENT' };
   }
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return { usage: parsed, unreadable: false };
+  } catch {
+    // Handled below: an unparseable file must not read as "no locks".
+  }
+  return { usage: {}, unreadable: true };
 }
 
 /**
@@ -58,8 +114,19 @@ export function skillCuratorLockDeny(toolName, toolInput, cwd, env = process.env
   // The learner exposes a skill through a symlink under ~/.claude/skills, so both the target and each locked key are
   // compared by their real path.
   const real = canonicalPath(target);
-  const usage = readUsage(env);
-  const locked = Object.keys(usage).some((key) => usage[key]?.locked === true && canonicalPath(key) === real);
+  const { usage, unreadable } = readUsage(env);
+  if (unreadable) {
+    if (!isLearnedSkillPath(target)) return null;
+    return `[SKILL CURATOR] The skill curator usage file cannot be read, so the lock state of "${target}" is unknown. Writes to learned skills are denied until the file is repaired; do not edit it.`;
+  }
+  // A compat entry the learner copied (no symlink permission) has its own real path, so it is also matched by the
+  // compat path of every locked source under omc-learned.
+  const locked = Object.keys(usage).some((key) => {
+    if (usage[key]?.locked !== true) return false;
+    if (canonicalPath(key) === real) return true;
+    const name = learnedSkillName(key);
+    return name !== null && canonicalPath(compatPathOf(name)) === real;
+  });
   if (!locked) return null;
   return `[SKILL CURATOR] "${target}" is a locked learned skill. Only the user unlocks it, with "omc skill-curator unlock <name>"; do not edit it.`;
 }

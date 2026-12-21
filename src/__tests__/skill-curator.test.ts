@@ -185,6 +185,25 @@ describe('curation plan and apply (sub-step b)', () => {
     expect(decisions).toEqual({ '/p/.omc/skills/P.md': 'report', '/u/L.md': 'skipped' });
   });
 
+  it('finds learned skills under a configured CLAUDE_CONFIG_DIR', async () => {
+    const claudeDir = join(tmp, 'claude-config');
+    const learned = join(claudeDir, 'skills', 'omc-learned', 'configured.md');
+    mkdirSync(dirname(learned), { recursive: true });
+    writeFileSync(learned, skillBody('configured', 'extracted'));
+    const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    vi.resetModules();
+    try {
+      const scan = await import('../hooks/learner/curator-scan.js');
+
+      expect(scan.scanCuratorSkills(projectRoot, 'user').map((skill) => skill.path)).toContain(learned);
+    } finally {
+      if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+      vi.resetModules();
+    }
+  });
+
   it('archives the file, records its sha256 in the ledger, and marks it archived', () => {
     const archivedSource = writeUserSkill('A', 'extracted', NOW - 90 * DAY);
     const bytes = readFileSync(archivedSource);
