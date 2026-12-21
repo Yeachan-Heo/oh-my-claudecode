@@ -6,7 +6,8 @@
 // with output that is not JSON), bad_shape (accept exits 0 with an answer that has no receipt_id), describe_down (describe
 // exits 1), describe_bad_shape (describe answers guarantees as a string), no_readback (describe declares the guarantees but
 // readback false), rejected and no_change (accept and query answer that decision), crash_rejected and crash_no_change
-// (accept stores that decision and exits 1), slow_query (query answers unknown after 400 ms).
+// (accept stores that decision and exits 1), slow_query (query answers unknown after 400 ms), slow_accept (accept
+// stores and answers accepted after 400 ms).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -53,6 +54,16 @@ if (request.op === 'describe') {
     process.stdout.write('not json\n');
   } else if (mode === 'bad_shape') {
     respond({ decision: 'accepted', projection: {} });
+  } else if (mode === 'slow_accept') {
+    const decision = {
+      decision: decisionFor(mode),
+      receipt_id: `r-${request.effect_id}`,
+      projection: { tag: request.binding.args.tag },
+    };
+    setTimeout(() => {
+      writeFileSync(storedPath, JSON.stringify(decision));
+      respond(decision);
+    }, 400);
   } else {
     const decision = {
       decision: decisionFor(mode),

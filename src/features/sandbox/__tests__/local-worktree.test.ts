@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
 import { lockPathFor, withFileLockSync } from '../../../lib/file-lock.js';
@@ -135,6 +135,28 @@ describe('local_worktree sandbox provider', () => {
     try {
       expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('unsafe_branch_location');
       expect(existsSync(join(outside, 'a.txt'))).toBe(true);
+    } finally {
+      rmSync(join(outside, '..'), { recursive: true, force: true });
+    }
+  });
+
+  it('follows a recorded symlink before removing a worktree', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const outside = join(mkdtempSync(join(tmpdir(), 'omc-sandbox-link-target-')), 'checkout');
+    git(repo, ['worktree', 'add', '--detach', outside, 'HEAD']);
+    const link = join(dirname(branch.location), 'evil');
+    symlinkSync(outside, link);
+    const registryPath = registryPathFor(repo);
+    const registry = JSON.parse(readFileSync(registryPath, 'utf8')) as { branches: Record<string, Record<string, unknown>> };
+    registry.branches.evil = { ...registry.branches[branch.branch_isolation_id], branch_isolation_id: 'evil', location: link };
+    writeFileSync(registryPath, JSON.stringify(registry));
+
+    try {
+      expect(codeOf(() => provider.destroy('evil'))).toBe('unsafe_branch_location');
+      expect(existsSync(join(outside, 'a.txt'))).toBe(true);
+      expect(existsSync(branch.location)).toBe(true);
     } finally {
       rmSync(join(outside, '..'), { recursive: true, force: true });
     }
@@ -279,6 +301,20 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.list().branches).toEqual([]);
   });
 
+  it('bounds git and removes a worktree whose checkout hook stalls', () => {
+    const hooks = join(repo, '.git', 'hooks');
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(join(hooks, 'post-checkout'), '#!/bin/sh\nsleep 5\n', { mode: 0o755 });
+    const provider = createLocalWorktreeProvider(repo, { gitTimeoutMs: 500 });
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    const started = Date.now();
+    expect(codeOf(() => provider.fork(snapshot.snapshot_id))).toBe('git_failed');
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);
+    expect(provider.list().branches).toEqual([]);
+  });
+
   it('refuses a registry file that is not valid JSON or has the wrong shape', () => {
     const provider = createLocalWorktreeProvider(repo);
     provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
@@ -300,6 +336,34 @@ describe('local_worktree sandbox provider', () => {
       expect(codeOf(() => createLocalWorktreeProvider(outside))).toBe('git_failed');
     } finally {
       rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps submodule registries apart and refuses a snapshot that cannot hold submodule contents', () => {
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-submodules-')));
+    try {
+      const subA = join(workspace, 'sub-a');
+      const subB = join(workspace, 'sub-b');
+      initRepo(subA);
+      initRepo(subB);
+      const superRepo = join(workspace, 'super');
+      initRepo(superRepo);
+      git(superRepo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', subA, 'a']);
+      git(superRepo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', subB, 'b']);
+      git(superRepo, ['commit', '-q', '-m', 'submodules']);
+
+      expect(registryPathFor(join(superRepo, 'a'))).not.toBe(registryPathFor(join(superRepo, 'b')));
+      expect(codeOf(() => createLocalWorktreeProvider(superRepo).snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe(
+        'fidelity_unavailable',
+      );
+
+      const providerA = createLocalWorktreeProvider(join(superRepo, 'a'));
+      const providerB = createLocalWorktreeProvider(join(superRepo, 'b'));
+      const snapshotA = providerA.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      expect(providerB.list().snapshots).toEqual([]);
+      expect(providerA.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshotA.snapshot_id]);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
     }
   });
 

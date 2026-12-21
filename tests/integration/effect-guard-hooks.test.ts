@@ -125,6 +125,9 @@ describe('effect acceptance guard through the production hook entry', () => {
     for (const call of [
       { tool_name: 'Write', tool_input: { file_path: join(ws, '.omc', 'effect-accept.json'), content: '[]' } },
       BASH('echo [] > .omc/effect-accept.json'),
+      BASH('mv .omc .omc.bak'),
+      BASH('rm -rf .omc'),
+      BASH("python3 -c \"import shutil; shutil.rmtree('.omc')\""),
     ]) {
       const run = runHook(call);
       expect(run.status, run.detail).toBe(0);

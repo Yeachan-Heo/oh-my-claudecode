@@ -91,7 +91,16 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
   // effect must still be sent or queried.
   if (isTerminalState(record.state)) return outcomeOf(record, true);
   if (!locator.providerCommand) return providerNotConfigured();
-  if (record.state === 'intent' && claimIntent(locator)) return sendAccept(locator);
+  if (record.state === 'intent') {
+    // An intent was never sent, so the current rules must qualify the provider before this caller claims it and sends
+    // the one accept. A crash may have happened before the first send, long before the current policy existed.
+    const guarantee = requiredGuarantee(options.rules, input.effect_kind);
+    if (guarantee) {
+      const refusal = await qualifyProvider(locator, guarantee);
+      if (refusal) return refusal;
+    }
+    if (claimIntent(locator)) return sendAccept(locator);
+  }
   return queryProvider(locator);
 }
 
@@ -183,7 +192,7 @@ async function sendAccept(locator: Locator): Promise<EffectCommitOutcome> {
   );
   const decision = call.ok ? readProviderDecision(call.value) : undefined;
   if (decision) return settleWith(locator, decision, false);
-  return unconfirmed(locator);
+  return unconfirmed(locator, true);
 }
 
 async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
@@ -194,14 +203,19 @@ async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
   );
   const known = call.ok ? readProviderDecision(call.value) : undefined;
   if (known) return settleWith(locator, known, true);
-  return unconfirmed(locator);
+  return unconfirmed(locator, false);
 }
 
 /**
  * The provider did not confirm the effect: a dispatched record becomes outcome_unknown. A record that is already
- * outcome_unknown keeps that state, and a record that a racing caller settled keeps its decision.
+ * outcome_unknown keeps that state, and a record that a racing caller settled keeps its decision. Only the sender may
+ * turn its live dispatch into outcome_unknown; a racing query lets the sender finish, or waits for the lease to expire.
  */
-function unconfirmed(locator: Locator): EffectCommitOutcome {
+function unconfirmed(locator: Locator, ownsDispatch: boolean): EffectCommitOutcome {
+  if (!ownsDispatch) {
+    const current = readEffectRecord(locator.stateDir, locator.scope, locator.key);
+    if (current?.state === 'dispatched' && !dispatchLeaseExpired(current, locator.timeoutMs)) return unknownOutcome(locator.key);
+  }
   let record: EffectRecord;
   try {
     record = transitionEffect({
@@ -220,6 +234,12 @@ function unconfirmed(locator: Locator): EffectCommitOutcome {
   }
   if (isTerminalState(record.state)) return outcomeOf(record, true);
   return unknownOutcome(locator.key);
+}
+
+/** A dispatch older than twice the provider timeout no longer has a live sender, so a query may settle it as unknown. */
+function dispatchLeaseExpired(record: EffectRecord, timeoutMs: number): boolean {
+  const dispatchedAt = Date.parse(record.updated_at);
+  return !Number.isFinite(dispatchedAt) || Date.now() - dispatchedAt >= timeoutMs * 2;
 }
 
 function settleWith(

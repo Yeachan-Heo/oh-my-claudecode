@@ -330,6 +330,37 @@ describe('effect_commit', () => {
     expect(readEffectRecord(c.stateDir, 'release', 'e13')?.state).toBe('accepted');
   });
 
+  it('requalifies an intent record before claiming it', async () => {
+    const c = freshCase();
+    setMode(c, 'unqualified');
+    const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' }];
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    expect(beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e26', bindingSha256 }).status).toBe('created');
+
+    expect(await effectCommit({ ...RELEASE_INPUT, effect_id: 'e26' }, c.options({ rules }))).toMatchObject({
+      ok: false,
+      error: 'provider_not_qualified',
+    });
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 0, query: 0 });
+    expect(readEffectRecord(c.stateDir, 'release', 'e26')?.state).toBe('intent');
+  });
+
+  it('does not turn a live dispatch into outcome_unknown from a racing query', async () => {
+    const c = freshCase();
+    setMode(c, 'slow_accept');
+    const input = { effect_kind: 'release', effect_id: 'e27', args: { tag: 'v1' } };
+
+    const sender = effectCommit(input, c.options());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const racing = await effectCommit(input, c.options());
+    expect(racing).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e27')?.state).toBe('dispatched');
+
+    expect(await sender).toMatchObject({ ok: true, decision: 'accepted' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e27')?.state).toBe('accepted');
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
+  });
+
   it('sends one accept when two calls for the same key run at once', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e14', args: { tag: 'v1' } };
