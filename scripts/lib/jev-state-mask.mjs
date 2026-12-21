@@ -704,7 +704,7 @@ function lexShell(text) {
     for (let q = p - 1; q >= at && text[q] === '\\'; q--) backslashes++;
     return backslashes % 2 === 0;
   };
-  const conditionalBoundary = (at, idx) => {
+  const conditionalBoundary = (at, idx, expansionEnds) => {
     if (idx <= at) return true;
     let p = idx - 1;
     while (p >= at) {
@@ -714,8 +714,9 @@ function lexShell(text) {
       break;
     }
     if (p < at) return true;
-    // a `)` ends an expansion or group that the next character joins, so `$(x)]]` has no closer boundary
-    if (!/[\s;&|(<>]/.test(text[p])) return false;
+    // a `)` that closes an expansion is part of the word the next character joins, so `$(x)]]` has no closer boundary
+    if (expansionEnds && expansionEnds.has(p + 1)) return false;
+    if (!/[\s;&|()<>]/.test(text[p])) return false;
     let backslashes = 0;
     for (let q = p - 1; q >= at && text[q] === '\\'; q--) backslashes++;
     return backslashes % 2 === 0;
@@ -773,6 +774,7 @@ function lexShell(text) {
     if (tooDeep >= 0) return limit;
     let k = at;
     let regexOperand = false;
+    const expansionEnds = new Set();
     while (k < limit) {
       const ch = text[k];
       if (ch === '#' && !regexOperand && isLogicalWordBoundary(at, k)) {
@@ -802,8 +804,8 @@ function lexShell(text) {
         }
         continue;
       }
-      if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, limit, record); continue; }
-      if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, limit, record); continue; }
+      if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, limit, record); expansionEnds.add(k); continue; }
+      if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, limit, record); expansionEnds.add(k); continue; }
       if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, limit, record); continue; }
       if (regexOperand) {
         if (ch === '[') {
@@ -832,7 +834,7 @@ function lexShell(text) {
           continue;
         }
       }
-      if (ch === '=' && conditionalBoundary(at, k)) {
+      if (ch === '=' && conditionalBoundary(at, k, expansionEnds)) {
         const opEnd = regexOperatorEnd(k, limit);
         if (opEnd > 0) {
           let p = opEnd;
@@ -851,7 +853,7 @@ function lexShell(text) {
       }
       if (ch === ']') {
         const closeEnd = conditionalCloseEnd(k, limit);
-        if (closeEnd > 0 && conditionalBoundary(at, k) && conditionalTrailingBoundary(closeEnd, limit)) return closeEnd;
+        if (closeEnd > 0 && conditionalBoundary(at, k, expansionEnds) && conditionalTrailingBoundary(closeEnd, limit)) return closeEnd;
       }
       k++;
     }
@@ -1103,6 +1105,7 @@ function lexShell(text) {
     let q = p;
     let name = '';
     let quote = 0;
+    let quotedName = false;
     let truncated = false;
     // Bash cuts an ANSI-C word at its first NUL, so the bytes after it never reach the name
     const appendSegment = (value) => {
@@ -1176,18 +1179,19 @@ function lexShell(text) {
           q += text[q + 1] === '\r' && text[q + 2] === '\n' ? 3 : 2;
           continue;
         }
-        if (q + 1 < limit) { name += text[q + 1]; q += 2; continue; }
+        if (q + 1 < limit) { quotedName = true; name += text[q + 1]; q += 2; continue; }
         return -1;
       }
-      if (ch === "'") { quote = 1; q++; continue; }
-      if (ch === '"') { quote = 2; q++; continue; }
-      if (ch === '$' && text[q + 1] === "'") { quote = 3; q += 2; continue; }
+      if (ch === "'") { quote = 1; quotedName = true; q++; continue; }
+      if (ch === '"') { quote = 2; quotedName = true; q++; continue; }
+      if (ch === '$' && text[q + 1] === "'") { quote = 3; quotedName = true; q += 2; continue; }
       if (/[\s;&|()<>]/.test(ch)) break;
       name += ch;
       q++;
     }
     if (quote !== 0 || !name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return -1;
-    if (/^(?:if|case|for|while|until|select|time|coproc|function|then|do|else|elif|fi|done|esac)$/.test(name)) return -1;
+    // a quoted name is not a reserved word, so `coproc "case"` names the coprocess case
+    if (!quotedName && /^(?:if|case|for|while|until|select|time|coproc|function|then|do|else|elif|fi|done|esac)$/.test(name)) return -1;
     const r = skipSpace(q);
     if (r >= limit) return -1;
     if (/[{(<!]/.test(text[r]) || text[r] === '[') return q;

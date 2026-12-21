@@ -1281,6 +1281,21 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(`command $(coproc $'${slash}116AME' case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`)).not.toContain(SECRET);
   });
 
+  it('keeps a quoted reserved word as a coprocess name', () => {
+    for (const input of [
+      `command $(coproc "case" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(coproc "case" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+      `command $(coproc 'case' case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('recognizes a conditional grouping before a closer', () => {
+    for (const input of [
+      `curl $([[ ( a == a )]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ ( a == a )]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('reads a continued compound keyword after a coprocess name', () => {
     const slash = String.fromCharCode(92);
     const newline = String.fromCharCode(10);
