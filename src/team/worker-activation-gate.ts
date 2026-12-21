@@ -13,6 +13,7 @@ import {
   type WorkerLaunchAttempt,
 } from './worker-launch-ack.js';
 import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, terminateOwnedProcessTree } from '../platform/process-utils.js';
+import { assertWorkerBinaryAttested, verifyAttestation, type WorkerBinaryAttestation } from './binary-attestation.js';
 export interface RecoveryActivationGate {
   recoveryId: string;
   workerName: string;
@@ -22,6 +23,9 @@ export interface RecoveryActivationGate {
   activatePath: string;
   runPath: string;
   launchAttempt?: WorkerLaunchAttempt;
+  /** The worker type and binary identity attested at preflight; re-verified at the actual provider spawn. */
+  provider?: string;
+  binary_attestation?: WorkerBinaryAttestation;
   providerArgv: string[];
   cwd: string;
   env?: NodeJS.ProcessEnv;
@@ -31,7 +35,7 @@ export interface RecoveryActivationGate {
 
 export type RecoveryActivationGateResult =
   | { outcome: 'ran'; exitCode: number | null; signal: NodeJS.Signals | null }
-  | { outcome: 'activation_timeout' | 'run_timeout' | 'invalid_provider_argv' | 'provider_spawn_failed' | 'provider_cleanup_unverified' | 'superseded' };
+  | { outcome: 'activation_timeout' | 'run_timeout' | 'invalid_provider_argv' | 'provider_spawn_failed' | 'provider_cleanup_unverified' | 'binary_attestation_failed' | 'superseded' };
 
 interface GateRecord {
   recovery_id: string;
@@ -104,6 +108,12 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
   await writeAtomic(`${gate.readyPath}.adoption-ready`, { ...expected, written_at: new Date().toISOString() });
   if (await waitForRecoveryGateRecord(gate.runPath, expected, timeoutMs, pollIntervalMs) !== 'matched') return { outcome: 'run_timeout' };
   const fenced = await withWorkerLaunchAttemptFence(launchAttempt, async () => {
+    try {
+      if (gate.binary_attestation !== undefined) verifyAttestation(gate.binary_attestation);
+      else assertWorkerBinaryAttested(gate.provider ?? 'worker', undefined);
+    } catch {
+      return { outcome: 'binary_attestation_failed' as const };
+    }
     const {
       OMC_RECOVERY_GATE_SPEC: _recoveryGateSpec,
       OMC_RECOVERY_GATE_SPEC_B64: _encodedRecoveryGateSpec,

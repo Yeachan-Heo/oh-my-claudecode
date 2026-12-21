@@ -7,6 +7,7 @@
  */
 
 import { spawn, type ChildProcess } from 'child_process';
+import { isProcessAlive, killProcessTree } from '../../platform/process-utils.js';
 import type { EffectDecision } from './journal.js';
 
 export const PROVIDER_TIMEOUT_MS = 60_000;
@@ -26,36 +27,104 @@ export interface ProviderDecision {
  * Run the provider command with one request. A missing answer, a non-zero exit, a timeout or output that is not JSON is
  * a failure; the caller decides what a failure means for the effect.
  */
+function signalTree(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
+function treeAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return predicate();
+}
+
+/**
+ * The provider runs under a shell: on POSIX the shell is a process-group leader so killing only it would leave the
+ * provider running. Terminate the whole tree and wait for it to be gone, escalating to SIGKILL, before returning.
+ */
+async function terminateProviderTree(child: ChildProcess): Promise<void> {
+  const pid = child.pid;
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    await killProcessTree(pid, 'SIGKILL');
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2_000);
+        const done = (): void => {
+          clearTimeout(timer);
+          resolve();
+        };
+        child.once('close', done);
+        child.once('exit', done);
+      });
+    }
+    return;
+  }
+  const gone = (): boolean => !treeAlive(pid) && !isProcessAlive(pid);
+  signalTree(pid, 'SIGTERM');
+  if (await waitFor(gone, 500)) return;
+  signalTree(pid, 'SIGKILL');
+  await waitFor(gone, 2_000);
+}
+
 export function callProvider(command: string, request: unknown, timeoutMs: number = PROVIDER_TIMEOUT_MS): Promise<ProviderCall> {
   return new Promise((resolve) => {
     let settled = false;
+    let timedOut = false;
     let stdout = '';
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timer: { handle?: ReturnType<typeof setTimeout> } = {};
     const finish = (result: ProviderCall): void => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      if (timer.handle) clearTimeout(timer.handle);
       resolve(result);
     };
 
     let child: ChildProcess;
     try {
-      child = spawn(command, { shell: true, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+      child = spawn(command, {
+        shell: true,
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+      });
     } catch {
       finish({ ok: false, failure: 'spawn_failed' });
       return;
     }
-    timer = setTimeout(() => {
-      child.kill();
-      finish({ ok: false, failure: 'timeout' });
+    timer.handle = setTimeout(() => {
+      timedOut = true;
+      void terminateProviderTree(child).finally(() => finish({ ok: false, failure: 'timeout' }));
     }, timeoutMs);
 
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
       if (stdout.length < MAX_OUTPUT_CHARS) stdout += chunk;
     });
-    child.on('error', () => finish({ ok: false, failure: 'spawn_failed' }));
+    child.on('error', () => {
+      if (!timedOut) finish({ ok: false, failure: 'spawn_failed' });
+    });
     child.on('close', (code) => {
+      if (timedOut) return;
       if (code !== 0) {
         finish({ ok: false, failure: 'exit_code' });
         return;

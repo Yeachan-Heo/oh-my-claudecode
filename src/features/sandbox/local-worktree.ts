@@ -4,11 +4,11 @@
  */
 
 import { execFileSync } from 'child_process';
-import { randomBytes } from 'crypto';
-import { existsSync, rmSync } from 'fs';
+import { createHash, randomBytes } from 'crypto';
+import { existsSync, realpathSync, rmSync } from 'fs';
 import { isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
-import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { withFileLockSync } from '../../lib/file-lock.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   PARENT_HOLDER,
@@ -78,16 +78,25 @@ function removeShadowRef(root: string, nativeRef: string): void {
   git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`]);
 }
 
+/** Each repository has its own registry, even when sibling repositories share one `.omc/` workspace root. */
+export function localWorktreeRegistryPath(repoRoot: string): string {
+  const canonical = realpathSync(repoRoot);
+  const id = createHash('sha256').update(canonical).digest('hex').slice(0, 24);
+  return resolveOmcPath(`state/sandbox/registry-${id}.json`, repoRoot);
+}
+
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const root = repoToplevel(cwd);
-  const registryPath = resolveOmcPath('state/sandbox/registry.json', root);
+  const registryPath = localWorktreeRegistryPath(root);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
+  // The lock lives in the git directory so taking it does not add a file to the worktree being snapshotted.
+  const registryLockPath = join(git(root, ['rev-parse', '--absolute-git-dir']), 'omc-sandbox-registry.lock');
 
   const load = (): SandboxRegistry => readRegistry(registryPath);
   const save = (registry: SandboxRegistry): void => writeRegistry(registryPath, registry);
   // Each registry read-change-write runs under one lock, so two processes cannot overwrite each other's holders.
   const locked = <T>(change: () => T): T =>
-    withFileLockSync(lockPathFor(registryPath), change, { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
+    withFileLockSync(registryLockPath, change, { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
 
   return {
     id: 'local_worktree',
@@ -95,17 +104,19 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
     snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor {
       assertSnapshotRequest(handle, request.target_tier, 'filesystem_only');
-      const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`);
-      const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
-      const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
-      const descriptor: SandboxSnapshotDescriptor = {
-        snapshot_id: shortId,
-        parent_sandbox_id: handle.sandbox_id,
-        fidelity_tier: 'filesystem_only',
-        rootfs_digest: tree,
-        byte_size: treeByteSize(root, tree),
-      };
-      locked(() => {
+      // Creating the checkpoint ref and registering its holder share the registry lock, so a concurrent release or
+      // destroy cannot remove a ref this snapshot acknowledged.
+      return locked(() => {
+        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`);
+        const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
+        const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
+        const descriptor: SandboxSnapshotDescriptor = {
+          snapshot_id: shortId,
+          parent_sandbox_id: handle.sandbox_id,
+          fidelity_tier: 'filesystem_only',
+          rootfs_digest: tree,
+          byte_size: treeByteSize(root, tree),
+        };
         const registry = load();
         // The same tree taken again in the same second is the same commit: keep the holders already recorded.
         const existing = registry.snapshots[nativeRef];
@@ -120,8 +131,8 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           };
         }
         save(registry);
+        return descriptor;
       });
-      return descriptor;
     },
 
     fork(snapshotId: string): SandboxBranchHandle {

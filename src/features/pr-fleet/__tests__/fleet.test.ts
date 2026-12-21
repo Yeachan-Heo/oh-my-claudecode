@@ -501,6 +501,50 @@ describe('PR fleet registry under concurrent writers', () => {
     expect(Object.keys(readFleetState(stateDir).prs).sort()).toEqual(['o/r#5', 'o/r#9']);
   });
 
+  it('fences a sweep release against a rearm and restores the takeover label it removed', () => {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#7': {
+        repo: 'o/r', pr: 7, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: new Date(NOW - 30 * DAY).toISOString(),
+        needsHumanAt: new Date(NOW - 4 * DAY).toISOString(), releasedAt: null,
+      },
+    } }));
+    const labels = new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]);
+    let rearmed = false;
+    const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+    const runner: GhRunner = (args) => {
+      if (args[0] === 'pr' && args[1] === 'list') {
+        return ok(JSON.stringify([{ number: 7, title: 'PR 7', labels: [...labels].map((name) => ({ name })) }]));
+      }
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return ok(JSON.stringify({ labels: [...labels].map((name) => ({ name })) }));
+      }
+      if (args[0] === 'pr' && args[1] === 'edit') {
+        if (!rearmed && args.includes('--remove-label') && args.includes(FLEET_TAKEOVER_LABEL)) {
+          // The rearm lands after the sweep read the labels but before it removed the takeover label.
+          rearmed = true;
+          rearmFleetPr({ stateDir, gh: runner, settings: SETTINGS, now: NOW + HOUR }, 'o/r', 7);
+        }
+        if (args.includes('--add-label')) labels.add(args[args.indexOf('--add-label') + 1]!);
+        if (args.includes('--remove-label')) labels.delete(args[args.indexOf('--remove-label') + 1]!);
+        return ok();
+      }
+      if (args[0] === 'pr' && args[1] === 'comment') return ok();
+      return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
+    };
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW }, 'o/r');
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 7, action: 'skipped' })]);
+    expect(readFleetState(stateDir).prs['o/r#7']).toMatchObject({
+      takeover: true,
+      needsHumanAt: null,
+      armedAt: new Date(NOW + HOUR).toISOString(),
+    });
+    expect(labels).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+  });
+
   it('keeps a PR another process recorded while a sweep was releasing a takeover', () => {
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {

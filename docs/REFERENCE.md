@@ -736,7 +736,7 @@ OMC_SANDBOX=1 omc sandbox release <snapshot-id>
 - `snapshot` is an OMC checkpoint of the working tree (tracked and untracked files); `fork` adds a detached worktree under `.omc/sandboxes/` with those files, and the parent tree is not changed
 - A branch holds its snapshot; `destroy` releases only that hold, so a snapshot another branch still uses stays. `destroy` of a removed branch exits 0. A branch recorded outside `.omc/sandboxes/` is refused with `unsafe_branch_location`
 - `release` drops the parent's hold on a snapshot. The snapshot and its `refs/omc/checkpoints/` ref are removed once no branch holds it. Repeating it is a no-op. Until it is released, a snapshot stays under `refs/omc/checkpoints/`
-- Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/registry.json`
+- Filesystem only: no process state, no network fence. Each Git repository has its own registry under `.omc/state/sandbox/registry-<repo-hash>.json`, so sibling repositories in an `.omc-workspace` do not see each other's snapshots or branches
 - An unknown snapshot id fails with `snapshot_not_found` and exit code 1
 
 ### `omc fleet`

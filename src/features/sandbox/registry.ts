@@ -1,5 +1,5 @@
 /**
- * Sandbox registry: `.omc/state/sandbox/registry.json`.
+ * Sandbox registry: one file per owning Git repository under `.omc/state/sandbox/`.
  *
  * Snapshots are held by holder tokens: the parent holds the snapshot once it is taken, and each branch holds it
  * while it lives. A snapshot goes when its last holder is dropped, so one branch leaving never removes a snapshot

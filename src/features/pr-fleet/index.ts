@@ -336,6 +336,18 @@ function hasFleetLabels(labels: Array<{ name: string }>): boolean {
   return names.has(FLEET_TAKEOVER_LABEL) && names.has(FLEET_NEEDS_HUMAN_LABEL);
 }
 
+function sameEscalation(current: FleetEntry | undefined, selected: FleetEntry): current is FleetEntry {
+  return current !== undefined && current.armedAt === selected.armedAt && current.needsHumanAt === selected.needsHumanAt;
+}
+
+/** A rearm restored the takeover label this sweep may have removed while its gh calls ran: put it back. */
+function restoreTakeoverIfRearmed(ctx: FleetContext, repo: string, pr: number): void {
+  const current = readFleetState(ctx.stateDir).prs[prKey(repo, pr)];
+  if (current?.takeover && current.needsHumanAt === null) {
+    editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  }
+}
+
 /**
  * Releases the takeover of PRs that have stayed stopped longer than
  * autoReleaseDays: removes omc:takeover, leaves omc:needs-human, and comments
@@ -350,19 +362,20 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
     `pr list ${repo}`,
   );
   const cutoff = ctx.now - ctx.settings.autoReleaseDays * DAY_MS;
-  const candidates: Array<{ pr: number; stoppedAt: number }> = [];
+  const candidates: Array<{ pr: number; entry: FleetEntry }> = [];
   for (const pr of listed) {
     const entry = state.prs[prKey(repo, pr.number)];
     if (!hasFleetLabels(pr.labels) || !entry || entry.needsHumanAt === null) continue;
-    const stoppedAt = Date.parse(entry.needsHumanAt);
-    if (stoppedAt < cutoff) candidates.push({ pr: pr.number, stoppedAt });
+    if (Date.parse(entry.needsHumanAt) < cutoff) candidates.push({ pr: pr.number, entry });
   }
-  candidates.sort((a, b) => a.stoppedAt - b.stoppedAt);
+  candidates.sort((a, b) => Date.parse(a.entry.needsHumanAt!) - Date.parse(b.entry.needsHumanAt!));
 
   const outcomes: SweepOutcome[] = [];
   let released = 0;
   for (const candidate of candidates) {
     if (released >= AUTO_RELEASE_LIMIT) break;
+    const selected = candidate.entry;
+    const key = prKey(repo, candidate.pr);
     const live = parseJson<{ labels?: Array<{ name: string }> }>(
       run(ctx, ['pr', 'view', String(candidate.pr), '--repo', repo, '--json', 'labels']),
       `pr view ${repo}#${candidate.pr}`,
@@ -371,7 +384,17 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
       outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'labels changed since the list; left alone' });
       continue;
     }
+    // The label view above may be stale: fence the release against the escalation selected from the list.
+    if (!sameEscalation(readFleetState(ctx.stateDir).prs[key], selected)) {
+      outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed since the list; left alone' });
+      continue;
+    }
     editLabel(ctx, repo, candidate.pr, '--remove-label', FLEET_TAKEOVER_LABEL);
+    if (!sameEscalation(readFleetState(ctx.stateDir).prs[key], selected)) {
+      restoreTakeoverIfRearmed(ctx, repo, candidate.pr);
+      outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left the new state alone' });
+      continue;
+    }
     const body = [
       AUTO_RELEASE_MARKER,
       '',
@@ -379,10 +402,17 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
     ].join('\n');
     run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
 
-    const key = prKey(repo, candidate.pr);
-    updateFleetState(ctx, (current) => {
-      current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
+    const applied = updateFleetState(ctx, (current) => {
+      const entry = current.prs[key];
+      if (!sameEscalation(entry, selected)) return false;
+      current.prs[key] = { ...entry, takeover: false, releasedAt: iso(ctx.now) };
+      return true;
     });
+    if (!applied) {
+      restoreTakeoverIfRearmed(ctx, repo, candidate.pr);
+      outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left the new state alone' });
+      continue;
+    }
     released++;
     outcomes.push({ pr: candidate.pr, action: 'released', reason: 'stopped longer than the limit' });
   }
@@ -402,11 +432,10 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
   const entry = readFleetState(ctx.stateDir).prs[key];
   if (!entry) throw new FleetError(`no fleet record for ${key}`);
 
-  removeNeedsHumanLabel(ctx, repo, pr);
-  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
-
-  return updateFleetState(ctx, (state) => {
-    const rearmed: FleetEntry = {
+  // Persist the new armed generation before the GitHub calls, so a concurrent sweep fences against it instead of
+  // releasing or removing the label rearm is restoring.
+  const rearmed = updateFleetState(ctx, (state) => {
+    const next: FleetEntry = {
       ...(state.prs[key] ?? entry),
       rounds: 0,
       consecutiveFailures: 0,
@@ -415,7 +444,11 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
       needsHumanAt: null,
       releasedAt: null,
     };
-    state.prs[key] = rearmed;
-    return rearmed;
+    state.prs[key] = next;
+    return next;
   });
+
+  removeNeedsHumanLabel(ctx, repo, pr);
+  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  return rearmed;
 }

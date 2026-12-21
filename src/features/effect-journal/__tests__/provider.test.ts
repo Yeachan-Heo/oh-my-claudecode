@@ -1,4 +1,7 @@
 import { spawn } from 'child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { callProvider, readProviderDecision } from '../provider.js';
 
@@ -23,6 +26,34 @@ describe('callProvider', () => {
 
   it('reports a timeout when the provider does not answer in time', async () => {
     await expect(callProvider('sleep 5', { op: 'accept' }, 200)).resolves.toEqual({ ok: false, failure: 'timeout' });
+  });
+
+  it.runIf(process.platform !== 'win32')('kills the whole provider process tree on timeout before resolving', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-provider-timeout-'));
+    const marker = join(dir, 'wrote');
+    const code = `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'done'), 250)`;
+    const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)} & wait`;
+    try {
+      await expect(callProvider(command, { op: 'accept' }, 100)).resolves.toEqual({ ok: false, failure: 'timeout' });
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.platform !== 'win32')('escalates to SIGKILL when the provider tree ignores SIGTERM', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-provider-timeout-'));
+    const marker = join(dir, 'wrote');
+    const code = `process.on('SIGTERM', () => {}); setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'done'), 1000)`;
+    const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)} & wait`;
+    try {
+      await expect(callProvider(command, { op: 'accept' }, 100)).resolves.toEqual({ ok: false, failure: 'timeout' });
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('reports spawn_failed when the process cannot be started', async () => {

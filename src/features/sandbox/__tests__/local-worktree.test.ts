@@ -1,11 +1,11 @@
 import { execFileSync, spawn } from 'child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveOmcPath } from '../../../lib/worktree-paths.js';
-import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../local-worktree.js';
+import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, localWorktreeRegistryPath } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
 
 const PROVIDER_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'local-worktree.ts')).href;
@@ -26,9 +26,14 @@ function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
 
-function snapshotInChild(env: Record<string, string>): Promise<void> {
+const SNAPSHOT_ONCE_CHILD = `
+const { createLocalWorktreeProvider, LOCAL_WORKTREE_HANDLE } = await import(process.env.PROVIDER_URL);
+createLocalWorktreeProvider(process.env.REPO).snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+`;
+
+function snapshotChild(script: string, env: Record<string, string>): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', SNAPSHOT_CHILD], {
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
       env: { ...process.env, ...env },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
@@ -42,6 +47,14 @@ function snapshotInChild(env: Record<string, string>): Promise<void> {
       else reject(new Error(`child exited with ${code}: ${stderr}`));
     });
   });
+}
+
+function snapshotInChild(env: Record<string, string>): Promise<void> {
+  return snapshotChild(SNAPSHOT_CHILD, env);
+}
+
+function snapshotOnceInChild(env: Record<string, string>): Promise<void> {
+  return snapshotChild(SNAPSHOT_ONCE_CHILD, env);
 }
 
 function codeOf(fn: () => unknown): string | undefined {
@@ -119,7 +132,7 @@ describe('local_worktree sandbox provider', () => {
     const branch = provider.fork(snapshot.snapshot_id);
     const outside = join(mkdtempSync(join(tmpdir(), 'omc-sandbox-outside-')), 'checkout');
     git(repo, ['worktree', 'add', '--detach', outside, 'HEAD']);
-    const registryPath = resolveOmcPath('state/sandbox/registry.json', repo);
+    const registryPath = localWorktreeRegistryPath(repo);
     const registry = JSON.parse(readFileSync(registryPath, 'utf8')) as { branches: Record<string, { location: string }> };
     registry.branches[branch.branch_isolation_id]!.location = outside;
     writeFileSync(registryPath, JSON.stringify(registry));
@@ -159,7 +172,7 @@ describe('local_worktree sandbox provider', () => {
       ),
     );
 
-    const registry = JSON.parse(readFileSync(resolveOmcPath('state/sandbox/registry.json', repo), 'utf8')) as {
+    const registry = JSON.parse(readFileSync(localWorktreeRegistryPath(repo), 'utf8')) as {
       snapshots: Record<string, unknown>;
     };
     // Two snapshots of the same tree in the same second are one commit, so one entry. Every checkpoint ref must
@@ -185,5 +198,83 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.list().snapshots.map((snapshot) => snapshot.snapshot_id)).toEqual([first.snapshot_id]);
     provider.destroy(branch.branch_isolation_id);
     expect(provider.list().snapshots).toEqual([]);
+  });
+
+  it.runIf(process.platform !== 'win32')('keeps the checkpoint ref when a snapshot overlaps a release', async () => {
+    writeFileSync(join(repo, '.gitignore'), '.omc/\n');
+    vi.stubEnv('GIT_AUTHOR_DATE', '1767225600 +0000');
+    vi.stubEnv('GIT_COMMITTER_DATE', '1767225600 +0000');
+    const provider = createLocalWorktreeProvider(repo);
+    const first = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    const wrapperDir = mkdtempSync(join(tmpdir(), 'omc-sandbox-git-'));
+    try {
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      const marker = join(wrapperDir, 'after-ref');
+      const wrapper = join(wrapperDir, 'git');
+      writeFileSync(
+        wrapper,
+        `#!/bin/sh\n"${realGit}" "$@"\nstatus=$?\nif [ "$status" -eq 0 ] && [ "$1" = "update-ref" ] && [ "$2" != "-d" ]; then\n  : > "$OMC_TEST_AFTER_CHECKPOINT_REF"\n  sleep 1\nfi\nexit $status\n`,
+      );
+      chmodSync(wrapper, 0o755);
+      const child = snapshotOnceInChild({
+        PROVIDER_URL,
+        REPO: repo,
+        PATH: `${wrapperDir}:${process.env.PATH ?? ''}`,
+        OMC_TEST_AFTER_CHECKPOINT_REF: marker,
+      });
+      for (let attempt = 0; attempt < 500 && !existsSync(marker); attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(existsSync(marker)).toBe(true);
+      // The child has written the checkpoint ref but not yet entered the registry lock.
+      provider.release(first.snapshot_id);
+      await child;
+
+      expect(provider.list().snapshots).toEqual([]);
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+    } finally {
+      rmSync(wrapperDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps sibling repositories in a shared workspace isolated', () => {
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-workspace-')));
+    // Centralized state keeps the shared root outside tmpdir, which is treated as a sensitive OMC location.
+    vi.stubEnv('OMC_STATE_DIR', join(workspace, 'shared-state'));
+    try {
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+      const makeRepo = (name: string): string => {
+        const dir = join(workspace, name);
+        mkdirSync(dir);
+        git(dir, ['init', '-q']);
+        git(dir, ['config', 'user.email', 'owner@example.invalid']);
+        git(dir, ['config', 'user.name', 'owner']);
+        writeFileSync(join(dir, 'a.txt'), `${name}\n`);
+        git(dir, ['add', 'a.txt']);
+        git(dir, ['commit', '-q', '-m', 'init']);
+        return dir;
+      };
+      const repoA = makeRepo('a');
+      const repoB = makeRepo('b');
+      // Both repositories resolve the same shared OMC root.
+      expect(resolveOmcPath('state/sandbox/registry.json', repoA)).toBe(resolveOmcPath('state/sandbox/registry.json', repoB));
+
+      const providerA = createLocalWorktreeProvider(repoA);
+      const providerB = createLocalWorktreeProvider(repoB);
+      const snapshot = providerA.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+      expect(providerB.list().snapshots).toEqual([]);
+      expect(codeOf(() => providerB.fork(snapshot.snapshot_id))).toBe('snapshot_not_found');
+      providerB.release(snapshot.snapshot_id);
+      expect(providerA.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+      const branch = providerA.fork(snapshot.snapshot_id);
+      expect(providerB.list().branches).toEqual([]);
+      providerA.destroy(branch.branch_isolation_id);
+      providerA.release(snapshot.snapshot_id);
+      expect(git(repoA, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 });

@@ -2932,6 +2932,10 @@ async function buildRecoveryPaneContext(
         paneAttemptId,
       ),
     ),
+    provider: agentType,
+    ...(descriptor.binary_attestation
+      ? { binary_attestation: descriptor.binary_attestation }
+      : {}),
     providerArgv: [descriptor.binary, ...descriptor.args],
     cwd: workerCwd,
     env: providerEnv,
