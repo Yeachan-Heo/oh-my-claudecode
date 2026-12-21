@@ -3,16 +3,14 @@
 // rules file itself is owner-managed: a model call that writes it or the file it links to is denied, and so is a call
 // that would remove or forge the journal records it relies on.
 
-import { realpathSync } from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules } from './effect-accept.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 /** A tool name that can rewrite a path, including ast_grep_replace and an MCP write tool. */
 const MUTATING_TOOL = /(write|edit|replace|patch|delete|remove|move|rename|apply|append|create)/i;
-/** A journal ancestor directory as a whole path token: `state`, `.omc/state`, `effects`. */
-const JOURNAL_ANCESTOR = /(^|[\s'"`;&|()<>/])(?:state|effects)\/?(?=$|[\s'"`;&|()<>])/i;
 /** A shell command that can replace, remove or redirect content. Used only together with a protected path. */
 const WRITE_OR_REMOVE =
   /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write)\b|>>?)/i;
@@ -31,8 +29,40 @@ function isWithin(parent, path) {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+/** Whether `target` is an existing directory that contains `path`; a recursive tool would reach the protected file there. */
+function isDirectoryAncestor(target, path) {
+  const real = canonicalPath(target);
+  if (real === undefined) return false;
+  try {
+    if (!statSync(real).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  return isWithin(real, path);
+}
+
 function resolvedTarget(path, baseDir) {
   return isAbsolute(path) ? path : resolve(baseDir, path);
+}
+
+/** The path tokens of a shell command, with a trailing slash or glob removed. */
+function shellTokens(command) {
+  return command
+    .split(/[\s'"`;&|()<>]+/)
+    .filter(Boolean)
+    .map((token) => token.replace(/\/\*+$/, '').replace(/\/+$/, ''));
+}
+
+/** Whether a destructive command names the journal directory, one of its ancestors, or a record/permission below it. */
+function mentionsJournal(command, effectsDir, baseDir) {
+  const effects = resolve(effectsDir);
+  const stateDir = dirname(effects);
+  const roots = new Set([resolve(dirname(stateDir)), stateDir, effects]);
+  for (const token of shellTokens(command)) {
+    const target = resolve(baseDir, token);
+    if (roots.has(target) || isWithin(effects, target)) return true;
+  }
+  return false;
 }
 
 /** The path fields of a call that can rewrite them, or [] for a read-only tool or a dry-run preview. */
@@ -57,16 +87,14 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
     const effectsReal = canonicalPath(effectsDir) ?? effectsDir;
     for (const field of fields) {
       const target = canonicalPath(resolvedTarget(input[field], baseDir)) ?? resolvedTarget(input[field], baseDir);
-      if (isWithin(effectsReal, target)) {
+      if (isWithin(effectsReal, target) || isDirectoryAncestor(target, effectsReal)) {
         return `[EFFECT GUARD] ${toolName} writes an effect journal record under ${effectsDir}. The journal is written only by effect_commit; a model-written receipt would be replayed without the provider.`;
       }
     }
     return undefined;
   }
   if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string') {
-    const mentionsJournal =
-      /state[\\/]effects|effects[\\/][0-9a-f]{8,}/i.test(input.command) || JOURNAL_ANCESTOR.test(input.command);
-    if (mentionsJournal && WRITE_OR_REMOVE.test(input.command)) {
+    if (mentionsJournal(input.command, effectsDir, baseDir) && WRITE_OR_REMOVE.test(input.command)) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
     }
   }
@@ -90,7 +118,7 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
   if (fields.length > 0) {
     for (const field of fields) {
       const target = canonicalPath(resolvedTarget(input[field], baseDir)) ?? resolvedTarget(input[field], baseDir);
-      if (target === rulesReal) {
+      if (target === rulesReal || isDirectoryAncestor(target, rulesReal)) {
         return `[EFFECT GUARD] ${toolName} writes the target of ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed: only the owner edits it.`;
       }
     }

@@ -293,8 +293,10 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         }
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
-        save(registry);
+        // Delete the ref before persisting the holder removal: if git refuses, the registry still records the holder and
+        // a retry can finish the cleanup.
         if (gone) removeShadowRef(root, gone.native_ref, timeoutMs);
+        save(registry);
         return true;
       });
     },
@@ -304,8 +306,8 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         const found = findSnapshot(registry, snapshotId);
         if (!found?.record.holders.includes(ownHolder)) return false;
         const gone = dropHolder(registry, found.ref, ownHolder);
-        save(registry);
         if (gone) removeShadowRef(root, gone.native_ref, timeoutMs);
+        save(registry);
         return true;
       });
     },

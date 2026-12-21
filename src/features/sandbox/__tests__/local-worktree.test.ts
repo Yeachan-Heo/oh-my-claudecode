@@ -182,6 +182,23 @@ describe('local_worktree sandbox provider', () => {
     expect(() => provider.release(snapshot.snapshot_id)).not.toThrow();
   });
 
+  it('keeps the holder until a failed checkpoint-ref deletion can be retried', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const ref = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/omc/checkpoints/']).trim();
+    const lock = join(repo, '.git', `${ref}.lock`);
+    mkdirSync(dirname(lock), { recursive: true });
+    writeFileSync(lock, '');
+
+    expect(codeOf(() => provider.release(snapshot.snapshot_id))).toBe('git_failed');
+    expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+
+    rmSync(lock);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    expect(provider.list().snapshots).toEqual([]);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+  });
+
   it('counts the holders of one checkpoint across linked worktrees', () => {
     // The same tree from both worktrees gives the same shadow commit; the shared registry must keep its ref until the
     // last worktree releases it.

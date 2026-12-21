@@ -152,9 +152,11 @@ describe('effect acceptance guard through the production hook entry', () => {
 
   it('does not block cleanup of an unrelated state file below .omc', () => {
     writeRules([RELEASE_RULE]);
-    const run = runHook(BASH('rm -f .omc/state/ralph-state.json'));
-    expect(run.status, run.detail).toBe(0);
-    expect(run.denied).toBe(false);
+    for (const command of ['rm -f .omc/state/ralph-state.json', 'mv src/state src/state-old', 'echo state > state-label.txt']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
   });
 
   it('denies removing the state directory that holds the journal', () => {
@@ -166,11 +168,17 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 
-  it('denies a mutating ast-grep call that targets the rules file', () => {
+  it('denies a mutating ast-grep call that targets the rules file or its directory', () => {
     writeRules([RELEASE_RULE]);
+    mkdirSync(join(ws, 'src'), { recursive: true });
     const target = join(ws, '.omc', 'effect-accept.json');
     expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: target, dryRun: false } }).denied).toBe(true);
     expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: target, dryRun: true } }).denied).toBe(false);
+    for (const path of ['.omc', '.']) {
+      expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, dryRun: false } }).denied, path).toBe(true);
+      expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, dryRun: true } }).denied, path).toBe(false);
+    }
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: 'src', dryRun: false } }).denied).toBe(false);
   });
 
   it('denies a model call that writes the rules file, by file tool or shell', () => {

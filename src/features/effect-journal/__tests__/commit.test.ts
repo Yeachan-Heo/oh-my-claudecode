@@ -3,6 +3,7 @@
  * command line; no real service is called.
  */
 
+import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -10,7 +11,7 @@ import { fileURLToPath } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { EFFECT_ACCEPT_RULES_FILE, type EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { canonicalJson, effectCommit, type EffectCommitOptions } from '../commit.js';
-import { beginEffect, readEffectRecord, sha256Hex } from '../journal.js';
+import { beginEffect, effectRecordPath, readEffectRecord, sha256Hex } from '../journal.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { buildOptInTools } from '../../../tools/opt-in-tools.js';
 import { runEffectCommitTool } from '../../../tools/effect-tools.js';
@@ -190,6 +191,14 @@ describe('effect_commit', () => {
     const out = await effectCommit(RELEASE_INPUT, c.options({ providerCommand: undefined }));
     expect(out).toMatchObject({ ok: false, error: 'provider_not_configured' });
     expect(existsSync(join(c.stateDir, 'effects'))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a FIFO effect record without waiting for a writer', async () => {
+    const c = freshCase();
+    const path = effectRecordPath(c.stateDir, 'release', 'e-fifo');
+    mkdirSync(dirname(path), { recursive: true });
+    execFileSync('mkfifo', [path]);
+    await expect(effectCommit({ ...RELEASE_INPUT, effect_id: 'e-fifo' }, c.options())).rejects.toThrow(/regular file/);
   });
 
   it('rejects an empty effect_id, a bad effect_kind and array arguments as invalid_input', async () => {
