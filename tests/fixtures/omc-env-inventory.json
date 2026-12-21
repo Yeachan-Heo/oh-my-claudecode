@@ -126,6 +126,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANGE_WINDOW",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLAUDE_CONFIG_DIR",
       "class": "public"
     },
