@@ -22,7 +22,7 @@ function isAccountPoolGateway(baseUrl: string): boolean {
   if (port === undefined) return false;
   try {
     const url = new URL(baseUrl);
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }

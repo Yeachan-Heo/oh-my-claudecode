@@ -187,6 +187,16 @@ describe('the lexer of maskJevState: the cost is the window, not the input', () 
     'digit run': (n) => repeatTo('0', n),
     'separator run': (n) => repeatTo('a-1_', n),
     'hex run': (n) => repeatTo('0123456789abcdef', n),
+    'literal brackets': (n) => `curl -U u:x ${repeatTo('a[', n)}`,
+    'balanced literal brackets': (n) => {
+      const opens = repeatTo('a[', Math.floor(n / 4) * 2);
+      return `curl ${opens}${']'.repeat(opens.length / 2)}x]=q -U u:x`;
+    },
+    'deep skipped substitutions': (n) => {
+      const depth = Math.floor(n / 4);
+      return `curl \${x:-${'$('.repeat(depth)}true${')'.repeat(depth)}} -U u:x`;
+    },
+    'repeated parameter expansions': (n) => `curl ${repeatTo('${x:+curl}', n)} -U u:x`,
   };
   it.each(Object.keys(shapes))('reads %s of 8 MiB to its window and no further', (name) => {
     const text = shapes[name](8 * 1024 * 1024);

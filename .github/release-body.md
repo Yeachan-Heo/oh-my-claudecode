@@ -1,34 +1,24 @@
-# oh-my-claudecode v5.23.0: block plan-mode turns, account session launcher, the user edits
+# oh-my-claudecode v5.29.0: time envelope, local Jev ONNX server, manual skills, codegraph and archive readers
 
 ## Release Notes
 
-Release with **6 new features**, **2 bug fixes** across **8 merged PRs**.
-
-### Highlights
-
-- **feat(hooks): block plan-mode turns that end without a question or a plan** (#5624)
-- **feat(provider): account session launcher through the local gateway** (#5638)
-- **feat(task-list): the user edits the main task list with omc tasks, and the agent is told of the edit once** (#5656)
-- **feat(skills): add explicit-only goal-draft skill and omc goal check** (#5682)
-- **feat: add opt-in background-job gate, agent_yield results and ACP client** (#5691)
+Release with **5 new features** and **1 bug fix** across **6 merged PRs**.
 
 ### New Features
 
-- **feat(hooks): block plan-mode turns that end without a question or a plan** (#5624)
-- **feat(provider): account session launcher through the local gateway** (#5638)
-- **feat(task-list): the user edits the main task list with omc tasks, and the agent is told of the edit once** (#5656)
-- **feat(skills): add explicit-only goal-draft skill and omc goal check** (#5682)
-- **feat: add opt-in background-job gate, agent_yield results and ACP client** (#5691)
-- **feat: add scripted cron jobs, plan inventory and human-ask graph nodes behind switches** (#5692)
+- **feat: add opt-in time envelope and local jev-onnx server** (#5688)
+- **feat(skills): add eight manual-only skills and the beads session hint** (#5773)
+- **feat(cli): add omc skill-curator command and learned-skill scan** (#5802)
+- **feat(tools): add the opt-in codegraph tool** (#5774)
+- **feat(tools): add the opt-in archive_read tool for zip archives** (#5819)
 
 ### Bug Fixes
 
-- **fix(jev): close shared-state and budget gaps in the compaction module** (#5710)
-- **fix(jev): clamp local server probabilities to 0-1** (#5723)
+- **fix(jev): mask and bound task, error and learner state; fix subagent claim and lock deadline** (#5718)
 
 ### Stats
 
-- **8 PRs merged** | **6 new features** | **2 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **6 PRs merged** | **5 new features** | **1 bug fix** | **0 security/hardening improvements** | **0 other changes**
 
 ### Install / Update
 
@@ -37,7 +27,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.23.0
+npm install -g oh-my-claude-sisyphus@5.29.0
 ```
 
 **Claude Code plugin:**
@@ -46,10 +36,10 @@ npm install -g oh-my-claude-sisyphus@5.23.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.22.0...v5.23.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.28.0...v5.29.0
 
 ## Contributors
 
 Thank you to all contributors who made this release possible!
 
-@maciejdrazkowski @Yeachan-Heo
+@maciejdrazkowski
