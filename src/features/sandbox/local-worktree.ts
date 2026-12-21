@@ -18,7 +18,9 @@ import {
   listProvider,
   readRegistry,
   writeRegistry,
+  type ModulePin,
   type SandboxRegistry,
+  type SnapshotRecord,
 } from './registry.js';
 import {
   SandboxError,
@@ -160,12 +162,13 @@ function materializeSubmodules(root: string, location: string, store: string): v
     // `--checkout` overrides a `submodule.<name>.update` strategy such as `none`, which would skip the module silently.
     const reference = source === undefined ? [] : ['--reference', source];
     git(location, ['submodule', 'update', '--init', '--checkout', ...reference, '--', path]);
-    if (source === undefined) continue;
-    retainBorrowedObjects(join(location, path));
-    // A nested module keeps its own store below the module, whether or not the parent module has a checkout.
+    // The nested modules are materialized whether or not this module had a parent to borrow from: their own origin may
+    // still carry them.
+    if (source !== undefined) retainBorrowedObjects(join(location, path));
     const module = join(location, path);
-    const nested = existsSync(join(root, path, '.git')) ? moduleStore(join(root, path)) : source;
-    materializeSubmodules(join(root, path), module, nested);
+    const parent = join(root, path);
+    const nested = existsSync(join(parent, '.git')) ? moduleStore(parent) : (source ?? moduleStore(module));
+    materializeSubmodules(parent, module, nested);
   }
 }
 
@@ -228,32 +231,50 @@ function moduleGitlinks(root: string, tree: string): Array<readonly [string, str
 
 /**
  * Pins the module commits a snapshot captured in the module's own object store: the superproject's shadow commit keeps
- * only the gitlink, so a parent reset and prune could drop the module commit before the first fork.
+ * only the gitlink, so a parent reset and prune could drop the module commit before the first fork. Returns the pins,
+ * which the snapshot record carries so the last holder can drop them, and walks nested modules the same way.
  */
-function pinModuleCommits(root: string, tree: string): void {
-  for (const [path, commit] of moduleGitlinks(root, tree)) {
-    git(join(root, path), ['update-ref', `${MODULE_REF_PREFIX}${commit}`, commit]);
+function pinModuleCommits(root: string, tree: string, gitDir: string, store: string): ModulePin[] {
+  const names = new Map(declaredSubmodules(root, tree).map(([name, path]) => [path, name]));
+  const pins: ModulePin[] = [];
+  for (const [path, commit] of capturedGitlinks(root, tree)) {
+    const source = moduleSource(root, store, names.get(path), path);
+    if (source === undefined) continue;
+    const module = moduleGitDir(source);
+    git(gitDir, ['--git-dir', module, 'update-ref', `${MODULE_REF_PREFIX}${commit}`, commit]);
+    pins.push({ store: relative(gitDir, module), commit });
+    pins.push(...pinModuleCommits(join(root, path), `${commit}^{tree}`, gitDir, module));
+  }
+  return pins;
+}
+
+/** Drops the pins no remaining snapshot needs; a pin that cannot be dropped costs only retention. */
+function unpinModuleCommits(gitDir: string, pins: readonly ModulePin[], keep: ReadonlySet<string>): void {
+  for (const pin of pins) {
+    if (keep.has(pinKey(pin))) continue;
+    try {
+      git(gitDir, ['--git-dir', resolve(gitDir, pin.store), 'update-ref', '-d', `${MODULE_REF_PREFIX}${pin.commit}`]);
+    } catch {
+      // The next release retries; the pin only retains objects the module already had.
+    }
   }
 }
 
-/** Drops the module pins no remaining snapshot needs; a pin that cannot be dropped costs only retention. */
-function unpinModuleCommits(root: string, nativeRef: string, registry: SandboxRegistry): void {
-  try {
-    const kept = new Set<string>();
-    for (const record of Object.values(registry.snapshots)) {
-      for (const [, commit] of moduleGitlinks(root, record.native_ref)) kept.add(commit);
-    }
-    for (const [path, commit] of moduleGitlinks(root, nativeRef)) {
-      if (kept.has(commit)) continue;
-      try {
-        git(join(root, path), ['update-ref', '-d', `${MODULE_REF_PREFIX}${commit}`]);
-      } catch {
-        // The next release retries; the pin only retains objects the module already had.
-      }
-    }
-  } catch {
-    // A snapshot tree that cannot be read here is the registry's problem, not this removal's.
-  }
+/** How one pin is matched across the records that still hold a snapshot. */
+function pinKey(pin: ModulePin): string {
+  return `${pin.store}\0${pin.commit}`;
+}
+
+/** The pins a set of snapshot records still needs. */
+function keptModulePins(records: Iterable<SnapshotRecord>): Set<string> {
+  const keep = new Set<string>();
+  for (const record of records) for (const pin of record.module_pins) keep.add(pinKey(pin));
+  return keep;
+}
+
+/** The git directory a module store is written through, whether it is a checkout or a deinitialized store. */
+function moduleGitDir(source: string): string {
+  return existsSync(join(source, '.git')) ? moduleStore(source) : source;
 }
 
 /**
@@ -376,6 +397,8 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
+        const gitDir = moduleStore(root);
+        let modulePins: ModulePin[] = [];
         try {
           const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
           // A fork restores only the committed gitlink of a submodule, so a snapshot of a module with local changes
@@ -394,7 +417,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
               `nested repository ${embedded[0]} is not a declared submodule, so a fork cannot restore it`,
             );
           }
-          pinModuleCommits(root, tree);
+          modulePins = pinModuleCommits(root, tree, gitDir, gitDir);
           const descriptor: SandboxSnapshotDescriptor = {
             snapshot_id: shortId,
             parent_sandbox_id: handle.sandbox_id,
@@ -410,6 +433,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
               native_ref: nativeRef,
               descriptor,
               holders: [PARENT_HOLDER],
+              module_pins: modulePins,
             };
           }
           // A snapshot taken again holds this ref, so a deletion queued earlier is cancelled.
@@ -428,7 +452,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
             } catch {
               // The failure to report is the registration's.
             }
-            unpinModuleCommits(root, nativeRef, registry);
+            unpinModuleCommits(gitDir, modulePins, keptModulePins(Object.values(registry.snapshots)));
           }
           throw error;
         }
@@ -501,7 +525,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         if (gone) registry.pending_ref_removals.push(gone.native_ref);
         // The record is gone before the ref is: a deletion git refuses stays queued for the next command.
         save(registry);
-        if (gone) unpinModuleCommits(root, gone.native_ref, registry);
+        if (gone) unpinModuleCommits(moduleStore(root), gone.module_pins, keptModulePins(Object.values(registry.snapshots)));
         if (flushPendingRefRemovals(root, registry, refPrefix)) save(registry);
         return true;
       });
@@ -514,7 +538,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const gone = released && found ? dropHolder(registry, found.ref, PARENT_HOLDER) : undefined;
         if (gone) registry.pending_ref_removals.push(gone.native_ref);
         if (released) save(registry);
-        if (gone) unpinModuleCommits(root, gone.native_ref, registry);
+        if (gone) unpinModuleCommits(moduleStore(root), gone.module_pins, keptModulePins(Object.values(registry.snapshots)));
         if (flushPendingRefRemovals(root, registry, refPrefix)) save(registry);
         return released;
       });

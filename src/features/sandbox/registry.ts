@@ -22,12 +22,21 @@ import {
 export const PARENT_HOLDER = 'parent';
 export const branchHolder = (branchIsolationId: string): string => `branch:${branchIsolationId}`;
 
+/** A captured module commit a snapshot pinned in that module's own object store. */
+export interface ModulePin {
+  /** The module's git directory, relative to the repository's own git directory. */
+  readonly store: string;
+  readonly commit: string;
+}
+
 export interface SnapshotRecord {
   readonly provider_id: SandboxProviderId;
   /** The provider's own handle for the snapshot: the commit id of the shadow checkpoint. */
   readonly native_ref: string;
   readonly descriptor: SandboxSnapshotDescriptor;
   holders: string[];
+  /** The module commits this snapshot keeps reachable; a fork materializes them from these stores. */
+  module_pins: ModulePin[];
 }
 
 export interface BranchRecord {
@@ -73,12 +82,19 @@ const snapshotDescriptorSchema = z
   })
   .passthrough();
 
+const modulePinSchema = z.object({
+  // A pin is written through the git directory it names, so the path stays inside the repository's own store.
+  store: z.string().min(1),
+  commit: z.string().regex(/^[0-9a-f]{4,64}$/),
+});
+
 const snapshotRecordSchema = z
   .object({
     provider_id: providerIdSchema,
     native_ref: z.string(),
     descriptor: snapshotDescriptorSchema,
     holders: z.array(z.string()),
+    module_pins: z.array(modulePinSchema).default([]),
   })
   .passthrough();
 

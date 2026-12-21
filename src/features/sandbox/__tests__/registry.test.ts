@@ -17,6 +17,7 @@ function snapshotRecord(ref: string): SnapshotRecord {
       byte_size: 0,
     },
     holders: ['parent'],
+    module_pins: [],
   };
 }
 

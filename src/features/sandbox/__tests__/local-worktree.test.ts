@@ -919,4 +919,50 @@ describe('local_worktree sandbox provider', () => {
       expect(git(join(repo, 'modsub'), ['for-each-ref', 'refs/omc/sandbox/'])).toBe('');
     });
   });
+
+  it('materializes a nested submodule from its own origin', () => {
+    withNestedUnpushedSubmodule(repo, () => {
+      // Both module commits reach their origins, so a fresh clone has no local store to borrow from.
+      git(join(repo, 'modsub', 'nested'), ['push', '-q', 'origin', 'HEAD']);
+      git(join(repo, 'modsub'), ['push', '-q', 'origin', 'HEAD']);
+      const clone = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-clone-')));
+      try {
+        git(dirname(clone), ['clone', '-q', repo, clone]);
+
+        const provider = createLocalWorktreeProvider(clone);
+        const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        const branch = provider.fork(snapshot.snapshot_id);
+
+        expect(readFileSync(join(branch.location, 'modsub', 'nested', 'local.txt'), 'utf8')).toBe('nested unpushed\n');
+      } finally {
+        rmSync(clone, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it('pins a nested submodule commit in its own store', () => {
+    withNestedUnpushedSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      // The nested store keeps its own pin, so the nested commit survives a prune before the first fork.
+      git(join(repo, 'modsub', 'nested'), ['reset', '--hard', 'HEAD~1']);
+      git(join(repo, 'modsub', 'nested'), ['reflog', 'expire', '--expire=now', '--all']);
+      git(join(repo, 'modsub', 'nested'), ['gc', '--prune=now']);
+
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      expect(readFileSync(join(branch.location, 'modsub', 'nested', 'local.txt'), 'utf8')).toBe('nested unpushed\n');
+    });
+  });
+
+  it('drops the pins of a deinitialized module when the snapshot goes', () => {
+    withUnpushedSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      git(repo, ['submodule', 'deinit', '-f', 'modsub']);
+
+      expect(provider.release(snapshot.snapshot_id)).toBe(true);
+      expect(git(repo, ['--git-dir', join(repo, '.git', 'modules', 'modsub'), 'for-each-ref', 'refs/omc/sandbox/'])).toBe('');
+    });
+  });
 });
