@@ -472,7 +472,7 @@ The note is a fixed block of at most 520 bytes. It names the agent roles to use 
 
 ## Whats-New Decision Ledger
 
-`omc whats-new` lists switches that wait for a decision and records the answer for each one. The public API lives in `src/features/whats-new/index.ts` (types in `types.ts`, the manifest constant in `constants.ts`). The session-start notice is opt-in through `OMC_WHATS_NEW_NOTICE=1` and goes through the shipped notifications module (`whatsNewNotice` re-exported by `src/notifications/index.ts`).
+`omc whats-new` lists switches that wait for a decision and records the answer for each one. The public API lives in `src/features/whats-new/index.ts` (types in `types.ts`, the manifest constant in `constants.ts`). The session-start notice is opt-in through `OMC_WHATS_NEW_NOTICE=1` and goes through the shipped notifications module (`src/notifications/index.ts` exports an async `whatsNewNotice` wrapper that checks the switch before lazily loading this feature, so notifications stay importable without node_modules).
 
 ### API
 

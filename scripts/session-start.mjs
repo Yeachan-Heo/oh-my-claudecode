@@ -1750,15 +1750,15 @@ function settledStep(step) {
   return step.catch(() => null);
 }
 
-// Notice that switches wait for a decision. It is re-exported by dist/notifications/index.js, the module this file already
-// loads. dist is rebuilt at release, not by feature commits, so a dist built before the export has none and adds no notice.
-// The env check comes first, so the module is not loaded while the notice is off. Importing the barrel does not read
-// the ledger, which the whats-new test pins. A failure adds nothing.
+// Notice that switches wait for a decision. dist/notifications/index.js exports an async wrapper that checks
+// OMC_WHATS_NEW_NOTICE before loading the whats-new feature, so the optional dependency graph stays lazy while the notice
+// is off. The env check comes first here too, so the module is not loaded while the notice is off. Importing the barrel does
+// not read the ledger, which the whats-new test pins. A failure adds nothing.
 async function whatsNewNoticeMessage() {
   if (process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
   try {
     const mod = await import(pathToFileURL(join(__dirname, '..', 'dist', 'notifications', 'index.js')).href);
-    return typeof mod.whatsNewNotice === 'function' ? mod.whatsNewNotice() : '';
+    return typeof mod.whatsNewNotice === 'function' ? await mod.whatsNewNotice() : '';
   } catch {
     return '';
   }

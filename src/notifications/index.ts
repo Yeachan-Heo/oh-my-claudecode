@@ -92,8 +92,18 @@ export type {
   SlackSocketEnvelope,
 } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
-export { whatsNewNotice } from "../features/whats-new/index.js";
 export { reescalateStale } from "./escalation.js";
+
+/**
+ * Session-start notice for switches that wait for a decision. The whats-new feature imports zod and the settings
+ * writer's dependency graph, which a plugin install without node_modules lacks, so the guard runs here and the
+ * feature barrel is loaded only when OMC_WHATS_NEW_NOTICE=1.
+ */
+export async function whatsNewNotice(): Promise<string> {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== "1") return "";
+  const { whatsNewNotice: readNotice } = await import("../features/whats-new/index.js");
+  return readNotice();
+}
 
 import type {
   NotificationEvent,

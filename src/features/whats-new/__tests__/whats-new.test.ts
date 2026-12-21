@@ -512,6 +512,38 @@ describe('whats-new consent', () => {
     expect(additionalContextOf(result.stdout)).not.toContain('wait for a decision');
   }, 120000);
 
+  it('notifications module imports without node_modules while the notice is off', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-whats-new-nomodules-'));
+    try {
+      writeFileSync(join(root, 'package.json'), '{"type":"module"}\n');
+      cpSync(join(scriptRoot, 'dist'), join(root, 'dist'), { recursive: true });
+      cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
+      expect(existsSync(join(root, 'node_modules'))).toBe(false);
+      const moduleUrl = pathToFileURL(join(root, 'dist', 'notifications', 'index.js')).href;
+      const env: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH ?? '',
+        HOME: root,
+        USERPROFILE: root,
+        CLAUDE_CONFIG_DIR: join(root, '.claude'),
+        OMC_HOME: join(root, 'omc'),
+      };
+      delete env.NODE_PATH;
+      const result = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import { whatsNewNotice } from ${JSON.stringify(moduleUrl)}; if ((await whatsNewNotice()) !== '') process.exit(3);`,
+        ],
+        { cwd: root, env, encoding: 'utf8', timeout: 30_000 },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).not.toContain('ERR_MODULE_NOT_FOUND');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('importing the notifications module reads no ledger while the notice is off', async () => {
     const actual = await vi.importActual<typeof import('../ledger.js')>('../ledger.js');
     const readLedgerSpy = vi.fn(actual.readLedger);
@@ -523,7 +555,7 @@ describe('whats-new consent', () => {
 
       // Positive control: the same spy sees the read once the switch is on, so the zero count above is not a broken mock.
       process.env.OMC_WHATS_NEW_NOTICE = '1';
-      barrelNotice();
+      await barrelNotice();
       expect(readLedgerSpy).toHaveBeenCalledTimes(1);
     } finally {
       vi.doUnmock('../ledger.js');
