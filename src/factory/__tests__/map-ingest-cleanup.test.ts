@@ -298,8 +298,9 @@ describe('tracked gh cleanup', () => {
       const childPid = Number(readFileSync(childPidFile, 'utf8').trim());
       expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
       expect(isProcessAlive(childPid)).toBe(false);
-      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number };
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number; cleanupPending?: boolean };
       expect(recorded.pid).toBe(childPid);
+      expect(recorded.cleanupPending).toBe(false);
       expect(isProcessAlive(recorded.pid)).toBe(false);
       await new Promise((resolve) => setTimeout(resolve, 700));
       expect(existsSync(marker)).toBe(false);

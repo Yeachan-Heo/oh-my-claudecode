@@ -163,7 +163,7 @@ const TRACKED_GH_SCRIPT = [
   "  child.stdout.on('data', (chunk) => process.stdout.write(chunk));",
   "  child.stderr.on('data', (chunk) => process.stderr.write(chunk));",
   "  child.on('error', (err) => { fail(err); });",
-  "  child.on('close', (code) => { if (timer !== null) clearTimeout(timer); if (!publishFailed && !timedOut) markChildExited(); process.exitCode = (publishFailed || timedOut) ? 1 : (typeof code === 'number' ? code : 1); });",
+  "  child.on('close', (code) => { if (timer !== null) clearTimeout(timer); if (!publishFailed) markChildExited(); process.exitCode = (publishFailed || timedOut) ? 1 : (typeof code === 'number' ? code : 1); });",
   "}",
 ].join('\n');
 
