@@ -3,7 +3,8 @@
  * registration (OMC_AGENT_RESULT=1) with OMC_DISABLE_TOOLS.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { storeAgentResult } from '../../../scripts/lib/agent-result-store.mjs';
@@ -143,6 +144,33 @@ describe('agent_result reads', () => {
   it('reads the JSON in a json code block as well', async () => {
     save('sess-a', 'ag-f', 'Report\n```json\n{"verdict":"OKAY"}\n```\nEnd of the report.');
     expect((await call({ id: 'ag-f', query: 'verdict' })).content[0].text.startsWith('OKAY')).toBe(true);
+  });
+
+  it('reads a hook-saved result when the tool runs from a git subdirectory', async () => {
+    const repo = join(base, 'repo');
+    const subdir = join(repo, 'docs');
+    mkdirSync(subdir, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+    vi.spyOn(process, 'cwd').mockReturnValue(subdir);
+    const repoRoot = join(repo, '.omc');
+
+    storeAgentResult(
+      repoRoot,
+      {
+        session_id: 'sess-sub',
+        cwd: subdir,
+        agent_id: 'ag-sub',
+        agent_type: 'oh-my-claudecode:verifier',
+        last_assistant_message: 'subdirectory report',
+      },
+      {},
+      { resolveReport: resolveSubagentReport },
+    );
+
+    const reply = await call({ id: 'ag-sub' });
+    expect(reply.isError).toBeUndefined();
+    expect(reply.content[0].text).toContain('subdirectory report');
+    expect(existsSync(join(subdir, '.omc'))).toBe(false);
   });
 
   it('answers a query with no JSON, or a missing field, with an error that lists the top-level keys', async () => {

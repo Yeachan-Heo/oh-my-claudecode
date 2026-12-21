@@ -1,10 +1,10 @@
 import { randomUUID } from 'crypto';
 import { getProcessStartIdentitySync } from '../../../platform/process-utils.js';
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync, unlinkSync } from 'fs';
 import { homedir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 
 // Import functions to test
 import {
@@ -17,12 +17,14 @@ import {
   isModeActiveInAnySession,
   getActiveSessionsForMode,
   clearStaleSessionDirs,
+  canStartMode,
 } from '../index.js';
 
 import {
   validateSessionId,
   resolveSessionStatePath,
   listSessionIds,
+  resolveSessionStatePaths,
 } from '../../../lib/worktree-paths.js';
 
 describe('Session-Scoped State Isolation', () => {
@@ -122,6 +124,24 @@ describe('Session-Scoped State Isolation', () => {
       expect(ids).toContain('session-A');
       expect(ids).toContain('session-B');
       expect(ids.length).toBe(2);
+    });
+  });
+
+  describe('Git subdirectory discovery', () => {
+    it('discovers session state written beneath the normalized git anchor', () => {
+      const repo = join(tempDir, 'repo');
+      const docs = join(repo, 'docs');
+      mkdirSync(docs, { recursive: true });
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+
+      const paths = resolveSessionStatePaths('autoresearch', 'session-sub', docs);
+      expect(paths.effectiveWrite).toBe(join(repo, '.omc', 'state', 'sessions', 'session-sub', 'autoresearch-state.json'));
+      mkdirSync(dirname(paths.effectiveWrite), { recursive: true });
+      writeFileSync(paths.effectiveWrite, JSON.stringify({ active: true, session_id: 'session-sub' }));
+
+      expect(listSessionIds(docs)).toContain('session-sub');
+      expect(getActiveSessionsForMode('autoresearch', docs)).toContain('session-sub');
+      expect(canStartMode('autopilot', docs)).toMatchObject({ allowed: false, blockedBy: 'autoresearch' });
     });
   });
 

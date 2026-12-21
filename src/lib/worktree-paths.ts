@@ -1724,7 +1724,8 @@ export function isLegacyStateMigrationEnabled(): boolean {
  */
 export function getSessionStateDir(sessionId: string, worktreeRoot?: string): string {
   validateSessionId(sessionId);
-  return join(getOmcRoot(worktreeRoot), 'state', 'sessions', sessionId);
+  const anchor = worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
+  return join(getOmcRoot(anchor), 'state', 'sessions', sessionId);
 }
 
 /**
@@ -1734,7 +1735,8 @@ export function getSessionStateDir(sessionId: string, worktreeRoot?: string): st
  * @returns Array of session IDs
  */
 export function listSessionIds(worktreeRoot?: string): string[] {
-  const sessionsDir = join(getOmcRoot(worktreeRoot), 'state', 'sessions');
+  const anchor = worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
+  const sessionsDir = join(getOmcRoot(anchor), 'state', 'sessions');
 
   if (!existsSync(sessionsDir)) {
     return [];
