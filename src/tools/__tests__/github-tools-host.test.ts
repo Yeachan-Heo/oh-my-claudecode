@@ -140,6 +140,27 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
   });
 
+  it('discovers hosts.yml under HOME/.config/gh and invalidates on selected-credential changes', async () => {
+    delete process.env.GH_CONFIG_DIR;
+    delete process.env.XDG_CONFIG_HOME;
+    const home = join(root, 'home');
+    mkdirSync(join(home, '.config', 'gh'), { recursive: true });
+    writeFileSync(join(home, '.config', 'gh', 'hosts.yml'), 'ghe.example.com:\n  user: enterprise\n');
+    process.env.HOME = home;
+    process.env.GH_TOKEN = 'public-token-one';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
+    process.env.FAKE_GH_REPORT_TOKEN = '1';
+    const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;
+    const first = await tool.handler(unqualified);
+    expect(firstLine(first)).toBe('Fetched live');
+    expect(textOf(first)).toContain('token=enterprise-token-one');
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_TOKEN = 'public-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+  });
+
   it('prefers GH_CONFIG_DIR over a conflicting XDG_CONFIG_HOME configuration', async () => {
     const xdg = join(root, 'xdg');
     mkdirSync(join(xdg, 'gh'), { recursive: true });
@@ -270,6 +291,30 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(errorSpy).not.toHaveBeenCalled();
     expect(existsSync(lock)).toBe(false);
     expect(existsSync(reap)).toBe(false);
+  });
+
+  it('bounds the main-lock wait and preserves the live result without overwriting the contended record', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    writeFileSync(
+      path,
+      JSON.stringify({ fetchedAt: T0, fetchStartedAt: T0, fetchOrder: '1', text: 'contended record' }),
+    );
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    writeFileSync(lock, 'held-writer', { mode: 0o600 });
+    const started = performance.now();
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+    const elapsed = performance.now() - started;
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(result.isError).toBeFalsy();
+    expect(elapsed).toBeGreaterThan(1_500);
+    expect(elapsed).toBeLessThan(4_000);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('timed out waiting for the view cache lock'));
+    const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
+    expect(stored.text).toBe('contended record');
   });
 
   it('bounds storage wait and preserves the live result when a reaper lock stays held', async () => {

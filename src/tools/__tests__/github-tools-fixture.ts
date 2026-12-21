@@ -20,6 +20,7 @@ export const TOUCHED_ENV = [
   'PATH',
   'CLAUDE_PLUGIN_DATA',
   'GH_CONFIG_DIR',
+  'HOME',
   'XDG_CONFIG_HOME',
   'GH_HOST',
   'GH_TOKEN',
