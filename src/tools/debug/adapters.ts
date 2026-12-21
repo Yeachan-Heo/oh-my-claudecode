@@ -36,6 +36,8 @@ export interface AdapterSpec {
   skipAttachRequest: boolean;
   /** The adapter takes the debuggee program and its arguments as trailing command-line arguments on launch. */
   programOnCommandLine?: boolean;
+  /** The DAP request that starts a program already launched on the adapter's command line; defaults to launch. */
+  launchRequest?: 'launch' | 'attach';
   /** What to install, shown when the adapter is missing. */
   installHint?: string;
 }
@@ -151,6 +153,7 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
   rdbg: {
     command: 'rdbg',
     // rdbg starts its DAP server over TCP and runs the debuggee given on its own command line (not in the launch request).
+    // Its attach handshake keeps the debuggee paused at the initial stop instead of resuming when configurationDone arrives.
     args: ['--open', '--host=127.0.0.1', `--port=${PORT_PLACEHOLDER}`, '--'],
     connectMode: 'tcp',
     fileTypes: ['.rb', '.rake', '.gemspec'],
@@ -160,6 +163,7 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     acceptsDirectoryProgram: false,
     skipAttachRequest: false,
     programOnCommandLine: true,
+    launchRequest: 'attach',
     attachArguments: genericAttachArguments,
     installHint: 'Install the debug gem: gem install debug.',
   },
@@ -215,6 +219,7 @@ export function loadAdapterConfig(projectRoot: string, userRoot: string): Adapte
       acceptsDirectoryProgram: entry.acceptsDirectoryProgram ?? base?.acceptsDirectoryProgram ?? false,
       skipAttachRequest: entry.skipAttachRequest ?? base?.skipAttachRequest ?? false,
       programOnCommandLine: base?.programOnCommandLine ?? false,
+      launchRequest: base?.launchRequest ?? 'launch',
     };
   }
 
@@ -225,15 +230,34 @@ export function loadAdapterConfig(projectRoot: string, userRoot: string): Adapte
  * The executable for `command`: an absolute or relative path (resolved against `cwd`), or a name looked up on PATH.
  * Returns null when it is not there.
  */
+const WINDOWS_PATHEXT = ['.COM', '.EXE', '.BAT', '.CMD'];
+
+function executableNames(command: string): string[] {
+  if (process.platform !== 'win32' || extname(command) !== '') return [command];
+  const raw = process.env.PATHEXT || WINDOWS_PATHEXT.join(';');
+  const extensions = raw
+    .split(';')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => (part.startsWith('.') ? part : `.${part}`).toLowerCase());
+  return [command, ...extensions.map((extension) => `${command}${extension}`)];
+}
+
 export function findExecutable(command: string, cwd: string): string | null {
   if (isAbsolute(command) || command.includes('/') || command.includes('\\')) {
     const path = resolve(cwd, command);
-    return isExecutableFile(path) ? path : null;
+    for (const candidate of executableNames(path)) {
+      if (isExecutableFile(candidate)) return candidate;
+    }
+    return null;
   }
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+  for (const rawDir of (process.env.PATH ?? '').split(delimiter)) {
+    const dir = process.platform === 'win32' ? rawDir.replace(/^"|"$/g, '') : rawDir;
     if (!dir) continue;
-    const candidate = join(dir, command);
-    if (isExecutableFile(candidate)) return candidate;
+    for (const name of executableNames(command)) {
+      const candidate = join(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
   }
   return null;
 }

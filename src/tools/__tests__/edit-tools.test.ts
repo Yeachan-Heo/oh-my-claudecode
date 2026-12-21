@@ -275,6 +275,17 @@ describe('edit_file', () => {
     expect(existsSync(file('a.txt')) !== existsSync(file('b.txt'))).toBe(true);
   });
 
+  it('revalidates the snapshot before REM deletes a file', async () => {
+    writeFileSync(file('a.txt'), 'old\n');
+    const replaced = edit('@@:open a.txt\n@@:find\nold\n@@:rep\nnew');
+    const removed = edit(`[a.txt#${snapshotTag('old\n')}]\nREM`);
+    const [found, gone] = await Promise.all([replaced, removed]);
+    expect(found.isError).toBe(false);
+    expect(gone.isError).toBe(true);
+    expect(gone.text).toContain('path:');
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('new\n');
+  });
+
   it('refuses two sections that rename onto the same target', async () => {
     writeFileSync(file('a.txt'), 'a\n');
     writeFileSync(file('b.txt'), 'b\n');

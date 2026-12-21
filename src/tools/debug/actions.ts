@@ -20,8 +20,10 @@ import {
 import {
   DebugSession,
   assertNoLiveSession,
+  beginSessionStart,
   currentSession,
   endSession,
+  releaseSessionStart,
   requireSession,
   setActiveSession,
 } from './session.js';
@@ -234,12 +236,19 @@ async function launch(args: DebugArgs): Promise<string> {
       : resolveAdapterForProgram(programPath, cwd, config);
   checkProgramKind(programPath, adapter);
   const programArgs = args.args ?? [];
-  const session = await DebugSession.open(spawnSpec(adapter, cwd, { program: programPath, args: programArgs }));
+  beginSessionStart();
+  let session: DebugSession;
+  try {
+    session = await DebugSession.open(spawnSpec(adapter, cwd, { program: programPath, args: programArgs }));
+  } catch (error) {
+    releaseSessionStart();
+    throw error;
+  }
   setActiveSession(session);
   try {
     await handshake(
       session,
-      'launch',
+      adapter.launchRequest ?? 'launch',
       { ...adapter.launchDefaults, program: programPath, args: programArgs, cwd },
       timeoutMs(args),
     );
@@ -678,7 +687,14 @@ async function attach(args: DebugArgs): Promise<string> {
       ? resolveAdapter(args.adapter, cwd, config)
       : selectAttachAdapter({ pid: args.pid, port: args.port, host: LOOPBACK }, cwd, config);
   const target = adapter.attachArguments({ pid: args.pid, port: args.port, host: LOOPBACK });
-  const session = await DebugSession.open(spawnSpec(adapter, cwd));
+  beginSessionStart();
+  let session: DebugSession;
+  try {
+    session = await DebugSession.open(spawnSpec(adapter, cwd));
+  } catch (error) {
+    releaseSessionStart();
+    throw error;
+  }
   session.mode = 'attached';
   setActiveSession(session);
   try {

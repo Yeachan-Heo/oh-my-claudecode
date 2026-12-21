@@ -139,6 +139,7 @@ export class DebugSession {
 
 let active: DebugSession | null = null;
 let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+let sessionStarting = false;
 
 /** The session the tools act on, or null. */
 export function currentSession(): DebugSession | null {
@@ -153,10 +154,11 @@ export function requireSession(): DebugSession {
 }
 
 /**
- * Before a launch or an attach: refuses when a live session exists, and forgets a dead one.
- * @throws Error when a live session is still open.
+ * Before a launch or an attach: refuses when a live session exists or another start is in flight, and forgets a dead session.
+ * @throws Error when a live session is still open or a start is already in flight.
  */
 export function assertNoLiveSession(): void {
+  if (sessionStarting) throw new Error('A debug session is already starting. Wait for it to finish before launching another.');
   if (!active) return;
   if (active.isLive) {
     throw new Error(`Debug session ${active.id} is still active. Terminate it before launching another.`);
@@ -165,8 +167,20 @@ export function assertNoLiveSession(): void {
   active = null;
 }
 
+/** Reserve the one session slot across the asynchronous adapter startup. */
+export function beginSessionStart(): void {
+  assertNoLiveSession();
+  sessionStarting = true;
+}
+
+/** Release a startup reservation when the adapter could not be opened. */
+export function releaseSessionStart(): void {
+  sessionStarting = false;
+}
+
 /** Make `session` the current one and start the idle check. */
 export function setActiveSession(session: DebugSession): void {
+  sessionStarting = false;
   active = session;
   if (!cleanupTimer) {
     cleanupTimer = setInterval(() => {

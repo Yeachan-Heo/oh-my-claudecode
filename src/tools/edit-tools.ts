@@ -373,6 +373,17 @@ async function checkParse(plans: Plan[]): Promise<string[]> {
   return notes;
 }
 
+// Refuse to remove or move a file whose inode or mtime no longer matches the snapshot taken when it was read.
+function assertSnapshotUnchanged(path: string, expected: UserFileSnapshot): void {
+  const stats = lstatSync(path, { bigint: true });
+  if (!stats.isFile()) throw new EditError('path', `target is not a regular file: ${path}`);
+  if (stats.nlink > 1n) {
+    throw new EditError('path', `${path} has ${stats.nlink} hard links; refusing to change it because the write would split them`);
+  }
+  if (stats.dev !== expected.dev || stats.ino !== expected.ino) throw new EditError('path', `target was replaced: ${path}`);
+  if (stats.mtimeMs !== expected.mtimeMs) throw new EditError('path', `target was modified after it was read: ${path}`);
+}
+
 // Move a file without replacing an existing destination: link fails with EEXIST if another call created it after the check.
 function moveWithoutClobber(from: string, to: string): void {
   try {
@@ -394,8 +405,14 @@ function writePlans(plans: Plan[]): void {
     atomicReplaceUserFileSync(plan.real, (plan.bom ? UTF8_BOM : '') + plan.after, plan.snapshot);
   }
   for (const plan of plans) {
-    if (plan.remove) unlinkSync(plan.real);
-    if (plan.moveTo !== null) moveWithoutClobber(plan.real, plan.moveTo);
+    if (plan.remove) {
+      assertSnapshotUnchanged(plan.real, plan.snapshot);
+      unlinkSync(plan.real);
+    }
+    if (plan.moveTo !== null) {
+      if (plan.after === null) assertSnapshotUnchanged(plan.real, plan.snapshot);
+      moveWithoutClobber(plan.real, plan.moveTo);
+    }
   }
 }
 

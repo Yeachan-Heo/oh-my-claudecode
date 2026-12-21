@@ -9,7 +9,7 @@ import { delimiter, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { debugTool } from '../tool.js';
 import { shutdownDebugSessions } from '../session.js';
-import { adaptersForProgram, loadAdapterConfig } from '../adapters.js';
+import { adaptersForProgram, findExecutable, loadAdapterConfig } from '../adapters.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
 import { WORKSPACE_MARKER } from '../../../lib/worktree-paths.js';
 
@@ -269,6 +269,20 @@ describe('debug tool lifecycle', () => {
     const listed = await call({ action: 'sessions' });
     expect(text(listed)).toContain('No debug sessions.');
   });
+
+  it('serializes concurrent launches so only one session starts', async () => {
+    const [first, second] = await Promise.all([
+      call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' }),
+      call({ action: 'launch', program: 'noisy.py', cwd: project, adapter: 'fake' }),
+    ]);
+    expect([first, second].filter((result) => !result.isError)).toHaveLength(1);
+    const refused = [first, second].find((result) => result.isError);
+    expect(text(refused as Result)).toContain('already starting');
+    const listed = await call({ action: 'sessions' });
+    expect(text(listed)).toContain('adapter=fake');
+    await call({ action: 'terminate' });
+    expect(text(await call({ action: 'sessions' }))).toContain('No debug sessions.');
+  }, 30_000);
 
   it('reports a continue with no stop event as timedOut after the limit', async () => {
     const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
@@ -642,6 +656,15 @@ describe('debug tool attach', () => {
     expect(loadAdapterConfig(project, emptyHome).adapters).not.toHaveProperty('js-debug-adapter');
   });
 
+  it('configures rdbg for TCP with a paused attach handshake and the debuggee on its command line', () => {
+    const rdbg = loadAdapterConfig(project, emptyHome).adapters.rdbg;
+    expect(rdbg.connectMode).toBe('tcp');
+    expect(rdbg.launchRequest).toBe('attach');
+    expect(rdbg.programOnCommandLine).toBe(true);
+    expect(rdbg.args).not.toContain('--command');
+    expect(rdbg.args.join(' ')).toContain('--port=${port}');
+  });
+
   it.runIf(process.platform !== 'win32')('launches rdbg with the program and its arguments on the command line', async () => {
     const bin = mkdtempSync(join(tmpdir(), 'omc-rdbg-bin-'));
     const log = join(bin, 'args.log');
@@ -685,6 +708,28 @@ describe('debug tool adapter table', () => {
     expect(gdb.command).toBe('gdb');
     expect(gdb.fileTypes).toContain('.c');
     expect(gdb.launchDefaults).toEqual({ stopOnEntry: true, stopAtBeginningOfMainSubprogram: true });
+  });
+
+  it('finds a Windows executable through PATHEXT when the command has no extension', () => {
+    const bin = mkdtempSync(join(tmpdir(), 'omc-win-bin-'));
+    const fake = join(bin, 'gdb.exe');
+    writeFileSync(fake, '');
+    chmodSync(fake, 0o755);
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const oldPath = process.env.PATH;
+    const oldPathext = process.env.PATHEXT;
+    try {
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      process.env.PATH = bin;
+      process.env.PATHEXT = '.COM;.EXE;.BAT;.CMD';
+      expect(findExecutable('gdb', work)).toBe(fake);
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+      process.env.PATH = oldPath;
+      if (oldPathext === undefined) delete process.env.PATHEXT;
+      else process.env.PATHEXT = oldPathext;
+      rmSync(bin, { recursive: true, force: true });
+    }
   });
 
   it('lists the adapters of a file type with a root marker above the program first, then in table order', () => {
