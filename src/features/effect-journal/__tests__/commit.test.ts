@@ -207,6 +207,14 @@ describe('effect_commit', () => {
     expect(existsSync(join(c.stateDir, 'effects'))).toBe(false);
   });
 
+  it('replays a terminal receipt without a provider command', async () => {
+    const c = freshCase();
+    await effectCommit(RELEASE_INPUT, c.options());
+    const replay = await effectCommit(RELEASE_INPUT, c.options({ providerCommand: undefined }));
+    expect(replay).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e1', replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
   it('rejects an empty effect_id, a bad effect_kind and array arguments as invalid_input', async () => {
     const c = freshCase();
     expect(await effectCommit({ ...RELEASE_INPUT, effect_id: '' }, c.options())).toMatchObject({ error: 'invalid_input' });
@@ -466,6 +474,21 @@ describe('effect_commit', () => {
     expect(effectFileCount(c, 'release')).toBe(0);
   });
 
+  it('rejects arguments that cannot be serialized as invalid_input', async () => {
+    const c = freshCase();
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const cases: Record<string, unknown>[] = [cyclic, { big: 1n }, { toJSON: () => undefined }];
+    for (const args of cases) {
+      await expect(effectCommit({ ...RELEASE_INPUT, effect_id: 'e37', args }, c.options())).resolves.toMatchObject({
+        ok: false,
+        error: 'invalid_input',
+      });
+    }
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+    expect(effectFileCount(c, 'release')).toBe(0);
+  });
+
   it('rejects args over the byte limit, including multibyte text', async () => {
     const c = freshCase();
     const cases = [
@@ -508,6 +531,17 @@ describe('effect_commit', () => {
     expect(
       resolveEffectByOwner({ stateDir: c.stateDir, effectId: '\ud800', decision: 'accepted', stdinIsTTY: true }),
     ).toMatchObject({ ok: false, error: 'invalid_input' });
+  });
+
+  it('refuses owner settlement of an intent record with a structured error', () => {
+    const c = freshCase();
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    expect(beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e36', bindingSha256 }).status).toBe('created');
+
+    expect(
+      resolveEffectByOwner({ stateDir: c.stateDir, effectId: 'e36', decision: 'rejected', stdinIsTTY: true }),
+    ).toMatchObject({ ok: false, error: 'effect_not_dispatched' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e36')?.state).toBe('intent');
   });
 
   it('hashes the same normalized JSON that is sent for nested non-plain values', async () => {

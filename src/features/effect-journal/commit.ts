@@ -37,7 +37,8 @@ export type EffectErrorCode =
   | 'owner_decision_required'
   | 'effect_not_found'
   | 'effect_ambiguous'
-  | 'effect_already_settled';
+  | 'effect_already_settled'
+  | 'effect_not_dispatched';
 
 export interface EffectCommitInput {
   effect_kind: string;
@@ -72,23 +73,30 @@ interface Locator {
 export async function effectCommit(input: EffectCommitInput, options: EffectCommitOptions): Promise<EffectCommitOutcome> {
   const checked = validateInput(input);
   if (!checked.ok) return { ok: false, error: 'invalid_input', message: checked.problem };
+
+  const binding = { effect_kind: input.effect_kind, args: checked.args, session_id: options.sessionId ?? null };
+  const bindingSha256 = sha256Hex(canonicalJson(binding));
+  let record = readEffectRecord(options.stateDir, input.effect_kind, input.effect_id);
+  if (record) {
+    if (record.binding_sha256 !== bindingSha256) {
+      return { ok: false, error: 'binding_conflict', message: `effect ${input.effect_id} was already recorded with other arguments` };
+    }
+    if (isTerminalState(record.state)) return outcomeOf(record, true);
+  }
   if (!options.providerCommand) {
     return { ok: false, error: 'provider_not_configured', message: 'OMC_EFFECT_PROVIDER_CMD is not set' };
   }
 
-  const binding = { effect_kind: input.effect_kind, args: checked.args, session_id: options.sessionId ?? null };
   const locator: Locator = {
     stateDir: options.stateDir,
     scope: input.effect_kind,
     key: input.effect_id,
-    bindingSha256: sha256Hex(canonicalJson(binding)),
+    bindingSha256,
     binding,
     providerCommand: options.providerCommand,
     timeoutMs: options.timeoutMs ?? PROVIDER_TIMEOUT_MS,
   };
-
   const guarantee = requiredGuarantee(options.rules, input.effect_kind);
-  let record = readEffectRecord(locator.stateDir, locator.scope, locator.key);
   if (!record) {
     if (guarantee) {
       const refusal = await qualifyProvider(locator, guarantee);
@@ -132,6 +140,13 @@ export function resolveEffectByOwner(input: {
     return { ok: false, error: 'effect_ambiguous', message: `effect ${input.effectId} exists in more than one scope` };
   }
   const [current] = found;
+  if (current.state === 'intent') {
+    return {
+      ok: false,
+      error: 'effect_not_dispatched',
+      message: `effect ${input.effectId} is still intent and must be retried before the owner can settle it`,
+    };
+  }
   const settled = transitionEffect({
     stateDir: input.stateDir,
     scope: current.scope,
