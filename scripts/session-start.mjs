@@ -724,10 +724,10 @@ function startStableFirstPredicate(omcRoot) {
 }
 
 // One fingerprint line for the sections that went out. It measures the context, so a failure never changes the output.
-// OMC_START_FINGERPRINT=0 or false turns the recording off; it is on by default.
+// Off by default; OMC_START_FINGERPRINT=1 or true turns the recording on.
 function recordStartFingerprintSafely(omcRoot, sessionId, source, sections) {
   if (sections.length === 0) return;
-  if (['0', 'false'].includes(String(process.env.OMC_START_FINGERPRINT ?? '').trim().toLowerCase())) return;
+  if (!['1', 'true'].includes(String(process.env.OMC_START_FINGERPRINT ?? '').trim().toLowerCase())) return;
   try {
     recordStartFingerprint(omcRoot, { sessionId, source, sections });
   } catch {
