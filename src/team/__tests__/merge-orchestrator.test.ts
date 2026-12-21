@@ -228,6 +228,12 @@ beforeEach(() => {
     (args) => args[0] === 'rev-parse' && args[1] === '--absolute-git-dir',
     (_args, cwd) => join(cwd ?? '', '.git'),
   );
+  // No user merge in progress: git exits 1 for `rev-parse -q --verify MERGE_HEAD`.
+  // Unhandled calls return empty output (success), which would make every merge refuse.
+  on(
+    (args) => args[0] === 'rev-parse' && args.includes('MERGE_HEAD'),
+    () => ({ throwStatus: 1 }),
+  );
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
   previousOmcStateDir = process.env.OMC_STATE_DIR;
