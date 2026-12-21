@@ -160,6 +160,16 @@ function isStaleSpeakerLock(path: string): boolean {
   }
 }
 
+/** A lock is abandoned only when its holder is dead: an old lock can still belong to a live operation. */
+function isAbandonedLock(path: string): boolean {
+  try {
+    const holder = Number.parseInt(readFileSync(path, "utf8").trim().split(/\s+/)[0] ?? "", 10);
+    return Number.isInteger(holder) && holder > 0 && !isProcessAlive(holder);
+  } catch {
+    return false;
+  }
+}
+
 /** Creates a lock file only when the path is free. */
 function tryCreateLock(path: string, owner: string): boolean {
   try {
@@ -189,7 +199,12 @@ function reapSpeakerLock(path: string): void {
   const owner = `${process.pid} ${randomUUID()}`;
   const deadline = Date.now() + SPEAKER_REAP_WAIT_MS;
   while (!tryCreateLock(gatePath, owner)) {
-    // Another process is reaping; the caller retries and re-checks the speaker lock after the gate is released.
+    if (isAbandonedLock(gatePath)) {
+      // A process that died while reaping leaves the gate behind; recover it instead of blocking every stop and start.
+      rmSync(gatePath, { force: true });
+      continue;
+    }
+    // Another live process is reaping; the caller retries and re-checks the speaker lock after the gate is released.
     if (Date.now() >= deadline) return;
     sleepSync(SPEAKER_LOCK_POLL_MS);
   }
@@ -211,12 +226,12 @@ function acquireSpeakerLock(): () => void {
   const deadline = Date.now() + SPEAKER_LOCK_WAIT_MS;
   for (;;) {
     if (tryCreateLock(path, owner)) return () => releaseLock(path, owner);
+    if (Date.now() >= deadline) {
+      throw new Error("the voice speaker is busy: another OMC process holds the speaker lock");
+    }
     if (isStaleSpeakerLock(path)) {
       reapSpeakerLock(path);
       continue;
-    }
-    if (Date.now() >= deadline) {
-      throw new Error("the voice speaker is busy: another OMC process holds the speaker lock");
     }
     sleepSync(SPEAKER_LOCK_POLL_MS);
   }
@@ -308,8 +323,18 @@ function stopSpeakingLocked(): StopResult {
   }
   const identity = getProcessStartIdentitySync(speaker.pid);
   if (identity === null) {
-    // An unverifiable pid may still be the live speaker. Keep the record and the text so a later stop can end it.
-    return { stopped: false, blocked: true };
+    if (isProcessAlive(speaker.pid)) {
+      // A live pid with a failed lookup may still be the speaker. Keep the record and the text so a later stop can end it.
+      return { stopped: false, blocked: true };
+    }
+    // The pid is gone: the runner was killed before its cleanup and no speech is running.
+    rmSync(recordPath, { force: true });
+    try {
+      rmSync(speaker.textPath, { force: true });
+    } catch {
+      // Best effort; the file is the runner's to remove when it is still alive.
+    }
+    return { stopped: false, blocked: false };
   }
   rmSync(recordPath, { force: true });
   const stopped = identity === speaker.startIdentity ? signalSpeaker(speaker) : false;
