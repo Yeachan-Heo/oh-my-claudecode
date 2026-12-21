@@ -17,7 +17,7 @@ const NOW = Date.now();
 const iso = (t) => new Date(t).toISOString();
 
 const root = mkdtempSync(join(tmpdir(), 'jev-account-probe-'));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
 
 let count = 0;
 /** A fresh state directory (breaker files) and log directory. */

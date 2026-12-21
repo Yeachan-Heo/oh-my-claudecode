@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +20,19 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
     resolve = done;
   });
   return { promise, resolve };
+}
+
+const workspaces: string[] = [];
+
+afterEach(() => {
+  for (const dir of workspaces.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+// realpath: the client keys a document by its real path, and on macOS tmpdir() is a link (/var -> /private/var).
+function tempWorkspace(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'lsp-client-lifecycle-')));
+  workspaces.push(dir);
+  return dir;
 }
 
 describe('LspClient.withOpenDocument', () => {
@@ -86,16 +99,20 @@ describe('LspClient.withOpenDocument', () => {
   });
 
   it('does not close a document that was already open before the operation', async () => {
-    const client = new LspClient('/tmp', SERVER_CONFIG);
-    const hostUri = 'file:///tmp/a.ts';
-    const state = client as unknown as { openDocuments: Set<string>; persistentDocuments: Set<string> };
-    state.openDocuments.add(hostUri);
-    state.persistentDocuments.add(hostUri);
+    const workspace = tempWorkspace();
+    const file = join(workspace, 'a.ts');
+    const client = new LspClient(workspace, SERVER_CONFIG);
+    // The key is the real path of the file (documentKey); hostUri is the URI the client sends (fileUri). Same here: the workspace is real.
+    const key = pathToFileURL(file).href;
+    const hostUri = pathToFileURL(file).href;
+    const state = client as unknown as { openDocuments: Map<string, string>; persistentDocuments: Set<string> };
+    state.openDocuments.set(key, hostUri);
+    state.persistentDocuments.add(key);
     const closeTransientDocument = vi
       .spyOn(client as unknown as { closeTransientDocument: (file: string) => Promise<void> }, 'closeTransientDocument')
       .mockResolvedValue();
 
-    await client.withOpenDocument('/tmp/a.ts', async () => undefined);
+    await client.withOpenDocument(file, async () => undefined);
 
     expect(closeTransientDocument).not.toHaveBeenCalled();
   });
@@ -483,13 +500,17 @@ describe('LspClient.withOpenDocument', () => {
   });
 
   it('rejects document operations queued by a retired connection generation', async () => {
-    const client = new LspClient('/tmp', SERVER_CONFIG);
+    const workspace = tempWorkspace();
+    const file = join(workspace, 'a.ts');
+    const key = pathToFileURL(file).href;
+    const hostUri = pathToFileURL(file).href;
+    const client = new LspClient(workspace, SERVER_CONFIG);
     const operationGate = deferred();
     const state = client as unknown as {
       connectionGeneration: number;
       disconnected: boolean;
       terminalError: Error | null;
-      openDocuments: Set<string>;
+      openDocuments: Map<string, string>;
       persistentDocuments: Set<string>;
       ensureDocumentOpen: (file: string) => Promise<void>;
     };
@@ -497,24 +518,24 @@ describe('LspClient.withOpenDocument', () => {
     vi.spyOn(state, 'ensureDocumentOpen').mockResolvedValue();
     let operationStarted = false;
 
-    const active = client.withOpenDocument('/tmp/a.ts', async () => {
+    const active = client.withOpenDocument(file, async () => {
       operationStarted = true;
       await operationGate.promise;
     });
     await vi.waitFor(() => expect(operationStarted).toBe(true));
-    const staleClose = client.closeDocument('/tmp/a.ts');
+    const staleClose = client.closeDocument(file);
     const staleRejection = expect(staleClose).rejects.toThrow('connection was replaced');
 
     client.forceKill();
     state.connectionGeneration++;
     state.disconnected = false;
     state.terminalError = null;
-    state.openDocuments.add('file:///tmp/a.ts');
-    state.persistentDocuments.add('file:///tmp/a.ts');
+    state.openDocuments.set(key, hostUri);
+    state.persistentDocuments.add(key);
 
     await staleRejection;
-    expect(state.openDocuments.has('file:///tmp/a.ts')).toBe(true);
-    expect(state.persistentDocuments.has('file:///tmp/a.ts')).toBe(true);
+    expect(state.openDocuments.has(key)).toBe(true);
+    expect(state.persistentDocuments.has(key)).toBe(true);
     operationGate.resolve();
     await active;
   });
