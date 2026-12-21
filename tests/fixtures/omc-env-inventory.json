@@ -1754,8 +1754,28 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PLIVO_AUTH_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TELNYX_API_KEY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TWILIO_AUTH_TOKEN",
+      "class": "internal"
+    },
+    {
       "name": "OMC_VOICE",
       "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_CALL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REALTIME_API_KEY",
+      "class": "internal"
     },
     {
       "name": "OMC_VOICE_LANG",

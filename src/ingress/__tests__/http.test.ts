@@ -73,7 +73,8 @@ describe('ingress receiver', () => {
     expect(calls).toEqual([]);
   });
 
-  it('refuses to start without a token', async () => {
-    await expect(startIngress({ port: 0, token: '', routes: [] })).rejects.toThrow(/token/);
+  it('refuses to start with a bearer route and no token', async () => {
+    const route = { method: 'POST' as const, path: '/hook', handle: async () => ({ status: 200 }) };
+    await expect(startIngress({ port: 0, token: '', routes: [route] })).rejects.toThrow(/token/);
   });
 });

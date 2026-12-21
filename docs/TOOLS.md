@@ -1249,6 +1249,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (also switched on by `OMC_HOMEASSISTANT=1`; needs `HASS_TOKEN`, and `HASS_URL` if not the default) |
+| `voice` | `voice_call` (also needs `OMC_VOICE_CALL=1`) |
 
 ### Binary analysis (`binary`)
 
@@ -1324,6 +1325,18 @@ Lists Home Assistant services by domain, so a model can see which actions a devi
 
 Calls a service: `domain`, `service`, optional `entity_id` and a `data` object. The domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio` and `rest_command` are refused, and the result never carries the token.
 
+## Voice calls
+
+Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `defaultPolicy`; `staleCallReaperSeconds`). Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+
+Actions: `initiate_call` (`to`, `task`, optional `policy` and `mode`), `steer_call` (`callId`, `text`), `continue_call` (`callId`), `speak_to_user` (`callId`, `text`), `end_call` (`callId`; writes the report to the owner's pane and to `<stateDir>/<callId>.report.md`), `get_status` (`callId`). Calls are kept in `calls.jsonl`, mode 0600.
+
+Policy: `none` lets the agent speak no line of its own; `safe-read-only` and `owner` let it answer alone with no tools. `owner` also tells it to propose actions and not promise them.
+
+Mode `classic` on Twilio uses speech turns (Twilio does speech recognition and synthesis). Mode `realtime` on Twilio bridges the call to a live voice session; the session asks the agent through `agent_consult`. Telnyx and Plivo calls are outbound speech only: the opening line and the owner's lines are spoken, the callee's words are not captured.
+
+The result of every action is untrusted data.
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -1356,6 +1369,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `voice` | `voice_call` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

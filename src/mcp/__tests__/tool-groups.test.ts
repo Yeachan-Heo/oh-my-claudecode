@@ -46,9 +46,9 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has sixteen opt-in groups, each a category of the registry', () => {
-    // The earlier opt-in groups, plus acp, binary, memory-directives, artifact and homeassistant (homeassistant last).
-    expect(OPT_IN_GROUPS).toHaveLength(16);
+  it('has seventeen opt-in groups, each a category of the registry', () => {
+    // The earlier opt-in groups, plus acp, binary, memory-directives, artifact, homeassistant and voice (voice last).
+    expect(OPT_IN_GROUPS).toHaveLength(17);
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
     expect(OPT_IN_GROUPS).toContain('homeassistant');

@@ -62,7 +62,8 @@ export async function runIsolated(input: { key: string; prompt: string; outDir: 
   return file;
 }
 
-function claudeReply(prompt: string): Promise<string> {
+/** One isolated claude run: the prompt goes to stdin, the reply is its stdout. Shared with the voice calls. */
+export function claudeReply(prompt: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(
       'claude',

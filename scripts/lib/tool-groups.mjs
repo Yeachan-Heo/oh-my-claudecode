@@ -42,6 +42,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'memory-directives': 'memory-directives',
   'artifact': 'artifact',
   'homeassistant': 'homeassistant',
+  'voice': 'voice',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -62,6 +63,7 @@ const OPT_IN_GROUPS = [
   'memory-directives',
   'artifact',
   'homeassistant',
+  'voice',
 ];
 
 function parseGroupList(value) {

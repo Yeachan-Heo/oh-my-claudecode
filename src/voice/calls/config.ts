@@ -1,0 +1,122 @@
+/**
+ * Voice calls: the switch and the calls file. The switch is OMC_VOICE_CALL=1 and the voice group must also be named in
+ * OMC_ENABLE_TOOLS. Provider settings live in `<claude config dir>/.omc/voice/calls.json`; provider secrets come from
+ * the environment (OMC_TWILIO_AUTH_TOKEN, OMC_TELNYX_API_KEY, OMC_PLIVO_AUTH_TOKEN, OMC_VOICE_REALTIME_API_KEY) and are
+ * never written to the file. A missing file means the `mock` provider, which places no real calls.
+ */
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
+
+export const CALL_PROVIDERS = ['mock', 'twilio', 'telnyx', 'plivo'] as const;
+export type CallProviderName = (typeof CALL_PROVIDERS)[number];
+
+/** What the agent may do on a call: `none` speaks only the owner's lines, the others let the agent answer on its own. */
+export const CALL_POLICIES = ['none', 'safe-read-only', 'owner'] as const;
+export type CallPolicy = (typeof CALL_POLICIES)[number];
+
+export interface CallsConfig {
+  provider: CallProviderName;
+  /** Public https address of the receiver, as the provider reaches it (a tunnel the owner runs). Not needed for `mock`. */
+  publicBaseUrl?: string;
+  /** Local port of the receiver on 127.0.0.1. */
+  port: number;
+  /** Caller ID in E.164. */
+  from?: string;
+  /** Twilio Account SID, Plivo Auth ID or Telnyx connection ID, depending on the provider. */
+  accountId?: string;
+  /** Base64 Ed25519 public key of the Telnyx account, for the webhook signature. */
+  telnyxPublicKey?: string;
+  /** Speech language for Twilio TwiML, such as en-US. */
+  language: string;
+  /** Policy of a call that does not name one. */
+  defaultPolicy: CallPolicy;
+  /** A call with no answer for this long is marked failed:stale. */
+  staleCallReaperSeconds: number;
+  /** Model of the realtime voice session. */
+  realtimeModel: string;
+  /** Responses model that answers the agent_consult calls of a realtime session. */
+  consultModel: string;
+}
+
+export function voiceCallEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OMC_VOICE_CALL === '1';
+}
+
+export function callsConfigPath(): string {
+  return join(getClaudeConfigDir(), '.omc', 'voice', 'calls.json');
+}
+
+const DEFAULTS: CallsConfig = {
+  provider: 'mock',
+  port: 8787,
+  language: 'en-US',
+  defaultPolicy: 'none',
+  staleCallReaperSeconds: 600,
+  realtimeModel: 'gpt-live-1.2',
+  consultModel: 'gpt-6-luna',
+};
+
+/** Reads and checks the calls file. Unknown or malformed values are refused by name. */
+export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
+  if (!existsSync(file)) return { ...DEFAULTS };
+  const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+  const provider = raw.provider ?? DEFAULTS.provider;
+  if (!(CALL_PROVIDERS as readonly unknown[]).includes(provider)) {
+    throw new Error(`calls.json provider must be one of ${CALL_PROVIDERS.join(', ')}`);
+  }
+  const port = raw.port ?? DEFAULTS.port;
+  if (!Number.isSafeInteger(port) || (port as number) < 1 || (port as number) > 65535) {
+    throw new Error('calls.json port must be a port number');
+  }
+  const publicBaseUrl = optionalString(raw, 'publicBaseUrl');
+  if (publicBaseUrl !== undefined) assertPublicBaseUrl(publicBaseUrl);
+  if (provider !== 'mock' && publicBaseUrl === undefined) {
+    throw new Error(`calls.json publicBaseUrl is required for provider ${String(provider)}`);
+  }
+  const from = optionalString(raw, 'from');
+  if (from !== undefined && !/^\+[1-9][0-9]{6,14}$/.test(from)) throw new Error('calls.json from must be an E.164 number');
+  const defaultPolicy = raw.defaultPolicy ?? DEFAULTS.defaultPolicy;
+  if (!(CALL_POLICIES as readonly unknown[]).includes(defaultPolicy)) {
+    throw new Error(`calls.json defaultPolicy must be one of ${CALL_POLICIES.join(', ')}`);
+  }
+  const stale = raw.staleCallReaperSeconds ?? DEFAULTS.staleCallReaperSeconds;
+  if (!Number.isSafeInteger(stale) || (stale as number) < 1) {
+    throw new Error('calls.json staleCallReaperSeconds must be a whole number of seconds, at least 1');
+  }
+  return {
+    provider: provider as CallProviderName,
+    publicBaseUrl: publicBaseUrl?.replace(/\/+$/, ''),
+    port: port as number,
+    from,
+    accountId: optionalString(raw, 'accountId'),
+    telnyxPublicKey: optionalString(raw, 'telnyxPublicKey'),
+    language: optionalString(raw, 'language') ?? DEFAULTS.language,
+    defaultPolicy: defaultPolicy as CallPolicy,
+    staleCallReaperSeconds: stale as number,
+    realtimeModel: optionalString(raw, 'realtimeModel') ?? DEFAULTS.realtimeModel,
+    consultModel: optionalString(raw, 'consultModel') ?? DEFAULTS.consultModel,
+  };
+}
+
+function optionalString(raw: Record<string, unknown>, key: string): string | undefined {
+  const value = raw[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length === 0) throw new Error(`calls.json ${key} must be a non-empty string`);
+  return value;
+}
+
+/** https is required. Plain http is accepted only for the loopback address, for a receiver tested on the same machine. */
+function assertPublicBaseUrl(value: string): void {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error('calls.json publicBaseUrl must be a URL');
+  }
+  const loopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
+    throw new Error('calls.json publicBaseUrl must be https');
+  }
+  if (url.search !== '' || url.hash !== '') throw new Error('calls.json publicBaseUrl must not carry a query or fragment');
+}
