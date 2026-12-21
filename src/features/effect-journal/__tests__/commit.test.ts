@@ -272,7 +272,7 @@ describe('effect_commit', () => {
     expect(callCounts(c).accept).toBe(1);
   });
 
-  it.each([['describe_down'], ['describe_bad_shape'], ['unqualified'], ['no_readback']])(
+  it.each([['describe_down'], ['describe_bad_shape'], ['describe_mixed_shape'], ['unqualified'], ['no_readback']])(
     'refuses before dispatch when describe does not qualify the provider (%s)',
     async (mode) => {
       const c = freshCase();
