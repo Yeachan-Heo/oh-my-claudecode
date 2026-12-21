@@ -68,7 +68,19 @@ export function createOmcToolsServer(context?: OmcToolContext) {
  * Tools will be available as mcp__t__<tool_name>.
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
-export const omcToolsServer = createOmcToolsServer();
+export const omcToolsServer = createOmcToolsServer({ workingDirectory: process.cwd() });
+
+const sessionToolsServers = new Map<string, ReturnType<typeof createOmcToolsServer>>([[process.cwd(), omcToolsServer]]);
+
+/** The in-process server bound to a session's captured working directory (shared per directory). */
+export function getOmcToolsServerForWorkingDirectory(workingDirectory: string) {
+  let server = sessionToolsServers.get(workingDirectory);
+  if (server === undefined) {
+    server = createOmcToolsServer({ workingDirectory });
+    sessionToolsServers.set(workingDirectory, server);
+  }
+  return server;
+}
 
 /** Async callers share the same eagerly constructed ESM singleton. */
 export async function getOmcToolsServer() {

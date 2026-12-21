@@ -254,6 +254,7 @@ async function githubView(args: unknown, context?: GithubToolContext): Promise<T
       comments,
       inlineComments,
       refresh,
+      workingDirectory: cwd,
       fetchView: (credential) => fetchGhView(kind, repo, number, comments, inlineComments, credential, cwd),
     });
     const framed = frameUntrusted(view.text, FRAME_META);

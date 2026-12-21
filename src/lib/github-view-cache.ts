@@ -9,7 +9,7 @@
 import { createHash, randomBytes } from 'crypto';
 import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from 'fs';
 import { homedir } from 'os';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import { runGhProcess } from './gh-process.js';
 import { atomicWriteJsonSync } from './atomic-write.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
@@ -34,6 +34,8 @@ export interface ViewRequest {
   /** Whether a pr with comments also fetches its inline review comments. Default true. */
   inlineComments?: boolean;
   refresh: boolean;
+  /** Session working directory used to resolve relative gh configuration paths. Default process.cwd(). */
+  workingDirectory?: string;
   /** Fetches the view text from gh with the fingerprinted credential, or ambient auth when the cache is disabled. */
   fetchView: (credential?: ViewCredential) => Promise<string>;
 }
@@ -87,17 +89,17 @@ function cacheDir(): string {
   return pluginData ? join(pluginData, 'github-cache') : getGlobalOmcStatePath('github-cache');
 }
 
-function ghConfigDir(): string {
-  if (process.env.GH_CONFIG_DIR) return process.env.GH_CONFIG_DIR;
-  if (process.env.XDG_CONFIG_HOME) return join(process.env.XDG_CONFIG_HOME, 'gh');
+function ghConfigDir(cwd: string): string {
+  if (process.env.GH_CONFIG_DIR) return resolve(cwd, process.env.GH_CONFIG_DIR);
+  if (process.env.XDG_CONFIG_HOME) return join(resolve(cwd, process.env.XDG_CONFIG_HOME), 'gh');
   const appData = process.env.AppData ?? process.env.APPDATA;
-  if (process.platform === 'win32' && appData) return join(appData, 'GitHub CLI');
+  if (process.platform === 'win32' && appData) return join(resolve(cwd, appData), 'GitHub CLI');
   return join(homedir(), '.config', 'gh');
 }
 
-function readHostsFile(): string | undefined {
+function readHostsFile(cwd: string): string | undefined {
   try {
-    return readFileSync(join(ghConfigDir(), 'hosts.yml'), 'utf8');
+    return readFileSync(join(ghConfigDir(cwd), 'hosts.yml'), 'utf8');
   } catch {
     return undefined;
   }
@@ -108,11 +110,12 @@ function readHostsFile(): string | undefined {
  * the system keyring, so the hosts file alone does not identify the credential: a replaced token must change the
  * fingerprint.
  */
-async function activeGhToken(host: string): Promise<string | undefined> {
+async function activeGhToken(host: string, cwd: string): Promise<string | undefined> {
   try {
     const stdout = await runGhProcess(['auth', 'token', '--hostname', host], {
       timeoutMs: GH_TOKEN_TIMEOUT_MS,
       maxBufferBytes: 1024 * 1024,
+      cwd,
     });
     const token = stdout.trim();
     return token || undefined;
@@ -359,8 +362,8 @@ interface ResolvedAuth {
   credential: ViewCredential;
 }
 
-async function resolveAuth(repo?: string): Promise<ResolvedAuth | undefined> {
-  const hostsFile = readHostsFile();
+async function resolveAuth(repo?: string, cwd = process.cwd()): Promise<ResolvedAuth | undefined> {
+  const hostsFile = readHostsFile(cwd);
   const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
   if (configured === undefined) return undefined;
   const host = targetHost(repo, configured);
@@ -384,7 +387,7 @@ async function resolveAuth(repo?: string): Promise<ResolvedAuth | undefined> {
   if (!found) return undefined;
   let token = effective?.value;
   if (token === undefined) {
-    token = await activeGhToken(host);
+    token = await activeGhToken(host, cwd);
     if (token === undefined) return undefined;
     parts.push(`token:${token}`);
   }
@@ -399,8 +402,8 @@ async function resolveAuth(repo?: string): Promise<ResolvedAuth | undefined> {
  * file, so a stored view is handed out only to the same credentials. Without a token that can be included, reuse is
  * disabled.
  */
-export async function credentialAuthKey(repo?: string): Promise<string | undefined> {
-  return (await resolveAuth(repo))?.key;
+export async function credentialAuthKey(repo?: string, cwd = process.cwd()): Promise<string | undefined> {
+  return (await resolveAuth(repo, cwd))?.key;
 }
 
 /** The file that holds one view: a hash of `authKey|owner/name|kind|number|comments|inlineComments`. */
@@ -533,21 +536,45 @@ function lockOwnerIsAlive(lock: string): boolean {
   }
 }
 
+/** Create a lock file exclusively and write its complete token; remove a newly created file when initialization fails. */
+function createOwnedLock(path: string, token: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(path, 'wx', 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  }
+  try {
+    const bytes = Buffer.from(token, 'utf8');
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = writeSync(fd, bytes, offset, bytes.length - offset);
+      if (written <= 0) throw new Error('view cache lock token write failed');
+      offset += written;
+    }
+    closeSync(fd);
+    return true;
+  } catch (error) {
+    try {
+      closeSync(fd);
+    } catch {
+      // already closed
+    }
+    try {
+      rmSync(path, { force: true });
+    } catch {
+      // best-effort cleanup of the incomplete lock
+    }
+    throw error;
+  }
+}
+
 async function acquireReaperLock(lock: string, deadline: number): Promise<string> {
   const reaper = `${lock}.reap`;
   for (;;) {
     const token = newLockToken();
-    try {
-      const fd = openSync(reaper, 'wx', 0o600);
-      try {
-        writeSync(fd, token);
-      } finally {
-        closeSync(fd);
-      }
-      return token;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
+    if (createOwnedLock(reaper, token)) return token;
     try {
       const info = lstatSync(reaper);
       if (info.isSymbolicLink()) throw new Error('view cache lock is a symlink');
@@ -620,19 +647,7 @@ async function withFileLock<T>(dir: string, file: string, fn: (fence: LockFence)
   const deadline = start + LOCK_TIMEOUT_MS;
   for (;;) {
     const token = newLockToken();
-    let locked = false;
-    try {
-      const fd = openSync(lock, 'wx', 0o600);
-      try {
-        writeSync(fd, token);
-      } finally {
-        closeSync(fd);
-      }
-      locked = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-    if (locked) {
+    if (createOwnedLock(lock, token)) {
       const fence: LockFence = {
         owned: () => {
           try {
@@ -730,16 +745,17 @@ export function formatFreshnessNote(status: ViewStatus, fetchedAt: number, now: 
  * from memory when `refresh` is set. A failed fetch rejects, and nothing is stored.
  */
 export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
-  const auth = await resolveAuth(request.repo);
+  const auth = await resolveAuth(request.repo, request.workingDirectory ?? process.cwd());
   if (auth === undefined) {
     return { text: await request.fetchView(), status: 'disabled', fetchedAt: Date.now() };
   }
   const fetchView = () => request.fetchView(auth.credential);
   const authKey = auth.key;
   const dir = cacheDir();
-  const now = Date.now();
+  const sweepNow = Date.now();
   const hardMs = hardTtlMs();
-  await sweepIfDue(dir, hardMs, now);
+  await sweepIfDue(dir, hardMs, sweepNow);
+  const now = Date.now();
   const inlineComments = request.inlineComments ?? true;
   const file = viewFileName(authKey, request.repo, request.kind, request.number, request.comments, inlineComments);
   if (!request.refresh) {

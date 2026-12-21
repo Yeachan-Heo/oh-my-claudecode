@@ -717,6 +717,131 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(stored.text).not.toContain('background old');
   });
 
+  it('binds the session working directory for default-directory sessions across a later chdir', async () => {
+    const dirA = join(root, 'session-a');
+    const dirB = join(root, 'session-b');
+    mkdirSync(dirA);
+    mkdirSync(dirB);
+    writeFileSync(join(dirA, 'repo.txt'), 'a/b\n');
+    writeFileSync(join(dirB, 'repo.txt'), 'c/d\n');
+    const savedEnable = process.env.OMC_ENABLE_TOOLS;
+    process.env.OMC_ENABLE_TOOLS = 'github';
+    try {
+      process.chdir(dirA);
+      vi.resetModules();
+      const { createOmcSession } = await import('../../index.js');
+      const session = createOmcSession({ workingDirectory: dirA, skipConfigLoad: true, skipContextInjection: true });
+      process.chdir(dirB);
+      const server = (session.queryOptions.options.mcpServers as Record<string, unknown>).t as unknown as {
+        instance: {
+          _registeredTools: Record<
+            string,
+            { handler: (args: unknown, extra: unknown) => Promise<ToolResult> }
+          >;
+        };
+      };
+      const result = await server.instance._registeredTools.github_view.handler({ kind: 'issue', number: 1 }, {});
+      expect(firstLine(result)).toBe('Fetched live');
+      expect(textOf(result)).toContain('Issue 1');
+      expect(callsOf('issue')[0]).toEqual(['issue', 'view', '1', '--repo', 'github.com/a/b']);
+    } finally {
+      process.chdir(join(root, 'work'));
+      if (savedEnable === undefined) delete process.env.OMC_ENABLE_TOOLS;
+      else process.env.OMC_ENABLE_TOOLS = savedEnable;
+      vi.resetModules();
+    }
+  });
+
+  it('resolves relative gh credentials in the session working directory', async () => {
+    delete process.env.GH_TOKEN;
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.GH_ENTERPRISE_TOKEN;
+    delete process.env.GITHUB_ENTERPRISE_TOKEN;
+    const other = join(root, 'cred-work');
+    mkdirSync(other);
+    mkdirSync(join(other, 'rel-gh'));
+    writeFileSync(join(other, 'rel-gh', 'hosts.yml'), 'github.com:\n  user: session\n');
+    writeFileSync(join(other, 'token.txt'), 'token-session\n');
+    process.env.GH_CONFIG_DIR = 'rel-gh';
+    process.env.FAKE_GH_TOKEN_FILE = 'token.txt';
+    process.env.FAKE_GH_REPORT_TOKEN = '1';
+    const handler = tool.handler as (
+      args: unknown,
+      context?: { workingDirectory?: string },
+    ) => Promise<ToolResult>;
+    const result = await handler({ kind: 'issue', number: 1, repo: 'a/b' }, { workingDirectory: other });
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(textOf(result)).toContain('token=token-session');
+  });
+
+  it('recomputes freshness after a due sweep waits on another expired view lock', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const unrelated = `${'b'.repeat(64)}.json`;
+    writeFileSync(join(cacheDir, unrelated), JSON.stringify({ fetchedAt: T0 - 5_000, text: 'expired' }));
+    writeFileSync(join(cacheDir, `${unrelated}.lock`), 'held-writer', { mode: 0o600 });
+    process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = '1';
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.resetModules();
+    const { buildOptInTools } = await import('../opt-in-tools.js');
+    const freshTool = buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view') as unknown as GithubTool;
+    vi.setSystemTime(T0 + 100);
+    const advance = setTimeout(() => vi.setSystemTime(T0 + 2_200), 250);
+    const started = performance.now();
+    const result = await freshTool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    clearTimeout(advance);
+    const elapsed = performance.now() - started;
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(elapsed).toBeGreaterThan(1_500);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('could not remove a stored view: timed out waiting for the view cache lock'),
+    );
+  });
+
+  it('writes the complete lock token when the first write is short', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    vi.resetModules();
+    const actualFs = await vi.importActual<typeof import('fs')>('fs');
+    const shortBytes = String(process.pid).length + 1;
+    let shortWrites = 0;
+    vi.doMock('fs', () => ({
+      ...actualFs,
+      writeSync: (fd: number, buffer: Buffer | string, offset?: number, length?: number, position?: number): number => {
+        if (shortWrites === 0) {
+          shortWrites += 1;
+          const data = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+          const start = offset ?? 0;
+          return (actualFs.writeSync as (...args: unknown[]) => number)(
+            fd,
+            data,
+            start,
+            Math.min(shortBytes, data.length - start),
+            position,
+          );
+        }
+        return (actualFs.writeSync as (...args: unknown[]) => number)(fd, buffer, offset, length, position);
+      },
+    }));
+    try {
+      const { buildOptInTools } = await import('../opt-in-tools.js');
+      const loaded = buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view') as unknown as GithubTool;
+      const result = await loaded.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+      expect(firstLine(result)).toBe('Fetched live');
+      expect(shortWrites).toBe(1);
+      expect(existsSync(lock)).toBe(false);
+      expect(existsSync(`${lock}.reap`)).toBe(false);
+      expect(JSON.parse(readFileSync(path, 'utf8')).text).toContain('issue body');
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
+  });
+
   it('does not publish a background claim that outlived the hard TTL after its ordering record was swept', async () => {
     process.env.OMC_GITHUB_CACHE_SOFT_TTL_SEC = '0';
     process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = '1';
