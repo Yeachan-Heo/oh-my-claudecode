@@ -1,6 +1,6 @@
 ---
 name: babysit
-description: "Drive an open PR to merge-ready on the watch-pr verdict policy — watch checks and review state, fix CI, address comments; never merges, rebases, or force-pushes. For 'get this green' or 'babysit PR #N'."
+description: "Capture one explicit repository/PR observation with native watch-pr (or classify a supplied one), fix the reported blockers, and stop at merge-readiness. Never merges, rebases, or force-pushes."
 aliases: []
 metadata:
   credits:
@@ -15,128 +15,86 @@ metadata:
 
 # Babysit
 
-Keep an open PR moving toward merge-ready: watch its checks, review threads,
-and mergeability; act on what blocks them; and report evidence. The PR's
-merge stays with the human — green is not safe, and this skill never merges,
-rebases, or force-pushes.
+Move the requested PR or stack toward merge-readiness using complete, identity-pinned observations. A clear verdict is readiness, not permission to merge or evidence that the change was verified.
 
-## When to use
+## Observation boundary
 
-- "get this PR green", "babysit PR #N", "address the review-bot comments"
-- the user wants a PR they opened earlier driven to merge-ready while they
-  are away
+Run once when the user supplies fresh facts, asks for an authorized one-shot capture, or an authorized external event supplies them. In Orca, return control after each observation. Do not start a poller, watcher, sleep loop, daemon, or persistent mode. Nothing here discovers PRs, retries, merges, or authenticates.
 
-## When not to use
+Two explicit one-shot steps exist. Capture reads one observation of the explicit targets from GitHub through the user's existing `gh` login and prints it as JSON. Status classifies a supplied observation and prints the verdict envelope. Both are bounded single invocations that emit one JSON object and exit.
 
-- merely opening a PR (no monitoring is implied)
-- the user asks to land or ship a green stack — that decision belongs to the
-  user; report merge-readiness and stop
+For an installed build, run the feature entries directly after resolving the installed package root as `$root`.
 
-## Loop
+```sh
+node "$root/dist/features/watch-pr/capture-cli.js" --repo OWNER/REPO --pr N [--pr N ...] [--mode single|stack|queued-stack] [--timeout SECONDS] > observation.json
+node "$root/dist/features/watch-pr/cli.js" --status-only --input observation.json
+```
 
-Declare the mode before the first poll: which PR, and whether bot comments
-are in scope.
+For a source checkout with dependencies installed, use the actual TypeScript entries.
 
-1. **Read state** via `gh`: `gh pr view <N> --json state,mergeable,mergeStateStatus,reviewDecision,isDraft,headRefOid,headRefName`
-   and `gh pr checks <N> --json name,bucket` (bucket is `pass`/`fail`/`pending`/`skipping`/`cancel`).
-   Normalize before classifying: `mergeable` arrives uppercased
-   (`MERGEABLE`/`CONFLICTING`, `UNKNOWN` or empty while GitHub computes it),
-   and `reviewDecision` is an **empty string** when no review exists — not
-   `none`. Exit codes: `gh pr checks --json` exits 0 even when checks
-   **fail** — judge by `bucket`, never the exit code; with no checks
-   configured it exits 1 printing "no checks reported", which is the
-   no-checks path, not an error.
-   Treat aggregate `mergeStateStatus=BLOCKED` as blocked and `UNKNOWN` as waiting before allowing ready. Confirm the first read reports the requested PR before acting on it.
-2. **Apply the watch-pr verdict policy** (`src/features/watch-pr/policy.ts`
-   semantics, embedded below). Do not eyeball; classify.
-   Determine `reviewRequired` from the repository's branch-protection
-   settings (for example, `gh api repos/OWNER/REPO/branches/BRANCH/protection`
-   and the `required_pull_request_reviews` field); a ruleset that requires
-   reviews independently of classic branch protection counts the same way.
-   Pass that boolean into the
-   policy; do not treat an empty review decision as a blocker when the branch
-   does not require approval.
-3. **Act on the verdict** — every lane gets the polled identity: pass the
-   repo and PR number explicitly and verify the checkout sits on that PR's
-   head before mutating anything. Bare `gh pr checks`/`gh pr view` select
-   whatever PR owns the current branch, which need not be the one babysit
-   polls.
-   - failing check → `fix-ci` (classify real/flaky/environmental, then fix; pass the target repo, PR number, head SHA, and base branch)
-   - requested changes or unresolved review threads → `get-pr-comments` on
-     the polled repo and PR number — triage threads, then address each
-     through the review lane; reply to
-     threads you resolve; dismiss bot noise with a concrete reason instead
-     of churning code. Read the threads surface (`comments`/`reviews` via
-     the get-pr-comments fetch) even when `reviewDecision` is empty or
-     `approved` — a non-blocking review or a comment after approval leaves
-     the decision clean while real threads stand — and never report `ready`
-     while an in-scope thread is untriaged
-   - conflicts → `fix-merge-conflicts` **in its no-rebase mode**, run on the
-     polled PR's owned checkout: resolve
-     with a merge commit only. Never rebase and never force-push here —
-     this constraint overrides that skill's own-branch rebase option,
-     because babysit's contract forbids both. If the branch is not ours to
-     resolve, report to the branch owner instead
-   - mergeability unknown → wait one interval and re-read; it is never an
-     error
-   - draft or missing review → report what is missing; do not self-approve
-4. **Ledger discipline**: watch verdicts (`ready`/`waiting`/`blocked`/`gone`)
-   are gate states, not verification — never write them into the
-   verification ledger, whose vocabulary is separate. Append a verification
-   ledger row (the writer's canonical path under OMC's state root) only
-   when *you* executed a check
-   yourself — e.g. a `fix-ci` rerun went green (`unit-test-verified`, with
-   the command as evidence). One row per executed check, never per poll.
-   Write it through the repository writer so header creation, locking, and
-   validation are enforced. Resolve the installed package root the
-   figure-it-out way: plugin-root variables first, then walk the installed
-   `oh-my-claudecode` package from the working directory — and report the
-   resolution failure instead of skipping the write:
+```sh
+node --import tsx src/features/watch-pr/capture-cli.ts --repo OWNER/REPO --pr N [--pr N ...] [--mode single|stack|queued-stack] [--timeout SECONDS] > observation.json
+node --import tsx src/features/watch-pr/cli.ts --status-only --input observation.json
+```
 
-   ```sh
-   node --input-type=module -e "const {createRequire}=await import('node:module'); const path=await import('node:path'); const {pathToFileURL}=await import('node:url'); let root=process.env.CLAUDE_PLUGIN_ROOT||process.env.OMC_PLUGIN_ROOT; if(!root){ const req=createRequire(process.cwd()+'/package.json'); for (const name of ['oh-my-claude-sisyphus','oh-my-claudecode']) { try { root=path.dirname(req.resolve(name+'/package.json')); break; } catch {} } } if(!root) throw new Error('cannot resolve the installed package root; set CLAUDE_PLUGIN_ROOT or OMC_PLUGIN_ROOT'); const {appendLedgerEntry,defaultLedgerPath}=await import(pathToFileURL(root+'/dist/features/verification-ledger/index.js').href); await appendLedgerEntry(defaultLedgerPath(),{ts:new Date().toISOString(),kind:'babysit',ref:'<N>',sha:'<HEAD_SHA>',verdict:'unit-test-verified',evidence:'<command>',verifier:'babysit'});"
-   ```
-   The writer owns the exact seven-column TSV layout; do not append raw rows.
-5. **Report**: verdict, what changed since the last poll, what is still
-   blocking, and the exact commands you ran. Every claim carries its
-   evidence.
+Repeated `--pr` flags define the stack order and every PR must be listed. Omit `--input` or use `--input -` for status stdin. Capture output and status input share a 16 MiB limit; an oversized capture is rejected with a typed ERROR instead of emitting an unreadable observation. There is no shared `omc watch-pr` registration.
 
-Poll with `gh pr checks --watch` or a sleep loop at a stated interval; state
-the interval. Stop when the PR is merge-ready, merged, closed, or the user
-says stop, and say which.
+Capture uses the existing `gh` login, which belongs to the user. Never index, read, copy, or forward credentials or tokens. If `gh` is unauthenticated or the repository is inaccessible, the command fails with a typed error and a nonzero exit. Report it and stop. Do not retry with another identity, log in, or fall back to unauthenticated discovery.
 
-## The verdict policy
+Capture binds every read to the head SHA reported by the initial PR view. All acquisition uses SHA-bound GraphQL pages. It never runs `gh pr checks`, lists PRs, or uses `gh`'s exit code as a verdict. A head that moves between observations is a legitimate new observation. A surface that cannot be fully read is preserved as a typed `unavailable` failure, never downgraded to passing or "not configured".
 
-Classification order, first match wins:
+## Supply complete facts
 
-- conflicts, `mergeStateStatus=BLOCKED`, `DIRTY`, or `BEHIND` → **blocked** (merge conflicts or another aggregate gate; the branch owner decides the resolution)
-- any failed check → **blocked** (fix lane)
-- any canceled check → **blocked** (bucket `cancel`; rerun or clear it — a canceled check is not a green gate)
-- changes requested → **blocked** (review lane)
-- branch protection or rulesets require reviews, and approval is missing → **blocked** (needs a human reviewer; never self-approve)
-- mergeability or `mergeStateStatus=UNKNOWN` or `DRAFT` → **waiting** (re-poll; not an error). `HAS_HOOKS` is not a wait: GitHub defines it as mergeable with passing commit status and pre-receive hooks — the hooks belong to the merge attempt, so an otherwise green PR with `HAS_HOOKS` classifies normally
-- pending checks → **waiting**
-- no checks configured → **waiting** until the same head SHA has shown no
-  checks for a 60-second confirmation window; only then is the absence
-  real. A first sighting of "no checks" is never readiness. Before serving
-  that window, check whether the repo has PR-triggered workflows at all
-  (`.github/workflows/`, or a run on another PR): when workflows exist but
-  this head shows none — observed in the wild on path-filtered and
-  skipped-event pushes — cross-check `gh run list --branch <head>`; a
-  persistent zero-run anomaly is **blocked (investigate: path filters,
-  base mismatch, skipped events)**, not a no-checks repo.
-- otherwise → **ready**, with the head SHA recorded in the proof
+The validation boundary is `parseWatchObservation` in `src/features/watch-pr/snapshots.ts`. Supply these fields.
 
-"Ready" means the gates you can see are green. It is not permission to
-merge, and it is not verification of the change itself — that evidence
-belongs to `verify` and the ledger.
+- `schemaVersion: 1`, a positive `sequence`, an ISO `observedAt`, and `mode` of `single`, `stack`, or `queued-stack`.
+- Nonempty `targets` and `snapshots` in the same order. Every target requires exactly one snapshot. `single` requires one target.
+- Each identity has `owner`, `repo`, `number`, `baseRefName`, `headRefName`, and the full `headSha`. The corresponding snapshot identity must match every field. Include every PR in the intended stack. The selector does not discover omitted PRs.
+- An open snapshot has `state: "open"`, `identity`, `isDraft`, `mergeable`, `mergeStateStatus`, `reviewDecision`, `reviewRequired`, `checks`, and `threads`. Enum fields use the normalized values in the schema. The parser also normalizes uppercase gate enums and an empty GitHub review decision.
+- `reviewRequired` comes from branch protection and applicable rulesets. A missing approval blocks only when required. `review_required` itself also blocks. Never infer that a review is optional from an empty decision.
+- Available checks use `{ "kind": "available", "source": "graphql-rollup", "checks": [{ "name": "ci", "state": "pass" }] }`. Capture always produces this source because its only checks read is the SHA-bound GraphQL rollup. A caller that already holds a legacy `gh pr checks` observation may still supply `"source": "gh-pr-checks"` and status classifies it unchanged. Buckets are `pass`, `fail`, `pending`, `skipping`, and `cancel`. Available checks must be nonempty. When every check is `skipping`, the same 60-second head-scoped confirmation below applies. Supply `firstSeen` on the available-check object for status-only evaluation. An empty or unreadable checks read is a query failure, not proof of absent configuration.
+- Confirmed absent configuration uses `{ "kind": "configured-none", "evidence": "<configuration inspection evidence>" }`. Readiness requires `firstSeen: { "identity": <same full identity>, "observedAt": "<ISO time>" }` at least 60 seconds earlier. A new head or different repository, PR, base, or branch resets the window. A zero-run anomaly in a repository with PR workflows needs investigation, not this path.
+- Threads use `{ "kind": "available", "threads": [{ "id": "T", "resolved": false, "inScope": true }] }`. Supply the complete thread surface even after approval. An unresolved in-scope thread blocks. A failed read uses `{ "kind": "unavailable", "failure": <typed query failure> }` for either threads or checks. Preserve query failure details and command exit codes.
+- A closed snapshot has `state: "closed"`, its `identity`, and `mergedAt: null`. A merged snapshot has `state: "merged"`, its `identity`, and the actual ISO `mergedAt`. Closed is not merged.
 
-## Rules
+Do not manufacture missing facts or downgrade unavailable data to green. Invalid or incomplete input exits 1.
 
-- Never merge, never rebase, never force-push, never approve a review.
-- A review-bot comment gets a skeptical read: real bugs are fixed, non-issues
-  are dismissed with a concrete reason.
-- One fix lane at a time; wait for its push before re-classifying.
+## Apply the verdict
+
+`selectWatchStackVerdict` checks blocker tiers across the entire stack. A conflict on a later PR takes priority over a failed check on the first PR. Within each tier, the first supplied PR wins.
+
+1. Conflicts, including `DIRTY` and `CONFLICTING`, block.
+2. Unresolved in-scope threads block.
+3. Failed or canceled checks block. `UNSTABLE` blocks when no visible check is pending. Unavailable surfaces preserve their query failure.
+4. Closed-without-merge, `BLOCKED`, `BEHIND`, requested changes, and required missing approval block.
+5. Drafts, unknown mergeability or aggregate state, pending checks, and an unserved no-checks window wait. `HAS_HOOKS` alone does not wait.
+6. Otherwise the stack is `clear`. Only a stack whose every PR is actually merged is `allMerged`.
+
+Native guardrails intentionally differ from upstream pstack. A successful head rollup does not override `BLOCKED`. Unknown mergeability waits. An empty check read does not establish configured-none. Drafts retain the existing native wait and have no allow-draft bypass. Capture does not choose a fast path and does not fall back to a headless checks call.
+
+The status envelope includes schema version, sequence, observation time, identities, snapshots, verdict, exit code, `mergeAuthorized: false`, and `queueComplete`. A queued stack with clear but unmerged PRs waits for an externally observed merge. `queueComplete` is true only for `allMerged`.
+
+Exit codes are 0 for clear or allMerged, 1 for invalid input, 2 for conflicts, 3 for threads, 4 for CI blockers, 5 for waiting, 6 for other gates, and 7 for query failure. Preserve a nonzero exit. Do not report it as a successful readiness check.
+
+## Act and report
+
+Verify the exact repository, PR, base, head branch, and SHA before any mutation. Pass that identity to each fix lane. Use one fix lane at a time and wait for its result before accepting another observation.
+
+- CI blocker. Use `fix-ci` to classify real, flaky, or environmental failures and run the relevant checks.
+- Review blocker. Use `get-pr-comments` on the explicit repository and PR. Triage each in-scope thread. Fix real bugs and dismiss non-issues with a concrete reason. Approval does not resolve threads.
+- Conflict. Use `fix-merge-conflicts` in its no-rebase mode on an owned checkout. Resolve through a merge commit only. Report to the owner if the branch is not yours.
+- Waiting. Report the missing gate and return control for the next authorized external observation. Do not self-approve or start a watcher.
+- Clear. Report merge-readiness and stop. The user retains the merge decision.
+
+Never merge, rebase, force-push, or approve a review through this skill.
+
+Report the verdict, pinned identity, observation time, changes since the last observation, remaining blockers, and exact executed commands. Watch verdicts are not verification ledger entries. When you actually execute a check, use `appendLedgerEntry` and `defaultLedgerPath` from `dist/features/verification-ledger/index.js`. The writer owns header creation, locking, and verdict validation. Record one entry per executed check. Never append raw TSV or record one entry per observation. Resolve the package through plugin-root variables or installed-package resolution and report a resolution failure.
+
+## Optional host-driven runner
+
+`createWatchRun` and `runWatchStep` in `src/features/watch-pr/runner.ts` support a read-only injected reader and clock. Each call reads at most one complete stack. State carries bounded attempts, consecutive-failure backoff advice, a deadline, and head-specific no-checks history. The host owns state storage and the next event. The runner schedules nothing, discards untrusted first-seen history, resets history on new heads or unreadable observations, and terminates a queued stack only after every observed PR is merged.
+
+This is not the full upstream watch runner. A live `gh` reader exists for one explicit capture (`createGhWatchReader`), but PR discovery, automated event delivery, background polling, scheduler, persistent state, and merge action are not provided. The host must cancel a hung reader. The deadline is checked before and after a read and does not interrupt an unresolved promise.
 
 <!-- omc-native-guidance:playbooks:start -->
 ## Bundled playbooks
