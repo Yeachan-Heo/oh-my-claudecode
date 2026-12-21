@@ -161,3 +161,13 @@ export function textOf(entry: TranscriptEntry): string {
     .trim();
 }
 
+/** The text of the last assistant turn that has text, redacted as session text. */
+export async function lastAssistantText(filePath: string): Promise<string | undefined> {
+  let last: string | undefined;
+  for await (const entry of readTranscriptEntries(filePath)) {
+    if (!isConversationEntry(entry) || entry.type !== 'assistant') continue;
+    const text = textOf(entry);
+    if (text) last = text;
+  }
+  return last === undefined ? undefined : redactSessionText(last);
+}
