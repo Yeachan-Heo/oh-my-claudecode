@@ -264,4 +264,25 @@ describe.skipIf(process.platform === 'win32')('advisor verdict', () => {
     check(!/(opus|sonnet|fable)['"`]/i.test(code) || js(w.VERDICTS).includes('proceed'), 'a model hard-coded in the verdict module');
     check(ADVISOR.endsWith('provider-advisor.cjs'), 'the script path');
   });
+  it('final GO passes only with stale false: an omitted, undefined or non-boolean stale state is STALE (code 3)', () => {
+    const go = w.parse(GO_FULL(TOKEN), { protocol: 'final', token: TOKEN });
+    const validation = w.validateCitations(go.citations, { 'a.go': [[1, 5]] });
+    for (const stale of [undefined, 'false', 0]) {
+      const r = w.decide({ protocol: 'final', parsed: go, validation, stale });
+      check(r.status === 'stale' && r.code === 3, `stale ${String(stale)}: ${js(r)}`);
+    }
+  });
+  it('final: a reply with two VERDICT lines (GO then STOP) is no advice, not GO (code 3)', () => {
+    const answer = [`TOKEN: ${TOKEN}`, 'VERDICT: GO', 'SOURCE: a.go:2', 'VERDICT: STOP', 'SOURCE: a.go:3', 'SUMMARY: mixed'].join('\n');
+    const parsed = w.parse(answer, { protocol: 'final', token: TOKEN });
+    check(parsed.state === 'none' && parsed.reason === 'multiple-verdicts', js({ state: parsed.state, reason: parsed.reason }));
+    const r = w.decide({ protocol: 'final', parsed, validation: w.validateCitations(parsed.citations, { 'a.go': [[1, 5]] }), stale: false });
+    check(r.status === 'no-advice' && r.code === 3, js(r));
+  });
+  it('plan: text on the ACCEPTANCE CRITERIA: line is kept as the first line of the criteria', () => {
+    const one = w.parse([`TOKEN: ${TOKEN}`, 'VERDICT: LGTM', 'ACCEPTANCE CRITERIA: all unit tests pass', 'SUMMARY: clean.'].join('\n'), { protocol: 'plan', token: TOKEN });
+    check(one.state === 'ok' && one.criteria === 'all unit tests pass', js({ state: one.state, criteria: one.criteria }));
+    const two = w.parse([`TOKEN: ${TOKEN}`, 'VERDICT: LGTM', 'ACCEPTANCE CRITERIA: all unit tests pass', '- no lint error', 'SUMMARY: clean.'].join('\n'), { protocol: 'plan', token: TOKEN });
+    check(two.criteria === 'all unit tests pass\n- no lint error', js(two.criteria));
+  });
 });
