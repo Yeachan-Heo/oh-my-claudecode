@@ -95,6 +95,13 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
   if (!RECORD_ID.test(id) || !existsSync(manifestPath)) throw new PatchError(`No patch record with id ${id}`);
   const manifest = readManifest(readFileSync(manifestPath, 'utf8'), id);
   const targets = manifest.files.map((entry) => resolve(entry.path, false));
+  const linked = manifest.files.filter((_, index) => targets[index].symlink);
+  if (linked.length > 0) {
+    throw new PatchError(
+      `Refusing to undo patch ${id}: ${linked.map((entry) => entry.path).join(', ')} is a symbolic link; ` +
+        'a patch does not undo through a link to another file',
+    );
+  }
   const changedSince = manifest.files.filter((entry, index) => {
     const current = currentHash(targets[index].path);
     const original = entry.copy === null ? null : sha256(readFileSync(join(dir, entry.copy)));
@@ -109,6 +116,9 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
   const restored: string[] = [];
   for (const entry of [...manifest.files].reverse()) {
     const target = resolve(entry.path, false);
+    if (target.symlink) {
+      throw new PatchError(`Refusing to undo patch ${id}: ${entry.path} is a symbolic link`);
+    }
     if (entry.copy === null) removeProjectFile(target.path);
     else writeProjectFile(target.path, readFileSync(join(dir, entry.copy)), entry.mode);
     restored.push(entry.path);

@@ -127,10 +127,49 @@ process.on('SIGTERM', () => process.exit(0));
   writeExecutable(join(bin, 'npx'), `
 const fs = require('fs');
 const path = require('path');
-fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-' + process.env.FAKE_NPX_ID + '.json'), JSON.stringify(process.argv.slice(2)));
-const release = process.env.FAKE_NPX_RELEASE;
-if (!release) process.exit(0);
-const timer = setInterval(() => { if (fs.existsSync(release)) process.exit(0); }, 50);
+const mode = process.env.FAKE_MCP_MODE;
+if (mode) {
+  fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'mcp-argv.json'), JSON.stringify(process.argv.slice(2)));
+  if (mode === 'exit') process.exit(1);
+  let buffer = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    buffer += chunk;
+    let index;
+    while ((index = buffer.indexOf('\\n')) !== -1) {
+      const line = buffer.slice(0, index).trim();
+      buffer = buffer.slice(index + 1);
+      if (!line) continue;
+      let message;
+      try { message = JSON.parse(line); } catch { continue; }
+      if (message.id === undefined) continue;
+      if (message.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {
+          protocolVersion: message.params && message.params.protocolVersion ? message.params.protocolVersion : '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'fake-playwright', version: '1.0.0' },
+        } }) + '\\n');
+      } else if (message.method === 'tools/list') {
+        if (mode === 'list_error') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'tools/list failed' } }) + '\\n');
+        } else {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools: [
+            { name: 'browser_navigate', inputSchema: { type: 'object', properties: { url: { type: 'string' } } } },
+            { name: 'browser_snapshot', inputSchema: { type: 'object' } },
+          ] } }) + '\\n');
+        }
+      } else {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');
+      }
+    }
+  });
+  process.stdin.on('end', () => process.exit(0));
+} else {
+  fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-' + process.env.FAKE_NPX_ID + '.json'), JSON.stringify(process.argv.slice(2)));
+  const release = process.env.FAKE_NPX_RELEASE;
+  if (!release) process.exit(0);
+  const timer = setInterval(() => { if (fs.existsSync(release)) process.exit(0); }, 50);
+}
 `);
 
   // Fake claude: records every call and keeps the registry of MCP names. Like the real CLI, `mcp add` refuses a name
@@ -656,6 +695,47 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     expect(`${result.stdout}${result.stderr}`).toContain('token=***');
     expect(`${result.stdout}${result.stderr}`).not.toContain('SECRET');
   });
+
+  it('doctor --deep reports the tools/list result and releases the browser and lease', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const result = launcher(sb, ['doctor', '--deep'], { FAKE_MCP_MODE: 'success' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain('ok tools/list: 2 tools,');
+    expect(result.stdout).toContain('  tool browser_navigate:');
+    const argv = JSON.parse(readFileSync(join(sb.root, 'mcp-argv.json'), 'utf8')) as string[];
+    expect(argv).toContain('--cdp-endpoint');
+    expect(argv[argv.indexOf('--cdp-endpoint') + 1]).toMatch(/^ws:\/\//);
+    const chromePid = Number(readFileSync(join(sb.root, 'chrome-pid.txt'), 'utf8'));
+    await waitFor(() => !isAlive(chromePid));
+    expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(false);
+    const leases = join(browserStateDir(sb), 'omc', 'leases');
+    expect(existsSync(leases) ? readdirSync(leases) : []).toEqual([]);
+  }, 60_000);
+
+  it('doctor --deep reports a failed MCP connection and still releases the browser and lease', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const result = launcher(sb, ['doctor', '--deep'], { FAKE_MCP_MODE: 'exit' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(1);
+    expect(result.stdout).toMatch(/fail tools\/list:/);
+    const chromePid = Number(readFileSync(join(sb.root, 'chrome-pid.txt'), 'utf8'));
+    await waitFor(() => !isAlive(chromePid));
+    expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(false);
+    const leases = join(browserStateDir(sb), 'omc', 'leases');
+    expect(existsSync(leases) ? readdirSync(leases) : []).toEqual([]);
+  }, 60_000);
+
+  it('doctor --deep reports a failed tools/list result and still releases the browser and lease', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const result = launcher(sb, ['doctor', '--deep'], { FAKE_MCP_MODE: 'list_error' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(1);
+    expect(result.stdout).toMatch(/fail tools\/list:/);
+    expect(result.stdout).toContain('tools/list failed');
+    const chromePid = Number(readFileSync(join(sb.root, 'chrome-pid.txt'), 'utf8'));
+    await waitFor(() => !isAlive(chromePid));
+    expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(false);
+    const leases = join(browserStateDir(sb), 'omc', 'leases');
+    expect(existsSync(leases) ? readdirSync(leases) : []).toEqual([]);
+  }, 60_000);
 
   it('refuses an attach profile declared in the project file, which a cloned repository controls', () => {
     const sb = makeSandbox({ chrome: true });

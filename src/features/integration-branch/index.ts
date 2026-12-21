@@ -872,9 +872,10 @@ function confirmCheckoutOwnership(repo: string, checkout: string, ref: string): 
 }
 
 /**
- * Move the integration branch to the candidate. An unchecked-out branch is moved with a
- * compare-and-swap update-ref. A branch checked out in a clean worktree that Git confirms
- * as its own is reset to the candidate; a dirty or foreign checkout is refused.
+ * Move the integration branch to the candidate. Both the unchecked-out and the checked-out branch move with a
+ * compare-and-swap update-ref against the expected old head, so a concurrent commit made while the candidate or
+ * checks were running is never dropped. A branch checked out in a clean worktree that Git confirms as its own also
+ * has its index and working tree moved to the candidate; a dirty or foreign checkout is refused.
  */
 function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: string | null, candidateSha: string): void {
   const ref = `refs/heads/${branch}`;
@@ -882,15 +883,25 @@ function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: s
     throw new IntegrationBranchError('integration branch changed while the candidate was being built; rerun sync');
   }
   const checkout = listWorktrees(repo).find((entry) => entry.branch === ref);
-  if (checkout === undefined) {
-    git(repo, ['update-ref', ref, candidateSha, expectedOldSha ?? ZERO_SHA]);
-    return;
+  if (checkout !== undefined) {
+    confirmCheckoutOwnership(repo, checkout.path, ref);
+    if (git(checkout.path, ['status', '--porcelain', '--untracked-files=all']) !== '') {
+      throw new IntegrationBranchError(`integration branch worktree is dirty: ${checkout.path}`);
+    }
   }
-  confirmCheckoutOwnership(repo, checkout.path, ref);
-  if (git(checkout.path, ['status', '--porcelain', '--untracked-files=all']) !== '') {
-    throw new IntegrationBranchError(`integration branch worktree is dirty: ${checkout.path}`);
+  const updateRef = runGit(repo, ['update-ref', ref, candidateSha, expectedOldSha ?? ZERO_SHA]);
+  if (updateRef.status !== 0) {
+    throw new IntegrationBranchError('integration branch changed while the candidate was being built; rerun sync');
   }
-  git(checkout.path, ['reset', '--hard', candidateSha]);
+  if (checkout === undefined) return;
+  try {
+    git(checkout.path, ['read-tree', '--reset', '-u', candidateSha]);
+  } catch (error) {
+    if (expectedOldSha !== null && resolveOptionalCommit(repo, ref) === candidateSha) {
+      runGit(repo, ['update-ref', ref, expectedOldSha, candidateSha]);
+    }
+    throw error;
+  }
 }
 
 /**

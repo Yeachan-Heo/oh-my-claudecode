@@ -3193,8 +3193,10 @@ const wholeTexts = [];
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
 const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-// The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text.
-const PATCH_WRITE_TOOL = /(^|__)(apply_patch|text_edit)$/;
+// The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text;
+// apply_patch_undo names only a record id, so the planner guard refuses it rather than trying to read its targets.
+const PATCH_WRITE_TOOL = /(^|__)(apply_patch|apply_patch_undo|text_edit)$/;
+const PATCH_UNDO_TOOL = /(^|__)apply_patch_undo$/;
 // The headers the patch parser reads (src/tools/patch/parser.ts): a line that starts with one of these names, and the path follows
 // the first colon. Lines are split on LF after CRLF becomes LF, as the parser splits them; a lone CR, U+2028 or U+2029 is part of
 // the path, as it is for the parser, so the guard and the writer resolve the same text.
@@ -3409,6 +3411,24 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       });
       return null;
     }
+    if (PATCH_UNDO_TOOL.test(toolName)) {
+      const id = [data?.tool_input, data?.toolInput]
+        .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input) && typeof input.id === 'string')
+        .map((input) => input.id)[0] ?? '';
+      appendPlanWriteGuardRow(data, toolName, stateDir, {
+        agent_type: agentType.slice(0, 200),
+        path: id.slice(0, 300),
+        decision: 'deny',
+      });
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `[PLAN WRITE GUARD] The planner cannot undo patches; it may write only Markdown files under ${PLAN_WRITE_DIR}/.`,
+        },
+      };
+    }
     const filePaths = writeToolTargets(data);
     // A patch whose text names no file cannot be checked, so it is refused rather than read as a call with no target.
     const unnamedPatch = filePaths.length === 0 && patchInputs(data).length > 0;
@@ -3559,6 +3579,23 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
     if (hasAgentType) return null;
     const mode = activePlanPhaseMode(stateDir, sessionId);
     if (mode === null || otherModeLive(stateDir, sessionId)) return null;
+    if (PATCH_UNDO_TOOL.test(toolName)) {
+      appendPlanWriteGuardRow(data, toolName, stateDir, {
+        point: 'plan-phase-write-guard',
+        agent_type: null,
+        mode,
+        path: '',
+        decision: 'deny',
+      });
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `[PLAN PHASE WRITE GUARD] ${mode} planning is active in this session, so apply_patch_undo is refused. Code changes wait until the user approves them and the work moves to an execution mode. To stop planning, the user runs /oh-my-claudecode:cancel.`,
+        },
+      };
+    }
     const filePaths = writeToolTargets(data);
     if (filePaths.length === 0) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;

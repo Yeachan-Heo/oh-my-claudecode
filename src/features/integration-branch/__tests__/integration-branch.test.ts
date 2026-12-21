@@ -423,6 +423,40 @@ describe('boundaries of --execute', () => {
     expect(existsSync(join(repo, 'a2.txt'))).toBe(true);
     expect(git(repo, 'status', '--porcelain')).toBe('');
   });
+
+  it.skipIf(process.platform === 'win32')('refuses when the checked-out integration branch advances during the sync checks', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    git(repo, 'checkout', '-q', 'a');
+    commitFile(repo, 'a2.txt', 'a2\n', 'a2');
+    git(repo, 'checkout', '-q', 'integration');
+
+    const wrapperDir = join(root, 'bin');
+    mkdirSync(wrapperDir);
+    const marker = join(wrapperDir, 'raced');
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const wrapper = join(wrapperDir, 'git');
+    writeFileSync(wrapper, [
+      '#!/bin/sh',
+      `"${realGit}" "$@"`,
+      'code=$?',
+      `if [ "$1" = "status" ] && [ "$2" = "--porcelain" ] && [ ! -f "${marker}" ]; then`,
+      `  touch "${marker}"`,
+      '  echo concurrent > concurrent.txt',
+      `  "${realGit}" add concurrent.txt`,
+      `  "${realGit}" -c commit.gpgSign=false commit -q -m concurrent`,
+      'fi',
+      'exit $code',
+    ].join('\n') + '\n');
+    chmodSync(wrapper, 0o755);
+    vi.stubEnv('PATH', `${wrapperDir}:${process.env.PATH ?? ''}`);
+
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(/changed while the candidate was being built/);
+    expect(existsSync(join(repo, 'concurrent.txt'))).toBe(true);
+    expect(git(repo, 'log', '-1', '--format=%s')).toBe('concurrent');
+  });
 });
 
 describe('integration head that a candidate would drop', () => {

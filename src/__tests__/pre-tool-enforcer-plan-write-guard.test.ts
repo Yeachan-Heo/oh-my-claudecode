@@ -131,6 +131,20 @@ describe('planner write guard and the patch and text writers', () => {
     expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('allow');
   });
 
+  it('denies apply_patch_undo from the planner', () => {
+    const call = callTool('mcp__t__apply_patch_undo', '', { input: { id: '00000000-0000-4000-8000-000000000000' } });
+    expect(verdictOf(call)).toBe('deny');
+    expect(reasonOf(call)).toContain('cannot undo patches');
+  });
+
+  it('allows apply_patch_undo from an unguarded agent', () => {
+    const call = callTool('mcp__t__apply_patch_undo', '', {
+      agentType: 'oh-my-claudecode:executor',
+      input: { id: '00000000-0000-4000-8000-000000000000' },
+    });
+    expect(verdictOf(call)).toBe('allow');
+  });
+
   it('denies text_edit from the planner on a source file', () => {
     expect(verdictOf(callTool('mcp__t__text_edit', 'src/a.js'))).toBe('deny');
   });
