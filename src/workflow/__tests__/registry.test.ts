@@ -83,11 +83,11 @@ describe('workflow registry — risk classes and gate policy', () => {
 });
 
 describe('workflow registry — aliases and classification', () => {
-  it('classifies all 111 installed skills and 22 installed commands exactly once', () => {
+  it('classifies all 117 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 111 = 88 shared + 3 from dev + 20 added here.
-    expect(skills).toHaveLength(111);
+    // execute/review/research and graph ship as real skill directories; 117 = 88 shared + 9 from dev + 20 added here.
+    expect(skills).toHaveLength(117);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     expect(getEntry('test-audit', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
