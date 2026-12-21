@@ -12,7 +12,8 @@
 // describe-gate file exists), describe_mixed_shape (describe lists the strict guarantee with a non-string element),
 // describe_string_readback (describe declares readback as the string 'false'), invalid_utf8 (accept and query write
 // invalid UTF-8 inside the receipt_id string), truncated_utf8 (accept and query write an unfinished UTF-8 byte at EOF),
-// split_utf8 (accept writes a valid receipt with a multibyte character split across stdout chunks).
+// split_utf8 (accept writes a valid receipt with a multibyte character split across stdout chunks), describe_null
+// (describe answers JSON null).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -85,6 +86,8 @@ if (request.op === 'describe') {
     respond({ guarantees: 'strict_provider_acceptance_v0', readback: true });
   } else if (mode === 'describe_mixed_shape') {
     respond({ guarantees: ['strict_provider_acceptance_v0', 7], readback: true });
+  } else if (mode === 'describe_null') {
+    respond(null);
   } else if (mode === 'describe_string_readback') {
     respond({ guarantees: ['strict_provider_acceptance_v0'], readback: 'false' });
   } else if (mode === 'gated_describe') {

@@ -287,6 +287,7 @@ describe('effect_commit', () => {
     ['describe_down'],
     ['describe_bad_shape'],
     ['describe_mixed_shape'],
+    ['describe_null'],
     ['describe_string_readback'],
     ['unqualified'],
     ['no_readback'],
