@@ -111,6 +111,6 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
 ## Parallel session caveats
 
 - **Multi-repo workspace anchor:** drop a `.omc-workspace` marker at the parent directory so multiple sessions across sub-repos share one `.omc/`. Resolution order: `OMC_STATE_DIR > .omc-workspace > git > cwd`. See `docs/REFERENCE.md`.
-- **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts. In CLI, OMC_SESSION_ID else CLAUDE_CODE_SESSION_ID; without either, `plan_id` is not recorded: pass `--plan-id`.
+- **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts. For `plan_id`, CLAUDE_CODE_SESSION_ID is the fallback; without either, pass `--plan-id`.
 - **Plan id (when applicable):** Two runs in the same workspace will conflict on shared plan artifacts. Use distinct session IDs (the hook payload session_id is already isolated per Claude Code session), or pass `--plan-id` to keep parallel ultragoal runs on separate ledgers.
 - **Parallel verdict:** supported (each session writes its own session-scoped state)
