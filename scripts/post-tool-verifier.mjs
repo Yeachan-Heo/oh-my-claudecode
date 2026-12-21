@@ -566,11 +566,38 @@ function hasTapSuccessSummary(text) {
   return /^\s*1\.\.\d+\s*$/m.test(text) || /^\s*#\s*tests?\s+\d+\b/im.test(text);
 }
 
+// `go test -json` converts the whole output to JSON events: a package-level Action pass/fail decides the outcome, and the
+// number of finished packages (pass, or skip for a package without test files) feeds the multi-package completion rule.
+function goJsonPackageEvents(text) {
+  const events = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let event;
+    try { event = JSON.parse(trimmed); } catch { continue; }
+    if (!event || typeof event !== 'object' || Array.isArray(event)) continue;
+    if (typeof event.Action !== 'string' || typeof event.Package !== 'string') continue;
+    if (typeof event.Test === 'string') continue;
+    events.push({ action: event.Action, pkg: event.Package });
+  }
+  return events;
+}
+
 function tddBackgroundReadOutcome(rawResponse, fallbackText) {
   const outcome = tddBashOutcome(rawResponse, fallbackText);
   if (outcome.interrupted) return { ...outcome, failed: false, terminal: false };
   if (outcome.authoritativeExit) return { ...outcome, terminal: true };
   const failureText = outcome.text.replace(/^\s*\d+→/gm, '');
+  const jsonEvents = goJsonPackageEvents(failureText);
+  if (jsonEvents.length > 0) {
+    // `-json` is the only format present: decide from its events, never from text embedded in an Output field.
+    if (jsonEvents.some((event) => event.action === 'fail')) return { ...outcome, failed: true, terminal: true };
+    const finished = jsonEvents.filter((event) => event.action === 'pass' || event.action === 'skip').length;
+    if (finished > 0) {
+      return { ...outcome, failed: false, terminal: true, goPackageSuccess: true, goPackageCount: finished, cargoResultSuccess: false, cargoResultCount: 0 };
+    }
+    return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
+  }
   if (outcome.failed || TDD_BACKGROUND_READ_FAILURE_PATTERNS.some((pattern) => pattern.test(failureText))) {
     return { ...outcome, failed: true, terminal: true };
   }

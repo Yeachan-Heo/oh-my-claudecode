@@ -168,6 +168,8 @@ function isCompileOnlyTestInvocation(words) {
   }
   if (words.includes('pytest') && words.some((word) => word === '--collect-only' || word === '--co')) return true;
   if (words.some((word) => word === '--listTests' || word === '--list-tests' || word === '--listTests=true' || word === '--list-tests=true')) return true;
+  // A help-only invocation prints usage and runs nothing (`node --test --help`, `go test -h`, `pytest --help`).
+  if (words.some((word) => word === '--help' || word === '-h')) return true;
   return false;
 }
 

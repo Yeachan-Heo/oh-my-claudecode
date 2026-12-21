@@ -731,6 +731,45 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the -list=value form records no green either').toBe(false);
   });
 
+  it('completes a multi-package go test -json run only after every package event', () => {
+    editTest();
+    FAIL_BASH('go test -json ./...', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    writeFileSync(join(ws, 'main.go'), 'package main\n');
+    mkdirSync(join(ws, 'second'), { recursive: true });
+    writeFileSync(join(ws, 'second', 'main.go'), 'package second\n');
+    const first = JSON.stringify({ Time: '2026-12-18T09:00:00Z', Action: 'pass', Package: 'example.com/root', Elapsed: 0.001 });
+    const second = JSON.stringify({ Time: '2026-12-18T09:00:01Z', Action: 'pass', Package: 'example.com/second', Elapsed: 0.001 });
+    START_BACKGROUND_BASH('go test -json ./...', 'bg-go-json-pass', STRICT);
+    READ_FILE('/tmp/bg-go-json-pass.output', `${first}\n`, STRICT);
+    expect(preEditSource().denied, 'the first package event does not record green').toBe(false);
+    READ_FILE('/tmp/bg-go-json-pass.output', `${first}\n${second}\n`, STRICT);
+    expect(preEditSource().denied, 'both package events record green').toBe(true);
+  });
+
+  it('records red from a failed go test -json background read', () => {
+    editTest();
+    POST_BASH('npx vitest run', 'Test Files 1 passed (1)\n Tests 6 passed (6)', STRICT);
+    expect(preEditSource().denied, 'the green run refuses the source edit').toBe(true);
+    START_BACKGROUND_BASH('go test -json ./...', 'bg-go-json', STRICT);
+    READ_FILE('/tmp/bg-go-json.output', [
+      JSON.stringify({ Time: '2026-12-18T09:00:00Z', Action: 'run', Package: 'example.com/a', Test: 'TestA' }),
+      JSON.stringify({ Time: '2026-12-18T09:00:00Z', Action: 'fail', Package: 'example.com/a', Test: 'TestA', Elapsed: 0.001 }),
+      JSON.stringify({ Time: '2026-12-18T09:00:00Z', Action: 'fail', Package: 'example.com/a', Elapsed: 0.002 }),
+      '',
+    ].join('\n'), STRICT);
+    expect(preEditSource().denied, 'the JSON package failure records red').toBe(false);
+  });
+
+  it('does not record a help-only invocation as a test run', () => {
+    editTest();
+    FAIL_BASH('go test ./...', STRICT);
+    expect(preEditSource().denied, 'the red run allows the source edit').toBe(false);
+    const help = POST_BASH('node --test --help', 'Usage: node [options] [script.js]\n', STRICT);
+    expect(help.detail, `the PostToolUse hook ends: ${help.detail}`).toBe('');
+    expect(preEditSource().denied, 'the help output records no green').toBe(false);
+  });
+
   it('counts all workspace members for Cargo background completion', () => {
     editTest();
     writeFileSync(join(ws, 'Cargo.toml'), '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n');
