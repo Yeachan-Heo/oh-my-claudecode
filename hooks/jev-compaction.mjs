@@ -261,6 +261,12 @@
  * tokensBefore and tokensAfter, and a manual or automatic cut under HOST_MIN_CUT goes to the host's summary (cut_below_host_min). Question naming
  * (OMC_JEV_COMPACT_QUESTION_NAME=1; unset: off): the score question names its result's key in state.results in its text.
  *
+ * /cut (OMC_CUT_COMMAND=1; unset: off, and the command is not registered). `/cut list` numbers the message groups of the conversation
+ * (scripts/lib/message-groups.mjs), `/cut 2-3` selects them, `/cut confirm` removes the selection in a plugin compaction of the user's own: no request to
+ * Jev, no built-in summary, and it does not need OMC_JEV. Its record (event `cut`) is written only while the compaction point is on: with the point
+ * off, no SessionStart reads the spool, so no record is written there. The host's command event is read as /cut from `cut` or `/cut`, its args as a string
+ * or as a list of words; the host contract for command.run and command.register is not documented by the host and is assumed as the module's own tests pin it.
+ *
  * Quiet: no $.ui.log; a toast only with OMC_JEV_COMPACT_TOAST=1. One JSON file per event goes to the
  * spool directory (<state dir>/compaction-spool, $.fs cannot append); the classic SessionStart hook
  * (scripts/lib/jev-compaction-state.mjs) moves those records to compaction.jsonl next to shadow.jsonl.
@@ -281,6 +287,7 @@ import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answ
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
 import { memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText } from '../scripts/lib/omc-compaction-extras.mjs';
+import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -674,20 +681,31 @@ const PRELUDES_MAX = 4;
 // (`/repo/.env:2:` of grep, "edit .env, then", "in `.env`."), not before a slash (a `.env/` directory). Every prefix
 // and suffix is bounded, so the check stays linear.
 const SECRET_START = String.raw`(?:^|[\s"'\x60\\/=;|&<>()[\]{},:@*])`;
+const SECRET_BOUNDARY = String.raw`[\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
+// `SECRET_START` + a bounded prefix before an anchor: the same match read from the anchor itself, so the scan finds the
+// anchor first and only checks the bounded prefix there instead of backtracking the prefix from every boundary in the text.
+const boundedBefore = (anchor, prefix) =>
+  `${anchor}(?:(?<=${SECRET_BOUNDARY}${prefix}${anchor})|(?<=^${prefix}${anchor}))`;
+const PATH_PREFIX = String.raw`[^\s"'\\/]{0,80}`;
+const SSH_ANCHOR = String.raw`\.ssh`;
+const AWS_ANCHOR = String.raw`\.aws`;
+const ID_ANCHOR = String.raw`id_(?:rsa|dsa|ecdsa|ed25519)`;
+const ENV_NAME_ANCHOR = String.raw`(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])`;
+const ENV_NAME_PREFIX = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*.]{0,80}`;
 const SECRET_PATH = new RegExp([
-  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
-  `${SECRET_START}${SECRET_NAME}{0,80}id_(?:rsa|dsa|ecdsa|ed25519)(?![a-z])(?!${SECRET_NAME}{0,80}\\.pub(?!${SECRET_NAME}))`,
+  `${boundedBefore(SSH_ANCHOR, PATH_PREFIX)}${String.raw`(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`}`,
+  `${boundedBefore(ID_ANCHOR, `${SECRET_NAME}{0,80}`)}${String.raw`(?![a-z])(?!${SECRET_NAME}{0,80}\.pub(?!${SECRET_NAME}))`}`,
   String.raw`\.git-credentials\b`,
   String.raw`${SECRET_START}\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
   String.raw`\.credentials\.json\b`,
-  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
-  `${SECRET_START}${SECRET_NAME}{0,80}[._]netrc\\b`,
+  `${boundedBefore(AWS_ANCHOR, PATH_PREFIX)}${PATH_PREFIX}${String.raw`[\\/]+credentials\b`}`,
+  `${boundedBefore('netrc', `${SECRET_NAME}{0,80}[._]`)}${String.raw`\b`}`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
-  `${SECRET_START}[^\\s"'\\x60\\\\/=;|&<>()[\\]{},:@*.]{0,80}(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])${SECRET_ENV}`,
+  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX)}${SECRET_ENV}`,
 ].join('|'), 'i');
 // Fields that name a path or run a command, in any tool (built-in or MCP).
 const PATH_FIELDS = ['file_path', 'notebook_path', 'path', 'command'];
@@ -887,6 +905,8 @@ function freshState() {
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
     blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
     blockAsk: new Map(), // per session and per block: the failed attempts of the question and when the block may be asked about again (the host process keeps the module for the whole session, so no file is needed)
+    // /cut: the list of the conversation (its digest and groups), the selected group ids, and the plan that the next plugin compaction takes once.
+    cut: undefined, cutSelection: undefined, cutPlan: undefined,
   };
 }
 let session = freshState();
@@ -4550,12 +4570,130 @@ async function* firstRequest($, e, next) {
   return result;
 }
 
-// session.start: keeps the directory the session starts in; the first one is kept.
-function sessionStart($, e, next) {
+// session.start: keeps the directory the session starts in; the first one is kept. With OMC_CUT_COMMAND=1 it also registers /cut with the host.
+async function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
   // A new session starts a new cycle of the facts before a compaction.
   session.memoryFlushed = false;
+  try {
+    if ((await $.env.get('OMC_CUT_COMMAND')) === '1') $.command.register({ name: 'cut', description: 'Remove message groups from context', argumentHint: 'list | <n>[-<m>][,<n>...] | confirm | clear' });
+  } catch { /* no command API: /cut stays out */ }
   return next(e);
+}
+
+// Any compaction of the main loop that actually replaced the messages, this module's or the built-in summary, arms the own threshold's growth gate
+// again (ownThreshold). A skip leaves the context as it was, so the gate stays as it was too. The same holds for the measurement still waiting for the
+// request after an earlier compaction of this module: it ends only when the messages were really replaced.
+function armGrowthGate(e, out) {
+  if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; }
+  return out;
+}
+
+// /cut (OMC_CUT_COMMAND=1). The selection is numbered from the list of the conversation's message groups, and the list keeps its digest: a selection
+// made on a changed conversation is stale. The `confirm` runs the plugin's compaction (cutCompaction) with the selected groups as the plan.
+const CUT_USAGE = 'usage: /cut list | <n>[-<m>][,<n>...] | confirm | clear';
+const CUT_STALE = 'stale: run /cut list';
+
+// The numbers of a selection such as `2-3,5`, each within the list of `count` groups; { error } when the text is not a selection.
+function parseCutSelection(text, count) {
+  const ids = new Set();
+  for (const part of text.split(',')) {
+    const match = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(part);
+    if (!match) return { error: CUT_USAGE };
+    const from = Number(match[1]);
+    const to = match[2] === undefined ? from : Number(match[2]);
+    if (to < from) return { error: CUT_USAGE };
+    for (let n = from; n <= to; n++) {
+      if (n < 1 || n > count) return { error: `no group ${n}` };
+      ids.add(n);
+    }
+  }
+  return { ids: [...ids].sort((a, b) => a - b) };
+}
+
+// The host's command.run event for `cut`. The filter of `on` is a hint only: the handler checks the command name and the switch itself and passes
+// everything else on to the next handler (with the switch unset, /cut is not ours at all). The host's shapes of the event (the command name with or
+// without a leading slash, the args as one string or as an array of words) are read as the same command; the contract itself is not documented by the host.
+async function cutCommand($, e, next) {
+  let on = false;
+  try { on = (await $.env.get('OMC_CUT_COMMAND')) === '1'; } catch { on = false; }
+  if (!on || String(e?.command ?? '').replace(/^\/+/, '') !== 'cut') return next(e);
+  const reply = (text) => ({ text, isTextDisplayOnly: true });
+  let messages;
+  try { messages = await $.session.messages(); } catch { messages = undefined; }
+  if (!Array.isArray(messages)) return reply('cut: the conversation could not be read');
+  const groups = messageGroups(messages);
+  const digest = await groupsDigest(groups);
+  const args = (Array.isArray(e?.args) ? e.args.map(String).join(',') : String(e?.args ?? '')).trim();
+  const current = session.cut !== undefined && session.cut.digest === digest;
+  if (args === 'list') {
+    session.cut = { digest, groups };
+    session.cutSelection = undefined;
+    return reply(groups.length ? groups.map((g) => `${g.id}. ${g.chars} chars${g.kind === 'locked' ? ' (locked)' : ''}: ${g.preview}`).join('\n') : 'no message groups');
+  }
+  if (args === 'clear') {
+    session.cutSelection = undefined;
+    return reply('selection cleared');
+  }
+  if (args === 'confirm') {
+    const selected = session.cutSelection ?? [];
+    session.cutSelection = undefined;
+    if (selected.length === 0) return reply('nothing selected');
+    const chosen = groups.filter((g) => selected.includes(g.id));
+    if (!current || chosen.length !== selected.length || chosen.some((g) => g.kind !== 'free')) return reply(CUT_STALE);
+    const ids = chosen.map((g) => g.id);
+    session.cutPlan = { groups: chosen.map((g) => ({ id: g.id, from: g.from, to: g.to, preview: g.preview, chars: g.chars })) };
+    let done;
+    try {
+      done = await $.session.compact();
+    } catch {
+      return reply('cut failed');
+    } finally {
+      session.cutPlan = undefined;
+    }
+    return reply(typeof done?.skip === 'string' ? `cut refused: ${done.skip}` : `cut requested: groups ${ids.join(', ')}`);
+  }
+  if (!/^[\d\s,-]+$/.test(args)) return reply(CUT_USAGE);
+  if (!session.cut) return reply(CUT_STALE);
+  const parsed = parseCutSelection(args, session.cut.groups.length);
+  if (parsed.error) return reply(parsed.error);
+  if (!current) {
+    session.cutSelection = undefined;
+    return reply(CUT_STALE);
+  }
+  const locked = parsed.ids.find((id) => session.cut.groups[id - 1].kind !== 'free');
+  if (locked !== undefined) return reply(`group ${locked} is locked and cannot be cut`);
+  session.cutSelection = parsed.ids;
+  return reply(`selected: ${parsed.ids.join(', ')} (run confirm to remove them)`);
+}
+
+// The compaction a confirmed /cut asks for (trigger plugin, main loop): the selected groups are removed from the messages it was given and the rest is
+// returned. Nothing else runs: no request to Jev, no built-in summary, no owner check, because the removal is the user's own decision. Groups that no
+// longer match the plan cut nothing.
+async function cutCompaction($, e, plan) {
+  const messages = Array.isArray(e.messages) ? e.messages : [];
+  const groups = messageGroups(messages);
+  const matches = plan.groups.every((want) => {
+    const now = groups.find((g) => g.id === want.id);
+    return now !== undefined && now.kind === 'free' && now.from === want.from && now.to === want.to && now.preview === want.preview;
+  });
+  const drop = new Set();
+  if (matches) for (const want of plan.groups) for (let i = want.from; i <= want.to; i++) drop.add(i);
+  const out = matches ? { messages: messages.filter((_, i) => !drop.has(i)) } : { skip: 'cut: the selection no longer matches' };
+  armGrowthGate(e, out);
+  let sessionId;
+  try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+  let cfg;
+  try { cfg = await readConfig($); } catch { cfg = undefined; }
+  // With the compaction point off no SessionStart reads the spool (afterSessionStart returns at once), so the record would stay there for good: none is written.
+  if (cfg && cfg.mode !== 'off') {
+    await writeRecord($, cfg, {
+      ts: isoNow(), point: POINT, event: 'cut', session_id: sessionId ?? null, agent_id: null, trigger: e.trigger,
+      result: matches ? 'cut' : 'skipped', cut_groups: plan.groups.map((g) => g.id), messages_before: messages.length,
+      messages_after: matches ? out.messages.length : messages.length, chars_removed: matches ? plan.groups.reduce((sum, g) => sum + g.chars, 0) : 0,
+    });
+  }
+  return out;
 }
 
 // OMC_JEV_COMPACT_REGRET: `shadow` or `active` (case and surrounding spaces do not matter); any other value is off.
@@ -8738,6 +8876,12 @@ async function checkpointRun($, e, cfg, record, decision) {
   return { messages: built, before: record.chars_before, after, predicted, tokensBefore: tokens.tokens, tokensAfter: predicted, followed };
 }
 async function compact($, e, next) {
+  // A /cut the user confirmed (cutCommand) is taken by the plugin's own compaction, once. Any other compaction leaves the plan for it.
+  if (session.cutPlan && e.trigger === 'plugin' && e.agentId === undefined) {
+    const plan = session.cutPlan;
+    session.cutPlan = undefined;
+    return cutCompaction($, e, plan);
+  }
   // The point is off or its configuration unreadable: the built-in summary runs. One that replaces the messages of the main loop also ends the
   // wait for the measurement of an earlier compaction of this module, or the next request would be measured against that one.
   const passThrough = async () => {
@@ -8754,14 +8898,6 @@ async function compact($, e, next) {
   // A compaction of the main loop ends the cycle of the facts before a compaction, skipped or not: the next threshold asks again (memoryFlush).
   if (e.agentId === undefined) session.memoryFlushed = false;
   const started = Date.now();
-  // Any compaction of the main loop that actually replaced the messages, this module's or the built-in
-  // summary, arms the own threshold's growth gate again (ownThreshold). A skip leaves the context as it
-  // was, so the gate stays as it was too. The same holds for the measurement still waiting for the request after an earlier compaction
-  // of this module: it ends only when the messages were really replaced.
-  const armGrowthGate = (out) => {
-    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; }
-    return out;
-  };
   session.compacting++;
   try {
     let sessionId;
@@ -8829,7 +8965,7 @@ async function compact($, e, next) {
     if (decision.fallback || cfg.mode !== 'active') {
       // The summary of the host replaces the transcript the private paths are read through: the calls held for a copy are read before it runs.
       const copies = cfg.privatePaths.length ? await copiesBeforeSummary($, e, cfg).catch(() => undefined) : undefined;
-      let out = armGrowthGate(await next(e));
+      let out = armGrowthGate(e, await next(e));
       // BINDING_INLINE: the owner's prohibitions follow the summary's messages as a user row; a summary that skips leaves the context as it was, so no row.
       if (bindingText && Array.isArray(out?.messages) && !out.skip) out = { ...out, messages: [...out.messages, { role: 'user', text: bindingText, toolUses: [] }] };
       if (copies && !out?.skip) {
@@ -8844,7 +8980,7 @@ async function compact($, e, next) {
     if (cfg.toast) { try { $.ui.toast(`Jev compaction: ${decision.before} -> ${decision.after} chars`); } catch { /* optional */ } }
     // Host handoff (OMC_JEV_COMPACT_HOST_HANDOFF=1, opt-in with caution): the host also gets the tokens before and after this compaction. The
     // host's contract for these keys is not documented in this repository, so the switch is off by default. Off, it gets the messages only.
-    const installed = armGrowthGate(cfg.handoff && decision.tokensAfter !== undefined ? { messages: decision.messages, tokensBefore: decision.tokensBefore, tokensAfter: decision.tokensAfter } : { messages: decision.messages });
+    const installed = armGrowthGate(e, cfg.handoff && decision.tokensAfter !== undefined ? { messages: decision.messages, tokensBefore: decision.tokensBefore, tokensAfter: decision.tokensAfter } : { messages: decision.messages });
     // The measurement of this compaction replaces any still waiting for an earlier one (armGrowthGate cleared it).
     if (e.agentId === undefined && record.session_id) session.pendingAfter = { cfg, ts: record.ts, sessionId: record.session_id, charsAfter: decision.after, predicted: decision.predicted };
     armRegret(cfg, record, decision, e);
@@ -9062,6 +9198,7 @@ export function register(on) {
   // A host without the event only loses the measurement.
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
+  try { on('command.run', { command: 'cut' }, cutCommand); } catch { /* no command.run: /cut stays out */ }
   // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
   try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
 }

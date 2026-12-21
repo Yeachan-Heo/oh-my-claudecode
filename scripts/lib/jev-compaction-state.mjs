@@ -565,13 +565,16 @@ function readSpool(spoolDir, sessionId) {
   });
 }
 
+// A record that compacted the conversation: a module compaction, or a /cut that removed groups (a refused cut compacted nothing).
+const isCompactionRecord = (record) => record?.event === 'compact' || (record?.event === 'cut' && record.result === 'cut');
+
 // The compaction a SessionStart reports: the module record of the subagent its transcript names (no other record then), else,
 // only when the transcript names no agent, the newest main-loop record, else the newest record within RECORD_MATCH_MS. The last step is for a
 // subagent's compaction whose SessionStart names no agent (its agent_id was empty in our runs): without
 // it that compaction would count as module_missing.
 function claim(entries, data, now) {
   const fresh = entries
-    .filter((x) => x.record?.event === 'compact' && now - Date.parse(x.record.ts) < RECORD_MATCH_MS)
+    .filter((x) => isCompactionRecord(x.record) && now - Date.parse(x.record.ts) < RECORD_MATCH_MS)
     .sort((a, b) => Date.parse(b.record.ts) - Date.parse(a.record.ts));
   const agent = transcriptAgent(data.transcript_path);
   // A named subagent with no record of its own gets none: the main loop's or another agent's record is not its compaction.
@@ -611,10 +614,11 @@ export function afterSessionStart(data, { logDir, writers, omcRoot } = {}, env =
     const entries = readSpool(spoolDir, sessionId);
     const claimed = data.source === 'compact' ? claim(entries, data, now) : undefined;
     // Fresh compact records another SessionStart of this session will claim stay in the spool.
-    const merged = entries.filter((x) => x === claimed || !(x.record?.event === 'compact' && now - Date.parse(x.record.ts) < RECORD_MATCH_MS && data.source === 'compact'));
+    const merged = entries.filter((x) => x === claimed || !(isCompactionRecord(x.record) && now - Date.parse(x.record.ts) < RECORD_MATCH_MS && data.source === 'compact'));
     const rows = merged.map((x) => x.record ?? { ts: new Date(now).toISOString(), point: POINT, event: 'bad_module_file', session_id: sessionId, agent_id: null, file: x.name });
     const out = {};
-    if (data.source === 'compact') {
+    // A /cut is no module compaction: it is never missing its record, and the registry and the checkpoint stay out of its context.
+    if (data.source === 'compact' && claimed?.record.event !== 'cut') {
       const agent = claimed ? claimed.record.agent_id : (transcriptAgent(data.transcript_path) ?? data.agent_id ?? null);
       if (!claimed && startedBeforeModule(data.transcript_path)) {
         // The session started before the module was installed: not a missing module, but the built-in
