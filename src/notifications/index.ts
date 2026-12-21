@@ -94,6 +94,19 @@ export type {
 export { redactTokens } from "./redact.js";
 export { reescalateStale } from "./escalation.js";
 
+import { getClaudeConfigDir } from "../utils/config-dir.js";
+
+/**
+ * Session-start notice for switches that wait for a decision. The dependency-free helper under scripts/lib is loaded
+ * only when OMC_WHATS_NEW_NOTICE=1, so importing notifications never touches zod or the whats-new feature graph and
+ * enabling the switch works in plugin installs without node_modules.
+ */
+export async function whatsNewNotice(): Promise<string> {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== "1") return "";
+  const { whatsNewNotice: readNotice } = await import("../../scripts/lib/whats-new-notice.mjs");
+  return readNotice(getClaudeConfigDir(), process.env);
+}
+
 import type {
   NotificationEvent,
   NotificationPlatform,

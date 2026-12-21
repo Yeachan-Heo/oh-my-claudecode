@@ -11,6 +11,8 @@ hardenWindowsExeSearch();
 
 type Task = (payload: unknown) => unknown;
 
+// The sqlite task is not registered here: a worker thread cannot be stopped while native SQLite code runs, so a query
+// that never ends would keep the thread. The child-process entry of the next PR of the stack registers it.
 const TASKS: Record<string, Task> = {
   echo: (payload) => payload,
   // Inflates raw deflate data, or gzip data when payload.gzip is set. Output longer than payload.maxOutputLength is
