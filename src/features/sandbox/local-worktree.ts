@@ -9,7 +9,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync, rmSync } from 'fs'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
-import { resolveOmcPath } from '../../lib/worktree-paths.js';
+import { getProjectOmcDir, resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   PARENT_HOLDER,
   branchHolder,
@@ -295,7 +295,7 @@ function descendantWorktrees(root: string, parent: string, timeoutMs?: number): 
 
 /** Registries inside a branch's own state that still hold snapshots: deleting the branch would strand their refs. */
 function nestedSnapshotRegistries(location: string): string[] {
-  const stateDir = join(location, '.omc', 'state', 'sandbox');
+  const stateDir = join(getProjectOmcDir(location), 'state', 'sandbox');
   if (!existsSync(stateDir)) return [];
   // An outward symlink points at the parent's state, which deleting the branch does not touch.
   if (!isInsideResolved(location, stateDir)) return [];

@@ -526,6 +526,26 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
   });
 
+  it('finds a nested registry in the branch project .omc even when OMC_STATE_DIR is set', () => {
+    const stateDir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-central-')));
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      const nestedDir = join(branch.location, '.omc', 'state', 'sandbox');
+      mkdirSync(nestedDir, { recursive: true });
+      writeFileSync(join(nestedDir, 'registry-nested.json'), JSON.stringify({ snapshots: { abc: { holders: ['parent'] } }, branches: {} }));
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
   it('forwards the configured git timeout to checkpoint creation', async () => {
     const startedMarker = join(repo, 'filter-started');
     const finishedMarker = join(repo, 'filter-finished');
