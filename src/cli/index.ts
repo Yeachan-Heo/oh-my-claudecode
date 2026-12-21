@@ -71,8 +71,6 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
-import { captureTerminalCommand } from './commands/capture-terminal.js';
-import { sessionImportCommand } from './commands/session-import.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
@@ -80,6 +78,8 @@ import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { jqCommand, JQ_USAGE } from './commands/jq.js';
+import { captureTerminalCommand } from './commands/capture-terminal.js';
+import { sessionImportCommand } from './commands/session-import.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -263,6 +263,21 @@ program
     await askCommand(args || []);
   });
 
+/**
+ * Jq command - jq with the program built in, for pipelines in Bash (the same run as the jq_query tool)
+ */
+program
+  .command('jq [args...]')
+  .description('Run a jq filter on stdin or a file, with jq built in')
+  .allowUnknownOption()
+  .addHelpText('after', `\n${JQ_USAGE}\n`)
+  .action(async (args: string[]) => {
+    const result = await jqCommand(args || []);
+    process.stdout.write(result.stdout);
+    process.stderr.write(result.stderr);
+    process.exitCode = result.code;
+  });
+
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -304,20 +319,6 @@ program
     process.exitCode = await sparkshellCommand(args || []);
   });
 
-/**
- * Jq command - jq with the program built in, for pipelines in Bash (the same run as the jq_query tool)
- */
-program
-  .command('jq [args...]')
-  .description('Run a jq filter on stdin or a file, with jq built in')
-  .allowUnknownOption()
-  .addHelpText('after', `\n${JQ_USAGE}\n`)
-  .action(async (args: string[]) => {
-    const result = await jqCommand(args || []);
-    process.stdout.write(result.stdout);
-    process.stderr.write(result.stderr);
-    process.exitCode = result.code;
-  });
 
 /**
  * Config command - Show or validate configuration

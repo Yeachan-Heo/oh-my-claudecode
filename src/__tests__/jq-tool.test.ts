@@ -1,9 +1,9 @@
 /**
  * jq_query (src/tools/jq-tools.ts): the built-in jq in the opt-in group `jq`. The filter runs in the tool worker, so the
- * worker script (bridge/tool-worker.cjs) is built here when it is missing.
+ * worker script (bridge/tool-worker.cjs) is built here when it is missing or was built before the jq task existed.
  */
-import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync, spawn } from 'child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -31,7 +31,7 @@ const call = async (args: Record<string, unknown>): Promise<ToolResult> =>
   (await jqTool().handler(args)) as ToolResult;
 
 beforeAll(() => {
-  if (!existsSync(WORKER_SCRIPT)) {
+  if (!existsSync(WORKER_SCRIPT) || !readFileSync(WORKER_SCRIPT, 'utf8').includes('runJqTask')) {
     execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
   }
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-jq-tool-')));
@@ -81,8 +81,39 @@ describe('jq_query', () => {
   it('reads a file inside the project and frames its result as untrusted', async () => {
     const result = await call({ file: join(sandbox.root, 'data.json'), filter: '.a', compact: true });
     expect(result.isError).toBeFalsy();
-    expect(result.content[0].text).toContain('UNTRUSTED CLI RESPONSE');
-    expect(result.content[0].text).toContain('1');
+    expect(result.content[0].text).toBe(
+      '\n--- UNTRUSTED CLI RESPONSE (jq_query:file) ---\n1\n--- END UNTRUSTED CLI RESPONSE ---\n',
+    );
+  }, 30_000);
+
+  it.skipIf(process.platform === 'win32')('refuses a named pipe in the project instead of waiting for a writer', async () => {
+    const fifo = join(sandbox.root, 'pipe.json');
+    execFileSync('mkfifo', [fifo]);
+    // Without the check, the read below waits for this writer and then runs jq on its text.
+    const writer = spawn('sh', ['-c', 'printf "{}" > "$1"', 'sh', fifo]);
+    try {
+      const result = await call({ file: fifo, filter: '.' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(/not a regular file/);
+    } finally {
+      writer.kill();
+    }
+  }, 30_000);
+
+  it('caps a file result of 100 KB inside the frame, and the frame counts in the cap', async () => {
+    writeFileSync(join(sandbox.root, 'big.json'), JSON.stringify('x'.repeat(100_000)));
+    const result = await call({ file: join(sandbox.root, 'big.json'), filter: '.', raw: true });
+    const text = result.content[0].text;
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(64 * 1024);
+    expect(text).toContain('UNTRUSTED CLI RESPONSE (jq_query:file)');
+    expect(text).toMatch(/\[\d+ bytes cut\]/);
+  }, 30_000);
+
+  it('frames a jq error on a file input as untrusted', async () => {
+    const result = await call({ file: join(sandbox.root, 'data.json'), filter: '.[' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('UNTRUSTED CLI RESPONSE (jq_query:file)');
+    expect(result.content[0].text).toMatch(/syntax error/);
   }, 30_000);
 
   it('needs exactly one of input and file', async () => {
