@@ -1,5 +1,6 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -33,9 +34,11 @@ beforeEach(() => {
   execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllEnvs();
-  rmSync(sandbox, { recursive: true, force: true });
+  // The detached helpers of session-start (update-cache refresh, SessionEnd job reconciliation) can still write into the
+  // sandbox. Async rm retries ENOTEMPTY by re-reading the directory.
+  await rm(sandbox, { recursive: true, force: true, maxRetries: 40, retryDelay: 25 });
 });
 
 function writeOwner(pid: number, pidStartedAt: string | null) {
@@ -352,14 +355,14 @@ describe('session owner through the runner (scripts/run.cjs, no PID set by hand)
   });
 
   // An intermediate host: a node process that runs the runner as its child, so the runner's parent PID is this process.
-  function hostCode(script: string, input: object, keepAlive: boolean): string {
+  function hostCode(script: string, input: object, keepAliveMarker?: string): string {
     return `
       const { spawnSync } = require('node:child_process');
       const result = spawnSync(process.execPath, [${JSON.stringify(RUN_CJS)}, ${JSON.stringify(script)}], {
         input: ${JSON.stringify(JSON.stringify(input))}, encoding: 'utf8', env: ${JSON.stringify(runnerEnv())}, cwd: ${JSON.stringify(project)},
       });
       process.stdout.write(result.stdout);
-      ${keepAlive ? 'setTimeout(() => {}, 60000);' : ''}
+      ${keepAliveMarker ? `require('node:fs').writeFileSync(${JSON.stringify(keepAliveMarker)}, ''); setTimeout(() => {}, 60000);` : ''}
     `;
   }
 
@@ -373,18 +376,22 @@ describe('session owner through the runner (scripts/run.cjs, no PID set by hand)
     const start = { hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'startup' };
     const prompt = { hook_event_name: 'UserPromptSubmit', session_id: SESSION, cwd: project, prompt: 'hello there' };
 
-    const first = spawn(process.execPath, ['-e', hostCode(SESSION_START, start, true)], { stdio: 'ignore' });
+    const hookDone = join(sandbox, 'first-hook-done');
+    const first = spawn(process.execPath, ['-e', hostCode(SESSION_START, start, hookDone)], { stdio: 'ignore' });
     hosts.push(first);
     await waitFor(() => existsSync(ownerFile));
+    // The owner file is written early in session-start. Killing the host before the hook returns would orphan the runner,
+    // which then keeps writing into the sandbox.
+    await waitFor(() => existsSync(hookDone));
     expect(readOwner().pid).toBe(first.pid);
 
-    const blocked = spawnSync(process.execPath, ['-e', hostCode(KEYWORD_DETECTOR, prompt, false)], { encoding: 'utf8' });
+    const blocked = spawnSync(process.execPath, ['-e', hostCode(KEYWORD_DETECTOR, prompt)], { encoding: 'utf8' });
     expect(JSON.parse(blocked.stdout).decision).toBe('block');
 
     const exited = new Promise((resolve) => first.once('exit', resolve));
     first.kill();
     await exited;
-    const passed = spawnSync(process.execPath, ['-e', hostCode(KEYWORD_DETECTOR, prompt, false)], { encoding: 'utf8' });
+    const passed = spawnSync(process.execPath, ['-e', hostCode(KEYWORD_DETECTOR, prompt)], { encoding: 'utf8' });
     expect(JSON.parse(passed.stdout).decision).toBeUndefined();
     expect(readOwner().pid).toBe(passed.pid);
   }, 60_000);
