@@ -517,6 +517,8 @@ function readTeamWorkers(stateRoot, sessionId) {
 async function withTeamRollup(eventState, stateRoot, cwd, sessionId, env) {
   if (eventState !== 'working' && eventState !== 'idle') return eventState;
   if (env.OMC_TEAM_WORKER) return eventState;
+  // No team directory means no workers to roll up; skip the session-state resolution in that common case.
+  if (!existsSync(join(stateRoot, 'state', 'team'))) return eventState;
   if (!(await modeActive(stateRoot, cwd, sessionId, 'team')) && !(await modeActive(stateRoot, cwd, sessionId, 'omc-teams'))) return eventState;
   const workers = readTeamWorkers(stateRoot, sessionId);
   if (workers.length === 0) return eventState;
