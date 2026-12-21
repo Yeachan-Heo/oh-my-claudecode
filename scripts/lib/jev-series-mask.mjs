@@ -211,6 +211,36 @@ function maskSecretProse(text) {
 }
 const SECRET_WORD = /(?<![\p{L}\p{N}_])(?:has[\u0142l](?:o|a|em|u|ach|ami|om)?|has[e\u0119][\u0142l]|ha\u015ble|klucz(?:a|e|em|u|y|om|ami|ach)?|pin(?:u|em|y|\u00f3w)?|token(?:a|u|em|ie)?|sekret(?:u|em|y|\u00f3w|ami|ach)?|secrets?|passwords?|passwd|passphrase|passcode|api[ _-]?keys?|apikeys?|private[ _-]?keys?|credentials?)(?![\p{L}\p{N}_])/iu
 const SECRET_LINE = '[line omitted: secret path]'
+// The password of a URL with credentials, as in the userinfo rule of jev-mask.mjs, read in one scan (a regular expression over a password
+// with many slashes overflows the regex stack). The reading: no length limit, the password runs to the last @ before a whitespace or a
+// `//`, quotes and backticks included. This file imports nothing (hooks/jev-compaction.mjs imports it), so the scan is its own copy.
+const URL_USER_STOP = /[/\s:@]/;
+const URL_SPACE = /\s/;
+function maskUrlPasswords(text) {
+  let out = '';
+  let kept = 0;
+  let at = text.indexOf('//');
+  while (at >= 0) {
+    let j = at + 2;
+    while (j < text.length && !URL_USER_STOP.test(text[j])) j++;
+    let next = -1;
+    if (text[j] === ':') {
+      const from = j + 1;
+      let end = from;
+      while (end < text.length && !URL_SPACE.test(text[end]) && !(text[end] === '/' && text[end + 1] === '/')) end++;
+      let last = end - 1;
+      while (last >= from && text[last] !== '@') last--;
+      if (last > from) {
+        out += text.slice(kept, from) + '***';
+        kept = last;
+        next = last;
+      }
+    }
+    at = text.indexOf('//', next >= 0 ? next : at + 1);
+  }
+  return out + text.slice(kept);
+}
+
 // A value on the line after its name: a name line that holds a secret keyword and its separator, with no value after the separator on the
 // line (a closing quote alone is no value: `TOKEN:`, `X-Api-Key=`, `echo "API_TOKEN:"`), takes as its value the first run of the next line that holds a letter or a digit
 // (after blank lines), the last such run of that line (`echo <value>`), and any run of at least four characters with a letter and a digit.
@@ -253,35 +283,6 @@ function maskSplitValues(text, name = SPLIT_NAME) {
   return changed ? lines.join('') : text;
 }
 
-// The password of a URL with credentials, as in the userinfo rule of jev-mask.mjs, read in one scan (a regular expression over a password
-// with many slashes overflows the regex stack). The reading: no length limit, the password runs to the last @ before a whitespace or a
-// `//`, quotes and backticks included. This file imports nothing (hooks/jev-compaction.mjs imports it), so the scan is its own copy.
-const URL_USER_STOP = /[/\s:@]/;
-const URL_SPACE = /\s/;
-function maskUrlPasswords(text) {
-  let out = '';
-  let kept = 0;
-  let at = text.indexOf('//');
-  while (at >= 0) {
-    let j = at + 2;
-    while (j < text.length && !URL_USER_STOP.test(text[j])) j++;
-    let next = -1;
-    if (text[j] === ':') {
-      const from = j + 1;
-      let end = from;
-      while (end < text.length && !URL_SPACE.test(text[end]) && !(text[end] === '/' && text[end + 1] === '/')) end++;
-      let last = end - 1;
-      while (last >= from && text[last] !== '@') last--;
-      if (last > from) {
-        out += text.slice(kept, from) + '***';
-        kept = last;
-        next = last;
-      }
-    }
-    at = text.indexOf('//', next >= 0 ? next : at + 1);
-  }
-  return out + text.slice(kept);
-}
 function maskSecrets(text) {
   const plain = maskSplitValues(String(text ?? ''))
     .replace(/(-{4,5} ?BEGIN (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2');
