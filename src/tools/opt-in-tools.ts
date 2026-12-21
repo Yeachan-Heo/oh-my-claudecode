@@ -21,6 +21,7 @@ import { artifactProviders } from './artifact/providers.js';
 import { sqliteTools } from './sqlite-tools.js';
 import { telegramTools } from './telegram-tools.js';
 import { sshTools } from './ssh-tools.js';
+import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { conflictTools } from './conflict-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */

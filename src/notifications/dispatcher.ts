@@ -627,8 +627,7 @@ export async function sendTelegramDocument(
 
   return new Promise<NotificationResult>((resolve) => {
     const req = httpsRequest(
-      telegramApiRequestOptions(
-        `/bot${config.botToken}/sendDocument`,
+      telegramRequestOptions(
         head.length + size + tail.length,
         config.botToken,
         SEND_TIMEOUT_MS,
