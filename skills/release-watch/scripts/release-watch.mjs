@@ -117,7 +117,7 @@ function parseRepo(value) {
   if (value === undefined || !REPO_PATTERN.test(value)) throw usage('--repo must be OWNER/REPO');
   const [owner, name] = value.split('/');
   if (owner === '.' || owner === '..' || name === '.' || name === '..') throw usage('--repo must be OWNER/REPO');
-  return value;
+  return value.toLowerCase();
 }
 
 function parseStart(args) {

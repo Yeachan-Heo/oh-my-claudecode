@@ -404,6 +404,22 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(after).toMatchObject({ done: true, next_check_at: null, next_delay_seconds: 0 });
   });
 
+  it('normalizes repository case so differently cased watches share state and resume', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    const first = runScript(['start', '--repo', 'Octo/Demo', '--tag', TAG]);
+    expect(first.status, first.stderr).toBe(0);
+    expect(existsSync(statePathOf(TAG, 'octo/demo'))).toBe(true);
+    expect(existsSync(statePathOf(TAG, 'Octo/Demo'))).toBe(false);
+
+    const second = runScript(['start', '--repo', 'octo/demo', '--tag', TAG]);
+    expect(second.status).toBe(1);
+    expect(second.stderr).toContain('already exists');
+
+    const swept = runScript(['sweep', '--repo', 'OCTO/DEMO', TAG]);
+    expect(swept.status, swept.stderr).toBe(0);
+    expect(JSON.parse(swept.stdout) as SweepOutput).toMatchObject({ repo: 'octo/demo' });
+  });
+
   it('keeps watches of the same tag in two repositories separate and selects one with --repo', () => {
     fakeGh({ runs: GREEN_RUNS });
     const first = runScript(['start', '--repo', 'o/r', '--tag', TAG]);

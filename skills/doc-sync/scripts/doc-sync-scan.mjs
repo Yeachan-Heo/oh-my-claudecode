@@ -225,7 +225,7 @@ function riskyHeadings(text) {
       fenceDepth = 0;
     }
     if (fenceChar === null) {
-      const fence = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      const fence = stripListItemPrefix(line).match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
       if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
         fenceChar = fence[1][0];
         fenceLength = fence[1].length;
@@ -257,7 +257,11 @@ function riskyHeadings(text) {
         break;
       }
       const next = lines[j];
-      if (next.trim() === '' || /^ {0,3}#{1,6}[ \t]+/.test(stripListItemPrefix(next)) || /^ {0,3}(`{3,}|~{3,})/.test(next)) break;
+      if (
+        next.trim() === '' ||
+        /^ {0,3}#{1,6}[ \t]+/.test(stripListItemPrefix(next)) ||
+        /^ {0,3}(`{3,}|~{3,})/.test(stripListItemPrefix(next))
+      ) break;
       paragraph.push(next.trim());
       j++;
     }

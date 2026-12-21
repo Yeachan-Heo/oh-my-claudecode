@@ -437,4 +437,14 @@ describe('plan-clusters issues-snapshot: command line', () => {
     expect(r.stderr).toContain('unknown option --bogus');
     expect(r.calls).toEqual([]);
   });
+
+  it.each(['not-a-repo', 'owner/repo/extra', './repo', '../repo', 'owner/.', 'owner/..'])('refuses invalid --repo %s before calling gh or writing state', (repo) => {
+    const r = run(['--repo', repo], { items: [], comments: {} });
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('--repo must be OWNER/NAME');
+    expect(r.stdout).toBe('');
+    expect(r.calls).toEqual([]);
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
 });
