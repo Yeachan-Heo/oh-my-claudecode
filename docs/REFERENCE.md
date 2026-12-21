@@ -783,6 +783,14 @@ omc memory utility [--json]
 
 Lists the memory utility conclusions (`OMC_MEMORY_UTILITY=1`): per item or set, the label, utility, confidence, evidence tier, support, and whether it is `attenuated` or needs `review`. It prints ids and numbers only, never memory text.
 
+### `omc memory palace`
+
+```bash
+omc memory palace [--out <file>] [--people]
+```
+
+Writes the memory as one local HTML page (`OMC_MEMORY_PALACE=1`): wiki pages and claims, project memory, the notepad, the inbox candidates (with `OMC_MEMORY_CAPTURE=1`), open conflicts, utility conclusions and the last 500 git commits with their last 50 patches. The default file is `.omc/memory/palace/palace-<date>.html`, mode `0600`, in a `0700` directory. The page has no external references and a Content-Security-Policy that allows only its own inline script and style. `--people` adds git author names and files changed together; e-mail addresses are never read. The command prints the path and counts only, never memory text.
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.

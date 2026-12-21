@@ -594,6 +594,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_PALACE",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_RERANK_URL",
       "class": "public"
     },
