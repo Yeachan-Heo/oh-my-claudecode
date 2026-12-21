@@ -29,15 +29,14 @@ const SECTIONS_BY_TYPE = {
   feature: ['Summary', 'Environment'],
 };
 // Fragments a draft may hold: a GitHub link to an issue, pull request (with its files) or release, an OMC slash command, the shell
-// path that the environment report prints, and a git commit hash (full 40 or 64 hex, as keepGitHashes keeps it). Each is replaced by a
-// plain word before the sanitizer runs, so only the rest of the text is checked. A fragment starts at a token boundary, so a host or
+// path that the environment report prints. Each is replaced by a plain word before the sanitizer runs, so only the rest of the text
+// is checked. A fragment starts at a token boundary, so a host or
 // a directory inside a longer path (http://host:8080, /srv/x/bin/y) is not cut out.
 const TOKEN_START = '(?<![\\w/:.@~-])';
 const ALLOWED_FRAGMENTS = [
   [/https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\/(?:issues|pull)\/\d+(?:\/files)?|\/releases\/(?:tag\/[\w.+-]+|latest))?(?![\w/-])/g, 'link'],
   [new RegExp(`${TOKEN_START}\\/[a-z][\\w-]*:[\\w-]+(?![\\w/-])`, 'gi'), 'command'],
   [new RegExp(`${TOKEN_START}\\/(?:usr\\/)?(?:local\\/)?s?bin\\/[\\w.+-]+(?![\\w/.+-])`, 'g'), 'shell'],
-  [/\b(?:[0-9a-f]{40}|[0-9a-f]{64})\b/g, 'hash'],
 ];
 
 function defaultRun(command, args) {
@@ -129,7 +128,7 @@ function unredacted(text) {
   let masked = text;
   for (const [pattern, word] of ALLOWED_FRAGMENTS) masked = masked.replace(pattern, word);
   const clean = sanitizeCrashText(masked);
-  return clean.refused || clean.text !== masked || maskSecrets(text, { keepGitHashes: true }) !== text;
+  return clean.refused || clean.text !== masked || maskSecrets(text) !== text;
 }
 
 // The first line at which the draft, read up to that line, is no longer clean: the line that completes a fragment no single line holds.
