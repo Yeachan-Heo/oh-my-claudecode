@@ -478,11 +478,20 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w9:p9', owner_pid: process.pid })]);
   });
 
-  it('does not rewrite an unchanged authority record on a report', async () => {
+  it('does not let an earlier in-flight report overwrite a newer session claim', async () => {
     const stamp = new Date(Date.now() - 60 * 1000).toISOString();
-    writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's1', acquired_at: stamp, updated_at: stamp });
+    writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's2', seq: Date.now() + 1_000_000, acquired_at: stamp, updated_at: stamp });
     await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.pid) }, { stateRoot });
-    expect(authorityRecords()[0].updated_at).toBe(stamp);
+    expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w1:p1', session_id: 's2' })]);
+  });
+
+  it('records the report sequence and session on a newer claim', async () => {
+    const stamp = new Date(Date.now() - 60 * 1000).toISOString();
+    writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's2', seq: 1, acquired_at: stamp, updated_at: stamp });
+    await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.pid) }, { stateRoot });
+    const record = authorityRecords()[0];
+    expect(record.session_id).toBe('s1');
+    expect(record.seq).toBeGreaterThan(1);
   });
 
   it('keeps the record of its session when a Stop without a session id reports the pane', async () => {
@@ -506,7 +515,7 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's2' }, other, { stateRoot });
     const records = authorityRecords();
     expect(records.map((record) => record.pane_id)).toEqual(['w1:p1', 'w2:p2']);
-    expect(records.find((record) => record.pane_id === 'w1:p1')?.updated_at).toBe(stamp);
+    expect(records.find((record) => record.pane_id === 'w1:p1')?.session_id).toBe('s1');
   });
 
   it('releases only the pane whose session ends, and keeps the record of another pane', async () => {

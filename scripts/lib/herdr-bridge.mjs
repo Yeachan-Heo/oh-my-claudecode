@@ -38,8 +38,6 @@ const ABS_PATH_PATTERN = /(?:\/[^\s:]+){2,}|[a-zA-Z]:\\[^\s]+/g;
 const HOOK_BUDGET_MS = 250;
 const SEQ_LOCK_BUSY_REASON = 'seq lock busy: no report sent';
 const PANE_ID_PATTERN = /^w[0-9a-z]+:p[0-9a-z]+$/i;
-// The authority record is rewritten at least this often while its owner reports.
-const AUTHORITY_REFRESH_MS = 5 * 60 * 1000;
 const BLOCKING_NOTIFICATIONS = new Set([
   'permission_prompt',
   'elicitation_dialog',
@@ -374,31 +372,25 @@ function sessionOwnerPid(env) {
 
 /**
  * Record that this OMC session owns the pane. A crash of the owner is what the record lets the next SessionStart see.
+ * The record carries the report sequence: an earlier report that completes after a newer one must not replace its claim.
  */
-function recordAuthority(stateRoot, { paneId, sessionId, ownerPid }) {
-  const nowMs = Date.now();
+function recordAuthority(stateRoot, { paneId, sessionId, ownerPid, seq, lock }) {
   const path = herdrAuthorityPath(stateRoot, paneId);
-  const existing = readJson(path);
-  // SessionEnd clears a record only for its own session, so an event without a session id (a skipped or non-JSON Stop) keeps the
-  // session of the record it finds. A record without a session id could never be cleared.
-  const owner = sessionId ?? existing?.session_id;
-  // Every report would otherwise fsync the record again for an update of updated_at alone. Rewrite it when the owner changes or it is stale.
-  const unchanged = existing !== null
-    && existing.pane_id === paneId
-    && existing.session_id === owner
-    && existing.owner_pid === ownerPid
-    && Date.parse(existing.updated_at) > nowMs - AUTHORITY_REFRESH_MS;
-  if (unchanged) return;
-  mkdirSync(dirname(path), { recursive: true });
-  const now = new Date(nowMs).toISOString();
-  atomicWriteFileSync(path, `${JSON.stringify({
-    pane_id: paneId,
-    source: HERDR_BRIDGE_SOURCE,
-    owner_pid: ownerPid,
-    session_id: owner,
-    acquired_at: existing?.acquired_at ?? now,
-    updated_at: now,
-  }, null, 2)}\n`);
+  withStateFileLockSync(path, () => {
+    const existing = readJson(path);
+    if (Number.isFinite(existing?.seq) && existing.seq > seq) return;
+    const now = new Date().toISOString();
+    mkdirSync(dirname(path), { recursive: true });
+    atomicWriteFileSync(path, `${JSON.stringify({
+      pane_id: paneId,
+      source: HERDR_BRIDGE_SOURCE,
+      owner_pid: ownerPid,
+      session_id: sessionId ?? existing?.session_id,
+      seq,
+      acquired_at: existing?.acquired_at ?? now,
+      updated_at: now,
+    }, null, 2)}\n`);
+  }, false, lock.attempts, lock.busyTimeoutMs, lock.processProbeTimeoutMs, lock.overallTimeoutMs);
 }
 
 /** Remove the pane's record when this session wrote it. A session never removes the record of another session. */
@@ -599,7 +591,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
       },
       cliArgs: reportArgs({ paneId, state, seq, message }),
     }, options.timeoutMs ?? CLI_TIMEOUT_MS);
-    if (transport.ok) recordAuthority(stateRoot, { paneId, sessionId, ownerPid: sessionOwnerPid(env) });
+    if (transport.ok) recordAuthority(stateRoot, { paneId, sessionId, ownerPid: sessionOwnerPid(env), seq, lock: seqLock });
     return { attempted: true, ok: transport.ok, skipped: false, reason: transport.detail, state, seq };
   } catch (error) {
     return { attempted: true, ok: false, skipped: false, reason: `report threw: ${error instanceof Error ? error.message : String(error)}` };
