@@ -266,23 +266,65 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'approve', chair: false, blind: false }]);
   });
 
-  it('refuses --providers that names a CLI which is not installed, before any call', async () => {
+  // PATH holding the given extra directory first, then the node and system directories.
+  function pathWith(first: string): string {
+    return `${first}${delimiter}${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`;
+  }
+
+  function onlyCodexDir(): string {
     const onlyCodex = join(wd, 'only-codex');
     mkdirSync(onlyCodex, { recursive: true });
     writeFileSync(join(onlyCodex, 'codex'), STUB_SOURCE, 'utf8');
     chmodSync(join(onlyCodex, 'codex'), 0o755);
-    const start = await startCouncilRun({
+    return onlyCodex;
+  }
+
+  function providersRun(env: NodeJS.ProcessEnv, providers: string[]) {
+    return startCouncilRun({
       cwd: wd,
-      env: councilEnv({ PATH: `${onlyCodex}${delimiter}${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin` }),
+      env,
       task: 'Should the cache ship?',
       contextFiles: [],
       argv: ['council', 'run'],
-      flags: { depth: 'quick', providers: ['gemini'] },
+      flags: { depth: 'quick', providers },
     } as Parameters<typeof startCouncilRun>[0]);
+  }
+
+  it('refuses --providers that names a CLI which is not installed, before any call, under OMC_COUNCIL_PROVIDER_PROBE=1', async () => {
+    const env = councilEnv({ OMC_COUNCIL_PROVIDER_PROBE: '1', PATH: pathWith(onlyCodexDir()) });
+    const start = await providersRun(env, ['gemini']);
     expect(start.exitCode).toBe(2);
-    expect(start.message).toContain('gemini');
+    expect(start.message).toContain('provider not installed: gemini');
     expect(start.runDir).toBeUndefined();
     expect(readJsonLines(stubLog)).toEqual([]);
+  });
+
+  it('does not probe --providers names by default: a missing CLI starts the run as before', async () => {
+    const start = await providersRun(councilEnv({ PATH: pathWith(onlyCodexDir()) }), ['gemini']);
+    expect(start.exitCode, start.message).toBe(0);
+    expect(start.message).not.toContain('provider not installed');
+    await waitCouncilRun({ runDir: start.runDir as string, timeoutSec: 60, pollMs: 100 });
+  });
+
+  it('names a --providers CLI under OMC_COUNCIL_PROVIDER_PROBE=1 even when no roster CLI is installed', async () => {
+    const empty = join(wd, 'empty-bin');
+    mkdirSync(empty, { recursive: true });
+    const env = councilEnv({ OMC_COUNCIL_PROVIDER_PROBE: '1', PATH: pathWith(empty) });
+    delete env.OMC_COUNCIL_ROSTER;
+    const start = await providersRun(env, ['gemini']);
+    expect(start.exitCode).toBe(2);
+    expect(start.message).toContain('provider not installed: gemini');
+    expect(start.message).not.toContain('no council provider found');
+  });
+
+  it('keeps the roster error by default when no roster CLI is installed, even with --providers', async () => {
+    const empty = join(wd, 'empty-bin');
+    mkdirSync(empty, { recursive: true });
+    const env = councilEnv({ PATH: pathWith(empty) });
+    delete env.OMC_COUNCIL_ROSTER;
+    const start = await providersRun(env, ['gemini']);
+    expect(start.exitCode).toBe(2);
+    expect(start.message).toContain('no council provider found');
   });
 
   it.each([
