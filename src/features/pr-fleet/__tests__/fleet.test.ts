@@ -794,7 +794,7 @@ describe('PR fleet sweep', () => {
   /**
    * `listed` is what the takeover query reports (only numbers matter now), split into pages of `pageSize`; `live` is
    * the complete label set behind the REST label read and `gh pr edit`; `escalatedAt` dates each PR's newest
-   * needs-human comment, defaulting to four days ago. They differ only to test the re-checks.
+   * needs-human label event, defaulting to four days ago. They differ only to test the re-checks.
    */
   function sweepRunner(
     listed: Map<number, string[]>,
@@ -817,14 +817,15 @@ describe('PR fleet sweep', () => {
         return ok(JSON.stringify(pages.map((pageNodes) => ({ data: { repository: { pullRequests: { nodes: pageNodes } } } }))));
       }
       if (cmd === 'api' && sub === '--paginate') {
-        const pr = Number(/issues\/(\d+)\//.exec(args[args.length - 1])?.[1]);
-        return ok(JSON.stringify([[...(live.get(pr) ?? new Set<string>())].map((name) => ({ name }))]));
+        const path = args[args.length - 1];
+        const number = Number(/issues\/(\d+)\//.exec(path)?.[1]);
+        if (path.includes('/timeline')) {
+          const createdAt = escalatedAt.get(number) ?? new Date(NOW - 4 * DAY).toISOString();
+          return ok(JSON.stringify([[{ event: 'labeled', label: { name: FLEET_NEEDS_HUMAN_LABEL }, created_at: createdAt }]]));
+        }
+        return ok(JSON.stringify([[...(live.get(number) ?? new Set<string>())].map((name) => ({ name }))]));
       }
       const pr = Number(args[2]);
-      if (cmd === 'pr' && sub === 'view') {
-        const createdAt = escalatedAt.get(pr) ?? new Date(NOW - 4 * DAY).toISOString();
-        return ok(JSON.stringify({ comments: [{ body: NEEDS_HUMAN_MARKER, createdAt }] }));
-      }
       if (cmd === 'pr' && sub === 'edit') {
         const set = live.get(pr) ?? new Set<string>();
         if (args.includes('--add-label')) set.add(args[args.indexOf('--add-label') + 1]);
@@ -930,7 +931,7 @@ describe('PR fleet sweep', () => {
   it('skips a takeover another state root escalated again, however old this registry says the stop is', () => {
     writeStopped({ 81: 4 });
     const live = new Map([[81, new Set(BOTH)]]);
-    // This registry's stop is four days old, but the PR's newest needs-human comment is a second old.
+    // This registry's stop is four days old, but GitHub applied the needs-human label a second ago.
     const { outcomes } = run(new Map([[81, BOTH]]), live, undefined, new Map([[81, new Date(NOW - 1000).toISOString()]]));
 
     expect(outcomes).toEqual([expect.objectContaining({ pr: 81, action: 'skipped' })]);
@@ -973,6 +974,26 @@ describe('PR fleet sweep', () => {
         stoppedAt.set(91, new Date(NOW - 1000).toISOString());
       }
       return result;
+    };
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 91, action: 'skipped' })]);
+    expect(live.get(91)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('restores the takeover when the release cannot verify its own result', () => {
+    writeStopped({ 91: 4 });
+    const live = new Map([[91, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[91, BOTH]]), live, []);
+    let failed = false;
+    const runner: GhRunner = (args) => {
+      // The takeover is already removed when this verification read fails.
+      if (!failed && args[0] === 'api' && args[1] === '--paginate' && !args[args.length - 1].includes('/timeline') && live.get(91)?.has(FLEET_TAKEOVER_LABEL) === false) {
+        failed = true;
+        return { status: 1, stdout: '', stderr: 'transient' };
+      }
+      return base(args);
     };
 
     const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
@@ -1082,8 +1103,13 @@ describe('PR fleet registry under concurrent writers', () => {
       if (args[0] === 'api' && args[1] === 'graphql') {
         return ok(JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 7, title: 'PR 7' }] } } } }]));
       }
-      if (args[0] === 'api' && args[1] === '--paginate') return ok(JSON.stringify([labels]));
-      if (args[0] === 'pr' && args[1] === 'view') return ok(JSON.stringify({ comments: [{ body: NEEDS_HUMAN_MARKER, createdAt: new Date(NOW - 4 * DAY).toISOString() }] }));
+      if (args[0] === 'api' && args[1] === '--paginate') {
+        const path = args[args.length - 1];
+        if (path.includes('/timeline')) {
+          return ok(JSON.stringify([[{ event: 'labeled', label: { name: FLEET_NEEDS_HUMAN_LABEL }, created_at: new Date(NOW - 4 * DAY).toISOString() }]]));
+        }
+        return ok(JSON.stringify([labels]));
+      }
       if (args[0] === 'pr' && args[1] === 'edit') return ok();
       if (args[0] === 'pr' && args[1] === 'comment') {
         recordOtherPr();

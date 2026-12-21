@@ -542,7 +542,7 @@ function hasFleetLabels(labels: ReadonlySet<string>): boolean {
  * autoReleaseDays: removes omc:takeover, leaves omc:needs-human, and comments
  * once. Candidates are the open takeover PRs whose escalation is older than the
  * limit; the oldest go first, at most AUTO_RELEASE_LIMIT per run. Each
- * candidate's entry, complete label set and newest needs-human comment are read
+ * candidate's entry, complete label set and needs-human label event are read
  * again under its PR lock right before the change, so a rearm that landed since
  * the list wins, and a stop recorded by another state root keeps its full time.
  */
@@ -595,8 +595,8 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   }
   // The stop's age is GitHub's, not this registry's: another state root can have rearmed and escalated again since
   // this entry was written, and its fresh stop must wait the full period too.
-  const escalatedAt = latestEscalationCommentAt(ctx, repo, pr);
-  if (escalatedAt === null || escalatedAt >= cutoff) {
+  const stoppedAt = latestStopLabeledAt(ctx, repo, pr);
+  if (stoppedAt === null || stoppedAt >= cutoff) {
     return { pr, action: 'skipped', reason: 'the escalation is newer than this sweep read it; left alone' };
   }
   // The comment goes first and the label second: if either gh call fails, the PR still carries omc:takeover, so a
@@ -608,15 +608,21 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   ].join('\n');
   run(ctx, ['pr', 'comment', String(pr), '--repo', repo, '--body', body]);
   editLabel(ctx, repo, pr, '--remove-label', FLEET_TAKEOVER_LABEL);
-  const after = readPrLabels(ctx, repo, pr);
-  const afterStop = latestEscalationCommentAt(ctx, repo, pr);
-  // A rearm removes the escalation label; a fresh escalation adds a newer comment. Either way the removal above is
-  // no longer bound to the stop this sweep decided to release, so the takeover goes back.
-  if (!after.has(FLEET_NEEDS_HUMAN_LABEL) || (afterStop !== null && escalatedAt !== null && afterStop > escalatedAt)) {
-    // A rearm in another state root removed the escalation label while this release ran: honour it and put the
-    // takeover back, rather than leaving the PR with no fleet label at all.
-    editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
-    return { pr, action: 'skipped', reason: 'a rearm interleaved; the takeover stayed in place' };
+  try {
+    const after = readPrLabels(ctx, repo, pr);
+    // A rearm removes the escalation label: honour it before any further request can fail.
+    if (!after.has(FLEET_NEEDS_HUMAN_LABEL)) return restoreTakeover(ctx, repo, pr, 'a rearm interleaved');
+    // A fresh stop re-applies the label: its timeline entry is newer than the stop this sweep decided on.
+    const afterStop = latestStopLabeledAt(ctx, repo, pr);
+    if (afterStop !== null && afterStop > stoppedAt) {
+      return restoreTakeover(ctx, repo, pr, 'a new escalation interleaved');
+    }
+  } catch (error) {
+    // Never leave a half-labelled PR behind: put the takeover back, then report the failure.
+    try {
+      editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+    } catch { /* the next sweep retries the release */ }
+    throw error;
   }
 
   updateFleetState(ctx, (current) => {
@@ -625,7 +631,22 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   return { pr, action: 'released', reason: 'stopped longer than the limit' };
 }
 
-/** When the PR's newest needs-human marker comment was written, if any: the remote record of the current stop. */
+/** When the current omc:needs-human label was applied, from the issue timeline: GitHub's date for this stop. */
+function latestStopLabeledAt(ctx: FleetContext, repo: string, pr: number): number | null {
+  const { owner, name } = splitRepo(repo);
+  const pages = parseJson<Array<Array<{ event?: string; label?: { name?: string }; created_at?: string }>>>(
+    run(ctx, ['api', '--paginate', '--slurp', `repos/${owner}/${name}/issues/${pr}/timeline?per_page=100`]),
+    `pr timeline ${repo}#${pr}`,
+  );
+  const times = pages
+    .flat()
+    .filter((event) => event.event === 'labeled' && event.label?.name === FLEET_NEEDS_HUMAN_LABEL)
+    .map((event) => Date.parse(event.created_at ?? ''))
+    .filter((ms) => Number.isFinite(ms));
+  return times.length > 0 ? Math.max(...times) : null;
+}
+
+/** When the PR's newest needs-human marker comment was written, if any: the remote record of a notification. */
 function latestEscalationCommentAt(ctx: FleetContext, repo: string, pr: number): number | null {
   const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
     run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'comments']),
@@ -636,6 +657,12 @@ function latestEscalationCommentAt(ctx: FleetContext, repo: string, pr: number):
     .map((comment) => Date.parse(comment.createdAt ?? ''))
     .filter((ms) => Number.isFinite(ms));
   return times.length > 0 ? Math.max(...times) : null;
+}
+
+/** Puts the takeover back after an interleaved change, so the PR keeps a fleet label. */
+function restoreTakeover(ctx: FleetContext, repo: string, pr: number, why: string): SweepOutcome {
+  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  return { pr, action: 'skipped', reason: `${why}; the takeover stayed in place` };
 }
 
 /** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
