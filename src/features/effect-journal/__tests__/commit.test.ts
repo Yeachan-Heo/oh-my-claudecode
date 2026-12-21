@@ -466,6 +466,22 @@ describe('effect_commit', () => {
     expect(effectFileCount(c, 'release')).toBe(0);
   });
 
+  it('rejects args over the byte limit, including multibyte text', async () => {
+    const c = freshCase();
+    const cases = [
+      { payload: 'x'.repeat(64 * 1024) },
+      { payload: '€'.repeat(22_000) },
+    ];
+    for (const args of cases) {
+      await expect(effectCommit({ ...RELEASE_INPUT, effect_id: 'e29', args }, c.options())).resolves.toMatchObject({
+        ok: false,
+        error: 'invalid_input',
+      });
+    }
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+    expect(effectFileCount(c, 'release')).toBe(0);
+  });
+
   it('replays a terminal decision settled during an unconfirmed reread', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e18', args: { tag: 'v1' } };
@@ -505,6 +521,24 @@ describe('effect_commit', () => {
       c.options(),
     );
     expect(conflict).toMatchObject({ ok: false, error: 'binding_conflict' });
+    expect(callCounts(c).accept).toBe(1);
+  });
+
+  it('preserves an own __proto__ key in the binding hash', async () => {
+    const c = freshCase();
+    const first = {
+      effect_kind: 'release',
+      effect_id: 'e35',
+      args: JSON.parse('{"tag":"v1","__proto__":{"target":"one"}}') as Record<string, unknown>,
+    };
+    const second = {
+      effect_kind: 'release',
+      effect_id: 'e35',
+      args: JSON.parse('{"tag":"v1","__proto__":{"target":"two"}}') as Record<string, unknown>,
+    };
+
+    expect(await effectCommit(first, c.options())).toMatchObject({ ok: true, decision: 'accepted' });
+    expect(await effectCommit(second, c.options())).toMatchObject({ ok: false, error: 'binding_conflict' });
     expect(callCounts(c).accept).toBe(1);
   });
 

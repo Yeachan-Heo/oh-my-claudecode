@@ -235,12 +235,14 @@ function validateInput(input: EffectCommitInput): ValidatedInput {
   if (Buffer.byteLength(text) > ARGS_MAX_BYTES) {
     return { ok: false, problem: `args must be at most ${ARGS_MAX_BYTES} bytes as JSON` };
   }
-  const parsed = EffectArgsSchema.safeParse(JSON.parse(text) as unknown);
-  if (!parsed.success) return { ok: false, problem: 'args must serialize to a JSON object' };
-  if (!isBoundedJsonValue(parsed.data, ARGS_MAX_DEPTH)) {
+  const parsedValue = JSON.parse(text) as unknown;
+  const validation = EffectArgsSchema.safeParse(parsedValue);
+  if (!validation.success) return { ok: false, problem: 'args must serialize to a JSON object' };
+  if (!isBoundedJsonValue(parsedValue, ARGS_MAX_DEPTH)) {
     return { ok: false, problem: `args must nest at most ${ARGS_MAX_DEPTH} levels deep` };
   }
-  return { ok: true, args: parsed.data };
+  // Use the parsed JSON object, not Zod's rebuilt copy: a Zod 3 record drops an own __proto__ key.
+  return { ok: true, args: parsedValue as Record<string, unknown> };
 }
 
 /**
