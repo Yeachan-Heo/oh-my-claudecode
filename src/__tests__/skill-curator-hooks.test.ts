@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 vi.unmock('child_process');
 vi.unmock('node:child_process');
 
-import { spawnSync } from 'child_process';
+import { spawnSync, execFileSync } from 'child_process';
 
 import { setSkillFlag } from '../hooks/learner/curator.js';
 
@@ -25,6 +25,8 @@ let projectDir = '';
 let skillPath = '';
 
 beforeAll(() => {
+  // CI runs the functional suite without a full build; session-start loads the bundled bridge at runtime.
+  execFileSync(process.execPath, [join(process.cwd(), 'scripts', 'build-skill-bridge.mjs')], { stdio: 'pipe' });
   tmp = mkdtempSync(join(tmpdir(), 'skill-curator-hooks-'));
   homeDir = join(tmp, 'home');
   omcHome = join(tmp, 'omc-home');

@@ -19,7 +19,7 @@ const SKILLS = [
 
 function lookupLine(name: string): string {
   const text = readFileSync(join(ROOT, 'skills', name, 'SKILL.md'), 'utf8');
-  return text.split('\n').find((line) => line.startsWith('for H in ')) ?? '';
+  return text.split('\n').map((line) => line.trimStart()).find((line) => line.startsWith('for H in ')) ?? '';
 }
 
 // Runs the lookup line as the bash block does, then prints the directory it found.
