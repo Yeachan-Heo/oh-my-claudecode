@@ -224,6 +224,37 @@ describe('Directory Context Injector - AGENTS.md support (issue #613)', () => {
       expect(hook.processToolExecution('read', filePath, sessionId)).not.toContain('Sibling project README');
     });
 
+    it('does not read a README from a directory outside the working directory', () => {
+      const cwd = join(testDir, 'app');
+      const outside = join(testDir, 'outside');
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, 'README.md'), '# Outside README');
+      writeFileSync(join(outside, 'file.ts'), 'export {};');
+
+      const hook = createDirectoryReadmeInjectorHook(cwd);
+      const filePath = join(outside, 'file.ts');
+
+      expect(hook.getContextFilesForFile(filePath)).not.toContain(join(outside, 'README.md'));
+      expect(hook.processToolExecution('read', filePath, sessionId)).not.toContain('Outside README');
+    });
+
+    it('reads the project README when the working directory is a symlink and the file path is the real path', () => {
+      const project = join(testDir, 'real-app');
+      const link = join(testDir, 'linked-app');
+      mkdirSync(join(project, 'src'), { recursive: true });
+      writeFileSync(join(project, 'README.md'), '# Real project README');
+      writeFileSync(join(project, 'src', 'a.ts'), 'export {};');
+      if (process.platform === 'win32') symlinkSync(project, link, 'junction');
+      else symlinkSync(project, link);
+
+      const hook = createDirectoryReadmeInjectorHook(link);
+      // The Read tool reports the resolved path, not the path through the symlink.
+      const filePath = join(project, 'src', 'a.ts');
+
+      expect(hook.processToolExecution('read', filePath, sessionId)).toContain('Real project README');
+    });
+
     it('does not walk above the working directory from a file outside it', () => {
       const cwd = join(testDir, 'app');
       mkdirSync(cwd, { recursive: true });

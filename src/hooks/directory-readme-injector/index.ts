@@ -93,14 +93,20 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     return resolve(workingDirectory, filePath);
   }
 
+  function isUnder(base: string, dir: string): boolean {
+    const rel = relative(base, dir);
+    return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  }
+
   /**
    * True when `dir` is the working directory or lies under it. A plain
    * string-prefix test would also accept a sibling such as `app-legacy`
-   * for a working directory of `app`.
+   * for a working directory of `app`. When the lexical test fails, the real
+   * paths are compared too, so a symlinked working directory still matches
+   * a file path that the Read tool reported in resolved form.
    */
   function isWithinWorkingDirectory(dir: string): boolean {
-    const rel = relative(workingDirectory, dir);
-    return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+    return isUnder(workingDirectory, dir) || isUnder(safeRealpath(workingDirectory), safeRealpath(dir));
   }
 
   /**
@@ -132,6 +138,9 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
    * Returns paths in order from root to leaf.
    */
   function findContextFilesUp(startDir: string): string[] {
+    // A directory outside the working directory is never project context
+    if (!isWithinWorkingDirectory(startDir)) return [];
+
     const found: string[] = [];
     let current = startDir;
 
