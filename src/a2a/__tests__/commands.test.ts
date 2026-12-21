@@ -1,0 +1,216 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { createServer, type Server } from 'http';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import {
+  A2A_SWITCH_MESSAGE,
+  a2aSwitchOn,
+  discoverAgent,
+  listAgents,
+  loginAgent,
+  setAgentEnabledByName,
+  showAgent,
+  type A2aCommandContext,
+} from '../commands.js';
+import { projectAgentsFile, userAgentsFile } from '../registry.js';
+
+let root: string;
+let cwd: string;
+let userDir: string;
+let out: string[];
+let err: string[];
+let server: Server | undefined;
+
+function ctx(env: NodeJS.ProcessEnv = { OMC_A2A: '1' }): A2aCommandContext {
+  return {
+    cwd,
+    userConfigDir: userDir,
+    env,
+    out: (line) => out.push(line),
+    err: (line) => err.push(line),
+  };
+}
+
+function writeJson(path: string, value: unknown): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(value), 'utf8');
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'a2a-cmd-'));
+  cwd = join(root, 'project');
+  userDir = join(root, 'user');
+  mkdirSync(cwd, { recursive: true });
+  out = [];
+  err = [];
+  server = undefined;
+});
+
+afterEach(async () => {
+  if (server) await new Promise<void>((resolve) => server?.close(() => resolve()));
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('a2a switch', () => {
+  it('is on only for OMC_A2A=1', () => {
+    expect(a2aSwitchOn({ OMC_A2A: '1' })).toBe(true);
+    expect(a2aSwitchOn({ OMC_A2A: 'true' })).toBe(false);
+    expect(a2aSwitchOn({})).toBe(false);
+  });
+
+  it('names the switch in its refusal message', () => {
+    expect(A2A_SWITCH_MESSAGE).toContain('OMC_A2A=1');
+  });
+});
+
+describe('omc a2a agents list / show', () => {
+  it('refuses every command while OMC_A2A is off', async () => {
+    writeJson(userAgentsFile(userDir), [{ name: 'partner', agent_card_url: 'https://a.example/card.json' }]);
+    expect(await listAgents(ctx({}))).toBe(1);
+    expect(err.join('\n')).toContain('OMC_A2A=1');
+    expect(out).toEqual([]);
+  });
+
+  it('lists each agent with its source and state, and no secret values', async () => {
+    writeJson(userAgentsFile(userDir), [
+      {
+        name: 'partner',
+        agent_card_url: 'https://a.example/card.json',
+        auth: { type: 'http', scheme: 'Bearer', token: '$PARTNER_TOKEN_VALUE' },
+      },
+      { name: 'paused', agent_card_url: 'https://b.example/card.json', enabled: false },
+    ]);
+    const code = await listAgents(ctx());
+    expect(code).toBe(0);
+    const text = out.join('\n');
+    expect(text).toContain('partner');
+    expect(text).toContain('user');
+    expect(text).toContain('disabled');
+    expect(text).not.toContain('PARTNER_TOKEN_VALUE');
+  });
+
+  it('shows the auth type only, not the value', async () => {
+    writeJson(userAgentsFile(userDir), [
+      {
+        name: 'partner',
+        agent_card_url: 'https://a.example/card.json',
+        auth: { type: 'http', scheme: 'Bearer', token: '$PARTNER_TOKEN_VALUE' },
+      },
+    ]);
+    expect(await showAgent(ctx(), 'partner')).toBe(0);
+    const text = out.join('\n');
+    expect(text).toContain('http');
+    expect(text).toContain('Bearer');
+    expect(text).not.toContain('PARTNER_TOKEN_VALUE');
+  });
+
+  it('exits 1 with a message for an unknown name', async () => {
+    expect(await showAgent(ctx(), 'nobody')).toBe(1);
+    expect(err.join('\n')).toContain('nobody');
+  });
+
+  it('prints the diagnostics of rejected entries as warnings', async () => {
+    writeJson(projectAgentsFile(cwd), [{ name: 'ping', agent_card_url: 'https://a.example/c.json', auth: { type: 'http', scheme: 'Bearer', token: '!echo x' } }]);
+    await listAgents(ctx());
+    expect(err.join('\n')).toContain('!command');
+  });
+});
+
+describe('omc a2a agents enable / disable', () => {
+  it('writes enabled:false into the user file and back to true', async () => {
+    const file = userAgentsFile(userDir);
+    writeJson(file, [{ name: 'partner', agent_card_url: 'https://a.example/card.json', capabilities: ['chat'] }]);
+
+    expect(await setAgentEnabledByName(ctx(), 'partner', false)).toBe(0);
+    let saved = JSON.parse(readFileSync(file, 'utf8'));
+    expect(saved).toEqual([{ name: 'partner', agent_card_url: 'https://a.example/card.json', capabilities: ['chat'], enabled: false }]);
+
+    expect(await setAgentEnabledByName(ctx(), 'partner', true)).toBe(0);
+    saved = JSON.parse(readFileSync(file, 'utf8'));
+    expect(saved[0].enabled).toBe(true);
+    expect(saved[0].capabilities).toEqual(['chat']);
+  });
+
+  it('refuses an unknown name and changes no file', async () => {
+    const file = userAgentsFile(userDir);
+    writeJson(file, [{ name: 'partner', agent_card_url: 'https://a.example/card.json' }]);
+    const before = readFileSync(file, 'utf8');
+    expect(await setAgentEnabledByName(ctx(), 'nobody', false)).toBe(1);
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+});
+
+describe('omc a2a commands with the switch off', () => {
+  it('refuses every command with no request and no file change', async () => {
+    const file = userAgentsFile(userDir);
+    writeJson(file, [{ name: 'partner', agent_card_url: 'https://a.example/card.json', enabled: true }]);
+    const before = readFileSync(file, 'utf8');
+    let requests = 0;
+    server = createServer((_req, res) => {
+      requests += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('no port');
+    const cardUrl = `http://127.0.0.1:${address.port}/card.json`;
+
+    const commands = [
+      () => listAgents(ctx({})),
+      () => showAgent(ctx({}), 'partner'),
+      () => loginAgent(ctx({}), 'partner'),
+      () => setAgentEnabledByName(ctx({}), 'partner', false),
+      () => discoverAgent(ctx({}), cardUrl, 'added'),
+    ];
+    for (const command of commands) {
+      expect(await command()).toBe(1);
+    }
+    expect(err.filter((line) => line.includes('OMC_A2A=1'))).toHaveLength(commands.length);
+    expect(out).toEqual([]);
+    expect(requests).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+});
+
+describe('omc a2a discover', () => {
+  async function startCardServer(card: unknown): Promise<string> {
+    server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(card));
+    });
+    await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('no port');
+    return `http://127.0.0.1:${address.port}/card.json`;
+  }
+
+  it('prints the card name and the RPC methods for its protocolVersion', async () => {
+    const url = await startCardServer({ name: 'Ping', protocolVersion: '0.3.0' });
+    expect(await discoverAgent(ctx(), url, undefined)).toBe(0);
+    const text = out.join('\n');
+    expect(text).toContain('Ping');
+    expect(text).toContain('message/send');
+  });
+
+  it('adds the agent to the user file with --add and refuses a name already in use', async () => {
+    const url = await startCardServer({ name: 'Ping', protocolVersion: '1.0' });
+    expect(await discoverAgent(ctx(), url, 'ping')).toBe(0);
+    const saved = JSON.parse(readFileSync(userAgentsFile(userDir), 'utf8'));
+    expect(saved).toEqual([{ name: 'ping', agent_card_url: url }]);
+
+    expect(await discoverAgent(ctx(), url, 'ping')).toBe(1);
+    expect(err.join('\n')).toContain('already');
+  });
+
+  it('rejects a name outside the slug alphabet before writing anything', async () => {
+    const url = await startCardServer({ name: 'Ping' });
+    expect(await discoverAgent(ctx(), url, 'Bad Name')).toBe(1);
+    expect(() => readFileSync(userAgentsFile(userDir))).toThrow();
+  });
+
+  it('rejects a URL that is not http or https', async () => {
+    expect(await discoverAgent(ctx(), 'file:///etc/passwd', undefined)).toBe(1);
+  });
+});

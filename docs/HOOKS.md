@@ -1067,6 +1067,10 @@ Manages permanent project-level memory.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PROJECT_MEMORY_FRAME` | (unset, off) | `1` or `true` adds the `[REFERENCE ONLY]` frame to the memory summary. Unset or any other value leaves the summary unchanged. |
+| `OMC_START_STABLE_FIRST` | (unset) | `1` or `true` prints the start-context sections whose hash held for the last five runs before the others. It orders the sections the budget already selected, so the set of sections is the same either way. |
+| `OMC_START_FINGERPRINT` | (unset, off) | `1` or `true` turns on the recording described below. Unset, the file is not written, so `omc doctor cache` has no sections to report and `OMC_START_STABLE_FIRST` has no history to read. |
+
+Every SessionStart run that prints context appends one line to `<state>/state/start-fingerprints.jsonl` (only when `OMC_START_FINGERPRINT` is `1` or `true`): for each section, its marker, its byte count, its sha256 and its position. The marker is the first line when it is a bracketed heading or an opening tag, at most 60 characters of it, and `(unlabelled)` otherwise. A heading is written as it is, so it must not carry a secret; no section body is written, and the last 50 runs are kept. `omc doctor cache [--json] [--runs n] [--sessions n]` reads the file and reports which sections change between runs, and the share of the first turn of recent sessions that is read from the prompt cache.
 
 Two types of data are stored in project-memory:
 

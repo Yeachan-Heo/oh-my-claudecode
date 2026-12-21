@@ -1,0 +1,29 @@
+{
+  "keys": [
+    {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "4bZXHPueUq-H_TiUw9dngsYj42jBuEIVKg0wcm9doXQ",
+      "y": "-G3wPGB5fYCrYY-cwQeQoSbPQYEbgU3K5E0OwPWjfKI",
+      "kid": "probe-es",
+      "use": "sig"
+    },
+    {
+      "x": "7w5cNIUE_pjLQF3PM58qiNM_-yaLQZE8cM8mue6DgAk",
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "kid": "probe-ed",
+      "use": "sig"
+    },
+    {
+      "kty": "RSA",
+      "key_ops": [
+        "verify"
+      ],
+      "n": "zuVMU2ayoVCDFCFLSEdkGb15xBTaXtrQwj2hLH6d2mHy4SxyTAgkJvcKiU7q6Gcqhuz-5weTOPCGu37178DVy5C0in-_E-jZswgt-aLt5JblnfgANEmJnhNi85jaVLwkI7FVwwtD-y2h_Wpq6iRpqskiPEiXr_hRGXKf9nppYgBlHSKiXXH8YmRrOrmgdW6x6j2sN3LnoIlr5s3crYtkMvaJQyWSTH_kh1Eo4gwkOWydb6Ka0NLmApLuEfUCN_P65fnjKAETWLED_96HMq6LBMKujTKyjgbnXaDRPOc9rDTV6G-9LUfB3iCquAP6YXJ61vMR-ww9-ZR5vlHgPtXLKQ",
+      "e": "AQAB",
+      "kid": "probe-rs",
+      "use": "sig"
+    }
+  ]
+}
