@@ -6,7 +6,7 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { provisionStandaloneStateLockBridge } from '../../../installer/index.js';
@@ -27,9 +27,7 @@ function stageInstalledTemplateHook(root: string): string {
   const libDir = join(hooksDir, 'lib');
   mkdirSync(libDir, { recursive: true });
   copyFileSync(join(REPO_ROOT, 'templates', 'hooks', 'persistent-mode.mjs'), join(hooksDir, 'persistent-mode.mjs'));
-  for (const file of readdirSync(join(REPO_ROOT, 'scripts', 'lib'))) {
-    copyFileSync(join(REPO_ROOT, 'scripts', 'lib', file), join(libDir, file));
-  }
+  cpSync(join(REPO_ROOT, 'scripts', 'lib'), libDir, { recursive: true });
   provisionStandaloneStateLockBridge(REPO_ROOT, join(libDir, 'state-lock.mjs'));
   return join(hooksDir, 'persistent-mode.mjs');
 }

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, utimesSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { mkdirSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -117,6 +118,22 @@ describe('file-lock', () => {
       expect(handle).not.toBeNull();
 
       releaseFileLockSync(handle!);
+    });
+
+    it.skipIf(process.platform === 'win32')('should reap a FIFO at the lock path without blocking', () => {
+      const lockPath = join(testDir, 'fifo.lock');
+      execFileSync('mkfifo', [lockPath]);
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+
+      const start = Date.now();
+      const handle = acquireFileLockSync(lockPath, { timeoutMs: 1000, staleLockMs: 1000 });
+      expect(handle).not.toBeNull();
+      expect(Date.now() - start).toBeLessThan(500);
+      expect(statSync(lockPath).isFile()).toBe(true);
+
+      releaseFileLockSync(handle!);
+      expect(existsSync(lockPath)).toBe(false);
     });
 
     it('should fail after timeout expires', () => {
