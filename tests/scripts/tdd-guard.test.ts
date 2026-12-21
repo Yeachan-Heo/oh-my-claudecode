@@ -507,11 +507,11 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the whole-run TAP pass summary records green').toBe(true);
   });
 
-  it('records green for a completed background Go test run', () => {
+  it('records green for a completed single-package background Go test run', () => {
     editTest();
-    FAIL_BASH('go test ./...', STRICT);
+    FAIL_BASH('go test ./pkg', STRICT);
     expect(preEditSource().denied, 'red allows the source edit').toBe(false);
-    START_BACKGROUND_BASH('go test ./...', 'bg-go-pass', STRICT);
+    START_BACKGROUND_BASH('go test ./pkg', 'bg-go-pass', STRICT);
     runHook('post-tool-verifier.mjs', {
       hook_event_name: 'PostToolUse',
       tool_name: 'Read',
@@ -525,6 +525,17 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
       },
     }, STRICT);
     expect(preEditSource().denied, 'the Go ok summary records green').toBe(true);
+  });
+
+  it('retains a multi-package Go background mapping after one package succeeds', () => {
+    editTest();
+    FAIL_BASH('go test ./...', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('go test ./...', 'bg-go-multi', STRICT);
+    READ_FILE('/tmp/bg-go-multi.output', 'ok  \texample.com/a\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'the first package ok does not record green yet').toBe(false);
+    READ_FILE('/tmp/bg-go-multi.output', 'ok  \texample.com/a\t0.002s\n--- FAIL: TestX (0.00s)\nFAIL\texample.com/b\t0.003s\n', STRICT);
+    expect(preEditSource().denied, 'the eventual failing package records red').toBe(false);
   });
 
   it('recognizes completed Rust test failures in background output', () => {

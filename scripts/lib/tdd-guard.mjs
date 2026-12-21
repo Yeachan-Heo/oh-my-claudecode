@@ -273,6 +273,17 @@ export function tddTaskOutputFailed(output, status) {
   return Boolean(nestedStatus && /^(?:fail(?:ed|ure)?|error)$/i.test(nestedStatus));
 }
 
+function isGoMultiPackageTestCommand(command) {
+  if (typeof command !== 'string' || !/\bgo\s+test\b/.test(command)) return false;
+  const { tokens, errors } = tokenizeBash(command);
+  if (errors.length > 0) return false;
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
+  const goIndex = words.indexOf('go');
+  if (goIndex < 0 || words[goIndex + 1] !== 'test') return false;
+  const targets = words.slice(goIndex + 2).filter((word) => !word.startsWith('-'));
+  return targets.some((target) => target.includes('...')) || targets.length > 1;
+}
+
 /** Stores a background test command under its task id for a later TaskOutput or output-file read. */
 export function recordTddBackgroundTest(path, taskId, command, outputPath = null) {
   if (!taskId || !isTestCommand(command)) return false;
@@ -376,7 +387,7 @@ export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
 }
 
 /** Applies a Read of a tracked background output file in one locked transaction. */
-export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = process.cwd() }) {
+export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = process.cwd(), goPackageSuccess = false }) {
   if (!filePath) return [];
   try {
     let applied = [];
@@ -400,6 +411,9 @@ export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = proces
       }
       if (!matchedId || !matchedEntry) return;
       const fresh = backgroundEntryIsFresh(matchedEntry, state);
+      // A multi-package `go test ./...` prints one `ok` per package before the invocation ends; keep the mapping
+      // until a terminal TaskOutput status or a failure summary establishes invocation completion.
+      if (fresh && goPackageSuccess && !failed && isGoMultiPackageTestCommand(matchedEntry.command)) return;
       const fields = fresh ? tddFieldsOfBash(matchedEntry.command, { failed }) : [];
       if (fresh) markBackgroundCompleted(state, matchedEntry);
       const rest = { ...tests };

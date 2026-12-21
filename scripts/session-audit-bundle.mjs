@@ -18,7 +18,7 @@
 // answer is invalid (nothing written).
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -132,19 +132,46 @@ function isInsideDirectory(cwd, relPath, dir) {
 // Whether a path is refused as a credential path. Existing paths use the shared verifyPath() rules; deleted diff
 // paths fall back to the same name and credential patterns so a removed credential file cannot leak its old contents.
 const AUDIT_KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
-function isCredentialAuditPath(raw, cwd) {
-  const verdict = verifyPath(raw, cwd);
-  if (!verdict.refusal) return false;
-  if (/credential pattern|key file|component \.git/.test(verdict.refusal)) return true;
-  const name = basename(raw).toLowerCase().replace(/[. ]+$/, '');
-  if (AUDIT_KEY_NAME_PATTERN.test(name)) return true;
+function credentialPatternMatch(raw) {
   return credentialPatterns(process.env).some((re) => {
     const flags = re.flags.includes('i') ? re.flags : `${re.flags}i`;
     return new RegExp(re.source, flags).test(raw);
   });
 }
 
-function diffOf(cwd) {
+// Audit-specific path policy: keep the shared credential/containment protections, but permit session-written
+// OMC planning documents under .omc/plans while still excluding generated audit directories and other .omc state.
+function auditPathRefusal(raw, base, { allowPlans = false, excludeDirs = [] } = {}) {
+  const verdict = verifyPath(raw, base);
+  if (!verdict.refusal) {
+    if (excludeDirs.some((dir) => isInsideDirectory(base, raw, dir))) return 'generated audit directory';
+    return null;
+  }
+  if (!allowPlans || !/^component \.git/.test(verdict.refusal)) return verdict.refusal;
+  const absolute = isAbsolute(raw) ? raw : resolve(base, raw);
+  let real;
+  try { real = realpathSync(absolute); } catch { return verdict.refusal; }
+  const rel = relative(resolve(base), real).split(sep).join('/');
+  if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return verdict.refusal;
+  if (excludeDirs.some((dir) => isInsideDirectory(base, rel, dir))) return verdict.refusal;
+  const parts = rel.split('/');
+  const folded = parts.map((part) => part.toLowerCase().replace(/[. ]+$/, ''));
+  if (folded[0] !== '.omc' || folded[1] !== 'plans') return verdict.refusal;
+  if (folded.slice(1).some((part) => part === '.git' || part === '.claude' || part === '.omc')) return verdict.refusal;
+  if (AUDIT_KEY_NAME_PATTERN.test(folded[folded.length - 1]) || credentialPatternMatch(rel)) return verdict.refusal;
+  return null;
+}
+
+function isCredentialAuditPath(raw, cwd, options = {}) {
+  const refusal = auditPathRefusal(raw, cwd, options);
+  if (!refusal) return false;
+  if (/credential pattern|key file|component \.git/.test(refusal)) return true;
+  const name = basename(raw).toLowerCase().replace(/[. ]+$/, '');
+  if (AUDIT_KEY_NAME_PATTERN.test(name)) return true;
+  return credentialPatternMatch(raw);
+}
+
+function diffOf(cwd, excludeDirs = []) {
   // Diff output and pathspec arguments are repository-root-relative; run every pass from the root so a workspace
   // cwd below the root does not interpret those paths as relative to the subdirectory. An unborn HEAD has no
   // commit to compare against, so collect the staged and unstaged passes instead.
@@ -156,7 +183,7 @@ function diffOf(cwd) {
   for (const baseArgs of passes) {
     const listed = gitOut(root, ['--literal-pathspecs', 'diff', ...baseArgs, '--name-only', '--no-renames', '-z']);
     if (listed === null) continue;
-    const paths = listed.split('\0').filter((rel) => rel && !isCredentialAuditPath(rel, root));
+    const paths = listed.split('\0').filter((rel) => rel && !isCredentialAuditPath(rel, root, { allowPlans: true, excludeDirs }));
     if (paths.length === 0) continue;
     const patch = gitOut(root, ['--literal-pathspecs', 'diff', ...baseArgs, '--', ...paths]);
     if (patch) patches.push(patch);
@@ -175,7 +202,7 @@ function untrackedOf(cwd, excludeDirs = []) {
   for (const rel of listed.split('\0')) {
     if (!rel) continue;
     if (excludeDirs.length > 0 && excludeDirs.some((dir) => isInsideDirectory(cwd, rel, dir))) continue;
-    if (verifyPath(rel, cwd).refusal) continue;
+    if (auditPathRefusal(rel, cwd, { allowPlans: true, excludeDirs })) continue;
     if (files.length >= LIMITS.untrackedFiles || used >= LIMITS.untrackedChars) {
       droppedFiles += 1;
       continue;
@@ -209,7 +236,7 @@ function artifactCandidate(cwd, target) {
   return { full, rel: parts.join('/') };
 }
 
-function artifactSnapshotsOf(cwd, entries, workspace) {
+function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
   const seen = new Set();
   const candidates = [];
   for (const entry of entries) {
@@ -231,7 +258,7 @@ function artifactSnapshotsOf(cwd, entries, workspace) {
   for (const candidate of candidates) {
     if (snapshots.length >= LIMITS.artifactSnapshots || used >= LIMITS.artifactSnapshotChars) break;
     if (captured.has(candidate.rel)) continue;
-    if (verifyPath(candidate.rel, cwd).refusal) continue;
+    if (auditPathRefusal(candidate.rel, cwd, { allowPlans: true, excludeDirs })) continue;
     let info;
     try { info = lstatSync(candidate.full); } catch { continue; }
     if (!info.isFile()) continue;
@@ -256,7 +283,7 @@ function artifactSnapshotsOf(cwd, entries, workspace) {
 export function workspaceOf(cwd, { excludeDirs = [] } = {}) {
   if (gitOut(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return { kind: 'not_git' };
   const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', LIMITS.statusChars);
-  const diff = capped(diffOf(cwd), LIMITS.diffChars);
+  const diff = capped(diffOf(cwd, excludeDirs), LIMITS.diffChars);
   const untracked = untrackedOf(cwd, excludeDirs);
   return {
     kind: 'git',
@@ -374,7 +401,7 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
   const { requests, dropped: droppedRequests } = requestsOf(entries);
   const workspace = workspaceOf(cwd, { excludeDirs });
   const artifactPaths = artifactPathsOf(entries);
-  const artifactSnapshots = artifactSnapshotsOf(cwd, entries, workspace);
+  const artifactSnapshots = artifactSnapshotsOf(cwd, entries, workspace, excludeDirs);
   const { notifications: taskNotifications, dropped: droppedTaskNotifications } = taskNotificationsOf(entries);
   const fixedChars = focusText.length
     + requests.reduce((sum, r) => sum + r.text.join('').length, 0)

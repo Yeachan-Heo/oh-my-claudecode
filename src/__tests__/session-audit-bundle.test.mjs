@@ -305,6 +305,31 @@ describe('session audit bundle', () => {
     expect(textOf(bundle.workspace.diff)).toContain('subdirDiffMarker');
   });
 
+  it('snapshots session-written planning documents under .omc/plans without credentials', () => {
+    const repo = join(root, 'repo-plan-artifact');
+    mkdirSync(join(repo, '.omc', 'plans'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'plans', 'prd-search.md'), '# Search PRD\nplanArtifactMarker\n');
+    writeFileSync(join(repo, '.omc', 'plans', '.env'), 'PLAN_SECRET=planSecret-123!\n');
+    const sid = 'sess-plan-artifact';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Zapisz plan.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [
+        { type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: '.omc/plans/prd-search.md' } },
+        { type: 'tool_use', id: 'w2', name: 'Write', input: { file_path: '.omc/plans/.env' } },
+      ] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-plan-artifact') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    expect(text).not.toContain('planSecret-123!');
+    const bundle = JSON.parse(text);
+    const paths = bundle.artifactSnapshots.map((entry) => textOf(entry.path));
+    expect(paths).toContain('.omc/plans/prd-search.md');
+    expect(paths).not.toContain('.omc/plans/.env');
+    const plan = bundle.artifactSnapshots.find((entry) => textOf(entry.path) === '.omc/plans/prd-search.md');
+    expect(textOf(plan.content)).toContain('planArtifactMarker');
+  });
+
   it('captures staged changes when the repository has no HEAD commit', () => {
     const repo = join(root, 'repo-unborn-head');
     mkdirSync(repo, { recursive: true });

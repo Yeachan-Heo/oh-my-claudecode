@@ -545,13 +545,15 @@ const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
   /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+passed\b/i,
   /\b\d+\s+(?:passed|passing)\s+in\b/i,
   /\b\d+\s+passing\b/i,
-  /^\s*ok\s+\S+\s+(?:\(cached\)|\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h)(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))*)(?:\s+\[[^\]]*\])?\s*$/m,
   /\bTest result: ok\./i,
   /\bAll tests passed\b/i,
   /\bBUILD SUCCESS\b/,
   /\bPassed!\b/,
   /^(?:Error: )?Exit code:?\s*0\s*$/m,
 ];
+// A Go `ok <package> <duration>` line is only a per-package summary; multi-package invocations may print it
+// while other packages are still running, so tdd-guard decides from the tracked command whether it completes the run.
+const TDD_BACKGROUND_GO_PACKAGE_SUCCESS = /^\s*ok\s+\S+\s+(?:\(cached\)|\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h)(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))*)(?:\s+\[[^\]]*\])?\s*$/m;
 
 // TAP streams individual `ok N - name` lines before the run ends; only a plan/tests footer plus a positive pass
 // summary is whole-run completion evidence.
@@ -569,9 +571,12 @@ function tddBackgroundReadOutcome(rawResponse, fallbackText) {
     return { ...outcome, failed: true, terminal: true };
   }
   if (TDD_BACKGROUND_READ_SUCCESS_PATTERNS.some((pattern) => pattern.test(failureText)) || hasTapSuccessSummary(failureText)) {
-    return { ...outcome, failed: false, terminal: true };
+    return { ...outcome, failed: false, terminal: true, goPackageSuccess: false };
   }
-  return { ...outcome, failed: false, terminal: false };
+  if (TDD_BACKGROUND_GO_PACKAGE_SUCCESS.test(failureText)) {
+    return { ...outcome, failed: false, terminal: true, goPackageSuccess: true };
+  }
+  return { ...outcome, failed: false, terminal: false, goPackageSuccess: false };
 }
 
 // A launch announcement may name only its output file; derive a stable mapping key from the output file name.
@@ -1596,7 +1601,7 @@ async function main() {
             .find((value) => typeof value === 'string' && value.trim() !== '');
           if (filePath) {
             const outcome = tddBackgroundReadOutcome(rawResponse, clippedToolOutput);
-            if (outcome.terminal) backgroundRead = { filePath, failed: outcome.failed };
+            if (outcome.terminal) backgroundRead = { filePath, failed: outcome.failed, goPackageSuccess: outcome.goPackageSuccess === true };
           }
         } else if (TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse)) {
           fields = tddFieldsOfWrite(data, directory);
@@ -1605,7 +1610,7 @@ async function main() {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command, backgroundLaunch.outputPath);
           if (backgroundResult) tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
-          if (backgroundRead) tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory });
+          if (backgroundRead) tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory, goPackageSuccess: backgroundRead.goPackageSuccess });
           if (fields.length > 0) recordTddFields(writePath, fields);
         }
       } catch { /* never breaks the hook */ }
