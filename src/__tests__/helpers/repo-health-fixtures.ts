@@ -132,7 +132,7 @@ export function canonicalGitRemote(value: string): string {
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
     try {
       const url = new URL(trimmed);
-      if (url.protocol === 'file:') return '';
+      if (!['ssh:', 'git+ssh:', 'git:', 'http:', 'git+https:', 'https:'].includes(url.protocol)) return '';
       return canonicalFromParts(url.hostname, decodeURIComponent(url.pathname));
     } catch {
       return '';

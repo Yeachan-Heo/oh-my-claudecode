@@ -44,6 +44,7 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const WINDOW_DAYS = 7;
 const GH_LIMIT = '1000';
+const SUPPORTED_REMOTE_PROTOCOLS = new Set(['ssh:', 'git+ssh:', 'git:', 'http:', 'git+https:', 'https:']);
 
 function localToday() {
   const now = new Date();
@@ -157,7 +158,7 @@ function canonicalGitRemote(value) {
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
     try {
       const url = new URL(trimmed);
-      if (url.protocol === 'file:') return '';
+      if (!SUPPORTED_REMOTE_PROTOCOLS.has(url.protocol)) return '';
       return canonicalFromParts(url.hostname, decodeURIComponent(url.pathname));
     } catch {
       return '';
