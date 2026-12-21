@@ -13,7 +13,7 @@
 //
 // Exit codes: 2 bad configuration or usage, 3 no gateway or cannot prepare the copy, 127 `claude` cannot be started, otherwise the exit code of
 // `claude` (128 + signal number after a signal).
-const { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { homedir } = require('node:os');
@@ -135,6 +135,7 @@ const copy = sourcePath !== null && inSettingsDir(sourcePath)
   : source
     ? join(settingsDir, `${basename(source).replace(/\.json$/, '')}-${createHash('sha256').update(sourcePath).digest('hex').slice(0, 12)}-accounts.json`)
     : join(settingsDir, `${background ? 'background' : 'session'}-${process.pid}.json`);
+const replacesBaseUrl = settingsLib.replacesUserBaseUrl(settings, client.baseUrl);
 try {
   const full = settingsLib.addAccountsSession(settings, {
     profile,
@@ -145,20 +146,21 @@ try {
     proxyDir: proxyDir(profile, process.env),
     guardPath: join(__dirname, 'provider-bash-guard.cjs'),
   });
-  withAccountsLock(accountsDir, () => {
-    writeFileSync(copy, `${JSON.stringify(full, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    chmodSync(copy, 0o600);
-  });
+  withAccountsLock(accountsDir, () => settingsLib.writeSettingsCopy(copy, full));
 } catch (e) {
   fail(3, `cannot prepare the account settings (${e.message}); start aborted`);
 }
 
+// The user's ANTHROPIC_BASE_URL is replaced by the gateway address for this session; the copy keeps the value, and disable writes it back.
+if (replacesBaseUrl) console.error('provider-accounts-launch: ANTHROPIC_BASE_URL of the --settings file is replaced by the account gateway; the value is kept in the copy and restored by disable');
 // The name of the copy of a start without --settings: enable needs it to name the session (the copy is removed when the start ends).
 if (!source) console.error(`provider-accounts-launch: settings copy of this session: ${copy}`);
 
 const args = [...argv];
+// Without --settings the copy flag goes before a `--` terminator: after it, claude reads --settings as prompt text and the session loses the gateway.
+const terminator = argv.indexOf('--');
 if (at >= 0) args[at + 1] = copy;
-else args.push('--settings', copy);
+else args.splice(terminator < 0 ? args.length : terminator, 0, '--settings', copy);
 
 // The copy of a session without --settings goes when the child ends; a background start keeps it (the session may read it later). A child that never
 // started leaves no session behind, so its copy goes in every case.

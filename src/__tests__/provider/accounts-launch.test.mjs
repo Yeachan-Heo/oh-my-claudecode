@@ -11,6 +11,7 @@ import { makeTmp, stubProxyProcess } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const ACCOUNTS_LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-accounts-launch.cjs', import.meta.url));
+const PROVIDER_ACCOUNTS = fileURLToPath(new URL('../../../scripts/provider/provider-accounts.cjs', import.meta.url));
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
 const { loadProfile, statePath } = require('../../../scripts/provider/lib/profile.cjs');
 const settingsLib = require('../../../scripts/provider/lib/settings.cjs');
@@ -28,12 +29,14 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
   let fakeClaude;
   beforeAll(() => {
     tmp = makeTmp('accounts-launch-');
-    // Fake claude: writes argv and the whole environment to $HOME/fake.json, exits 0.
+    // Fake claude: writes argv and the whole environment to $HOME/fake.json, then exits 0. FAKE_CLAUDE_MODE=exit7 exits 7; =signal is killed by SIGTERM.
     fakeClaude = join(tmp.dir, 'fake-claude');
     writeFileSync(fakeClaude, [
       `#!${process.execPath}`,
       "const fs = require('node:fs');",
       'fs.writeFileSync(process.env.HOME + "/fake.json", JSON.stringify({ argv: process.argv.slice(2), env: process.env }));',
+      "if (process.env.FAKE_CLAUDE_MODE === 'exit7') process.exit(7);",
+      "if (process.env.FAKE_CLAUDE_MODE === 'signal') process.kill(process.pid, 'SIGTERM');",
       'process.exit(0);',
       '',
     ].join('\n'), { mode: 0o755 });
@@ -107,7 +110,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.stderr).toMatch(/not defined/);
   });
 
-  it('(3) an apiKeyHelper in the settings file of the user: exit 2, claude not called (the helper turns the subscription login off)', () => {
+  it('(3) an apiKeyHelper in the --settings file: exit 2, claude not called (the helper turns the subscription login off)', () => {
     const f = fixture();
     writeFileSync(f.original, json({ apiKeyHelper: '/usr/bin/true', env: {} }));
     const r = f.run(['--bg', '--settings', f.original, 'prompt']);
@@ -116,7 +119,18 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.stderr).toMatch(/apiKeyHelper/);
   });
 
-  it('(3b) an env block of the user settings that sets a credential variable: exit 2, claude not called (Claude Code applies that block over the process environment)', () => {
+  it('(3b) an apiKeyHelper in the settings file of the user (HOME/.claude/settings.json), no --settings: exit 2, claude not called, no settings copy', () => {
+    const f = fixture();
+    mkdirSync(join(f.home, '.claude'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), json({ apiKeyHelper: '/usr/bin/true' }));
+    const r = f.run(['--bg', 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/user settings file/);
+    expect(existsSync(join(f.accountsDir, 'settings'))).toBe(false);
+  });
+
+  it('(3d) an env block of the user settings that sets a credential variable: exit 2, claude not called (Claude Code applies that block over the process environment)', () => {
     const f = fixture();
     mkdirSync(join(f.home, '.claude'), { recursive: true });
     writeFileSync(join(f.home, '.claude', 'settings.json'), json({ env: { ANTHROPIC_AUTH_TOKEN: 'x-auth' } }));
@@ -126,7 +140,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.stderr).toMatch(/ANTHROPIC_AUTH_TOKEN/);
   });
 
-  it('(3c) an env block of the --settings file that sets a credential variable: exit 2, claude not called', () => {
+  it('(3e) an env block of the --settings file that sets a credential variable: exit 2, claude not called', () => {
     const f = fixture();
     writeFileSync(f.original, json({ env: { SESSION_ROLE: 'lane', CLAUDE_CODE_OAUTH_TOKEN: 'x-oauth' } }));
     const r = f.run(['--bg', '--settings', f.original, 'prompt']);
@@ -144,7 +158,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(existsSync(join(broken.accountsDir, 'settings'))).toBe(false);
   });
 
-  it('(5) a running gateway: the copy holds exactly the six account keys, is 0600 under the state directory, the child gets no credential and the scrub flag', async () => {
+  it('(5) a running gateway: the copy holds exactly the seven account keys, is 0600 under the state directory, the child gets no credential and the scrub flag', async () => {
     const f = fixture();
     const stub = gateway(f);
     try {
@@ -157,7 +171,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(statSync(copy).mode & 0o777).toBe(0o600);
       const settings = JSON.parse(readFileSync(copy, 'utf8'));
       const added = Object.keys(settings.env).filter((name) => name !== 'SESSION_ROLE').sort();
-      expect(added).toEqual(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNTS_GUARD', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
+      expect(added).toEqual(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNTS_GUARD', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
       expect(settings.env).toMatchObject({
         SESSION_ROLE: 'lane',
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`,
@@ -165,6 +179,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
         OMC_ACCOUNT_POOL: 'anthropic',
         OMC_ALLOW_LOOPBACK_PROXY_PORT: String(PORT),
         OMC_ACCOUNTS_STATE_DIR: f.accountsDir,
+        OMC_ACCOUNTS_PROFILE: 'acme',
       });
       expect(JSON.parse(settings.env.OMC_ACCOUNTS_GUARD).blockedCommands).toContain('claude');
       expect(settings.apiKeyHelper).toBeUndefined();
@@ -183,6 +198,43 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(everything).not.toContain(TOKEN);
       // the source file is untouched
       expect(JSON.parse(readFileSync(f.original, 'utf8'))).toEqual({ env: { SESSION_ROLE: 'lane' } });
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(5b) a --settings file with a user ANTHROPIC_BASE_URL: the start says on stderr that the gateway replaces it, the copy keeps the user value in the marker, and disable puts it back', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const userUrl = 'https://user-gateway.example/anthropic';
+      const source = join(f.dir, 'user-base.json');
+      writeFileSync(source, json({ env: { SESSION_ROLE: 'lane', ANTHROPIC_BASE_URL: userUrl } }), { mode: 0o600 });
+      const r = f.run(['--bg', '--settings', source, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toMatch(/ANTHROPIC_BASE_URL of the --settings file is replaced by the account gateway/);
+      expect(r.stderr).not.toContain(userUrl);
+      const copy = r.argv[r.argv.indexOf('--settings') + 1];
+      expect(JSON.parse(readFileSync(copy, 'utf8')).env).toMatchObject({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`, OMC_ACCOUNTS_USER_BASE_URL: userUrl });
+      const off = spawnSync(process.execPath, [PROVIDER_ACCOUNTS, 'disable', '--settings', copy], { env: f.env, encoding: 'utf8', timeout: 30000 });
+      expect(off.status, off.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(copy, 'utf8')).env).toEqual({ SESSION_ROLE: 'lane', ANTHROPIC_BASE_URL: userUrl });
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(5c) a --settings file without ANTHROPIC_BASE_URL: no replacement notice, and disable leaves no ANTHROPIC_BASE_URL and no marker in the copy', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).not.toMatch(/replaced by the account gateway/);
+      const copy = r.argv[r.argv.indexOf('--settings') + 1];
+      const off = spawnSync(process.execPath, [PROVIDER_ACCOUNTS, 'disable', '--settings', copy], { env: f.env, encoding: 'utf8', timeout: 30000 });
+      expect(off.status, off.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(copy, 'utf8')).env).toEqual({ SESSION_ROLE: 'lane' });
     } finally {
       await stub.stop();
     }
@@ -236,6 +288,20 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(r.status, r.stderr).toBe(0);
       expect(existsSync(old)).toBe(false);
       expect(existsSync(fresh)).toBe(true);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(16) a start with a `--` before the prompt: the copy flag goes before the terminator, so claude reads it as a flag and the prompt stays the last argument', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', '--', 'fix it']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.argv.indexOf('--settings')).toBeGreaterThan(-1);
+      expect(r.argv.indexOf('--settings')).toBeLessThan(r.argv.indexOf('--'));
+      expect(r.argv.at(-1)).toBe('fix it');
     } finally {
       await stub.stop();
     }
@@ -380,6 +446,17 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     }
   });
 
+  it('(7c) a profile with an api-key and a subscription account, pool off and no gateway: provider-launch does not refuse it for the subscription account (the start stops at the missing api-key file, claude not called)', () => {
+    const f = fixture({ pool: false, accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: '/nonexistent/main.key' } }, { id: 'spare', label: 'spare', type: 'oauth-token', key: { file: '/nonexistent/spare.token' } }] });
+    const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
+      env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: fakeClaude }, encoding: 'utf8', timeout: 30000,
+    });
+    expect(r.stderr).not.toMatch(/subscription account/);
+    expect(r.status).toBe(3);
+    expect(existsSync(join(f.dir, 'lane-provider.json'))).toBe(false);
+    expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
+  });
+
   it('(7) a profile with a subscription account and no gateway: provider-launch refuses before it reads a key (exit 3, claude not called)', () => {
     const f = fixture();
     const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
@@ -392,12 +469,105 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
   });
 
-  it('(7b) the same profile with the account pool off: provider-launch does not refuse it for the subscription account (the start is unchanged)', () => {
+  it('(7d) the same profile with a running gateway: provider-launch starts through it (exit 0, claude called); its copy holds the client token and never the key', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
+        env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: fakeClaude }, encoding: 'utf8', timeout: 30000,
+      });
+      expect(r.stderr).not.toMatch(/subscription account/);
+      expect(r.status, r.stderr).toBe(0);
+      expect(existsSync(join(f.home, 'fake.json'))).toBe(true);
+      const copyText = readFileSync(join(f.dir, 'lane-provider.json'), 'utf8');
+      const copy = JSON.parse(copyText);
+      expect(copy.env.ANTHROPIC_AUTH_TOKEN).toBe(TOKEN);
+      expect(copyText).not.toContain(KEY);
+      expect(copy.env.ANTHROPIC_BASE_URL).toContain(`127.0.0.1:${PORT}`);
+      expect(copy.env.OMC_ALLOW_LOOPBACK_PROXY_PORT).toBe(String(PORT));
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(7b) the same profile with the account pool off: the start is unchanged (exit 0, claude called, the copy holds the key as before)', () => {
     const f = fixture({ pool: false });
     const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
       env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: fakeClaude }, encoding: 'utf8', timeout: 30000,
     });
     expect(r.stderr).not.toMatch(/subscription account/);
+    expect(r.status, r.stderr).toBe(0);
+    expect(existsSync(join(f.home, 'fake.json'))).toBe(true);
+    expect(JSON.parse(readFileSync(join(f.dir, 'lane-provider.json'), 'utf8')).env.ANTHROPIC_AUTH_TOKEN).toBe(KEY);
+  });
+
+  it('(19) the launcher ends with the exit code of claude (7 as 7, a signal as 128 + its number) and removes the session copy of a start without --bg', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const exited = f.run(['prompt'], { FAKE_CLAUDE_MODE: 'exit7' });
+      expect(exited.status).toBe(7);
+      expect(exited.called).toBe(true);
+      expect(readdirSync(join(f.accountsDir, 'settings'))).toEqual([]);
+      const signaled = f.run(['prompt'], { FAKE_CLAUDE_MODE: 'signal' });
+      expect(signaled.status).toBe(128 + 15);
+      expect(readdirSync(join(f.accountsDir, 'settings'))).toEqual([]);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(20) no usable claude binary (the override names a missing file): exit 127, claude not called; a --settings file that does not exist: exit 2, no copy', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const noBinary = f.run(['--bg', 'prompt'], { OMC_PROVIDER_CLAUDE_BIN: join(f.dir, 'missing-claude') });
+      expect(noBinary.status).toBe(127);
+      expect(noBinary.called).toBe(false);
+      const noSettings = f.run(['--bg', '--settings', join(f.dir, 'nope.json'), 'prompt']);
+      expect(noSettings.status).toBe(2);
+      expect(noSettings.called).toBe(false);
+      expect(noSettings.stderr).toMatch(/does not exist/);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(21) a claude that cannot be executed (its interpreter is missing): the spawn error ends with 127 after the copy was written, and no copy stays, with --bg or without', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const broken = join(f.dir, 'broken-claude');
+      writeFileSync(broken, '#!/nonexistent/interpreter\n', { mode: 0o755 });
+      chmodSync(broken, 0o755);
+      for (const args of [['--bg', 'prompt'], ['prompt']]) {
+        const r = f.run(args, { OMC_PROVIDER_CLAUDE_BIN: broken });
+        expect(r.status).toBe(127);
+        expect(r.called).toBe(false);
+        expect(readdirSync(join(f.accountsDir, 'settings'))).toEqual([]);
+      }
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(22) a --settings flag with no file, and a --settings file that is not a JSON object: exit 2, claude not called, no copy', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const noValue = f.run(['--bg', '--settings']);
+      expect(noValue.status).toBe(2);
+      const notObject = join(f.dir, 'array-settings.json');
+      writeFileSync(notObject, '[1,2]', { mode: 0o600 });
+      const array = f.run(['--bg', '--settings', notObject, 'prompt']);
+      expect(array.status).toBe(2);
+      expect(array.stderr).toMatch(/is not a JSON object/);
+      expect(array.called).toBe(false);
+      const copies = join(f.accountsDir, 'settings');
+      expect(existsSync(copies) ? readdirSync(copies) : []).toEqual([]);
+    } finally {
+      await stub.stop();
+    }
   });
 });
 
