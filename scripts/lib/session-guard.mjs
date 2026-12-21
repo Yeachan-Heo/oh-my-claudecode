@@ -290,6 +290,11 @@ function unwrap(words) {
       index += 2;
       continue;
     }
+    if (word === 'coproc') {
+      // coproc NAME { ...; } runs the group in the background: NAME is not a command.
+      index += words[index + 2]?.text === '{' ? 2 : 1;
+      continue;
+    }
     const name = word.split('/').pop();
     if (!Object.hasOwn(DEV_WRAPPERS, name)) break;
     const wrapper = DEV_WRAPPERS[name];
@@ -304,6 +309,7 @@ function unwrap(words) {
       const optionWord = readValue(words[index]);
       if (optionWord === null) return { unreadable: true };
       if (!optionWord.startsWith('-')) break;
+      if (words[index].dynamic || words[index].expanded) return { unreadable: true };
       if (spec.replace) {
         const next = words[index + 1] === undefined ? undefined : readValue(words[index + 1]);
         replace = replaceOption(spec, optionWord, next ?? undefined) ?? replace;
@@ -315,7 +321,7 @@ function unwrap(words) {
         if (xargs || option.dynamic) return { unreadable: true };
         const tail = words.slice(option.next);
         if (tail.some((word) => readValue(word) === null)) return { unreadable: true };
-        const rest = tail.map((word) => (word.dynamic ? '${__OMC_GUARD_DYNAMIC}' : shellWord(readValue(word))));
+        const rest = tail.map((word) => (word.dynamic || word.expanded ? '${__OMC_GUARD_DYNAMIC}' : shellWord(readValue(word))));
         if (name === 'env') {
           const split = envSplitText(option.text);
           const parsed = tokenizeBash(split);
@@ -332,7 +338,7 @@ function unwrap(words) {
       if (xargs) return { unreadable: true };
       const tail = words.slice(index);
       const scriptWords = tail.map(readValue);
-      if (scriptWords.includes(null) || tail.some((word) => word.dynamic)) return { unreadable: true };
+      if (scriptWords.includes(null) || tail.some((word) => word.dynamic || word.expanded)) return { unreadable: true };
       const [first, ...rest] = scriptWords;
       return { script: first === undefined ? '' : [first, ...rest.map(shellWord)].join(' ') };
     }
@@ -384,7 +390,7 @@ function gitLabel(words) {
 // comment or a literal is not read as statement syntax. Handles -- line comments, # line comments for MySQL/MariaDB, /* */ block
 // comments, '...' strings (a doubled '' is a quote, and client escape-string/backslash rules when given), and "..." / `...` / [...]
 // quoted identifiers.
-function sqlCode(text, { nestedComments, hashComments, executableComments, bracketIdentifiers, dollarQuotes, singleBackslash, doubleBackslash, eStringBackslash }) {
+function sqlCode(text, { nestedComments, hashComments, executableComments, mysqlDashComments, bracketIdentifiers, dollarQuotes, singleBackslash, doubleBackslash, eStringBackslash }) {
   let code = '';
   let index = 0;
   while (index < text.length) {
@@ -430,7 +436,8 @@ function sqlCode(text, { nestedComments, hashComments, executableComments, brack
       if (index < text.length) index += 1;
       continue;
     }
-    if ((char === '-' && next === '-') || (hashComments && char === '#')) {
+    const doubleDash = char === '-' && next === '-' && (!mysqlDashComments || /[\s\x00-\x1F]/.test(text[index + 2] ?? ''));
+    if (doubleDash || (hashComments && char === '#')) {
       code += ' ';
       index += char === '#' ? 1 : 2;
       while (index < text.length && text[index] !== '\n' && text[index] !== '\r') index += 1;
@@ -516,16 +523,16 @@ function deleteWithoutWhere(statement) {
 
 function sqlVariants(text, dialect) {
   if (dialect === 'psql') {
-    const standard = sqlCode(text, { nestedComments: true, hashComments: false, executableComments: false, bracketIdentifiers: false, dollarQuotes: true, singleBackslash: false, doubleBackslash: false, eStringBackslash: true });
-    const escape = sqlCode(text, { nestedComments: true, hashComments: false, executableComments: false, bracketIdentifiers: false, dollarQuotes: true, singleBackslash: true, doubleBackslash: false, eStringBackslash: true });
+    const standard = sqlCode(text, { nestedComments: true, hashComments: false, executableComments: false, mysqlDashComments: false, bracketIdentifiers: false, dollarQuotes: true, singleBackslash: false, doubleBackslash: false, eStringBackslash: true });
+    const escape = sqlCode(text, { nestedComments: true, hashComments: false, executableComments: false, mysqlDashComments: false, bracketIdentifiers: false, dollarQuotes: true, singleBackslash: true, doubleBackslash: false, eStringBackslash: true });
     return standard === escape ? [standard] : [standard, escape];
   }
   if (dialect === 'mysql' || dialect === 'mariadb') {
-    const escape = sqlCode(text, { nestedComments: false, hashComments: true, executableComments: true, bracketIdentifiers: false, dollarQuotes: false, singleBackslash: true, doubleBackslash: true, eStringBackslash: false });
-    const noEscape = sqlCode(text, { nestedComments: false, hashComments: true, executableComments: true, bracketIdentifiers: false, dollarQuotes: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false });
+    const escape = sqlCode(text, { nestedComments: false, hashComments: true, executableComments: true, mysqlDashComments: true, bracketIdentifiers: false, dollarQuotes: false, singleBackslash: true, doubleBackslash: true, eStringBackslash: false });
+    const noEscape = sqlCode(text, { nestedComments: false, hashComments: true, executableComments: true, mysqlDashComments: true, bracketIdentifiers: false, dollarQuotes: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false });
     return escape === noEscape ? [escape] : [escape, noEscape];
   }
-  return [sqlCode(text, { nestedComments: false, hashComments: false, executableComments: false, bracketIdentifiers: dialect === 'sqlite3', dollarQuotes: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false })];
+  return [sqlCode(text, { nestedComments: false, hashComments: false, executableComments: false, mysqlDashComments: false, bracketIdentifiers: dialect === 'sqlite3', dollarQuotes: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false })];
 }
 
 // True when one SQL text (an argument, or a here-document body) holds a DROP, a TRUNCATE, or a DELETE FROM whose own query block has no
