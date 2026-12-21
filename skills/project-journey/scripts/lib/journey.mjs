@@ -7,7 +7,7 @@ import { join, sep } from 'node:path';
 import { maskSecrets } from '../../../../scripts/lib/jev-mask.mjs';
 import { listTranscripts, readTranscript } from '../../../../scripts/lib/transcript-reader.mjs';
 import { isOwnerTyped } from '../../../owner-goals/scripts/lib/owner-prompts.mjs';
-import { projectRootOf } from '../../../owner-goals/scripts/request-ledger.mjs';
+import { projectRootOf } from '../../../owner-goals/scripts/lib/store.mjs';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const pad = (value) => String(value).padStart(2, '0');

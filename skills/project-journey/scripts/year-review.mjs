@@ -9,7 +9,7 @@ import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
-import { projectRootOf } from '../../owner-goals/scripts/request-ledger.mjs';
+import { projectRootOf } from '../../owner-goals/scripts/lib/store.mjs';
 import { gitLines, localDay, localTime, oneLine, readSessions } from './lib/journey.mjs';
 
 hardenWindowsExeSearch();
