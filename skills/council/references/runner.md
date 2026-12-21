@@ -56,7 +56,7 @@ Each dispatch has a 10 minute limit; the process is killed after it.
 
 ## summary.json
 
-- `command`, `run_id`, `status`: `complete`, `partial` or `failed`; `error` and `status: "error"` when the worker itself crashed.
+- `command`, `run_id`, `status`: `complete`, `partial` (also when no chair answer was written) or `failed`; `error` and `status: "error"` when the worker crashed or could not start.
 - `quorum`: `met` (at least two valid seats), `valid`, `blind_seats`.
 - `failed`: seat letters whose advice dispatch failed.
 - `seats[]`: `seat`, `provider`, `status` (`valid`, `blind`, `failed`), `grounding`.

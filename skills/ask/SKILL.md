@@ -13,6 +13,8 @@ Use OMC's canonical advisor skill to route a prompt through the local Claude, Co
 /oh-my-claudecode:ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> <question or task>
 ```
 
+`copilot` is off unless `OMC_COPILOT_CLI=1` is set; without it the request is refused, both through `/oh-my-claudecode:ask` and when the advisor script is run directly.
+
 Examples:
 
 ```bash

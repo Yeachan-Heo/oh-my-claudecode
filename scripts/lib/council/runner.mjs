@@ -67,11 +67,14 @@ export function dispatch({ provider, prompt, cwd, env }) {
     let stderr = '';
     let child;
     try {
+      // On Windows the npm shims (codex.cmd, gemini.cmd, claude.cmd) start only through cmd.exe. Every seat prompt is
+      // multi-line, so shouldPipePromptViaStdin sends it over stdin and no prompt text reaches the shell.
       child = spawn(PROVIDER_BINARIES[provider], args, {
         cwd,
         env: buildProviderEnv(provider, env),
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
+        shell: process.platform === 'win32',
       });
     } catch (error) {
       resolve({ ok: false, stdout, stderr: String(error.message), ms: 0 });
@@ -139,6 +142,7 @@ function evidenceOf(contextFiles) {
 function recordingDispatch(runDir, usage, cwd, env) {
   return async (phase, seat, prompt) => {
     const result = await dispatch({ provider: seat.provider, prompt, cwd, env });
+    const answer = answerOf(result);
     const entry = {
       phase,
       seat: seat.seat,
@@ -146,11 +150,11 @@ function recordingDispatch(runDir, usage, cwd, env) {
       bytes_in: Buffer.byteLength(prompt),
       bytes_out: Buffer.byteLength(result.stdout),
       ms: result.ms,
-      ok: result.ok,
+      ok: answer !== null,
     };
     usage.push(entry);
     appendFileSync(join(runDir, 'usage.jsonl'), `${JSON.stringify(entry)}\n`);
-    if (!result.ok) {
+    if (answer === null) {
       mkdirSync(join(runDir, 'stderr'), { recursive: true });
       appendFileSync(join(runDir, 'stderr', `${seat.seat}.log`), `[${phase}] ${result.stderr}\n`);
     }
@@ -328,7 +332,7 @@ export async function runCouncil(request) {
   }
 
   const seatRecords = seats.map((seat, i) => {
-    if (!adviceResults[i].ok) return { seat: seat.seat, provider: seat.provider, status: 'failed', grounding: null };
+    if (advice.get(seat.seat) === null) return { seat: seat.seat, provider: seat.provider, status: 'failed', grounding: null };
     const grade = grades.get(seat.seat);
     return {
       seat: seat.seat,
@@ -342,10 +346,11 @@ export async function runCouncil(request) {
   const failed = seatRecords.filter((seat) => seat.status === 'failed').map((seat) => seat.seat);
   const blind = seatRecords.filter((seat) => seat.status === 'blind').map((seat) => seat.seat);
   const met = valid >= quorumNeeded;
+  // A round with no chair synthesis is partial as well: the caller has no recommendation to read.
   const summary = {
     command,
     run_id: runId,
-    status: !met ? 'failed' : failed.length + blind.length > 0 ? 'partial' : 'complete',
+    status: !met ? 'failed' : (failed.length + blind.length > 0 || chair.text === null) ? 'partial' : 'complete',
     quorum: { met, valid, blind_seats: blind },
     failed,
     seats: seatRecords,

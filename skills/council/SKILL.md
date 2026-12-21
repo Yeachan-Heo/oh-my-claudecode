@@ -23,7 +23,7 @@ Ask several models the same question, let them critique each other, check their 
 2. Start the round: `omc council run "<task>" --context-file <file>`. Repeat `--context-file` for each artifact. The command prints the run directory and returns at once.
 3. Wait: `omc council wait --run-dir <dir> --timeout 570`. Exit 2 means the round is still running; wait again.
 4. Read `<dir>/summary.json`:
-   - `status`: `complete`, `partial` (some seats failed or were blind) or `failed` (no quorum).
+   - `status`: `complete`, `partial` (some seats failed or were blind, or no chair synthesis was written) or `failed` (no quorum).
    - `quorum`: `met`, `valid`, `blind_seats`.
    - `seats[]`: each seat's `provider`, `status` (`valid`, `blind`, `failed`), `grounding`, and for a panel its `persona` and `answer`.
    - `chair`: the synthesizing seat and its grounding status.

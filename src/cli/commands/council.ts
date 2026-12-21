@@ -138,10 +138,22 @@ function resolveMode(flags: CouncilFlags, rosterSize: number): { mode: 'council'
   return { mode: 'debate', debate: { rounds, style, critique, words } };
 }
 
+// Whether the provider CLI answers --version. A CLI that does not answer within 5 s counts as absent.
+function providerInstalled(provider: string, env: NodeJS.ProcessEnv): boolean {
+  return spawnSync(provider, ['--version'], {
+    env,
+    stdio: 'ignore',
+    windowsHide: true,
+    timeout: 5000,
+    killSignal: 'SIGKILL',
+    shell: process.platform === 'win32',
+  }).status === 0;
+}
+
 // Roster from the configured spec, or the providers whose CLI answers --version when it is unset.
 function resolveRoster(spec: string | undefined, env: NodeJS.ProcessEnv): string[] | string {
   const names = spec === undefined || spec.trim() === ''
-    ? COUNCIL_PROVIDERS.filter((provider) => spawnSync(provider, ['--version'], { env, stdio: 'ignore', windowsHide: true }).status === 0)
+    ? COUNCIL_PROVIDERS.filter((provider) => providerInstalled(provider, env))
     : spec.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
   const unknown = names.filter((name) => !COUNCIL_PROVIDERS.includes(name));
   if (unknown.length > 0) return `unknown council provider: ${unknown.join(', ')}. Expected: ${COUNCIL_PROVIDERS.join(', ')}.`;
@@ -186,7 +198,7 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
     if (unknownProvider.length > 0) return fail(2, `[council] unknown council provider: ${unknownProvider.join(', ')}. Expected: ${COUNCIL_PROVIDERS.join(', ')}.`);
     // With OMC_COUNCIL_PROVIDER_PROBE=1, each seat named by --providers needs its CLI installed; the roster probe does not cover these names.
     if (settings.providerProbe) {
-      const notInstalled = (flags.providers ?? []).filter((provider) => spawnSync(provider, ['--version'], { env, stdio: 'ignore', windowsHide: true }).status !== 0);
+      const notInstalled = (flags.providers ?? []).filter((provider) => !providerInstalled(provider, env));
       if (notInstalled.length > 0) return fail(2, `[council] provider not installed: ${notInstalled.join(', ')}. Install it or drop it from --providers.`);
     }
     plan = planPanel({
@@ -224,6 +236,10 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
     }
     message = '[council] warning: the task names an artifact path without --context-file; seats may not see that file.';
   }
+
+  // Checked before the run directory exists, so a missing worker leaves no orphan run behind.
+  const worker = join(getPackageRoot(), 'scripts', 'lib', 'council', 'worker.mjs');
+  if (!existsSync(worker)) return fail(1, `[council] worker not found: ${worker}`);
 
   const runId = `council-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomBytes(3).toString('hex')}`;
   const runDir = join(getOmcRoot(cwd), 'state', 'council', runId);
@@ -265,8 +281,6 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
     }
   }
 
-  const worker = join(getPackageRoot(), 'scripts', 'lib', 'council', 'worker.mjs');
-  if (!existsSync(worker)) return fail(1, `[council] worker not found: ${worker}`);
   const child = spawn(process.execPath, [worker, runDir], {
     cwd,
     env,
@@ -274,7 +288,10 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
     stdio: 'ignore',
     windowsHide: true,
   });
-  child.on('error', () => {});
+  // The worker did not start: record it now, so wait and status do not wait for a round that never runs.
+  child.on('error', (error) => {
+    writeFileSync(join(runDir, SUMMARY_FILE), `${JSON.stringify({ status: 'error', error: error.message }, null, 2)}\n`);
+  });
   child.unref();
 
   return { exitCode: 0, message: message || `[council] started ${runId}`, runId, runDir };

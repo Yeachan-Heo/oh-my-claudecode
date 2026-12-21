@@ -7,6 +7,7 @@ import {
   getContract,
   getPromptModeArgs,
   resolveDefaultWorkerModel,
+  resolveValidatedBinaryPath,
   validateCliAvailable,
 } from '../model-contract.js';
 import { resolveRoleAssignment } from '../stage-router.js';
@@ -94,6 +95,18 @@ describe('external CLI providers opencode, blackbox and openhands', () => {
     vi.stubEnv('HOME', home);
     vi.stubEnv('PATH', `${binDir}${delimiter}${process.env.PATH ?? ''}`);
     expect(() => validateCliAvailable('openhands')).not.toThrow();
+  });
+
+  it('refuses openhands on the launch path without ~/.openhands/settings.json', () => {
+    const home = tempDir('omc-team-oh-launch-home-');
+    const binDir = writeFakeBinary(tempDir('omc-team-oh-launch-bin-'), 'openhands');
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('PATH', `${binDir}${delimiter}${process.env.PATH ?? ''}`);
+    expect(() => resolveValidatedBinaryPath('openhands')).toThrow(/settings\.json/);
+  });
+
+  it('tells the user that opencode permissions are set in its own config', () => {
+    expect(getContract('opencode').installInstructions).toMatch(/permission/);
   });
 
   it('does not give the new providers the gemini default model', () => {

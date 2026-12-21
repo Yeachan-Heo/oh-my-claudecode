@@ -810,6 +810,57 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
+  it('start refuses an extraHeaders value Node would not put on a header, so no request is retried until the client gives up', async () => {
+    const dir = join(tmp.dir, 'extra-unsendable');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, extraHeaders: { 'x-team': '\u0142' }, proxy: { clientToken: 'none' } });
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--retry-base-delay-ms', '5'], { env });
+    expect(started.code).toBe(2);
+    expect(started.err).toContain('extraHeaders.x-team');
+    // status loads the same profile, so it refuses it with the same exit code: no server was started to ask.
+    expect((await run(['status', '--json', '--profile', 'acme'], { env })).code).toBe(2);
+    expect(fake.requests).toEqual([]);
+  });
+
+  it('a running server whose profile no longer loads is still stopped by stop --state-dir', async () => {
+    const dir = join(tmp.dir, 'stop-after-invalid');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const keyFile = fakeKeyFile(dir);
+    const doc = (extra) => `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: { baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' }, proxy: { clientToken: 'none' }, apiKey: { file: keyFile }, ...extra } } })}\n`;
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    writeFileSync(file, doc({}), { mode: 0o600 });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env })).code).toBe(0);
+    const pid = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+    // The profile now names an unsendable header: start and status refuse it, but stop only needs the state directory.
+    writeFileSync(file, doc({ extraHeaders: { 'x-team': 'ł' } }), { mode: 0o600 });
+    expect((await run(['status', '--json', '--profile', 'acme'], { env })).code).toBe(2);
+    // A profile starts its proxy in <stateDir>/proxy, so stop names that directory.
+    const stopped = await run(['stop', '--state-dir', join(dir, 'state', 'proxy')], { env });
+    expect(stopped.code, stopped.err).toBe(0);
+    expect(stopped.out).toContain(`stopped pid=${pid}`);
+    expect(await waitFor(() => !processAlive(pid))).toBe(true);
+  });
+
+  it('an API key with a character above U+00FF is answered once with 502; a refused connection is still retried', async () => {
+    const wide = newCase('t-wide-key');
+    wide.keyFile = fakeKeyFile(join(wide.dir, 'wide'), 'FAKE-KEY-ĉ');
+    const fake = await makeFake();
+    expect((await start(wide, fake, ['--retry-max-attempts', '2'])).code).toBe(0);
+    expect((await call(wide)).status).toBe(502);
+    expect(fake.requests).toEqual([]);
+    expect(readFileSync(join(wide.stateDir, 'proxy.log'), 'utf8')).toContain('attempts=1');
+
+    const refused = newCase('t-refused-retry');
+    const gone = await makeFake();
+    expect((await start(refused, gone, ['--retry-max-attempts', '2'])).code).toBe(0);
+    await gone.close();
+    expect((await call(refused)).status).toBe(502);
+    expect(readFileSync(join(refused.stateDir, 'proxy.log'), 'utf8')).toContain('attempts=3');
+  });
+
   it('(32b) extraHeaders and extraBody of the profile reach the upstream request; the client model and messages stay', async () => {
     const dir = join(tmp.dir, 'extra-case');
     mkdirSync(dir, { recursive: true });
@@ -1004,6 +1055,21 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
     const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
     const values = { extraBody: { top_k: 20 }, extraHeaders: { 'x-team': 'alpha' }, sessionAffinityHeader: 'x-affinity' };
+    // A replacement: start exits 0 without the already-running line, and status reports a live server with a new pid.
+    const replaced = async (extra, previous) => {
+      write(extra);
+      const started = await boot();
+      expect(started.code).toBe(0);
+      expect(started.out).not.toContain('already running');
+      const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+      expect(info.running).toBe(true);
+      expect(typeof info.pid).toBe('number');
+      expect(info.pid).not.toBe(previous);
+      expect(() => process.kill(info.pid, 0)).not.toThrow();
+      // The server it replaced is stopped, so a replacement leaves no orphan behind.
+      expect(await waitFor(() => !processAlive(previous))).toBe(true);
+      return info.pid;
+    };
 
     write(values);
     expect((await boot()).code).toBe(0);
@@ -1013,19 +1079,102 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await boot()).out).toContain('already running');
     expect(await pidNow()).toBe(first);
 
-    write({ ...values, extraBody: { think: false } });
+    const base = { ...values, extraBody: { think: false } };
+    const second = await replaced(base, first);
+    const headerChanged = await replaced({ ...base, extraHeaders: { 'x-team': 'beta' } }, second);
+    const headersCleared = await replaced({ ...base, extraHeaders: {} }, headerChanged);
+    const affinityRenamed = await replaced({ ...base, extraHeaders: {}, sessionAffinityHeader: 'x-other-affinity' }, headersCleared);
+    const affinityCleared = await replaced({ ...base, extraHeaders: {}, sessionAffinityHeader: null }, affinityRenamed);
+    await replaced({ ...base, extraHeaders: {}, sessionAffinityHeader: null, apiKey: { none: true } }, affinityCleared);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('a running server is replaced when the extraBody of the fallback profile changes; the same values leave it alone', async () => {
+    const dir = join(tmp.dir, 'fallback-restart');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
+    const write = (backupBody) => writeFileSync(file, `${JSON.stringify({
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models: models('acme-large', 'acme-small'), proxy: { clientToken: 'none' },
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'alpha'), 'FAKE-KEY-ALPHA-0001') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' }, extraBody: { top_k: 20 },
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state-backup'), models: models('beta-large', 'beta-small'),
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'gamma'), 'FAKE-KEY-GAMMA-0003') } }],
+          accountPool: { enabled: true }, extraBody: backupBody,
+        },
+      },
+    })}\n`, { mode: 0o600 });
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
+    const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+
+    write({ min_p: 0.1 });
+    expect((await boot()).code).toBe(0);
+    const first = await pidNow();
+
+    write({ min_p: 0.1 });
+    expect((await boot()).out).toContain('already running');
+    expect(await pidNow()).toBe(first);
+
+    write({ min_p: 0.2 });
+    expect((await boot()).out).not.toContain('already running');
+    expect(await pidNow()).not.toBe(first);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('a running server is replaced when a model of the fallback profile changes its id or its wire; the same models leave it alone', async () => {
+    const dir = join(tmp.dir, 'fallback-models-restart');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
+    const write = (backupModels) => writeFileSync(file, `${JSON.stringify({
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models: models('acme-large', 'acme-small'), proxy: { clientToken: 'none' },
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'alpha'), 'FAKE-KEY-ALPHA-0001') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' },
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state-backup'), models: backupModels,
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'gamma'), 'FAKE-KEY-GAMMA-0003') } }],
+          accountPool: { enabled: true },
+        },
+      },
+    })}\n`, { mode: 0o600 });
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
+    const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+
+    const plain = models('beta-large', 'beta-small');
+    write(plain);
+    expect((await boot()).code).toBe(0);
+    const first = await pidNow();
+
+    write(plain);
+    expect((await boot()).out).toContain('already running');
+    expect(await pidNow()).toBe(first);
+
+    // A renamed model: requests that move to the fallback use the id the running server started with.
+    write({ ...plain, opus: { id: 'beta-xl' } });
     expect((await boot()).out).not.toContain('already running');
     const second = await pidNow();
     expect(second).not.toBe(first);
 
-    write({ ...values, extraBody: { think: false }, sessionAffinityHeader: null, extraHeaders: {} });
-    expect((await boot()).out).not.toContain('already running');
-    const third = await pidNow();
-    expect(third).not.toBe(second);
-
-    write({ ...values, extraBody: { think: false }, sessionAffinityHeader: null, extraHeaders: {}, apiKey: { none: true } });
-    expect((await boot()).out).not.toContain('already running');
-    expect(await pidNow()).not.toBe(third);
+    // The fallback moves to the chat-completions wire: a profile translates all of its tiers or none, so every tier names it.
+    const translated = (tiers) => ({ ...tiers, ...Object.fromEntries(['opus', 'sonnet', 'haiku'].map((tier) => [tier, { ...tiers[tier], wireApi: 'chat-completions' }])) });
+    write(translated({ ...plain, opus: { id: 'beta-xl' } }));
+    const replaced = await boot();
+    expect(replaced.code, replaced.err).toBe(0);
+    expect(replaced.out).not.toContain('already running');
+    expect(await pidNow()).not.toBe(second);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 

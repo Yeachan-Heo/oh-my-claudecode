@@ -272,7 +272,7 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         : null;
       const usage = await usageSummaryOf(getOmcRoot(cwd), { pricingFile: process.env.OMC_PRICING_FILE || undefined });
       const blockerClassification = await lastBlockerClassification(cwd, planId);
-      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification, usage_summary: usage });
+      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, usage_summary: usage, blockerClassification });
       else {
         printStatus(plan);
         printUsage(usage);

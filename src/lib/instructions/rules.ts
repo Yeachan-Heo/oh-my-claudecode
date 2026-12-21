@@ -21,9 +21,14 @@ function sha1(text: string): string {
   return createHash('sha1').update(text).digest('hex');
 }
 
-/** One line, without comment delimiters (they would hide or fake a marker), with secrets masked. */
+/**
+ * One line, without comment delimiters (they would hide or fake a marker), with secrets masked. Delimiters are removed
+ * until none is left: one pass would join the pieces of a nested one (`<!<!---->--` becomes `<!--`).
+ */
 function sanitizeRuleText(text: string): string {
-  return redactTokens(text.replace(/<!--|-->/g, '').replace(/\s+/g, ' ').trim());
+  let stripped = text.replace(/<!--|-->/g, '');
+  while (/<!--|-->/.test(stripped)) stripped = stripped.replace(/<!--|-->/g, '');
+  return redactTokens(stripped.replace(/\s+/g, ' ').trim());
 }
 
 /** The rules to write for `memory` at time `now`, in memory order, each id once. */

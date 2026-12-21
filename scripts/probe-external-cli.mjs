@@ -5,6 +5,9 @@
 // directory, so no real ~/.openhands or ~/.config state is read or written.
 import { spawnSync } from 'child_process';
 import { homedir } from 'os';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const PROVIDERS = {
   opencode: ['run'],

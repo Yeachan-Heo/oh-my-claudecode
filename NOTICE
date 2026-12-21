@@ -10,10 +10,8 @@ hermes-agent (https://github.com/NousResearch/hermes-agent), MIT License
   The agent-quality skill (skills/agent-quality/SKILL.md) is adapted from the
   troubleshooting guide in hermes-agent, rewritten for Claude Code and OMC commands.
 
-This product includes code ported from LoopX (created by huangruiteng, https://github.com/huangruiteng),
-copyright 2026 LoopX contributors, licensed under the Apache License, Version 2.0
-(http://www.apache.org/licenses/LICENSE-2.0).
-
-The port is src/lib/egress/proxy.ts and src/lib/egress/supervisor.ts, derived from
-examples/ssh_reverse_proxy_supervisor.py. It is rewritten in TypeScript on the Node.js network API, and the
-sudo branch of the stale-listener cleanup is left out.
+loopx (https://github.com/loopx-project/loopx), Apache License 2.0
+  (http://www.apache.org/licenses/LICENSE-2.0), created by huangruiteng, copyright 2026 LoopX contributors.
+  src/lib/egress/proxy.ts and src/lib/egress/supervisor.ts are ported from
+  examples/ssh_reverse_proxy_supervisor.py. The code is rewritten in TypeScript on the Node.js network API,
+  and the sudo branch of the stale-listener cleanup is left out.

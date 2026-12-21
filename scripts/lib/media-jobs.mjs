@@ -1,6 +1,6 @@
 // Job store of the background media tools (video_generate, music_generate). A job is one JSON file under
 // <omcRoot>/state/media-jobs/<id>.json. The tool creates it, the detached worker moves it through its states, the wake hook
-// and the status action set `delivered`. Writes are atomic (temporary file, then rename), so a reader never sees half a job.
+// and the status action and the SessionStart step set `delivered`. Writes are atomic (temporary file, then rename), so a reader never sees half a job.
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
@@ -11,6 +11,9 @@ export const TERMINAL_STATES = ['succeeded', 'failed'];
 
 /** A finished music job with the same request is returned again for this long, so a repeated call does not pay twice. */
 export const MUSIC_REUSE_WINDOW_MS = 120_000;
+
+/** A queued or running job not updated for its attempt budget plus this margin has no live worker: it is not reused. */
+export const STALE_JOB_MARGIN_MS = 20 * 60_000;
 
 const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -91,12 +94,16 @@ export function listJobs(omcRoot, kind) {
 
 /**
  * The SessionStart notice for finished jobs whose result was not delivered yet: the newest `limit` of them, with a header
- * line. null when there is none. A job is reported at the next session start whatever its age; delivery clears it.
+ * line. null when there is none. A job is reported at the next session start whatever its age, until it is delivered.
  */
-export function undeliveredSummary(omcRoot, limit = 5) {
-  const jobs = listJobs(omcRoot)
+function undeliveredJobs(omcRoot, limit) {
+  return listJobs(omcRoot)
     .filter((job) => TERMINAL_STATES.includes(job.status) && !job.delivered)
     .slice(0, limit);
+}
+
+/** The notice text for these jobs, or null when there are none. */
+function noticeOf(jobs) {
   if (jobs.length === 0) return null;
   const lines = jobs.map((job) => {
     const detail = job.status === 'succeeded' ? (job.outputPath ?? 'no output path') : job.error;
@@ -105,15 +112,29 @@ export function undeliveredSummary(omcRoot, limit = 5) {
   return ['Finished media jobs not yet reported:', ...lines].join('\n');
 }
 
+/** The notice without side effects. */
+export function undeliveredSummary(omcRoot, limit = 5) {
+  return noticeOf(undeliveredJobs(omcRoot, limit));
+}
+
+/** The notice, and each job it lists is marked delivered, so the next session start does not report it again. */
+export function reportUndelivered(omcRoot, limit = 5) {
+  const jobs = undeliveredJobs(omcRoot, limit);
+  for (const job of jobs) updateJob(omcRoot, job.id, { delivered: true });
+  return noticeOf(jobs);
+}
+
 /**
  * A job that answers the same request now: a queued or running one, or for music a succeeded one that finished within
- * MUSIC_REUSE_WINDOW_MS. Undefined when there is none, so the caller creates a job.
+ * MUSIC_REUSE_WINDOW_MS. Undefined when there is none, so the caller creates a job. With `options`, the job must also have
+ * the same provider chain (`candidates`), and a queued or running job must have been updated within `liveMs`.
  */
-export function findReusableJob(omcRoot, kind, prompt, now = Date.now()) {
+export function findReusableJob(omcRoot, kind, prompt, now = Date.now(), { candidates, liveMs } = {}) {
   const requestHash = requestHashOf(kind, prompt);
   return listJobs(omcRoot).find((job) => {
     if (job.requestHash !== requestHash) return false;
-    if (job.status === 'queued' || job.status === 'running') return true;
+    if (candidates !== undefined && JSON.stringify(job.candidates) !== JSON.stringify(candidates)) return false;
+    if (job.status === 'queued' || job.status === 'running') return liveMs === undefined || now - job.updatedAt <= liveMs;
     return (
       kind === 'music' &&
       job.status === 'succeeded' &&
