@@ -51,6 +51,7 @@
     ".mcp.json",
     "README.md",
     "LICENSE",
+    "NOTICE",
     "native"
   ],
   "scripts": {

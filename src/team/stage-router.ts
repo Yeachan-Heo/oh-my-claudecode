@@ -23,6 +23,7 @@ import type {
   TeamRoleTier,
 } from '../shared/types.js';
 import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
+import { isBuiltinAgentType } from './providers.js';
 import { normalizeDelegationRole } from '../features/delegation-routing/types.js';
 import {
   BUILTIN_EXTERNAL_MODEL_DEFAULTS,
@@ -135,13 +136,15 @@ function resolveClaudeModel(
  * an explicit non-tier model ID is passed through.
  */
 function resolveExternalModel(
-  provider: 'codex' | 'gemini' | 'grok' | 'cursor' | 'antigravity',
+  provider: Exclude<TeamRoleProvider, 'claude'>,
   raw: string | undefined,
   cfg: PluginConfig,
 ): string {
   if (typeof raw === 'string' && raw.trim().length > 0 && !isTier(raw.trim())) {
     return raw.trim();
   }
+  // A custom provider has no configured default model, so only an explicit model names one.
+  if (!isBuiltinAgentType(provider)) return '';
   const defaults = cfg.externalModels?.defaults;
   const model = (value: unknown): string | undefined => typeof value === 'string' && value.trim() ? value.trim() : undefined;
   if (provider === 'codex') {
@@ -211,7 +214,7 @@ export function cliHomeEnv(home: CliHome | undefined): Record<string, string> {
 
 // The CLI home of the account that a role names. loadConfig validates the same rules; this guards a config built in code.
 function cliHomeOf(role: string, provider: TeamRoleProvider, account: string, cfg: PluginConfig): CliHome {
-  const variable = CLI_HOME_VARIABLE_BY_PROVIDER[provider];
+  const variable = isBuiltinAgentType(provider) ? CLI_HOME_VARIABLE_BY_PROVIDER[provider] : undefined;
   if (variable === undefined) {
     throw new Error(`[OMC] team.roleRouting.${role}.account: provider "${provider}" has no CLI home variable`);
   }

@@ -2,6 +2,8 @@
  * Shared types for Oh-My-ClaudeCode
  */
 
+import type { BuiltinAgentType, CustomProviderName } from "../team/providers.js";
+
 export type ModelType = "sonnet" | "opus" | "haiku" | "fable" | "inherit";
 
 export interface AgentConfig {
@@ -18,13 +20,7 @@ export interface AgentConfig {
 
 export type AutopilotExecutionBackend = "team" | "solo";
 export type AutopilotPlanningMode = "ralplan" | "direct" | false;
-export type AutopilotTeamAgentType =
-  | "claude"
-  | "codex"
-  | "gemini"
-  | "grok"
-  | "cursor"
-  | "antigravity";
+export type AutopilotTeamAgentType = TeamRoleProvider;
 
 /** Built-in stages admitted by version 1 named autopilot workflows. */
 export type AutopilotWorkflowStage = "ralplan" | "execution" | "ralph" | "qa";
@@ -489,7 +485,7 @@ export type CanonicalTeamRole = typeof CANONICAL_TEAM_ROLES[number];
 export const TEAM_ROLE_PROVIDERS = ['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity'] as const;
 
 /** Provider for /team role routing. */
-export type TeamRoleProvider = (typeof TEAM_ROLE_PROVIDERS)[number];
+export type TeamRoleProvider = BuiltinAgentType | CustomProviderName;
 
 /** Tier name accepted in role-assignment `model` field. */
 export type TeamRoleTier = 'HIGH' | 'MEDIUM' | 'LOW';
@@ -555,7 +551,7 @@ export interface TeamOpsConfig {
 }
 
 /** Environment variable that points a CLI provider at its home directory, per provider. Only these providers accept a role `account`. */
-export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<TeamRoleProvider, string>> = {
+export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<BuiltinAgentType, string>> = {
   codex: 'CODEX_HOME',
 };
 
@@ -569,6 +565,21 @@ export interface TeamCliAccount {
   key: { dir: string };
 }
 
+/** One user-defined CLI provider in `team.customProviders`, keyed by provider name. */
+export interface TeamCustomProviderConfig {
+  /** Bare executable name resolved on PATH. */
+  binary: string;
+  installInstructions?: string;
+  /** Arguments placed before the model, effort and prompt flags. */
+  launchArgs?: string[];
+  modelFlag?: string;
+  effortFlag?: string;
+  promptModeFlag?: string;
+  supportsPromptMode?: boolean;
+  /** `jsonl-last-message`: the last assistant message is read from JSON lines, as the codex parser does. */
+  outputFormat?: 'text' | 'jsonl-last-message';
+}
+
 /** `team` config block in PluginConfig. */
 export interface TeamConfigBlock {
   ops?: TeamOpsConfig;
@@ -577,6 +588,7 @@ export interface TeamConfigBlock {
   providerBilling?: Partial<Record<TeamRoleProvider, 'included' | 'paid'>>;
   /** Minimum CLI version per provider (x.y.z). `omc doctor providers` reports a CLI below its floor. Empty by default. */
   providerMinVersions?: Partial<Record<TeamRoleProvider, string>>;
+  customProviders?: Record<string, TeamCustomProviderConfig>;
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };

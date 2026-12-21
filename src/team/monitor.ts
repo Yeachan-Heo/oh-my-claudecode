@@ -14,7 +14,8 @@ import { readFile, mkdir, rm, writeFile, rename } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute } from 'path';
 import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, KNOWN_AGENT_NAMES, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
-import type { CliHome, RoleAssignment, TeamRoleProvider } from '../shared/types.js';
+import type { CliHome, RoleAssignment } from '../shared/types.js';
+import { isBuiltinAgentType } from './providers.js';
 
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
@@ -173,7 +174,7 @@ function isWorkerInfo(value: unknown): boolean {
 
 /** A CLI home names the account directory under the variable that its provider reads its home from. */
 function isCliHome(value: unknown, provider: unknown): value is CliHome {
-  const variable = typeof provider === 'string' ? CLI_HOME_VARIABLE_BY_PROVIDER[provider as TeamRoleProvider] : undefined;
+  const variable = typeof provider === 'string' && isBuiltinAgentType(provider) ? CLI_HOME_VARIABLE_BY_PROVIDER[provider] : undefined;
   return isRecord(value) && variable !== undefined && value.variable === variable
     && typeof value.account === 'string' && TEAM_CLI_ACCOUNT_ID.test(value.account)
     && typeof value.dir === 'string' && isAbsolute(value.dir);

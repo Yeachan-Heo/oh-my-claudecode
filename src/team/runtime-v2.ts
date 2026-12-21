@@ -95,6 +95,8 @@ import type { TeamPhase } from "./phase-controller.js";
 import { validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
 import type { CliAgentType } from "./model-contract.js";
+import { isBuiltinAgentType, type BuiltinAgentType } from "./providers.js";
+import { registerCustomProviders } from "./custom-providers.js";
 import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
@@ -1697,7 +1699,7 @@ export interface WorkerStartupEvidencePolicy {
 
 const WORKER_STARTUP_EVIDENCE_POLL_INTERVAL_MS = 250;
 const WORKER_STARTUP_EVIDENCE_POLICIES: Readonly<
-  Record<CliAgentType, WorkerStartupEvidencePolicy>
+  Record<BuiltinAgentType, WorkerStartupEvidencePolicy>
 > = {
   // Claude's interactive transport can lose a submit, so retain the existing
   // bounded resubmit behavior and its effective 6 + (4 * 12) poll windows.
@@ -1771,10 +1773,22 @@ function resolveEngagedPaneRecheckBudgetMs(fallback: number): number {
   );
 }
 
+// A registered custom provider is an external interactive pane with no measured
+// startup behaviour, so it gets the external default that the antigravity entry uses.
+const CUSTOM_PROVIDER_STARTUP_EVIDENCE_POLICY: WorkerStartupEvidencePolicy = {
+  initialBudgetMs: 30_000,
+  finalRecheckBudgetMs: 1_000,
+  resubmitAttempts: 0,
+  resubmitBudgetMs: 0,
+  engagedPaneRecheckBudgetMs: 0,
+};
+
 export function getWorkerStartupEvidencePolicy(
   agentType: CliAgentType,
 ): WorkerStartupEvidencePolicy {
-  const policy = WORKER_STARTUP_EVIDENCE_POLICIES[agentType];
+  const policy = isBuiltinAgentType(agentType)
+    ? WORKER_STARTUP_EVIDENCE_POLICIES[agentType]
+    : CUSTOM_PROVIDER_STARTUP_EVIDENCE_POLICY;
   return {
     ...policy,
     engagedPaneRecheckBudgetMs: resolveEngagedPaneRecheckBudgetMs(
@@ -7906,6 +7920,8 @@ export async function startTeamV2(
   // all read this snapshot and never re-resolve. Config edits mid-lifetime
   // do NOT change routing — user must recreate the team to pick up changes.
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
+  // An injected config skips loadConfig, so its custom providers are registered here.
+  registerCustomProviders(pluginCfg.team?.customProviders);
   const resolvedRouting = buildResolvedRoutingSnapshot(pluginCfg);
   let worktreeMode: TeamWorktreeMode = normalizeTeamWorktreeMode(
     process.env.OMC_TEAM_WORKTREE_MODE ?? pluginCfg.team?.ops?.worktreeMode,
@@ -8010,10 +8026,8 @@ export async function startTeamV2(
   // Validate CLIs and pin absolute binary paths for effective startup
   // assignments only. Unsupported, relative, missing, or untrusted selected
   // providers fail before any team state or multiplexer side effect is created.
-  const resolvedBinaryPaths: Partial<Record<CliAgentType, string>> = {};
-  const resolvedBinaryAttestations: Partial<
-    Record<CliAgentType, WorkerBinaryAttestation>
-  > = {};
+  const resolvedBinaryPaths = new Map<CliAgentType, string>();
+  const resolvedBinaryAttestations = new Map<CliAgentType, WorkerBinaryAttestation>();
   const missingBinaryReasons: Array<{
     agentType: CliAgentType;
     reason: string;
@@ -8064,8 +8078,7 @@ export async function startTeamV2(
   }
   for (const agentType of effectiveAgentTypes) {
     try {
-      resolvedBinaryPaths[agentType] =
-        resolvePreflightBinaryPath(agentType).path;
+      resolvedBinaryPaths.set(agentType, resolvePreflightBinaryPath(agentType).path);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       missingBinaryReasons.push({ agentType, reason });
@@ -8080,9 +8093,9 @@ export async function startTeamV2(
   for (const agentType of effectiveAgentTypes) {
     const attestation = attestWorkerBinary(
       agentType,
-      resolvedBinaryPaths[agentType]!,
+      resolvedBinaryPaths.get(agentType)!,
     );
-    if (attestation) resolvedBinaryAttestations[agentType] = attestation;
+    if (attestation) resolvedBinaryAttestations.set(agentType, attestation);
   }
 
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
@@ -8095,7 +8108,7 @@ export async function startTeamV2(
 
   return withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
     // A binary swapped after preflight is refused before any state exists.
-    for (const [agentType, attestation] of Object.entries(resolvedBinaryAttestations)) {
+    for (const [agentType, attestation] of resolvedBinaryAttestations) {
       assertWorkerBinaryAttested(agentType, attestation);
     }
     // Reserve the name before creating any state, worktree, pane, or provider
@@ -8247,7 +8260,7 @@ export async function startTeamV2(
           outputFile && assignment.role
             ? renderCliWorkerOutputContract(assignment.role, outputFile)
             : undefined;
-        const binary = resolvedBinaryPaths[assignment.agentType];
+        const binary = resolvedBinaryPaths.get(assignment.agentType);
         if (!binary)
           throw new Error(
             `No validated binary available for ${assignment.agentType}`,
@@ -8282,7 +8295,7 @@ export async function startTeamV2(
           },
           promptArgs,
         );
-        const attestation = resolvedBinaryAttestations[assignment.agentType];
+        const attestation = resolvedBinaryAttestations.get(assignment.agentType);
         const descriptor: WorkerLaunchDescriptor = attestation
           ? { ...builtDescriptor, binary_attestation: attestation }
           : builtDescriptor;

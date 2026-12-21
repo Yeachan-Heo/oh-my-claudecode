@@ -118,18 +118,11 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
+import { isKnownProvider, listKnownProviders } from "./providers.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
 const OMC_TEAM_SCALING_ENABLED_ENV = "OMC_TEAM_SCALING_ENABLED";
-const CLI_AGENT_TYPES = new Set<CliAgentType>([
-  "claude",
-  "codex",
-  "gemini",
-  "grok",
-  "cursor",
-  "antigravity",
-]);
 
 /** The read of the pane process tree for a cleanup that signals it (see capturePaneProcessTreeOfWorkerPane for what it requires of the pane). */
 const paneTreeReadOps = {
@@ -173,12 +166,12 @@ function assertScalingEnabled(env: NodeJS.ProcessEnv = process.env): void {
 }
 
 function asCliAgentType(agentType: string): CliAgentType {
-  if (CLI_AGENT_TYPES.has(agentType as CliAgentType)) {
-    return agentType as CliAgentType;
+  if (isKnownProvider(agentType)) {
+    return agentType;
   }
 
   throw new Error(
-    `Unknown agent type: ${agentType}. Supported: ${Array.from(CLI_AGENT_TYPES).join(", ")}`,
+    `Unknown agent type: ${agentType}. Supported: ${listKnownProviders().join(", ")}`,
   );
 }
 
@@ -1249,8 +1242,8 @@ export async function scaleUpOwned(
           let workerCliHome: CliHome | undefined;
           if (routedPair) {
             const { primary } = routedPair;
-            const primaryProvider = primary.provider as CliAgentType;
-            if (CLI_AGENT_TYPES.has(primaryProvider)) {
+            const primaryProvider = primary.provider;
+            if (isKnownProvider(primaryProvider)) {
               workerAgentType = primaryProvider;
               workerModel = primary.model;
               workerReasoningEffort = primary.reasoningEffort;
