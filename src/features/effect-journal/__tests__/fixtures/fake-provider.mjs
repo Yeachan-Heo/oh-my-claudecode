@@ -1,4 +1,4 @@
-/* global process */
+/* global process, Buffer */
 // Test double for the provider command of the effect journal. It reads one JSON request from stdin and answers describe,
 // accept or query. argv[2] is the directory that holds the optional `mode` file, the call log and the committed effects.
 // Modes: accept (default), unqualified (describe names no guarantee), crash_after_effect (accept commits and exits 1),
@@ -15,7 +15,7 @@
 // split_utf8 (accept writes a valid receipt with a multibyte character split across stdout chunks), describe_null
 // (describe answers JSON null), gated_accept (accept answers once the accept-gate file exists), null_projection
 // (accept and query answer a receipt with nested null projection values), weak_only (describe advertises only the
-// explicit_no_blind_retry guarantee).
+// explicit_no_blind_retry guarantee), gated_unqualified (describe answers no guarantees once the describe-gate exists).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -98,11 +98,15 @@ if (request.op === 'describe') {
     respond({ guarantees: ['explicit_no_blind_retry_v0'], readback: true });
   } else if (mode === 'describe_string_readback') {
     respond({ guarantees: ['strict_provider_acceptance_v0'], readback: 'false' });
-  } else if (mode === 'gated_describe') {
+  } else if (mode === 'gated_describe' || mode === 'gated_unqualified') {
     const gate = join(dir, 'describe-gate');
     const respondWhenOpen = () => {
       if (existsSync(gate)) {
-        respond({ guarantees: ['strict_provider_acceptance_v0', 'explicit_no_blind_retry_v0'], readback: true });
+        respond(
+          mode === 'gated_describe'
+            ? { guarantees: ['strict_provider_acceptance_v0', 'explicit_no_blind_retry_v0'], readback: true }
+            : { guarantees: [], readback: true },
+        );
       } else {
         setTimeout(respondWhenOpen, 20);
       }

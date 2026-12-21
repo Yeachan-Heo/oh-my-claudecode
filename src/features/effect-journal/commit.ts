@@ -100,7 +100,7 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
   if (!record) {
     if (guarantee) {
       const refusal = await qualifyProvider(locator, guarantee);
-      if (refusal) return refusal;
+      if (refusal) return refusalUnlessSettled(locator, refusal);
     }
     const began = beginEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256 });
     if (began.status === 'created') return dispatchFromClaim(locator, claimIntent(locator));
@@ -113,7 +113,7 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
     // A surviving intent may have been qualified under rules or a provider that changed before retry.
     if (guarantee) {
       const refusal = await qualifyProvider(locator, guarantee);
-      if (refusal) return refusal;
+      if (refusal) return refusalUnlessSettled(locator, refusal);
     }
     return dispatchFromClaim(locator, claimIntent(locator));
   }
@@ -210,6 +210,17 @@ async function qualifyProvider(locator: Locator, guarantee: string): Promise<Eff
   const description = call.ok ? readProviderDescription(call.value) : undefined;
   if (description?.guarantees.includes(guarantee) && description.readback) return undefined;
   return { ok: false, error: 'provider_not_qualified', message: `the provider does not declare ${guarantee}; the effect was not sent` };
+}
+
+/** A qualification refusal must not hide a record another caller settled while describe was in flight. */
+function refusalUnlessSettled(locator: Locator, refusal: EffectCommitOutcome): EffectCommitOutcome {
+  const current = readEffectRecord(locator.stateDir, locator.scope, locator.key);
+  if (!current) return refusal;
+  if (current.binding_sha256 !== locator.bindingSha256) {
+    return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
+  }
+  if (isTerminalState(current.state)) return outcomeOf(current, true);
+  return refusal;
 }
 
 type ValidatedInput = { ok: true; args: Record<string, unknown> } | { ok: false; problem: string };

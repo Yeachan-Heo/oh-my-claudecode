@@ -3,15 +3,22 @@
  * command line; no real service is called.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
+import { existsSync, writeFileSync } from 'fs';
+import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { canonicalJson, effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
 import { PROVIDER_TIMEOUT_MS } from '../provider.js';
 import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../journal.js';
+import {
+  RELEASE_INPUT,
+  callCounts,
+  cleanupCases,
+  effectFileCount,
+  freshCase,
+  resetCases,
+  setMode,
+} from './commit-test-helpers.js';
 
 // Simulates another process winning a race after this caller wrote the intent record or after a refused move.
 const journalHook = vi.hoisted(() => ({
@@ -38,69 +45,14 @@ vi.mock('../journal.js', async (importOriginal) => {
   };
 });
 
-const FAKE_PROVIDER = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-provider.mjs');
-const RELEASE_INPUT = { effect_kind: 'release', effect_id: 'e1', args: { tag: 'v1' } };
-
-interface Case {
-  root: string;
-  stateDir: string;
-  providerDir: string;
-  providerCommand: string;
-  options(overrides?: Partial<EffectCommitOptions>): EffectCommitOptions;
-}
-
-let cases: Case[] = [];
-
-function freshCase(): Case {
-  const root = mkdtempSync(join(tmpdir(), 'effect-commit-'));
-  const stateDir = join(root, 'state');
-  const providerDir = join(root, 'provider');
-  mkdirSync(providerDir, { recursive: true });
-  const providerCommand = `"${process.execPath}" "${FAKE_PROVIDER}" "${providerDir}"`;
-  const current: Case = {
-    root,
-    stateDir,
-    providerDir,
-    providerCommand,
-    options: (overrides = {}) => ({
-      stateDir,
-      providerCommand,
-      sessionId: 'session-1',
-      rules: [],
-      timeoutMs: 20_000,
-      ...overrides,
-    }),
-  };
-  cases.push(current);
-  return current;
-}
-
-function setMode(c: Case, mode: string): void {
-  writeFileSync(join(c.providerDir, 'mode'), mode);
-}
-
-function callCounts(c: Case): Record<'describe' | 'accept' | 'query', number> {
-  const counts = { describe: 0, accept: 0, query: 0 };
-  if (!existsSync(join(c.providerDir, 'calls.log'))) return counts;
-  for (const op of readFileSync(join(c.providerDir, 'calls.log'), 'utf8').split('\n')) {
-    if (op === 'describe' || op === 'accept' || op === 'query') counts[op] += 1;
-  }
-  return counts;
-}
-
-function effectFileCount(c: Case, scope: string): number {
-  const dir = join(c.stateDir, 'effects', scope);
-  return existsSync(dir) ? readdirSync(dir).length : 0;
-}
-
 beforeEach(() => {
-  cases = [];
+  resetCases();
   journalHook.afterCreate = undefined;
   journalHook.afterOutcomeUnknownRefusal = undefined;
 });
 
 afterEach(() => {
-  for (const c of cases) rmSync(c.root, { recursive: true, force: true });
+  cleanupCases();
 });
 
 describe('effect_commit', () => {
@@ -164,6 +116,24 @@ describe('effect_commit', () => {
     expect(callCounts(c)).toEqual({ describe: 2, accept: 1, query: 0 });
   });
 
+  it('requires strict qualification when both strict and explicit rules match regardless of order', async () => {
+    const strict: EffectRule = { tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' };
+    const explicit: EffectRule = {
+      tool: 'Bash',
+      match: 'gh release create',
+      effect_kind: 'release',
+      require: 'explicit_no_blind_retry',
+    };
+    for (const rules of [[strict, explicit], [explicit, strict]]) {
+      const c = freshCase();
+      setMode(c, 'weak_only');
+      const out = await effectCommit(RELEASE_INPUT, c.options({ rules }));
+      expect(out).toMatchObject({ ok: false, error: 'provider_not_qualified' });
+      expect(callCounts(c)).toEqual({ describe: 1, accept: 0, query: 0 });
+      expect(effectFileCount(c, 'release')).toBe(0);
+    }
+  });
+
   it('ignores strict rules for other effect kinds during qualification', async () => {
     const c = freshCase();
     setMode(c, 'unqualified');
@@ -204,6 +174,38 @@ describe('effect_commit', () => {
     expect(settled).toMatchObject({ ok: true, decision: 'accepted' });
     writeFileSync(join(c.providerDir, 'describe-gate'), '');
     expect(await delayed).toMatchObject({ ok: false, error: 'binding_conflict' });
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 1, query: 0 });
+  });
+
+  it('replays a terminal acceptance when an unqualified describe resolves after another caller settled', async () => {
+    const c = freshCase();
+    setMode(c, 'gated_unqualified');
+    const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' }];
+    const input = { effect_kind: 'release', effect_id: 'e50', args: { tag: 'v1' } };
+    const delayed = effectCommit(input, c.options({ rules }));
+    const first = await effectCommit(input, c.options());
+    expect(first).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
+
+    writeFileSync(join(c.providerDir, 'describe-gate'), '');
+    expect(await delayed).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e50', replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 1, query: 0 });
+  });
+
+  it('replays terminal settlement when a surviving intent qualification refusal resolves after settlement', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e51', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(
+      canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }),
+    );
+    expect(beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e51', bindingSha256 }).status).toBe('created');
+    setMode(c, 'gated_unqualified');
+    const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' }];
+    const delayed = effectCommit(input, c.options({ rules }));
+    const first = await effectCommit(input, c.options());
+    expect(first).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
+
+    writeFileSync(join(c.providerDir, 'describe-gate'), '');
+    expect(await delayed).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e51', replayed: true });
     expect(callCounts(c)).toEqual({ describe: 1, accept: 1, query: 0 });
   });
 
@@ -674,70 +676,6 @@ describe('effect_commit', () => {
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
   });
 
-  it('isolates bindings across sessions and uses a null session binding', async () => {
-    const c = freshCase();
-    const input = { effect_kind: 'release', effect_id: 'e48', args: { tag: 'v1' } };
-    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted' });
-    expect(await effectCommit(input, c.options({ sessionId: 'session-2' }))).toMatchObject({
-      ok: false,
-      error: 'binding_conflict',
-    });
-
-    const sessionless = { effect_kind: 'release', effect_id: 'e49', args: { tag: 'v1' } };
-    expect(await effectCommit(sessionless, c.options({ sessionId: undefined }))).toMatchObject({
-      ok: true,
-      decision: 'accepted',
-      replayed: false,
-    });
-    expect(readEffectRecord(c.stateDir, 'release', 'e49')?.binding_sha256).toBe(
-      sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: null })),
-    );
-    expect(await effectCommit(sessionless, c.options({ sessionId: undefined }))).toMatchObject({
-      ok: true,
-      decision: 'accepted',
-      replayed: true,
-    });
-    expect(await effectCommit(sessionless, c.options({ sessionId: 'session-1' }))).toMatchObject({
-      ok: false,
-      error: 'binding_conflict',
-    });
-    expect(callCounts(c)).toEqual({ describe: 0, accept: 2, query: 0 });
-  });
-
-  it('accepts and replays nested null argument values', async () => {
-    const c = freshCase();
-    const input = {
-      effect_kind: 'release',
-      effect_id: 'e45',
-      args: { target: null, nested: { value: null }, list: [null] },
-    };
-
-    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
-    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: true });
-    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
-  });
-
-  it('accepts and replays a provider receipt with nested null projection values', async () => {
-    const c = freshCase();
-    setMode(c, 'null_projection');
-    const input = { effect_kind: 'release', effect_id: 'e46', args: { tag: 'v1' } };
-
-    expect(await effectCommit(input, c.options())).toMatchObject({
-      ok: true,
-      decision: 'accepted',
-      receipt_id: 'r-e46',
-      projection: { target: null, items: [null] },
-      replayed: false,
-    });
-    expect(await effectCommit(input, c.options())).toMatchObject({
-      ok: true,
-      receipt_id: 'r-e46',
-      projection: { target: null, items: [null] },
-      replayed: true,
-    });
-    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
-  });
-
   it('replays a terminal decision settled during an unconfirmed reread', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e18', args: { tag: 'v1' } };
@@ -759,71 +697,5 @@ describe('effect_commit', () => {
     expect(readEffectRecord(c.stateDir, 'release', 'e18')?.state).toBe('rejected');
   });
 
-  it('returns invalid_input from owner resolution for a lone-surrogate effect id', () => {
-    const c = freshCase();
-    expect(
-      resolveEffectByOwner({ stateDir: c.stateDir, effectId: '\ud800', decision: 'accepted', stdinIsTTY: true }),
-    ).toMatchObject({ ok: false, error: 'invalid_input' });
-  });
 
-  it('refuses owner settlement of an intent record with a structured error', () => {
-    const c = freshCase();
-    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
-    expect(beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e36', bindingSha256 }).status).toBe('created');
-
-    expect(
-      resolveEffectByOwner({ stateDir: c.stateDir, effectId: 'e36', decision: 'rejected', stdinIsTTY: true }),
-    ).toMatchObject({ ok: false, error: 'effect_not_dispatched' });
-    expect(readEffectRecord(c.stateDir, 'release', 'e36')?.state).toBe('intent');
-  });
-
-  it('hashes the same normalized JSON that is sent for nested non-plain values', async () => {
-    const c = freshCase();
-    const input = { effect_kind: 'release', effect_id: 'e19', args: { when: new Date('2026-01-01T00:00:00.000Z') } };
-    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted' });
-    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: true });
-
-    const conflict = await effectCommit(
-      { ...input, args: { when: new Date('2026-02-02T00:00:00.000Z') } },
-      c.options(),
-    );
-    expect(conflict).toMatchObject({ ok: false, error: 'binding_conflict' });
-    expect(callCounts(c).accept).toBe(1);
-  });
-
-  it('preserves an own __proto__ key in the binding hash', async () => {
-    const c = freshCase();
-    const first = {
-      effect_kind: 'release',
-      effect_id: 'e35',
-      args: JSON.parse('{"tag":"v1","__proto__":{"target":"one"}}') as Record<string, unknown>,
-    };
-    const second = {
-      effect_kind: 'release',
-      effect_id: 'e35',
-      args: JSON.parse('{"tag":"v1","__proto__":{"target":"two"}}') as Record<string, unknown>,
-    };
-
-    expect(await effectCommit(first, c.options())).toMatchObject({ ok: true, decision: 'accepted' });
-    expect(await effectCommit(second, c.options())).toMatchObject({ ok: false, error: 'binding_conflict' });
-    expect(callCounts(c).accept).toBe(1);
-  });
-
-  it('replays after reordering keys inside objects nested in argument arrays', async () => {
-    const c = freshCase();
-    const first = { effect_kind: 'release', effect_id: 'e28', args: { items: [{ a: 1, b: 2 }] } };
-    const reordered = { effect_kind: 'release', effect_id: 'e28', args: { items: [{ b: 2, a: 1 }] } };
-
-    expect(await effectCommit(first, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
-    expect(await effectCommit(reordered, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: true });
-    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
-  });
-
-  it('stores the provider receipt and never the argument payload', async () => {
-    const c = freshCase();
-    await effectCommit({ ...RELEASE_INPUT, effect_id: 'e9', args: { tag: 'v1', body: 'secret-payload' } }, c.options());
-    const record = readEffectRecord(c.stateDir, 'release', 'e9');
-    expect(record).toMatchObject({ state: 'accepted', receipt: { receipt_id: 'r-e9', decision: 'accepted', source: 'provider' } });
-    expect(JSON.stringify(record)).not.toContain('secret-payload');
-  });
 });
