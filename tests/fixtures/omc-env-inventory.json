@@ -634,6 +634,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_POLICY_ALL_ROLES",
+      "class": "public"
+    },
+    {
       "name": "OMC_PRECOMPACT_MODES",
       "class": "public"
     },
