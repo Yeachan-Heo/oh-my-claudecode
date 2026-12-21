@@ -834,6 +834,9 @@ function getEffectivePlatformConfig<T>(
 /**
  * Dispatch notifications to all enabled platforms for an event.
  *
+ * When platforms is given (a list or a set), only those platforms are sent to,
+ * even if other platforms are enabled in the config.
+ *
  * Runs all sends in parallel with an overall timeout.
  * Individual failures don't block other platforms.
  */
@@ -843,11 +846,12 @@ export async function dispatchNotifications(
   payload: NotificationPayload,
   platformMessages?: Map<NotificationPlatform, string>,
   /** When given, only these platforms are sent to; omitted means every configured platform. */
-  platforms?: readonly NotificationPlatform[],
+  platforms?: readonly NotificationPlatform[] | ReadonlySet<NotificationPlatform>,
 ): Promise<DispatchResult> {
   const promises: Promise<NotificationResult>[] = [];
   const allowed = (platform: NotificationPlatform): boolean =>
-    !platforms || platforms.includes(platform);
+    !platforms ||
+    (platforms instanceof Set ? platforms.has(platform) : (platforms as readonly NotificationPlatform[]).includes(platform));
 
   /** Get payload for a platform, using per-platform message if available. */
   const payloadFor = (platform: NotificationPlatform): NotificationPayload =>
