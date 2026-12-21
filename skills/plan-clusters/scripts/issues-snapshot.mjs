@@ -22,6 +22,12 @@ const MAX_SEARCH_PAGES = SEARCH_RESULT_CAP / PAGE_SIZE;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const USAGE = 'usage: issues-snapshot.mjs [--repo OWNER/NAME] [--prs | --check-end-state]';
 
+function isValidRepo(name) {
+  if (typeof name !== 'string' || !REPO_PATTERN.test(name)) return false;
+  const [owner, repo] = name.split('/');
+  return owner !== '.' && owner !== '..' && repo !== '.' && repo !== '..';
+}
+
 function parseArgs(argv) {
   const options = { repo: null, prs: false, checkEndState: false };
   for (let i = 0; i < argv.length; i += 1) {
@@ -41,7 +47,7 @@ function parseArgs(argv) {
     }
   }
   if (options.prs && options.checkEndState) throw new Error('--prs and --check-end-state cannot be combined');
-  if (options.repo !== null && !REPO_PATTERN.test(options.repo)) {
+  if (options.repo !== null && !isValidRepo(options.repo)) {
     throw new Error(`--repo must be OWNER/NAME, got ${options.repo}`);
   }
   return options;
@@ -71,7 +77,7 @@ async function ghJson(args) {
 
 async function resolveRepo(repo) {
   const name = repo ?? (await ghJson(['repo', 'view', '--json', 'nameWithOwner'])).nameWithOwner;
-  if (typeof name !== 'string' || !REPO_PATTERN.test(name)) {
+  if (!isValidRepo(name)) {
     throw new Error(`repository name is not OWNER/NAME: ${String(name)}`);
   }
   return name;
@@ -98,7 +104,10 @@ async function listOpen(repo, type) {
     if (result.incomplete_results === true) {
       throw new Error('incomplete: search reported incomplete_results; nothing written, rerun the snapshot');
     }
-    total = result.total_count;
+    if (page === 1) total = result.total_count;
+    else if (result.total_count !== total) {
+      throw new Error('incomplete: total_count changed during pagination; nothing written, rerun the snapshot');
+    }
     let added = 0;
     for (const item of result.items) {
       if (!byNumber.has(item.number)) {
@@ -113,7 +122,7 @@ async function listOpen(repo, type) {
 }
 
 function assertComplete(count, total) {
-  if (count < total) {
+  if (count !== total) {
     throw new Error(`incomplete: ${count} of ${total} open items listed; nothing written, rerun the snapshot`);
   }
 }
@@ -169,7 +178,8 @@ async function snapshot(repo, prs) {
   for (const item of items) {
     records.push(toRecord(item, await fetchComments(repo, type, item.number)));
   }
-  const dir = join(await resolveOmcStateRoot(process.cwd()), 'plan-clusters', localDate(new Date()));
+  const [owner, name] = repo.split('/');
+  const dir = join(await resolveOmcStateRoot(process.cwd()), 'plan-clusters', owner, name, localDate(new Date()));
   const file = join(dir, prs ? 'prs.json' : 'issues.json');
   const payload = { repo, capturedAt: new Date().toISOString(), totalCount: total, items: records };
   mkdirSync(dir, { recursive: true });

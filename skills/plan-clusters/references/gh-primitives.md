@@ -45,7 +45,7 @@ gh issue list -R OWNER/NAME --state open --json number,title,labels --limit 1000
 Write the body to a local file first, then create:
 
 ```bash
-gh issue create -R OWNER/NAME --title "[plan-XX] DEFECT, SCOPE" --body-file .omc/plan-clusters/DATE/master-plan-XX.md --label plan
+gh issue create -R OWNER/NAME --title "[plan-XX] DEFECT, SCOPE" --body-file .omc/plan-clusters/OWNER/NAME/DATE/master-plan-XX.md --label plan
 ```
 
 Check the new issue exists before any child refers to it.
