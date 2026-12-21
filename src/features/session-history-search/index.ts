@@ -541,6 +541,7 @@ async function collectMatchesFromFile(
     contextChars: number;
     sinceEpoch?: number;
     sessionId?: string;
+    allowedSessionIds?: ReadonlySet<string>;
     projectFilter?: string;
     projectRoots?: string[];
     workspace?: WorkspaceScope;
@@ -555,6 +556,7 @@ async function collectMatchesFromFile(
       if (!entry) return;
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) return;
       if (options.sessionId && entry.sessionId !== options.sessionId) return;
+      if (options.allowedSessionIds && !options.allowedSessionIds.has(entry.sessionId)) return;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) return;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) return;
       const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : target.mtimeMs;
@@ -604,6 +606,7 @@ async function collectMatchesFromFile(
       if (!entry) continue;
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) continue;
       if (options.sessionId && entry.sessionId !== options.sessionId) continue;
+      if (options.allowedSessionIds && !options.allowedSessionIds.has(entry.sessionId)) continue;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) continue;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) continue;
 
@@ -700,6 +703,7 @@ export async function searchSessionHistory(
         contextChars,
         sinceEpoch,
         sessionId: rawOptions.sessionId,
+        allowedSessionIds: rawOptions.allowedSessionIds,
         projectFilter,
         projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
         workspace,

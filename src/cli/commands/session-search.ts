@@ -3,10 +3,13 @@ import {
   searchSessionHistory,
   type SessionHistorySearchReport,
 } from '../../features/session-history-search/index.js';
+import { listPullRequestBindings, requireSessionPrSwitch } from '../../features/session-pr/store.js';
 
 export interface SessionSearchCommandOptions {
   limit?: number;
   session?: string;
+  /** Only sessions bound to this pull request number (requires OMC_SESSION_PR=1). */
+  pr?: number;
   since?: string;
   project?: string;
   workspaceOnly?: boolean;
@@ -65,10 +68,19 @@ export async function sessionSearchCommand(
   options: SessionSearchCommandOptions,
   logger: LoggerLike = console,
 ): Promise<SessionHistorySearchReport> {
+  let allowedSessionIds: ReadonlySet<string> | undefined;
+  if (options.pr !== undefined) {
+    requireSessionPrSwitch();
+    allowedSessionIds = new Set(listPullRequestBindings({
+      directory: options.workingDirectory ?? process.cwd(),
+      prNumber: options.pr,
+    }).map((entry) => entry.sessionId));
+  }
   const report = await searchSessionHistory({
     query,
     limit: options.limit,
     sessionId: options.session,
+    allowedSessionIds,
     since: options.since,
     project: options.project,
     workspaceOnly: options.workspaceOnly,

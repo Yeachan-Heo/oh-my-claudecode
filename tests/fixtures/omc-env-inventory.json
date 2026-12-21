@@ -1294,6 +1294,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_PR",
+      "class": "internal"
+    },
+    {
       "name": "OMC_SESSION_RESOURCES",
       "class": "public"
     },
