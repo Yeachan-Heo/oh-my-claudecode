@@ -26,10 +26,14 @@ export interface PhaseableTask {
  * 3. All pending, no completed, no failed → 'planning'
  * 4. Mixed completed + pending (no in_progress) → 'executing' (some done, others queued)
  * 5. Tasks with metadata.permanentlyFailed === true are counted as FAILED (not completed)
- * 6. Any explicitly failed task AND retries remaining → 'fixing' (permanentlyFailed tasks have no retries left)
- * 7. Nothing pending or in progress, retries exhausted, some failed (including permanentlyFailed) → 'failed'
+ * 6. Any failed (including permanentlyFailed) AND retries remaining → 'fixing'
+ * 7. All tasks failed (including permanentlyFailed) AND retries exhausted → 'failed'
  * 8. All completed AND zero permanentlyFailed → 'completed'
  * 9. Fallback → 'executing'
+ *
+ * With OMC_TEAM_PHASE_STRICT_FAILURES=1, rules 6 and 7 use the strict failure
+ * rules: a permanentlyFailed task never has retries left, and rule 7 applies
+ * whenever nothing is pending or in progress and no failed task has retries left.
  */
 export function inferPhase(tasks: PhaseableTask[]): TeamPhase {
   if (tasks.length === 0) return 'initializing';
@@ -66,18 +70,22 @@ export function inferPhase(tasks: PhaseableTask[]): TeamPhase {
 
   // Rules 6 & 7: Handle failures
   if (allFailed.length > 0) {
-    // Check if any explicitly failed task has retries remaining.
-    // permanentlyFailed tasks never have retries left.
-    const hasRetriesRemaining = explicitlyFailed.some(t => {
+    const strict = process.env.OMC_TEAM_PHASE_STRICT_FAILURES === '1';
+    // Strict: permanentlyFailed tasks never have retries left.
+    const retryCandidates = strict ? explicitlyFailed : allFailed;
+    // Check if any candidate task has retries remaining
+    const hasRetriesRemaining = retryCandidates.some(t => {
       const retryCount = t.metadata?.retryCount ?? 0;
       const maxRetries = t.metadata?.maxRetries ?? 3;
       return retryCount < maxRetries;
     });
 
-    // Rule 7: Nothing pending or in progress and no retries remain
-    if (pending.length === 0 && inProgress.length === 0 && !hasRetriesRemaining) {
-      return 'failed';
-    }
+    // Rule 7: All tasks are failed and no retries remain
+    const exhausted = strict
+      ? pending.length === 0 && inProgress.length === 0 && !hasRetriesRemaining
+      : (allFailed.length === tasks.length && !hasRetriesRemaining) ||
+        (pending.length === 0 && inProgress.length === 0 && genuinelyCompleted.length === 0 && !hasRetriesRemaining);
+    if (exhausted) return 'failed';
 
     // Rule 6: Some failed but retries available
     if (hasRetriesRemaining) return 'fixing';

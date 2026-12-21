@@ -914,6 +914,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_PHASE_STRICT_FAILURES",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
       "class": "internal"
     },
