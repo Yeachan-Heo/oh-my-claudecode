@@ -29,6 +29,8 @@ function interruptSpeech(stateRoot) {
   const pidPath = join(stateRoot, VOICE_SPEAKER_PID_FILE);
   if (!existsSync(pidPath)) return;
   const [pidText = '', identity = '', textPath = ''] = readFileSync(pidPath, 'utf8').split('\n');
+  // `pending` marks a runner whose identity tts.ts has not verified yet: its record stays, so no second speech starts over it.
+  if (identity.trim() === 'pending') return;
   rmSync(pidPath, { force: true });
   const pid = Number.parseInt(pidText, 10);
   const startIdentity = identity.trim();
