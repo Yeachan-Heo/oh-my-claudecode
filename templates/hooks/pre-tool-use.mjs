@@ -13,6 +13,7 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { homedir, tmpdir } from 'os';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 
@@ -24,6 +25,15 @@ const __dirname = dirname(__filename);
 // Dynamic import for the shared stdin module
 const { readStdin } = await import(pathToFileURL(path.join(__dirname, 'lib', 'stdin.mjs')).href);
 const { resolveOmcStateRoot } = await import(pathToFileURL(path.join(__dirname, 'lib', 'state-root.mjs')).href);
+let sessionGuardLib = null;
+let sessionGuardUnavailable = false;
+if (process.env.OMC_SESSION_GUARD === '1') {
+  try {
+    sessionGuardLib = await import(pathToFileURL(path.join(__dirname, 'lib', 'session-guard.mjs')).href);
+  } catch {
+    sessionGuardUnavailable = true;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Skill Active State (issue #1033)
@@ -1700,6 +1710,11 @@ function emitPreToolUseOutput(output, input, space = 0) {
 }
 
 async function main() {
+  // Renew this session's cache-occupancy record while its owner runs, so a foreign reader does not expire an occupied root after 30 days.
+  try {
+    if (process.env.CLAUDE_PLUGIN_ROOT) renewCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, getClaudeConfigDir());
+  } catch { /* occupancy renewal is best-effort */ }
+
   const input = await readStdin();
 
   let data;
@@ -1714,6 +1729,37 @@ async function main() {
   const toolName = data.tool_name || data.toolName || '';
   const worker = teamWorkerIdentity();
   const directory = data.cwd || data.directory || data.tool_input?.cwd || data.toolInput?.cwd || data.tool_input?.directory || data.toolInput?.directory || process.cwd();
+  const sessionId = data.session_id || data.sessionId || data.sessionid || '';
+  if (sessionGuardUnavailable) {
+    emitPreToolUseOutput({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'ask',
+        permissionDecisionReason: '[GUARD] Session guard helpers are missing (hooks/lib/session-guard.mjs). Reinstall oh-my-claudecode or unset OMC_SESSION_GUARD; the guard cannot decide this call until then.',
+      },
+    }, data);
+    return;
+  }
+  const sessionGuard = sessionGuardLib && sessionId
+    ? await sessionGuardLib.readGuardState(sessionGuardLib.guardOmcRoot(), sessionId)
+    : null;
+
+  if (sessionGuard?.freeze) {
+    const frozen = sessionGuardLib.freezeVerdict(toolName, data.tool_input || data.toolInput || {}, directory, sessionGuard);
+    if (frozen) {
+      const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: reason,
+        },
+      }, data);
+      return;
+    }
+  }
 
   if (worker) {
     if (toolName === 'Task' || toolName === 'task') {
@@ -1750,6 +1796,20 @@ async function main() {
         return;
       }
     }
+    if (sessionGuard?.careful) {
+      const label = sessionGuardLib.carefulLabel(command);
+      if (label) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'ask',
+            permissionDecisionReason: `[GUARD] ${label}: confirm to run it, or lift the careful mode with the guard skill.`,
+          },
+        }, data);
+        return;
+      }
+    }
     const warning = checkBashCommand(command, directory);
     if (warning) {
       emitPreToolUseOutput({
@@ -1780,7 +1840,6 @@ async function main() {
   // Writes skill-active-state.json so the persistent-mode Stop hook can
   // prevent premature session termination while a skill is executing.
   if (toolName === 'Skill' || toolName === 'skill') {
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const toolInput = data.tool_input || data.toolInput || {};
     const skillName = getInvokedSkillName(toolInput);
     if (skillName) {

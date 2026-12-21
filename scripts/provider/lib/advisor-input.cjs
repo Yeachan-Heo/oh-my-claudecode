@@ -20,10 +20,11 @@
 // (OMC_PROVIDER_ADVISOR_MODEL: opus|sonnet|fable) lives in the advisor script and the profile module; no second
 // definition here.
 const { createHash } = require('node:crypto');
-const { readFileSync, realpathSync, statSync } = require('node:fs');
+const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
-const { isAbsolute, join, relative } = require('node:path');
+const { join, posix: posixPath, relative, win32: win32Path } = require('node:path');
 const { guardConfig } = require('../provider-bash-guard.cjs');
+const { pathWithin } = require('./pathform.cjs');
 const { ADVISOR_STATUSES } = require('./vocab.cjs');
 
 // Optional control token (the token parameter of buildInput): appended to the input as the line `INPUT TOKEN: <token>`
@@ -48,37 +49,52 @@ function caps(env) {
 // The credential patterns of the Bash guard for file paths (the same function the guard uses; built from the running
 // session configuration in the environment).
 const credentialPatterns = (env = process.env) => guardConfig(env).fileCredentials;
-// The same pattern without case: Windows and macOS file systems open `.GIT` as `.git`, so a caller's spelling counts.
+// Same pattern without case: Windows and macOS file systems open `.CLAUDE.JSON` as `.claude.json`.
 const caseless = (re) => (re.flags.includes('i') ? re : new RegExp(re.source, `${re.flags}i`));
+// On Windows the native realpath expands 8.3 short-name aliases (ENVPRO~1.LOC) to the long on-disk name; the JS realpath
+// resolves symlinks but keeps the short spelling, so sensitive-name checks would miss the long name.
+const realpathFor = (platform) => (platform === 'win32' && typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync);
 // Components refused under the worktree (like the file guard); key files: .env and variants (.env, .env.name),
 // certificates and PEM keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name). Both compare without case on every platform.
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
-const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/i;
+const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
 // Windows drops trailing dots and spaces from a name (`.git.` and `.env ` are `.git` and `.env`), so they are dropped before
-// the comparison. The 8.3 short names (GIT~1) are not covered.
+// the comparison; the 8.3 short names (GIT~1) are expanded by the native realpath of win32, not here.
 const trimTrailing = (name) => name.replace(/[. ]+$/, '');
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
 
 // Verification of the path of a named file: the credential pattern on the raw path, then realpath (symlinks resolved),
-// which must lie under realpath(the base directory); the components .git/.claude/.omc under the base are refused.
+// which must lie under realpath(the base directory); the credential pattern again on the resolved path (a symlink target
+// or an 8.3 alias can spell a protected name the raw form hid); the components .git/.claude/.omc under the base and the
+// key names are refused without case (and without trailing dots or spaces on win32).
 // Fail-closed: a path that cannot be resolved, is inaccessible or is outside the base is a refusal. Returns { real } or
 // { refusal: reason }.
-// The path API is the platform one (node:path); pathApi is injectable so a win32 path can be tested on any host.
-// Containment is decided by relative(): a result that climbs out (`..`) or is absolute (another drive) is outside.
-// Components are split on both separators, so a Windows path (`C:\\proj\\.git\\config`) is checked like a POSIX one.
-function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env, pathApi = { isAbsolute, join, relative } } = {}) {
-  if (credentialPatterns(env).some((re) => caseless(re).test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+function verifyPath(raw, base, { realpathFn, env = process.env, platform = process.platform } = {}) {
+  const pathApi = platform === 'win32' ? win32Path : posixPath;
+  const resolveReal = realpathFn || realpathFor(platform);
+  const credentials = credentialPatterns(env);
+  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
   const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
   let real;
-  try { real = realpathFn(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
+  try { real = resolveReal(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
   let baseReal;
-  try { baseReal = realpathFn(base); } catch { return { refusal: 'base directory inaccessible' }; }
+  try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
+  // Containment is separator-aware the way the platform names paths (native Windows realpath returns backslashes and
+  // the actual on-disk casing, so compare it case-sensitively: case-sensitive NTFS directories can hold distinct siblings).
+  if (!pathWithin(real, baseReal, platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
+  // The resolved path can spell a credential name that the raw form hid (a Windows 8.3 alias, a symlink target).
+  if (credentials.some((re) => caseless(re).test(real))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
   const rel = pathApi.relative(baseReal, real);
-  const parts = rel.split(/[\\/]/);
-  if (pathApi.isAbsolute(rel) || parts[0] === '..') return { refusal: `outside the worktree (${base})` };
-  if (parts.some((x) => FORBIDDEN_COMPONENTS.has(trimTrailing(x).toLowerCase()))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(trimTrailing(parts[parts.length - 1]))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
+  // The names compare without case on every platform: Windows and macOS file systems open `.GIT` as `.git`, and realpath
+  // keeps the requested casing. Windows also drops trailing dots and spaces (`.git.` is `.git`, `.env ` is `.env`) and
+  // opens `.env::$DATA` and `.env:name` as `.env` while realpath keeps the stream suffix, so a Windows name cuts both.
+  const foldName = (name) => {
+    const lower = name.toLowerCase();
+    return platform === 'win32' ? trimTrailing(lower).replace(/:.*/s, '') : lower;
+  };
+  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(foldName(x)))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
+  if (KEY_NAME_PATTERN.test(foldName(pathApi.basename(rel)))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
   return { real };
 }
 
@@ -247,7 +263,7 @@ function buildInput({ env, question, planSection, context, token }) {
   // Base of the paths: the worktree of the team worker (OMC_TEAM_WORKTREE_PATH) or OMC_PROVIDER_FILE_ROOT, like the base of the file guard.
   const base = env.OMC_TEAM_WORKTREE_PATH || env.OMC_PROVIDER_FILE_ROOT || '';
   let baseReal = null;
-  try { baseReal = base ? realpathSync(base) : null; } catch { baseReal = null; }
+  try { baseReal = base ? realpathFor(process.platform)(base) : null; } catch { baseReal = null; }
   // Named files (the FILES field): paths separated by a space or a comma; verified before any read (fail-closed).
   const names = String(fields.FILES ?? '').split(/[,\s]+/).filter(Boolean);
   const named = [];
@@ -383,7 +399,15 @@ function buildInput({ env, question, planSection, context, token }) {
   let untrackedBytes = 0;
   let untrackedCount = 0;
   for (const name of untracked) {
-    const real = join(base, name);
+    // The same verification as the named files (credential pattern, realpath under the worktree, .git/.claude/.omc, key names);
+    // a symbolic link in the worktree is not embedded, its target is never read.
+    const w = verifyPath(name, base, { env });
+    if (w.refusal) { skippedUntracked.push(`${name} (${w.refusal})`); continue; }
+    let entry = null;
+    try { entry = lstatSync(join(base, name), { throwIfNoEntry: false }); } catch { entry = null; }
+    if (!entry) { skippedUntracked.push(`${name} (inaccessible at read time)`); continue; }
+    if (entry.isSymbolicLink()) { skippedUntracked.push(`${name} (symbolic link)`); continue; }
+    const real = w.real;
     let st = null;
     try { st = statSync(real); } catch { st = null; }
     if (!st || !st.isFile()) { skippedUntracked.push(`${name} (inaccessible at read time)`); continue; }
