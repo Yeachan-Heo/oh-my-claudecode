@@ -3,10 +3,9 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = join(import.meta.dirname, '..', '..');
-const SKILLS_DIR = join(ROOT, 'skills');
 
-// Manual-only skills (`disable-model-invocation: true`). Each entry sets the
-// byte limit for its SKILL.md. Entries are sorted by name.
+// Manually invoked skills (`disable-model-invocation: true`), one per line,
+// sorted by name. `maxBytes` caps the SKILL.md size.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'actions-audit', maxBytes: 7000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
@@ -25,53 +24,48 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'screenpipe', maxBytes: 4096 },
 ];
 
-// Returns one message per violated rule; an empty list means the skill passes.
-export function manualSkillViolations(skillDir: string, text: string, maxBytes: number): string[] {
-  const violations: string[] = [];
-  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? '';
-  if (!/^disable-model-invocation:\s*true\s*$/m.test(frontmatter)) {
-    violations.push('frontmatter lacks disable-model-invocation: true');
-  }
-  for (const [, link] of text.matchAll(/\b((?:references|scripts)\/[\w./-]+)/g)) {
-    const target = link.replace(/\.+$/, '');
-    if (!existsSync(join(skillDir, target))) {
-      violations.push(`missing link target: ${target}`);
-    }
-  }
-  const bytes = Buffer.byteLength(text, 'utf8');
-  if (bytes >= maxBytes) {
-    violations.push(`SKILL.md is ${bytes} bytes; limit is below ${maxBytes}`);
-  }
-  return violations;
+const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const RELATIVE_LINK = /(?:^|[\s(`'"])((?:references|scripts)\/[\w./-]+)/g;
+
+function linksIn(text: string): string[] {
+  return [...text.matchAll(RELATIVE_LINK)].map((match) => (match[1] ?? '').replace(/\.+$/, ''));
 }
 
 describe('manual skill contract', () => {
+  it('lists skills sorted by name', () => {
+    const names = MANUAL_SKILLS.map((skill) => skill.name);
+    expect(names).toEqual([...names].sort());
+  });
+
   for (const { name, maxBytes } of MANUAL_SKILLS) {
-    it(`${name} is manual-only, has resolving links, and stays under ${maxBytes} bytes`, () => {
-      const skillDir = join(SKILLS_DIR, name);
-      const text = readFileSync(join(skillDir, 'SKILL.md'), 'utf8');
-      expect(manualSkillViolations(skillDir, text, maxBytes)).toEqual([]);
+    const skillDir = join(ROOT, 'skills', name);
+    const skillPath = join(skillDir, 'SKILL.md');
+    const text = readFileSync(skillPath, 'utf8');
+
+    it(`${name}: declares disable-model-invocation: true`, () => {
+      const frontmatter = text.match(FRONTMATTER)?.[1] ?? '';
+      expect(frontmatter).toMatch(/^disable-model-invocation: true$/m);
+    });
+
+    it(`${name}: every relative references/ and scripts/ link exists`, () => {
+      const missing = linksIn(text).filter((link) => !existsSync(join(skillDir, link)));
+      expect(missing).toEqual([]);
+    });
+
+    it(`${name}: SKILL.md stays below ${maxBytes} bytes`, () => {
+      expect(Buffer.byteLength(text, 'utf8')).toBeLessThan(maxBytes);
     });
   }
-
-  it('reports a manual skill whose frontmatter drops disable-model-invocation', () => {
-    const skillDir = join(SKILLS_DIR, 'one-three-one');
-    const text = readFileSync(join(skillDir, 'SKILL.md'), 'utf8').replace(
-      /^disable-model-invocation: true\r?\n/m,
-      '',
-    );
-    expect(manualSkillViolations(skillDir, text, 3000)).toContain(
-      'frontmatter lacks disable-model-invocation: true',
-    );
-  });
 });
 
 describe('actions-audit --report-only and decision log', () => {
   const text = readFileSync(join(ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
 
-  it('writes the decision log under the OMC state root, only when .omc/ is ignored', () => {
+  it('writes the decision log under the OMC state root, only when the decision file is ignored', () => {
     expect(text).toContain('.omc/state/actions-audit/decisions.md');
-    expect(text).toContain('git check-ignore -q .omc/');
+    expect(text).toContain('git check-ignore -q .omc/state/actions-audit/decisions.md');
+    expect(text).toContain('git add -p <file>');
+    expect(text).not.toContain('git add <file>`');
     expect(text).not.toContain('.omc/actions-audit/decisions.md');
   });
 
@@ -83,5 +77,10 @@ describe('actions-audit --report-only and decision log', () => {
   it('rejects under --report-only when an item fails, and names no claude -p consumer', () => {
     expect(text).toContain('when `--report-only` is set and any item fails');
     expect(text).not.toContain('claude -p');
+  });
+
+  it('leaves version-controlled project skills under .omc/skills/ staged', () => {
+    expect(text).toContain('except the version-controlled `.omc/skills/`');
+    expect(text).toContain('A version-controlled generated companion that the build verifies stays staged');
   });
 });

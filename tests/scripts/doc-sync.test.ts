@@ -2,7 +2,7 @@
 // the pr-section command splices one section between markers in a PR body. Each case builds a throwaway repository and
 // runs the script in a child process, so no network and no GitHub CLI are needed.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,6 +73,20 @@ function makeRepo(): string {
   return cwd;
 }
 
+function makeVersionFileRepo(before: string, after: string): string {
+  const cwd = tempDir();
+  git(cwd, ['init', '-q', '-b', 'main']);
+  write(cwd, 'README.md', '# Demo\n\nCurrent version v1.2.3.\n');
+  write(cwd, 'VERSION', before);
+  git(cwd, ['add', '-A']);
+  git(cwd, ['commit', '-q', '-m', 'base']);
+  git(cwd, ['checkout', '-q', '-b', 'feature']);
+  write(cwd, 'VERSION', after);
+  git(cwd, ['add', '-A']);
+  git(cwd, ['commit', '-q', '-m', 'bump']);
+  return cwd;
+}
+
 function run(cwd: string, args: string[]) {
   const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd, encoding: 'utf8' });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
@@ -94,6 +108,208 @@ describe('doc-sync scan', () => {
     expect(readme!.risky_sections).toContain('Security');
     expect(readme!.dirty).toBe(false);
     expect(result.capped).toBe(false);
+  });
+
+  it('recognizes Setext risky headings alongside stale path and version findings', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(
+      cwd,
+      'README.md',
+      [
+        '# Demo',
+        '',
+        'Current version v1.2.3.',
+        '',
+        'Security',
+        '--------',
+        '',
+        'Report issues in `src/old.ts` privately.',
+        '',
+        'Rationale',
+        '=========',
+        '',
+      ].join('\n'),
+    );
+    write(cwd, 'package.json', `${JSON.stringify({ name: 'demo', version: '1.2.3' }, null, 2)}\n`);
+    write(cwd, 'src/old.ts', 'export const value = 1;\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    git(cwd, ['mv', 'src/old.ts', 'src/new.ts']);
+    write(cwd, 'package.json', `${JSON.stringify({ name: 'demo', version: '1.2.4' }, null, 2)}\n`);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'ship']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toEqual(expect.arrayContaining(['Security', 'Rationale']));
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+    expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+  });
+
+  it('collects a multiline Setext heading paragraph before checking risk', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      '# Demo\n\nSecurity\nand privacy\n----------------\n\nEntry point: `src/old.ts`.\n',
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'multiline setext']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security and privacy');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('matches Markdown link targets containing balanced parentheses', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n');
+    write(cwd, 'src/app/(auth)/old.ts', 'export const value = 1;\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    git(cwd, ['mv', 'src/app/(auth)/old.ts', 'src/app/(auth)/new.ts']);
+    write(cwd, 'README.md', '# Demo\n\nSee [Source](./src/app/(auth)/old.ts).\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'rename and link']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({
+      kind: 'path',
+      old: 'src/app/(auth)/old.ts',
+      new: 'src/app/(auth)/new.ts',
+    });
+  });
+
+  it('unescapes Markdown backslashes in link destinations before matching renamed paths', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n');
+    write(cwd, 'src/app/(auth)/old.ts', 'export const value = 1;\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    git(cwd, ['mv', 'src/app/(auth)/old.ts', 'src/app/(auth)/new.ts']);
+    write(cwd, 'README.md', '# Demo\n\nSee [Auth](./src/app/\\(auth\\)/old.ts).\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'rename and escaped link']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({
+      kind: 'path',
+      old: 'src/app/(auth)/old.ts',
+      new: 'src/app/(auth)/new.ts',
+    });
+  });
+
+  it('recognizes risky ATX headings indented by up to three spaces', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\n  ## Security\n\nEntry point: `src/old.ts`.\n');
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'indented security heading']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it.each(['- ## Security', '* ## Security', '1. ## Security'])('recognizes risky ATX headings nested in list items (%s)', (heading) => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', `# Demo\n\n${heading}\n\nEntry point: \`src/old.ts\`.\n`);
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'list-item security heading']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('recognizes a fenced example that begins on a list-item line', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      ['# Demo', '', '- ```ts', '  const example = 1;', '  ```', '', '## Security', '', 'See `src/old.ts`.', ''].join('\n'),
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'list-item fence']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('honors ordered-list indentation when closing a fenced example', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      ['# Demo', '', '10. ```ts', '    const example = 1;', '    ```', '', '## Security', '', 'See `src/old.ts`.', ''].join('\n'),
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'ordered-list fence']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('recognizes risky headings on ordered-list continuation lines', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      ['# Demo', '', '10. Background', '', '    ## Security', '', '    See `src/old.ts`.', ''].join('\n'),
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'ordered-list continuation heading']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('recognizes a risky heading immediately after an ordered-list item line', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      ['# Demo', '', '10. Background', '    ## Security', '', '    See `src/old.ts`.', ''].join('\n'),
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'ordered-list immediate heading']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('recognizes a Setext heading indented inside an ordered-list continuation', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      ['# Demo', '', '10. Background', '', '    Security', '    --------', '', '    See `src/old.ts`.', ''].join('\n'),
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'ordered-list setext heading']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('recognizes risky ATX headings inside blockquotes', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\n> ## Security\n>\n> Entry point: `src/old.ts`.\n');
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'quoted security heading']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
   it('marks a README with an unstaged edit as dirty', () => {
@@ -140,6 +356,253 @@ describe('doc-sync scan', () => {
     expect(scan(cwd).docs.map((d) => d.path)).not.toContain('NOTES.md');
   });
 
+  it.each([
+    {
+      file: 'pyproject.toml',
+      before: '[project]\n  version = \'1.2.3\'\n',
+      after: '[project]\n  version = \'1.2.4\'\n',
+    },
+    {
+      file: 'Cargo.toml',
+      before: '[package]\nname = "demo"\n\tversion = \'1.2.3\'\n',
+      after: '[package]\nname = "demo"\n\tversion = \'1.2.4\'\n',
+    },
+  ])('reads an indented or single-quoted TOML version from $file', ({ file, before, after }) => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n\nCurrent version v1.2.3.\n');
+    write(cwd, file, before);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    write(cwd, file, after);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'bump']);
+
+    const result = scan(cwd);
+    const readme = result.docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+  });
+
+  it('reads the Cargo package version even when a dependency table declares a version first', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n\nCurrent version v1.2.3.\n');
+    write(
+      cwd,
+      'Cargo.toml',
+      '[dependencies.serde]\nversion = "1.0"\n\n[package]\nname = "demo"\nversion = "1.2.3"\n',
+    );
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    write(
+      cwd,
+      'Cargo.toml',
+      '[dependencies.serde]\nversion = "1.0"\n\n[package]\nname = "demo"\nversion = "1.2.4"\n',
+    );
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'bump']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+  });
+
+  it('reports a deleted source file as a stale path with null replacement', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n\nEntry point: `src/deleted.ts`.\n');
+    write(cwd, 'src/deleted.ts', 'export const value = 1;\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    unlinkSync(join(cwd, 'src/deleted.ts'));
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'delete source']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.dirty).toBe(false);
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/deleted.ts', new: null });
+  });
+
+  it('resolves relative Markdown links from each document before matching renamed paths', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\nSee [source](./src/old.ts).\n');
+    write(cwd, 'docs/usage.md', '# Usage\n\nSee [source](../src/old.ts).\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'relative links']);
+
+    const result = scan(cwd);
+    const readme = result.docs.find((d) => d.path === 'README.md');
+    const usage = result.docs.find((d) => d.path === 'docs/usage.md');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+    expect(usage?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('resolves reference-style link definitions from each document before matching renamed paths', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\nSee [source][impl].\n\n[impl]: ./src/old.ts\n');
+    write(cwd, 'docs/usage.md', '# Usage\n\nSee [source][impl].\n\n[impl]: ../src/old.ts\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'reference links']);
+
+    const result = scan(cwd);
+    const readme = result.docs.find((d) => d.path === 'README.md');
+    const usage = result.docs.find((d) => d.path === 'docs/usage.md');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+    expect(usage?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('ignores parentheses inside a quoted link title when extracting the destination', () => {
+    for (const title of ['"parse("', "'parse('"] ) {
+      const cwd = makeRepo();
+      write(cwd, 'README.md', `# Demo\n\nSee [source](./src/old.ts ${title}).\n`);
+      git(cwd, ['add', '-A']);
+      git(cwd, ['commit', '-q', '-m', 'quoted link title']);
+
+      const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+      expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+    }
+  });
+
+  it('ends a fenced code block inside a blockquote when the blockquote ends', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\n> ```\n> example\n\n## Security\n\nSee `src/old.ts`.\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'quoted fence']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it.each([
+    '> [auth]: ./src/old.ts',
+    '> [auth]:\n>   ./src/old.ts',
+  ])('resolves a blockquoted reference-style link definition (%s)', (definition) => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', `# Demo\n\n> See [source][auth].\n>\n${definition}\n`);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'blockquoted reference link']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it.each(['`src/old.ts:1`', '`src/old.ts:10-20`'])('detects a line-qualified stale path mention %s', (mention) => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', `# Demo\n\nSee ${mention}.\n`);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'line-qualified reference']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.dirty).toBe(false);
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('resolves reference-style link destinations placed on the following line', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\nSee [source][impl].\n\n[impl]:\n  ./src/old.ts\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'multiline reference link']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('skips symlinked Markdown documents instead of treating a dirty target as clean', () => {
+    const cwd = makeRepo();
+    unlinkSync(join(cwd, 'README.md'));
+    write(cwd, 'docs/guide.md', '# Guide\n\nSee `src/old.ts`.\n');
+    symlinkSync('docs/guide.md', join(cwd, 'README.md'));
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'symlink readme']);
+    appendFileSync(join(cwd, 'docs', 'guide.md'), '\nunstaged edit\n');
+
+    const result = scan(cwd);
+    expect(result.docs.map((d) => d.path)).not.toContain('README.md');
+    const guide = result.docs.find((d) => d.path === 'docs/guide.md');
+    expect(guide?.dirty).toBe(true);
+    expect(guide?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('tracks the opening fence delimiter so inner tilde lines do not hide later risky headings', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      [
+        '# Demo',
+        '',
+        '```markdown',
+        '~~~',
+        '## Why',
+        '```',
+        '',
+        '## Security',
+        '',
+        'Entry point: `src/old.ts`.',
+        '',
+      ].join('\n'),
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'fenced example']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.risky_sections).not.toContain('Why');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it.each([
+    {
+      name: 'Cargo workspace.package fallback',
+      file: 'Cargo.toml',
+      before: '[workspace.package]\nversion = "1.2.3"\n',
+      after: '[workspace.package]\nversion = "1.2.4"\n',
+    },
+    {
+      name: 'Poetry tool.poetry fallback',
+      file: 'pyproject.toml',
+      before: '[tool.poetry]\nversion = "1.2.3"\n',
+      after: '[tool.poetry]\nversion = "1.2.4"\n',
+    },
+    {
+      name: 'Cargo package over workspace.package',
+      file: 'Cargo.toml',
+      before: '[workspace.package]\nversion = "9.9.9"\n\n[package]\nname = "demo"\nversion = "1.2.3"\n',
+      after: '[workspace.package]\nversion = "9.9.9"\n\n[package]\nname = "demo"\nversion = "1.2.4"\n',
+    },
+    {
+      name: 'Poetry project over tool.poetry',
+      file: 'pyproject.toml',
+      before: '[tool.poetry]\nversion = "9.9.9"\n\n[project]\nname = "demo"\nversion = "1.2.3"\n',
+      after: '[tool.poetry]\nversion = "9.9.9"\n\n[project]\nname = "demo"\nversion = "1.2.4"\n',
+    },
+  ])('reads the version from $name and honors precedence', ({ file, before, after }) => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n\nCurrent version v1.2.3.\n');
+    write(cwd, file, before);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    write(cwd, file, after);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'bump']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+  });
+
+  it('reads a VERSION-file bump and treats a blank VERSION file as having no version finding', () => {
+    const bumped = scan(makeVersionFileRepo('1.2.3\n', '1.2.4\n')).docs.find((d) => d.path === 'README.md');
+    expect(bumped?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+
+    const blank = scan(makeVersionFileRepo('1.2.3\n', '\n')).docs.find((d) => d.path === 'README.md');
+    expect(blank?.stale.filter((finding) => finding.kind === 'version')).toEqual([]);
+  });
+
   it('adds a warning when the diff against the base is empty, because the base is HEAD', () => {
     const cwd = makeRepo();
     git(cwd, ['checkout', '-q', 'main']);
@@ -153,6 +616,35 @@ describe('doc-sync scan', () => {
   it('adds no warning when the diff against the base is not empty', () => {
     const result = scan(makeRepo()) as ScanResult & { warning?: string };
     expect(result.warning).toBeUndefined();
+  });
+
+  it('uses an explicit --base override and rejects an unresolved base without scan output', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n\nCurrent version v1.0.0.\n');
+    write(cwd, 'package.json', `${JSON.stringify({ name: 'demo', version: '1.0.0' }, null, 2)}\n`);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'old base']);
+    const oldBase = git(cwd, ['rev-parse', 'HEAD']).trim();
+    write(cwd, 'package.json', `${JSON.stringify({ name: 'demo', version: '1.2.0' }, null, 2)}\n`);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'bump']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+
+    const inferred = scan(cwd) as ScanResult & { warning?: string };
+    expect(inferred.diff_stat).toBe('');
+    expect(inferred.warning).toContain('--base');
+
+    const overridden = scan(cwd, ['--base', oldBase]);
+    expect(overridden.base).toBe(oldBase);
+    expect(overridden.warning).toBeUndefined();
+    const readme = overridden.docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.0.0', new: '1.2.0' });
+
+    const invalid = run(cwd, ['scan', '--base', 'no-such-ref']);
+    expect(invalid.status).toBe(1);
+    expect(invalid.stderr).toContain('base ref does not resolve to a commit');
+    expect(invalid.stdout).toBe('');
   });
 
   it('exits 1 on an unknown option', () => {

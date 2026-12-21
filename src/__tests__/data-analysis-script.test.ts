@@ -16,8 +16,10 @@ const FAKE_DUCKDB = `import os
 class _Cursor:
     description = (("n", None, None, None, None, None, None),)
 
-    def __init__(self, rows):
+    def __init__(self, rows, description=None):
         self._rows = rows
+        if description is not None:
+            self.description = description
 
     def fetchmany(self, size):
         return self._rows[:size]
@@ -27,10 +29,20 @@ class _Connection:
     def execute(self, sql):
         with open(os.environ["QUERY_LOG"], "a", encoding="utf-8") as fh:
             fh.write(sql + "\\n")
+        if "FAIL_QUERY" in sql:
+            raise RuntimeError("boom")
+        if "NULL_QUERY" in sql:
+            description = (("a", None, None, None, None, None, None), ("b", None, None, None, None, None, None))
+            return _Cursor([(None, "x"), ("y", None)], description)
+        if "EMPTY_QUERY" in sql:
+            return _Cursor([])
         return _Cursor([(1,), (2,)])
 
     def close(self):
-        pass
+        close_log = os.environ.get("CLOSE_LOG")
+        if close_log:
+            with open(close_log, "a", encoding="utf-8") as fh:
+                fh.write("closed\\n")
 
 
 def connect(*args, **kwargs):
@@ -76,14 +88,16 @@ function dataFile(name: string): string {
 function runQuery(args: string[], pythonPath = fakeDir) {
   logCount += 1;
   const log = join(root, `log-${logCount}.txt`);
+  const closeLog = join(root, `close-${logCount}.txt`);
   const result = spawnSync('python3', [SCRIPT, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, PYTHONPATH: pythonPath, QUERY_LOG: log },
+    env: { ...process.env, PYTHONPATH: pythonPath, QUERY_LOG: log, CLOSE_LOG: closeLog },
   });
   const queries = existsSync(log)
     ? readFileSync(log, 'utf8').trim().split('\n')
     : [];
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr, queries };
+  const closed = existsSync(closeLog) ? readFileSync(closeLog, 'utf8').trim() : '';
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, queries, closed };
 }
 
 function lastLine(text: string): string {
@@ -151,6 +165,34 @@ describe('data-analysis quick_query.py', () => {
     expect(result.stderr).toContain('duckdb not installed');
   });
 
+  itPython('renders NULL result cells as empty instead of the word None', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT NULL_QUERY FROM t']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('None');
+    expect(result.stdout).toMatch(/^\s+\| x\s*$/m);
+    expect(result.stdout).toMatch(/^y \|\s*$/m);
+    expect(lastLine(result.stdout)).toMatch(/^rows=2 elapsed_ms=\d+$/);
+  });
+
+  itPython('renders an empty result set with a header and rows=0 summary', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT EMPTY_QUERY FROM t']);
+    expect(result.status, result.stderr).toBe(0);
+    const lines = result.stdout.trimEnd().split('\n');
+    expect(lines.slice(0, 2)).toEqual(['n', '-']);
+    expect(lines).toHaveLength(3);
+    expect(lastLine(result.stdout)).toMatch(/^rows=0 elapsed_ms=\d+$/);
+    expect(result.closed).toBe('closed');
+  });
+
+  itPython('exits 1 with a diagnostic and closes the connection when the query fails', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT FAIL_QUERY FROM t']);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('query failed: boom');
+    expect(result.stdout).not.toContain('rows=');
+    expect(result.stdout.trim()).toBe('');
+    expect(result.closed).toBe('closed');
+  });
+
   itPython('caps printed rows at --limit and says so before the summary', () => {
     const result = runQuery([dataFile('d.csv'), '--limit', '1']);
     expect(result.status).toBe(0);
@@ -207,10 +249,41 @@ describe('data-analysis skill text', () => {
     }
   });
 
-  it('runs the script through the host-substituted, quoted skill directory', () => {
+  it('converts to Parquet in a scratch path and reports it', () => {
     const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
-    expect(skill).toContain('python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py"');
+    expect(skill).not.toContain("TO 'data.parquet'");
+    expect(skill).toContain("TO '/tmp/omc-data-analysis/data.parquet'");
+    expect(skill).toMatch(/report its scratch path/i);
+  });
+
+  it('runs the script through the skill-directory lookup with plugin-root fallbacks', () => {
+    const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+    expect(skill).toContain('"${CLAUDE_PLUGIN_ROOT:-}/skills/data-analysis"');
+    expect(skill).toContain('"${OMC_PLUGIN_ROOT:-}/skills/data-analysis"');
+    expect(skill).toContain('python3 "$H/scripts/quick_query.py"');
     expect(skill).not.toContain('{skill_dir}');
+  });
+
+  it.skipIf(!hasPython3 || process.platform === 'win32')('executes the documented lookup and query with CLAUDE_SKILL_DIR unset', () => {
+    const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+    const lookup = skill.match(/^for H in .*data-analysis.*$/m)?.[0];
+    expect(lookup).toBeDefined();
+    const file = join(dataDir, 'skill.csv');
+    writeFileSync(file, 'a\n1\n2\n');
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PYTHONPATH: fakeDir,
+      QUERY_LOG: join(root, 'skill-query.log'),
+      CLAUDE_PLUGIN_ROOT: resolve(SKILL_DIR, '..', '..'),
+    };
+    delete env.CLAUDE_SKILL_DIR;
+    delete env.OMC_PLUGIN_ROOT;
+    const result = spawnSync('bash', ['-e', '-c', `${lookup}\npython3 "$H/scripts/quick_query.py" "${file}" "SELECT count(*) FROM t"`], {
+      encoding: 'utf8',
+      env,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(lastLine(result.stdout)).toMatch(/^rows=2 elapsed_ms=\d+$/);
   });
 
   it('keeps the Polars reference on the 1.x group_by API', () => {

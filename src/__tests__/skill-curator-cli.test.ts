@@ -4,10 +4,10 @@
  */
 
 import { createHash } from 'crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { skillCuratorCommand } from '../cli/commands/skill-curator.js';
 import { archiveSkill, recordSkillUsage, skillCuratorPaths, type SkillUsageMap } from '../hooks/learner/curator.js';
@@ -176,6 +176,47 @@ describe('omc skill-curator (sub-step c)', () => {
     const copies = readdirSync(join(backupRoot, stamp), { recursive: true }) as string[];
     const copied = copies.filter((name) => name.endsWith('.md')).map((name) => name.split(/[\\/]/).pop());
     expect(copied.sort()).toEqual(Object.values(paths).map((p) => p.split(/[\\/]/).pop()).sort());
+  });
+
+  it('backup copies the configured Claude learned-skills directory', async () => {
+    const claudeDir = join(tmp, 'claude-config');
+    const saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    vi.resetModules();
+    try {
+      const { skillCuratorCommand: configuredCommand } = await import('../cli/commands/skill-curator.js');
+      const learned = join(claudeDir, 'skills', 'omc-learned', 'cfg.md');
+      mkdirSync(join(learned, '..'), { recursive: true });
+      writeFileSync(learned, skillText('cfg', 'extracted'));
+      const lines: string[] = [];
+
+      expect(configuredCommand(['backup'], {
+        now: NOW, cwd: projectRoot, out: (line) => lines.push(line), err: (line) => err.push(line),
+      })).toBe(0);
+
+      const copies = readdirSync(lines[0], { recursive: true }) as string[];
+      expect(copies.some((name) => name.endsWith('cfg.md'))).toBe(true);
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = saved;
+      vi.resetModules();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('backup copies the contents of a symlinked skill root, not the link', () => {
+    const realDir = join(tmp, 'real-skills');
+    mkdirSync(realDir, { recursive: true });
+    writeFileSync(join(realDir, 'linked.md'), skillText('linked', 'extracted'));
+    mkdirSync(omcHome, { recursive: true });
+    symlinkSync(realDir, join(omcHome, 'skills'), 'dir');
+
+    expect(run(['backup'])).toBe(0);
+
+    const copyName = readdirSync(out[0]).find((name) => name.endsWith('-skills'));
+    expect(copyName).toBeDefined();
+    const copy = join(out[0], copyName as string);
+    expect(lstatSync(copy).isSymbolicLink()).toBe(false);
+    expect(readdirSync(copy)).toContain('linked.md');
   });
 
   it('lock and unlock toggle the flag shown by status --json', () => {

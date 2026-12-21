@@ -54,14 +54,14 @@ node "$H/scripts/release-watch.mjs" start --repo OWNER/REPO --tag v1.2.3 --packa
 - `--probe-json` (repeatable): a JSON array of argv, for example `["node","/abs/path/to/checkout/scripts/smoke.mjs"]`. The probe runs in a fresh temporary directory, not in the checkout, so a relative path such as `scripts/smoke.mjs` does not resolve: give an absolute path, or a command that needs no checkout. A non-zero exit is a failure.
 - `--window-hours`: 1 to 24. Default 24.
 
-`start` refuses a second watch for the same tag. To observe again, sweep the existing one.
+`start` refuses a second watch for the same tag in the same repository. To observe again, sweep the existing one.
 
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/release-watch" "${OMC_PLUGIN_ROOT:-}/skills/release-watch"; do [ -f "$H/scripts/release-watch.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
 node "$H/scripts/release-watch.mjs" sweep v1.2.3
 ```
 
-A sweep prints JSON and exits 1 when a surface failed. The state lives in `release-watch/<tag>.json` under the OMC state root of the repository where `start` ran (`.omc/` at its top level, or `OMC_STATE_DIR`), so a later session resumes the same schedule.
+A sweep prints JSON and exits 1 when a surface failed. The state lives in `release-watch/<owner>/<repo>/<tag>.json` under the OMC state root of the repository where `start` ran (`.omc/` at its top level, or `OMC_STATE_DIR`), so a later session resumes the same schedule. The repository is part of the state key, so two repositories sharing a workspace state root can watch the same tag independently; pass `--repo OWNER/REPO` to `sweep` or `triage` to select one when more than one watch exists for the tag.
 
 An issue opened since the start stays pending until it is recorded as triaged. Record its number, and the `new-issues` surface settles on the next sweep:
 

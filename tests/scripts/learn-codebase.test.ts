@@ -4,7 +4,7 @@
 // temporary directory without a git repository, so the script walks the tree itself; the git cases build a repository.
 // Nothing is mocked: the script runs in a child process.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,8 +24,18 @@ function stateOf(dir: string): string {
   return join(dir, 'omc-state');
 }
 
+function progressFilesUnder(stateRoot: string): string[] {
+  const dir = join(stateRoot, 'learn-codebase');
+  if (!existsSync(dir)) return [];
+  return (readdirSync(dir, { recursive: true }) as string[])
+    .filter((p) => p.endsWith('progress.json'))
+    .map((p) => join(dir, p));
+}
+
 function progressOf(dir: string): string {
-  return join(stateOf(dir), 'non-git', 'learn-codebase', 'progress.json');
+  const files = progressFilesUnder(join(stateOf(dir), 'non-git'));
+  if (files.length !== 1) throw new Error(`expected one progress file, found ${files.length}`);
+  return files[0];
 }
 
 function makeRepo(): string {
@@ -45,8 +55,13 @@ function addNotes(dir: string, count: number): void {
 }
 
 // Runs the script with OMC_STATE_DIR set to stateDir, or unset when stateDir is null.
-function run(cwd: string, args: string[], stateDir: string | null = stateOf(cwd)) {
-  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_PLUGIN_ROOT: '' };
+function run(
+  cwd: string,
+  args: string[],
+  stateDir: string | null = stateOf(cwd),
+  extraEnv: Record<string, string> = {},
+) {
+  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_PLUGIN_ROOT: '', ...extraEnv };
   if (stateDir === null) delete env.OMC_STATE_DIR;
   else env.OMC_STATE_DIR = stateDir;
   const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd, encoding: 'utf8', env });
@@ -189,7 +204,7 @@ describe('learn-codebase list-sources.mjs --done', () => {
     expect(binary.stderr).toContain('b.bin');
     const missing = run(dir, ['--done', 'nope.ts']);
     expect(missing.status).toBe(1);
-    expect(existsSync(progressOf(dir))).toBe(false);
+    expect(progressFilesUnder(join(stateOf(dir), 'non-git'))).toEqual([]);
   });
 
   it('refuses a call without an action', () => {
@@ -214,11 +229,37 @@ describe('learn-codebase list-sources.mjs --done', () => {
     // With OMC_STATE_DIR set, a workspace state root is OMC_STATE_DIR/<workspace id>; the progress file is found under it.
     const state = join(workspace, 'state');
     expect(run(join(repo, 'src'), ['--done', 'a.ts'], state).status).toBe(0);
-    const written = (readdirSync(state, { recursive: true }) as string[]).filter((p) =>
-      p.endsWith(join('learn-codebase', 'progress.json')),
+    const written = (readdirSync(state, { recursive: true }) as string[]).filter(
+      (p) => p.includes('learn-codebase') && p.endsWith('progress.json'),
     );
     expect(written).toHaveLength(1);
     expect(existsSync(join(repo, 'src', '.omc'))).toBe(false);
+  });
+
+  it('keeps progress separate for sibling repositories sharing a workspace state root', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'learn-codebase-ws-'));
+    dirs.push(workspace);
+    writeFileSync(join(workspace, '.omc-workspace'), '');
+    const state = join(workspace, 'state');
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    for (const repo of [repoA, repoB]) {
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'index.ts'), `export const name = '${repo}` + `'\n`);
+    }
+    expect(run(repoA, ['--done', 'src/index.ts'], state).status).toBe(0);
+    const a = JSON.parse(run(repoA, ['--next'], state).stdout) as Next;
+    expect(a).toMatchObject({ files_text: 1, read: 1, remaining: 0 });
+    const bRun = run(repoB, ['--next'], state);
+    expect(bRun.status, bRun.stderr).toBe(0);
+    const b = JSON.parse(bRun.stdout) as Next;
+    expect(b).toMatchObject({ files_text: 1, read: 0, remaining: 1 });
+    expect(b.next.map((f) => f.path)).toEqual(['src/index.ts']);
+    expect(run(repoB, ['--done', 'src/index.ts'], state).status).toBe(0);
+    const progressFiles = (readdirSync(state, { recursive: true }) as string[]).filter(
+      (p) => p.includes('learn-codebase') && p.endsWith('progress.json'),
+    );
+    expect(progressFiles).toHaveLength(2);
   });
 });
 
@@ -261,5 +302,158 @@ describe('learn-codebase list-sources.mjs in a git repository', () => {
     const r = run(dir, ['--done', 'gone.md']);
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('gone.md');
+  });
+
+  it.each([
+    { name: 'truncated progress JSON', content: '{"done":[', diagnostic: 'progress file is not valid JSON' },
+    { name: 'missing done field', content: '{}', diagnostic: 'has no "done" array' },
+    { name: 'non-array done field', content: '{"done":"a.ts"}', diagnostic: 'has no "done" array' },
+  ])('fails closed on $name for both --next and --done without changing progress', ({ content, diagnostic }) => {
+    const dir = makeRepo();
+    expect(run(dir, ['--done', 'a.ts']).status).toBe(0);
+    const progressFile = progressOf(dir);
+    writeFileSync(progressFile, content);
+
+    for (const args of [['--next'], ['--done', 'c.md']]) {
+      const r = run(dir, args);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(diagnostic);
+      expect(r.stdout).toBe('');
+      expect(readFileSync(progressFile, 'utf8')).toBe(content);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('forces the C locale when classifying a non-Git directory', () => {
+    const dir = makeRepo();
+    const fakeBin = mkdtempSync(join(tmpdir(), 'learn-codebase-bin-'));
+    dirs.push(fakeBin);
+    const fakeGit = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGit,
+      [
+        '#!/bin/sh',
+        'if [ "$LC_ALL" = "C" ]; then',
+        "  printf '%s\\n' 'fatal: not a git repository (or any of the parent directories): .git' >&2",
+        'else',
+        "  printf '%s\\n' 'fatal: Kein Git-Repository (oder eines der übergeordneten Verzeichnisse): .git' >&2",
+        'fi',
+        'exit 128',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const r = run(dir, ['--manifest'], stateOf(dir), {
+      PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+      LC_ALL: 'de_DE.UTF-8',
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect((JSON.parse(r.stdout) as Manifest).header.files_text).toBe(3);
+  });
+
+  it('fails closed with a git rev-parse diagnostic when git is not on PATH', () => {
+    const dir = makeRepo();
+    const state = stateOf(dir);
+    expect(run(dir, ['--done', 'a.ts'], state).status).toBe(0);
+    const progressFile = progressOf(dir);
+    const before = readFileSync(progressFile, 'utf8');
+    const emptyBin = mkdtempSync(join(tmpdir(), 'learn-codebase-bin-'));
+    dirs.push(emptyBin);
+
+    const r = run(dir, ['--manifest'], state, { PATH: emptyBin });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('git rev-parse failed');
+    expect(r.stdout).toBe('');
+    expect(readFileSync(progressFile, 'utf8')).toBe(before);
+  });
+
+  it('reports a git listing failure instead of walking untracked files when the index is corrupt', () => {
+    const dir = makeGitRepo();
+    writeFileSync(join(dir, '.git', 'index'), 'corrupt index');
+    const r = run(dir, ['--manifest']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('git ls-files failed');
+    expect(r.stdout).toBe('');
+  });
+
+  it.skipIf(process.platform === 'win32')('fails closed on unexpected git rev-parse errors without changing progress', () => {
+    const dir = makeRepo();
+    const state = stateOf(dir);
+    expect(run(dir, ['--done', 'a.ts'], state).status).toBe(0);
+    const progressFile = progressOf(dir);
+    const before = readFileSync(progressFile, 'utf8');
+    const fakeBin = mkdtempSync(join(tmpdir(), 'learn-codebase-bin-'));
+    dirs.push(fakeBin);
+    const fakeGit = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGit,
+      [
+        '#!/bin/sh',
+        "printf '%s\\n' 'fatal: detected dubious ownership in repository at /tmp/repo' >&2",
+        'exit 128',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const r = run(dir, ['--manifest'], state, { PATH: `${fakeBin}:${process.env.PATH ?? ''}` });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('git rev-parse failed');
+    expect(r.stderr).toContain('dubious ownership');
+    expect(r.stdout).toBe('');
+    expect(readFileSync(progressFile, 'utf8')).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32')('preserves literal backslashes in tracked POSIX file names', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'learn-codebase-git-'));
+    dirs.push(dir);
+    const git = (args: string[]) =>
+      execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], {
+        cwd: dir,
+        stdio: 'ignore',
+      });
+    git(['init', '-q']);
+    writeFileSync(join(dir, 'literal\\name.ts'), 'export const literal = 1;\n');
+    writeFileSync(join(dir, 'normal.ts'), 'export const normal = 1;\n');
+    git(['add', '-A']);
+    git(['commit', '-qm', 'init']);
+
+    const m = manifestOf(dir);
+    expect(m.header.files_text).toBe(2);
+    const n = nextOf(dir);
+    expect(n.next.map((f) => f.path)).toEqual(['literal\\name.ts', 'normal.ts']);
+    expect(run(dir, ['--done', 'literal\\name.ts']).status).toBe(0);
+    const after = nextOf(dir);
+    expect(after).toMatchObject({ files_text: 2, read: 1, remaining: 1 });
+    expect(after.next.map((f) => f.path)).toEqual(['normal.ts']);
+  });
+
+  it('anchors source paths and progress to the repository root when resumed from a subdirectory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'learn-codebase-git-subdir-'));
+    dirs.push(dir);
+    const state = join(dir, 'omc-state');
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'a.ts'), 'export const root = 1;\n');
+    writeFileSync(join(dir, 'src', 'a.ts'), 'export const nested = 2;\n');
+    const git = (args: string[]) =>
+      execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], {
+        cwd: dir,
+        stdio: 'ignore',
+      });
+    git(['init', '-q']);
+    git(['add', '-A']);
+    git(['commit', '-qm', 'init']);
+
+    expect(run(dir, ['--done', 'a.ts'], state).status).toBe(0);
+    const subdirRun = run(join(dir, 'src'), ['--next'], state);
+    expect(subdirRun.status, subdirRun.stderr).toBe(0);
+    const subdirNext = JSON.parse(subdirRun.stdout) as Next;
+    expect(subdirNext).toMatchObject({ files_text: 2, read: 1, remaining: 1 });
+    expect(subdirNext.next.map((f) => f.path)).toEqual(['src/a.ts']);
+
+    expect(run(join(dir, 'src'), ['--done', 'src/a.ts'], state).status).toBe(0);
+    const rootRun = run(dir, ['--next'], state);
+    expect(rootRun.status, rootRun.stderr).toBe(0);
+    expect(JSON.parse(rootRun.stdout) as Next).toMatchObject({ files_text: 2, read: 2, remaining: 0 });
   });
 });
