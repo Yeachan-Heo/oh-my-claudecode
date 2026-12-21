@@ -104,11 +104,13 @@ describe('tracked gh cleanup', () => {
     const pidFile = join(root, 'gh.pid');
     const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     await new Promise((resolve) => setTimeout(resolve, 50));
+    const start = getProcessStartIdentitySync(child.pid!);
     writeFileSync(pidFile, JSON.stringify({
       pid: child.pid,
-      start: getProcessStartIdentitySync(child.pid!),
+      start,
       token: 'unused-token',
     }));
+    const identitySpy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue(start);
     const originalKill = process.kill.bind(process);
     const killSpy = vi.spyOn(process, 'kill').mockImplementation(((...args: Parameters<typeof process.kill>) => {
       if (args[1] === 'SIGKILL') throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
@@ -117,9 +119,11 @@ describe('tracked gh cleanup', () => {
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
     try {
       expect(drainTrackedChild(pidFile, 'unused-token', false)).toBe(false);
+      expect(killSpy).toHaveBeenCalledWith(child.pid, 'SIGKILL');
       expect(isProcessAlive(child.pid!)).toBe(true);
     } finally {
       killSpy.mockRestore();
+      identitySpy.mockRestore();
       child.kill('SIGKILL');
       await new Promise<void>((resolve) => {
         if (child.exitCode !== null || child.signalCode !== null) resolve();
