@@ -1,12 +1,16 @@
 /**
  * Wiki Merge
  *
- * Duplicate-page proposals for graph mode. This only lists likely duplicate pages with their evidence and
- * changes nothing; merging is not part of this module.
+ * Alias merging for graph mode. `propose` lists likely duplicate pages with their evidence;
+ * `apply` merges the pairs listed in `approved`, and needs OMC_WIKI_HISTORY=1.
+ * Merges are never automatic.
  */
 
+import { randomUUID } from 'crypto';
 import { readGraphSchema } from './relations.js';
-import { readAllPages, resolveStoredLinks } from './storage.js';
+import { runWikiLifecycle } from './lifecycle.js';
+import { listPages, readAllPages, resolveStoredLinks } from './storage.js';
+import { historyEnabled } from './history.js';
 import type { WikiPage } from './types.js';
 
 /** Aliases up to this length may be matched as an acronym (e.g. SEU for Southeast University). */
@@ -19,16 +23,28 @@ export interface WikiMergeProposal {
   confidence: 'high' | 'medium' | 'low';
 }
 
-/** List the duplicate-page candidates of a wiki root. Throws with the reason when it cannot run. */
-export function runWikiMerge(root: string): string {
+export interface WikiMergePair {
+  a: string;
+  b: string;
+}
+
+export type WikiMergeInput =
+  | { op: 'propose' }
+  | { op: 'apply'; approved: WikiMergePair[] };
+
+/** Run a merge operation on a wiki root. Throws with the reason when it cannot run. */
+export function runWikiMerge(root: string, input: WikiMergeInput): string {
   if (!readGraphSchema(root)) {
     throw new Error('graph mode off: set OMC_WIKI_GRAPH=1 and add a ## Relations section to .omc/wiki/SCHEMA.md');
   }
-  const proposals = proposeMerges(root);
-  if (proposals.length === 0) return 'no merge candidates';
-  return proposals
-    .map(p => `${p.a} + ${p.b} | confidence: ${p.confidence} | ${p.evidence.join('; ')}`)
-    .join('\n');
+  if (input.op === 'propose') {
+    const proposals = proposeMerges(root);
+    if (proposals.length === 0) return 'no merge candidates';
+    return proposals
+      .map(p => `${p.a} + ${p.b} | confidence: ${p.confidence} | ${p.evidence.join('; ')}`)
+      .join('\n');
+  }
+  return applyApproved(root, input.approved);
 }
 
 /**
@@ -130,4 +146,47 @@ function linkedFilenames(page: WikiPage, byFilename: Map<string, WikiPage>): Set
   const names = new Set<string>(resolveStoredLinks(page, filename => byFilename.get(filename)));
   for (const relation of page.frontmatter.relations ?? []) names.add(relation.to);
   return names;
+}
+
+/**
+ * apply: merges each pair listed in `approved`, in order. The first page of a pair survives and the second is
+ * archived. Only with OMC_WIKI_HISTORY=1. Every pair is checked before the first merge.
+ */
+function applyApproved(root: string, approved: WikiMergePair[]): string {
+  if (approved.length === 0) throw new Error('not approved: list the pairs to merge in approved');
+  if (!historyEnabled()) throw new Error('requires OMC_WIKI_HISTORY=1');
+  const existing = new Set(listPages(root));
+  const used = new Set<string>();
+  for (const pair of approved) {
+    const a = toPageFilename(pair.a);
+    const b = toPageFilename(pair.b);
+    if (a === b) throw new Error(`a pair needs two different pages: ${a}`);
+    for (const filename of [a, b]) {
+      if (!existing.has(filename)) throw new Error(`wiki page not found: ${filename}`);
+      if (used.has(filename)) throw new Error(`${filename} is in more than one approved pair`);
+      used.add(filename);
+    }
+  }
+
+  const merged: string[] = [];
+  for (const pair of approved) {
+    try {
+      const receipt = runWikiLifecycle(root, {
+        action: 'merge',
+        page: pair.a,
+        other: pair.b,
+        requestId: `merge-${randomUUID()}`,
+        reason: 'approved merge',
+      });
+      merged.push(`merged ${pair.b} into ${pair.a} (receipt ${receipt.requestId})`);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(merged.length === 0 ? reason : `${reason}\nmerged before the failure:\n${merged.join('\n')}`);
+    }
+  }
+  return merged.join('\n');
+}
+
+function toPageFilename(name: string): string {
+  return name.endsWith('.md') ? name : `${name}.md`;
 }

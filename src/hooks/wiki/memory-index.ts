@@ -25,7 +25,9 @@ import {
 } from '../../lib/embed-client.js';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
-import { getWikiDir, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
+import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
+import { utilityEnabled } from '../../lib/memory-utility/observations.js';
+import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import type { WikiPage } from './types.js';
 
 /** Bump when the table layout changes; a stored index with another version is rebuilt. */
@@ -390,7 +392,7 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
 /** Every document the index holds for a project root. */
 export async function collectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   const wikiDir = getWikiDir(root);
-  const wiki = readAllPages(root).map(page => wikiDoc(wikiDir, page, 'project'));
+  const wiki = readAllPages(root).filter(isActivePage).map(page => wikiDoc(wikiDir, page, 'project'));
   return [...wiki, ...globalWikiDocs(), ...(await projectMemoryDocs(root)), ...notepadDoc(root)];
 }
 
@@ -848,14 +850,22 @@ function pairSimilarity(a: RankCandidate, b: RankCandidate): number {
  */
 export function rankMatches(
   candidates: RankCandidate[],
-  options: { limit: number; now: number; mmr: boolean; tokens: readonly string[] },
+  options: {
+    limit: number;
+    now: number;
+    mmr: boolean;
+    tokens: readonly string[];
+    /** Multiplier of a document's score (memory utility, OMC_MEMORY_UTILITY=1); 1 when omitted. */
+    factorOf?: (doc: MemoryDoc) => number;
+  },
 ): MemoryWikiMatch[] {
   const maxRelevance = candidates.reduce((max, c) => Math.max(max, c.relevance), 0);
   const scored = candidates.map(c => ({
     ...c,
     score: (maxRelevance > 0 ? c.relevance / maxRelevance : 0)
       * freshness(c.doc.updatedAt, options.now)
-      * originWeight(c.doc.origin),
+      * originWeight(c.doc.origin)
+      * (options.factorOf?.(c.doc) ?? 1),
   }));
   scored.sort((a, b) => b.score - a.score);
 
@@ -1096,11 +1106,13 @@ export async function searchMemoryWiki(
         vector: vectors?.get(doc.key)?.vector,
       });
     }
+    const effects = utilityEnabled() ? utilityEffects(root) : null;
     const matches = rankMatches(candidates, {
       limit: options.limit,
       now,
       mmr: process.env.OMC_MEMORY_MMR !== '0',
       tokens: queryTokens,
+      factorOf: effects ? doc => effects.get(doc.id)?.factor ?? 1 : undefined,
     });
     return { matches, vectorPaused: query.paused };
   } finally {

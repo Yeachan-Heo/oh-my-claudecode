@@ -15,6 +15,7 @@ import {
 import {
   withWikiLock,
   readPage,
+  isActivePage,
   writePageUnsafe,
   updateIndexUnsafe,
   appendLogUnsafe,
@@ -42,13 +43,16 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
     const slug = resolvePageFilename(root, input.title);
     const links = extractWikiLinks(root, input.content);
     const existing = readPage(root, slug);
+    if (existing && !isActivePage(existing)) {
+      throw new Error(`${slug} is ${existing.frontmatter.lifecycle}, not active; ingest refused`);
+    }
 
     // Merge into an existing page, or create a new one
     const page = existing
       ? mergePage(existing, input, links, now)
       : createPage(slug, input, links, now);
     recordRelations(root, page, input, result);
-    writePageUnsafe(root, page);
+    writePageUnsafe(root, page, { op: 'ingest' });
     if (existing) result.updated.push(slug);
     else result.created.push(slug);
 

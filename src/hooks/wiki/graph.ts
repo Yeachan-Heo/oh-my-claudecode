@@ -9,6 +9,8 @@
 
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { claimsEnabled, listClaims } from './claims.js';
+import { readEvidence } from './evidence.js';
 import { readGraphSchema } from './relations.js';
 import { ensureWikiDir, getWikiDir, readAllPages, resolvePageReference, resolveStoredLinks } from './storage.js';
 import type { WikiPage } from './types.js';
@@ -62,14 +64,44 @@ interface WikiGraph {
 
 /** Live relations of a wiki root: the edges a graph query sees by default. */
 export function liveRelations(root: string): GraphEdge[] {
-  return buildGraph(readAllPages(root), false).edges;
+  return buildGraph(root, readAllPages(root), false).edges;
+}
+
+/** The source of an evidence list: the first readable evidence's attribution, path or reference. */
+function evidenceSource(root: string, evidenceIds: string[]): string {
+  for (const id of evidenceIds) {
+    const descriptor = readEvidence(root, id);
+    if (descriptor) return descriptor.attribution ?? descriptor.path ?? descriptor.ref ?? id;
+  }
+  return 'claim';
 }
 
 /** Build the graph from pages: typed relations as edges, [[wikilinks]] kept apart for backlinks. */
-function buildGraph(pages: WikiPage[], includeStale: boolean): WikiGraph {
+function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): WikiGraph {
   const byFilename = new Map(pages.map(page => [page.filename, page]));
   const edges: GraphEdge[] = [];
   const links: GraphLink[] = [];
+  if (claimsEnabled()) {
+    // Active relation claims are edges too; their evidence and their expires_at are checked by the claim-health lint, not here,
+    // so an expired claim still gives its edge. One edge per from, to and relation: a reaffirm adds a claim with the same triple.
+    const seen = new Set<string>();
+    for (const claim of listClaims(root)) {
+      const fm = claim.frontmatter;
+      if (fm.lifecycle !== 'active' || fm.claim_kind !== 'relation') continue;
+      if (fm.from === undefined || fm.to === undefined || fm.relation_type === undefined) continue;
+      if (!byFilename.has(fm.from) || !byFilename.has(fm.to)) continue;
+      const key = `${fm.from}\n${fm.to}\n${fm.relation_type}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        from: fm.from,
+        to: fm.to,
+        rel: fm.relation_type,
+        source: evidenceSource(root, fm.evidence),
+        evidence: claim.text,
+      });
+    }
+  }
   for (const page of pages) {
     for (const relation of page.frontmatter.relations ?? []) {
       if (!byFilename.has(relation.to)) continue;
@@ -95,7 +127,7 @@ export function runWikiGraph(root: string, query: WikiGraphQuery): string {
   if (!readGraphSchema(root)) {
     throw new Error('graph mode off: set OMC_WIKI_GRAPH=1 and add a ## Relations section to .omc/wiki/SCHEMA.md');
   }
-  const graph = buildGraph(readAllPages(root), query.includeStale === true);
+  const graph = buildGraph(root, readAllPages(root), query.includeStale === true);
   const resolve = (name: string): string => {
     const filename = resolvePageReference(root, name);
     if (!graph.pages.has(filename)) throw new Error(`page not found: ${name}`);

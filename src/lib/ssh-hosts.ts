@@ -7,7 +7,7 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readSync, realpathSync, statSync, watchFile } from 'fs';
+import { closeSync, fstatSync, readSync, realpathSync, statSync, unwatchFile, watchFile, type Stats } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
@@ -290,14 +290,29 @@ export function notifySshHostsChanged(): void {
   }
 }
 
-/** Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process alive. */
-export function watchSshHostFiles(): void {
+/**
+ * Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process
+ * alive. Returns the function that stops watching.
+ */
+export function watchSshHostFiles(): () => void {
   const paths = [userSshHostsPath()];
   const projectPath = projectSshHostsPathOrWarn();
   if (projectPath !== undefined) paths.push(projectPath);
-  for (const path of paths) {
-    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, (curr, prev) => {
-      if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) notifySshHostsChanged();
-    });
-  }
+  const watches = paths.map((path) => {
+    const listener = (curr: Stats, prev: Stats): void => {
+      if (
+        curr.mtimeMs !== prev.mtimeMs ||
+        curr.ctimeMs !== prev.ctimeMs ||
+        curr.ino !== prev.ino ||
+        curr.size !== prev.size
+      ) {
+        notifySshHostsChanged();
+      }
+    };
+    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, listener);
+    return { path, listener };
+  });
+  return () => {
+    for (const { path, listener } of watches) unwatchFile(path, listener);
+  };
 }

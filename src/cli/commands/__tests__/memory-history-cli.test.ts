@@ -1,0 +1,157 @@
+/**
+ * Tests for `omc memory history <slug> [--as-of] [--known-as-of]` (OMC_WIKI_HISTORY=1).
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fsp from 'fs/promises';
+import path from 'path';
+import os from 'os';
+import { memoryHistoryCommand } from '../memory.js';
+import { writePage } from '../../../hooks/wiki/storage.js';
+import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
+
+describe('omc memory history', () => {
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousHistory: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'memory-history-cli-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousHistory = process.env.OMC_WIKI_HISTORY;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_HISTORY = '1';
+    writePage(tempDir, {
+      filename: 'rate.md',
+      frontmatter: {
+        title: 'Rate',
+        tags: ['rate'],
+        created: '2026-01-10T09:00:00.000Z',
+        updated: '2026-01-10T09:00:00.000Z',
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\n# Rate\n\nfirst text\n',
+    });
+    writePage(tempDir, {
+      filename: 'rate.md',
+      frontmatter: {
+        title: 'Rate',
+        tags: ['rate'],
+        created: '2026-01-10T09:00:00.000Z',
+        updated: '2026-01-20T09:00:00.000Z',
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\n# Rate\n\nsecond text\n',
+    });
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+    else process.env.OMC_WIKI_HISTORY = previousHistory;
+  });
+
+  function capture() {
+    const lines: string[] = [];
+    const errors: string[] = [];
+    return {
+      lines,
+      errors,
+      logger: {
+        log: (message?: unknown) => lines.push(String(message)),
+        error: (message?: unknown) => errors.push(String(message)),
+      },
+    };
+  }
+
+  it('lists the stored versions of a page, newest first', async () => {
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, 'rate', {}, out.logger);
+
+    expect(code).toBe(0);
+    const text = out.lines.join('\n');
+    expect(text).toContain('revision 2 (current)');
+    expect(text).toContain('revision 1 recorded 2026-01-10T09:00:00.000Z');
+    expect(text.indexOf('revision 2')).toBeLessThan(text.indexOf('revision 1'));
+  });
+
+  it('prints the verdict for a read at a record time before the first version', async () => {
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, 'rate', { knownAsOf: '2026-01-09T00:00:00.000Z' }, out.logger);
+
+    expect(code).toBe(0);
+    const text = out.lines.join('\n');
+    expect(text).toContain('**Verdict:** no_recorded_assertion');
+    expect(text).toContain('before_retained_history');
+  });
+
+  it('refuses with the switch off', async () => {
+    delete process.env.OMC_WIKI_HISTORY;
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, 'rate', {}, out.logger);
+
+    expect(code).toBe(1);
+    expect(out.errors.join('\n')).toContain('OMC_WIKI_HISTORY=1');
+  });
+
+  it('reports a missing page with exit code 1', async () => {
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, 'missing', {}, out.logger);
+
+    expect(code).toBe(1);
+    expect(out.errors.join('\n')).toContain('missing.md');
+  });
+
+  it('answers ended for a world time after valid_until', async () => {
+    writePage(tempDir, {
+      filename: 'lease.md',
+      frontmatter: {
+        title: 'Lease',
+        tags: ['lease'],
+        created: '2026-01-10T09:00:00.000Z',
+        updated: '2026-01-10T09:00:00.000Z',
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+        valid_until: '2026-02-01T00:00:00.000Z',
+      },
+      content: '\n# Lease\n\nbody\n',
+    });
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, 'lease', { asOf: '2026-03-01T00:00:00.000Z' }, out.logger);
+
+    expect(code).toBe(0);
+    expect(out.lines.join('\n')).toContain('**Verdict:** ended');
+  });
+
+  it('refuses an as-of value that is not an ISO date', async () => {
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, 'rate', { asOf: '1' }, out.logger);
+
+    expect(code).toBe(1);
+    expect(out.errors.join('\n')).toContain('Not a date: 1');
+  });
+});

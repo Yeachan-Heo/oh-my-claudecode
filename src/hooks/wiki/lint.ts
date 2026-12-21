@@ -16,9 +16,15 @@ import {
 import {
   readAllPages,
   appendLog,
+  isActivePage,
   resolveStoredLinks,
 } from './storage.js';
 import { readGraphSchema, readOntologyRelationTypes, type WikiRelationSchema } from './relations.js';
+import { claimsEnabled } from './claims.js';
+import { detectClaimIssues } from './claim-lint.js';
+import { utilityEnabled } from '../../lib/memory-utility/observations.js';
+import { utilityEffects } from '../../lib/memory-utility/projection.js';
+import { historyEnabled } from './history.js';
 
 /**
  * Run health checks on the wiki.
@@ -99,6 +105,29 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
       });
     }
 
+    // Lifecycle (OMC_WIKI_HISTORY=1): a link to a superseded page names the page that replaced it
+    for (const link of historyEnabled() ? linksByFilename.get(page.filename)! : []) {
+      const target = pagesByFilename.get(link);
+      if (target?.frontmatter.lifecycle !== 'superseded') continue;
+      issues.push({
+        page: page.filename,
+        severity: 'warning',
+        type: 'superseded-link',
+        message: `Links to "${target.frontmatter.title}", which is superseded; use "${target.frontmatter.superseded_by ?? 'its replacement'}"`,
+      });
+    }
+
+    // Lifecycle: an active page whose stated validity has ended
+    const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
+    if (historyEnabled() && isActivePage(page) && !Number.isNaN(validUntil) && validUntil <= now) {
+      issues.push({
+        page: page.filename,
+        severity: 'warning',
+        type: 'validity-expired',
+        message: `"${page.frontmatter.title}" held until ${page.frontmatter.valid_until} and is still active`,
+      });
+    }
+
     // 5. Oversized pages
     const contentSize = Buffer.byteLength(page.content, 'utf-8');
     if (contentSize > config.maxPageSize) {
@@ -119,6 +148,12 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
   const graphSchema = readGraphSchema(root);
   if (graphSchema) detectGraphIssues(root, graphSchema, pages, pagesByFilename, issues);
 
+  // 8. Claim checks — only with OMC_WIKI_CLAIMS=1
+  if (claimsEnabled()) detectClaimIssues(root, issues, now);
+
+  // 9. Utility checks — only with OMC_MEMORY_UTILITY=1: an attenuated page is reported, never removed
+  if (utilityEnabled()) detectUtilityIssues(root, issues);
+
   // Build stats
   const stats = {
     totalPages: pages.length,
@@ -128,6 +163,7 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
     lowConfidenceCount: issues.filter(i => i.type === 'low-confidence').length,
     oversizedCount: issues.filter(i => i.type === 'oversized').length,
     contradictionCount: issues.filter(i => i.type === 'structural-contradiction').length,
+    claimContradictionCount: issues.filter(i => i.type === 'claim-contradiction').length,
   };
 
   // Log the lint operation
@@ -139,6 +175,19 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
   });
 
   return { issues, stats };
+}
+
+/** low-utility: a page the owner's feedback or the recall outcomes attenuated. It is kept out of automatic recall. */
+function detectUtilityIssues(root: string, issues: WikiLintIssue[]): void {
+  for (const [id, effect] of utilityEffects(root)) {
+    if (!effect.attenuated || !id.startsWith('wiki:')) continue;
+    issues.push({
+      page: `${id.slice('wiki:'.length)}.md`,
+      severity: 'warning',
+      type: 'low-utility',
+      message: 'Recalled less: the owner or the recall outcomes count it as harmful, so it is not recalled automatically (not deleted)',
+    });
+  }
 }
 
 /**

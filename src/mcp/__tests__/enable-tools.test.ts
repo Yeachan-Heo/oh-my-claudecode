@@ -141,6 +141,18 @@ describe('default registry', () => {
     expect(names).toContain('task_list');
   });
 
+  it('registers the memory guard tools and wiki_claim only with their switches', () => {
+    const off = buildAllTools({}).map((tool) => tool.name);
+    expect(off).not.toContain('memory_conflicts');
+    expect(off).not.toContain('memory_blacklist');
+    expect(off).not.toContain('wiki_claim');
+    expect(buildAllTools({ OMC_WIKI_CLAIMS: '1' }).map((tool) => tool.name)).not.toContain('memory_blacklist');
+    const on = buildAllTools({ OMC_MEMORY_GUARD: '1', OMC_WIKI_CLAIMS: '1' }).map((tool) => tool.name);
+    expect(on).toContain('memory_conflicts');
+    expect(on).toContain('memory_blacklist');
+    expect(on).toContain('wiki_claim');
+  });
+
   it('keeps the default ListTools payload free of instructions', () => {
     expect(optInInstructions([])).toBeUndefined();
   });

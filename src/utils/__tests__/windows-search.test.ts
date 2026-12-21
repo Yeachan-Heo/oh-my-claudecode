@@ -96,9 +96,11 @@ describe.skipIf(!isWin)('hardenWindowsExeSearch / childEnv with real processes (
 describe('every Node entry point hardens the Windows executable search', () => {
   const read = (rel: string) => readFileSync(join(ROOT, rel), 'utf8');
   const hardens = (rel: string) => /windows-search\.(js|mjs|cjs)['"]/.test(read(rel)) && /^\s*hardenWindowsExeSearch\(\);/m.test(read(rel));
-  // Bundled libraries, not processes: skill-bridge.cjs is require()d by skill-injector.mjs, and
-  // runtime-record-schemas-entry.ts is bundled into src/team/runtime-record-schemas.generated.ts.
-  const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts', 'scripts/runtime-record-schemas-entry.ts']);
+  // Bundled libraries, not processes: skill-bridge.cjs is require()d by skill-injector.mjs,
+  // runtime-record-schemas-entry.ts is bundled into src/team/runtime-record-schemas.generated.ts,
+  // memory-utility/bridge.ts is require()d by memory-utility-posttool.mjs and memory-recall.mjs, and
+  // memory-recall/bridge.ts by memory-recall.mjs.
+  const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts', 'scripts/runtime-record-schemas-entry.ts', 'src/hooks/memory-utility/bridge.ts', 'src/hooks/memory-recall/bridge.ts']);
   // Provider scripts that do not call the hardening yet. Any other unhardened entry point fails the scan.
   const UNHARDENED: Record<string, string> = {
     'scripts/provider/probe-agent-id.cjs': 'no child_process import',
@@ -177,6 +179,10 @@ describe('every Node entry point hardens the Windows executable search', () => {
 
   it('each entry point imports and calls hardenWindowsExeSearch()', () => {
     expect(entryPoints().filter((rel) => !hardens(rel) && !(rel in UNHARDENED))).toEqual([]);
+  });
+
+  it('the utility hook script hardens the search itself, since its bridge is exempt above', () => {
+    expect(hardens('scripts/memory-utility-posttool.mjs')).toBe(true);
   });
 
   it('UNHARDENED lists only provider scripts that still lack the call', () => {

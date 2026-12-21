@@ -611,6 +611,9 @@ export async function sendTelegramDocument(
   const tail = Buffer.from(`\r\n--${boundary}--\r\n`, "utf-8");
 
   return new Promise<NotificationResult>((resolve) => {
+    let settled = false;
+    let fileSent = false;
+
     const req = httpsRequest(
       telegramRequestOptions(
         head.length + size + tail.length,
@@ -632,7 +635,7 @@ export async function sendTelegramDocument(
             } catch {
               // Non-fatal: the file was sent, only the message id is lost
             }
-            resolve({ platform: "telegram", success: true, messageId });
+            finish({ platform: "telegram", success: true, messageId });
             return;
           }
           let description: string | undefined;
@@ -642,7 +645,7 @@ export async function sendTelegramDocument(
           } catch {
             // Keep the status line only
           }
-          resolve(fail(`HTTP ${res.statusCode}${description ? `: ${description}` : ""}`));
+          finish(fail(`HTTP ${res.statusCode}${description ? `: ${description}` : ""}`));
         });
       },
     );
@@ -655,19 +658,25 @@ export async function sendTelegramDocument(
       readBytes += Buffer.byteLength(chunk);
     });
 
-    req.on("error", (e) => {
+    function finish(result: NotificationResult): void {
+      if (settled) return;
+      settled = true;
       fileStream.destroy();
-      resolve(fail(e.message));
+      if (!fileSent) req.destroy();
+      resolve(result);
+    }
+
+    req.on("error", (e) => {
+      finish(fail(e.message));
     });
     req.on("timeout", () => {
-      fileStream.destroy();
       req.destroy();
-      resolve(fail("Request timeout"));
+      finish(fail("Request timeout"));
     });
     // A response that ends before its body is complete never emits end: resolve on the abort instead.
     const onResponseAborted = (): void => {
       req.destroy();
-      resolve(fail("Response aborted"));
+      finish(fail("Response aborted"));
     };
     req.on("response", (res) => {
       res.on("aborted", onResponseAborted);
@@ -679,16 +688,18 @@ export async function sendTelegramDocument(
 
     fileStream.on("error", (e) => {
       req.destroy();
-      resolve(fail(`Cannot read file (${(e as NodeJS.ErrnoException).code ?? "unknown"})`));
+      finish(fail(`Cannot read file (${(e as NodeJS.ErrnoException).code ?? "unknown"})`));
     });
     fileStream.on("end", () => {
+      if (settled) return;
       // The file changed size between the stat and the read: the declared Content-Length would not match the body.
       if (readBytes !== size) {
         req.destroy();
-        resolve(fail("File changed while reading"));
+        finish(fail("File changed while reading"));
         return;
       }
       // The upload is done. Telegram can take longer than the idle limit to answer a large document.
+      fileSent = true;
       req.setTimeout(DOCUMENT_RESPONSE_TIMEOUT_MS);
       req.end(tail);
     });

@@ -1,0 +1,130 @@
+/**
+ * The memory blacklist (OMC_MEMORY_GUARD=1): patterns that no memory write may contain.
+ *
+ * Entries live in .omc/memory/blacklist.json. A substring entry matches without regard to case;
+ * a regex entry is compiled case-insensitively and must pass safe-regex when it is added and again
+ * when it is checked. safe-regex is a heuristic: it refuses nested repetition and too many
+ * quantifiers, but some overlapping alternations under a repetition (for example (a|aa)+$) pass it,
+ * so a regex entry can still run slowly. The pattern length is capped at MAX_REGEX_LENGTH.
+ */
+
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { dirname, join } from 'path';
+import safe from 'safe-regex';
+import { atomicWriteFileSync } from '../atomic-write.js';
+import { getOmcRoot } from '../worktree-paths.js';
+import { memoryGuardEnabled } from './config.js';
+
+export type BlacklistKind = 'substring' | 'regex';
+
+export interface BlacklistEntry {
+  /** bl-<8 hex digits> of the kind and the pattern */
+  id: string;
+  pattern: string;
+  kind: BlacklistKind;
+  reason: string;
+  /** ISO time the entry was added */
+  createdAt: string;
+}
+
+/** Longest regex pattern accepted; the limit used by loom's conflict rules. */
+export const MAX_REGEX_LENGTH = 256;
+
+function blacklistPath(root: string): string {
+  return join(getOmcRoot(root), 'memory', 'blacklist.json');
+}
+
+export function readBlacklist(root: string): BlacklistEntry[] {
+  const path = blacklistPath(root);
+  if (!existsSync(path)) return [];
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf-8'));
+  } catch {
+    parsed = null;
+  }
+  if (!Array.isArray(parsed)) throw new Error(`${path} is not a JSON array of blacklist entries; repair or remove the file`);
+  return parsed as BlacklistEntry[];
+}
+
+function writeBlacklist(root: string, entries: BlacklistEntry[]): void {
+  mkdirSync(dirname(blacklistPath(root)), { recursive: true });
+  atomicWriteFileSync(blacklistPath(root), `${JSON.stringify(entries, null, 2)}\n`);
+}
+
+/** The compiled regex of a regex entry. Throws when the pattern is too long, invalid or unsafe. */
+function compileRegex(pattern: string): RegExp {
+  if (pattern.length > MAX_REGEX_LENGTH) {
+    throw new Error(`regex pattern is longer than ${MAX_REGEX_LENGTH} characters`);
+  }
+  let compiled: RegExp;
+  try {
+    compiled = new RegExp(pattern, 'i');
+  } catch {
+    throw new Error('regex pattern does not compile');
+  }
+  if (!safe(compiled)) {
+    throw new Error('regex pattern is unsafe: nested repetition can run in exponential time');
+  }
+  return compiled;
+}
+
+/** Throws when the pattern cannot be used as a blacklist entry of this kind. */
+export function validatePattern(pattern: string, kind: BlacklistKind): void {
+  if (pattern.length === 0) throw new Error('blacklist pattern is empty');
+  if (kind === 'regex') compileRegex(pattern);
+}
+
+/** True when the text contains what the entry names. */
+export function blacklistMatches(entry: BlacklistEntry, text: string): boolean {
+  if (entry.kind === 'substring') return text.toLowerCase().includes(entry.pattern.toLowerCase());
+  return compileRegex(entry.pattern).test(text);
+}
+
+/** Add an entry, or return the existing one with the same kind and pattern. */
+export function addBlacklistEntry(
+  root: string,
+  input: { pattern: string; kind: BlacklistKind; reason: string },
+): BlacklistEntry {
+  validatePattern(input.pattern, input.kind);
+  const id = `bl-${createHash('sha256').update(`${input.kind}\n${input.pattern}`).digest('hex').slice(0, 8)}`;
+  const entries = readBlacklist(root);
+  const existing = entries.find(entry => entry.id === id);
+  if (existing) return existing;
+  const entry: BlacklistEntry = {
+    id,
+    pattern: input.pattern,
+    kind: input.kind,
+    reason: input.reason,
+    createdAt: new Date().toISOString(),
+  };
+  writeBlacklist(root, [...entries, entry]);
+  return entry;
+}
+
+/** Remove an entry. True when one was removed. */
+export function removeBlacklistEntry(root: string, id: string): boolean {
+  const entries = readBlacklist(root);
+  const kept = entries.filter(entry => entry.id !== id);
+  if (kept.length === entries.length) return false;
+  writeBlacklist(root, kept);
+  return true;
+}
+
+/**
+ * Throws `BLACKLISTED:<id>` when any of the texts matches an entry. Only with the guard on;
+ * every memory write and every restore (lifecycle undo and merge) calls it.
+ */
+export function assertNotBlacklisted(root: string, texts: string[]): void {
+  if (!memoryGuardEnabled()) return;
+  for (const entry of readBlacklist(root)) {
+    let matched = false;
+    try {
+      matched = texts.some(text => blacklistMatches(entry, text));
+    } catch (error) {
+      throw new Error(`blacklist entry ${entry.id} cannot be checked: ${(error as Error).message}; repair or remove it`);
+    }
+    if (matched) throw new Error(`BLACKLISTED:${entry.id}`);
+  }
+}

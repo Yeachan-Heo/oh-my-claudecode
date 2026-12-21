@@ -66,7 +66,7 @@ beforeAll(() => {
   const outside = new Database(outsideDb);
   outside.exec('CREATE TABLE secret (v TEXT); INSERT INTO secret VALUES (\'s\');');
   outside.close();
-});
+}, 60_000);
 
 afterAll(() => {
   rmSync(base, { recursive: true, force: true });
@@ -131,6 +131,20 @@ describe('sqlite_read reads', () => {
     const text = textOf(result);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(16 * 1024);
     expect(text).toMatch(/\d+ bytes cut/);
+  });
+
+  it('reports a byte-budget cut at the number of rows returned, not at the row cap', async () => {
+    const path = join(sandbox.root, 'byte-budget.db');
+    const db = new Database(path);
+    db.exec('CREATE TABLE big (id INTEGER PRIMARY KEY, data BLOB);');
+    const insert = db.prepare('INSERT INTO big (data) VALUES (?)');
+    const blob = Buffer.alloc(512 * 1024, 7);
+    for (let index = 0; index < 3; index += 1) insert.run(blob);
+    db.close();
+    const result = await sqliteRead({ path, query: 'SELECT data FROM big' });
+    const text = textOf(result);
+    expect(text).toContain('[results cut at 2 rows]');
+    expect(text).not.toContain('[results cut at 1000 rows]');
   });
 
   it('frames the result as untrusted data', async () => {
