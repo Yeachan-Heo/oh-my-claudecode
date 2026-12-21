@@ -15,6 +15,11 @@ vi.mock("child_process", async (importOriginal) => {
   return { ...actual, spawn: vi.fn(actual.spawn), spawnSync: vi.fn(actual.spawnSync) };
 });
 
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs")>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
+
 vi.mock("../../platform/process-utils.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../platform/process-utils.js")>();
   return { ...actual, getProcessStartIdentitySync: vi.fn(actual.getProcessStartIdentitySync) };
@@ -304,6 +309,72 @@ describe("speak", () => {
     expect(existsSync(lock)).toBe(false);
     await waitFor(() => written(out));
     expect(readFileSync(out, "utf8")).toBe("after the stale lock");
+  });
+
+  it("removes the spoken text and speaker record when the engine cannot start", async () => {
+    const stateDir = join(dir, "omc-home", "state");
+    speak("missing engine", { env: { ...process.env, OMC_VOICE_TTS_CMD: `missing-tts-${randomUUID()} {text_path}` } });
+
+    await waitFor(
+      () =>
+        !existsSync(join(stateDir, "voice-speaker.pid")) &&
+        readdirSync(stateDir).every((name) => !name.startsWith("voice-speech-")),
+    );
+  });
+
+  it("keeps the speaker record when the start identity cannot be verified", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `4242\nrecorded-identity\n${text}\n`);
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce(null);
+    expect(stopSpeaking()).toBe(false);
+    expect(existsSync(record)).toBe(true);
+    expect(existsSync(text)).toBe(true);
+
+    // A later stop with a verified identity still ends the speaker that the first attempt could not verify.
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce("recorded-identity");
+      expect(stopSpeaking()).toBe(true);
+    } finally {
+      kill.mockRestore();
+    }
+    expect(existsSync(record)).toBe(false);
+    expect(existsSync(text)).toBe(false);
+  });
+
+  it("does not start a second engine while the running speaker cannot be verified", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `4242\nrecorded-identity\n${text}\n`);
+    const out = join(dir, "second.txt");
+    fakeEngine(dir, "second-tts", `cat "$1" > "${out}"`);
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce(null);
+    expect(() => speak("second", { env: { ...process.env, OMC_VOICE_TTS_CMD: "second-tts {text_path}" } })).toThrow(
+      "could not verify the running speaker",
+    );
+    expect(existsSync(out)).toBe(false);
+    expect(existsSync(record)).toBe(true);
+    expect(existsSync(text)).toBe(true);
+  });
+
+  it("treats a speaker record removed by the runner as absent", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "voice-speaker.pid"), `4242\nrecorded-identity\n/x\n`);
+    vi.mocked(readFileSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("the runner removed the record"), { code: "ENOENT" });
+    });
+
+    expect(stopSpeaking()).toBe(false);
   });
 });
 
