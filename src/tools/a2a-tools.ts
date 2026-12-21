@@ -105,7 +105,7 @@ function registryTaskText(agent: string, task: StoredDeliveryResult): string {
 
 /**
  * The trust path when `agent` is an accepted peer, else the registry path. Both read the journal record of the key, under
- * the scope `a2a.<agent>`, and both report the remote state.
+ * the scope `a2a-<agent>`, and both report the remote state.
  */
 async function taskOf(
   agent: string,

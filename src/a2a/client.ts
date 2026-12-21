@@ -9,7 +9,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { beginEffect, readEffectRecord, sha256Hex, transitionEffect, type EffectReceipt } from '../features/effect-journal/journal.js';
+import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../features/effect-journal/journal.js';
+import type { EffectReceipt } from '../features/effect-journal/types.js';
 import { open, readChannel, seal } from './channel.js';
 import { checkMessage, guardEnabled } from './guard.js';
 import { rpcMethods } from './rpc.js';
@@ -230,11 +231,11 @@ function recordTask(ctx: PeerContext, scope: string, key: string, bindingSha256:
     projection: { a2a_state: result.status.state },
     source: 'provider',
   };
-  transitionEffect({ stateDir: ctx.stateDir, scope, key, bindingSha256, to: 'dispatched', receipt });
+  transitionEffect({ stateDir: ctx.stateDir, scope, key, bindingSha256, to: 'accepted', receipt });
 }
 
 async function sendRecorded(ctx: PeerContext, text: string, contextId: string | undefined, key: string, messageId: string): Promise<A2aSendResult> {
-  const scope = `a2a.${ctx.peer.name}`;
+  const scope = `a2a-${ctx.peer.name}`;
   const bindingSha256 = sha256Hex(JSON.stringify([ctx.peer.name, text, contextId ?? null]));
   const begun = beginEffect({ stateDir: ctx.stateDir, scope, key, bindingSha256 });
   if (begun.status === 'binding_conflict') throw new IdempotencyConflictError();
@@ -272,7 +273,7 @@ async function sendRecorded(ctx: PeerContext, text: string, contextId: string | 
 
 /** The task id stored under a key, or what the journal says when there is none. Writes nothing. */
 function storedTaskId(stateDir: string, peer: string, key: string): { kind: 'task'; taskId: string } | StoredPeerTask {
-  const record = readEffectRecord(stateDir, `a2a.${peer}`, key);
+  const record = readEffectRecord(stateDir, `a2a-${peer}`, key);
   if (!record) return { kind: 'not_found' };
   if (record.state === 'rejected') return { kind: 'refused' };
   const taskId = record.receipt?.receipt_id;
@@ -282,6 +283,6 @@ function storedTaskId(stateDir: string, peer: string, key: string): { kind: 'tas
 async function readStored(ctx: PeerContext, key: string, taskId: string): Promise<StoredPeerTask> {
   const answer = await peerCall(ctx, rpcMethods({}).get, { id: taskId });
   if (!answer.ok) throw new Error(`peer ${ctx.peer.name} refused the read: ${answer.refusal}`);
-  recordTask(ctx, `a2a.${ctx.peer.name}`, key, undefined, answer.result);
+  recordTask(ctx, `a2a-${ctx.peer.name}`, key, undefined, answer.result);
   return { kind: 'task', ...resultOf(ctx, answer.result) };
 }

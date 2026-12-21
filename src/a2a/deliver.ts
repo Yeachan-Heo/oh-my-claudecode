@@ -11,6 +11,7 @@
  */
 
 import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../features/effect-journal/journal.js';
+import type { EffectState } from '../features/effect-journal/types.js';
 import { A2aRefusal, fetchAgentCard, fetchWithAuthRetry, isAllowedEndpoint } from './card.js';
 import type { A2aAgentEntry } from './registry.js';
 import { rpcMethods, type RpcMethods } from './rpc.js';
@@ -176,7 +177,7 @@ async function storedTask(input: StoredDeliveryInput): Promise<StoredTask> {
 }
 
 function scopeOf(agent: A2aAgentEntry): string {
-  return `a2a.${agent.name}`;
+  return `a2a-${agent.name}`;
 }
 
 /** The agent card and its endpoint; undefined when the card's url is not an allowed endpoint. */
@@ -238,7 +239,10 @@ async function readStoredTask(delivery: Delivery, taskId: string): Promise<Deliv
   return report(delivery, task);
 }
 
-/** Store the remote task id and the local status, then return the status. The record stays open for later reads. */
+/**
+ * The remote agent took the message: settle the record as accepted with the task id, then return the status. A settled
+ * record never changes, so later reads ask the remote agent for the state.
+ */
 function report(delivery: Delivery, task: RemoteTask): DeliverResult {
   const status = statusOf(task);
   transitionEffect({
@@ -246,7 +250,7 @@ function report(delivery: Delivery, task: RemoteTask): DeliverResult {
     scope: delivery.scope,
     key: delivery.key,
     bindingSha256: delivery.bindingSha256,
-    to: 'dispatched',
+    to: 'accepted',
     receipt: { decision: 'accepted', receipt_id: task.id, projection: { a2a_state: status }, source: 'provider' },
   });
   return { status, taskId: task.id };
@@ -258,23 +262,29 @@ function statusOf(task: RemoteTask): DeliverStatus {
 }
 
 function markDispatched(delivery: Delivery): void {
-  transitionEffect({
-    stateDir: delivery.stateDir,
-    scope: delivery.scope,
-    key: delivery.key,
-    bindingSha256: delivery.bindingSha256,
-    to: 'dispatched',
-  });
+  advance(delivery, 'intent', 'dispatched');
 }
 
 function markOutcomeUnknown(delivery: Delivery): void {
-  transitionEffect({
-    stateDir: delivery.stateDir,
-    scope: delivery.scope,
-    key: delivery.key,
-    bindingSha256: delivery.bindingSha256,
-    to: 'outcome_unknown',
-  });
+  advance(delivery, 'dispatched', 'outcome_unknown');
+}
+
+/**
+ * Move a record from `from` to `to`. A record that is no longer in `from` keeps its state: a resend of a key that was
+ * already dispatched or unknown, or a concurrent call that moved it first.
+ */
+function advance(delivery: Delivery, from: EffectState, to: EffectState): void {
+  try {
+    transitionEffect({
+      stateDir: delivery.stateDir,
+      scope: delivery.scope,
+      key: delivery.key,
+      bindingSha256: delivery.bindingSha256,
+      to,
+    });
+  } catch (error) {
+    if (readEffectRecord(delivery.stateDir, delivery.scope, delivery.key)?.state === from) throw error;
+  }
 }
 
 /** One JSON-RPC call through the authenticated send. Throws on transport errors and non-2xx answers. */
