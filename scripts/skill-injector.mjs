@@ -13,6 +13,7 @@
 import { readStdin } from './lib/stdin.mjs';
 import { createRequire } from 'module';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { promptPointerBlock } from './lib/code-pointers.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
@@ -224,13 +225,16 @@ async function main() {
       } catch { /* silent - trace is best-effort */ }
     }
 
-    if (matchingSkills.length > 0) {
-      const sanitize = await loadContextText();
+    // The code-pointers block (OMC_CODE_POINTERS=1) follows the skill descriptors in the same additionalContext.
+    const sanitize = matchingSkills.length > 0 ? await loadContextText() : null;
+    const skillsText = matchingSkills.length > 0 ? formatSkillsMessage(matchingSkills, sanitize) : '';
+    const context = [skillsText, await promptPointerBlock(directory, prompt)].filter(Boolean).join('\n\n');
+    if (context) {
       console.log(JSON.stringify({
         continue: true,
         hookSpecificOutput: {
           hookEventName: 'UserPromptSubmit',
-          additionalContext: formatSkillsMessage(matchingSkills, sanitize)
+          additionalContext: context
         }
       }));
     } else {

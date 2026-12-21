@@ -37,6 +37,7 @@ import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, je
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { agentPointerBlock } from './lib/code-pointers.mjs';
 import { recordTurnTool } from './lib/plan-turn-guard.mjs';
 import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
@@ -3033,12 +3034,32 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
   }
 }
 
+// Code pointers (OMC_CODE_POINTERS_AGENTS=1): an allowed Agent or Task call runs with the block at the end of its prompt, through
+// updatedInput with permissionDecision allow, as the hook did before. A refusal or an ask is left as it is.
+function withCodePointers(output, input) {
+  if (!codePointerBlock) return output;
+  const hook = output.hookSpecificOutput;
+  if (hook && (hook.permissionDecision === 'deny' || hook.permissionDecision === 'ask')) return output;
+  const base = hook?.updatedInput ?? input?.tool_input ?? input?.toolInput ?? {};
+  if (typeof base.prompt !== 'string' || base.prompt === '') return output;
+  return {
+    ...output,
+    hookSpecificOutput: {
+      ...(hook ?? { hookEventName: 'PreToolUse' }),
+      permissionDecision: 'allow',
+      permissionDecisionReason: 'Index pointers added to the subagent prompt.',
+      updatedInput: { ...base, prompt: `${base.prompt}\n\n${codePointerBlock}` },
+    },
+  };
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
   output = withRewriteNote(output);
   output = withContentRuleContext(output);
+  output = withCodePointers(output, input);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
   // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
@@ -3097,6 +3118,9 @@ function emitPreToolUseOutput(output, input, space = 0) {
 // deny reason, and every output of the hook is cleaned and bounded in emitPreToolUseOutput, only when the switch is on. main()
 // loads the module right after it reads the input; with the switch off nothing is imported.
 let contextText = null;
+// Code pointers (OMC_CODE_POINTERS_AGENTS=1): the block for the prompt of the Agent or Task call being decided, set in main and added
+// to an allowed call by withCodePointers. Empty while the switch is off or the call is not an Agent or Task call.
+let codePointerBlock = '';
 // Texts that a refusal asks the model to give back exactly (the expected /goal objective): cleanHookOutput does not cut them.
 const wholeTexts = [];
 // Plan write guard (opt-in, OMC_PLANNER_WRITE_GUARD=1): a Write, Edit, MultiEdit or NotebookEdit call made inside a
@@ -4016,6 +4040,8 @@ async function main() {
 
     if (toolName === 'Task' || toolName === 'Agent') {
       const toolInput = data.toolInput || data.tool_input || null;
+      const pointerPrompt = (updatedToolInput || toolInput)?.prompt;
+      codePointerBlock = await agentPointerBlock(directory, typeof pointerPrompt === 'string' ? pointerPrompt : '');
       // Reflect any injected per-agent model (issue #3242) in the advisory label.
       message = await generateAgentSpawnMessage(updatedToolInput || toolInput, stateDir, directory, todoStatus, sessionId);
       delegationHint = toolInput && typeof toolInput === 'object' ? await delegationHintFor(toolName, toolInput, data, directory, sessionId) : ''; // coordinator hint (point delegation), context only

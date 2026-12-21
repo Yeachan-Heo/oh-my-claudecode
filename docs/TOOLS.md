@@ -1326,9 +1326,9 @@ Mermaid source (`graph LR`) of a symbol: its callers up to `depth` steps (1 to 3
 
 ### Prompt pointers
 
-With `OMC_CODE_POINTERS=1`, the `UserPromptSubmit` hook adds up to three definitions that a task prompt most likely means, as an `Index pointers for this prompt` block with `path:start-end name` lines. The request is the prompt without `<task>` and `<issue>` wrappers and without sentences about how to work; secrets are written as `[redacted]`. A prompt without an action word, a low-confidence match (a second candidate within one matched word) and a block that is not ready within 2.5 seconds give no block. The block only points; it never asks for an edit.
+With `OMC_CODE_POINTERS=1`, the `UserPromptSubmit` hook (`skill-injector.mjs`) adds up to three definitions that a task prompt most likely means, as an `Index pointers for this prompt` block with `path:start-end name` lines. The request is the prompt without `<task>` and `<issue>` wrappers and without sentences about how to work; secrets are written as `[redacted]`. A prompt without an action word, a low-confidence match (a second candidate within one matched word) and a block that is not ready within 2.5 seconds give no block. The block only points; it never asks for an edit.
 
-With `OMC_CODE_POINTERS_AGENTS=1`, the `PreToolUse` hook for `Agent` and `Task` adds the same block to the subagent prompt through `updatedInput`. That hook sets `permissionDecision` to `allow` for the call, so the subagent prompt is not shown for approval.
+With `OMC_CODE_POINTERS_AGENTS=1`, the `PreToolUse` hook (`pre-tool-enforcer.mjs`) for `Agent` and `Task` adds the same block to the subagent prompt through `updatedInput`. For that call the hook sets `permissionDecision` to `allow`, so the subagent prompt is not shown for approval. The block is computed inside those hooks, which are registered either way: with both switches off no extra hook process starts and nothing from the pointer module is loaded.
 
 ## Enabling Tool Groups
 

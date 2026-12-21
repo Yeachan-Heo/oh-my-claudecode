@@ -61,9 +61,7 @@ const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason:
 
 // Hooks whose first awaited call in main is not a payload-dependent effect in any scenario.
 // For these the static check replaces the empty-stdin check.
-// code-pointers.mjs answers silently unless OMC_CODE_POINTERS or OMC_CODE_POINTERS_AGENTS is 1; its switched-on paths
-// need a git index and are covered by src/__tests__/code-pointers-hook.test.ts.
-const STATIC_STDIN_ONLY = new Set(['workflow-drift-guard.mjs', 'code-simplifier.mjs', 'code-pointers.mjs']);
+const STATIC_STDIN_ONLY = new Set(['workflow-drift-guard.mjs', 'code-simplifier.mjs']);
 
 const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
   // A fresh update-check cache keeps session-start from querying the npm registry,
@@ -119,8 +117,6 @@ const SCENARIOS: Scenario[] = [
   { id: 'ptv-bash', script: 'post-tool-verifier.mjs', payload: post('Bash', { command: 'npm test' }, { stdout: 'Tests 3 passed', stderr: '', interrupted: false, isImage: false }) },
   { id: 'ptv-edit', script: 'post-tool-verifier.mjs', payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }) },
   { id: 'ptv-agent-remember', script: 'post-tool-verifier.mjs', payload: post('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix' }, { content: [{ type: 'text', text: 'Done. <remember>tests live in src</remember>' }], totalTokens: 12000, totalToolUseCount: 4, totalDurationMs: 9000 }) },
-  { id: 'code-pointers-prompt-off', script: 'code-pointers.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'Fix the retry upload backoff', cwd: '$PROJ' } },
-  { id: 'code-pointers-agent-off', script: 'code-pointers.mjs', payload: { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: { prompt: 'Fix the retry upload backoff', subagent_type: 'executor' }, cwd: '$PROJ' } },
   { id: 'pm-read', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
