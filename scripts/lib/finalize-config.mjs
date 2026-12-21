@@ -2,10 +2,12 @@
 // ultragoal gate all read it through readProjectFinalizeSection, so they agree on the same section. Plain JavaScript so the
 // standalone hook can import it.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { gitTop } from './finalize-receipts.mjs';
 
-/** Removes // and block comments and trailing commas outside strings. */
-export function stripJsonc(text) {
+// Comments are removed first, string-aware. The trailing-comma pass then runs on comment-free text, so a comma inside a
+// string literal (grep -E 'foo{1,}', echo [a,]) is never touched.
+function stripComments(text) {
   let out = '';
   let inString = false;
   for (let i = 0; i < text.length; i++) {
@@ -29,31 +31,68 @@ export function stripJsonc(text) {
     }
     out += ch;
   }
-  return out.replace(/,(\s*[}\]])/g, '$1');
+  return out;
+}
+
+/** Removes // and block comments and trailing commas outside strings. */
+export function stripJsonc(text) {
+  const noComments = stripComments(text);
+  const closing = /\s*[}\]]/y;
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < noComments.length; i++) {
+    const ch = noComments[i];
+    if (inString) {
+      out += ch;
+      if (ch === '\\') out += noComments[++i] ?? '';
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    if (ch === ',') {
+      closing.lastIndex = i + 1;
+      if (closing.test(noComments)) continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** The project directory of the finalize gate: the git top-level of cwd, or cwd itself outside a repository. */
+export function projectRoot(cwd) {
+  return gitTop(cwd) ?? resolve(cwd);
 }
 
 export function projectConfigPath(cwd) {
-  return join(cwd, '.claude', 'omc.jsonc');
-}
-
-/** The parsed project config object, or {} when the file is missing. A malformed file throws. */
-export function readProjectConfigObject(cwd) {
-  const path = projectConfigPath(cwd);
-  if (!existsSync(path)) return {};
-  return JSON.parse(stripJsonc(readFileSync(path, 'utf8')));
+  return join(projectRoot(cwd), '.claude', 'omc.jsonc');
 }
 
 /**
- * The `finalize` section of the project config, or null when there is none. A config that cannot be read counts as no
- * section: the gate then reports that nothing is configured instead of failing the caller.
+ * The parsed project config object, or {} when the file is missing. A file that cannot be parsed, or whose top level is not an
+ * object, throws with its path: a broken config must not read as no config.
+ */
+export function readProjectConfigObject(cwd) {
+  const path = projectConfigPath(cwd);
+  if (!existsSync(path)) return {};
+  let config;
+  try {
+    config = JSON.parse(stripJsonc(readFileSync(path, 'utf8')));
+  } catch (error) {
+    throw new Error(`${path} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) throw new Error(`${path} cannot be read: the top level must be an object`);
+  return config;
+}
+
+/**
+ * The `finalize` section of the project config, or null when there is none. A malformed config or section throws (see
+ * readProjectConfigObject): callers report it, they do not treat it as no section.
  */
 export function readProjectFinalizeSection(cwd) {
-  try {
-    const section = readProjectConfigObject(cwd).finalize;
-    return section !== null && typeof section === 'object' && !Array.isArray(section) ? section : null;
-  } catch {
-    return null;
-  }
+  const section = readProjectConfigObject(cwd).finalize;
+  if (section === undefined || section === null) return null;
+  if (typeof section !== 'object' || Array.isArray(section)) throw new Error(`${projectConfigPath(cwd)} cannot be read: the finalize section must be an object`);
+  return section;
 }
 
 /**
