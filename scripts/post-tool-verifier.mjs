@@ -1421,8 +1421,9 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error).
-    if ((process.env.OMC_JEV || '').includes('compaction')) {
+    // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error). A write that reported a failure
+    // changed no file and resolves no error, so it is not recorded.
+    if ((process.env.OMC_JEV || '').includes('compaction') && !structuredWriteFailure) {
       try {
         (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data, process.env, listRecord);
       } catch { /* never breaks the hook */ }
