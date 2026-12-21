@@ -132,6 +132,8 @@ describe('DAP client over stdio', () => {
     const client = await startFake();
 
     await expect(client.request('x-delayed', {}, 20)).rejects.toBeInstanceOf(DapTimeoutError);
+    // The adapter emits this after it writes the late response, so the next request proves the late frame was handled.
+    await expect(client.waitForEvent(['delayed-answered'], 2_000)).resolves.toMatchObject({ event: 'delayed-answered' });
     await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
   });
 
@@ -190,10 +192,19 @@ describe('DAP client over stdio', () => {
   });
 
   it('closes a connection when the adapter exits but a descendant keeps stdout open', async () => {
-    const client = await start(spec('orphan', [fakePath, '--orphan-stdout-ms', '5000']));
+    const orphanPidFile = join(work, 'orphan.pid');
+    const client = await start(
+      spec('orphan', [fakePath, '--orphan-stdout-ms', '5000', '--orphan-pid-file', orphanPidFile]),
+    );
 
     await expect(client.request('initialize', {})).rejects.toThrow(/exited \(code 0\)/);
     expect(client.isClosed).toBe(true);
+    await vi.waitFor(() => expect(existsSync(orphanPidFile)).toBe(true), { timeout: 2_000 });
+    const orphanPid = Number(readFileSync(orphanPidFile, 'utf8'));
+
+    client.dispose();
+
+    await vi.waitFor(() => expect(() => process.kill(orphanPid, 0)).toThrow(), { timeout: 2_000 });
   });
 
   it('keeps delivering events when the handler throws', async () => {

@@ -2,8 +2,8 @@
 // `--port <n>` or `--socket <path>` it speaks the same protocol over a loopback port or a unix socket it listens on, after
 // `--listen-after-ms <n>`; `--pre-connect-log-bytes <n>` writes that many bytes to stderr before it listens. `--pid-file
 // <path>` records its pid, `--hang-before-listen` stays alive without listening, `--exit-before-listen-ms <n>` exits
-// before listening, and `--orphan-stdout-ms <n>` leaves a child holding stdout after the adapter exits. Tests write it to
-// a file and start it with node.
+// before listening, and `--orphan-stdout-ms <n>` leaves a child holding stdout after the adapter exits (`--orphan-pid-file
+// <path>` records that child's pid). Tests write it to a file and start it with node.
 //
 // Requests it handles: initialize (answers, then emits initialized), disconnect (answers, then exits), x-exit (answers,
 // then exits at once), x-delayed (answers after 100 ms), x-invalid-frame (writes a framed JSON null, then answers),
@@ -52,7 +52,10 @@ function serve(input, output) {
         process.exit(0);
         return;
       case 'x-delayed':
-        setTimeout(() => respond(request, {}), 100);
+        setTimeout(() => {
+          respond(request, {});
+          emit('delayed-answered', {});
+        }, 100);
         return;
       case 'x-invalid-frame':
         output.write('Content-Length: 4\r\n\r\nnull');
@@ -100,7 +103,12 @@ const pidFile = option('--pid-file');
 if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
 const orphanStdoutMs = option('--orphan-stdout-ms');
 if (orphanStdoutMs !== undefined) {
-  spawn(process.execPath, ['-e', 'setTimeout(() => {}, ' + Number(orphanStdoutMs) + ')'], { stdio: ['ignore', 'inherit', 'inherit'] });
+  const orphanPidFile = option('--orphan-pid-file');
+  const orphanScript =
+    (orphanPidFile !== undefined
+      ? 'require("node:fs").writeFileSync(' + JSON.stringify(orphanPidFile) + ', String(process.pid)); '
+      : '') + 'setTimeout(() => {}, ' + Number(orphanStdoutMs) + ')';
+  spawn(process.execPath, ['-e', orphanScript], { stdio: ['ignore', 'inherit', 'inherit'] });
   process.exit(0);
 }
 const exitBeforeListenMs = option('--exit-before-listen-ms');
