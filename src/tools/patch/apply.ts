@@ -13,7 +13,7 @@ import { planPatch, type PatchTargetResolver, type PlannedChange } from './plan.
 import {
   PlannedFileChangedError,
   removePlannedFile,
-  snapshotProjectFile,
+  snapshotRollbackFile,
   writePlannedFile,
   type PlannedFile,
 } from './project-files.js';
@@ -129,7 +129,7 @@ function restoreChanges(changes: PlannedChange[], root: string, restore: PatchRe
         stuck.push(relative(root, change.path));
         continue;
       }
-      const planned = snapshotProjectFile(change.path);
+      const planned = snapshotRollbackFile(change.path, change.planned);
       restore(change.path, change.before, change.mode, planned);
     } catch {
       stuck.push(relative(root, change.path));

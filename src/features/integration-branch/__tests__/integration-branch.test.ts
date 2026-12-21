@@ -1,301 +1,28 @@
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { integrationBranchStatus, syncIntegrationBranch } from '../index.js';
 import {
-  configureIntegrationBranch,
-  integrationBranchStatus,
-  syncIntegrationBranch,
-} from '../index.js';
+  cleanupFixture,
+  commitFile,
+  configure,
+  createRepo,
+  git,
+  isAncestor,
+  scenarioRepo,
+  setupFixture,
+  worktreeCount,
+} from './fixtures.js';
 
-const GIT_ENV = {
-  ...process.env,
-  GIT_AUTHOR_NAME: 'Test',
-  GIT_AUTHOR_EMAIL: 'test@example.invalid',
-  GIT_COMMITTER_NAME: 'Test',
-  GIT_COMMITTER_EMAIL: 'test@example.invalid',
-};
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'commit.gpgSign=false', ...args], {
-    cwd,
-    encoding: 'utf8',
-    env: GIT_ENV,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim();
-}
-
-function isAncestor(repo: string, ancestor: string, descendant: string): boolean {
-  try {
-    git(repo, 'merge-base', '--is-ancestor', ancestor, descendant);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function commitFile(repo: string, path: string, content: string, message: string): string {
-  writeFileSync(join(repo, path), content);
-  git(repo, 'add', '--', path);
-  git(repo, 'commit', '-q', '-m', message);
-  return git(repo, 'rev-parse', 'HEAD');
-}
-
-function worktreeCount(repo: string): number {
-  return git(repo, 'worktree', 'list', '--porcelain')
-    .split('\n')
-    .filter((line) => line.startsWith('worktree ')).length;
-}
-
-let root: string;
+let root = '';
 
 beforeEach(() => {
-  // The feature runs git with the process environment: a merge commit needs an identity,
-  // and CI runners have no global git identity.
-  vi.stubEnv('GIT_AUTHOR_NAME', 'Test');
-  vi.stubEnv('GIT_AUTHOR_EMAIL', 'test@example.invalid');
-  vi.stubEnv('GIT_COMMITTER_NAME', 'Test');
-  vi.stubEnv('GIT_COMMITTER_EMAIL', 'test@example.invalid');
-  root = mkdtempSync(join(tmpdir(), 'omc-integration-branch-test-'));
+  root = setupFixture();
 });
 
 afterEach(() => {
-  vi.unstubAllEnvs();
-  rmSync(root, { recursive: true, force: true });
-});
-
-/** A repository on `main` whose `.omc/` state root is git-ignored unless `ignoreOmc` is false. */
-function createRepo(ignoreOmc = true): string {
-  const repo = join(root, 'repo');
-  mkdirSync(repo);
-  git(repo, 'init', '-q', '-b', 'main');
-  writeFileSync(join(repo, '.gitignore'), ignoreOmc ? '.omc/\n' : '');
-  git(repo, 'add', '.gitignore');
-  git(repo, 'commit', '-q', '-m', 'init');
-  return repo;
-}
-
-/** `main` with branches `a` and `b`, each adding a file of its own. */
-function scenarioRepo(): string {
-  const repo = createRepo();
-  commitFile(repo, 'base.txt', 'base\n', 'base');
-  git(repo, 'checkout', '-q', '-b', 'a');
-  commitFile(repo, 'a.txt', 'a\n', 'a');
-  git(repo, 'checkout', '-q', 'main');
-  git(repo, 'checkout', '-q', '-b', 'b');
-  commitFile(repo, 'b.txt', 'b\n', 'b');
-  git(repo, 'checkout', '-q', 'main');
-  return repo;
-}
-
-function configure(repo: string, sourceRefs: string[] = ['a', 'b'], replace = false) {
-  return configureIntegrationBranch({
-    repoPath: repo,
-    baseRef: 'main',
-    integrationBranch: 'integration',
-    sourceRefs,
-    replace,
-  });
-}
-
-describe('configure', () => {
-  it('writes the plan under the git-ignored OMC state root with an empty sync receipt', () => {
-    const repo = scenarioRepo();
-    const payload = configure(repo);
-
-    expect(payload.changed).toBe(true);
-    expect(payload.plan.last_sync).toBeNull();
-    expect(payload.plan.source_refs).toEqual(['a', 'b']);
-    expect(payload.plan_file.endsWith(join('.omc', 'integration-branch.json'))).toBe(true);
-    expect(existsSync(payload.plan_file)).toBe(true);
-  });
-
-  it('writes the plan under OMC_STATE_DIR when that puts the state root outside the repository', () => {
-    const repo = scenarioRepo();
-    vi.stubEnv('OMC_STATE_DIR', join(root, 'state'));
-    const payload = configure(repo);
-    expect(payload.plan_file.startsWith(join(root, 'state'))).toBe(true);
-    expect(existsSync(payload.plan_file)).toBe(true);
-  });
-
-  it('refuses a base or source alias that resolves to the integration branch', () => {
-    const repo = scenarioRepo();
-    expect(() =>
-      configureIntegrationBranch({
-        repoPath: repo,
-        baseRef: 'HEAD',
-        integrationBranch: 'main',
-        sourceRefs: ['a'],
-        replace: false,
-      }),
-    ).toThrow(/must not also be the configured base ref/);
-    expect(() =>
-      configureIntegrationBranch({
-        repoPath: repo,
-        baseRef: 'refs/heads/main',
-        integrationBranch: 'main',
-        sourceRefs: ['a'],
-        replace: false,
-      }),
-    ).toThrow(/must not also be the configured base ref/);
-    expect(() =>
-      configureIntegrationBranch({
-        repoPath: repo,
-        baseRef: 'a',
-        integrationBranch: 'main',
-        sourceRefs: ['HEAD'],
-        replace: false,
-      }),
-    ).toThrow(/must not also be a source branch/);
-  });
-
-  it('refuses a symbolic integration branch that points at the base ref', () => {
-    const repo = scenarioRepo();
-    git(repo, 'symbolic-ref', 'refs/heads/integration', 'refs/heads/main');
-    const headBefore = git(repo, 'rev-parse', 'refs/heads/main');
-    expect(() => configure(repo)).toThrow(/symbolic ref/);
-    expect(git(repo, 'rev-parse', 'refs/heads/main')).toBe(headBefore);
-    expect(git(repo, 'symbolic-ref', '--quiet', 'refs/heads/integration')).toBe('refs/heads/main');
-  });
-
-  it('refuses status when the configured integration branch became a symbolic ref', () => {
-    const repo = scenarioRepo();
-    configure(repo);
-    git(repo, 'symbolic-ref', 'refs/heads/integration', 'refs/heads/main');
-    expect(() => integrationBranchStatus({ repoPath: repo })).toThrow(/symbolic ref/);
-  });
-
-  it('refuses a plan file that the repository does not ignore', () => {
-    const repo = createRepo(false);
-    commitFile(repo, 'base.txt', 'base\n', 'base');
-    expect(() => configure(repo, ['main'])).toThrow(/must be ignored/);
-  });
-
-  it('refuses a different plan without --replace and resets the receipt with it', () => {
-    const repo = scenarioRepo();
-    configure(repo);
-    expect(() => configure(repo, ['b'])).toThrow(/--replace/);
-
-    const replaced = configure(repo, ['b'], true);
-    expect(replaced.plan.source_refs).toEqual(['b']);
-    expect(replaced.plan.last_sync).toBeNull();
-  });
-
-  it('rejects an integration branch that is also the base ref', () => {
-    const repo = scenarioRepo();
-    expect(() =>
-      configureIntegrationBranch({
-        repoPath: repo,
-        baseRef: 'main',
-        integrationBranch: 'main',
-        sourceRefs: ['a'],
-      }),
-    ).toThrow(/base ref/);
-  });
-});
-
-describe('status', () => {
-  it('reports never_synced for a configured plan without a receipt', () => {
-    const repo = scenarioRepo();
-    configure(repo);
-    const status = integrationBranchStatus({ repoPath: repo });
-
-    expect(status.status).toBe('drifted');
-    expect(status.sync_required).toBe(true);
-    expect(status.drift_reasons).toEqual([{ kind: 'never_synced' }]);
-    expect(status.remote_refresh.requested).toBe(false);
-  });
-
-  it('fails when no plan was configured', () => {
-    const repo = scenarioRepo();
-    expect(() => integrationBranchStatus({ repoPath: repo })).toThrow(/not found/);
-  });
-
-  it('refresh-remotes fetches only the configured tracking refs and leaves the bare remote alone', () => {
-    const repo = scenarioRepo();
-    const bare = join(root, 'origin.git');
-    git(root, 'init', '-q', '--bare', '-b', 'main', bare);
-    git(repo, 'remote', 'add', 'origin', bare);
-    git(repo, 'push', '-q', 'origin', 'main', 'a');
-    git(repo, 'fetch', '-q', 'origin');
-
-    configureIntegrationBranch({
-      repoPath: repo,
-      baseRef: 'origin/main',
-      integrationBranch: 'integration',
-      sourceRefs: ['origin/a'],
-    });
-    syncIntegrationBranch({ repoPath: repo, execute: true });
-
-    // A second clone moves the remote's `a` past the receipt.
-    const other = join(root, 'other');
-    git(root, 'clone', '-q', bare, other);
-    git(other, 'checkout', '-q', '-b', 'a', 'origin/a');
-    commitFile(other, 'a2.txt', 'a2\n', 'a2');
-    git(other, 'push', '-q', 'origin', 'a');
-    const bareBefore = git(bare, 'for-each-ref', '--format=%(refname) %(objectname)');
-
-    const status = integrationBranchStatus({ repoPath: repo, refreshRemotes: true });
-    expect(status.remote_refresh.remotes).toEqual(['origin']);
-    expect(status.drift_reasons.map((reason) => reason.kind)).toEqual(['source_ref_moved']);
-    expect(status.resolved.sources[0].sha).toBe(git(other, 'rev-parse', 'HEAD'));
-
-    const synced = syncIntegrationBranch({ repoPath: repo, execute: true });
-    expect(synced.candidate_source).toBe('incremental');
-    expect(git(bare, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(bareBefore);
-  });
-
-  it('resolves and refreshes an upstream stored under a custom fetch destination', () => {
-    const repo = scenarioRepo();
-    const bare = join(root, 'custom-origin.git');
-    git(root, 'init', '-q', '--bare', '-b', 'main', bare);
-    git(repo, 'remote', 'add', 'origin', bare);
-    git(repo, 'config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/custom/*');
-    configure(repo);
-    const local = syncIntegrationBranch({ repoPath: repo, execute: true }).candidate_sha;
-    const tree = git(repo, 'rev-parse', `${local}^{tree}`);
-    const remoteOnly = git(repo, 'commit-tree', tree, '-p', String(local), '-m', 'upstream only');
-    git(repo, 'push', '-q', 'origin', `${remoteOnly}:refs/heads/integration`);
-    git(repo, 'config', 'branch.integration.remote', 'origin');
-    git(repo, 'config', 'branch.integration.merge', 'refs/heads/integration');
-
-    const status = integrationBranchStatus({ repoPath: repo, refreshRemotes: true });
-    expect(status.resolved.integration.upstream).toMatchObject({
-      ref: 'refs/remotes/custom/integration',
-      sha: remoteOnly,
-    });
-    expect(status.drift_reasons.map((reason) => reason.kind)).toContain('integration_remote_head_moved');
-    const synced = syncIntegrationBranch({ repoPath: repo, execute: true });
-    expect(synced.status).toBe('synced');
-    expect(synced.candidate_source).toBe('remote_reconciled');
-    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(remoteOnly);
-  });
-
-  it('reports a moved integration upstream as remote_ahead', () => {
-    const repo = scenarioRepo();
-    const bare = join(root, 'origin.git');
-    git(root, 'init', '-q', '--bare', '-b', 'main', bare);
-    git(repo, 'remote', 'add', 'origin', bare);
-    configure(repo);
-    const local = syncIntegrationBranch({ repoPath: repo, execute: true }).candidate_sha;
-
-    // The upstream gets one commit the local integration branch does not have.
-    const tree = git(repo, 'rev-parse', `${local}^{tree}`);
-    const remoteOnly = git(repo, 'commit-tree', tree, '-p', String(local), '-m', 'upstream only');
-    git(repo, 'push', '-q', 'origin', `${remoteOnly}:refs/heads/integration`);
-    git(repo, 'config', 'branch.integration.remote', 'origin');
-    git(repo, 'config', 'branch.integration.merge', 'refs/heads/integration');
-    git(repo, 'fetch', '-q', 'origin');
-
-    const status = integrationBranchStatus({ repoPath: repo });
-    expect(status.drift_reasons.map((reason) => reason.kind)).toContain('integration_remote_head_moved');
-
-    const synced = syncIntegrationBranch({ repoPath: repo, execute: true });
-    expect(synced.status).toBe('synced');
-    expect(synced.candidate_source).toBe('remote_reconciled');
-    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(remoteOnly);
-  });
+  cleanupFixture();
 });
 
 describe('sync without --execute', () => {
@@ -529,6 +256,41 @@ describe('boundaries of --execute', () => {
     expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(before);
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('local edit\n');
     expect(existsSync(join(repo, 'a2.txt'))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses when the checked-out branch is switched during the clean check', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    git(repo, 'checkout', '-q', 'a');
+    commitFile(repo, 'a2.txt', 'a2\n', 'a2');
+    git(repo, 'checkout', '-q', 'integration');
+    const before = git(repo, 'rev-parse', 'refs/heads/integration');
+
+    const wrapperDir = join(root, 'bin-switch');
+    mkdirSync(wrapperDir);
+    const marker = join(wrapperDir, 'raced');
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const wrapper = join(wrapperDir, 'git');
+    writeFileSync(wrapper, [
+      '#!/bin/sh',
+      `"${realGit}" "$@"`,
+      'code=$?',
+      `if [ "$1" = "status" ] && [ "$2" = "--porcelain" ] && [ ! -f "${marker}" ]; then`,
+      `  touch "${marker}"`,
+      `  "${realGit}" checkout -q main`,
+      'fi',
+      'exit $code',
+    ].join('\n') + '\n');
+    chmodSync(wrapper, 0o755);
+    vi.stubEnv('PATH', `${wrapperDir}:${process.env.PATH ?? ''}`);
+
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(/not checked out on/);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(before);
+    expect(git(repo, 'symbolic-ref', '--quiet', 'HEAD')).toBe('refs/heads/main');
+    expect(existsSync(join(repo, 'a2.txt'))).toBe(false);
+    expect(git(repo, 'status', '--porcelain')).toBe('');
   });
 
   it('syncs a new integration branch in a SHA-256 repository', () => {

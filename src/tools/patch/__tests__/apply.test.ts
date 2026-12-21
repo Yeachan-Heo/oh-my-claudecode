@@ -413,6 +413,41 @@ describe('applyPatch', () => {
     expect(existsSync(join(root, 'b.txt'))).toBe(false);
   });
 
+  it('keeps the recovery record when rollback target ancestry was symlinked outside', () => {
+    const outside = join(stateBase, 'outside');
+    mkdirSync(join(outside, 'outer'), { recursive: true });
+    writeFileSync(join(outside, 'outer', 'target.txt'), 'new\n');
+    mkdirSync(join(root, 'outer'), { recursive: true });
+    writeFileSync(join(root, 'outer', 'target.txt'), 'old\n');
+    let writes = 0;
+    const swapDuringApply: PatchWriter = (path, content, mode, planned) => {
+      writes++;
+      if (writes === 2) {
+        renameSync(join(root, 'outer'), join(stateBase, 'renamed-outer'));
+        symlinkSync(join(outside, 'outer'), join(root, 'outer'));
+        throw new Error('disk full');
+      }
+      writeChange(path, content, mode, planned);
+    };
+    let caught: unknown;
+    try {
+      applyPatch(
+        patch(['*** Update File: outer/target.txt', '@@', '-old', '+new', '*** Add File: b.txt', '+beta']),
+        options(swapDuringApply),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PatchError);
+    const message = (caught as Error).message;
+    expect(message).toMatch(/Restoring outer\/target\.txt failed; undo with id /);
+    const id = /undo with id ([0-9a-f-]{36})/.exec(message)?.[1] ?? '';
+    expect(UUID.test(id)).toBe(true);
+    expect(existsSync(join(undoDir, id, 'manifest.json'))).toBe(true);
+    expect(readFileSync(join(outside, 'outer', 'target.txt'), 'utf8')).toBe('new\n');
+    expect(readFileSync(join(stateBase, 'renamed-outer', 'target.txt'), 'utf8')).toBe('new\n');
+  });
+
   it.skipIf(process.platform === 'win32')('refuses a FIFO target without blocking', () => {
     const fifo = join(root, 'pipe.txt');
     expect(spawnSync('mkfifo', [fifo]).status).toBe(0);

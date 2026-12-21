@@ -72,6 +72,14 @@ describe('summarizeProfile: speedscope sampled', () => {
     ]);
   });
 
+  it('treats omitted sampled weights as one per sample', () => {
+    const fixture = speedscopeSampled({ samples: [[0, 1], [0, 1]], endValue: 2 });
+    delete fixture.profiles[0].weights;
+    const result = summarizeProfile(fixture, { top: 15 });
+    expect(result.profiles[0].observed_weight_ms).toBe(2);
+    expect(result.profiles[0].self_hotspots[0]).toMatchObject({ name: 'parse', self_ms: 2 });
+  });
+
   it('counts a recursive frame once per stack observation', () => {
     // Stack [main, main, parse]: main appears twice but is one observation.
     const result = summarizeProfile(

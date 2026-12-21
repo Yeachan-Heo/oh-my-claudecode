@@ -544,12 +544,18 @@ function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: s
   }
   if (checkout === undefined) return;
   try {
+    confirmCheckoutOwnership(repo, checkout.path, ref);
     git(checkout.path, expectedOldSha === null
       ? ['read-tree', '--reset', '-u', candidateSha]
       : ['read-tree', '-m', '-u', expectedOldSha, candidateSha]);
+    confirmCheckoutOwnership(repo, checkout.path, ref);
   } catch (error) {
-    if (expectedOldSha !== null && resolveOptionalCommit(repo, ref) === candidateSha) {
-      runGit(repo, ['update-ref', '--no-deref', ref, expectedOldSha, candidateSha]);
+    if (resolveOptionalCommit(repo, ref) === candidateSha) {
+      if (expectedOldSha === null) {
+        runGit(repo, ['update-ref', '--no-deref', '-d', ref, candidateSha]);
+      } else {
+        runGit(repo, ['update-ref', '--no-deref', ref, expectedOldSha, candidateSha]);
+      }
     }
     throw error;
   }

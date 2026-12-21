@@ -253,11 +253,11 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
       return summarize(name, frames, requireText(item.unit, 'unit'), (add) => {
         if (item.type === 'sampled') {
           const samples = requireArray(item.samples, 'samples');
-          const weights = requireArray(item.weights, 'weights');
-          if (samples.length !== weights.length) fail('sample/weight counts differ');
+          const weights = item.weights === undefined ? null : requireArray(item.weights, 'weights');
+          if (weights !== null && samples.length !== weights.length) fail('sample/weight counts differ');
           let total = 0;
           samples.forEach((sample, i) => {
-            const weight = requireNumber(weights[i], 'weight');
+            const weight = weights === null ? 1 : requireNumber(weights[i], 'weight');
             total += weight;
             add(requireArray(sample, 'stack'), weight);
           });

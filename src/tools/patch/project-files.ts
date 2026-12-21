@@ -125,6 +125,29 @@ export function snapshotProjectFile(path: string): PlannedFile {
   return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, parent: snapshotParentDirectory(path) };
 }
 
+/** Snapshot the current target without losing the planned directory boundary used by a rollback. */
+export function snapshotRollbackFile(path: string, planned: PlannedFile): PlannedFile {
+  if (planned === null) return snapshotProjectFile(path);
+  if (isPlannedAbsentFile(planned)) {
+    assertParentChain(path, planned, true);
+    const stats = lstatOrNull(path);
+    if (stats === null) return planned;
+    if (stats.isSymbolicLink() || !stats.isFile()) throw new Error(`${path} is not a regular file`);
+    const parent = snapshotParentDirectory(path);
+    assertParentChain(path, planned, true);
+    return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, parent };
+  }
+  if (planned.parent) assertDirectorySnapshotUnchanged(path, planned.parent);
+  const stats = lstatOrNull(path);
+  if (stats === null) {
+    return planned.parent
+      ? { absent: true, anchor: planned.parent, parentPath: dirname(path) }
+      : snapshotAbsentProjectFile(path);
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) throw new Error(`${path} is not a regular file`);
+  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, parent: planned.parent };
+}
+
 function parentChanged(path: string): PlannedFileChangedError {
   return new PlannedFileChangedError(`parent directory changed after the patch was planned: ${path}`);
 }
