@@ -8,6 +8,9 @@
  */
 
 import { closeSync, fstatSync, readSync, realpathSync, statSync, watchFile } from 'fs';
+import { isIPv6 } from 'net';
+import { basename, dirname, isAbsolute, join, resolve } from 'path';
+import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
 import {
