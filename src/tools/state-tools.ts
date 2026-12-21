@@ -61,7 +61,12 @@ import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '..
 
 const MAX_MIGRATION_FILE_BYTES = 1_048_576;
 
-/** mkdir(recursive) would follow a symlinked ancestor of the root; refuse one under the home directory. */
+const REFUSE_SYMLINK_ANCESTORS_ENV = 'OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS';
+
+/**
+ * mkdir(recursive) would follow a symlinked ancestor of the root. Opt-in with OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS=1:
+ * refuses a symlink between the home directory and the root, which also refuses a ~/.omc that links to another disk.
+ */
 function refuseSymlinkedAncestorsUnderHome(rootResolved: string): void {
   const home = resolve(homedir());
   const fromHome = relative(home, rootResolved);
@@ -88,7 +93,7 @@ function ensureMigrationDirectoryTree(root: string, target: string): void {
   if (suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) {
     throw new Error('state_migrate_non_git refuses a destination outside the canonical root');
   }
-  refuseSymlinkedAncestorsUnderHome(rootResolved);
+  if (process.env[REFUSE_SYMLINK_ANCESTORS_ENV] === '1') refuseSymlinkedAncestorsUnderHome(rootResolved);
   if (!existsSync(rootResolved)) mkdirSync(rootResolved, { recursive: true });
   const rootStat = lstatSync(rootResolved);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {

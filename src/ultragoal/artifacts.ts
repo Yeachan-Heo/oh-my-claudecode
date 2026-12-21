@@ -586,8 +586,11 @@ function assertNonEmpty(value: string | undefined, label: string): string {
   return trimmed;
 }
 
+const REFUSE_APPEND_AFTER_AGGREGATE_ENV = 'OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE';
+
 function appendGoalToPlan(plan: UltragoalPlan, options: AddUltragoalGoalOptions, now: string): UltragoalItem {
-  if (plan.aggregateCompletion?.status === 'complete') {
+  // Opt-in: by default a goal is appended to a plan already complete through aggregate reconciliation, as on dev.
+  if (plan.aggregateCompletion?.status === 'complete' && process.env[REFUSE_APPEND_AFTER_AGGREGATE_ENV] === '1') {
     throw new UltragoalError('Cannot add an ultragoal to a plan already complete through aggregate Claude /goal reconciliation.');
   }
   const title = assertNonEmpty(options.title, '--title');
