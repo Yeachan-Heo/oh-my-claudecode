@@ -29,8 +29,8 @@ const BYTES_PER_TOKEN = 4;
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
 const ctxCompressSchema = {
-  path: z.string().min(1).optional().describe('Project file to compress; the server reads it, so its text does not pass through the model'),
-  content: z.string().optional().describe('Text to compress, for example a command result that code already holds'),
+  path: z.string().min(1).optional().describe('Project file the server reads, so its text does not pass through the model'),
+  content: z.string().optional().describe('Text to compress, e.g. a command result that code already holds'),
 };
 
 const ctxStatsSchema = {
@@ -133,7 +133,7 @@ function compressText(label: string, raw: string): Reply {
 
 const ctxCompressTool = {
   name: 'ctx_compress',
-  description: 'Compress a file of this project (path) or a text (content) on request. Returns the compressed text and a hash; when the output category is on, output_fetch {sha: hash} reads the original back. A text the cut does not shrink enough is not returned.',
+  description: 'Compress a project file (path) or a text (content). Returns the compressed text and a hash; with the output category on, output_fetch {sha: hash} reads the original back. A text the cut does not shrink enough is not returned.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: ctxCompressSchema,
   handler: async (args: unknown): Promise<Reply> => {
@@ -188,7 +188,7 @@ function summary(label: string, totals: Totals): string {
 
 const ctxStatsTool = {
   name: 'ctx_stats',
-  description: "Sums of ctx_compress: compressions and bytes before and after, for the session (default) or for all sessions kept in the savings log (30 days); subagent rows are shown apart. The session is OMC_SESSION_ID; without it every call shares the session 'unknown'.",
+  description: "Sums of ctx_compress: compressions and bytes before and after, for the session (default) or all sessions in the savings log (30 days); subagent rows shown apart. The session is OMC_SESSION_ID; without it all calls share session 'unknown'.",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: ctxStatsSchema,
   handler: async (args: unknown): Promise<Reply> => {
