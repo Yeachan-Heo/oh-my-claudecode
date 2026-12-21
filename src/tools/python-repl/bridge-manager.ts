@@ -580,6 +580,26 @@ export async function ensureBridge(sessionId: string, projectDir?: string): Prom
   return spawnBridgeServer(sessionId, projectDir);
 }
 
+/**
+ * Return the metadata of a live bridge for the session, or null.
+ *
+ * Read-only counterpart of ensureBridge: it applies the same identity and
+ * socket checks but never spawns a bridge and never deletes metadata.
+ */
+export async function findLiveBridge(sessionId: string): Promise<BridgeMeta | null> {
+  const meta = await safeReadJson<BridgeMeta>(getBridgeMetaPath(sessionId));
+  if (!meta || !isValidBridgeMeta(meta) || meta.sessionId !== sessionId) return null;
+
+  const isTcpMeta = meta.socketPath.startsWith('tcp:');
+  if (!isTcpMeta && meta.socketPath !== getBridgeSocketPath(sessionId)) return null;
+  if (!(await verifyProcessIdentity(meta))) return null;
+
+  if (isTcpMeta) {
+    return fs.existsSync(getBridgePortPath(sessionId)) ? meta : null;
+  }
+  return isSocket(meta.socketPath) ? meta : null;
+}
+
 // =============================================================================
 // KILL BRIDGE WITH ESCALATION
 // =============================================================================
