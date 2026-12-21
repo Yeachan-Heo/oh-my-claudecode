@@ -171,6 +171,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             j += 2;
             continue;
           }
+          if (command[j] === '`' || (command[j] === '$' && (command[j + 1] === '(' || command[j + 1] === '{'))) {
+            j = skipSubstitution(j, limit);
+            continue;
+          }
           if (command[j] === '"') break;
           j++;
         }

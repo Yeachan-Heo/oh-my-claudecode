@@ -391,6 +391,15 @@ describe('errorSeriesKey', () => {
     const hashArrayKey = 'echo banner; declare -A a=([#one]=x); declare -p a; false';
     expect(exit(hashArrayKey)).not.toBe(exit(hashArrayKey.replace('#one', '#two')));
     expect(exit(hashArrayKey)).toBe(exit(hashArrayKey.replace('; declare -p', ';   declare -p')));
+    const doubleQuotedSubscriptChildren = [
+      'echo banner; declare -A a=(["$(printf "%s" "x]x")"  suffix]=x); declare -p a; false',
+      'echo banner; declare -A a=(["`printf "]"`"  suffix]=x); declare -p a; false',
+      'echo banner; declare -A a=(["${x:-]}"  suffix]=x); declare -p a; false',
+    ];
+    for (const command of doubleQuotedSubscriptChildren) {
+      expect(exit(command)).not.toBe(exit(command.replace('  suffix]=', ' suffix]=')));
+      expect(exit(command)).toBe(exit(command.replace('; declare -p', ';   declare -p')));
+    }
     const directArrayAssignment = 'echo banner; declare -A a; a[foo  bar]=x; declare -p a; false';
     expect(exit(directArrayAssignment)).not.toBe(exit(directArrayAssignment.replace('foo  bar', 'foo bar')));
     expect(exit(directArrayAssignment)).toBe(exit(directArrayAssignment.replace('; declare -p', ';   declare -p')));
