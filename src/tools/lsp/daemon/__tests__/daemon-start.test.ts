@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
@@ -23,7 +24,29 @@ import {
   scratchDir,
   serve,
   servers,
+  until,
 } from './daemon-test-helpers.js';
+
+const mocks = vi.hoisted(() => ({
+  staleGate: null as { pid: number; entered: () => void; wait: Promise<void> } | null,
+}));
+
+vi.mock('../../../python-repl/session-lock.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../python-repl/session-lock.js')>();
+  return {
+    ...actual,
+    isProcessAlive: vi.fn(async (pid: number, startTime?: number) => {
+      const gate = mocks.staleGate;
+      if (gate && gate.pid === pid) {
+        mocks.staleGate = null;
+        gate.entered();
+        await gate.wait;
+        return false;
+      }
+      return actual.isProcessAlive(pid, startTime);
+    }),
+  };
+});
 
 installDaemonTestHooks();
 
@@ -145,6 +168,111 @@ describe('LSP daemon ensure', () => {
     expect(spawns).toBe(1);
     expect(first.pid).toBe(second.pid);
   });
+
+  it('discovery serializes stale pid cleanup with a direct daemon start', async () => {
+    const paths = pathsIn('discovery-vs-direct');
+    const stalePid = 2_000_000_000;
+    fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: stalePid, startTime: 1, protocol: 1 }), { mode: 0o600 });
+    fs.writeFileSync(paths.socketPath, '');
+
+    let releaseGate!: () => void;
+    let signalEntered!: () => void;
+    const entered = new Promise<void>((resolve) => { signalEntered = resolve; });
+    const wait = new Promise<void>((resolve) => { releaseGate = resolve; });
+    mocks.staleGate = { pid: stalePid, entered: signalEntered, wait };
+
+    const discovery = ensureLspDaemonConnection({
+      paths,
+      entryPath: fileURLToPath(import.meta.url),
+      spawnDaemon: () => undefined,
+    });
+    await entered;
+
+    let directSettled = false;
+    const direct = startLspDaemonServer({
+      socketPath: paths.socketPath,
+      pidPath: paths.pidPath,
+      tools: [hoverTool()],
+    });
+    const trackedDirect = direct.then(
+      (server) => {
+        directSettled = true;
+        servers.push(server);
+        return server;
+      },
+      (error) => {
+        directSettled = true;
+        throw error;
+      },
+    );
+
+    // A direct start must wait for the pid-claim gate instead of publishing a record that discovery could unlink.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const settledBeforeRelease = directSettled;
+
+    releaseGate();
+    const [connection] = await Promise.all([discovery, trackedDirect]);
+    connections.push(connection);
+
+    expect(settledBeforeRelease).toBe(false);
+    expect(directSettled).toBe(true);
+    expect(connection.pid).toBe(process.pid);
+    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
+  }, 20_000);
+
+  it('the default detached launcher starts the bundled daemon, attaches, and stops it', async () => {
+    const paths = pathsIn('detached-bundle');
+    const bundle = path.join(scratchDir(), 'lsp-daemon.cjs');
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../');
+    const build = spawnSync(process.execPath, [path.join(repoRoot, 'scripts', 'build-lsp-daemon.mjs'), bundle], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    expect(build.status, build.stderr).toBe(0);
+
+    const connection = await ensureLspDaemonConnection({ paths, entryPath: bundle });
+    connections.push(connection);
+    const pid = connection.pid;
+    try {
+      expect(pid).not.toBe(process.pid);
+      const record = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as { pid?: number; socketPath?: string };
+      expect(record.pid).toBe(pid);
+      if (process.platform === 'win32') {
+        expect(record.socketPath).toMatch(/^\\\\\.\\pipe\\omc-lsp-daemon-[0-9a-f]{32}$/);
+      } else {
+        expect(record.socketPath).toBe(paths.socketPath);
+      }
+
+      const result = await connection.call('lsp_servers', {}, { cwd: scratchDir() });
+      expect(result.content[0]?.text).toMatch(/### (Installed|Not Installed):/);
+
+      connection.close();
+      process.kill(pid, 'SIGTERM');
+      if (process.platform !== 'win32') {
+        await until(() => !fs.existsSync(paths.pidPath) && !fs.existsSync(paths.socketPath));
+      }
+      await until(() => {
+        try {
+          process.kill(pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+      if (process.platform === 'win32') {
+        // Windows terminates the process without running POSIX signal handlers.
+        fs.rmSync(paths.pidPath, { force: true });
+      }
+    } finally {
+      connection.close();
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        // Already stopped.
+      }
+      if (process.platform === 'win32') fs.rmSync(paths.pidPath, { force: true });
+    }
+  }, 30_000);
 
   it('a stale socket file of a dead daemon is removed before starting a new one', async () => {
     const paths = pathsIn('stale');

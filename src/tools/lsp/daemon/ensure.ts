@@ -12,6 +12,7 @@ import { getRuntimeDir } from '../../python-repl/paths.js';
 import { SessionLock, isProcessAlive } from '../../python-repl/session-lock.js';
 import { LspDaemonConnection, LspDaemonUnavailableError } from './client.js';
 import { LSP_DAEMON_PROTOCOL_VERSION, type LspToolResult } from './protocol.js';
+import { pidClaimLockName } from './server.js';
 
 /** How long a client waits for another client's start to finish. */
 const LOCK_TIMEOUT_MS = 10_000;
@@ -160,12 +161,20 @@ async function tryAttach(
  * starting a second daemon next to it would split the language servers again.
  */
 async function removeStaleDaemon(paths: LspDaemonPaths, pipe: boolean): Promise<void> {
-  const record = readPidRecord(paths.pidPath);
-  if (record && (await isProcessAlive(record.pid, record.startTime))) {
-    throw new LspDaemonUnavailableError(`LSP daemon pid ${record.pid} is alive but its socket does not answer`);
+  // Hold the same gate a direct daemon start uses to claim the pid file, so a live daemon cannot publish its pid file and
+  // start listening between this snapshot and the unlinks below.
+  const lock = new SessionLock(pidClaimLockName(paths.pidPath));
+  await lock.acquire();
+  try {
+    const record = readPidRecord(paths.pidPath);
+    if (record && (await isProcessAlive(record.pid, record.startTime))) {
+      throw new LspDaemonUnavailableError(`LSP daemon pid ${record.pid} is alive but its socket does not answer`);
+    }
+    if (!pipe) fs.rmSync(paths.socketPath, { force: true });
+    fs.rmSync(paths.pidPath, { force: true });
+  } finally {
+    await lock.release();
   }
-  if (!pipe) fs.rmSync(paths.socketPath, { force: true });
-  fs.rmSync(paths.pidPath, { force: true });
 }
 
 function spawnDetachedDaemon(entryPath: string, endpoint: string, pidPath: string): void {

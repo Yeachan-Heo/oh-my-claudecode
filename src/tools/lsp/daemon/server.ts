@@ -80,6 +80,11 @@ function readPidRecord(pidPath: string): PidRecord | null {
   }
 }
 
+/** The lock name shared by pid-file claiming and stale-pid reclamation for one pid path. */
+export function pidClaimLockName(pidPath: string): string {
+  return `lsp-daemon-pid-${createHash('sha256').update(pidPath).digest('hex').slice(0, 16)}`;
+}
+
 /**
  * Creates the pid file exclusively. A file left by a daemon that is no longer running (after a crash or SIGKILL) is stale: it is
  * replaced once. A file that names a live daemon fails the start.
@@ -93,8 +98,7 @@ async function claimPidFile(pidPath: string, content: string): Promise<void> {
   }
   // Only one process may re-read, reject or replace an existing pid file at a time. Without this lock two processes
   // recovering the same stale file can each unlink it after the other has already written the live record.
-  const lockId = createHash('sha256').update(pidPath).digest('hex').slice(0, 16);
-  const lock = new SessionLock(`lsp-daemon-pid-${lockId}`);
+  const lock = new SessionLock(pidClaimLockName(pidPath));
   await lock.acquire();
   try {
     const current = readPidRecord(pidPath);
