@@ -447,6 +447,53 @@ describe('tracked gh cleanup', () => {
     }
   });
 
+  it.skipIf(process.platform !== 'linux')('retains the fence when Windows descendant cleanup reports a CIM error with status 0', () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-win-cim-error-'));
+    const pidFile = join(root, 'gh.pid');
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    const readdirMock = fsModule.readdirSync as unknown as ReturnType<typeof vi.fn>;
+    const actualReaddir = readdirMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+    const actualSpawnSync = spawnSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    readdirMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === '/proc') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return actualReaddir(...args);
+    });
+    let cleanupCommand = '';
+    spawnSyncMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === 'powershell') {
+        cleanupCommand = String((args[1] as string[])[3] ?? '');
+        return { status: 0, stdout: '', stderr: 'Get-CimInstance failed', output: [], pid: 1, signal: null };
+      }
+      if (args[0] === process.execPath && Array.isArray(args[1]) && args[1][0] === '-e' && String(args[1][1]).includes('OMC_FLEET_GH_TOKEN')) {
+        const targetPidFile = String(args[1][2]);
+        const token = (args[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env?.OMC_FLEET_GH_TOKEN;
+        writeFileSync(targetPidFile, JSON.stringify({ pid: 999999999, start: 'dead', token }));
+        return { status: 7, stdout: '', stderr: 'wrapper failed', output: [], pid: 1, signal: null };
+      }
+      return actualSpawnSync(...args);
+    });
+    try {
+      const result = defaultGhRunner(['--version'], { timeoutMs: 1000 });
+      expect(result.status).toBe(7);
+      expect(result.stderr).toContain('cleanup could not be confirmed');
+      const sidecar = JSON.parse(readFileSync(pidFile, 'utf8')) as { cleanupPending?: boolean };
+      expect(sidecar.cleanupPending).toBe(true);
+      expect(cleanupCommand).toContain("$ErrorActionPreference = 'Stop'");
+      expect(cleanupCommand).toContain('-ErrorAction Stop');
+    } finally {
+      readdirMock.mockImplementation(actualReaddir);
+      spawnSyncMock.mockImplementation(actualSpawnSync);
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')('enforces the Windows child deadline while the identity probe blocks', async () => {
     const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     const root = mkdtempSync(join(tmpdir(), 'gh-win-identity-deadline-'));

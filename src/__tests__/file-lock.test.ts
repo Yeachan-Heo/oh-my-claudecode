@@ -262,11 +262,36 @@ describe('file-lock', () => {
         expect(command).toContain('CreationDate');
         expect(command).toContain('-ge 1');
         expect(command).toContain('-lt 2');
+        expect(command).toContain('-ErrorAction Stop');
         releaseFileLockSync(handle!);
       } finally {
         Object.defineProperty(process, 'platform', originalPlatform);
         identitySpy.mockRestore();
         spawnSyncMock.mockImplementation(actualSpawnSync);
+        spawnSyncMock.mockClear();
+      }
+    });
+
+    it('should retain the lock when the Windows CIM descendant probe reports an error with status 0', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+      spawnSyncMock.mockReturnValueOnce({
+        status: 0, stdout: 'no', stderr: 'Get-CimInstance failed', output: [], pid: 1, signal: null,
+      });
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: 999999998, start: 'dead' }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        const command = (spawnSyncMock.mock.calls[0]?.[1] as string[])[3] ?? '';
+        expect(command).toContain("$ErrorActionPreference = 'Stop'");
+        expect(command).toContain('-ErrorAction Stop');
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
         spawnSyncMock.mockClear();
       }
     });

@@ -117,12 +117,12 @@ function hasLiveWindowsDescendant(
     if (lifetime?.beforeTicks) {
       filters.push(`$_.CreationDate -ne $null -and ([DateTime]$_.CreationDate).ToUniversalTime().Ticks -lt ${lifetime.beforeTicks}`);
     }
-    const cmd = `$c = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${parentPid}" | Where-Object { ${filters.join(' -and ')} }); if ($c.Count -gt 0) { 'yes' } else { 'no' }`;
+    const cmd = `$ErrorActionPreference = 'Stop'; $c = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${parentPid}" -ErrorAction Stop | Where-Object { ${filters.join(' -and ')} }); if ($c.Count -gt 0) { 'yes' } else { 'no' }`;
     const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
       encoding: 'utf8', timeout: 3000, windowsHide: true,
     });
-    // Fail closed: only a successful, explicit negative probe proves no descendant remains.
-    return !(result.status === 0 && (result.stdout ?? '').trim() === 'no');
+    // Fail closed: only a successful, silent, explicit negative probe proves no descendant remains.
+    return !(result.status === 0 && (result.stdout ?? '').trim() === 'no' && (result.stderr ?? '').trim() === '');
   } catch {
     return true;
   }
