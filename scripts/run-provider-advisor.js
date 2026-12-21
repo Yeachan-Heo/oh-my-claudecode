@@ -287,6 +287,10 @@ async function main() {
     process.exit(1);
   }
 
+  if (provider === 'copilot' && process.env.OMC_COPILOT_CLI !== '1') {
+    console.error('[ask-copilot] provider "copilot" is off. Set OMC_COPILOT_CLI=1 to enable it; it needs the copilot CLI on PATH and a login.');
+    process.exit(1);
+  }
   guardProviderPlatform(provider);
   if (provider === 'blackbox' && process.platform === 'win32') {
     console.error('[ask-blackbox] blackbox needs a terminal wrapper (script), which Windows does not provide here; run omc ask blackbox on Linux or macOS.');

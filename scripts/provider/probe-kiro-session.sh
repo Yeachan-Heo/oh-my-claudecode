@@ -52,6 +52,8 @@ launch_exit=$?
 set -e
 
 echo "probe: provider-launch exit $launch_exit"
-if [ -f "$state/proxy.log" ]; then
-  echo "probe: POST /v1/messages lines in proxy.log: $(grep -c 'POST /v1/messages' "$state/proxy.log" || true)"
+if [ -f "$state/proxy/proxy.log" ]; then
+  echo "probe: POST /v1/messages lines in proxy.log: $(grep -c 'POST /v1/messages' "$state/proxy/proxy.log" || true)"
+else
+  echo "probe: proxy.log not found under $state/proxy"
 fi

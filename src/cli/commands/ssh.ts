@@ -6,15 +6,20 @@
 
 import { Command } from 'commander';
 import { spawn } from 'child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { mkdirSync } from 'fs';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { createInterface } from 'readline/promises';
+import { appendRegularFile, readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { lockPathFor, withFileLock } from '../../lib/file-lock.js';
 import {
+  bareSshHost,
   loadSshHosts,
+  MAX_REGISTRY_BYTES,
   projectSshHostsPath,
   readSshHostFileEntries,
+  sshHostScopeSchema,
   userSshHostsPath,
   validateSshHostEntry,
   type SshHostEntry,
@@ -27,6 +32,8 @@ export type ConfirmTrust = (question: string) => Promise<boolean>;
 export interface SshCommandOptions {
   /** Asks the user to trust a host key. The default reads a yes or no answer from a terminal and says no otherwise. */
   confirm?: ConfirmTrust;
+  /** Timeout in milliseconds for ssh-keyscan and ssh-keygen. */
+  commandTimeoutMs?: number;
 }
 
 interface AddOptions {
@@ -44,13 +51,30 @@ interface ScopeOptions {
 /** Preferred host key types, in order. The first one the host offers is trusted. */
 const KEY_TYPE_PREFIXES = ['ssh-ed25519', 'ecdsa-sha2-', 'ssh-rsa'];
 const COMMAND_TIMEOUT_MS = 30_000;
+const COMMAND_KILL_GRACE_MS = 100;
+const COMMAND_KILL_FALLBACK_MS = 50;
+const REGISTRY_LOCK_TIMEOUT_MS = 5_000;
 
 function parseScope(value: string | undefined): SshHostScope | undefined {
-  return value === 'user' || value === 'project' ? value : undefined;
+  const parsed = sshHostScopeSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
 }
 
 function registryPathFor(scope: SshHostScope): string {
   return scope === 'user' ? userSshHostsPath() : projectSshHostsPath();
+}
+
+/** Serializes a registry read-modify-write with other `omc ssh` processes. */
+async function withRegistryLock<T>(path: string, mutate: () => T): Promise<T> {
+  return withFileLock(lockPathFor(path), mutate, { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
+}
+
+/** Writes the entries only when the file the reader accepts will hold them. */
+function writeRegistryEntries(path: string, entries: unknown[]): void {
+  if (Buffer.byteLength(JSON.stringify(entries, null, 2), 'utf8') > MAX_REGISTRY_BYTES) {
+    throw new Error(`the ${path} registry would be larger than ${MAX_REGISTRY_BYTES} bytes`);
+  }
+  atomicWriteJsonSync(path, entries);
 }
 
 function errorMessage(error: unknown): string {
@@ -58,12 +82,88 @@ function errorMessage(error: unknown): string {
 }
 
 /** Runs a command and collects its output. `input` is written to its stdin. Never uses a shell. */
-function runCapture(command: string, args: string[], input = ''): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+function runCapture(
+  command: string,
+  args: string[],
+  input = '',
+  timeoutMs = COMMAND_TIMEOUT_MS,
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise((resolvePromise) => {
-    const child = spawn(command, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(command, args, {
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => child.kill(), COMMAND_TIMEOUT_MS);
+    let timedOut = false;
+    let interruptedBy: NodeJS.Signals | null = null;
+    let pendingReraise: NodeJS.Signals | null = null;
+    let settled = false;
+    let terminationStarted = false;
+    let groupKillDone = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    let fallbackTimer: NodeJS.Timeout | undefined;
+    const signalHandlers = new Map<NodeJS.Signals, () => void>();
+    const timeoutMessage = (): string => `${stderr.trim()}${stderr.trim() ? '\n' : ''}timed out after ${timeoutMs}ms`;
+    const failureMessage = (): string =>
+      interruptedBy === null
+        ? timeoutMessage()
+        : `${stderr.trim()}${stderr.trim() ? '\n' : ''}cancelled by ${interruptedBy}`;
+    const killChild = (signal: NodeJS.Signals): void => {
+      if (child.pid && process.platform !== 'win32') {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // The process group is already gone or was not created -- fall back to the child itself.
+        }
+      }
+      child.kill(signal);
+    };
+    const removeSignalHandlers = (): void => {
+      for (const [signal, handler] of signalHandlers) process.off(signal, handler);
+      signalHandlers.clear();
+    };
+    const propagateInterruption = (): void => {
+      if (!settled || !groupKillDone || pendingReraise === null) return;
+      const signal = pendingReraise;
+      pendingReraise = null;
+      process.kill(process.pid, signal);
+    };
+    const finish = (ok: boolean, detail = stderr): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!timedOut && interruptedBy === null && killTimer) clearTimeout(killTimer);
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      removeSignalHandlers();
+      resolvePromise({ ok, stdout, stderr: detail });
+      propagateInterruption();
+    };
+    const beginTermination = (initialSignal: NodeJS.Signals): void => {
+      if (terminationStarted) return;
+      terminationStarted = true;
+      killChild(initialSignal);
+      killTimer = setTimeout(() => {
+        killTimer = undefined;
+        killChild('SIGKILL');
+        groupKillDone = true;
+        propagateInterruption();
+        if (settled) return;
+        fallbackTimer = setTimeout(() => {
+          killChild('SIGKILL');
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish(false, failureMessage());
+        }, COMMAND_KILL_FALLBACK_MS);
+      }, COMMAND_KILL_GRACE_MS);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      beginTermination('SIGTERM');
+    }, timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     // A command may exit without reading its input; its exit status decides the result, not the broken pipe.
@@ -75,23 +175,35 @@ function runCapture(command: string, args: string[], input = ''): Promise<{ ok: 
       stderr += chunk;
     });
     child.on('error', (error) => {
-      clearTimeout(timer);
-      resolvePromise({ ok: false, stdout, stderr: errorMessage(error) });
+      finish(false, timedOut || interruptedBy !== null ? failureMessage() : errorMessage(error));
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      resolvePromise({ ok: code === 0, stdout, stderr });
+      if (timedOut || interruptedBy !== null) finish(false, failureMessage());
+      else finish(code === 0);
     });
+    if (process.platform !== 'win32') {
+      for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+        const handler = (): void => {
+          if (settled) return;
+          if (interruptedBy === null) interruptedBy = signal;
+          pendingReraise ??= signal;
+          clearTimeout(timer);
+          beginTermination(signal);
+        };
+        signalHandlers.set(signal, handler);
+        process.on(signal, handler);
+      }
+    }
     child.stdin.end(input);
   });
 }
 
 /** The host key line that ssh-keyscan returns for the preferred key type. */
-async function fetchHostKey(entry: SshHostEntry): Promise<string> {
+async function fetchHostKey(entry: SshHostEntry, timeoutMs: number): Promise<string> {
   const args = ['-T', '10', '-t', 'ed25519,ecdsa,rsa'];
   if (entry.port !== undefined) args.push('-p', String(entry.port));
-  args.push(entry.host);
-  const result = await runCapture('ssh-keyscan', args);
+  args.push(bareSshHost(entry.host));
+  const result = await runCapture('ssh-keyscan', args, '', timeoutMs);
   if (!result.ok) throw new Error(`ssh-keyscan failed: ${result.stderr.trim() || 'no output'}`);
   const lines = result.stdout
     .split('\n')
@@ -104,8 +216,8 @@ async function fetchHostKey(entry: SshHostEntry): Promise<string> {
   throw new Error('ssh-keyscan returned no ed25519, ecdsa or rsa host key');
 }
 
-async function fingerprintOf(line: string): Promise<string> {
-  const result = await runCapture('ssh-keygen', ['-lf', '-'], `${line}\n`);
+async function fingerprintOf(line: string, timeoutMs: number): Promise<string> {
+  const result = await runCapture('ssh-keygen', ['-lf', '-'], `${line}\n`, timeoutMs);
   if (!result.ok) throw new Error(`ssh-keygen failed: ${result.stderr.trim()}`);
   return result.stdout.trim();
 }
@@ -115,17 +227,22 @@ function addKnownHostLine(line: string): boolean {
   const dir = join(homedir(), '.ssh');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, 'known_hosts');
-  const current = existsSync(path) ? readFileSync(path, 'utf8') : '';
+  let current = '';
+  try {
+    current = readRegularFile(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   if (current.split('\n').includes(line)) return false;
   const separator = current.length > 0 && !current.endsWith('\n') ? '\n' : '';
-  appendFileSync(path, `${separator}${line}\n`, { mode: 0o600 });
+  appendRegularFile(path, `${separator}${line}\n`, 0o600);
   return true;
 }
 
 /** Fetches the host key and shows its fingerprint. Returns the key line when `confirm` says yes, otherwise undefined. */
-async function confirmHostKey(entry: SshHostEntry, confirm: ConfirmTrust): Promise<string | undefined> {
-  const line = await fetchHostKey(entry);
-  const fingerprint = await fingerprintOf(line);
+async function confirmHostKey(entry: SshHostEntry, confirm: ConfirmTrust, timeoutMs: number): Promise<string | undefined> {
+  const line = await fetchHostKey(entry, timeoutMs);
+  const fingerprint = await fingerprintOf(line, timeoutMs);
   const approved = await confirm(`Host key for ${entry.host}:\n${fingerprint}\nAdd it to known_hosts? [y/N] `);
   return approved ? line : undefined;
 }
@@ -134,7 +251,11 @@ async function askYesNo(question: string): Promise<boolean> {
   if (!process.stdin.isTTY) return false;
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    return /^y(es)?$/i.test((await rl.question(question)).trim());
+    const closed = new Promise<boolean>((resolveClosed) => {
+      rl.once('close', () => resolveClosed(false));
+    });
+    const answer = rl.question(question).then((value) => /^y(es)?$/i.test(value.trim()));
+    return await Promise.race([answer, closed]);
   } finally {
     rl.close();
   }
@@ -161,6 +282,7 @@ function describeEntry(host: SshHostEntry & { scope: SshHostScope }): string {
 
 export function sshCommand(options: SshCommandOptions = {}): Command {
   const confirm = options.confirm ?? askYesNo;
+  const commandTimeoutMs = options.commandTimeoutMs ?? COMMAND_TIMEOUT_MS;
   const cmd = new Command('ssh');
   cmd.description('Manage the host registry used by the ssh_exec tool');
 
@@ -173,7 +295,7 @@ export function sshCommand(options: SshCommandOptions = {}): Command {
     .option('--scope <scope>', 'user or project registry', 'user')
     .option('--trust-host', 'fetch the host key with ssh-keyscan, show its fingerprint, and add it to known_hosts after confirmation')
     .action(async (name: string, host: string, addOptions: AddOptions) => {
-      await guard(() => addHost(name, host, addOptions, confirm));
+      await guard(() => addHost(name, host, addOptions, confirm, commandTimeoutMs));
     });
 
   cmd
@@ -206,14 +328,20 @@ export function sshCommand(options: SshCommandOptions = {}): Command {
           return 1;
         }
         const path = registryPathFor(scope);
-        const entries = readSshHostFileEntries(path);
-        const index = entries.findIndex((entry) => isEntryNamed(entry, name));
-        if (index === -1) {
+        const removed = await withRegistryLock(path, () => {
+          if (registryPathFor(scope) !== path) {
+            throw new Error(`the ${scope} registry path changed during the operation`);
+          }
+          const entries = readSshHostFileEntries(path);
+          const remaining = entries.filter((entry) => !isEntryNamed(entry, name));
+          if (remaining.length === entries.length) return false;
+          writeRegistryEntries(path, remaining);
+          return true;
+        });
+        if (!removed) {
           console.error(`no host named "${name}" in the ${scope} registry`);
           return 1;
         }
-        entries.splice(index, 1);
-        atomicWriteJsonSync(path, entries);
         console.log(`removed ${name} from the ${scope} registry`);
         return 0;
       });
@@ -226,7 +354,13 @@ function isEntryNamed(entry: unknown, name: string): boolean {
   return typeof entry === 'object' && entry !== null && (entry as { name?: unknown }).name === name;
 }
 
-async function addHost(name: string, host: string, options: AddOptions, confirm: ConfirmTrust): Promise<number> {
+async function addHost(
+  name: string,
+  host: string,
+  options: AddOptions,
+  confirm: ConfirmTrust,
+  commandTimeoutMs: number,
+): Promise<number> {
   const scope = parseScope(options.scope);
   if (scope === undefined) {
     console.error('scope must be user or project');
@@ -242,30 +376,45 @@ async function addHost(name: string, host: string, options: AddOptions, confirm:
     return 1;
   }
 
-  const path = registryPathFor(scope);
+  const initialPath = registryPathFor(scope);
   const nameTaken = (entries: unknown[]): boolean => entries.some((entry) => isEntryNamed(entry, name));
   const refuseTaken = (): number => {
     console.error(`"${name}" is already registered in the ${scope} registry; remove it first`);
     return 1;
   };
-  if (nameTaken(readSshHostFileEntries(path))) return refuseTaken();
+  if (nameTaken(readSshHostFileEntries(initialPath))) return refuseTaken();
 
   // The key is confirmed before anything is written. The registry is read again after the prompt, which can wait for
-  // a long time, so an entry added meanwhile is kept. known_hosts changes only after the registry is written.
+  // a long time, so an entry added meanwhile is kept. known_hosts changes only after the registry is written, under
+  // the same lock, so a failed known_hosts write restores the previous entries without racing another writer.
   let trustedLine: string | undefined;
   if (options.trustHost === true) {
-    trustedLine = await confirmHostKey(check.entry, confirm);
+    trustedLine = await confirmHostKey(check.entry, confirm, commandTimeoutMs);
     if (trustedLine === undefined) {
       console.error('host key not trusted; nothing was added');
       return 1;
     }
   }
 
-  const entries = readSshHostFileEntries(path);
-  if (nameTaken(entries)) return refuseTaken();
-  entries.push(check.entry);
-  atomicWriteJsonSync(path, entries);
-  if (trustedLine !== undefined) addKnownHostLine(trustedLine);
+  const path = registryPathFor(scope);
+  const added = await withRegistryLock(path, () => {
+    if (registryPathFor(scope) !== path) {
+      throw new Error(`the ${scope} registry path changed during the operation`);
+    }
+    const entries = readSshHostFileEntries(path);
+    if (nameTaken(entries)) return false;
+    writeRegistryEntries(path, [...entries, check.entry]);
+    if (trustedLine !== undefined) {
+      try {
+        addKnownHostLine(trustedLine);
+      } catch (error) {
+        writeRegistryEntries(path, entries);
+        throw error;
+      }
+    }
+    return true;
+  });
+  if (!added) return refuseTaken();
   console.log(`added ${name} to the ${scope} registry`);
   return 0;
 }

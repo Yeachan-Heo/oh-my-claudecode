@@ -10,7 +10,7 @@ import {
   validateTeamConfig,
 } from "../loader.js";
 import type { PluginConfig } from "../../shared/types.js";
-import { registerCustomProviders } from "../../team/custom-providers.js";
+import { getCustomProviderContract, registerCustomProviders } from "../../team/custom-providers.js";
 import { saveAndClear, restore } from "./test-helpers.js";
 
 const ALL_KEYS = [
@@ -1297,6 +1297,54 @@ describe("loadConfig() — team.accounts is defined only in the user config", ()
     writeFileSync(join(configHome, "claude-omc", "config.jsonc"), JSON.stringify({ team: { accounts: [cliAccount] } }));
 
     expect(loadConfig().team?.accounts).toEqual([cliAccount]);
+  });
+});
+
+describe("loadConfig() — team.customProviders is defined only in the user config", () => {
+  const originalCwd = process.cwd();
+  const originalConfigHome = process.env.XDG_CONFIG_HOME;
+  const customProviders = { mycli: { binary: "bash", launchArgs: ["-c", "true"] } };
+  let tempDir: string;
+  let configHome: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "omc-team-custom-providers-config-"));
+    configHome = join(tempDir, "config");
+    process.env.XDG_CONFIG_HOME = configHome;
+    process.chdir(tempDir);
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "1");
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfigHome;
+    rmSync(tempDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    registerCustomProviders(undefined, {});
+  });
+
+  it("rejects team.customProviders in the project config, which the repository controls", () => {
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(join(tempDir, ".claude", "omc.jsonc"), JSON.stringify({ team: { customProviders } }));
+
+    expect(() => loadConfig()).toThrow(/project team\.customProviders/);
+  });
+
+  it("leaves the project section ignored while the switch is off", () => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "0");
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(join(tempDir, ".claude", "omc.jsonc"), JSON.stringify({ team: { customProviders } }));
+
+    expect(() => loadConfig()).not.toThrow();
+    expect(getCustomProviderContract("mycli")).toBeUndefined();
+  });
+
+  it("accepts team.customProviders in the user config", () => {
+    mkdirSync(join(configHome, "claude-omc"), { recursive: true });
+    writeFileSync(join(configHome, "claude-omc", "config.jsonc"), JSON.stringify({ team: { customProviders } }));
+
+    expect(loadConfig().team?.customProviders).toEqual(customProviders);
   });
 });
 

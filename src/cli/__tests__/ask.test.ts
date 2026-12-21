@@ -1957,6 +1957,15 @@ describe('omc ask copilot', () => {
     }
   });
 
+  it('the advisor script refuses copilot without OMC_COPILOT_CLI=1 before it starts the CLI', () => {
+    const result = spawnSync(process.execPath, [ADVISOR_SCRIPT, 'copilot', 'fix it'], {
+      encoding: 'utf8',
+      env: { ...process.env, OMC_COPILOT_CLI: '' },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('OMC_COPILOT_CLI=1');
+  });
+
   it('refuses a read-only role on copilot because copilot has no read-only mode here', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-role-'));
     try {

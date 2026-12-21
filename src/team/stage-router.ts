@@ -11,6 +11,7 @@
  * team to pick up new routing. Enforced by runtime-v2 / scaling consumers.
  */
 
+import { isAbsolute } from 'path';
 import type {
   CanonicalTeamRole,
   CliHome,
@@ -21,7 +22,7 @@ import type {
   TeamRoleProvider,
   TeamRoleTier,
 } from '../shared/types.js';
-import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER } from '../shared/types.js';
+import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
 import { isBuiltinAgentType } from './providers.js';
 import { normalizeDelegationRole } from '../features/delegation-routing/types.js';
 import {
@@ -221,9 +222,15 @@ function cliHomeOf(role: string, provider: TeamRoleProvider, account: string, cf
   if (variable === undefined) {
     throw new Error(`[OMC] team.roleRouting.${role}.account: provider "${provider}" has no CLI home variable`);
   }
+  if (!TEAM_CLI_ACCOUNT_ID.test(account)) {
+    throw new Error(`[OMC] team.roleRouting.${role}.account: must be an id of 1 to 64 letters, digits, _ or -`);
+  }
   const entry = cfg.team?.accounts?.find((item) => item.id === account);
   if (!entry) {
     throw new Error(`[OMC] team.roleRouting.${role}.account: unknown account "${account}". Define it in team.accounts`);
+  }
+  if (!isAbsolute(entry.key.dir)) {
+    throw new Error(`[OMC] team.roleRouting.${role}.account: account "${account}" key.dir must be an absolute path`);
   }
   return { account, variable, dir: entry.key.dir };
 }

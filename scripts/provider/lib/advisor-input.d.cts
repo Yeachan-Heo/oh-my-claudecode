@@ -48,10 +48,8 @@ export declare function verifyPath(
   options?: {
     realpathFn?: (path: string) => string;
     env?: Record<string, string | undefined>;
-    pathApi?: {
-      isAbsolute(path: string): boolean;
-      join(...parts: string[]): string;
-      relative(from: string, to: string): string;
-    };
+    // The platform whose path syntax and file-name rules apply (node:process.platform by default); injectable so a
+    // win32 path can be tested on any host.
+    platform?: 'aix' | 'android' | 'darwin' | 'freebsd' | 'haiku' | 'linux' | 'openbsd' | 'sunos' | 'win32' | 'cygwin' | 'netbsd';
   },
 ): { real: string } | { refusal: string };

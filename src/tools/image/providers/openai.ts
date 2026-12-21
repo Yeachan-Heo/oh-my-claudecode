@@ -8,8 +8,6 @@ import { extensionForMime, inlineImageOf, type RasterFormat } from '../bytes.js'
 import { parseJsonReply, postRequest } from '../http.js';
 import type { ImageProvider, InlineImage, ProviderCall, ProviderResult } from '../types.js';
 
-const RASTER_FORMATS: readonly string[] = ['png', 'jpeg', 'webp', 'gif'];
-
 interface ImagesReply {
   data?: Array<{ b64_json?: unknown }>;
 }
@@ -48,10 +46,7 @@ export const openaiImageProvider: ImageProvider = {
   defaultBaseUrl: 'https://api.openai.com/v1',
 
   async generate(call: ProviderCall, signal: AbortSignal): Promise<ProviderResult> {
-    if (!RASTER_FORMATS.includes(call.options.outputFormat)) {
-      throw new Error('The OpenAI Images API does not return svg. Use png, jpeg, webp or gif.');
-    }
-    const format = call.options.outputFormat as RasterFormat;
+    const format: RasterFormat = call.options.outputFormat;
     const editing = call.inputImages.length > 0;
     const route = editing ? 'images/edits' : 'images/generations';
     const headers = { accept: 'application/json', authorization: `Bearer ${call.apiKey}` };

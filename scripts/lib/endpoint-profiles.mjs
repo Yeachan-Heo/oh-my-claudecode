@@ -10,14 +10,13 @@
  * profiles (Apache-2.0: docs/architecture/openai-compat-profiles.md, the presets from the Gemini, OpenRouter and
  * OpenAI-compatible provider docs). The code is written for this repository.
  */
-import { createRequire } from 'node:module';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { isLoopbackJevEndpoint } from './jev-endpoint.mjs';
+import profile from '../provider/lib/profile.cjs';
 
-const require = createRequire(import.meta.url);
-const { stripJsoncComments } = require('../provider/lib/profile.cjs');
+const { stripJsoncComments } = profile;
 
 export const MAX_PROFILES = 32;
 export const MAX_NAME_LENGTH = 64;
@@ -221,11 +220,12 @@ export function keysFor(profile, env = process.env, role = 'primary') {
   };
   if (profile.keySlots === null) {
     if (role === 'fallback') return [];
+    if (isLoopbackEndpoint(profile.baseUrl)) return [];
     const all = Array.from({ length: KEY_SLOTS }, (_, i) => valueAt(i + 1)).filter(Boolean);
     if (all.length >= 2) {
       throw new EndpointProfileError('key_pool_ambiguous', `endpoint profile "${profile.name}" has no keySlots and ${all.length} keys are set; name the slots in keySlots`);
     }
-    return isLoopbackEndpoint(profile.baseUrl) ? [] : all;
+    return all;
   }
   if (isLoopbackEndpoint(profile.baseUrl)) return [];
   return profile.keySlots.map(valueAt).filter(Boolean);

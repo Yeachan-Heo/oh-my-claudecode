@@ -15,7 +15,7 @@ import { extensionForMime } from './bytes.js';
 import { frameProviderText, redactProviderText } from './guard.js';
 import { resolveImageOptions } from './options.js';
 import { buildPrompt } from './prompt.js';
-import { imageInput, imageShape } from './schema.js';
+import { imageInput, imageShape, type ImageArgs } from './schema.js';
 import { resolveInputImages } from './inputs.js';
 import { openaiImageProvider } from './providers/openai.js';
 import { geminiImageProvider } from './providers/gemini.js';
@@ -38,6 +38,14 @@ const OPENAI_ONLY_OPTIONS = [
   'frame_count',
   'frame_duration_ms',
 ] as const;
+
+/** The options each provider does not take. A call that sets one is refused before any request is sent. */
+const UNSUPPORTED_OPTIONS: Record<ImageProviderName, ReadonlyArray<keyof ImageArgs>> = {
+  openai: [],
+  gemini: ['image_size'],
+  openrouter: ['image_size'],
+  alibaba: ['aspect_ratio'],
+};
 
 const ok = (text: string): ToolResult => ({ content: [{ type: 'text', text }] });
 
@@ -95,6 +103,10 @@ export const generateImageTool: ToolDef = {
         if (used.length > 0) {
           throw new Error(`These options are only supported for the openai provider: ${used.join(', ')}.`);
         }
+      }
+      const unsupported = UNSUPPORTED_OPTIONS[config.provider].filter((name) => input.data[name] !== undefined);
+      if (unsupported.length > 0) {
+        throw new Error(`These options are not supported by the ${config.provider} provider: ${unsupported.join(', ')}.`);
       }
       const options = resolveImageOptions(input.data);
       const provider = providerFor(config.provider);
