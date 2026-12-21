@@ -4,6 +4,7 @@
  * Without the switch the matcher keeps its previous behaviour, where a redirection passes.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import process from 'node:process';
 import { matchesOmcCliSubcommand } from '../../scripts/lib/omc-cli-match.mjs';
 
 // The same subcommand patterns that scripts/pre-tool-enforcer.mjs passes for cancel and ultragoal.
