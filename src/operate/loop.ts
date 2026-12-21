@@ -9,12 +9,13 @@ import {
   analyzePaneContent,
   capturePaneContent,
   isPaneAlive,
+  providerRunningInPane,
   sendResumeSequence,
   sendToPaneOutcome,
 } from '../features/rate-limit-wait/tmux-detector.js';
 import { classifyPane, observePane } from '../team/pane-readiness.js';
 import { classify, type PaneClass, type PaneObservation } from './classify.js';
-import { readOperateState, saveOperateState, type OperateState, type OperateStatus } from './state.js';
+import { currentBootId, isOperateStopRequested, saveOperateState, type OperateState, type OperateStatus } from './state.js';
 import { panePid, respawnPane, verifySessionLink, type SessionLink } from './session-link.js';
 import { buildRestartReceipt, writeRestartReceipt } from './receipt.js';
 import { readTranscriptSnapshot } from './transcript.js';
@@ -30,7 +31,8 @@ export const DEFAULT_POLL_MS = 30_000;
 export const REPAIR_PROMPTS = {
   stalled: 'Continue the goal from where you stopped. Check what is left and finish it.',
   api_error: 'The last request failed. Retry the step you were on, then continue the goal.',
-  context_full: 'The context is nearly full. Run /compact, then continue the goal.',
+  // A command is typed alone: inside a sentence the model reads /compact as text and the context stays full.
+  context_full: '/compact',
   pane_dead: 'The session was restarted. Continue the goal from where it stopped.',
 } as const;
 
@@ -85,15 +87,36 @@ function linkOf(state: OperateState): SessionLink {
   return {
     paneId: state.paneId,
     panePid: state.panePid,
+    tmuxSocket: state.tmuxSocket,
     sessionId: state.sessionId,
     transcriptPath: state.transcriptPath,
   };
 }
 
+/** The tmux server socket of the run's pane, undefined for the default server. */
+function socketOf(state: OperateState): string | undefined {
+  return state.tmuxSocket ?? undefined;
+}
+
+/**
+ * Checks the link before a key is sent: the marker still names the session, the pane pid is the saved one (unless
+ * `checkPid` is false), and claude still runs in the pane. A pane that shows its shell would take the text as shell
+ * commands. Returns the reason to stop, or null when the send may go ahead.
+ */
+function sendProblem(state: OperateState, omcRoot: string, options: { checkPid?: boolean } = {}): string | null {
+  const check = verifySessionLink(omcRoot, linkOf(state), options);
+  if (!check.ok) return check.reason;
+  const running = providerRunningInPane(state.paneId, socketOf(state));
+  if (running === true) return null;
+  return running === false
+    ? `claude is not running in pane ${state.paneId}: the pane shows its shell`
+    : `cannot tell whether claude is running in pane ${state.paneId}`;
+}
+
 /** One observation of the pane. Updates the change timers kept in the state. */
 function observe(state: OperateState, now: number): PaneObservation {
-  const alive = isPaneAlive(state.paneId);
-  const content = alive ? capturePaneContent(state.paneId, 40) : '';
+  const alive = isPaneAlive(state.paneId, socketOf(state));
+  const content = alive ? capturePaneContent(state.paneId, 40, socketOf(state)) : '';
 
   const contentHash = createHash('sha256').update(content).digest('hex');
   if (state.watch.contentHash !== contentHash) {
@@ -126,29 +149,33 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
   const clock = options.clock ?? realClock;
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
   const state = initial;
-  const link = linkOf(state);
 
   const finish = (status: OperateStatus, reason: string | null = null): OperateState => {
     state.status = status;
     state.reason = reason;
+    state.loopPid = null;
+    state.loopBootId = null;
     saveOperateState(options.omcRoot, state);
     return state;
   };
 
   state.status = 'running';
   state.reason = null;
+  // The pid of this loop is recorded, so `omc operate resume` and `status` can tell that the run is driven.
+  state.loopPid = process.pid;
+  state.loopBootId = currentBootId();
 
   if (!state.promptSent) {
-    const check = verifySessionLink(options.omcRoot, link);
-    if (!check.ok) return finish('blocked', check.reason);
-    const outcome = sendToPaneOutcome(state.paneId, startPrompt(state.goal));
+    const problem = sendProblem(state, options.omcRoot);
+    if (problem !== null) return finish('blocked', problem);
+    const outcome = sendToPaneOutcome(state.paneId, startPrompt(state.goal), true, socketOf(state));
     state.lastSend = outcome;
     state.promptSent = outcome !== 'not_attempted';
     if (outcome !== 'delivered') return finish('blocked', `the start prompt was ${outcome}`);
   }
 
   for (;;) {
-    if (state.stopRequested || readOperateState(options.omcRoot, state.id)?.stopRequested) {
+    if (isOperateStopRequested(options.omcRoot, state.id)) {
       return finish('stopped', 'stop requested');
     }
     if (state.iteration >= state.maxIterations) {
@@ -157,7 +184,8 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
     state.iteration += 1;
 
     const previous = state.lastClass;
-    const cls: PaneClass = classify(observe(state, clock.now()));
+    const observation = observe(state, clock.now());
+    const cls: PaneClass = classify(observation);
     state.lastClass = cls;
     saveOperateState(options.omcRoot, state);
 
@@ -166,14 +194,19 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
       continue;
     }
 
+    // A quiet pane with no transcript read: nothing tells the end of a turn, and a repair would go to a finished session.
+    if (cls === 'stalled' && observation.transcriptUnchangedMs === null) {
+      return finish('blocked', `no transcript for session ${state.sessionId}: the loop cannot tell when its turn ends`);
+    }
+
     if (cls === 'rate_limited') {
-      const check = verifySessionLink(options.omcRoot, link);
-      if (!check.ok) return finish('blocked', check.reason);
+      const problem = sendProblem(state, options.omcRoot);
+      if (problem !== null) return finish('blocked', problem);
       // The rate-limit daemon of `omc wait` resumes panes it finds blocked. Without it, the loop resumes once per limit screen.
       if (isDaemonRunning()) {
         state.resumedBy = 'daemon';
       } else if (previous !== 'rate_limited') {
-        sendResumeSequence(state.paneId);
+        sendResumeSequence(state.paneId, socketOf(state));
         state.resumedBy = 'operate';
       }
       saveOperateState(options.omcRoot, state);
@@ -191,24 +224,33 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
       if (used >= state.maxRepairsPerClass || state.repairs.total >= state.maxRepairs) {
         return finish('budget_exhausted', `restarts of the pane: ${used} of ${state.maxRepairsPerClass}; in total: ${state.repairs.total} of ${state.maxRepairs}`);
       }
-      // The pid of a respawned pane changes, so only the marker is checked here.
-      const check = verifySessionLink(options.omcRoot, link, { checkPid: false });
+      // The pid of a respawned pane changes, and tmux may not report a dead pane by pid: only the marker is checked here.
+      // A restart needs the pane to outlive its process: path B keeps it with remain-on-exit, and path A keeps the shell.
+      const check = verifySessionLink(options.omcRoot, linkOf(state), { checkPid: false });
       if (!check.ok) return finish('blocked', check.reason);
       // The receipt comes first: a restart replaces the process, and nothing is restarted without a receipt that reads back.
-      const receipt = writeRestartReceipt(options.omcRoot, buildRestartReceipt(state, options.cwd));
+      const restartReceipt = buildRestartReceipt(state, options.cwd);
+      if (restartReceipt.transcriptTailSha256 === null) {
+        return finish('blocked', 'the transcript cannot be read, so the restart receipt would prove nothing; nothing is restarted');
+      }
+      const receipt = writeRestartReceipt(options.omcRoot, restartReceipt);
       if (!receipt.ok) return finish('blocked', receipt.reason);
       try {
-        respawnPane(state.paneId, state.sessionId);
+        respawnPane(state.paneId, state.sessionId, state.tmuxSocket);
       } catch (error) {
         return finish('blocked', `the pane could not be restarted: ${error instanceof Error ? error.message : String(error)}`);
       }
-      state.panePid = panePid(state.paneId) ?? state.panePid;
+      state.panePid = panePid(state.paneId, state.tmuxSocket) ?? state.panePid;
       state.repairs.total += 1;
       state.repairs.byClass.pane_dead = used + 1;
       saveOperateState(options.omcRoot, state);
       // Give the resumed session time to draw its prompt before the continuation is typed in.
       await clock.sleep(pollMs);
-      const sent = sendToPaneOutcome(state.paneId, REPAIR_PROMPTS.pane_dead);
+      // The continuation is a send like any other. The pid saved before the respawn is stale by construction, and tmux may
+      // not report a dead pane by pid, so the marker and the claude check decide here, as for the restart itself.
+      const continuationProblem = sendProblem(state, options.omcRoot, { checkPid: false });
+      if (continuationProblem !== null) return finish('blocked', continuationProblem);
+      const sent = sendToPaneOutcome(state.paneId, REPAIR_PROMPTS.pane_dead, true, socketOf(state));
       state.lastSend = sent;
       if (sent === 'unconfirmed') return finish('blocked', 'the continuation prompt may be partly typed into the pane; check the pane');
       saveOperateState(options.omcRoot, state);
@@ -240,9 +282,9 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
       );
     }
 
-    const check = verifySessionLink(options.omcRoot, link);
-    if (!check.ok) return finish('blocked', check.reason);
-    const outcome = sendToPaneOutcome(state.paneId, singleLine(text));
+    const problem = sendProblem(state, options.omcRoot);
+    if (problem !== null) return finish('blocked', problem);
+    const outcome = sendToPaneOutcome(state.paneId, singleLine(text), true, socketOf(state));
     state.lastSend = outcome;
     if (outcome === 'unconfirmed') {
       return finish('blocked', 'the repair prompt may be partly typed into the pane; check the pane');

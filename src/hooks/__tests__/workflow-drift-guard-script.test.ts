@@ -81,7 +81,8 @@ describe('workflow-drift-guard Stop hook', () => {
       event: 'Stop',
       type: 'command',
       command: 'node',
-      timeout: 3,
+      // Windows runs under load reached 6.339s (#5358), beyond even a 5s budget.
+      timeout: 10,
       args: [
         '${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs',
         '${CLAUDE_PLUGIN_ROOT}/scripts/workflow-drift-guard.mjs',

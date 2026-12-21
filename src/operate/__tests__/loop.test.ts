@@ -9,13 +9,15 @@ import { isDaemonRunning } from '../../features/rate-limit-wait/daemon.js';
 import {
   capturePaneContent,
   isPaneAlive,
+  providerRunningInPane,
   sendResumeSequence,
   sendToPaneOutcome,
 } from '../../features/rate-limit-wait/tmux-detector.js';
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { operateStop } from '../../cli/commands/operate.js';
 import { REPAIR_PROMPTS, finalizeRepairPrompt, runOperate, startPrompt } from '../loop.js';
-import { createOperateState, readOperateState, saveOperateState, type OperateState } from '../state.js';
+import { createOperateState, readOperateState, resumeOperateState, saveOperateState, type OperateState } from '../state.js';
 import {
   ASSISTANT_TEXT_LINE,
   TOOL_RESULT_LINE,
@@ -31,6 +33,7 @@ vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal
   capturePaneContent: vi.fn(() => ''),
   sendToPaneOutcome: vi.fn(() => 'delivered'),
   sendResumeSequence: vi.fn(() => true),
+  providerRunningInPane: vi.fn(() => true),
 }));
 
 vi.mock('../../features/rate-limit-wait/daemon.js', async (importOriginal) => ({
@@ -81,6 +84,7 @@ beforeEach(() => {
   vi.mocked(capturePaneContent).mockReset();
   vi.mocked(sendToPaneOutcome).mockReset().mockReturnValue('delivered');
   vi.mocked(sendResumeSequence).mockReset().mockReturnValue(true);
+  vi.mocked(providerRunningInPane).mockReset().mockReturnValue(true);
   vi.mocked(isDaemonRunning).mockReset().mockReturnValue(false);
   vi.mocked(evaluateFinalize)
     .mockReset()
@@ -108,17 +112,18 @@ function scriptPanes(frames: Frame[]): void {
   });
 }
 
-function newState(overrides: { maxIterations?: number; noFinalize?: boolean; restart?: boolean; promptSent?: boolean } = {}): OperateState {
+function newState(overrides: { maxIterations?: number; maxRepairs?: number; noFinalize?: boolean; restart?: boolean; promptSent?: boolean; transcriptPath?: string | null } = {}): OperateState {
   const state = createOperateState(
     {
       goal: 'Ship the parser fix',
       paneId: '%7',
       panePid: '4242',
+      tmuxSocket: null,
       sessionId: 'sess-loop',
-      transcriptPath: ctx.transcript,
+      transcriptPath: overrides.transcriptPath === undefined ? ctx.transcript : overrides.transcriptPath,
       maxIterations: overrides.maxIterations ?? 10,
       maxRepairsPerClass: 3,
-      maxRepairs: 8,
+      maxRepairs: overrides.maxRepairs ?? 8,
       noFinalize: overrides.noFinalize ?? false,
       restart: overrides.restart ?? false,
     },
@@ -212,8 +217,11 @@ describe('operate loop with a fake pane', () => {
     const resumed = readOperateState(ctx.omcRoot, 'a1b2c3d4');
     expect(resumed?.promptSent).toBe(true);
     if (!resumed) throw new Error('the first run did not save its state');
-    const second = await run({ ...resumed, maxIterations: 2 }, clock);
+    // The path `omc operate resume` takes: the state comes from disk and is resumed as it is.
+    resumeOperateState(ctx.omcRoot, resumed);
+    const second = await run(resumed, clock);
     expect(second.status).toBe('completed_unverified');
+    expect(second.iteration).toBe(1);
     expect(sentTexts()).toEqual([startPrompt('Ship the parser fix')]);
   });
 
@@ -247,7 +255,7 @@ describe('operate loop with a fake pane', () => {
     scriptPanes([{ content: RATE_LIMIT_SCREEN }]);
     const done = await run(newState({ maxIterations: 1 }));
     expect(done.resumedBy).toBe('operate');
-    expect(vi.mocked(sendResumeSequence)).toHaveBeenCalledWith('%7');
+    expect(vi.mocked(sendResumeSequence).mock.calls[0]?.[0]).toBe('%7');
   });
 
   it('a dead pane without --restart ends the loop with pane_dead and sends nothing', async () => {
@@ -269,12 +277,154 @@ describe('operate loop with a fake pane', () => {
 
   it('a stop request ends the loop before the next observation', async () => {
     const state = newState();
-    state.stopRequested = true;
-    saveOperateState(ctx.omcRoot, state);
+    operateStop({ cwd: ctx.repo, id: state.id, out: () => undefined });
     scriptPanes([{ content: IDLE_SCREEN }]);
     const done = await run(state);
     expect(done.status).toBe('stopped');
     expect(vi.mocked(capturePaneContent)).not.toHaveBeenCalled();
+  });
+});
+
+describe('pane classes and their repairs', () => {
+  it('answers a provider error on a quiet pane with the retry prompt', async () => {
+    scriptPanes([{ content: 'Claude Code\nAPI Error: 529 {"type":"error"}\n❯ \n', transcript: [TOOL_RESULT_LINE] }]);
+    const done = await run(newState({ maxIterations: 2 }));
+    expect(done.status).toBe('window_closed');
+    expect(sentTexts()).toEqual([REPAIR_PROMPTS.api_error]);
+    expect(done.repairs.byClass.api_error).toBe(1);
+  });
+
+  it('answers a full context with /compact typed alone, not inside a sentence', async () => {
+    scriptPanes([{ content: 'Claude Code\nPrompt is too long\n❯ \n', transcript: [TOOL_RESULT_LINE] }]);
+    const done = await run(newState({ maxIterations: 2 }));
+    expect(done.status).toBe('window_closed');
+    expect(sentTexts()).toEqual(['/compact']);
+  });
+
+  it('stops at a question on the pane and sends nothing', async () => {
+    scriptPanes([
+      {
+        content: 'Claude Code\nDo you want to make this edit to parser.ts?\n❯ 1. Yes\n  2. No\n',
+        transcript: [TOOL_RESULT_LINE],
+      },
+    ]);
+    const done = await run(newState({ maxIterations: 5 }));
+    expect(done.status).toBe('awaiting_input');
+    expect(done.iteration).toBe(2);
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it('ends with budget_exhausted when the total repair budget is spent, whatever the class', async () => {
+    scriptPanes([
+      { content: IDLE_SCREEN, transcript: [TOOL_RESULT_LINE] },
+      { content: IDLE_SCREEN },
+    ]);
+    const done = await run(newState({ maxRepairs: 2 }));
+    expect(done.status).toBe('budget_exhausted');
+    expect(done.repairs).toEqual({ total: 2, byClass: { stalled: 2 } });
+    expect(sentTexts()).toEqual([REPAIR_PROMPTS.stalled, REPAIR_PROMPTS.stalled]);
+  });
+
+  it('restarts a pane that keeps exiting three times, then ends with budget_exhausted', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(isPaneAlive).mockReturnValue(false);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    const done = await run(newState({ restart: true }));
+    expect(done.status).toBe('budget_exhausted');
+    expect(done.repairs.byClass.pane_dead).toBe(3);
+    expect(sentTexts()).toEqual([REPAIR_PROMPTS.pane_dead, REPAIR_PROMPTS.pane_dead, REPAIR_PROMPTS.pane_dead]);
+  });
+
+  it('sends the resume sequence once for one limit screen, not on every observation', async () => {
+    scriptPanes([{ content: RATE_LIMIT_SCREEN }]);
+    const done = await run(newState({ maxIterations: 3 }));
+    expect(done.status).toBe('window_closed');
+    expect(vi.mocked(sendResumeSequence)).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks a rate-limited pane whose marker now names another session, and sends no resume', async () => {
+    writeMarker(ctx.omcRoot, 'sess-other', { tmux_pane: '%7', started_at: '2099-01-01T00:00:00.000Z' });
+    scriptPanes([{ content: RATE_LIMIT_SCREEN }]);
+    const done = await run(newState());
+    expect(done.status).toBe('blocked');
+    expect(vi.mocked(sendResumeSequence)).not.toHaveBeenCalled();
+  });
+
+  it('blocks a dead pane whose marker now names another session, and respawns nothing', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    writeMarker(ctx.omcRoot, 'sess-other', { tmux_pane: '%7', started_at: '2099-01-01T00:00:00.000Z' });
+    vi.mocked(isPaneAlive).mockReturnValue(false);
+    scriptPanes([{ content: '' }]);
+    const done = await run(newState({ restart: true, maxIterations: 2 }));
+    expect(done.status).toBe('blocked');
+    expect(vi.mocked(tmuxExec).mock.calls.some((call) => call[0][0] === 'respawn-pane')).toBe(false);
+  });
+
+  it('writes the restart receipt before the pane is respawned', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    const receiptsDir = join(ctx.omcRoot, 'state', 'operate', 'receipts');
+    let receiptWhenRespawned = false;
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => {
+      if (args[0] === 'respawn-pane') receiptWhenRespawned = readdirSync(receiptsDir).length > 0;
+      if (args[0] === 'display-message') return '4242\n';
+      return '';
+    });
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    await run(newState({ maxIterations: 2, restart: true }));
+    expect(receiptWhenRespawned).toBe(true);
+  });
+
+  it('does not send the continuation to a respawned pane whose claude is not running', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    vi.mocked(providerRunningInPane).mockReturnValue(false);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    const done = await run(newState({ maxIterations: 2, restart: true }));
+    expect(done.status).toBe('blocked');
+    expect(done.reason).toContain('not running');
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it('blocks a restart when the transcript cannot be fingerprinted, since the receipt would prove nothing', async () => {
+    vi.mocked(isPaneAlive).mockReturnValue(false);
+    scriptPanes([{ content: '' }]);
+    const done = await run(newState({ maxIterations: 2, restart: true, transcriptPath: null }));
+    expect(done.status).toBe('blocked');
+    expect(done.reason).toContain('transcript');
+    expect(vi.mocked(tmuxExec).mock.calls.some((call) => call[0][0] === 'respawn-pane')).toBe(false);
+  });
+
+  it('blocks a quiet pane with no transcript instead of repairing a session it cannot read', async () => {
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    const done = await run(newState({ transcriptPath: null }));
+    expect(done.status).toBe('blocked');
+    expect(done.reason).toContain('transcript');
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it('sends nothing when claude is no longer running in the pane (the pane shows its shell)', async () => {
+    vi.mocked(providerRunningInPane).mockReturnValue(false);
+    scriptPanes([{ content: IDLE_SCREEN, transcript: [TOOL_RESULT_LINE] }, { content: IDLE_SCREEN }]);
+    const done = await run(newState());
+    expect(done.status).toBe('blocked');
+    expect(done.reason).toContain('not running');
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it('does not type the start prompt into a pane whose claude has exited', async () => {
+    vi.mocked(providerRunningInPane).mockReturnValue(false);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    const done = await run(newState({ promptSent: false, maxIterations: 1, noFinalize: true }));
+    expect(done.status).toBe('blocked');
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it('hands the finalize gate the repository, the state root, the config and network access', async () => {
+    scriptPanes([{ content: IDLE_SCREEN, transcript: [ASSISTANT_TEXT_LINE] }]);
+    const done = await run(newState());
+    expect(done.status).toBe('complete');
+    expect(vi.mocked(evaluateFinalize)).toHaveBeenCalledWith(ctx.repo, { omcRoot: ctx.omcRoot, config: CONFIG, network: true });
   });
 });
 
@@ -318,6 +468,41 @@ describe('pane_dead restart with a receipt first', () => {
   });
 });
 
+describe('pane_dead restart keeps the link to the session', () => {
+  it('checks the new pid after a respawn, so a repair after the restart is sent', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    let respawned = false;
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => {
+      if (args[0] === 'respawn-pane') respawned = true;
+      if (args[0] === 'display-message') return respawned ? '5151\n' : '4242\n';
+      return '';
+    });
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    const done = await run(newState({ maxIterations: 3, restart: true }));
+
+    expect(done.status).toBe('window_closed');
+    expect(done.panePid).toBe('5151');
+    expect(sentTexts()).toEqual([REPAIR_PROMPTS.pane_dead, REPAIR_PROMPTS.stalled]);
+  });
+
+  it('restarts a dead pane that tmux no longer reports by pid, since the start marker still names the session', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => {
+      if (args[0] === 'display-message') throw new Error("can't find pane %7");
+      return '';
+    });
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    const done = await run(newState({ maxIterations: 2, restart: true }));
+
+    expect(done.status).toBe('window_closed');
+    expect(done.repairs.byClass.pane_dead).toBe(1);
+    expect(vi.mocked(tmuxExec).mock.calls.some((call) => call[0][0] === 'respawn-pane')).toBe(true);
+    expect(sentTexts()).toEqual([REPAIR_PROMPTS.pane_dead]);
+  });
+});
+
 describe('repair prompts and keyword detection', () => {
   it('the start prompt and the constant repair prompts activate no mode', () => {
     const cwd = makeRepo('keywords');
@@ -330,13 +515,26 @@ describe('repair prompts and keyword detection', () => {
       const raw = execFileSync(process.execPath, [KEYWORD_DETECTOR], {
         input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: 'sess-keywords', prompt }),
         encoding: 'utf-8',
-        env: { ...process.env, HOME: cwd },
+        env: { PATH: process.env.PATH ?? '', HOME: cwd },
         timeout: 30000,
       }).trim();
       const output: { hookSpecificOutput?: { additionalContext?: string } } = raw ? JSON.parse(raw) : {};
       const context = output.hookSpecificOutput?.additionalContext ?? '';
       expect(context, prompt).not.toMatch(/<[a-z-]+-mode>|MAGIC KEYWORD/);
     }
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it('control: the same detector does name a mode for a prompt that carries a keyword', () => {
+    const cwd = makeRepo('keywords-control');
+    const raw = execFileSync(process.execPath, [KEYWORD_DETECTOR], {
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: 'sess-keywords', prompt: 'ralph: fix the cron in src/cron.ts.\nRead the workflow docs first.' }),
+      encoding: 'utf-8',
+      env: { PATH: process.env.PATH ?? '', HOME: cwd },
+      timeout: 30000,
+    }).trim();
+    const output: { hookSpecificOutput?: { additionalContext?: string } } = raw ? JSON.parse(raw) : {};
+    expect(output.hookSpecificOutput?.additionalContext ?? '').toMatch(/<[a-z-]+-mode>|MAGIC KEYWORD/);
     rmSync(cwd, { recursive: true, force: true });
   });
 });

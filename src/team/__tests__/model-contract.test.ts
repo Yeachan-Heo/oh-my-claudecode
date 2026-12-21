@@ -1038,6 +1038,78 @@ describe('model-contract', () => {
       });
       expect(validated.args).toEqual(['--force', '--trust', '--model', 'composer-2.5']);
     });
+
+    it('preserves an attested binary identity through validation', () => {
+      const attestation = {
+        status: 'attested' as const,
+        path: '/usr/local/bin/codex',
+        realpath: '/usr/local/lib/node_modules/@openai/codex/bin/codex.js',
+        dev: '66305',
+        ino: '1234567',
+        uid: 1000,
+        mode: 0o755,
+        size: '2048',
+        mtimeNs: '1766220000000000000',
+        chain: [
+          { path: '/usr', dev: '66305', ino: '1' },
+          { path: '/usr/local/bin', dev: '66305', ino: '2' },
+        ],
+      };
+      const validated = validateWorkerLaunchDescriptor({
+        schema_version: 1,
+        provider: 'codex',
+        model: null,
+        binary: '/usr/local/bin/codex',
+        args: [],
+        binary_attestation: attestation,
+      });
+      expect(validated.binary_attestation).toEqual(attestation);
+    });
+
+    it('preserves a skipped_platform attestation through validation', () => {
+      const validated = validateWorkerLaunchDescriptor({
+        schema_version: 1,
+        provider: 'codex',
+        model: null,
+        binary: 'C:\\bin\\codex.exe',
+        args: [],
+        binary_attestation: { status: 'skipped_platform' },
+      });
+      expect(validated.binary_attestation).toEqual({ status: 'skipped_platform' });
+    });
+
+    it('rejects a malformed attestation', () => {
+      expect(() => validateWorkerLaunchDescriptor({
+        schema_version: 1,
+        provider: 'codex',
+        model: null,
+        binary: '/usr/local/bin/codex',
+        args: [],
+        binary_attestation: { status: 'attested', path: '/usr/local/bin/codex' },
+      })).toThrow('Invalid worker launch descriptor');
+    });
+
+    it('rejects an attestation with a malformed chain entry', () => {
+      expect(() => validateWorkerLaunchDescriptor({
+        schema_version: 1,
+        provider: 'codex',
+        model: null,
+        binary: '/usr/local/bin/codex',
+        args: [],
+        binary_attestation: {
+          status: 'attested',
+          path: '/usr/local/bin/codex',
+          realpath: '/usr/local/bin/codex',
+          dev: '66305',
+          ino: '1234567',
+          uid: 1000,
+          mode: 0o755,
+          size: '2048',
+          mtimeNs: '1766220000000000000',
+          chain: [{ path: '/usr/local/bin', dev: '66305' }],
+        },
+      })).toThrow('Invalid worker launch descriptor');
+    });
   });
 
 });

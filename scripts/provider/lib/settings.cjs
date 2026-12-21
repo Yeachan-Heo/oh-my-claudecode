@@ -600,6 +600,20 @@ function managedSettingsFile(env = process.env) {
   if (process.platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
   return '/etc/claude-code/managed-settings.json';
 }
+// The managed settings files of the host: the file of managedSettingsFile, then every *.json file of the sibling managed-settings.d directory in name order,
+// which the host merges above the base file. Hidden files (a name that starts with a dot) and names not ending in .json are ignored, as the host ignores
+// them. A missing directory holds none; any other error reading it throws, so a start that cannot see every managed file is refused like one that cannot
+// read the base file.
+function managedSettingsFiles(env = process.env) {
+  const base = managedSettingsFile(env);
+  const dropIns = join(dirname(base), 'managed-settings.d');
+  let names;
+  try { names = readdirSync(dropIns); } catch (e) {
+    if (e && e.code === 'ENOENT') return [base];
+    throw new Error(`managed settings directory ${dropIns} cannot be read (${(e && e.code) || 'error'}); make it readable or remove it`);
+  }
+  return [base, ...names.filter((name) => name.endsWith('.json') && !name.startsWith('.')).sort().map((name) => join(dropIns, name))];
+}
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
 // in their order and duplicates included (a rule list is judged last match wins, see
@@ -757,6 +771,7 @@ module.exports = {
   projectRestrictions,
   settingsReadRules,
   managedSettingsFile,
+  managedSettingsFiles,
   addProjectRestrictions,
   anchorProjectRules,
   anchorProjectRulesFor,
