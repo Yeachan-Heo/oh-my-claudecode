@@ -269,7 +269,7 @@ describe('effect_commit', () => {
     });
   });
 
-  it('does not move a dispatched effect to outcome_unknown on a failed retry query while its accept may still run', async () => {
+  it('moves a dispatched effect without a live accept fence to outcome_unknown on a failed retry query', async () => {
     const c = freshCase();
     const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
     beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e15', bindingSha256 });
@@ -280,12 +280,55 @@ describe('effect_commit', () => {
       ok: false,
       error: 'outcome_unknown',
     });
-    expect(readEffectRecord(c.stateDir, 'release', 'e15')).toMatchObject({ state: 'dispatched' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e15')).toMatchObject({ state: 'outcome_unknown' });
     expect(resolveEffectByOwner({ stateDir: c.stateDir, effectId: 'e15', decision: 'rejected', stdinIsTTY: true })).toMatchObject({
+      ok: true,
+      record: { state: 'rejected' },
+    });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 1 });
+  });
+
+  it('recovers an abandoned intent record through the legal outcome_unknown transition', async () => {
+    const c = freshCase();
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'abandoned-intent', bindingSha256 });
+    setMode(c, 'crash_and_query_down');
+
+    expect(await effectCommit({ effect_kind: 'release', effect_id: 'abandoned-intent', args: { tag: 'v1' } }, c.options())).toMatchObject({
+      ok: false,
+      error: 'outcome_unknown',
+    });
+    expect(readEffectRecord(c.stateDir, 'release', 'abandoned-intent')?.state).toBe('outcome_unknown');
+    expect(resolveEffectByOwner({ stateDir: c.stateDir, effectId: 'abandoned-intent', decision: 'rejected', stdinIsTTY: true })).toMatchObject({
+      ok: true,
+      record: { state: 'rejected' },
+    });
+    expect(callCounts(c)).toMatchObject({ accept: 0, query: 1 });
+  });
+
+  it('keeps retry queries fenced until the original accept and its cleanup have finished', async () => {
+    const c = freshCase();
+    setMode(c, 'stubborn_hang');
+    const input = { effect_kind: 'release', effect_id: 'fenced-accept', args: { tag: 'v1' } };
+    const original = effectCommit(input, c.options({ timeoutMs: 100 }));
+    let originalSettled = false;
+    void original.finally(() => { originalSettled = true; });
+
+    const cleanupMarker = join(c.providerDir, 'cleanup-started');
+    await vi.waitFor(() => expect(existsSync(cleanupMarker)).toBe(true), { timeout: 3_000, interval: 5 });
+    expect(originalSettled).toBe(false);
+
+    expect(await effectCommit(input, c.options({ timeoutMs: 100 }))).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(originalSettled).toBe(false);
+    expect(readEffectRecord(c.stateDir, 'release', 'fenced-accept')?.state).toBe('dispatched');
+    expect(resolveEffectByOwner({ stateDir: c.stateDir, effectId: 'fenced-accept', decision: 'rejected', stdinIsTTY: true })).toMatchObject({
       ok: false,
       error: 'effect_in_flight',
     });
-    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 1 });
+    expect(callCounts(c)).toMatchObject({ accept: 1, query: 0 });
+
+    await expect(original).resolves.toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'fenced-accept')?.state).toBe('outcome_unknown');
   });
 
   it('refuses the owner settling an effect the provider may still be running on, and leaves its record alone', () => {

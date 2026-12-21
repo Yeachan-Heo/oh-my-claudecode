@@ -10,12 +10,14 @@ import { EFFECT_KIND_PATTERN, type EffectRule } from '../../../scripts/lib/effec
 import { callProvider, PROVIDER_TIMEOUT_MS, readProviderDecision, readProviderDescription } from './provider.js';
 import {
   beginEffect,
+  effectRecordPath,
   findEffectRecordsByKey,
   isTerminalState,
   readEffectRecord,
   sha256Hex,
   transitionEffect,
 } from './journal.js';
+import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
 import type { EffectDecision, EffectRecord } from './types.js';
 
 const EFFECT_ID_MAX_CHARS = 200;
@@ -93,9 +95,15 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
       const refusal = await qualifyProvider(locator, guarantee);
       if (refusal) return refusal;
     }
-    const began = beginEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256 });
-    if (began.status === 'created') return dispatchAccept(locator);
-    record = began.record;
+    const fence = acquireAcceptFence(locator);
+    if (!fence) return outcomeOfLockedRecord(locator, true);
+    try {
+      const began = beginEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256 });
+      if (began.status === 'created') return await dispatchAcceptWithFence(locator);
+      record = began.record;
+    } finally {
+      releaseFileLockSync(fence);
+    }
   }
   if (record.binding_sha256 !== locator.bindingSha256) {
     return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
@@ -195,7 +203,17 @@ function inputProblem(input: EffectCommitInput): string | undefined {
   return undefined;
 }
 
-async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
+function acquireAcceptFence(locator: Locator): FileLockHandle | null {
+  const fencePath = `${effectRecordPath(locator.stateDir, locator.scope, locator.key)}.accept.lock`;
+  return acquireFileLockSync(fencePath, { timeoutMs: 0, staleLockMs: 0, retryDelayMs: 0 });
+}
+
+function outcomeOfLockedRecord(locator: Locator, replayed: boolean): EffectCommitOutcome {
+  const current = readEffectRecord(locator.stateDir, locator.scope, locator.key);
+  return current && isTerminalState(current.state) ? outcomeOf(current, replayed) : unknownOutcome(locator.key);
+}
+
+async function dispatchAcceptWithFence(locator: Locator): Promise<EffectCommitOutcome> {
   const dispatched = transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'dispatched' });
   if (dispatched.status !== 'updated') {
     // The record moved on before dispatch: the provider is not asked again, and a terminal receipt is returned as it is.
@@ -208,41 +226,37 @@ async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
   );
   const decision = call.ok ? readProviderDecision(call.value) : undefined;
   if (decision) return settleWith(locator, decision, false);
-  transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'outcome_unknown' });
-  return unknownOutcome(locator.key);
+  const unknown = transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'outcome_unknown' });
+  return isTerminalState(unknown.record.state) ? outcomeOf(unknown.record, true) : unknownOutcome(locator.key);
 }
 
 async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
-  const call = await callProvider(
-    locator.providerCommand,
-    { op: 'query', effect_id: locator.key, binding: locator.binding },
-    locator.timeoutMs,
-  );
-  const known = call.ok ? readProviderDecision(call.value) : undefined;
-  if (known) return settleWith(locator, known, true);
-  if (acceptMayStillBeRunning(locator)) return unknownOutcome(locator.key);
-  if (readEffectRecord(locator.stateDir, locator.scope, locator.key)?.state === 'outcome_unknown') {
+  const fence = acquireAcceptFence(locator);
+  if (!fence) return outcomeOfLockedRecord(locator, true);
+  try {
+    const call = await callProvider(
+      locator.providerCommand,
+      { op: 'query', effect_id: locator.key, binding: locator.binding },
+      locator.timeoutMs,
+    );
+    const known = call.ok ? readProviderDecision(call.value) : undefined;
+    if (known) return settleWith(locator, known, true);
+    const current = readEffectRecord(locator.stateDir, locator.scope, locator.key);
+    if (!current || current.state === 'outcome_unknown' || isTerminalState(current.state)) {
+      return current && isTerminalState(current.state) ? outcomeOf(current, true) : unknownOutcome(locator.key);
+    }
+    const unknown = transitionEffect({
+      stateDir: locator.stateDir,
+      scope: locator.scope,
+      key: locator.key,
+      bindingSha256: locator.bindingSha256,
+      to: 'outcome_unknown',
+    });
+    if (isTerminalState(unknown.record.state)) return outcomeOf(unknown.record, true);
     return unknownOutcome(locator.key);
+  } finally {
+    releaseFileLockSync(fence);
   }
-  const unknown = transitionEffect({
-    stateDir: locator.stateDir,
-    scope: locator.scope,
-    key: locator.key,
-    bindingSha256: locator.bindingSha256,
-    to: 'outcome_unknown',
-  });
-  if (isTerminalState(unknown.record.state)) return outcomeOf(unknown.record, true);
-  return unknownOutcome(locator.key);
-}
-
-/**
- * A record written less than one provider timeout ago may still have its first accept running (the provider call is
- * killed at the timeout). Such a record is not moved to outcome_unknown, so the owner cannot settle it under that call.
- */
-function acceptMayStillBeRunning(locator: Locator): boolean {
-  const record = readEffectRecord(locator.stateDir, locator.scope, locator.key);
-  if (!record || record.state === 'outcome_unknown' || isTerminalState(record.state)) return false;
-  return Date.now() - Date.parse(record.updated_at) < locator.timeoutMs;
 }
 
 function settleWith(

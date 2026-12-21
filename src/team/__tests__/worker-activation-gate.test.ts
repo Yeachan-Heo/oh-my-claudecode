@@ -454,6 +454,56 @@ describe('worker recovery activation gate', () => {
     await expect(gate).resolves.toEqual({ outcome: 'binary_attestation_failed' });
     expect(existsSync(marker)).toBe(false);
     expect(existsSync(`${runPath}.launched`)).toBe(false);
+    expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8'))).toMatchObject({
+      recovery_id: 'recovery-attest',
+      worker_name: 'worker-1',
+      replacement_generation: 2,
+      pane_attempt_id: 'attempt-attest',
+      launch_attempt_id: launchAttempt.attempt_id,
+      launch_nonce: launchAttempt.nonce,
+      outcome: 'binary_attestation_failed',
+      cleanup_verified: true,
+    });
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses a binary replaced while the launch bootstrap waits for its decision', async () => {
+    const binary = join(cwd, 'bootstrap-provider.sh');
+    const marker = join(cwd, 'bootstrap-provider-ran');
+    writeFileSync(binary, `#!/bin/sh\necho original > ${JSON.stringify(marker)}\n`);
+    chmodSync(binary, 0o755);
+    const attestation = attestBinary(binary);
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+    const launchAttempt = await prepareWorkerLaunchAttempt({
+      cwd,
+      teamName: 'bootstrap-attest-team',
+      workerName: 'worker-1',
+      instanceId: INSTANCE_ID,
+      paneId: '%bootstrap-attest',
+      provider: 'codex',
+      runtimeCliPath: '/runtime-cli.cjs',
+      context: { kind: 'initial' },
+    });
+    const spec = buildWorkerLaunchBootstrapSpec(launchAttempt, [binary], cwd, {
+      releaseAfterSpawn: true,
+      binaryAttestation: attestation,
+    });
+    const bootstrap = runWorkerLaunchBootstrap(spec);
+    await expect.poll(() => existsSync(spec.ack_path), { timeout: 2_000, interval: 5 }).toBe(true);
+    // A decision waits for the acknowledgement; replacing the binary now must be seen after the decision, before spawn.
+    writeFileSync(`${binary}.new`, `#!/bin/sh\necho replaced > ${JSON.stringify(marker)}\n`);
+    chmodSync(`${binary}.new`, 0o755);
+    renameSync(`${binary}.new`, binary);
+    writeFileSync(spec.decision_path, JSON.stringify({
+      ...spec,
+      kind: 'worker_launch_decision',
+      decision: 'accepted',
+      reason: 'accepted',
+      written_at: new Date().toISOString(),
+    }));
+
+    await expect(bootstrap).resolves.toEqual({ outcome: 'binary_attestation_failed' });
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(spec.started_path)).toBe(false);
   });
 
   it('blocks a gate superseded after activation but before provider spawn', async () => {

@@ -395,24 +395,35 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
       outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left the new state alone' });
       continue;
     }
-    const body = [
-      AUTO_RELEASE_MARKER,
-      '',
-      `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
-    ].join('\n');
-    run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
-
-    const applied = updateFleetState(ctx, (current) => {
-      const entry = current.prs[key];
-      if (!sameEscalation(entry, selected)) return false;
-      current.prs[key] = { ...entry, takeover: false, releasedAt: iso(ctx.now) };
-      return true;
-    });
+    let applied = false;
+    try {
+      applied = updateFleetState(ctx, (current) => {
+        const entry = current.prs[key];
+        if (!sameEscalation(entry, selected)) return false;
+        current.prs[key] = { ...entry, takeover: false, releasedAt: iso(ctx.now) };
+        return true;
+      });
+    } catch (error) {
+      // Registry persistence failed after the label removal: compensate it while this escalation is still current.
+      try {
+        if (sameEscalation(readFleetState(ctx.stateDir).prs[key], selected)) {
+          editLabel(ctx, repo, candidate.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+        }
+      } catch { /* best effort; the original persistence failure is reported */ }
+      throw error;
+    }
     if (!applied) {
       restoreTakeoverIfRearmed(ctx, repo, candidate.pr);
       outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left the new state alone' });
       continue;
     }
+    const body = [
+      AUTO_RELEASE_MARKER,
+      '',
+      `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
+    ].join('\n');
+    // The release is already durable and the takeover label is gone; a comment failure must not leave either behind.
+    run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
     released++;
     outcomes.push({ pr: candidate.pr, action: 'released', reason: 'stopped longer than the limit' });
   }

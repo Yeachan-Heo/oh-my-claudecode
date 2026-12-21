@@ -14,6 +14,7 @@ import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
 import { checkHostLoadGate } from '../lib/host-load-gate.js';
 import { isHerdrPaneId } from './pane-id.js';
+import { assertWorkerBinaryAttested, isWorkerBinaryAttestation, type WorkerBinaryAttestation } from './binary-attestation.js';
 import { gzipSync } from 'node:zlib';
 
 const WORKER_LAUNCH_SCHEMA_VERSION = 1 as const;
@@ -185,9 +186,10 @@ function canonicalAuthorityDigest(input: {
   cwd: string;
   containmentNonce?: string;
   supervisorSourceSha256?: string;
+  binaryAttestation?: WorkerBinaryAttestation;
 }): string {
   const env = Object.fromEntries(Object.entries(input.providerEnv).sort(([a], [b]) => a.localeCompare(b)));
-  const payload = JSON.stringify({ protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL, nonce: input.containmentNonce ?? '', supervisor_source_sha256: input.supervisorSourceSha256 ?? '', identity: identityOf(input.identity), provider_argv: [...input.providerArgv], provider_env: env, cwd: resolve(input.cwd) });
+  const payload = JSON.stringify({ protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL, nonce: input.containmentNonce ?? '', supervisor_source_sha256: input.supervisorSourceSha256 ?? '', identity: identityOf(input.identity), provider_argv: [...input.providerArgv], provider_env: env, cwd: resolve(input.cwd), binary_attestation: input.binaryAttestation ?? null });
   return createHash('sha256').update(payload, 'utf8').digest('hex');
 }
 
@@ -287,6 +289,8 @@ export interface WorkerLaunchBootstrapSpec extends WorkerLaunchIdentity {
   authority_digest: string;
   containment_nonce: string;
   supervisor_source_sha256: string;
+  /** Binary identity attested at preflight and verified again inside the post-decision launch fence. */
+  binary_attestation?: WorkerBinaryAttestation;
 }
 
 export type WorkerLaunchAcceptance =
@@ -295,7 +299,7 @@ export type WorkerLaunchAcceptance =
 
 export type WorkerLaunchBootstrapResult =
   | { outcome: 'ran'; exitCode: number | null; signal: NodeJS.Signals | null }
-  | { outcome: 'invalid_spec' | 'expected_record_invalid' | 'ack_conflict' | 'decision_timeout' | 'revoked' | 'superseded' | 'provider_spawn_failed' | 'provider_cleanup_unverified' };
+  | { outcome: 'invalid_spec' | 'expected_record_invalid' | 'ack_conflict' | 'decision_timeout' | 'revoked' | 'superseded' | 'binary_attestation_failed' | 'provider_spawn_failed' | 'provider_cleanup_unverified' };
 
 export interface ProviderSpawnInvocation {
   command: string;
@@ -841,7 +845,7 @@ export function buildWorkerLaunchBootstrapSpec(
   attempt: WorkerLaunchAttempt,
   providerArgv: string[],
   cwd: string,
-  options: { releaseAfterSpawn?: boolean; providerEnv?: NodeJS.ProcessEnv | Record<string, string>; platform?: NodeJS.Platform } = {},
+  options: { releaseAfterSpawn?: boolean; providerEnv?: NodeJS.ProcessEnv | Record<string, string>; platform?: NodeJS.Platform; binaryAttestation?: WorkerBinaryAttestation } = {},
 ): WorkerLaunchBootstrapSpec {
   if (!isValidIdentity(attempt)) throw new Error('worker_launch_attempt_identity_invalid');
   // The Windows supervisor runs a batch provider through cmd.exe; refuse an
@@ -870,7 +874,8 @@ export function buildWorkerLaunchBootstrapSpec(
     decision_timeout_ms: resolvePositiveInteger(process.env.OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS, DEFAULT_DECISION_TIMEOUT_MS),
     release_after_spawn: options.releaseAfterSpawn === true,
     containment_nonce: containmentNonce,
-    authority_digest: canonicalAuthorityDigest({ identity: attempt, providerArgv, providerEnv, cwd: absoluteCwd, containmentNonce, supervisorSourceSha256 }),
+    ...(options.binaryAttestation ? { binary_attestation: options.binaryAttestation } : {}),
+    authority_digest: canonicalAuthorityDigest({ identity: attempt, providerArgv, providerEnv, cwd: absoluteCwd, containmentNonce, supervisorSourceSha256, binaryAttestation: options.binaryAttestation }),
     supervisor_source_sha256: supervisorSourceSha256,
   };
 }
@@ -951,6 +956,7 @@ export async function materializeWorkerLaunchTransport(input: {
   providerEnv?: NodeJS.ProcessEnv | Record<string, string>;
   releaseAfterSpawn?: boolean;
   platform?: NodeJS.Platform;
+  binaryAttestation?: WorkerBinaryAttestation;
   /** Native-Windows delivery resolves a cwd-relative wrapper command. POSIX
    *  delivery launches the runtime CLI with OMC_WORKER_LAUNCH_SPEC_FILE, so
    *  the wrapper relative path is neither computed nor returned. */
@@ -962,6 +968,7 @@ export async function materializeWorkerLaunchTransport(input: {
     providerEnv: input.providerEnv,
     releaseAfterSpawn: input.releaseAfterSpawn,
     platform: input.platform,
+    binaryAttestation: input.binaryAttestation,
   });
   const windowsDelivery = input.windowsDelivery !== false;
   const owner: WorkerLaunchTransportOwner = {
@@ -2017,9 +2024,10 @@ function isValidBootstrapSpec(
     && typeof spec.supervisor_source_sha256 === 'string'
     && /^[0-9a-f]{64}$/.test(spec.supervisor_source_sha256)
     && spec.supervisor_source_sha256 === createHash('sha256').update(buildWindowsSupervisorSource(), 'utf8').digest('hex')
+    && (spec.binary_attestation === undefined || isWorkerBinaryAttestation(spec.binary_attestation))
     && typeof spec.authority_digest === 'string'
     && /^[0-9a-f]{64}$/.test(spec.authority_digest)
-    && spec.authority_digest === canonicalAuthorityDigest({ identity: spec as WorkerLaunchIdentity, providerArgv: spec.provider_argv, providerEnv: spec.provider_env, cwd: spec.cwd, containmentNonce: spec.containment_nonce, supervisorSourceSha256: spec.supervisor_source_sha256 });
+    && spec.authority_digest === canonicalAuthorityDigest({ identity: spec as WorkerLaunchIdentity, providerArgv: spec.provider_argv, providerEnv: spec.provider_env, cwd: spec.cwd, containmentNonce: spec.containment_nonce, supervisorSourceSha256: spec.supervisor_source_sha256, binaryAttestation: spec.binary_attestation });
 }
 
 async function publishAcknowledgement(spec: WorkerLaunchBootstrapSpec): Promise<boolean> {
@@ -2086,6 +2094,7 @@ export function buildWindowsSupervisorInvocation(
     provider_argv: [...spec.provider_argv],
     provider_env: authorityEnv,
     cwd: resolve(spec.cwd),
+    binary_attestation: spec.binary_attestation ?? null,
   });
   const payload = Buffer.from(JSON.stringify({
     canonical_json,
@@ -2390,6 +2399,11 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
       if (!await isCurrentLaunchIdentity(spec.current_path, spec)
         || (await readJson(`${spec.decision_path}.retired`)).kind !== 'absent') {
         return { outcome: 'superseded' as const };
+      }
+      try {
+        assertWorkerBinaryAttested(spec.provider, spec.binary_attestation);
+      } catch {
+        return { outcome: 'binary_attestation_failed' as const };
       }
       const invocation = process.platform === 'win32'
         ? buildWindowsSupervisorInvocation(spec)

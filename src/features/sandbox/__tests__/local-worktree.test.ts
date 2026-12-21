@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -235,6 +235,80 @@ describe('local_worktree sandbox provider', () => {
       expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
     } finally {
       rmSync(wrapperDir, { recursive: true, force: true });
+    }
+  });
+
+  it('shares checkpoint lifetime accounting across linked worktrees', () => {
+    writeFileSync(join(repo, '.gitignore'), '.omc/\n');
+    rmSync(join(repo, 'b.txt'), { force: true });
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore sandbox state']);
+    const linkedParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-linked-'));
+    const linked = join(linkedParent, 'linked');
+    try {
+      git(repo, ['worktree', 'add', '--detach', linked, 'HEAD']);
+      vi.stubEnv('GIT_AUTHOR_DATE', '1767225600 +0000');
+      vi.stubEnv('GIT_COMMITTER_DATE', '1767225600 +0000');
+      const primary = createLocalWorktreeProvider(repo);
+      const secondary = createLocalWorktreeProvider(linked);
+      expect(localWorktreeRegistryPath(linked)).toBe(localWorktreeRegistryPath(repo));
+
+      const first = primary.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const second = secondary.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      expect(second.snapshot_id).toBe(first.snapshot_id);
+
+      primary.release(first.snapshot_id);
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).not.toBe('');
+      const branch = secondary.fork(second.snapshot_id);
+      expect(existsSync(join(branch.location, 'a.txt'))).toBe(true);
+      primary.destroy(branch.branch_isolation_id);
+      secondary.release(second.snapshot_id);
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+    } finally {
+      rmSync(linkedParent, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.platform !== 'win32')('bounds a hanging post-checkout hook and removes the partial worktree', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const hooks = join(repo, '.git', 'hooks');
+    mkdirSync(hooks, { recursive: true });
+    const pidFile = join(repo, 'hook.pid');
+    const hook = join(hooks, 'post-checkout');
+    writeFileSync(
+      hook,
+      `#!/bin/sh\ntrap '' TERM\necho $$ > ${JSON.stringify(pidFile)}\nwhile :; do sleep 60; done\n`,
+    );
+    chmodSync(hook, 0o755);
+    vi.stubEnv('OMC_SANDBOX_GIT_TIMEOUT_MS', '300');
+
+    const started = Date.now();
+    expect(codeOf(() => provider.fork(snapshot.snapshot_id))).toBe('git_failed');
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(existsSync(pidFile)).toBe(true);
+    const hookPid = Number(readFileSync(pidFile, 'utf8').trim());
+    expect(() => process.kill(hookPid, 0)).toThrow();
+    expect(provider.list().branches).toEqual([]);
+    expect(git(repo, ['worktree', 'list', '--porcelain'])).not.toContain('.omc/sandboxes/');
+    const sandboxes = resolveOmcPath('sandboxes', repo);
+    expect(existsSync(sandboxes) ? readdirSync(sandboxes) : []).toEqual([]);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).not.toBe('');
+  });
+
+  it('rolls back a created worktree when registry persistence fails', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const temporaryRegistry = `${localWorktreeRegistryPath(repo)}.${process.pid}.tmp`;
+    mkdirSync(temporaryRegistry);
+    try {
+      expect(() => provider.fork(snapshot.snapshot_id)).toThrow();
+      expect(provider.list().branches).toEqual([]);
+      expect(git(repo, ['worktree', 'list', '--porcelain'])).not.toContain('.omc/sandboxes/');
+      const sandboxes = resolveOmcPath('sandboxes', repo);
+      expect(existsSync(sandboxes) ? readdirSync(sandboxes) : []).toEqual([]);
+    } finally {
+      rmSync(temporaryRegistry, { recursive: true, force: true });
     }
   });
 

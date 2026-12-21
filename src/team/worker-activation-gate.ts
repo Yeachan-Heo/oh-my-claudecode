@@ -82,7 +82,6 @@ export async function waitForRecoveryGateRecord(path: string, expected: Omit<Gat
  * exact pane attempt. Credentials are deliberately not written by this runner.
  */
 export async function runWorkerActivationGate(gate: RecoveryActivationGate): Promise<RecoveryActivationGateResult> {
-  if (gate.providerArgv.length === 0 || !gate.providerArgv[0]) return { outcome: 'invalid_provider_argv' };
   const launchAttempt = gate.launchAttempt;
   const launchContext = launchAttempt?.context;
   if (!launchAttempt || launchContext?.kind !== 'recovery'
@@ -90,7 +89,6 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
     || launchContext.recovery_id !== gate.recoveryId
     || launchContext.replacement_generation !== gate.replacementGeneration
     || launchContext.pane_attempt_id !== gate.paneAttemptId) return { outcome: 'superseded' };
-  if (process.platform === 'win32') return { outcome: 'provider_cleanup_unverified' };
   const expected: GateRecord = {
     recovery_id: gate.recoveryId,
     worker_name: gate.workerName,
@@ -100,13 +98,39 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
     launch_nonce: launchAttempt.nonce,
     written_at: new Date().toISOString(),
   };
+  const matchesTerminal = async (): Promise<boolean> => {
+    try {
+      const value = JSON.parse(await readFile(`${gate.runPath}.terminal`, 'utf8')) as Partial<GateRecord>;
+      return value.recovery_id === expected.recovery_id && value.worker_name === expected.worker_name
+        && value.replacement_generation === expected.replacement_generation && value.pane_attempt_id === expected.pane_attempt_id
+        && value.launch_attempt_id === expected.launch_attempt_id && value.launch_nonce === expected.launch_nonce;
+    } catch { return false; }
+  };
+  const refuse = async (
+    outcome: Exclude<RecoveryActivationGateResult['outcome'], 'ran'>,
+    extra: Record<string, unknown> = {},
+  ): Promise<RecoveryActivationGateResult> => {
+    try {
+      await writeAtomic(`${gate.runPath}.terminal`, {
+        ...expected,
+        provider_pid: null,
+        outcome,
+        cleanup_verified: outcome !== 'provider_cleanup_unverified',
+        ...extra,
+        written_at: new Date().toISOString(),
+      });
+    } catch { /* owner may have already cleaned terminal attempt state */ }
+    return { outcome };
+  };
+  if (gate.providerArgv.length === 0 || !gate.providerArgv[0]) return refuse('invalid_provider_argv');
+  if (process.platform === 'win32') return refuse('provider_cleanup_unverified');
   const timeoutMs = gate.timeoutMs ?? 30_000;
   const pollIntervalMs = gate.pollIntervalMs ?? 100;
   await writeAtomic(gate.readyPath, expected);
-  if (await waitForRecoveryGateRecord(gate.activatePath, expected, timeoutMs, pollIntervalMs) !== 'matched') return { outcome: 'activation_timeout' };
+  if (await waitForRecoveryGateRecord(gate.activatePath, expected, timeoutMs, pollIntervalMs) !== 'matched') return refuse('activation_timeout');
   // This marker proves the pane is gated and can be safely adopted by the owner.
   await writeAtomic(`${gate.readyPath}.adoption-ready`, { ...expected, written_at: new Date().toISOString() });
-  if (await waitForRecoveryGateRecord(gate.runPath, expected, timeoutMs, pollIntervalMs) !== 'matched') return { outcome: 'run_timeout' };
+  if (await waitForRecoveryGateRecord(gate.runPath, expected, timeoutMs, pollIntervalMs) !== 'matched') return refuse('run_timeout');
   const fenced = await withWorkerLaunchAttemptFence(launchAttempt, async () => {
     try {
       if (gate.binary_attestation !== undefined) verifyAttestation(gate.binary_attestation);
@@ -123,15 +147,20 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
     const containedByDurableBootstrap = containedByBootstrap === '1';
     const providerEnv = { ...providerProcessEnv, ...gate.env };
     delete providerEnv[WORKER_LAUNCH_RECOVERY_GATE_CONTAINED_ENV];
-    const invocation = await materializeProviderSpawnInvocation(buildProviderSpawnInvocation(gate.providerArgv, process.platform, providerEnv), {
-      superviseProcessTree: true,
-      completionIdentity: buildWorkerLaunchBootstrapSpec(
-        launchAttempt,
-        gate.providerArgv,
-        gate.cwd,
-        { providerEnv },
-      ),
-    });
+    let invocation: Awaited<ReturnType<typeof materializeProviderSpawnInvocation>>;
+    try {
+      invocation = await materializeProviderSpawnInvocation(buildProviderSpawnInvocation(gate.providerArgv, process.platform, providerEnv), {
+        superviseProcessTree: true,
+        completionIdentity: buildWorkerLaunchBootstrapSpec(
+          launchAttempt,
+          gate.providerArgv,
+          gate.cwd,
+          { providerEnv },
+        ),
+      });
+    } catch {
+      return { outcome: 'provider_spawn_failed' as const };
+    }
     const child = spawn(invocation.command, invocation.args, {
       cwd: gate.cwd,
       env: buildProviderSpawnEnvironment(providerEnv, invocation),
@@ -313,8 +342,11 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
   });
   if (!fenced.ok) return { outcome: 'superseded' };
   if ('completion' in fenced.value) {
-    if (!fenced.value.completion) return { outcome: 'provider_spawn_failed' };
+    if (!fenced.value.completion) return refuse('provider_spawn_failed');
     return await fenced.value.completion;
+  }
+  if (fenced.value.outcome !== 'superseded' && fenced.value.outcome !== 'ran' && !await matchesTerminal()) {
+    return refuse(fenced.value.outcome);
   }
   return fenced.value;
 }

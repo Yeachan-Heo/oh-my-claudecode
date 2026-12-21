@@ -1538,6 +1538,9 @@ export async function scaleUpOwned(
                 launchBootstrapPath: resolveRuntimeCliPath(),
                 launchStateCwd: leaderCwd,
                 launchContext: { kind: "initial" },
+                ...(launchDescriptor.binary_attestation
+                  ? { binaryAttestation: launchDescriptor.binary_attestation }
+                  : {}),
                 ...(ownershipResult.ownership.tmuxServerIdentity
                   ? {
                       tmuxServerIdentity:

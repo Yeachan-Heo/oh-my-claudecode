@@ -95,6 +95,7 @@ import {
   type WorkerLaunchContext,
 } from "./worker-launch-ack.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
+import type { WorkerBinaryAttestation } from "./binary-attestation.js";
 import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
 import { readProviderExitError } from "./provider-exit-errors.js";
@@ -1806,6 +1807,8 @@ export interface WorkerPaneConfig {
   launchStateCwd?: string;
   launchContext?: WorkerLaunchContext;
   launchAttempt?: WorkerLaunchAttempt;
+  /** Binary identity verified again inside the launch bootstrap after its decision fence. */
+  binaryAttestation?: WorkerBinaryAttestation;
   /** Captured tmux server binding for owned pane delivery. */
   tmuxServerIdentity?: TmuxServerIdentity;
 }
@@ -3940,6 +3943,7 @@ export async function spawnWorkerInPane(
         cwd: config.cwd,
         providerEnv: config.envVars,
         releaseAfterSpawn: Boolean(config.envVars.OMC_RECOVERY_GATE_SPEC),
+        binaryAttestation: config.binaryAttestation,
         windowsDelivery: nativeAttemptTransport,
       });
       startCmd = nativeAttemptTransport

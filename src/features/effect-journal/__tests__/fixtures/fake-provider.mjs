@@ -2,7 +2,8 @@
 // Test double for the provider command of the effect journal. It reads one JSON request from stdin and answers describe,
 // accept or query. argv[2] is the directory that holds the optional `mode` file, the call log and the committed effects.
 // Modes: accept (default), unqualified (describe names no guarantee), crash_after_effect (accept commits and exits 1),
-// crash_and_query_down (accept commits and exits 1, query exits 1), hang (accept never answers), garbage (accept exits 0
+// crash_and_query_down (accept commits and exits 1, query exits 1), hang (accept never answers), stubborn_hang (accept
+// never answers and records SIGTERM in cleanup-started before cleanup kills it), garbage (accept exits 0
 // with output that is not JSON), bad_shape (accept exits 0 with an answer that has no receipt_id).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -30,7 +31,12 @@ if (request.op === 'describe') {
 } else if (request.op === 'accept') {
   if (existsSync(storedPath)) {
     respond(stored());
-  } else if (mode === 'hang') {
+  } else if (mode === 'hang' || mode === 'stubborn_hang') {
+    if (mode === 'stubborn_hang') {
+      process.on('SIGTERM', () => {
+        writeFileSync(join(dir, 'cleanup-started'), '1');
+      });
+    }
     // Never answers: the caller's timeout ends the call.
     setTimeout(() => undefined, 5_000);
   } else if (mode === 'garbage') {

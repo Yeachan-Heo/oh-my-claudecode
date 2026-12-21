@@ -454,6 +454,27 @@ describe('PR fleet sweep', () => {
     expect(log.some((c) => c[0] === 'pr' && c[1] === 'edit' && c[2] === '31')).toBe(false);
   });
 
+  it('persists the release even when the auto-release comment fails', () => {
+    writeStopped({ 7: 4 });
+    const live = new Map([[7, new Set(BOTH)]]);
+    const log: string[][] = [];
+    const base = sweepRunner(new Map([[7, BOTH]]), live, log);
+    const gh: GhRunner = (args) => {
+      if (args[0] === 'pr' && args[1] === 'comment') {
+        log.push(args);
+        return { status: 1, stdout: '', stderr: 'HTTP 503: Service Unavailable' };
+      }
+      return base(args);
+    };
+
+    expect(() => sweepFleetPrs({ stateDir, gh, settings: SETTINGS, now: NOW }, 'o/r')).toThrow('comment');
+    expect([...(live.get(7) ?? [])]).toEqual([FLEET_NEEDS_HUMAN_LABEL]);
+    expect(readFleetState(stateDir).prs['o/r#7']).toMatchObject({
+      takeover: false,
+      releasedAt: new Date(NOW).toISOString(),
+    });
+  });
+
   it('never releases a PR without an escalation record', () => {
     writeStopped({});
     const live = new Map([[40, new Set(BOTH)]]);

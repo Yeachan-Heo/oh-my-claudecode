@@ -2305,6 +2305,9 @@ async function spawnV2Worker(
     launchBootstrapPath: resolveRuntimeCliPath(),
     launchStateCwd: opts.cwd,
     launchContext: { kind: "initial" },
+    ...(launchDescriptor.binary_attestation
+      ? { binaryAttestation: launchDescriptor.binary_attestation }
+      : {}),
     ...(tmuxServerIdentity ? { tmuxServerIdentity } : {}),
   };
   let startupContext: StartupPaneContext;
@@ -5634,6 +5637,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 replacement_generation: sagaInput.replacementGeneration,
                 pane_attempt_id: paneAttemptId,
               },
+              ...(launchDescriptor.binary_attestation
+                ? { binaryAttestation: launchDescriptor.binary_attestation }
+                : {}),
               ...(ownershipResult.ownership.tmuxServerIdentity
                 ? {
                     tmuxServerIdentity:
@@ -6007,7 +6013,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             : undefined;
           if (providerError)
             failure = `worker_startup_not_ready:provider_exited:${providerError}`;
-          if (failure.startsWith("worker_startup_not_ready:")) {
+          if (failure.startsWith("worker_startup_not_ready:") || failure === "worker_binary_attestation_failed") {
             // This failure is final, so a later recover (new request) must
             // find the worker dead and relaunch it, not confirm the not-ready
             // pane as already running. The launch-attempt fence is released
@@ -6067,6 +6073,12 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         if (launched !== "matched") {
           if (!(await isWorkerLaunchAttemptCurrent(startupContext.attempt)))
             throw new Error("worker_activation_failed");
+          let terminalOutcome: unknown;
+          try {
+            terminalOutcome = (JSON.parse(await readFile(`${pending.gate.runPath}.terminal`, "utf8")) as { outcome?: unknown }).outcome;
+          } catch { /* absent or malformed terminal falls through to the generic failure */ }
+          if (launched === "stopped" && terminalOutcome === "binary_attestation_failed")
+            await failStartup("worker_binary_attestation_failed", false);
           // Only the gate's terminal record proves the provider ended; a plain timeout stays transient.
           await failStartup("startup_ack_timeout", launched === "stopped");
         }
@@ -6259,7 +6271,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
     const code: RecoverDeadWorkerV2Error =
       message === "team_not_found"
         ? "team_not_found"
-        : message === "invalid_persisted_state"
+        : message === "worker_binary_attestation_failed"
+          ? "worker_binary_attestation_failed"
+          : message === "invalid_persisted_state"
           ? "invalid_persisted_state"
           : message === "stale_state_revision"
             ? "stale_state_revision"
@@ -6277,6 +6291,13 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         input,
         recoveryId,
         recoveryError(input, recoveryId, "worker_startup_not_ready", message),
+      );
+    }
+    if (ownerBound && message === "worker_binary_attestation_failed") {
+      return finalizeBoundRecoveryOwnerTerminal(
+        input,
+        recoveryId,
+        recoveryError(input, recoveryId, "worker_binary_attestation_failed", message),
       );
     }
     const result = recoveryError(input, recoveryId, code, message);

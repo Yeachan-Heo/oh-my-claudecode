@@ -5,7 +5,7 @@ export const EFFECT_LOCK_TIMEOUT_MS = 10_000;
 
 // Which states a record may move to. A terminal state has no entry: once reached, the record is never changed.
 export const EFFECT_TRANSITIONS: Record<EffectState, readonly EffectState[]> = {
-  intent: ['dispatched'],
+  intent: ['dispatched', 'outcome_unknown'],
   dispatched: ['accepted', 'rejected', 'no_change', 'outcome_unknown'],
   outcome_unknown: ['accepted', 'rejected', 'no_change'],
   accepted: [],

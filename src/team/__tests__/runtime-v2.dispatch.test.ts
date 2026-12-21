@@ -177,7 +177,7 @@ const mocks = vi.hoisted(() => {
     autoStartupEvidence: true,
     // How the fake recovery gate publishes its provider: launched (live), exited before its first
     // liveness check (terminal record only), or launched but already dead.
-    recoveryGateExit: 'none' as 'none' | 'before-launched' | 'after-launched' | 'identity-unknown' | 'never-launched',
+    recoveryGateExit: 'none' as 'none' | 'before-launched' | 'after-launched' | 'identity-unknown' | 'never-launched' | 'binary-attestation-refusal',
     nextStartupTaskId: 1,
     nextSplitPaneId: 2,
     cmuxSplitPaneId: null as string | null,
@@ -1243,7 +1243,13 @@ describe('runtime v2 startup inbox dispatch', () => {
         await mkdir(join(gate.readyPath, '..'), { recursive: true });
         await writeFile(gate.readyPath, JSON.stringify(launchAttempt), 'utf8');
         await writeFile(`${gate.readyPath}.adoption-ready`, JSON.stringify(launchAttempt), 'utf8');
-        if (mocks.recoveryGateExit === 'before-launched') {
+        if (mocks.recoveryGateExit === 'binary-attestation-refusal') {
+          await writeFile(`${gate.runPath}.terminal`, JSON.stringify({
+            ...launchAttempt,
+            outcome: 'binary_attestation_failed',
+            cleanup_verified: true,
+          }), 'utf8');
+        } else if (mocks.recoveryGateExit === 'before-launched') {
           await writeFile(`${gate.runPath}.terminal`, JSON.stringify({
             ...launchAttempt,
             outcome: 'exit',
@@ -5989,6 +5995,33 @@ describe('runtime v2 startup inbox dispatch', () => {
       } finally {
         vi.unstubAllEnvs();
       }
+    });
+
+    it('ends a recovery whose activation gate refuses binary attestation with worker_binary_attestation_failed', async () => {
+      cwd = await mkdtempFixture('omc-runtime-v2-recovery-gate-binary-attest-');
+      mocks.autoStartupEvidence = false;
+      mocks.recoveryGateExit = 'binary-attestation-refusal';
+      const fixture = await seedOwnerRecoveryFixture('codex', 'gate-binary-refusal');
+      await seedOwnedRecoveryTask(fixture.teamName);
+      configureOwnerPaneLifecycle();
+
+      const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+      const result = await executeRecoverDeadWorkerV2Owner({
+        teamName: fixture.teamName,
+        cwd,
+        workerName: 'worker-1',
+        requestId: fixture.requestId,
+        instanceId: fixture.instanceId,
+      });
+
+      expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+      expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+      expect(mocks.killOwnedWorkerPane).toHaveBeenCalled();
+      expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+        kind: 'final',
+        outcome: 'failed',
+        result: { error: 'worker_binary_attestation_failed' },
+      });
     });
 
     it('ends a codex recovery whose binary was replaced after the worker launched with worker_binary_attestation_failed', async () => {
