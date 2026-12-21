@@ -438,6 +438,7 @@ export interface WorkerInfo {
   replacement_generation?: number;
   pane_attempt_id?: string;
   launch_attempt_id?: string;
+  proven_unspawned_pane?: boolean;
   operational_state?: 'starting' | 'active' | 'dead' | 'stopped';
   launch_descriptor?: WorkerLaunchDescriptor;
 }

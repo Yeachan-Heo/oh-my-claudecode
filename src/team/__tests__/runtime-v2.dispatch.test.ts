@@ -15,6 +15,8 @@ const { atomicWriteControl, mockFsPromises } = vi.hoisted(() => {
     corruptSiblingPath: undefined as string | undefined,
     failOpenDirectory: undefined as string | undefined,
     failOpenRemaining: 0,
+    failRemovePath: undefined as string | undefined,
+    failRemoveRemaining: 0,
     readTriggered: false,
     requestedPath(path: string | URL): string {
       if (typeof path === 'string') return path;
@@ -78,6 +80,21 @@ const { atomicWriteControl, mockFsPromises } = vi.hoisted(() => {
           }
         }
         return actual.readFile(path, options);
+      },
+      rm: async (
+        path: string | URL,
+        options?: Parameters<typeof actual.rm>[1],
+      ) => {
+        const requested = atomicWriteControl.requestedPath(path);
+        if (
+          atomicWriteControl.failRemovePath
+          && atomicWriteControl.failRemoveRemaining > 0
+          && atomicWriteControl.samePath(requested, atomicWriteControl.failRemovePath)
+        ) {
+          atomicWriteControl.failRemoveRemaining--;
+          throw Object.assign(new Error('injected_rm_failure'), { code: 'EIO' });
+        }
+        return actual.rm(path, options);
       },
     };
   }
@@ -6122,7 +6139,14 @@ describe('runtime v2 startup inbox dispatch', () => {
           sessionMode: 'split-pane',
         });
         mocks.cmuxSplitPaneId = 'cmux-worker-1';
-        mocks.getWorkerLiveness.mockResolvedValue('alive');
+        const deadPanes = new Set<string>();
+        let settlementFails = true;
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => (
+          deadPanes.has(paneId) ? 'dead' : 'alive'
+        ));
+        mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+          if (!settlementFails) deadPanes.add(ownership.paneId);
+        });
         const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
         mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
           const split = await splitDefault(...args);
@@ -6140,12 +6164,21 @@ describe('runtime v2 startup inbox dispatch', () => {
           cwd,
         })).rejects.toThrow(/^worker_cleanup_incomplete$/);
         const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('dispatch-team')), 'utf8'));
-        expect(config.workers[0]).toMatchObject({ name: 'worker-1', pane_id: 'cmux-worker-1' });
+        expect(config.workers[0]).toMatchObject({
+          name: 'worker-1',
+          pane_id: 'cmux-worker-1',
+          proven_unspawned_pane: true,
+        });
+        expect(config.workers[0].launch_attempt_id).toBeUndefined();
         const evidence = JSON.parse(await readFile(absPath(cwd, TeamPaths.root('dispatch-team') + '/startup-failure.json'), 'utf8'));
-        expect(evidence.rollback_error).toBe('worker_cleanup_incomplete:worker-1:missing_launch_attempt_id');
+        expect(evidence.rollback_error).toBe('worker_cleanup_incomplete:worker-1:provider_cleanup_unverified');
         expect(evidence.launch_attempts).toContainEqual(
-          expect.objectContaining({ worker: 'worker-1', pane_id: 'cmux-worker-1', provider: 'codex' }),
+          expect.objectContaining({ worker: 'worker-1', pane_id: 'cmux-worker-1', provider: 'codex', proven_unspawned: true }),
         );
+        settlementFails = false;
+        const { shutdownTeamV2 } = await import('../runtime-v2.js');
+        await expect(shutdownTeamV2('dispatch-team', cwd, { force: true, timeoutMs: 0 })).resolves.toEqual({ outcome: 'cleaned' });
+        expect(deadPanes.has('cmux-worker-1')).toBe(true);
       } finally {
         vi.unstubAllEnvs();
       }
@@ -6981,6 +7014,50 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
       } finally {
         atomicWriteControl.failCanonicalPath = undefined;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('preserves the proven pane when split marker update and removal both fail', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('split-marker-clear-fails');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        let markerPath = '';
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          const [marker] = await splitMarkers(fixture.teamName, fixture.recoveryId);
+          markerPath = join(
+            absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId)),
+            marker,
+          );
+          atomicWriteControl.failCanonicalPath = markerPath;
+          atomicWriteControl.failRemovePath = markerPath;
+          atomicWriteControl.failRemoveRemaining = 1;
+          await replaceCodexBinary(binaryPath);
+          return splitDefault(...args);
+        });
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'runtime_owner_unavailable' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toHaveLength(1);
+        const fallbackDir = absPath(cwd, TeamPaths.recoveryPaneRollbackFailures(fixture.teamName, fixture.recoveryId));
+        expect((await readdir(fallbackDir)).length).toBeGreaterThan(0);
+
+        atomicWriteControl.failCanonicalPath = undefined;
+        atomicWriteControl.failRemovePath = undefined;
+        startNewOwnerProcess();
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+      } finally {
+        atomicWriteControl.failCanonicalPath = undefined;
+        atomicWriteControl.failRemovePath = undefined;
+        atomicWriteControl.failRemoveRemaining = 0;
         vi.unstubAllEnvs();
       }
     });

@@ -2040,6 +2040,17 @@ async function settleOwnedPaneTermination(
   }
 }
 
+async function cleanupProvenUnspawnedPane(
+  ownership: WorkerPaneOwnership,
+): Promise<boolean> {
+  try {
+    if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
+  } catch {
+    // Fall through to the explicit stop.
+  }
+  return settleOwnedPaneTermination(ownership);
+}
+
 async function applyRequiredLayoutBeforeOwnedLaunch(
   sessionName: string,
   ownership: WorkerPaneOwnership,
@@ -2071,6 +2082,7 @@ interface UnresolvedStartupLaunch {
   paneId: string;
   launchAttemptId?: string;
   provider: CliAgentType;
+  provenUnspawned?: boolean;
 }
 
 type StartupLaunchError = Error & {
@@ -2355,6 +2367,7 @@ async function spawnV2Worker(
           name: opts.workerName,
           paneId,
           provider: opts.agentType,
+          provenUnspawned: true,
         };
         throw enriched;
       }
@@ -2668,15 +2681,16 @@ export async function clearRecoveryPaneSplit(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
   paneAttemptId: string,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const path = recoveryPaneSplitPath(input, recoveryId, paneAttemptId);
     await rm(path, {
       force: true,
     });
     unpersistedRecoveryPaneIds.delete(path);
+    return true;
   } catch {
-    // Left in place.
+    return false;
   }
 }
 
@@ -3069,8 +3083,18 @@ async function discardRecoveryPane(
     () => "unknown" as const,
   );
   if (liveness !== "dead") return false;
-  await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
-  return true;
+  if (await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId)) return true;
+  try {
+    await recordRecoveryPaneSplitPaneIdFailure(
+      input,
+      recoveryId,
+      paneAttemptId,
+      ownership.paneId,
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -7505,6 +7529,7 @@ async function writeStartedStartupRollbackEvidence(args: {
     paneId: string;
     launchAttemptId?: string;
     provider: string;
+    provenUnspawned?: boolean;
   }>;
   markerReason?: string;
 }): Promise<void> {
@@ -7527,6 +7552,9 @@ async function writeStartedStartupRollbackEvidence(args: {
                 provider: launch.provider,
                 ...(launch.launchAttemptId
                   ? { launch_attempt_id: launch.launchAttemptId }
+                  : {}),
+                ...(launch.provenUnspawned
+                  ? { proven_unspawned: true }
                   : {}),
               })),
             }
@@ -7561,6 +7589,7 @@ async function rollbackStartedNativeWorktreeStartup(args: {
     paneId: string;
     launchAttemptId?: string;
     provider: string;
+    provenUnspawned?: boolean;
   }>;
   instance: TeamInstanceBinding;
 }): Promise<void> {
@@ -7587,6 +7616,45 @@ async function rollbackStartedNativeWorktreeStartup(args: {
   try {
     for (const worker of args.launchedWorkers ?? []) {
       if (!worker.launchAttemptId) {
+        let provenUnspawned = worker.provenUnspawned === true;
+        if (!provenUnspawned) {
+          try {
+            const config = await readTeamConfig(args.teamName, args.cwd);
+            provenUnspawned =
+              config?.workers.find(
+                (candidate) =>
+                  candidate.name === worker.name &&
+                  candidate.pane_id === worker.paneId,
+              )?.proven_unspawned_pane === true;
+          } catch {
+            provenUnspawned = false;
+          }
+        }
+        if (provenUnspawned) {
+          const ownership: WorkerPaneOwnership = {
+            provider: providerForTeamTarget(args.sessionName, worker.paneId),
+            providerTarget: args.sessionName,
+            paneId: worker.paneId,
+            splitTarget: "",
+            leaderPaneId: args.leaderPaneId ?? "",
+            reservedPaneIds: args.workerPaneIds.filter(
+              (paneId) => paneId !== worker.paneId,
+            ),
+            source: "adopted",
+            ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
+              ? { tmuxServerIdentity: args.tmuxServerIdentity }
+              : {}),
+          };
+          if (await cleanupProvenUnspawnedPane(ownership)) continue;
+          await writeStartedStartupRollbackEvidence({
+            ...args,
+            reason: "provider_cleanup_unverified",
+            worker: worker.name,
+          });
+          throw new Error(
+            `worker_cleanup_incomplete:${worker.name}:provider_cleanup_unverified`,
+          );
+        }
         await writeStartedStartupRollbackEvidence({
           ...args,
           reason: "missing_launch_attempt_id",
@@ -8570,6 +8638,9 @@ export async function startTeamV2(
           workerInfo.launch_attempt_id = unresolvedLaunch.launchAttemptId;
           workerInfo.worker_cli = unresolvedLaunch.provider;
           workerInfo.operational_state = "starting";
+          if (unresolvedLaunch.provenUnspawned) {
+            workerInfo.proven_unspawned_pane = true;
+          }
           teamConfig.workers = workersInfo;
           try {
             await saveTeamConfig(
@@ -11054,6 +11125,10 @@ export async function shutdownTeamV2(
       continue;
     }
     if (!worker.launch_attempt_id) {
+      if (worker.proven_unspawned_pane === true) {
+        const ownership = configuredPaneOwnership(config, worker);
+        if (ownership && (await cleanupProvenUnspawnedPane(ownership))) continue;
+      }
       // Provider termination cannot be proven without its exact launch
       // attempt. Preserve this worker rather than deriving authority from a
       // pane alone.
