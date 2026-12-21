@@ -434,6 +434,33 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('files: 3, nodes: 4, edges: 5');
   });
 
+  it('renders index languages and omits empty or absent lists', async () => {
+    fakeCli({
+      stdout: JSON.stringify({
+        initialized: true,
+        projectPath: '/p',
+        fileCount: 1,
+        nodeCount: 1,
+        edgeCount: 1,
+        languages: ['typescript', 'python'],
+      }),
+    });
+    expect((await run({ op: 'status' })).content[0].text).toContain('languages: typescript, python');
+    for (const languages of [[], undefined]) {
+      fakeCli({
+        stdout: JSON.stringify({
+          initialized: true,
+          projectPath: '/p',
+          fileCount: 1,
+          nodeCount: 1,
+          edgeCount: 1,
+          ...(languages === undefined ? {} : { languages }),
+        }),
+      });
+      expect((await run({ op: 'status' })).content[0].text).not.toContain('languages:');
+    }
+  });
+
   it('shows pending sync counts only while the index is behind', async () => {
     fakeCli({
       stdout: JSON.stringify({

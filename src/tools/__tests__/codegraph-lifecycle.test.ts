@@ -582,6 +582,53 @@ describe.skipIf(!POSIX)('codegraph CLI lifecycle', () => {
     }
   });
 
+  it('keeps lifecycle hooks while another query remains active', async () => {
+    const hookCounts = () => ({
+      exit: process.listenerCount('exit'),
+      SIGINT: process.listenerCount('SIGINT'),
+      SIGTERM: process.listenerCount('SIGTERM'),
+    });
+    const baseline = hookCounts();
+    const { file, launcherPidFile, descendantPidFile } = launcherCli('two-query');
+    const quick = join(dir, 'quick-cli');
+    writeFileSync(quick, `#!${process.execPath}\nprocess.exit(0);\n`);
+    chmodSync(quick, 0o755);
+    const running = runCodegraphCli(file, [], dir);
+    let launcherPid: number | undefined;
+    let descendantPid: number | undefined;
+    try {
+      await vi.waitFor(() => expect(existsSync(descendantPidFile)).toBe(true), { timeout: 5000 });
+      launcherPid = Number(readFileSync(launcherPidFile, 'utf8'));
+      descendantPid = Number(readFileSync(descendantPidFile, 'utf8'));
+      const withOneActive = hookCounts();
+      expect(withOneActive.exit).toBe(baseline.exit + 1);
+      expect(withOneActive.SIGINT).toBe(baseline.SIGINT + 1);
+      expect(withOneActive.SIGTERM).toBe(baseline.SIGTERM + 1);
+      await runCodegraphCli(quick, [], dir);
+      expect(hookCounts()).toEqual(withOneActive);
+      killActiveCodegraphChildren();
+      await running;
+      expect(hookCounts()).toEqual(baseline);
+      await vi.waitFor(
+        () => {
+          expect(processAlive(descendantPid!)).toBe(false);
+          expect(processAlive(launcherPid!)).toBe(false);
+        },
+        { timeout: 3000 },
+      );
+    } finally {
+      for (const pid of [launcherPid, descendantPid]) {
+        if (pid === undefined) continue;
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+      await running.catch(() => undefined);
+    }
+  });
+
   it('falls back when Windows taskkill exits nonzero without killing the child', async () => {
     const binDir = join(dir, 'taskkill-exit1');
     mkdirSync(binDir);
