@@ -254,6 +254,56 @@ function artifactCandidate(cwd, target) {
   return { full, rel: parts.join('/') };
 }
 
+function commitShaMentions(entries) {
+  const shas = new Set();
+  let mentionsCommit = false;
+  for (const entry of entries) {
+    if (entry.kind !== 'tool_use' && entry.kind !== 'tool_result') continue;
+    if (entry.kind === 'tool_use' && entry.tool === 'Bash' && typeof entry.target === 'string'
+      && /\bgit\b[\s\S]*\bcommit\b/.test(entry.target)) {
+      mentionsCommit = true;
+    }
+    for (const value of [entry.text, entry.target]) {
+      if (typeof value !== 'string' || value === '') continue;
+      for (const match of value.matchAll(/\[[^\]\n]*\b([0-9a-f]{7,40})\]\s/g)) shas.add(match[1]);
+      for (const match of value.matchAll(/\bcommit\s+([0-9a-f]{7,40})\b/gi)) shas.add(match[1]);
+    }
+  }
+  return { shas: [...shas], mentionsCommit };
+}
+
+function committedArtifactCandidates(cwd, entries) {
+  if (!entries || entries.length === 0) return [];
+  const top = gitOut(cwd, ['rev-parse', '--show-toplevel']);
+  if (!top || !top.trim()) return [];
+  const root = resolve(top.trim());
+  const { shas, mentionsCommit } = commitShaMentions(entries);
+  const commits = [];
+  for (const sha of shas) {
+    if (gitOut(root, ['rev-parse', '--verify', '--quiet', `${sha}^{commit}`]) !== null) commits.push(sha);
+  }
+  if (commits.length === 0 && mentionsCommit) {
+    const head = gitOut(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+    if (head && head.trim()) commits.push(head.trim());
+  }
+  const seen = new Set();
+  const candidates = [];
+  for (const sha of commits) {
+    const listed = gitOut(root, ['diff-tree', '--root', '--no-commit-id', '--name-only', '-r', '-z', sha]);
+    if (listed === null) continue;
+    for (const repoRel of listed.split('\0')) {
+      if (!repoRel) continue;
+      const full = isAbsolute(repoRel) ? resolve(repoRel) : resolve(root, repoRel);
+      const rel = relative(resolve(cwd), full);
+      const parts = rel.split(/[\\/]/);
+      if (!rel || isAbsolute(rel) || parts[0] === '..' || seen.has(rel)) continue;
+      seen.add(rel);
+      candidates.push({ full, rel: parts.join('/') });
+    }
+  }
+  return candidates;
+}
+
 function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
   const seen = new Set();
   const candidates = [];
@@ -261,6 +311,12 @@ function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
     if (entry.kind !== 'tool_use' || !WRITE_TOOLS.has(entry.tool) || !entry.target) continue;
     const candidate = artifactCandidate(cwd, entry.target);
     if (!candidate || seen.has(candidate.rel)) continue;
+    seen.add(candidate.rel);
+    candidates.push(candidate);
+    if (candidates.length >= LIMITS.artifactSnapshots) break;
+  }
+  for (const candidate of committedArtifactCandidates(cwd, entries)) {
+    if (seen.has(candidate.rel)) continue;
     seen.add(candidate.rel);
     candidates.push(candidate);
     if (candidates.length >= LIMITS.artifactSnapshots) break;

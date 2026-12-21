@@ -324,6 +324,35 @@ describe('session audit bundle', () => {
     expect(textOf(bundle.workspace.diff)).not.toContain('settings.json');
   });
 
+  it('captures committed Bash-generated artifacts for tool-less audits', () => {
+    const repo = join(root, 'repo-bash-commit-artifact');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    git('init', '-q');
+    writeFileSync(join(repo, 'base.txt'), 'base\n');
+    git('add', 'base.txt');
+    git('commit', '-q', '-m', 'base');
+    writeFileSync(join(repo, 'report.md'), '# Generated report\ncommittedBashMarker\n');
+    git('add', 'report.md');
+    git('commit', '-q', '-m', 'report');
+    const sha = git('rev-parse', '--short=8', 'HEAD').trim();
+    const sid = 'sess-bash-commit-artifact';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Wygeneruj raport.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'printf ... > report.md && git add report.md && git commit -m report' } }] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'b1', content: `[main ${sha}] report` }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-bash-commit-artifact') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    const bundle = JSON.parse(text);
+    expect(textOf(bundle.workspace.diff)).toBe('');
+    expect(bundle.workspace.untracked).toEqual([]);
+    const snapshot = bundle.artifactSnapshots.find((entry) => textOf(entry.path) === 'report.md');
+    expect(snapshot, 'the committed Bash artifact is snapshotted').toBeDefined();
+    expect(textOf(snapshot.content)).toContain('committedBashMarker');
+  });
+
   it('snapshots session-written planning documents under .omc/plans without credentials', () => {
     const repo = join(root, 'repo-plan-artifact');
     mkdirSync(join(repo, '.omc', 'plans'), { recursive: true });

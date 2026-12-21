@@ -142,6 +142,14 @@ const TEST_SUBCOMMANDS = new Map([
   ['make', 'test'], ['gradle', 'test'], ['./gradlew', 'test'],
 ]);
 
+function isCompileOnlyTestInvocation(words) {
+  if (words.some((word) => word === '--no-run' || word.startsWith('--no-run='))) return true;
+  if (words[0] === 'go' && words[1] === 'test' && words.slice(2).includes('-c')) return true;
+  if (words.includes('pytest') && words.some((word) => word === '--collect-only' || word === '--co')) return true;
+  if (words.some((word) => word === '--listTests' || word === '--list-tests' || word === '--listTests=true' || word === '--list-tests=true')) return true;
+  return false;
+}
+
 /**
  * True for a single test command: the runners of the test list (npm test, npm run test, pnpm exec vitest, npx vitest, go test,
  * cargo test, bun test, uv run pytest, make test, pytest ...). A leading `cd <dir> &&` is allowed, since the exit code is then the
@@ -163,6 +171,7 @@ export function isTestCommand(command) {
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
   const [first, second, third] = words;
   if (first === undefined) return false;
+  if (isCompileOnlyTestInvocation(words)) return false;
   if (TEST_RUNNERS.has(first)) return true;
   if ((first === 'npx' || first === 'bunx') && TEST_RUNNERS.has(second)) return true;
   if (PACKAGE_MANAGERS.has(first)) {
@@ -292,8 +301,8 @@ function isGoMultiPackageTestCommand(command) {
   return targets.some((target) => target.includes('...')) || targets.length > 1;
 }
 
-function countGoPackagesUnder(directory) {
-  let count = 0;
+function goPackageDirsUnder(directory) {
+  const dirs = new Set();
   const walk = (current) => {
     let entries;
     try { entries = readdirSync(current, { withFileTypes: true }); } catch { return; }
@@ -306,34 +315,39 @@ function countGoPackagesUnder(directory) {
         hasGo = true;
       }
     }
-    if (hasGo) count += 1;
+    if (hasGo) dirs.add(resolve(current));
   };
-  walk(directory);
-  return count;
+  walk(resolve(directory));
+  return dirs;
 }
 
 function expectedGoPackageCount(command, cwd) {
   const targets = goTestTargets(command);
   if (targets === null) return 0;
   if (targets.length === 0) return 1;
-  if (targets.some((target) => target.includes('...'))) {
-    let effectiveCwd = cwd;
-    const source = command.trim();
-    const { tokens, errors } = tokenizeBash(source);
-    if (errors.length === 0 && tokens.length >= 3
-      && tokens[0].type === 'word' && wordValue(tokens[0], source) === 'cd'
-      && tokens[1].type === 'word'
-      && tokens[2].type === 'op' && tokens[2].value === '&&') {
-      effectiveCwd = resolve(cwd, String(wordValue(tokens[1], source) ?? ''));
-    }
-    let expected = 0;
-    for (const target of targets.filter((value) => value.includes('...'))) {
-      const base = target === '...' || target === './...' ? effectiveCwd : resolve(effectiveCwd, target.replace(/\/?\.\.\.$/, ''));
-      expected += countGoPackagesUnder(base);
-    }
-    return expected;
+  let effectiveCwd = cwd;
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length === 0 && tokens.length >= 3
+    && tokens[0].type === 'word' && wordValue(tokens[0], source) === 'cd'
+    && tokens[1].type === 'word'
+    && tokens[2].type === 'op' && tokens[2].value === '&&') {
+    effectiveCwd = resolve(cwd, String(wordValue(tokens[1], source) ?? ''));
   }
-  return new Set(targets).size;
+  const dirs = new Set();
+  const wildcardTargets = targets.filter((target) => target.includes('...'));
+  const explicitTargets = targets.filter((target) => !target.includes('...'));
+  for (const target of wildcardTargets) {
+    const base = target === '...' || target === './...' ? effectiveCwd : resolve(effectiveCwd, target.replace(/\/?\.\.\.$/, ''));
+    const found = goPackageDirsUnder(base);
+    for (const dir of found) dirs.add(dir);
+    if (found.size === 0) dirs.add(`wildcard:${target}:${base}`);
+  }
+  for (const target of explicitTargets) {
+    dirs.add(target.startsWith('.') || isAbsolute(target) ? resolve(effectiveCwd, target) : `target:${target}`);
+  }
+  if (wildcardTargets.length > 0 && explicitTargets.length === 0 && dirs.size === 1 && [...dirs][0].startsWith('wildcard:')) return 0;
+  return dirs.size;
 }
 
 /** Stores a background test command under its task id for a later TaskOutput or output-file read. */

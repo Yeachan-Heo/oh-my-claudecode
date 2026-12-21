@@ -551,6 +551,25 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the Go ok summary records green').toBe(true);
   });
 
+  it('counts explicit Go targets alongside wildcard targets', () => {
+    editTest();
+    FAIL_BASH('go test ./fast/... ./slow', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('go test ./fast/... ./slow', 'bg-go-mixed-targets', STRICT);
+    READ_FILE('/tmp/bg-go-mixed-targets.output', 'ok  \texample.com/m/fast\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'the wildcard package alone does not record green').toBe(false);
+    READ_FILE('/tmp/bg-go-mixed-targets.output', 'ok  \texample.com/m/fast\t0.002s\n--- FAIL: TestSlow (0.00s)\nFAIL\texample.com/m/slow\t0.003s\n', STRICT);
+    expect(preEditSource().denied, 'the explicit target failure still records red').toBe(false);
+  });
+
+  it('excludes compile-only cargo test invocations from the test lifecycle', () => {
+    editTest();
+    FAIL_BASH('cargo test', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    POST_BASH('cargo test --offline --no-run', 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out', STRICT);
+    expect(preEditSource().denied, 'a compile-only command must not stamp green').toBe(false);
+  });
+
   it('accepts a completed multi-package Go output once all package summaries are present', () => {
     editTest();
     FAIL_BASH('go test ./...', STRICT);
