@@ -647,6 +647,40 @@ describe.skipIf(process.platform === 'win32')('repo-health collector identity', 
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('honors port-qualified GH_REPO selectors', () => {
+    const workspace = join(root, 'gh-repo-port-workspace');
+    const central = join(root, 'gh-repo-port-state');
+    const repo = join(workspace, 'repo');
+    const configDir = join(root, 'gh-repo-port-config');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-gh-repo-port' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/example/alpha.git']).status).toBe(0);
+    const argsLog = join(root, 'gh-repo-port.log');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_CONFIG_DIR: configDir,
+        GH_REPO: 'ghe.example.com:8443/example/beta',
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines.every((line) => line.includes('--repo ghe.example.com:8443/example/beta'))).toBe(true);
+    const workspaceId = `ws-gh-repo-port-${createHash('sha256').update('ws-gh-repo-port').digest('hex').slice(0, 16)}`;
+    const series = join(central, workspaceId, 'repo-health', idFromCanonical('ghe.example.com:8443/example/beta'), 'metrics-timeseries.csv');
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
   it('falls back to native gh resolution when remotes fail repository parsing', () => {
     const workspace = join(root, 'parser-reject-workspace');
     const central = join(root, 'parser-reject-state');

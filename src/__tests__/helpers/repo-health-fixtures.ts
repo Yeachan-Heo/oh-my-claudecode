@@ -88,21 +88,28 @@ export function readRows(path: string): string[] {
 }
 
 export function normalizeGhHost(host: string): string {
-  const hostname = host.trim().toLowerCase();
-  if (!hostname) return '';
-  if (hostname.endsWith('.github.com')) return 'github.com';
-  if (hostname.endsWith('.github.localhost')) return 'github.localhost';
-  if (hostname.endsWith('.ghe.com')) {
+  const trimmed = host.trim().toLowerCase();
+  if (!trimmed) return '';
+  let hostname = trimmed;
+  let port = '';
+  const portMatch = /^(.+?)(:\d+)$/.exec(trimmed);
+  if (portMatch) {
+    hostname = portMatch[1];
+    port = portMatch[2];
+  }
+  if (hostname.endsWith('.github.com')) hostname = 'github.com';
+  else if (hostname.endsWith('.github.localhost')) hostname = 'github.localhost';
+  else if (hostname.endsWith('.ghe.com')) {
     const before = hostname.slice(0, -'.ghe.com'.length);
     const dot = before.lastIndexOf('.');
-    return `${dot >= 0 ? before.slice(dot + 1) : before}.ghe.com`;
+    hostname = `${dot >= 0 ? before.slice(dot + 1) : before}.ghe.com`;
   }
-  return hostname;
+  return `${hostname}${port}`;
 }
 
 function canonicalFromParts(host: string, path: string): string {
   const normalizedHost = normalizeGhHost(host);
-  if (!normalizedHost || !/^[a-z0-9.-]+$/.test(normalizedHost)) return '';
+  if (!normalizedHost || !/^[a-z0-9.-]+(?::\d+)?$/.test(normalizedHost)) return '';
   const segments = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/').filter(Boolean);
   if (segments.length < 2 || segments.some((segment) => !/^[a-z0-9._-]+$/i.test(segment) || segment === '.' || segment === '..')) return '';
   return `${normalizedHost}/${segments.slice(-2).join('/').toLowerCase()}`;

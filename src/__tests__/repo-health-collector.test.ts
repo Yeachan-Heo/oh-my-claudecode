@@ -140,6 +140,22 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
   });
 
+  it('uses the middle value for an odd number of merged pull requests', () => {
+    const oddDir = join(root, 'gh-odd-merged');
+    writeFakeGh(oddDir, {
+      open: [],
+      merged: [
+        { number: 30, state: 'MERGED', createdAt: '2026-12-13T00:00:00Z', mergedAt: '2026-12-13T10:00:00Z' },
+        { number: 31, state: 'MERGED', createdAt: '2026-12-10T00:00:00Z', mergedAt: '2026-12-10T05:00:00Z' },
+        { number: 32, state: 'MERGED', createdAt: '2026-12-11T00:00:00Z', mergedAt: '2026-12-12T00:00:00Z' },
+      ],
+    });
+    const out = join(root, 'odd-merged.csv');
+    const result = runCollector(oddDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,0,3,10,2']);
+  });
+
   it('bounds the merged pull request search at the requested date', () => {
     const out = join(root, 'bounded.csv');
     const argsLog = join(root, 'gh-args-bounded.log');
