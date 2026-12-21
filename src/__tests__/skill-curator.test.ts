@@ -10,7 +10,7 @@ import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { markSkillsInjected } from '../hooks/learner/bridge.js';
-import { lockPathFor, withFileLockSync } from '../lib/file-lock.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync, withFileLockSync } from '../lib/file-lock.js';
 import {
   DEFAULT_CURATION_CONFIG,
   applyCuration,
@@ -38,7 +38,6 @@ import {
   type SkillUsageMap,
 } from '../hooks/learner/curator.js';
 import { runSkillCuratorAtSessionStart, scanCuratorSkills } from '../hooks/learner/curator-scan.js';
-import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../lib/file-lock.js';
 import { writeSkill } from '../hooks/learner/writer.js';
 
 const DAY = 24 * 60 * 60 * 1000;

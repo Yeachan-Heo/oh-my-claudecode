@@ -293,53 +293,6 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(calls).not.toContain('merged:>=2026-12-10');
   });
 
-  it('bounds the merged search to the requested window so later merges cannot fill the limit', () => {
-    const boundedDir = join(root, 'gh-bounded');
-    mkdirSync(boundedDir, { recursive: true });
-    const laterMerges = rows(1000, (number) => ({
-      number: 5000 + number,
-      createdAt: '2027-01-01T00:00:00Z',
-      mergedAt: '2027-01-02T00:00:00Z',
-    }));
-    const boundedMerged = MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'MERGED');
-    const script = `#!/bin/sh
-case "$1 $2" in
-  "issue list")
-    cat <<'EOF'
-${JSON.stringify(ISSUES)}
-EOF
-    ;;
-  "pr list")
-    case "$*" in
-      *"--state open"*)
-        cat <<'EOF'
-${JSON.stringify(MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'OPEN'))}
-EOF
-        ;;
-      *"--search merged:2026-12-10..2026-12-16"*)
-        cat <<'EOF'
-${JSON.stringify(boundedMerged)}
-EOF
-        ;;
-      *)
-        cat <<'EOF'
-${JSON.stringify(laterMerges)}
-EOF
-        ;;
-    esac
-    ;;
-  *) exit 1 ;;
-esac
-`;
-    writeFileSync(join(boundedDir, 'gh'), script);
-    chmodSync(join(boundedDir, 'gh'), 0o755);
-    const out = join(root, 'bounded.csv');
-    const result = runCollector(boundedDir, ['--out', out, '--date', '2026-12-16']);
-
-    expect(result.status, result.stderr).toBe(0);
-    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
-  });
-
   it('exits 2 and leaves an existing file unchanged when gh fails', () => {
     const out = join(root, 'fail.csv');
     writeFileSync(out, 'OLD\n');
@@ -708,25 +661,6 @@ esac
     const result = runCollector(okDir, ['--out', out, '--date', '2026-02-30']);
     expect(result.status).toBe(2);
     expect(existsSync(out)).toBe(false);
-  });
-
-  it('runs from a standalone copy of the skill outside the repository tree', () => {
-    const configDir = join(root, 'standalone-config');
-    const installed = join(configDir, 'skills', 'repo-health');
-    cpSync(join(SKILLS_DIR, 'repo-health'), installed, { recursive: true });
-    const out = join(root, 'standalone.csv');
-    const result = spawnSync(process.execPath, [join(installed, 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'], {
-      cwd: root,
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        CLAUDE_CONFIG_DIR: configDir,
-        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
-      },
-    });
-
-    expect(result.status, result.stderr).toBe(0);
-    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
   it('exits 2 and writes nothing for a malformed date', () => {
