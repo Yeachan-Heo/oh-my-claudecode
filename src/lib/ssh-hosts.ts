@@ -8,6 +8,7 @@
  */
 
 import { closeSync, fstatSync, readFileSync, statSync } from 'fs';
+import { isIPv6 } from 'net';
 import { isAbsolute, join } from 'path';
 import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
@@ -87,12 +88,20 @@ export function validateSshHostEntry(value: unknown): SshEntryCheck {
   return { ok: true, entry: parsed.data };
 }
 
+/** Bracketed IPv6 literals are accepted in the registry, but ssh and ssh-keyscan expect the bare address. */
+export function bareSshHost(host: string): string {
+  if (!host.startsWith('[') || !host.endsWith(']')) return host;
+  const inner = host.slice(1, -1);
+  return isIPv6(inner) ? inner : host;
+}
+
 /** The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command. */
 export function sshTargetArgs(entry: SshHostEntry): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
   if (entry.port !== undefined) args.push('-p', String(entry.port));
   if (entry.key !== undefined) args.push('-i', entry.key);
-  args.push('--', entry.user !== undefined ? `${entry.user}@${entry.host}` : entry.host);
+  const host = bareSshHost(entry.host);
+  args.push('--', entry.user !== undefined ? `${entry.user}@${host}` : host);
   return args;
 }
 

@@ -7,13 +7,13 @@
 import { Command } from 'commander';
 import { spawn } from 'child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
-import { isIPv6 } from 'net';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { createInterface } from 'readline/promises';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../../lib/file-lock.js';
 import {
+  bareSshHost,
   loadSshHosts,
   MAX_REGISTRY_BYTES,
   projectSshHostsPath,
@@ -31,6 +31,8 @@ export type ConfirmTrust = (question: string) => Promise<boolean>;
 export interface SshCommandOptions {
   /** Asks the user to trust a host key. The default reads a yes or no answer from a terminal and says no otherwise. */
   confirm?: ConfirmTrust;
+  /** Timeout in milliseconds for ssh-keyscan and ssh-keygen. */
+  commandTimeoutMs?: number;
 }
 
 interface AddOptions {
@@ -77,12 +79,17 @@ function errorMessage(error: unknown): string {
 }
 
 /** Runs a command and collects its output. `input` is written to its stdin. Never uses a shell. */
-function runCapture(command: string, args: string[], input = ''): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+function runCapture(
+  command: string,
+  args: string[],
+  input = '',
+  timeoutMs = COMMAND_TIMEOUT_MS,
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise((resolvePromise) => {
     const child = spawn(command, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => child.kill(), COMMAND_TIMEOUT_MS);
+    const timer = setTimeout(() => child.kill(), timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     // A command may exit without reading its input; its exit status decides the result, not the broken pipe.
@@ -105,19 +112,12 @@ function runCapture(command: string, args: string[], input = ''): Promise<{ ok: 
   });
 }
 
-/** ssh-keyscan expects a bare IPv6 address, not the bracketed form used in ssh targets. */
-function scanHost(host: string): string {
-  if (!host.startsWith('[') || !host.endsWith(']')) return host;
-  const inner = host.slice(1, -1);
-  return isIPv6(inner) ? inner : host;
-}
-
 /** The host key line that ssh-keyscan returns for the preferred key type. */
-async function fetchHostKey(entry: SshHostEntry): Promise<string> {
+async function fetchHostKey(entry: SshHostEntry, timeoutMs: number): Promise<string> {
   const args = ['-T', '10', '-t', 'ed25519,ecdsa,rsa'];
   if (entry.port !== undefined) args.push('-p', String(entry.port));
-  args.push(scanHost(entry.host));
-  const result = await runCapture('ssh-keyscan', args);
+  args.push(bareSshHost(entry.host));
+  const result = await runCapture('ssh-keyscan', args, '', timeoutMs);
   if (!result.ok) throw new Error(`ssh-keyscan failed: ${result.stderr.trim() || 'no output'}`);
   const lines = result.stdout
     .split('\n')
@@ -130,8 +130,8 @@ async function fetchHostKey(entry: SshHostEntry): Promise<string> {
   throw new Error('ssh-keyscan returned no ed25519, ecdsa or rsa host key');
 }
 
-async function fingerprintOf(line: string): Promise<string> {
-  const result = await runCapture('ssh-keygen', ['-lf', '-'], `${line}\n`);
+async function fingerprintOf(line: string, timeoutMs: number): Promise<string> {
+  const result = await runCapture('ssh-keygen', ['-lf', '-'], `${line}\n`, timeoutMs);
   if (!result.ok) throw new Error(`ssh-keygen failed: ${result.stderr.trim()}`);
   return result.stdout.trim();
 }
@@ -149,9 +149,9 @@ function addKnownHostLine(line: string): boolean {
 }
 
 /** Fetches the host key and shows its fingerprint. Returns the key line when `confirm` says yes, otherwise undefined. */
-async function confirmHostKey(entry: SshHostEntry, confirm: ConfirmTrust): Promise<string | undefined> {
-  const line = await fetchHostKey(entry);
-  const fingerprint = await fingerprintOf(line);
+async function confirmHostKey(entry: SshHostEntry, confirm: ConfirmTrust, timeoutMs: number): Promise<string | undefined> {
+  const line = await fetchHostKey(entry, timeoutMs);
+  const fingerprint = await fingerprintOf(line, timeoutMs);
   const approved = await confirm(`Host key for ${entry.host}:\n${fingerprint}\nAdd it to known_hosts? [y/N] `);
   return approved ? line : undefined;
 }
@@ -187,6 +187,7 @@ function describeEntry(host: SshHostEntry & { scope: SshHostScope }): string {
 
 export function sshCommand(options: SshCommandOptions = {}): Command {
   const confirm = options.confirm ?? askYesNo;
+  const commandTimeoutMs = options.commandTimeoutMs ?? COMMAND_TIMEOUT_MS;
   const cmd = new Command('ssh');
   cmd.description('Manage the host registry used by the ssh_exec tool');
 
@@ -199,7 +200,7 @@ export function sshCommand(options: SshCommandOptions = {}): Command {
     .option('--scope <scope>', 'user or project registry', 'user')
     .option('--trust-host', 'fetch the host key with ssh-keyscan, show its fingerprint, and add it to known_hosts after confirmation')
     .action(async (name: string, host: string, addOptions: AddOptions) => {
-      await guard(() => addHost(name, host, addOptions, confirm));
+      await guard(() => addHost(name, host, addOptions, confirm, commandTimeoutMs));
     });
 
   cmd
@@ -267,7 +268,13 @@ function isSameEntry(entry: unknown, expected: SshHostEntry): boolean {
   );
 }
 
-async function addHost(name: string, host: string, options: AddOptions, confirm: ConfirmTrust): Promise<number> {
+async function addHost(
+  name: string,
+  host: string,
+  options: AddOptions,
+  confirm: ConfirmTrust,
+  commandTimeoutMs: number,
+): Promise<number> {
   const scope = parseScope(options.scope);
   if (scope === undefined) {
     console.error('scope must be user or project');
@@ -295,7 +302,7 @@ async function addHost(name: string, host: string, options: AddOptions, confirm:
   // a long time, so an entry added meanwhile is kept. known_hosts changes only after the registry is written.
   let trustedLine: string | undefined;
   if (options.trustHost === true) {
-    trustedLine = await confirmHostKey(check.entry, confirm);
+    trustedLine = await confirmHostKey(check.entry, confirm, commandTimeoutMs);
     if (trustedLine === undefined) {
       console.error('host key not trusted; nothing was added');
       return 1;

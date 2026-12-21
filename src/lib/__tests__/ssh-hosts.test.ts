@@ -217,17 +217,18 @@ describe('sshTargetArgs', () => {
     ]);
   });
 
-  it('ends with "--" and the target for every host that validateSshHostEntry accepts', () => {
+  it('ends with "--" and the normalized target for every host that validateSshHostEntry accepts', () => {
     const accepted = [
-      { name: 'a', host: 'example.com' },
-      { name: 'b', host: '10.0.0.1', user: 'root' },
-      { name: 'c', host: '[::1]' },
-    ];
-    for (const raw of accepted) {
+      [{ name: 'a', host: 'example.com' }, 'example.com'],
+      [{ name: 'b', host: '10.0.0.1', user: 'root' }, 'root@10.0.0.1'],
+      [{ name: 'c', host: '[::1]' }, '::1'],
+      [{ name: 'd', host: '[::1]', user: 'deploy' }, 'deploy@::1'],
+      [{ name: 'e', host: '[-fhosts]' }, '[-fhosts]'],
+    ] as const;
+    for (const [raw, target] of accepted) {
       const check = validateSshHostEntry(raw);
       expect(check.ok).toBe(true);
       if (!check.ok) continue;
-      const target = check.entry.user !== undefined ? `${check.entry.user}@${check.entry.host}` : check.entry.host;
       expect(sshTargetArgs(check.entry).slice(-2)).toEqual(['--', target]);
     }
   });
