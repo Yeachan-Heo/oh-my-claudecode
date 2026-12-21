@@ -253,12 +253,46 @@ function maskSplitValues(text, name = SPLIT_NAME) {
   return changed ? lines.join('') : text;
 }
 
+// The password of a URL with credentials, as in the userinfo rule of jev-mask.mjs, read in one scan (a regular expression over a password
+// with many slashes overflows the regex stack). The reading: no length limit, the password runs to the last @ before a whitespace or a
+// `//`. After a slash of the password a quote or a backtick ends it, as in the dev rule: a password with a slash does not read on into
+// the next field. This file imports nothing (hooks/jev-compaction.mjs imports it), so the scan is its own copy.
+const URL_USER_STOP = /[/\s:@]/;
+const URL_SPACE = /\s/;
+function maskUrlPasswords(text) {
+  let out = '';
+  let kept = 0;
+  let at = text.indexOf('//');
+  while (at >= 0) {
+    let j = at + 2;
+    while (j < text.length && !URL_USER_STOP.test(text[j])) j++;
+    let next = -1;
+    if (text[j] === ':') {
+      const from = j + 1;
+      let end = from;
+      let slashed = false;
+      for (; end < text.length; end++) {
+        const ch = text[end];
+        if (URL_SPACE.test(ch) || (ch === '/' && text[end + 1] === '/')) break;
+        if (ch === '/') slashed = true;
+        else if (slashed && (ch === '"' || ch === '`')) break;
+      }
+      let last = end - 1;
+      while (last >= from && text[last] !== '@') last--;
+      if (last > from) {
+        out += text.slice(kept, from) + '***';
+        kept = last;
+        next = last;
+      }
+    }
+    at = text.indexOf('//', next >= 0 ? next : at + 1);
+  }
+  return out + text.slice(kept);
+}
 function maskSecrets(text) {
-  return maskSplitValues(String(text ?? ''))
-    .replace(/(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2')
-    // The password: read to the @ that ends it, as in the userinfo rule of jev-mask.mjs (no length limit, linear time). After a slash
-    // of the password a quote or a backtick ends it, as in the dev rule: a password with a slash does not read on into the next field.
-    .replace(/(\/\/[^/\s:@]*:)(?=[^\s@]|@[^\s@]*@)[^\s@/]*(?:@(?=[^\s@]*@)[^\s@/]*)*(?:\/(?!\/)[^\s@/"`]*(?:@(?=[^\s@]*@)[^\s@/"`]*)*)*@/g, '$1***@')
+  const plain = maskSplitValues(String(text ?? ''))
+    .replace(/(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2');
+  return maskUrlPasswords(plain)
     .replace(/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi, '$1***')
     .replace(/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi, '$1***')
     .replace(/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***')
