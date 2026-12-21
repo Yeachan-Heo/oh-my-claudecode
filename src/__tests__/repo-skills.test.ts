@@ -1,16 +1,15 @@
 import { spawn, spawnSync } from 'child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { createHash } from 'crypto';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { basename, delimiter, dirname, join } from 'path';
+import { basename, delimiter, dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { compactPluginSkillPayload } from '../installer/index.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
 const COLLECTOR = join(SKILLS_DIR, 'repo-health', 'scripts', 'collect-metrics.mjs');
 const CSV_HEADER = 'date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues';
-const IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
 
 function readSkill(name: string): string {
   return readFileSync(join(SKILLS_DIR, name, 'SKILL.md'), 'utf8');
@@ -47,11 +46,9 @@ describe('repo-health skill', () => {
     expect(readSkill('repo-health')).toContain('gemini-cli/tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md');
   });
 
-  it('runs the collector through the skill directory or the compacted plugin-root fallback', () => {
+  it('resolves the collector through the skill directory or the plugin root', () => {
     const body = readSkill('repo-health');
-    expect(body).toContain('"${CLAUDE_SKILL_DIR}"');
-    expect(body).toContain('"${CLAUDE_PLUGIN_ROOT:-}/skill-bodies/repo-health"');
-    expect(body).toContain('"${OMC_PLUGIN_ROOT:-}/skill-bodies/repo-health"');
+    expect(body).toContain('"${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skill-bodies/repo-health" "${CLAUDE_PLUGIN_ROOT:-}/skills/repo-health" "${OMC_PLUGIN_ROOT:-}/skill-bodies/repo-health" "${OMC_PLUGIN_ROOT:-}/skills/repo-health"');
     expect(body).toContain('node "$H/scripts/collect-metrics.mjs"');
     expect(body).not.toContain('{skill_dir}');
   });
@@ -74,13 +71,34 @@ const THREE_OPEN_PRS = [
   { number: 12, state: 'OPEN', createdAt: '2026-12-15T12:00:00Z', mergedAt: null },
 ];
 
+// 20 h, 5 h and 12 h to merge: the unsorted durations have median 12.
+const ODD_MERGED_AND_OPEN_PRS = [
+  { number: 30, state: 'MERGED', createdAt: '2026-12-10T00:00:00Z', mergedAt: '2026-12-10T20:00:00Z' },
+  { number: 31, state: 'MERGED', createdAt: '2026-12-11T00:00:00Z', mergedAt: '2026-12-11T05:00:00Z' },
+  { number: 32, state: 'MERGED', createdAt: '2026-12-12T00:00:00Z', mergedAt: '2026-12-12T12:00:00Z' },
+  { number: 33, state: 'OPEN', createdAt: '2026-12-15T00:00:00Z', mergedAt: null },
+];
+
+// 28 h and 10 h to merge: the unsorted even durations average to 19.
+const EVEN_MERGED_AND_OPEN_PRS = [
+  { number: 40, state: 'MERGED', createdAt: '2026-12-11T00:00:00Z', mergedAt: '2026-12-12T04:00:00Z' },
+  { number: 41, state: 'MERGED', createdAt: '2026-12-10T00:00:00Z', mergedAt: '2026-12-10T10:00:00Z' },
+  { number: 42, state: 'OPEN', createdAt: '2026-12-15T00:00:00Z', mergedAt: null },
+];
+
 const MERGED_AND_OPEN_PRS = [
+  // merged exactly at the inclusive window start: 12 h to merge, counted
+  { number: 19, state: 'MERGED', createdAt: '2026-12-09T12:00:00Z', mergedAt: '2026-12-10T00:00:00Z' },
   // 10 h to merge, merged inside the 7 days ending on 2026-12-16
   { number: 20, state: 'MERGED', createdAt: '2026-12-10T00:00:00Z', mergedAt: '2026-12-10T10:00:00Z' },
   // 24 h to merge, merged inside the window
   { number: 21, state: 'MERGED', createdAt: '2026-12-12T00:00:00Z', mergedAt: '2026-12-13T00:00:00Z' },
   // merged before the window: not counted
   { number: 22, state: 'MERGED', createdAt: '2026-11-30T00:00:00Z', mergedAt: '2026-12-01T00:00:00Z' },
+  // merged exactly at the exclusive window end: not counted
+  { number: 24, state: 'MERGED', createdAt: '2026-12-16T12:00:00Z', mergedAt: '2026-12-17T00:00:00Z' },
+  // a merged list row without a timestamp is not a completed merge: not counted
+  { number: 25, state: 'MERGED', createdAt: '2026-12-14T00:00:00Z', mergedAt: null },
   { number: 23, state: 'OPEN', createdAt: '2026-12-15T00:00:00Z', mergedAt: null },
 ];
 
@@ -90,6 +108,8 @@ function writeFakeGh(
   dir: string,
   pulls: { open: unknown[]; merged: unknown[] } | null,
   issues: unknown[] = ISSUES,
+  logArgs = true,
+  repoView: object | null = null,
 ): void {
   mkdirSync(dir, { recursive: true });
   const prBody = (rows: unknown[]) => `cat <<'EOF'\n${JSON.stringify(rows)}\nEOF`;
@@ -104,7 +124,7 @@ function writeFakeGh(
         ;;
     esac`;
   const script = `#!/bin/sh
-case "$1 $2" in
+${logArgs ? `printf '%s\\n' "$*" >> "${join(dir, 'args.log')}"\n` : ''}case "$1 $2" in
   "issue list")
     cat <<'EOF'
 ${JSON.stringify(issues)}
@@ -112,6 +132,9 @@ EOF
     ;;
   "pr list")
     ${prOutput}
+    ;;
+  "repo view")
+    ${repoView ? `cat <<'EOF'\n${JSON.stringify(repoView)}\nEOF` : 'exit 1'}
     ;;
   *) exit 1 ;;
 esac
@@ -121,10 +144,10 @@ esac
   chmodSync(path, 0o755);
 }
 
-function runCollector(fakeDir: string, args: string[], env: NodeJS.ProcessEnv = {}) {
+function runCollector(fakeDir: string, args: string[]) {
   return spawnSync(process.execPath, [COLLECTOR, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}`, ...env },
+    env: { ...process.env, GH_HOST: '', GH_REPO: '', PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
   });
 }
 
@@ -132,86 +155,85 @@ function readRows(path: string): string[] {
   return readFileSync(path, 'utf8').trimEnd().split('\n');
 }
 
-function runCollectorAsync(fakeDir: string, args: string[], env: NodeJS.ProcessEnv = {}) {
-  return new Promise<{ status: number; stderr: string }>((resolve) => {
-    const child = spawn(process.execPath, [COLLECTOR, ...args], {
-      env: { ...process.env, PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}`, ...env },
-      stdio: ['ignore', 'ignore', 'pipe'],
+function seriesDirectory(key: string, name: string): string {
+  const safe = name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(-60) || 'repository';
+  return `${safe}-${createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
+}
+
+function repositorySeries(stateRoot: string, repo: string): string {
+  const top = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: repo, encoding: 'utf8' });
+  expect(top.status, top.stderr).toBe(0);
+  const root = top.stdout.trim();
+  return join(stateRoot, 'repo-health', seriesDirectory(root, basename(root)), 'metrics-timeseries.csv');
+}
+
+function holdSeriesLock(out: string, holdMs: number): { exit: Promise<void>; locked: Promise<void> } {
+  const holder = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { withStateFileLockSync } from ${JSON.stringify(join(REPO_ROOT, 'scripts', 'lib', 'atomic-write.mjs'))};
+    const result = withStateFileLockSync(${JSON.stringify(out)}, () => {
+      console.log('locked');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${holdMs});
     });
-    let stderr = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => { stderr += chunk; });
-    child.once('error', (error) => resolve({ status: 1, stderr: String(error) }));
-    child.once('close', (code) => resolve({ status: code ?? 1, stderr }));
+    if (!result.acquired) process.exit(1);
+  `], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const exit = new Promise<void>((resolve) => holder.once('exit', () => resolve()));
+  const locked = new Promise<void>((resolve, reject) => {
+    holder.stdout.setEncoding('utf8');
+    holder.stdout.on('data', (chunk: string) => {
+      if (chunk.includes('locked')) resolve();
+    });
+    holder.once('error', reject);
+    holder.once('exit', (code) => reject(new Error(`lock holder exited early with ${code}`)));
   });
+  return { exit, locked };
 }
 
-function writeBarrierGh(dir: string): void {
-  mkdirSync(dir, { recursive: true });
-  const script = `#!${process.execPath}
-const fs = require('fs');
-const path = require('path');
-const args = process.argv.slice(2);
-const issues = ${JSON.stringify(ISSUES)};
-const open = ${JSON.stringify(THREE_OPEN_PRS)};
-if (args[0] === 'issue' && args[1] === 'list') {
-  process.stdout.write(JSON.stringify(issues));
-  process.exit(0);
-}
-if (args[0] === 'pr' && args[1] === 'list') {
-  const state = args.includes('--state') ? args[args.indexOf('--state') + 1] : '';
-  if (state === 'merged') {
-    const barrierDir = process.env.BARRIER_DIR;
-    const count = Number(process.env.BARRIER_COUNT);
-    fs.writeFileSync(path.join(barrierDir, process.pid + '.ready'), '1');
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      if (fs.readdirSync(barrierDir).filter((name) => name.endsWith('.ready')).length >= count) break;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
-    process.stdout.write(JSON.stringify([]));
-    process.exit(0);
-  }
-  process.stdout.write(JSON.stringify(open));
-  process.exit(0);
-}
-process.exit(1);
-`;
-  const path = join(dir, 'gh');
-  writeFileSync(path, script);
-  chmodSync(path, 0o755);
-}
-
-function listFilesNamed(root: string, name: string): string[] {
-  const files: string[] = [];
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.name === name) files.push(full);
-    }
-  };
-  walk(root);
-  return files.sort();
+function workspaceStateRoot(stateDir: string, workspace: string): string {
+  const name = basename(workspace).replace(/[^a-zA-Z0-9_-]/g, '_') || 'workspace';
+  return join(stateDir, `${name}-${createHash('sha256').update(workspace).digest('hex').slice(0, 16)}`);
 }
 
 describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs', () => {
   let root: string;
   let okDir: string;
   let mergedDir: string;
+  let oddDir: string;
+  let evenDir: string;
+  let noLogDir: string;
+  let defaultDir: string;
+  let githubDir: string;
+  let enterpriseDir: string;
   let failDir: string;
 
   beforeAll(() => {
-    root = mkdtempSync(join(tmpdir(), 'omc-repo-health-'));
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-repo-health-')));
     okDir = join(root, 'gh-open');
     mergedDir = join(root, 'gh-merged');
+    oddDir = join(root, 'gh-odd');
+    evenDir = join(root, 'gh-even');
+    noLogDir = join(root, 'gh-no-log');
+    defaultDir = join(root, 'gh-default');
+    githubDir = join(root, 'gh-github');
+    enterpriseDir = join(root, 'gh-enterprise');
     failDir = join(root, 'gh-fail');
     writeFakeGh(okDir, { open: THREE_OPEN_PRS, merged: [] });
     writeFakeGh(mergedDir, {
       open: MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'OPEN'),
       merged: MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'MERGED'),
     });
+    writeFakeGh(oddDir, {
+      open: ODD_MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'OPEN'),
+      merged: ODD_MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'MERGED'),
+    });
+    writeFakeGh(evenDir, {
+      open: EVEN_MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'OPEN'),
+      merged: EVEN_MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'MERGED'),
+    });
     writeFakeGh(failDir, null);
+    writeFakeGh(noLogDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, false);
+    writeFakeGh(defaultDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://ghe.one/alpha/one' });
+    writeFakeGh(githubDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://github.com/alpha/one' });
+    writeFakeGh(enterpriseDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://ghe.corp/alpha/one' });
   });
 
   afterAll(() => {
@@ -225,6 +247,14 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('writes the header into an existing empty file', () => {
+    const out = join(root, 'empty.csv');
+    writeFileSync(out, '');
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
   it('appends the next day without repeating the header', () => {
     const out = join(root, 'first.csv');
     const result = runCollector(okDir, ['--out', out, '--date', '2026-12-17']);
@@ -232,39 +262,35 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
   });
 
-  it('replaces the row for a date on a repeat run instead of duplicating it', () => {
-    const out = join(root, 'repeat.csv');
-    expect(runCollector(okDir, ['--out', out, '--date', '2026-12-16']).status).toBe(0);
-    const updatedDir = join(root, 'gh-updated');
-    writeFakeGh(updatedDir, { open: THREE_OPEN_PRS.slice(0, 1), merged: [] });
-    const second = runCollector(updatedDir, ['--out', out, '--date', '2026-12-16']);
-    expect(second.status, second.stderr).toBe(0);
-    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,0,,2']);
-  });
-
-  it('defaults --date to the UTC date under a non-UTC timezone', () => {
-    const now = new Date();
-    const utcDate = now.toISOString().slice(0, 10);
-    const localDateIn = (timeZone: string) => {
-      const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
-      const part = (type: string) => parts.find((item) => item.type === type)?.value;
-      return `${part('year')}-${part('month')}-${part('day')}`;
-    };
-    const zone = ['Pacific/Kiritimati', 'Pacific/Niue'].find((candidate) => localDateIn(candidate) !== utcDate);
-    if (!zone) throw new Error('expected a timezone whose local date differs from the UTC date');
-    const out = join(root, 'utc-default.csv');
-    const result = runCollector(okDir, ['--out', out], { TZ: zone });
-    expect(result.status, result.stderr).toBe(0);
-    expect(localDateIn(zone)).not.toBe(utcDate);
-    const afterUtcDate = new Date().toISOString().slice(0, 10);
-    expect([utcDate, afterUtcDate]).toContain(readRows(out)[1]?.split(',')[0]);
-  });
-
   it('counts merged pull requests and the median merge time inside the 7-day window', () => {
     const out = join(root, 'merged.csv');
     const result = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);
     expect(result.status, result.stderr).toBe(0);
-    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,3,12,2']);
+  });
+
+  it('takes the middle of an odd number of unsorted merge durations', () => {
+    const out = join(root, 'odd.csv');
+    const result = runCollector(oddDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,3,12,2']);
+  });
+
+  it('averages the middle pair of an even number of unsorted merge durations', () => {
+    const out = join(root, 'even.csv');
+    const result = runCollector(evenDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,19,2']);
+  });
+
+  it('bounds the merged search at the requested window end', () => {
+    const log = join(mergedDir, 'args.log');
+    writeFileSync(log, '');
+    const result = runCollector(mergedDir, ['--out', join(root, 'window-search.csv'), '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    const calls = readFileSync(log, 'utf8');
+    expect(calls).toContain('merged:2026-12-10..2026-12-16');
+    expect(calls).not.toContain('merged:>=2026-12-10');
   });
 
   it('exits 2 and leaves an existing file unchanged when gh fails', () => {
@@ -298,7 +324,20 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(existsSync(out)).toBe(false);
   });
 
-  it('writes the default output under the repo OMC state root, namespaced by repository, when run from a subdirectory', () => {
+  it('exits 2 and writes nothing when the merged pull request list reaches the 1000-row limit', () => {
+    const limitDir = join(root, 'gh-merged-limit');
+    writeFakeGh(limitDir, {
+      open: THREE_OPEN_PRS,
+      merged: rows(1000, (number) => ({ number, state: 'MERGED', createdAt: '2026-12-10T00:00:00Z', mergedAt: '2026-12-10T10:00:00Z' })),
+    });
+    const out = join(root, 'merged-limit.csv');
+    const result = runCollector(limitDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/truncated at 1000/);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it('writes the default output under the repo OMC state root when run from a subdirectory', () => {
     const repo = join(root, 'nested-repo');
     const sub = join(repo, 'pkg', 'deep');
     mkdirSync(sub, { recursive: true });
@@ -306,244 +345,355 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
       cwd: sub,
       encoding: 'utf8',
-      env: { ...process.env, OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
-    const seriesDirs = readdirSync(join(repo, '.omc', 'repo-health'));
-    expect(seriesDirs).toHaveLength(1);
-    expect(seriesDirs[0]).toMatch(/^nested-repo-[0-9a-f]{16}$/);
-    expect(readRows(join(repo, '.omc', 'repo-health', seriesDirs[0], 'metrics-timeseries.csv'))).toEqual([
-      CSV_HEADER,
-      '2026-12-16,4,3,0,,2',
-    ]);
+    const series = repositorySeries(join(repo, '.omc'), repo);
+    expect(result.stdout.trim()).toBe(series);
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
-  it('keeps separate series for each repository in a shared multi-repo workspace', () => {
-    const workspace = join(root, 'shared-workspace');
-    const repoA = join(workspace, 'repo-a');
-    const repoB = join(workspace, 'repo-b');
-    const sharedState = join(root, 'shared-state');
-    mkdirSync(repoA, { recursive: true });
-    mkdirSync(repoB, { recursive: true });
-    writeFileSync(join(workspace, '.omc-workspace'), '{}');
-    expect(spawnSync('git', ['init', '-q', repoA]).status).toBe(0);
-    expect(spawnSync('git', ['init', '-q', repoB]).status).toBe(0);
-    const ghA = join(root, 'gh-workspace-a');
-    const ghB = join(root, 'gh-workspace-b');
-    writeFakeGh(ghA, { open: THREE_OPEN_PRS, merged: [] }, ISSUES);
-    writeFakeGh(ghB, { open: THREE_OPEN_PRS, merged: [] }, [ISSUES[0]]);
-    for (const [repo, ghDir] of [[repoA, ghA], [repoB, ghB]] as const) {
-      const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
-        cwd: repo,
-        encoding: 'utf8',
-        env: { ...process.env, OMC_STATE_DIR: sharedState, PATH: `${ghDir}${delimiter}${process.env.PATH ?? ''}` },
-      });
-      expect(result.status, result.stderr).toBe(0);
-    }
-    const files = listFilesNamed(sharedState, 'metrics-timeseries.csv');
-    expect(files).toHaveLength(2);
-    const aFile = files.find((file) => basename(dirname(file)).startsWith('repo-a-'));
-    const bFile = files.find((file) => basename(dirname(file)).startsWith('repo-b-'));
-    expect(basename(dirname(aFile!))).toMatch(/^repo-a-[0-9a-f]{16}$/);
-    expect(basename(dirname(bFile!))).toMatch(/^repo-b-[0-9a-f]{16}$/);
-    expect(readRows(aFile!)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
-    expect(readRows(bFile!)).toEqual([CSV_HEADER, '2026-12-16,1,3,0,,1']);
-  });
-
-  it('bounds the remote merged search to the requested window', () => {
-    const windowDir = join(root, 'gh-window');
-    mkdirSync(windowDir, { recursive: true });
-    const mergedInside = MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'MERGED');
-    const mergedOutsideLater = rows(1000, (number) => ({
-      number: 1000 + number,
-      state: 'MERGED',
-      createdAt: '2026-12-01T00:00:00Z',
-      mergedAt: '2026-12-20T00:00:00Z',
-    }));
-    const script = `#!/bin/sh
-case "$1 $2" in
-  "issue list")
-    cat <<'EOF'
-${JSON.stringify(ISSUES)}
-EOF
-    ;;
-  "pr list")
-    case "$*" in
-      *"--state merged"*)
-        case "$*" in
-          *"merged:2026-12-10..2026-12-16"*)
-            cat <<'EOF'
-${JSON.stringify(mergedInside)}
-EOF
-            ;;
-          *)
-            cat <<'EOF'
-${JSON.stringify(mergedOutsideLater)}
-EOF
-            ;;
-        esac
-        ;;
-      *)
-        cat <<'EOF'
-${JSON.stringify(THREE_OPEN_PRS)}
-EOF
-        ;;
-    esac
-    ;;
-  *) exit 1 ;;
-esac
-`;
-    const fakeGh = join(windowDir, 'gh');
-    writeFileSync(fakeGh, script);
-    chmodSync(fakeGh, 0o755);
-    const out = join(root, 'window.csv');
-    const result = runCollector(windowDir, ['--out', out, '--date', '2026-12-16']);
+  it('keys the default output by the working directory outside Git', () => {
+    const plain = join(root, 'plain-dir');
+    const stateDir = join(root, 'plain-state');
+    mkdirSync(plain, { recursive: true });
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: plain,
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
     expect(result.status, result.stderr).toBe(0);
-    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,2,17,2']);
+    const series = result.stdout.trim();
+    expect(series).toContain(stateDir);
+    expect(series).toContain(`repo-health/${seriesDirectory(resolve(plain), basename(plain))}/metrics-timeseries.csv`);
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
-  it('recovers a stale series lock concurrently without losing snapshots', async () => {
-    const seriesDir = join(root, 'stale-recovery');
-    mkdirSync(seriesDir, { recursive: true });
-    const out = join(seriesDir, 'metrics-timeseries.csv');
-    const lockPath = `${out}.lock`;
-    writeFileSync(lockPath, JSON.stringify({ pid: -1, timestamp: 0 }));
-    const old = new Date(Date.now() - 60_000);
-    utimesSync(lockPath, old, old);
-    const ghDir = join(root, 'gh-stale-recovery');
-    writeBarrierGh(ghDir);
-    const barrierDir = join(root, 'stale-barrier');
-    mkdirSync(barrierDir, { recursive: true });
-    const dates = ['2026-12-16', '2026-12-17', '2026-12-18', '2026-12-19', '2026-12-20', '2026-12-21'];
-    const results = await Promise.all(dates.map((date) => runCollectorAsync(
-      ghDir,
-      ['--out', out, '--date', date],
-      { BARRIER_DIR: barrierDir, BARRIER_COUNT: String(dates.length) },
-    )));
-    for (const result of results) expect(result.status, result.stderr).toBe(0);
-    const rows = readRows(out);
-    expect(rows[0]).toBe(CSV_HEADER);
-    expect(rows.slice(1).sort()).toEqual(dates.map((date) => `${date},4,3,0,,2`).sort());
-    expect(existsSync(lockPath)).toBe(false);
+  it('resolves the host gh uses for an unqualified GH_REPO', () => {
+    const stateDir = join(root, 'enterprise-state');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: 'alpha/one', OMC_STATE_DIR: stateDir, PATH: `${enterpriseDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('ghe_corp_alpha_one-');
+    expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
-  it('resolves the collector through the compacted plugin body when CLAUDE_SKILL_DIR is unset', () => {
-    const pluginRoot = mkdtempSync(join(tmpdir(), 'omc-repo-health-plugin-'));
-    try {
-      mkdirSync(join(pluginRoot, 'skills'), { recursive: true });
-      cpSync(join(SKILLS_DIR, 'repo-health'), join(pluginRoot, 'skills', 'repo-health'), { recursive: true });
-      expect(compactPluginSkillPayload(pluginRoot).errors).toEqual([]);
-      const skill = readFileSync(join(SKILLS_DIR, 'repo-health', 'SKILL.md'), 'utf8');
-      const lookup = skill.match(/for H in .*?; done; \[ -n "\$H" \] \|\| exit 1/)?.[0];
-      expect(lookup).toBeDefined();
-      const out = join(root, 'plugin-route.csv');
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
-        CLAUDE_PLUGIN_ROOT: pluginRoot,
-        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
-      };
-      delete env.CLAUDE_SKILL_DIR;
-      delete env.OMC_PLUGIN_ROOT;
-      const result = spawnSync('bash', ['-c', `${lookup}\nnode "$H/scripts/collect-metrics.mjs" --out "${out}" --date 2026-12-16`], {
+  it('canonicalizes an unqualified GH_REPO to the same host as gh repo view', () => {
+    const plain = join(root, 'plain-canonical');
+    const stateDir = join(root, 'canonical-state');
+    mkdirSync(plain, { recursive: true });
+    const run = (ghRepo: string, fake: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: plain,
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: ghRepo, OMC_STATE_DIR: stateDir, PATH: `${fake}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const inferred = run('', githubDir);
+    const explicit = run('alpha/one', okDir);
+    expect(inferred.status, inferred.stderr).toBe(0);
+    expect(explicit.status, explicit.stderr).toBe(0);
+    expect(explicit.stdout.trim()).toBe(inferred.stdout.trim());
+    expect(explicit.stdout).toContain('github_com_alpha_one-');
+    expect(readRows(explicit.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('falls back to the working directory when gh reports no usable repository URL', () => {
+    const plain = join(root, 'plain-no-url');
+    const stateDir = join(root, 'no-url-state');
+    mkdirSync(plain, { recursive: true });
+    const cases = [
+      { dir: join(root, 'gh-no-url'), payload: {} },
+      { dir: join(root, 'gh-bad-url'), payload: { url: 'nonsense' } },
+    ];
+    for (const { dir, payload } of cases) writeFakeGh(dir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, payload);
+    for (const { dir } of cases) {
+      const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+        cwd: plain,
         encoding: 'utf8',
-        env,
+        env: { ...process.env, GH_HOST: '', GH_REPO: '', OMC_STATE_DIR: stateDir, PATH: `${dir}${delimiter}${process.env.PATH ?? ''}` },
       });
       expect(result.status, result.stderr).toBe(0);
-      expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
-    } finally {
-      rmSync(pluginRoot, { recursive: true, force: true });
+      expect(result.stdout).toContain(`repo-health/${seriesDirectory(resolve(plain), basename(plain))}/metrics-timeseries.csv`);
+      expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     }
   });
 
-  it('runs from the standalone installed skill layout', () => {
-    const installRoot = join(root, 'standalone-install');
-    const skillTarget = join(installRoot, 'skills', 'repo-health');
-    cpSync(join(SKILLS_DIR, 'repo-health'), skillTarget, { recursive: true });
+  it('falls back to github.com for an unqualified GH_REPO with an unusable URL', () => {
+    const badDir = join(root, 'gh-bad-url-repo');
+    writeFakeGh(badDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'nonsense' });
+    const stateDir = join(root, 'bad-url-repo-state');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: 'alpha/one', OMC_STATE_DIR: stateDir, PATH: `${badDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('github_com_alpha_one-');
+    expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('keys the default output by the repository gh repo view reports', () => {
+    const plain = join(root, 'plain-default');
+    const stateDir = join(root, 'default-state');
+    mkdirSync(plain, { recursive: true });
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: plain,
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', OMC_STATE_DIR: stateDir, PATH: `${defaultDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('ghe_one_alpha_one-');
+    expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('keeps one series per repository in a shared workspace state root', () => {
+    const workspace = join(root, 'workspace');
+    const stateDir = join(root, 'state');
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    const repos = [join(workspace, 'alpha'), join(workspace, 'beta')];
+    for (const repo of repos) {
+      mkdirSync(repo, { recursive: true });
+      expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    }
+    const runIn = (repo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const runs = repos.map(runIn);
+    for (const run of runs) expect(run.status, run.stderr).toBe(0);
+    const stateRoot = workspaceStateRoot(stateDir, workspace);
+    const series = repos.map((repo) => repositorySeries(stateRoot, repo));
+    expect(series[0]).not.toBe(series[1]);
+    expect(runs[0].stdout.trim()).toBe(series[0]);
+    expect(runs[1].stdout.trim()).toBe(series[1]);
+    for (const path of series) expect(readRows(path)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('keys the default series by GH_REPO', () => {
+    const stateDir = join(root, 'gh-repo-state');
+    const run = (repo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: repo, OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const one = run('alpha/one');
+    const two = run('beta/two');
+    expect(one.status, one.stderr).toBe(0);
+    expect(two.status, two.stderr).toBe(0);
+    expect(one.stdout.trim()).not.toBe(two.stdout.trim());
+    expect(one.stdout).toContain('github_com_alpha_one-');
+    expect(two.stdout).toContain('github_com_beta_two-');
+    for (const runResult of [one, two]) {
+      expect(readRows(runResult.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    }
+  });
+
+  it('keys the default series by GH_HOST for an unqualified GH_REPO', () => {
+    const stateDir = join(root, 'gh-host-state');
+    const run = (host: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_REPO: 'alpha/one', GH_HOST: host, OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const one = run('ghe.one');
+    const two = run('ghe.two');
+    expect(one.status, one.stderr).toBe(0);
+    expect(two.status, two.stderr).toBe(0);
+    expect(one.stdout.trim()).not.toBe(two.stdout.trim());
+    expect(one.stdout).toContain('ghe_one_alpha_one-');
+    expect(two.stdout).toContain('ghe_two_alpha_one-');
+    for (const runResult of [one, two]) {
+      expect(readRows(runResult.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    }
+  });
+
+  it('ignores GH_HOST for a host-qualified GH_REPO', () => {
+    const stateDir = join(root, 'gh-host-qualified-state');
+    const run = (host: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_REPO: 'ghe.example/owner/repo', GH_HOST: host, OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const one = run('one');
+    const two = run('two');
+    expect(one.status, one.stderr).toBe(0);
+    expect(two.status, two.stderr).toBe(0);
+    expect(one.stdout.trim()).toBe(two.stdout.trim());
+    expect(one.stdout).toContain('ghe_example_owner_repo-');
+    expect(readRows(one.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('resolves shared helpers from hooks/lib in a standalone install', () => {
+    const config = join(root, 'standalone');
+    const skillRoot = join(config, 'skills', 'repo-health');
+    const hooksLib = join(config, 'hooks', 'lib');
+    cpSync(join(SKILLS_DIR, 'repo-health'), skillRoot, { recursive: true });
+    mkdirSync(hooksLib, { recursive: true });
+    for (const file of ['atomic-write.mjs', 'state-lock.mjs', 'regular-file.mjs', 'state-root.mjs', 'windows-search.mjs']) {
+      cpSync(join(REPO_ROOT, 'scripts', 'lib', file), join(hooksLib, file));
+    }
     const out = join(root, 'standalone.csv');
-    const result = spawnSync(
-      process.execPath,
-      [join(skillTarget, 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'],
-      { encoding: 'utf8', env: { ...process.env, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` } },
-    );
+    const result = spawnSync(process.execPath, [join(skillRoot, 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
-  it('bundles its helper copies in sync with scripts/lib', () => {
-    for (const file of ['state-root.mjs', 'windows-search.mjs']) {
-      expect(readFileSync(join(SKILLS_DIR, 'repo-health', 'scripts', 'lib', file), 'utf8')).toBe(
-        readFileSync(join(REPO_ROOT, 'scripts', 'lib', file), 'utf8'),
-      );
-    }
-  });
-
-  it('waits for the per-series lock and preserves the CSV when the lock is held', () => {
-    const seriesDir = join(root, 'locked-series');
-    mkdirSync(seriesDir, { recursive: true });
-    const out = join(seriesDir, 'metrics-timeseries.csv');
-    writeFileSync(out, `${CSV_HEADER}\n2026-12-15,1,1,0,,0\n`);
-    const before = readFileSync(out, 'utf8');
-    const lockPath = `${out}.lock`;
-    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
-    try {
-      const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
-      expect(result.status).toBe(2);
-      expect(result.stderr).toMatch(/timed out waiting for series lock/);
-      expect(readFileSync(out, 'utf8')).toBe(before);
-    } finally {
-      rmSync(lockPath, { force: true });
-    }
-  });
-
-  it('exits 2 and preserves the existing CSV when the replacement cannot be written', () => {
-    if (IS_ROOT) return;
-    const lockedDir = join(root, 'read-only-series');
-    mkdirSync(lockedDir, { recursive: true });
-    const out = join(lockedDir, 'metrics-timeseries.csv');
-    writeFileSync(out, `${CSV_HEADER}\n2026-12-15,1,1,0,,0\n`);
-    const before = readFileSync(out, 'utf8');
-    chmodSync(lockedDir, 0o555);
-    try {
-      const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
-      expect(result.status).toBe(2);
-      expect(readFileSync(out, 'utf8')).toBe(before);
-      expect(readdirSync(lockedDir)).toEqual(['metrics-timeseries.csv']);
-    } finally {
-      chmodSync(lockedDir, 0o755);
-    }
-  });
-
-  it('namespaces snapshots by GH_REPO when it overrides the local repository', () => {
-    const repo = join(root, 'gh-repo-override');
-    mkdirSync(repo, { recursive: true });
-    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
-    const sharedState = join(root, 'gh-repo-state');
-    const ghLocal = join(root, 'gh-repo-local');
-    const ghOther = join(root, 'gh-repo-other');
-    writeFakeGh(ghLocal, { open: THREE_OPEN_PRS, merged: [] }, ISSUES);
-    writeFakeGh(ghOther, { open: THREE_OPEN_PRS, merged: [] }, [ISSUES[0]]);
-    const run = (ghDir: string, ghRepo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
-      cwd: repo,
+  it('invokes the collector from the plugin root in a compacted install', () => {
+    const plugin = join(root, 'plugin');
+    cpSync(join(SKILLS_DIR, 'repo-health'), join(plugin, 'skills', 'repo-health'), { recursive: true });
+    cpSync(join(REPO_ROOT, 'scripts', 'lib'), join(plugin, 'scripts', 'lib'), { recursive: true });
+    const out = join(root, 'compacted.csv');
+    const block = readSkill('repo-health').match(/```bash\n([\s\S]*?)```/)?.[1];
+    expect(block).toBeDefined();
+    const command = `${block!.trimEnd()} --out ${JSON.stringify(out)} --date 2026-12-16`;
+    const result = spawnSync('bash', ['-c', command], {
       encoding: 'utf8',
-      env: { ...process.env, OMC_STATE_DIR: sharedState, GH_REPO: ghRepo, PATH: `${ghDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: {
+        ...process.env,
+        CLAUDE_SKILL_DIR: '',
+        CLAUDE_PLUGIN_ROOT: plugin,
+        OMC_PLUGIN_ROOT: '',
+        GH_HOST: '',
+        GH_REPO: '',
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
     });
-    expect(run(ghLocal, '').status).toBe(0);
-    expect(run(ghOther, 'owner/other').status).toBe(0);
-    const files = listFilesNamed(sharedState, 'metrics-timeseries.csv');
-    expect(files).toHaveLength(2);
-    const localFile = files.find((file) => basename(dirname(file)).startsWith('gh-repo-override-'));
-    const otherFile = files.find((file) => basename(dirname(file)).startsWith('other-'));
-    expect(localFile).toBeDefined();
-    expect(otherFile).toBeDefined();
-    expect(readRows(localFile!)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
-    expect(readRows(otherFile!)).toEqual([CSV_HEADER, '2026-12-16,1,3,0,,1']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('invokes the collector from a compacted skill body when skills/ only holds a shim', () => {
+    const plugin = join(root, 'plugin-body');
+    cpSync(join(SKILLS_DIR, 'repo-health'), join(plugin, 'skill-bodies', 'repo-health'), { recursive: true });
+    mkdirSync(join(plugin, 'skills', 'repo-health'), { recursive: true });
+    writeFileSync(join(plugin, 'skills', 'repo-health', 'SKILL.md'), '---\nname: repo-health\n---\nshim\n');
+    cpSync(join(REPO_ROOT, 'scripts', 'lib'), join(plugin, 'scripts', 'lib'), { recursive: true });
+    const out = join(root, 'compacted-body.csv');
+    const block = readSkill('repo-health').match(/```bash\n([\s\S]*?)```/)?.[1];
+    expect(block).toBeDefined();
+    const command = `${block!.trimEnd()} --out ${JSON.stringify(out)} --date 2026-12-16`;
+    const result = spawnSync('bash', ['-c', command], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CLAUDE_SKILL_DIR: '',
+        CLAUDE_PLUGIN_ROOT: plugin,
+        OMC_PLUGIN_ROOT: '',
+        GH_HOST: '',
+        GH_REPO: '',
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('reports a missing shared helper when neither layout exists', () => {
+    const config = join(root, 'broken-install');
+    const skillRoot = join(config, 'skills', 'repo-health');
+    cpSync(join(SKILLS_DIR, 'repo-health'), skillRoot, { recursive: true });
+    const out = join(root, 'missing-helper.csv');
+    const result = spawnSync(process.execPath, [join(skillRoot, 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('shared helper not found: atomic-write.mjs');
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it('replaces the row of a date that is already recorded', () => {
+    const out = join(root, 'rerun.csv');
+    const first = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(first.status, first.stderr).toBe(0);
+    const second = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,3,12,2']);
+  });
+
+  it('defaults to the last completed UTC day, not the local date', () => {
+    const out = join(root, 'default-date.csv');
+    const before = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    const result = spawnSync(process.execPath, [COLLECTOR, '--out', out], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', TZ: 'Pacific/Kiritimati', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const after = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    expect(result.status, result.stderr).toBe(0);
+    expect([before, after]).toContain(readRows(out)[1].split(',')[0]);
+  });
+
+  it('keeps the previous series when a rewrite cannot be written', () => {
+    const out = join(root, 'limited.csv');
+    const previous = [
+      CSV_HEADER,
+      ...Array.from({ length: 30 }, (_, index) => `2026-11-${String(index + 1).padStart(2, '0')},0,0,0,,0`),
+    ].join('\n') + '\n';
+    writeFileSync(out, previous);
+    const result = spawnSync('sh', ['-c', 'ulimit -f 1; exec "$@"', 'sh', process.execPath, COLLECTOR, '--out', out, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${noLogDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toContain('EFBIG: file too large, write');
+    expect(readFileSync(out, 'utf8')).toBe(previous);
+  });
+
+  it('waits for the series lock before a concurrent rewrite', async () => {
+    const out = join(root, 'locked.csv');
+    writeFileSync(out, `${CSV_HEADER}\n2026-12-15,1,1,0,,0\n`);
+    const { exit, locked } = holdSeriesLock(out, 1200);
+    await locked;
+    const started = Date.now();
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    const elapsed = Date.now() - started;
+    await exit;
+    expect(result.status, result.stderr).toBe(0);
+    expect(elapsed).toBeGreaterThan(700);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-15,1,1,0,,0', '2026-12-16,4,3,0,,2']);
+  });
+
+  it('exits 2 and leaves the series unchanged when the lock stays held', async () => {
+    const out = join(root, 'lock-denied.csv');
+    const previous = `${CSV_HEADER}\n2026-12-15,1,1,0,,0\n`;
+    writeFileSync(out, previous);
+    const { exit, locked } = holdSeriesLock(out, 5000);
+    await locked;
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toContain('could not lock');
+    expect(readFileSync(out, 'utf8')).toBe(previous);
+    await exit;
+  });
+
+  it.each([
+    ['--date'],
+    ['--out'],
+    ['--unknown', 'x'],
+  ])('exits 2 and writes nothing for malformed arguments %s', (...args: string[]) => {
+    const out = join(root, `malformed-${args[0].replace(/\W/g, '')}.csv`);
+    const result = runCollector(okDir, ['--out', out, ...args]);
+    expect(result.status).toBe(2);
+    expect(existsSync(out)).toBe(false);
   });
 
   it('exits 2 and writes nothing for an impossible date', () => {
     const out = join(root, 'bad-date.csv');
     const result = runCollector(okDir, ['--out', out, '--date', '2026-02-30']);
     expect(result.status).toBe(2);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it('exits 2 and writes nothing for a malformed date', () => {
+    const out = join(root, 'bad-format.csv');
+    const result = runCollector(okDir, ['--out', out, '--date', '2026/12/16']);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('invalid --date: 2026/12/16');
     expect(existsSync(out)).toBe(false);
   });
 });

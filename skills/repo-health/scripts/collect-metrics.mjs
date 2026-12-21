@@ -3,20 +3,36 @@
 // installed and logged in. The file is written only after every gh call succeeds.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
-// Default FILE: repo-health/<repository>/metrics-timeseries.csv under the OMC state root, which is
+// Default --date: the last completed UTC day, so its seven-day window is complete.
+// Default FILE: repo-health/<repository-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
-// The repository directory keeps sibling repositories apart in a shared multi-repo workspace state root.
-// Default --date: the current UTC date. Merge windows are UTC days: the 7 days that end on --date.
-// A repeat run for a date replaces that date's row instead of appending a duplicate.
+// <repository-id> follows the repository gh queries: GH_REPO when set (an unqualified target takes GH_HOST, else
+// the host gh resolves for it), else the repository `gh repo view` reports (so `gh repo set-default` is honored),
+// else the Git top-level directory name and a short hash of its path, so repositories that share one workspace
+// state root keep separate series. The collector prints the written file on success.
+// Merge windows are UTC days: the 7 days that end on --date.
+// A rerun for a date that already has a row replaces that row atomically, so one date stays one sample.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row written; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { fileURLToPath } from 'node:url';
+
+// Shared helpers live in scripts/lib in a checkout or plugin install, and in hooks/lib in a standalone install.
+async function loadSharedHelper(name) {
+  const [url] = ['../../../scripts/lib', '../../../hooks/lib']
+    .map((dir) => new URL(`${dir}/${name}`, import.meta.url))
+    .filter((candidate) => existsSync(fileURLToPath(candidate)));
+  if (!url) throw new Error(`shared helper not found: ${name}`);
+  return import(url.href);
+}
+
+const { atomicWriteFileSync, ensureDirSync, withStateFileLockSync } = await loadSharedHelper('atomic-write.mjs');
+const { resolveOmcStateRoot } = await loadSharedHelper('state-root.mjs');
+const { hardenWindowsExeSearch } = await loadSharedHelper('windows-search.mjs');
 
 hardenWindowsExeSearch();
 
@@ -25,138 +41,17 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const WINDOW_DAYS = 7;
 const GH_LIMIT = '1000';
-const LOCK_STALE_MS = 30_000;
-const LOCK_TIMEOUT_MS = 2_000;
-const LOCK_RETRY_MS = 50;
+// A concurrent collector holds the series lock only for one read and one atomic write, so wait longer than the
+// default before giving up: a parallel backfill then queues instead of failing with exit 2.
+const LOCK_ATTEMPTS = 200;
 
-function sleepSync(ms) {
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) { /* spin fallback */ }
-  }
-}
-
-function lockOwnerAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === 'EPERM';
-  }
-}
-
-function lockIdentity(path) {
-  try {
-    const stats = statSync(path, { bigint: true });
-    return stats.isFile() ? { dev: stats.dev, ino: stats.ino } : null;
-  } catch {
-    return null;
-  }
-}
-
-function sameLockIdentity(a, b) {
-  if (!a || !b || a.ino !== b.ino) return false;
-  if (process.platform === 'win32' && (a.dev === 0n || b.dev === 0n)) return true;
-  return a.dev === b.dev;
-}
-
-function inspectLock(lockPath) {
-  const before = lockIdentity(lockPath);
-  if (!before) return null;
-  let raw;
-  try {
-    raw = readFileSync(lockPath, 'utf8');
-  } catch {
-    return null;
-  }
-  const after = lockIdentity(lockPath);
-  if (!after || !sameLockIdentity(before, after)) return null;
-  let owner = null;
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object') owner = parsed;
-  } catch {
-    // An old lock may be malformed; it is stale once its age passes.
-  }
-  return { identity: after, raw, owner };
-}
-
-function readStaleLock(lockPath) {
-  const observed = inspectLock(lockPath);
-  if (!observed) return null;
-  try {
-    if (Date.now() - statSync(lockPath).mtimeMs < LOCK_STALE_MS) return null;
-  } catch {
-    return null;
-  }
-  if (observed.owner && lockOwnerAlive(observed.owner.pid)) return null;
-  return observed;
-}
-
-function tryReapStaleLock(lockPath) {
-  const guardPath = `${lockPath}.reap`;
-  let guardFd;
-  try {
-    guardFd = openSync(guardPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-  } catch (error) {
-    if (error?.code === 'EEXIST') {
-      try {
-        if (Date.now() - statSync(guardPath).mtimeMs > LOCK_STALE_MS) unlinkSync(guardPath);
-      } catch {
-        // Another process reaped or released the guard first.
-      }
-    }
-    return false;
-  }
-  try {
-    writeSync(guardFd, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
-    const observed = readStaleLock(lockPath);
-    if (!observed) return false;
-    const current = inspectLock(lockPath);
-    if (!current || !sameLockIdentity(current.identity, observed.identity) || current.raw !== observed.raw) return false;
-    try {
-      unlinkSync(lockPath);
-      return true;
-    } catch (error) {
-      return error?.code === 'ENOENT';
-    }
-  } finally {
-    try { closeSync(guardFd); } catch { /* already closed */ }
-    try { unlinkSync(guardPath); } catch { /* guard already gone */ }
-  }
-}
-
-function acquireSeriesLock(lockPath) {
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
-  while (true) {
-    try {
-      const fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-      try {
-        writeSync(fd, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
-      } finally {
-        closeSync(fd);
-      }
-      return () => {
-        try { unlinkSync(lockPath); } catch { /* lock already gone */ }
-      };
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      if (tryReapStaleLock(lockPath)) continue;
-      if (Date.now() >= deadline) throw new Error(`timed out waiting for series lock: ${lockPath}`);
-      sleepSync(LOCK_RETRY_MS);
-    }
-  }
-}
-
-function utcToday() {
-  return new Date().toISOString().slice(0, 10);
+// The window of this date ends at the UTC midnight that has most recently passed.
+function lastCompletedUtcDay() {
+  return new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
 }
 
 function parseArgs(argv) {
-  const options = { out: null, date: utcToday() };
+  const options = { out: null, date: lastCompletedUtcDay() };
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -166,6 +61,65 @@ function parseArgs(argv) {
     else throw new Error(`unknown argument: ${flag}`);
   }
   return options;
+}
+
+// The Git top-level of the measured repository, or the working directory outside Git.
+function repositoryRoot(directory) {
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: directory,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    }).trim();
+    if (top) return top;
+  } catch {
+    // Not a Git repository: key the series by the working directory.
+  }
+  return resolve(directory);
+}
+
+// The host, owner and repository from a gh repository URL.
+function repoFromUrl(url) {
+  const match = typeof url === 'string' && url.match(/^[a-z]+:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?$/i);
+  return match ? `${match[1]}/${match[2]}/${match[3]}` : null;
+}
+
+// The repository `gh repo view` reports; with a target, gh resolves it against the effective default host.
+function viewRepo(repo) {
+  try {
+    const args = repo ? ['repo', 'view', repo, '--json', 'url'] : ['repo', 'view', '--json', 'url'];
+    return repoFromUrl(ghJson(args).url);
+  } catch {
+    return null;
+  }
+}
+
+// The repository gh will query: GH_REPO overrides the local checkout, and a local checkout falls back to the
+// repository gh reports, which follows `gh repo set-default`, before the working directory.
+function ghTarget() {
+  const ghRepo = process.env.GH_REPO?.trim();
+  if (ghRepo) {
+    if (ghRepo.split('/').length >= 3) return ghRepo;
+    const host = process.env.GH_HOST?.trim();
+    if (host) return `${host}/${ghRepo}`;
+    return viewRepo(ghRepo) ?? `github.com/${ghRepo}`;
+  }
+  return viewRepo(null);
+}
+
+// The series identity follows the repository gh queries: GH_REPO overrides the local checkout.
+function seriesIdentity(directory) {
+  const target = ghTarget();
+  if (target) return { key: `gh:${target}`, name: target.replace(/[^a-zA-Z0-9_-]+/g, '_') };
+  const root = repositoryRoot(directory);
+  return { key: root, name: basename(root) };
+}
+
+// A stable, readable directory name for one repository inside a state root that sibling repositories share.
+function seriesDirectory(identity) {
+  const name = identity.name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(-60) || 'repository';
+  return `${name}-${createHash('sha256').update(identity.key).digest('hex').slice(0, 16)}`;
 }
 
 // Window start (inclusive) and end (exclusive) in epoch milliseconds, and the first day of the window as YYYY-MM-DD.
@@ -178,47 +132,6 @@ function windowBounds(date) {
   const end = startOfDay + DAY_MS;
   const start = end - WINDOW_DAYS * DAY_MS;
   return { start, end, startDay: new Date(start).toISOString().slice(0, 10) };
-}
-
-function gitText(args, cwd) {
-  try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      timeout: 5000,
-      env: { ...process.env, LC_ALL: 'C' },
-    }).trim();
-  } catch {
-    return '';
-  }
-}
-
-// Stable repository identity from the effective GitHub repository: GH_REPO when set, else the origin URL
-// (or the primary repository root when there is no remote).
-function repositoryIdentity(cwd) {
-  const ghRepo = process.env.GH_REPO?.trim();
-  if (ghRepo) {
-    const name = ghRepo.split('/').filter(Boolean).pop() ?? ghRepo;
-    const dirName = name.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const hash = createHash('sha256').update(`GH_REPO:${ghRepo}`).digest('hex').slice(0, 16);
-    return `${dirName}-${hash}`;
-  }
-  const gitRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
-  let primaryRoot = gitRoot;
-  let source = gitRoot;
-  if (gitRoot) {
-    const commonDir = gitText(['rev-parse', '--path-format=absolute', '--git-common-dir'], gitRoot);
-    if (basename(commonDir) === '.git' && !commonDir.includes('/.git/modules/')) primaryRoot = dirname(commonDir);
-    source = gitText(['remote', 'get-url', 'origin'], gitRoot) || primaryRoot;
-  } else {
-    primaryRoot = resolve(cwd);
-    source = primaryRoot;
-  }
-  const dirName = basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
-  return `${dirName}-${hash}`;
 }
 
 function ghJson(args) {
@@ -251,13 +164,11 @@ function buildRow(date) {
   const { start, end, startDay } = windowBounds(date);
   const issues = ghList(['issue', 'list', '--state', 'open', '--json', 'number,labels']);
   const openPulls = ghList(['pr', 'list', '--state', 'open', '--json', 'number']);
-  // The remote search is bounded to the window days, so older weeks are not blocked by later merges; the exact
-  // window is applied below on mergedAt.
+  // `merged:start..date` bounds the remote search to the window; the exact window is applied below on mergedAt.
   const mergedPulls = ghList([
     'pr', 'list', '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt',
   ]);
   const merged = mergedPulls.filter((pull) => {
-    if (!pull.mergedAt) return false;
     const mergedAt = Date.parse(pull.mergedAt);
     return mergedAt >= start && mergedAt < end;
   });
@@ -268,50 +179,33 @@ function buildRow(date) {
   return [date, issues.length, openPulls.length, merged.length, median(hours), untriaged].join(',');
 }
 
-function appendRow(out, row) {
-  mkdirSync(dirname(out), { recursive: true });
-  const release = acquireSeriesLock(`${out}.lock`);
-  try {
-    const existing = existsSync(out) ? readFileSync(out, 'utf8') : '';
-    const lines = existing.trimEnd() === '' ? [] : existing.trimEnd().split('\n');
-    const hasHeader = lines[0] === HEADER;
-    const data = hasHeader ? lines.slice(1) : lines;
+// Replace the row of an existing date so a rerun leaves one sample per date; append otherwise.
+// The lock covers the whole read-modify-write, so concurrent collectors cannot drop each other's dates.
+function writeRow(out, row) {
+  ensureDirSync(dirname(out));
+  const lock = withStateFileLockSync(out, () => {
     const date = row.split(',', 1)[0];
-    let replaced = false;
-    const rows = [];
-    for (const line of data) {
-      if (line.split(',', 1)[0] === date) {
-        if (!replaced) {
-          rows.push(row);
-          replaced = true;
-        }
-      } else {
-        rows.push(line);
-      }
-    }
-    if (!replaced) rows.push(row);
-    const header = hasHeader || lines.length === 0 ? `${HEADER}\n` : '';
-    const next = `${header}${rows.map((line) => `${line}\n`).join('')}`;
-    const temp = `${out}.tmp-${process.pid}-${Date.now()}`;
-    try {
-      writeFileSync(temp, next);
-      renameSync(temp, out);
-    } catch (error) {
-      try { unlinkSync(temp); } catch { /* no temp to remove */ }
-      throw error;
-    }
-  } finally {
-    release();
-  }
+    const lines = existsSync(out) && statSync(out).size > 0 ? readFileSync(out, 'utf8').trimEnd().split('\n') : [HEADER];
+    const index = lines.findIndex((line) => line.split(',', 1)[0] === date);
+    if (index === -1) lines.push(row);
+    else lines[index] = row;
+    atomicWriteFileSync(out, `${lines.join('\n')}\n`);
+  }, false, LOCK_ATTEMPTS);
+  if (!lock.acquired) throw new Error(`could not lock ${out}`);
 }
 
 async function main(argv) {
   try {
     const options = parseArgs(argv);
     const row = buildRow(options.date);
-    const cwd = process.cwd();
-    const out = options.out ?? join(await resolveOmcStateRoot(cwd), 'repo-health', repositoryIdentity(cwd), 'metrics-timeseries.csv');
-    appendRow(out, row);
+    const out = options.out ?? join(
+      await resolveOmcStateRoot(process.cwd()),
+      'repo-health',
+      seriesDirectory(seriesIdentity(process.cwd())),
+      'metrics-timeseries.csv',
+    );
+    writeRow(out, row);
+    process.stdout.write(`${out}\n`);
     return 0;
   } catch (error) {
     process.stderr.write(`collect-metrics: ${error instanceof Error ? error.message : String(error)}\n`);
