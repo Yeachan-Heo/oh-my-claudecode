@@ -169,6 +169,7 @@ export const SHELL_OPTIONS = new Map([
 // The script of a shell's -c (the word after the option), or the text of its --command=TEXT: INPUT_TEXT when the input decides it. Under xargs, a
 // script that uses the positional parameters or the replace string, or a script that is missing (the input is the script); otherwise, a script that
 // uses the positional parameters while words follow it (followed: their values are those words). What runs is not known then, so it is refused.
+const STDIN_SCRIPT_PATHS = new Set(['/dev/stdin', '/dev/fd/0', '/proc/self/fd/0']);
 function shellScript(command, script, followed) {
   if (script === undefined) return command.xargs ? INPUT_TEXT : null;
   const fromInput = command.xargs
@@ -184,8 +185,9 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
   const texts = [];
   let scripted = false; // the script has decided the text, or an undecoded word may stand for it
   let afterScript = false; // the words are the options after a -c, so the first word that is no option is the script (bash -c -- 'git push')
-  let operand = false; // a non-option word is the script file, unless -s forces the commands to be read from stdin
+  let operand = false; // a non-option word is a script file, unless -s forces the commands to be read from stdin
   let stdinOption = false; // -s: read the commands from stdin even when operands follow
+  let stdinOperand = false; // an explicit /dev/stdin or /dev/fd/0 script operand reads stdin
   const charge = (length) => {
     if (budget.remaining < 0) return false;
     if (length > budget.remaining || budget.texts <= 0) {
@@ -222,7 +224,8 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
         addScript(tokens[index + 1], index + 2 < tokens.length);
         scripted = true;
       } else if (!afterScript && index + 1 < tokens.length) {
-        operand = true;
+        if (STDIN_SCRIPT_PATHS.has(tokens[index + 1])) stdinOperand = true;
+        else operand = true;
       }
       break;
     }
@@ -257,6 +260,8 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
       if (afterScript) {
         addScript(option, index + 1 < tokens.length);
         scripted = true;
+      } else if (STDIN_SCRIPT_PATHS.has(option)) {
+        stdinOperand = true;
       } else {
         operand = true;
       }
@@ -329,6 +334,6 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
       break;
     }
   }
-  const readsStdin = !scripted && (stdinOption || (!operand && !afterScript));
+  const readsStdin = !scripted && (stdinOption || stdinOperand || (!operand && !afterScript));
   return { texts, scripted, readsStdin };
 }

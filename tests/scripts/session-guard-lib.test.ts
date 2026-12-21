@@ -271,6 +271,9 @@ describe('carefulLabel', () => {
     "bash -O extglob -c '/usr/bin/@(rm) -rf build'",
     "sqlite3 test.db <<'EOF'\nSELECT $p((); DROP TABLE users; -- )\nEOF\n",
     "psql db <<'EOF'\nSELECT 1 AS foo$$bar; DROP TABLE users;\nEOF\n",
+    "printf 'unset\\n' | xargs -I@ env --@ FOO rm -rf build",
+    "bash /dev/stdin <<< 'rm -rf build'",
+    "bash /dev/fd/0 <<< 'rm -rf build'",
     "env -S 'sqlite3 db' <<EOF\nDROP TABLE users;\nEOF\n",
     "bash -c 'sqlite3 db' <<EOF\nDROP TABLE users;\nEOF\n",
     "psql db <<EOF\nSELECT 1 # 1; DROP TABLE users;\nEOF\n",
@@ -308,6 +311,9 @@ describe('carefulLabel', () => {
     expect(carefulLabel("$'\\x72m' -rf dir")).toBe(UNREADABLE);
     expect(carefulLabel('bash -c "$CMD"')).toBe(UNREADABLE);
     expect(carefulLabel(`env -S '${'-S '.repeat(2000)}rm -rf build'`)).toBe(UNREADABLE);
+    const tags = Array.from({ length: 70 }, (_, index) => `t${index}`);
+    const sql = tags.map((tag) => `DO $${tag}$`).join('') + [...tags].reverse().map((tag) => `$${tag}$`).join('');
+    expect(carefulLabel(`psql db <<'EOF'\n${sql}\nEOF\n`)).toBe(UNREADABLE);
   });
 
   it.each([
@@ -372,6 +378,8 @@ describe('carefulLabel', () => {
     'git --attr-source HEAD status',
     "sqlite3 test.db <<'EOF'\nSELECT $author(O'Reilly);\nEOF\n",
     "psql db <<'EOF'\nSELECT 1 AS foo$$bar;\nEOF\n",
+    "bash /dev/stdin <<< 'echo hi'",
+    "bash /dev/fd/0 <<< 'echo hi'",
     "env -S 'sqlite3 db' <<EOF\nSELECT 1;\nEOF\n",
     String.raw`psql -c "SELECT 1 # 1"`,
     "sqlite3 test.db <<'EOF'\nDR\\\nOP TABLE users;\nEOF\n",

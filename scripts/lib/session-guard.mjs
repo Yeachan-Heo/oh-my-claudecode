@@ -33,6 +33,7 @@ const SQL_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3']);
 // Reserved words that may lead a simple command (after ';', '&&' or a pipe, or in a group): the command is the word after them.
 const LEADING_RESERVED = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'while', 'until']);
 const SQL_DROP = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b/i;
+const SQL_OVERDEEP = '__omc_sql_overdeep__';
 const isSqlIdentifierChar = (char) => char !== undefined && (/[A-Za-z0-9_$]/.test(char) || char.charCodeAt(0) > 0x7f);
 const isSqlIdentifierStart = (char) => char !== undefined && (/[A-Za-z_]/.test(char) || char.charCodeAt(0) > 0x7f);
 
@@ -309,6 +310,7 @@ function unwrap(words) {
     const spec = GIT_WRAPPERS[name];
     const textOptions = spec.text ?? [];
     const shellOptions = spec.shell ?? [];
+    const underXargs = xargs;
     if (spec.input) xargs = true;
     else if (xargs) wrapped = true;
     index += 1;
@@ -316,6 +318,7 @@ function unwrap(words) {
     while (index < words.length) {
       const optionWord = readValue(words[index]);
       if (optionWord === null) return { unreadable: true };
+      if (underXargs && isReplaced(optionWord, replace)) return { unreadable: true };
       if (spec.assign && ASSIGNMENT.test(optionWord)) {
         if (words[index].unquotedDynamic || words[index].expanded) return { unreadable: true };
         index += 1;
@@ -413,7 +416,8 @@ function gitLabel(words) {
 // comment or a literal is not read as statement syntax. Handles -- line comments, # line comments for MySQL/MariaDB, /* */ block
 // comments, '...' strings (a doubled '' is a quote, and client escape-string/backslash rules when given), and "..." / `...` / [...]
 // quoted identifiers.
-function sqlCode(text, options) {
+function sqlCode(text, options, depth = 0) {
+  if (depth > MAX_NESTING) return SQL_OVERDEEP;
   const { nestedComments, hashComments, executableComments, mysqlDashComments, bracketIdentifiers, dollarQuotes, sqliteParameters, singleBackslash, doubleBackslash, eStringBackslash } = options;
   let code = '';
   let index = 0;
@@ -441,7 +445,7 @@ function sqlCode(text, options) {
         const statement = code.slice(code.lastIndexOf(';') + 1);
         const executableDo = /^\s*DO(?:\s+LANGUAGE\s+[A-Za-z_][A-Za-z0-9_]*)?\s*$/i.test(statement);
         if (executableDo) {
-          const bodyCode = sqlCode(body, options);
+          const bodyCode = sqlCode(body, options, depth + 1);
           code += ` ${bodyCode}${/\bEXECUTE\b/i.test(bodyCode) ? ' DROP TABLE __omc_dynamic_sql__ ' : ''} `;
         } else {
           code += '$$';
@@ -581,9 +585,13 @@ function sqlVariants(text, dialect) {
 // True when one SQL text (an argument, or a here-document body) holds a DROP, a TRUNCATE, or a DELETE FROM whose own query block has no
 // WHERE. The statements are the parts split at ';', so a WHERE of a later statement does not make an earlier DELETE FROM safe. Client
 // string-escape interpretations are both checked so an escape that hides a keyword in one mode does not hide it in the other.
-function sqlDestructive(text, dialect) {
-  return sqlVariants(text, dialect).some((code) =>
-    SQL_DROP.test(code) || code.split(';').some((statement) => deleteWithoutWhere(statement)));
+function sqlLabel(text, dialect) {
+  const codes = sqlVariants(text, dialect);
+  if (codes.some((code) => code.includes(SQL_OVERDEEP))) return UNREADABLE_LABEL;
+  if (codes.some((code) => SQL_DROP.test(code) || code.split(';').some((statement) => deleteWithoutWhere(statement)))) {
+    return 'SQL DROP, TRUNCATE or DELETE without WHERE';
+  }
+  return null;
 }
 
 // The label of the first simple command of `words` that the careful mode asks before, or null. `heredocs`: the bodies of the here-documents.
@@ -620,8 +628,9 @@ function classify(words, heredocs, depth) {
     // An ANSI-C SQL text that does not decode (a \n or a \t), or an expansion, is unreadable: its text is not the one the client gets.
     if (argWords.some((word) => word.value === null || word.dynamic || word.expanded)) return UNREADABLE_LABEL;
     if (heredocs.some((text) => text.includes(UNDECODED))) return UNREADABLE_LABEL;
-    if ([...argWords.map(readValue), ...heredocs].some((text) => sqlDestructive(text, name))) {
-      return 'SQL DROP, TRUNCATE or DELETE without WHERE';
+    for (const text of [...argWords.map(readValue), ...heredocs]) {
+      const label = sqlLabel(text, name);
+      if (label) return label;
     }
     return xargs ? UNREADABLE_LABEL : null;
   }
