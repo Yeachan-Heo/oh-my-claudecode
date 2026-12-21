@@ -22,11 +22,13 @@ import { install as installOmc, isInstalled, hasEnabledOmcPlugin, hasPluginProvi
 import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
 import { waitCommand, waitStatusCommand, waitDaemonCommand, waitDetectCommand } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { runTmpCommand } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -34,8 +36,10 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import { teleportCommand, teleportListCommand, teleportRemoveCommand } from './commands/teleport.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
@@ -46,6 +50,8 @@ import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
 import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
+import { goalCommand } from './commands/goal.js';
+import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
@@ -1168,6 +1174,27 @@ capabilitiesCmd
     process.exit(exitCode);
 });
 /**
+ * Temp file command - tracked temp files under OMC_TEMP_CLEANUP
+ */
+const tmpCmd = program
+    .command('tmp')
+    .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
+const tmpActions = ['status', 'dry-run', 'clean'];
+for (const action of tmpActions) {
+    tmpCmd
+        .command(action)
+        .description(`${action} tracked temp files`)
+        .action(() => {
+        console.log(runTmpCommand(action, { cwd: process.cwd() }));
+    });
+}
+tmpCmd
+    .command('forget <path>')
+    .description('Stop tracking a file without deleting it')
+    .action((filePath) => {
+    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+});
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -1534,6 +1561,17 @@ program
     .action(async (args) => {
     await aliasRetirementCommand(args ?? []);
 });
+program
+    .command('toolprune')
+    .description('Propose and apply deny rules for tools this project never uses (OMC_TOOLPRUNE)')
+    .helpOption(false)
+    .allowUnknownOption(true)
+    .allowExcessArguments(true)
+    .argument('[args...]', 'toolprune subcommand arguments')
+    .addHelpText('after', `\n${TOOLPRUNE_HELP}`)
+    .action((args) => {
+    process.exitCode = toolpruneCommand(args ?? []);
+});
 /**
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
@@ -1541,7 +1579,13 @@ program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
+program.addCommand(goalCommand());
+if (process.env.OMC_CRON === '1')
+    program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
+program.addCommand(acpCommand());
+if (plansCommandEnabled())
+    program.addCommand(plansCommand());
 /**
  * Returns the fully-configured commander program.
  *
@@ -1571,6 +1615,11 @@ else if (!process.env.OMC_CLI_SKIP_PARSE) {
     // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
     // and child processes inherit VITEST from the parent vitest worker, which
     // would cause the CLI to silently exit with no output.
+    // `omc acp` actions are async and reject with AcpError: a one-line report instead of a stack. Any other rejection stays fatal.
+    process.on('unhandledRejection', (error) => {
+        if (!reportAcpError(error))
+            throw error;
+    });
     try {
         program.parse();
     }
