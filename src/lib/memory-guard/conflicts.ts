@@ -108,7 +108,14 @@ function allowlistPath(root: string): string {
 function readAllowlist(root: string): AllowEntry[] {
   const path = allowlistPath(root);
   if (!existsSync(path)) return [];
-  return JSON.parse(readFileSync(path, 'utf-8')) as AllowEntry[];
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf-8'));
+  } catch {
+    parsed = null;
+  }
+  if (!Array.isArray(parsed)) throw new Error(`${path} is not a JSON array of allowed pairs; repair or remove the file`);
+  return parsed as AllowEntry[];
 }
 
 function hashText(text: string): string {
@@ -246,6 +253,8 @@ export async function resolveConflict(root: string, input: ResolveConflictInput)
     }
     case 'contract': {
       await withdrawSide(root, id);
+      // A withdrawn wiki page keeps its flags otherwise, and the open list would still show the pair.
+      if (isWikiId(id)) await clearFlags(root, id, other);
       await clearFlags(root, other, id);
       return `Contracted ${id}; ${other} is kept.`;
     }

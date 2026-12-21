@@ -19,6 +19,9 @@ import { readFileSync, existsSync } from 'fs';
 import { join, resolve, sep, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const MEMORY_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
 
@@ -69,7 +72,8 @@ async function loadCore() {
   const config = await import(join(distRoot, 'lib', 'memory-guard', 'config.js'));
   const verdict = await import(join(distRoot, 'lib', 'memory-guard', 'verdict.js'));
   const wiki = await import(join(distRoot, 'hooks', 'wiki', 'storage.js'));
-  return { config, verdict, wiki };
+  const paths = await import(join(distRoot, 'lib', 'worktree-paths.js'));
+  return { config, verdict, wiki, paths };
 }
 
 async function main() {
@@ -90,9 +94,23 @@ async function main() {
   const texts = writtenTexts(payload.tool_name, payload.tool_input);
   if (texts.length === 0) process.exit(0);
 
-  const root = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
-  const blacklistFile = join(root, '.omc', 'memory', 'blacklist.json');
-  const entries = existsSync(blacklistFile) ? JSON.parse(readFileSync(blacklistFile, 'utf-8')) : [];
+  const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
+  let core = null;
+  try {
+    core = await loadCore();
+  } catch (error) {
+    process.stderr.write(`memory-write-guard: the dist modules did not load (${error.message}); only the blacklist is checked. Run the build.\n`);
+  }
+  // The root and state directory the MCP tools use: the git top level of the session, then getOmcRoot (OMC_STATE_DIR).
+  // Without dist the blacklist still applies, read from the session directory.
+  const root = core ? core.paths.getGitTopLevel(cwd) || cwd : cwd;
+  const omcRoot = core ? core.paths.getOmcRoot(root) : join(cwd, '.omc');
+  const blacklistFile = join(omcRoot, 'memory', 'blacklist.json');
+  const entries = readJsonArray(blacklistFile);
+  if (entries === null) {
+    emit('ask', `Memory guard: ${blacklistFile} is not a JSON array. Repair or remove the file; the write needs confirmation until then.`);
+    process.exit(0);
+  }
 
   for (const text of texts) {
     const hit = blacklistMatch(entries, text);
@@ -102,8 +120,8 @@ async function main() {
     }
   }
 
-  const { config, verdict, wiki } = await loadCore();
-  if (!config.memoryGuardEnabled()) process.exit(0);
+  if (!core || !core.config.memoryGuardEnabled()) process.exit(0);
+  const { verdict, wiki } = core;
 
   const pages = wiki.readAllPages(root).filter(wiki.isActivePage);
   const candidates = pages.map(page => ({
@@ -115,7 +133,7 @@ async function main() {
     tags: page.frontmatter.tags,
     category: page.frontmatter.category,
   }));
-  const allowed = allowedPairHashes(root);
+  const allowed = allowedPairHashes(omcRoot);
   for (const text of texts) {
     const judgement = verdict.judgeWrite(
       { kind: 'note', title: basename(filePath), text, tags: [] },
@@ -130,12 +148,24 @@ async function main() {
 }
 
 // The pairs of texts the user allowed (memory_conflicts allow), by the sha256 of each text, as conflicts.ts stores them.
-function allowedPairHashes(root) {
-  const file = join(root, '.omc', 'memory', 'conflict-allowlist.json');
+// An unreadable allowlist allows nothing, so a conflict is asked again rather than passed.
+function allowedPairHashes(omcRoot) {
   const allowed = new Set();
-  if (!existsSync(file)) return allowed;
-  for (const entry of JSON.parse(readFileSync(file, 'utf-8'))) allowed.add(`${entry.a}|${entry.b}`);
+  for (const entry of readJsonArray(join(omcRoot, 'memory', 'conflict-allowlist.json')) ?? []) {
+    allowed.add(`${entry.a}|${entry.b}`);
+  }
   return allowed;
+}
+
+// The entries of a JSON array file: [] when the file is missing, null when it is not a JSON array.
+function readJsonArray(file) {
+  if (!existsSync(file)) return [];
+  try {
+    const value = JSON.parse(readFileSync(file, 'utf-8'));
+    return Array.isArray(value) ? value.filter(entry => entry && typeof entry === 'object') : null;
+  } catch {
+    return null;
+  }
 }
 
 function pairKey(a, b) {
@@ -155,5 +185,8 @@ function emit(permissionDecision, permissionDecisionReason) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch(() => process.exit(0));
+  main().catch(error => {
+    process.stderr.write(`memory-write-guard: ${error?.message ?? error}\n`);
+    process.exit(0);
+  });
 }

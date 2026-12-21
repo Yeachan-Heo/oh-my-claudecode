@@ -210,9 +210,20 @@ export const memoryBlacklistTool: ToolDefinition<{
       });
       let text = `Added blacklist entry ${entry.id} (${entry.kind}): ${JSON.stringify(entry.pattern)}`;
       if (args.sweep) {
-        const ids = await matchingItems(root, entry);
-        text += ids.length > 0 ? `\nSwept ${ids.length} stored items: ${ids.join(', ')}` : '\nSwept 0 stored items.';
-        await removeItems(root, ids);
+        // The entry is stored before the sweep: a failed sweep is reported as such, and the entry stays.
+        try {
+          const ids = await matchingItems(root, entry);
+          text += ids.length > 0 ? `\nSwept ${ids.length} stored items: ${ids.join(', ')}` : '\nSwept 0 stored items.';
+          await removeItems(root, ids);
+        } catch (error) {
+          return {
+            content: [{
+              type: 'text' as const,
+              text: `${text}\nEntry ${entry.id} is stored, but the sweep failed: ${error instanceof Error ? error.message : String(error)}`,
+            }],
+            isError: true,
+          };
+        }
       }
       return { content: [{ type: 'text' as const, text }] };
     } catch (error) {

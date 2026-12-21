@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +25,8 @@ interface RunnerExports {
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
   grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
   memoryHookPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
 }
 
@@ -46,9 +49,9 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
 const EXPECTED_LINUX: Record<string, number> = {
-  UserPromptSubmit: 4,
+  UserPromptSubmit: 5,
   SessionStart: 6,
-  PreToolUse: 4,
+  PreToolUse: 2,
   PermissionRequest: 1,
   PostToolUse: 5,
   PostToolUseFailure: 2,
@@ -57,14 +60,15 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreCompact: 3,
   PostCompact: 2,
   InstructionsLoaded: 2,
-  Stop: 11, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 12, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  StopFailure: 1,
   SessionEnd: 1,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
-  UserPromptSubmit: 5,
+  UserPromptSubmit: 6,
   SessionStart: 9,
-  PreToolUse: 5,
+  PreToolUse: 2,
   PermissionRequest: 1,
   PostToolUse: 6,
   PostToolUseFailure: 3,
@@ -73,7 +77,8 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreCompact: 4,
   PostCompact: 3,
   InstructionsLoaded: 3,
-  Stop: 16, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 17, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  StopFailure: 1,
   SessionEnd: 1,
 };
 
@@ -85,6 +90,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   }
   const targetPath = scriptArg.replace(PLUGIN_ROOT_VAR, REPO_ROOT);
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
+  // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
+  if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
@@ -119,6 +126,50 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '0' })).toBe(0);
     expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '1' })).toBeNull();
     expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
+  });
+
+  it('run.cjs exits before the grep context hook unless OMC_GREP_CONTEXT=1 (a hook child would answer continue)', () => {
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key !== 'OMC_GREP_CONTEXT' && key !== 'DISABLE_OMC'),
+    );
+    const payload = JSON.stringify({
+      session_id: 'grep-budget',
+      cwd: REPO_ROOT,
+      tool_name: 'Bash',
+      tool_input: { command: 'grep -rn export src' },
+      tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false },
+    });
+    const args = [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs')];
+    const run = (extra: Record<string, string>) => spawnSync(process.execPath, args, {
+      cwd: REPO_ROOT,
+      env: { ...env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, ...extra },
+      input: payload,
+      encoding: 'utf-8',
+      timeout: 30_000,
+    });
+
+    const off = run({});
+    expect(off.status).toBe(0);
+    expect(off.stdout).toBe('');
+
+    const on = run({ OMC_GREP_CONTEXT: '1' });
+    expect(on.status).toBe(0);
+    expect(JSON.parse(on.stdout.trim())).toMatchObject({ continue: true });
+  });
+
+  it('the account notice exits in run.cjs outside an account session, and only there', () => {
+    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
+    expect(runner.accountsNoticePreCheck(notice, {})).toBe(0);
+    expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '   ' })).toBe(0);
+    expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '/state/accounts' })).toBeNull();
+    expect(runner.accountsNoticePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('each registration of the account notice resolves its own timeout budget (Stop and StopFailure 5 s, UserPromptSubmit 30 s)', () => {
+    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
+    expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
+    expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
+    expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
   });
 
   it('starts no memory recall or capture child unless its switch is on', () => {

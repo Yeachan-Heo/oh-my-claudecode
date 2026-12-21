@@ -70,8 +70,9 @@ function evidenceWords(root: string, claim: Claim): string {
     .toLowerCase();
 }
 
+/** False for an empty word list: a query the tokenizer reads as no words (empty, punctuation, or an unsupported script) matches nothing. */
 function hasEveryWord(haystack: string, words: string[]): boolean {
-  return words.every(word => haystack.includes(word));
+  return words.length > 0 && words.every(word => haystack.includes(word));
 }
 
 /**

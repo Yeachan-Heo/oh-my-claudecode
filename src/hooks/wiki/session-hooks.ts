@@ -226,12 +226,16 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
 
     // Build context summary
     const index = readIndex(root);
-    if (!index || pages.length === 0) return {};
-
+    // Open conflicts cover project memory notes and directives too, so the notice does not depend on the wiki pages.
     const conflicts = memoryGuardEnabled() ? openConflicts(root).length : 0;
+    const conflictNotice = conflicts > 0 ? [`[Memory: ${conflicts} conflict${conflicts === 1 ? '' : 's'} waiting for review]`] : [];
+    if (!index || pages.length === 0) {
+      return conflictNotice.length > 0 ? { additionalContext: conflictNotice.join('\n') } : {};
+    }
+
     const summary = [
       `[LLM Wiki: ${pages.length} pages at .omc/wiki/]`,
-      ...(conflicts > 0 ? [`[Memory: ${conflicts} conflict${conflicts === 1 ? '' : 's'} waiting for review]`] : []),
+      ...conflictNotice,
       '',
       'Use wiki_query to search, wiki_list to browse, wiki_read to view pages.',
       '',

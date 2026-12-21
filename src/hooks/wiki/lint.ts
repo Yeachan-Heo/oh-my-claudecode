@@ -22,6 +22,7 @@ import {
 import { readGraphSchema, readOntologyRelationTypes, type WikiRelationSchema } from './relations.js';
 import { claimsEnabled } from './claims.js';
 import { detectClaimIssues } from './claim-lint.js';
+import { historyEnabled } from './history.js';
 
 /**
  * Run health checks on the wiki.
@@ -102,8 +103,8 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
       });
     }
 
-    // Lifecycle: a link to a superseded page names the page that replaced it
-    for (const link of linksByFilename.get(page.filename)!) {
+    // Lifecycle (OMC_WIKI_HISTORY=1): a link to a superseded page names the page that replaced it
+    for (const link of historyEnabled() ? linksByFilename.get(page.filename)! : []) {
       const target = pagesByFilename.get(link);
       if (target?.frontmatter.lifecycle !== 'superseded') continue;
       issues.push({
@@ -116,7 +117,7 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
 
     // Lifecycle: an active page whose stated validity has ended
     const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
-    if (isActivePage(page) && !Number.isNaN(validUntil) && validUntil <= now) {
+    if (historyEnabled() && isActivePage(page) && !Number.isNaN(validUntil) && validUntil <= now) {
       issues.push({
         page: page.filename,
         severity: 'warning',

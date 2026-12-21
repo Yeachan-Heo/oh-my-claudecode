@@ -3,7 +3,10 @@
 // Restores persistent mode states when session starts
 // Cross-platform: Windows, macOS, Linux
 
+import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { whatsNewNotice } from './lib/whats-new-notice.mjs';
+
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
 import { homedir } from 'os';
@@ -824,7 +827,7 @@ function isAccountPoolGateway(baseUrl) {
   if (!(port >= 1 && port <= 65535)) return false;
   try {
     const url = new URL(String(baseUrl).trim());
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }
@@ -1094,6 +1097,15 @@ async function main() {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
       refreshUpdateCacheInBackground();
+      const beadsContext = await beadsDetectMessage({ cwd: rawDirectory, env: process.env }).catch(() => null);
+      if (beadsContext) {
+        const additionalContext = buildSessionStartAdditionalContext([beadsContext]);
+        console.log(JSON.stringify({
+          continue: true,
+          ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
+        }));
+        return;
+      }
       console.log(JSON.stringify({ continue: true }));
       return;
     }
@@ -1220,6 +1232,27 @@ ${notepadContext}
 `);
     }
 
+    // Opt-in (OMC_ESCALATION=1): open escalations on the inbox route, plus stale re-escalation in the background.
+    if (process.env.OMC_ESCALATION === '1') {
+      try {
+        const { escalationStartContext } = await import(pathToFileURL(join(__dirname, 'lib', 'escalation-start.mjs')).href);
+        const escalation = escalationStartContext({ stateRoot: omcRoot });
+        if (escalation) messages.push(escalation);
+      } catch {
+        // A failure of the escalation store never breaks session start.
+      }
+    }
+
+    // Opt-in (OMC_WHATS_NEW_NOTICE=1): switches that wait for a decision.
+    if (process.env.OMC_WHATS_NEW_NOTICE === '1') {
+      try {
+        const notice = whatsNewNotice(configDir, process.env);
+        if (notice) messages.push(notice);
+      } catch {
+        // A failure of the notice never breaks session start.
+      }
+    }
+
     // Load root AGENTS.md if it exists (deepinit output - issue #613)
     // This ensures AI-readable directory documentation is available from session start
     const agentsMdPath = join(directory, 'AGENTS.md');
@@ -1244,6 +1277,10 @@ ${agentsContent}
         // Skip if file can't be read
       }
     }
+
+    // Opt-in beads hint, kept last so the aggregate budget cuts it before earlier context.
+    const beadsContext = await beadsDetectMessage({ cwd: directory, env: process.env }).catch(() => null);
+    if (beadsContext) messages.push(beadsContext);
 
     let additionalContext = '';
     if (pendingRestore && pendingRestoreMessage) {

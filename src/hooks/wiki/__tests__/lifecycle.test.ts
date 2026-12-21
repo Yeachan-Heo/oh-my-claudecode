@@ -10,7 +10,9 @@ import os from 'os';
 import { runWikiLifecycle } from '../lifecycle.js';
 import { queryWiki } from '../query.js';
 import { listPages, readIndex, readPage, writePage } from '../storage.js';
-import { sha256Hex } from '../history.js';
+import { readHistoryRows, sha256Hex } from '../history.js';
+import { ingestKnowledge } from '../ingest.js';
+import { listPageVersions } from '../past-time.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 
 const T0 = '2026-01-10T09:00:00.000Z';
@@ -169,6 +171,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     });
     const seuBefore = sha256Hex(fs.readFileSync(wikiPath('seu.md')));
     const otherBefore = sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')));
+    const anaBefore = sha256Hex(fs.readFileSync(wikiPath('ana.md')));
 
     runWikiLifecycle(tempDir, {
       action: 'merge',
@@ -194,8 +197,267 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
 
     expect(sha256Hex(fs.readFileSync(wikiPath('seu.md')))).toBe(seuBefore);
     expect(sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')))).toBe(otherBefore);
+    expect(sha256Hex(fs.readFileSync(wikiPath('ana.md')))).toBe(anaBefore);
     const archive = path.join(tempDir, '.omc', 'wiki', 'archive');
     expect(fs.existsSync(archive) ? fs.readdirSync(archive).filter(name => name.endsWith('.md')) : []).toEqual([]);
+  });
+
+  it('refuses an undo of a correction when the new page changed, and changes nothing before the refusal', () => {
+    seed('auth.md', 'Auth', 'old text');
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-undo',
+      reason: 'fixed the flow',
+    });
+    seed('auth-v2.md', 'Auth v2', 'edited after the correction');
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-correct-undo',
+      requestId: 'req-undo-refused',
+      reason: 'undo the correction',
+    })).toThrow(/auth-v2\.md changed since req-correct-undo; undo refused/);
+
+    expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
+    expect(readPage(tempDir, 'auth-v2.md')?.content).toContain('edited after the correction');
+    const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-correct-undo.json'), 'utf-8'));
+    expect(receipt.undoneBy).toBeUndefined();
+  });
+
+  it('refuses a merge whose archive target is taken, before any page changes', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    seed('ana.md', 'Ana', 'Ana studies at [[Southeast University]].', { links: ['southeast-university.md'] });
+    fs.mkdirSync(wikiPath('archive'), { recursive: true });
+    fs.writeFileSync(wikiPath('archive/southeast-university.md'), 'an older archived page');
+    const seuBefore = sha256Hex(fs.readFileSync(wikiPath('seu.md')));
+    const anaBefore = sha256Hex(fs.readFileSync(wikiPath('ana.md')));
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-occupied',
+      reason: 'same university',
+    })).toThrow(/archive already holds southeast-university\.md/);
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('seu.md')))).toBe(seuBefore);
+    expect(sha256Hex(fs.readFileSync(wikiPath('ana.md')))).toBe(anaBefore);
+    expect(fs.existsSync(wikiPath('southeast-university.md'))).toBe(true);
+  });
+
+  it('refuses an undo target that is not a request id, before it reads any file', () => {
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: '../../outside',
+      requestId: 'req-undo-bad-target',
+      reason: 'bad target',
+    })).toThrow(/target: use 1 to 128/);
+  });
+
+  it('undo of a withdrawal restores the page byte for byte', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const before = sha256Hex(fs.readFileSync(wikiPath('auth.md')));
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'auth.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-undo',
+      reason: 'wrong source',
+    });
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-withdraw-undo',
+      requestId: 'req-undo-withdraw',
+      reason: 'withdrawn by mistake',
+    });
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('auth.md')))).toBe(before);
+  });
+
+  it('undo of a correction restores the original page and removes the replacement', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const before = sha256Hex(fs.readFileSync(wikiPath('auth.md')));
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-undo-ok',
+      reason: 'fixed the flow',
+    });
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-correct-undo-ok',
+      requestId: 'req-undo-correct-ok',
+      reason: 'not needed',
+    });
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('auth.md')))).toBe(before);
+    expect(listPages(tempDir)).toEqual(['auth.md']);
+  });
+
+  it('accepts a supersede of exactly 25 pages', () => {
+    seed('current.md', 'Current', 'current text');
+    const replaces = Array.from({ length: 25 }, (_, i) => {
+      seed(`old-${i}.md`, `Old ${i}`, 'old text');
+      return `old-${i}.md`;
+    });
+
+    runWikiLifecycle(tempDir, {
+      action: 'supersede',
+      page: 'current.md',
+      replaces,
+      expectedRevision: 1,
+      requestId: 'req-supersede-25',
+      reason: 'exactly the limit',
+    });
+
+    expect(readPage(tempDir, 'current.md')?.frontmatter.supersedes).toHaveLength(25);
+  });
+
+  it('refuses an undo of a merge when the survivor changed, and leaves the archived page archived', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-edited',
+      reason: 'same university',
+    });
+    seed('seu.md', 'seu', 'edited after the merge');
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-edited',
+      requestId: 'req-undo-edited',
+      reason: 'undo the merge',
+    })).toThrow(/seu\.md changed since req-merge-edited; undo refused/);
+
+    expect(fs.existsSync(wikiPath('southeast-university.md'))).toBe(false);
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
+    const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-edited.json'), 'utf-8'));
+    expect(receipt.undoneBy).toBeUndefined();
+  });
+
+  it('continues the version numbers of a name reused after its page was archived', () => {
+    seed('b.md', 'B', 'first');
+    seed('b.md', 'B', 'second');
+    seed('b.md', 'B', 'third');
+    fs.mkdirSync(wikiPath('archive'), { recursive: true });
+    fs.renameSync(wikiPath('b.md'), wikiPath('archive/b.md'));
+    seed('b.md', 'B', 'reborn');
+    seed('b.md', 'B', 'reborn again');
+
+    expect(readHistoryRows(path.join(tempDir, '.omc', 'wiki'), 'b.md').map(row => row.revision)).toEqual([1, 2, 3]);
+  });
+
+  it('keeps a lifecycle line it cannot read as a raw line on the next write', () => {
+    seed('draft.md', 'Draft', 'body', { lifecycle: 'draft' });
+    expect(fs.readFileSync(wikiPath('draft.md'), 'utf-8')).toContain('lifecycle: draft');
+
+    writePage(tempDir, readPage(tempDir, 'draft.md')!);
+
+    expect(fs.readFileSync(wikiPath('draft.md'), 'utf-8')).toContain('lifecycle: draft');
+  });
+
+  it('serves a page that a hand-written lifecycle line marks withdrawn while the switch is off', () => {
+    seed('auth.md', 'Auth', 'old text', { lifecycle: 'withdrawn' });
+    delete process.env.OMC_WIKI_HISTORY;
+
+    expect(queryWiki(tempDir, 'text').map(match => match.page.filename)).toEqual(['auth.md']);
+  });
+
+  it('refuses ingest into a page that is not active, and changes nothing', () => {
+    seed('auth.md', 'Auth', 'old text', { lifecycle: 'withdrawn' });
+    const before = sha256Hex(fs.readFileSync(wikiPath('auth.md')));
+
+    expect(() => ingestKnowledge(tempDir, {
+      title: 'Auth',
+      content: 'new knowledge',
+      tags: ['memory'],
+      category: 'reference',
+    })).toThrow(/not active/);
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('auth.md')))).toBe(before);
+  });
+
+  it('keeps the version that was current when merge archived a page, in its history', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'first text');
+    seed('southeast-university.md', 'Southeast University', 'second text');
+
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-history',
+      reason: 'same university',
+    });
+    expect(listPageVersions(tempDir, 'southeast-university.md').map(version => version.revision)).toEqual([1, 2]);
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-history',
+      requestId: 'req-undo-history',
+      reason: 'merged by mistake',
+    });
+    expect(listPageVersions(tempDir, 'southeast-university.md').map(version => version.revision)).toEqual([1, 2]);
+    expect(readHistoryRows(path.join(tempDir, '.omc', 'wiki'), 'southeast-university.md').map(row => row.revision)).toEqual([1]);
+  });
+
+  it('includes a withdrawn page in a query at a world time when inactive pages are asked for', () => {
+    seed('auth.md', 'Auth', 'old text');
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'auth.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-asof',
+      reason: 'wrong source',
+    });
+
+    expect(queryWiki(tempDir, 'text', { includeInactive: true, asOf: new Date().toISOString() }).map(match => match.page.filename))
+      .toEqual(['auth.md']);
+  });
+
+  it('refuses an undo whose restored text is blacklisted before any page is restored', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      expectedRevision: 1,
+      requestId: 'req-merge-blk',
+      reason: 'same university',
+    });
+    fs.mkdirSync(path.join(tempDir, '.omc', 'memory'), { recursive: true });
+    fs.writeFileSync(path.join(tempDir, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
+      id: 'bl-undo0001', pattern: 'The same university', kind: 'substring', reason: 'test', createdAt: new Date().toISOString(),
+    }]));
+    const previous = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+    try {
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-merge-blk',
+        requestId: 'req-undo-blk',
+        reason: 'merged by mistake',
+      })).toThrow(/BLACKLISTED:bl-undo0001/);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_MEMORY_GUARD;
+      else process.env.OMC_MEMORY_GUARD = previous;
+    }
+    expect(fs.existsSync(wikiPath('southeast-university.md'))).toBe(false);
+    expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'archive', 'southeast-university.md'))).toBe(true);
   });
 
   it('refuses to run with the switch off', () => {
