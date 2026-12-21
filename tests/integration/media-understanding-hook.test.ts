@@ -13,6 +13,7 @@ import { fileURLToPath } from 'url';
 import { buildOptInTools } from '../../src/tools/opt-in-tools.js';
 import { extractFrame } from '../../src/tools/media-frames.js';
 import { mediaFrameTool } from '../../src/tools/media-tools.js';
+import { loadMediaUnderstanding } from '../../src/hooks/rules-injector/index.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO, 'scripts', 'skill-injector.mjs');
@@ -302,6 +303,22 @@ describe('media understanding hook: the switch', () => {
     const result = runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_UNDERSTANDING: '' });
     expect(result.stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
     expect(calls('whisper')).toBe(0);
+  });
+});
+
+describe('media understanding hook: the default path', () => {
+  // The rules injector loads on every session (session start, rules injection, content rules). Its built module must not
+  // import the voice or frame modules, or every session pays for them while OMC_MEDIA_UNDERSTANDING is off.
+  it('keeps the voice and frame modules out of the built rules injector imports', () => {
+    const built = readFileSync(join(REPO, 'dist', 'hooks', 'rules-injector', 'index.js'), 'utf8');
+    expect(built).not.toMatch(/^\s*(?:export|import)\b[^;]*\bfrom\s*['"][^'"]*(?:voice\/|media-frames)/m);
+  });
+
+  it('gives the media functions only when the media step asks for them', async () => {
+    const media = await loadMediaUnderstanding();
+    expect(typeof media.transcribeQueued).toBe('function');
+    expect(typeof media.mediaSettings).toBe('function');
+    expect(typeof media.writeContactSheet).toBe('function');
   });
 });
 
