@@ -112,7 +112,7 @@ describe('explicit workflow slash prompts seed state only when the mode survives
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'bridge-review-slash-'));
     execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
-    process.env = { ...originalEnv };
+    process.env = { ...originalEnv, OMC_SLASH_SEED_AFTER_FILTERS: '1' };
     delete process.env.OMC_TEAM_WORKER;
     delete process.env.OMX_TEAM_WORKER;
   });
@@ -166,6 +166,66 @@ describe('explicit workflow slash prompts seed state only when the mode survives
     });
 
     expect(readSlot(sessionId).ralph).toBeUndefined();
+  });
+});
+
+describe('explicit workflow slash prompts seed before the gates by default', () => {
+  const originalEnv = process.env;
+  let tempDir: string;
+
+  const readSlot = (sessionId: string): Record<string, unknown> => {
+    const slotPath = join(tempDir, '.omc', 'state', 'sessions', sessionId, 'skill-active-state.json');
+    if (!existsSync(slotPath)) return {};
+    const slot = JSON.parse(readFileSync(slotPath, 'utf-8')) as { active_skills?: Record<string, unknown> };
+    return slot.active_skills ?? {};
+  };
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'bridge-review-slash-default-'));
+    execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
+    process.env = { ...originalEnv };
+    delete process.env.OMC_TEAM_WORKER;
+    delete process.env.OMX_TEAM_WORKER;
+    delete process.env.OMC_SLASH_SEED_AFTER_FILTERS;
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('arms autopilot for an explicit slash that the task-size filter suppresses', async () => {
+    const sessionId = 'slash-default-small-session';
+    await processHook('keyword-detector', {
+      sessionId,
+      prompt: '/autopilot fix src/app.ts',
+      directory: tempDir,
+    });
+
+    expect(readSlot(sessionId).autopilot).toBeDefined();
+  });
+
+  it('arms autopilot for an explicit slash that the ralplan gate redirects', async () => {
+    const sessionId = 'slash-default-gate-session';
+    await processHook('keyword-detector', {
+      sessionId,
+      prompt: '/autopilot build a dashboard',
+      directory: tempDir,
+    });
+
+    expect(readSlot(sessionId).autopilot).toBeDefined();
+  });
+
+  it('keeps the default when OMC_SLASH_SEED_AFTER_FILTERS is set to a value other than 1', async () => {
+    process.env.OMC_SLASH_SEED_AFTER_FILTERS = '0';
+    const sessionId = 'slash-default-off-value-session';
+    await processHook('keyword-detector', {
+      sessionId,
+      prompt: '/autopilot fix src/app.ts',
+      directory: tempDir,
+    });
+
+    expect(readSlot(sessionId).autopilot).toBeDefined();
   });
 });
 

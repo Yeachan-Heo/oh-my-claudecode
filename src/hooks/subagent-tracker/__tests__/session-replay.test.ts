@@ -203,27 +203,49 @@ describe('session-replay', () => {
       expect(summary.bottlenecks).toEqual([{ tool: 'Bash', agent: 'a1', avg_ms: 3000 }]);
     });
 
-    it('detects a repeating cycle that does not start at the first agent', () => {
-      expect(detectCycles(['explore', 'planner', 'critic', 'planner', 'critic'])).toEqual({
-        cycles: 2,
-        pattern: 'planner/critic',
-      });
-      expect(detectCycles(['analyst', 'executor', 'verifier', 'executor', 'verifier', 'executor', 'verifier'])).toEqual({
-        cycles: 3,
-        pattern: 'executor/verifier',
-      });
-    });
-
-    it('searches only the last 200 agent starts for cycles', () => {
-      const tail = Array.from({ length: 300 }, (_, i) => `unique-${i}`);
-      expect(detectCycles(['a', 'b', 'a', 'b', ...tail])).toEqual({ cycles: 0, pattern: '' });
-      expect(detectCycles([...tail, 'a', 'b', 'a', 'b'])).toEqual({ cycles: 2, pattern: 'a/b' });
-    });
-
     it('should return empty summary for non-existent session', () => {
       const summary = getReplaySummary(testDir, 'nonexistent');
       expect(summary.total_events).toBe(0);
       expect(summary.agents_spawned).toBe(0);
+    });
+  });
+
+  describe('detectCycles', () => {
+    const previousRecent = process.env.OMC_REPLAY_CYCLE_RECENT_200;
+
+    afterEach(() => {
+      if (previousRecent === undefined) delete process.env.OMC_REPLAY_CYCLE_RECENT_200;
+      else process.env.OMC_REPLAY_CYCLE_RECENT_200 = previousRecent;
+    });
+
+    it('scans the whole session and only patterns that start at the first agent by default', () => {
+      delete process.env.OMC_REPLAY_CYCLE_RECENT_200;
+      const tail = Array.from({ length: 300 }, (_, i) => `unique-${i}`);
+      expect(detectCycles(['a', 'b', 'a', 'b', ...tail])).toEqual({ cycles: 2, pattern: 'a/b' });
+      expect(detectCycles(['explore', 'planner', 'critic', 'planner', 'critic'])).toEqual({ cycles: 0, pattern: '' });
+    });
+
+    describe('with OMC_REPLAY_CYCLE_RECENT_200=1', () => {
+      beforeEach(() => {
+        process.env.OMC_REPLAY_CYCLE_RECENT_200 = '1';
+      });
+
+      it('detects a repeating cycle that does not start at the first agent', () => {
+        expect(detectCycles(['explore', 'planner', 'critic', 'planner', 'critic'])).toEqual({
+          cycles: 2,
+          pattern: 'planner/critic',
+        });
+        expect(detectCycles(['analyst', 'executor', 'verifier', 'executor', 'verifier', 'executor', 'verifier'])).toEqual({
+          cycles: 3,
+          pattern: 'executor/verifier',
+        });
+      });
+
+      it('searches only the last 200 agent starts for cycles', () => {
+        const tail = Array.from({ length: 300 }, (_, i) => `unique-${i}`);
+        expect(detectCycles(['a', 'b', 'a', 'b', ...tail])).toEqual({ cycles: 0, pattern: '' });
+        expect(detectCycles([...tail, 'a', 'b', 'a', 'b'])).toEqual({ cycles: 2, pattern: 'a/b' });
+      });
     });
   });
 
