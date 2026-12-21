@@ -72,7 +72,7 @@ import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
-import { reviewCommand, REVIEW_HELP } from './commands/review.js';
+import { reviewCommand, reviewHelp } from './commands/review.js';
 import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
@@ -1918,7 +1918,7 @@ program
   .allowUnknownOption(true)
   .allowExcessArguments(true)
   .argument('[args...]', 'review subcommand arguments')
-  .addHelpText('after', `\n${REVIEW_HELP}`)
+  .addHelpText('after', `\n${reviewHelp()}`)
   .action(async (args: string[]) => {
     await reviewCommand(args);
   });

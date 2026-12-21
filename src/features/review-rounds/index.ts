@@ -12,10 +12,6 @@ import { readRoundsState, withRoundsLock, writeRoundsState, type RoundsState } f
 
 export { readRoundsState, roundsStatePath } from './state.js';
 
-export function roundsEnabled(): boolean {
-  return process.env.OMC_REVIEW_ROUNDS === '1';
-}
-
 export interface RecordOptions {
   pr: number;
   /** A saved review: the file under .omc/reviews, read and checked before the round is numbered. */

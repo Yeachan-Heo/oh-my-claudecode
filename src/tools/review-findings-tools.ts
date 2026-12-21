@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { roundsEnabled } from '../features/review-rounds/switch.js';
 
 /** A review id is the id of the session that saved it: a file name without a path. */
 export const REVIEW_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
@@ -59,12 +60,18 @@ const findingSchema = z.object({
 
 export type FindingInput = z.infer<typeof findingSchema>;
 
-export const reportFindingsSchema = {
-  level: z.enum(REVIEW_LEVELS).optional().describe('The review effort the findings came from.'),
-  findings: z.array(findingSchema).describe('The complete list. An empty array means nothing was found.'),
-};
+/** The finding fields without the direction and baseline axes: the shape offered while OMC_REVIEW_ROUNDS is not 1. */
+const findingSchemaWithoutAxes = findingSchema.omit({ direction: true, baseline: true });
 
-const reportFindingsObject = z.object(reportFindingsSchema);
+/** The report_findings input. The direction and baseline axes are offered only while OMC_REVIEW_ROUNDS=1 is set. */
+function reportFindingsShape(roundsOn: boolean) {
+  return {
+    level: z.enum(REVIEW_LEVELS).optional().describe('The review effort the findings came from.'),
+    findings: z
+      .array(roundsOn ? findingSchema : findingSchemaWithoutAxes)
+      .describe('The complete list. An empty array means nothing was found.'),
+  };
+}
 
 export interface StoredFinding {
   id?: string;
@@ -282,7 +289,7 @@ export function sortFindings(findings: StoredFinding[]): StoredFinding[] {
 }
 
 async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
-  const parsed = reportFindingsObject.safeParse(args ?? {});
+  const parsed = z.object(reportFindingsShape(roundsEnabled())).safeParse(args ?? {});
   if (!parsed.success) {
     return fail(parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
   }
@@ -311,7 +318,10 @@ export const reportFindingsTool = {
   name: 'report_findings',
   description:
     'Record the findings of the code review in this session as typed data. A later call replaces the whole list. Outcomes go on every finding in a call after fixes, or on none.',
-  schema: reportFindingsSchema,
+  /** Read on each access, so the schema offered to the agent follows OMC_REVIEW_ROUNDS. */
+  get schema() {
+    return reportFindingsShape(roundsEnabled());
+  },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   handler: async (args: unknown) => reportFindingsHandler(args),
 };

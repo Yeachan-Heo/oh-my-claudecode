@@ -19,7 +19,8 @@ import {
   validateBase,
   type ReviewPlan,
 } from '../../features/review-plan/index.js';
-import { classifyDiffFile, readRoundsState, recordRound, roundsEnabled } from '../../features/review-rounds/index.js';
+import { classifyDiffFile, readRoundsState, recordRound } from '../../features/review-rounds/index.js';
+import { roundsEnabled } from '../../features/review-rounds/switch.js';
 import { parseFloorOption } from '../../features/review-rounds/floor.js';
 import {
   REVIEW_ID_PATTERN,
@@ -31,7 +32,16 @@ import {
   type StoredReview,
 } from '../../tools/review-findings-tools.js';
 
-export const REVIEW_HELP = `omc review - Show a code review saved by the report_findings tool
+const ROUNDS_HELP = `
+  omc review rounds record --pr <n> --artifact <review-id|file> --src-lines <n> [--severity-floor auto|suggestion|critical]
+                                                  Number this round, print the findings to publish and to defer (needs OMC_REVIEW_ROUNDS=1)
+  omc review rounds status --pr <n> [--json]       Print the last recorded round of the pull request
+  omc review rounds classify --diff <file>         Print docs-nav or full for a saved git diff (needs OMC_REVIEW_ROUNDS=1)
+`;
+
+/** The help text. The rounds commands are listed only while OMC_REVIEW_ROUNDS=1 is set; without it they are not mentioned. */
+export function reviewHelp(): string {
+  return `omc review - Show a code review saved by the report_findings tool
 
 Usage:
   omc review show <file|id>                       Print the verdict, counts, findings and outcomes
@@ -43,15 +53,10 @@ Usage:
                                                   Publish the saved review with the ledger marker and dismiss your
                                                   superseded CHANGES_REQUESTED reviews. Needs OMC_ENABLE_REVIEW_SUBMIT=1;
                                                   the plan must be for the pull request head with no uncovered file
-
-  omc review rounds record --pr <n> --artifact <review-id|file> --src-lines <n> [--severity-floor auto|suggestion|critical]
-                                                  Number this round, print the findings to publish and to defer (needs OMC_REVIEW_ROUNDS=1)
-  omc review rounds status --pr <n> [--json]       Print the last recorded round of the pull request
-  omc review rounds classify --diff <file>         Print docs-nav or full for a saved git diff (needs OMC_REVIEW_ROUNDS=1)
-
+${roundsEnabled() ? ROUNDS_HELP : ''}
 A review id is the id of the session that saved it. A file is a path to a review JSON file.
-With OMC_REVIEW_ROUNDS unset, the rounds commands print disabled and exit 0.
 Exit code: 0 on success, 1 when the review or the report cannot be used.`;
+}
 
 class ReviewCommandError extends Error {}
 
@@ -298,7 +303,7 @@ export async function reviewCommand(args: string[], cwd = process.cwd()): Promis
       roundsCommand(rest, cwd);
       return;
     }
-    console.error(REVIEW_HELP);
+    console.error(reviewHelp());
     process.exitCode = 1;
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
