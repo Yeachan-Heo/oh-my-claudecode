@@ -74,6 +74,30 @@ describe('agent_result reads', () => {
     expect(reply.content[0].text).toContain('[9000 of 9000 chars]');
   });
 
+  it('structured: true returns the value the agent yielded, and query reads into it', async () => {
+    storeAgentResult(
+      omcRoot,
+      { session_id: 'sess-a', cwd: base, agent_id: 'ag-2', agent_type: 'oh-my-claudecode:verifier', last_assistant_message: 'the report' },
+      {},
+      {
+        resolveReport: resolveSubagentReport,
+        structured: { terminal: { files: ['a.ts'] }, sections: {}, items: {}, schema_overridden: false },
+      },
+    );
+    const structured = await call({ id: 'ag-2', structured: true, query: 'terminal.files.0' });
+    expect(structured.isError).toBeUndefined();
+    expect(structured.content[0].text.startsWith('a.ts')).toBe(true);
+    const report = await call({ id: 'ag-2' });
+    expect(report.content[0].text.startsWith('the report')).toBe(true);
+  });
+
+  it('structured: true fails when the agent yielded no structured result', async () => {
+    save('sess-a', 'ag-1', 'short report');
+    const reply = await call({ id: 'ag-1', structured: true });
+    expect(reply.isError).toBe(true);
+    expect(reply.content[0].text).toContain('yielded no structured result');
+  });
+
   it('refuses a limit above 20000', async () => {
     save('sess-a', 'ag-1', 'short report');
     expect((await call({ id: 'ag-1', limit: 20001 })).isError).toBe(true);
@@ -183,7 +207,7 @@ describe('agent_result registration (OMC_AGENT_RESULT=1)', () => {
     const listed = registry.buildListToolsResponse().tools.find((t) => t.name === 'agent_result');
     expect(listed).toBeDefined();
     const props = listed!.inputSchema.properties as Record<string, { type?: string }>;
-    expect(Object.keys(props).sort()).toEqual(['id', 'limit', 'offset', 'query', 'session']);
+    expect(Object.keys(props).sort()).toEqual(['id', 'limit', 'offset', 'query', 'session', 'structured']);
     expect(listed!.inputSchema.required).toEqual([]);
   });
 
