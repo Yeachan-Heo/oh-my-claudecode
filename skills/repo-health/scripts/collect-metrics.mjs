@@ -116,26 +116,74 @@ function identifierFromCanonical(canonical) {
   return `${name}-${hash}`;
 }
 
-// Repository identity follows the effective gh repository (GH_REPO, else the local origin).
-// Unlike the project identifier, this never collapses to a multi-repo workspace id.
-function repositoryIdentifier(cwd) {
+function readRemotes(gitRoot) {
+  const remotes = new Map();
+  for (const line of gitText(['remote', '-v'], gitRoot).split('\n')) {
+    const match = /^(.+?)\t(.+?)\s+\((fetch|push)\)$/.exec(line);
+    if (!match) continue;
+    const [, name, url, kind] = match;
+    const entry = remotes.get(name) ?? { name, fetchUrl: '', pushUrl: '', resolved: '' };
+    if (kind === 'fetch' && !entry.fetchUrl) entry.fetchUrl = url;
+    if (kind === 'push' && !entry.pushUrl) entry.pushUrl = url;
+    remotes.set(name, entry);
+  }
+  for (const line of gitText(['config', '--get-regexp', '^remote\\..*\\.gh-resolved$'], gitRoot).split('\n')) {
+    const space = line.indexOf(' ');
+    if (space < 0) continue;
+    const resolved = line.slice(space + 1).trim();
+    const match = /^remote\.(.+)\.gh-resolved$/.exec(line.slice(0, space));
+    if (!match) continue;
+    const entry = remotes.get(match[1]);
+    if (entry) entry.resolved = resolved;
+  }
+  return [...remotes.values()];
+}
+
+function remoteSortScore(name) {
+  switch (name.toLowerCase()) {
+    case 'upstream': return 3;
+    case 'github': return 2;
+    case 'origin': return 1;
+    default: return 0;
+  }
+}
+
+// Resolve the effective gh repository once: GH_REPO, then gh-resolved remotes,
+// then gh's remote order. That same repository is passed to every gh query.
+function effectiveGhRepository(cwd) {
   const defaultHost = (process.env.GH_HOST || 'github.com').trim().toLowerCase() || 'github.com';
   const ghRepo = canonicalRepository(process.env.GH_REPO || '', defaultHost);
-  if (ghRepo) return identifierFromCanonical(ghRepo);
+  if (ghRepo) return { id: identifierFromCanonical(ghRepo), repo: ghRepo };
   const gitRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
-  if (!gitRoot) return 'non-git';
+  if (!gitRoot) return { id: 'non-git', repo: '' };
+  const remotes = readRemotes(gitRoot)
+    .map((remote) => ({
+      ...remote,
+      canonical: canonicalRepository(remote.fetchUrl, defaultHost) || canonicalRepository(remote.pushUrl, defaultHost),
+    }))
+    .filter((remote) => remote.canonical)
+    .sort((left, right) => remoteSortScore(right.name) - remoteSortScore(left.name));
+  const selected = remotes.find((remote) => remote.resolved);
+  if (selected) {
+    if (selected.resolved === 'base') {
+      return { id: identifierFromCanonical(selected.canonical), repo: selected.canonical };
+    }
+    const resolved = canonicalRepository(selected.resolved, selected.canonical.split('/')[0]);
+    if (resolved) return { id: identifierFromCanonical(resolved), repo: resolved };
+    return { id: identifierFromCanonical(selected.canonical), repo: selected.canonical };
+  }
+  if (remotes.length > 0) {
+    return { id: identifierFromCanonical(remotes[0].canonical), repo: remotes[0].canonical };
+  }
   const commonDir = gitText(['rev-parse', '--path-format=absolute', '--git-common-dir'], gitRoot);
   const primaryRoot = basename(commonDir) === '.git'
     && !commonDir.includes('/.git/modules/')
     && dirname(commonDir) !== gitRoot
     ? dirname(commonDir)
     : gitRoot;
-  const origin = gitText(['remote', 'get-url', 'origin'], gitRoot);
-  const canonicalOrigin = canonicalRepository(origin, defaultHost);
-  if (canonicalOrigin) return identifierFromCanonical(canonicalOrigin);
-  const source = origin || primaryRoot;
+  const source = gitText(['remote', 'get-url', 'origin'], gitRoot) || primaryRoot;
   const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
-  return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo'}-${hash}`;
+  return { id: `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo'}-${hash}`, repo: '' };
 }
 
 // Window start (inclusive) and end (exclusive) in epoch milliseconds, and the first day of the window as YYYY-MM-DD.
@@ -176,13 +224,14 @@ function median(sorted) {
   return String(Math.round(value * 10) / 10);
 }
 
-function buildRow(date) {
+function buildRow(date, repo) {
   const { start, end, startDay } = windowBounds(date);
-  const issues = ghList(['issue', 'list', '--state', 'open', '--json', 'number,labels']);
-  const openPulls = ghList(['pr', 'list', '--state', 'open', '--json', 'number']);
+  const repoArgs = repo ? ['--repo', repo] : [];
+  const issues = ghList(['issue', 'list', ...repoArgs, '--state', 'open', '--json', 'number,labels']);
+  const openPulls = ghList(['pr', 'list', ...repoArgs, '--state', 'open', '--json', 'number']);
   // Date search bounds the merged window on both sides; the exact window is applied below on mergedAt.
   const mergedPulls = ghList([
-    'pr', 'list', '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt',
+    'pr', 'list', ...repoArgs, '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt',
   ]);
   const merged = mergedPulls.filter((pull) => {
     if (!pull.mergedAt) return false;
@@ -217,10 +266,11 @@ function appendRow(out, row) {
 async function main(argv) {
   try {
     const options = parseArgs(argv);
+    const repository = effectiveGhRepository(process.cwd());
     const out = options.out
-      ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', repositoryIdentifier(process.cwd()), 'metrics-timeseries.csv');
+      ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', repository.id, 'metrics-timeseries.csv');
     if (hasDate(out, options.date)) throw new Error(`date already present in ${out}: ${options.date}`);
-    const row = buildRow(options.date);
+    const row = buildRow(options.date, repository.repo);
     mkdirSync(dirname(out), { recursive: true });
     const locked = withStateFileLockSync(out, () => {
       if (hasDate(out, options.date)) return 'duplicate';

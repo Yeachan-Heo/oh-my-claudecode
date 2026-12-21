@@ -13,7 +13,7 @@ Analyze the repository's health metrics over time and report what matters most. 
 
 ## Data
 
-- The metrics series is `repo-health/<repository-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. The repository id is the repository name plus a short hash of the effective `gh` repository (`GH_REPO` when set, otherwise the local `origin` URL; or the repository path when there is no remote), so sibling repositories sharing a workspace state root keep separate series.
+- The metrics series is `repo-health/<repository-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. The repository id is the repository name plus a short hash of the effective `gh` repository (`GH_REPO` when set, otherwise the remote selected by `gh repo set-default` or preferred by gh; or the repository path when there is no remote), so sibling repositories sharing a workspace state root keep separate series.
 - Append today's row by resolving the skill directory, then running the collector. `--out FILE` writes to another file. The lookup falls back to the plugin root in marketplace installs, where this body is a file and `${CLAUDE_SKILL_DIR}` is not substituted. When no candidate has the script, the lookup exits 1 and nothing runs.
 
 ```bash
