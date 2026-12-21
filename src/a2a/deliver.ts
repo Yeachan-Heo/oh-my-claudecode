@@ -1,7 +1,7 @@
 /**
  * Delivery of one message to a remote A2A agent, with an idempotency key.
  *
- * The send is recorded in the effect journal before the request leaves (scope `a2a.<agent>`, key = the caller's
+ * The send is recorded in the effect journal before the request leaves (scope `a2a-<agent>`, key = the caller's
  * idempotency key). A replay with the same key never starts a second task: it reads the stored task with the get
  * method, or resends the same messageId only when the card declares that the agent deduplicates by messageId. A
  * timeout or a lost answer is outcome_unknown, and nothing is resent blindly. The journal keeps hashes only.

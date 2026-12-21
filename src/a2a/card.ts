@@ -48,14 +48,19 @@ export async function fetchWithAuthRetry(
   url: string,
   init: RequestInit,
   env: NodeJS.ProcessEnv = process.env,
+  followRedirects = true,
 ): Promise<Response> {
   const retries = hasAuth(agent) ? MAX_AUTH_RETRIES : 0;
-  let response = await sendFollowingRedirects(agent, url, init, env, false);
+  const send = async (forceRefresh: boolean): Promise<Response> =>
+    followRedirects
+      ? sendFollowingRedirects(agent, url, init, env, forceRefresh)
+      : (await sendOnce(agent, url, init, env, forceRefresh)).response;
+  let response = await send(false);
   for (let attempt = 0; attempt < retries && AUTH_STATUSES.has(response.status); attempt++) {
     // A 401 refuses the token itself, so an OAuth token is refreshed before the retry; a 403 is retried as it is.
     const refreshToken = response.status === 401;
     await response.body?.cancel();
-    response = await sendFollowingRedirects(agent, url, init, env, refreshToken);
+    response = await send(refreshToken);
   }
   if (AUTH_STATUSES.has(response.status)) {
     throw new Error(`remote agent "${agent.name}" refused the request with HTTP ${response.status}`);
@@ -150,7 +155,7 @@ export async function fetchAgentCard(agent: A2aAgentEntry, env: NodeJS.ProcessEn
   let response = anonymous;
   if (AUTH_STATUSES.has(anonymous.status) && hasAuth(agent)) {
     await anonymous.body?.cancel();
-    response = await fetchWithAuthRetry(agent, url, {}, env);
+    response = await fetchWithAuthRetry(agent, url, {}, env, false);
   }
   if (!response.ok) {
     throw new Error(`agent card for "${agent.name}" returned HTTP ${response.status}`);

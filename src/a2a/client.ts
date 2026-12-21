@@ -3,7 +3,7 @@
  * goes through the guard before it leaves, and it travels as a sealed envelope both ways. The request goes to the peer's
  * address from the trust file; no other address is ever used.
  *
- * With an idempotency key the send is recorded in the effect journal (scope `a2a.<peer>`). The guard runs before the record
+ * With an idempotency key the send is recorded in the effect journal (scope `a2a-<peer>`). The guard runs before the record
  * is written, so a message the guard blocks leaves no record. A replay under the same key reads the stored task and sends
  * nothing. A send with no recorded task is not sent again: its outcome is unknown.
  */

@@ -173,7 +173,7 @@ describe('deliverOnce: delivery and idempotency key', () => {
     fake.delayMs = 600;
     const entry = agent(`${fake.baseUrl}/rpc`);
     await deliver(entry, 'hello', 'k1');
-    expect(existsSync(join(stateDir, 'effects', 'a2a.peer'))).toBe(true);
+    expect(existsSync(join(stateDir, 'effects', 'a2a-peer'))).toBe(true);
   });
 });
 

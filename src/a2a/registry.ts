@@ -15,6 +15,7 @@ import { execFile } from 'child_process';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { join, resolve } from 'path';
 import { z } from 'zod';
+import { OmcPaths } from '../lib/worktree-paths.js';
 import { getOmcConfigDir } from '../utils/config-dir.js';
 
 export type SecretSource = 'project' | 'user';
@@ -100,7 +101,7 @@ export interface A2aRegistry {
 }
 
 export function projectAgentsFile(cwd: string): string {
-  return join(resolve(cwd), '.omc', 'a2a-agents.json');
+  return join(resolve(cwd), OmcPaths.ROOT, 'a2a-agents.json');
 }
 
 export function userAgentsFile(configDir: string = getOmcConfigDir()): string {

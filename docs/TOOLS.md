@@ -1533,6 +1533,30 @@ binary_script(code="print(currentProgram.getName())")
 
 ## A2A send and the protected channel
 
+#### `a2a_send`
+
+Send one message to an accepted peer and return its reply.
+
+```
+a2a_send(peer="reviewer", text="Please review PR 12", idempotency_key="review-pr-12")
+```
+
+#### `a2a_status`
+
+Read the state of the task sent under an idempotency key.
+
+```
+a2a_status(agent="reviewer", idempotency_key="review-pr-12")
+```
+
+#### `a2a_cancel`
+
+Ask the peer to cancel the task sent under an idempotency key, then read its state.
+
+```
+a2a_cancel(agent="reviewer", idempotency_key="review-pr-12")
+```
+
 `a2a_send` sends one message to a peer accepted with `omc a2a peers accept`, and returns its reply framed as untrusted text. Peers run `omc a2a serve` (loopback only, with `OMC_A2A=1` and `OMC_A2A_PEERS=1`).
 
 With an `idempotency_key`, `a2a_send` records the send in the effect journal and sends at most once per key: a replay returns the stored task without sending, and a key used with another text is refused. A send with no recorded task is not sent again; its outcome stays unknown. `a2a_status` and `a2a_cancel` take the `agent` (a peer or a registry agent) and the key. `a2a_status` reads the task and sends nothing. `a2a_cancel` reports a task canceled only after a read shows that state.
