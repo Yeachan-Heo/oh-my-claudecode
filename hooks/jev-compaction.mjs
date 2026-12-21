@@ -68,7 +68,7 @@
  * LONG_LINE.
  *
  * Binding prohibitions (OMC_JEV_COMPACT_BINDING=active; any mode). When the built-in summary runs, the blocks of the user's rows that carry a prohibition marker
- * (OMC_JEV_COMPACT_BINDING_MARKERS; default: do not, don't, never, must not) are written before it runs to <state dir>/compaction-binding/<session>--<agent or main>.json:
+ * (OMC_JEV_COMPACT_BINDING_MARKERS; default: do not, don't, never, must not) are written before it runs to <state dir>/compaction-binding/<session>.<agent or main>.json:
  * the newest 40, each cut to 300 characters, none that secret masking would change. scripts/lib/jev-compaction-state.mjs puts them into the context of the next
  * SessionStart and removes the file. The record gets `binding_saved` (the count of blocks written).
  *
@@ -4812,7 +4812,7 @@ async function keepBinding($, cfg, record, messages) {
       return text;
     }
     if (!cfg.bindingDir || !record.session_id) return '';
-    const path = `${cfg.bindingDir}/${safeName(record.session_id)}--${record.agent_id ? safeName(record.agent_id) : 'main'}.json`;
+    const path = `${cfg.bindingDir}/${safeName(record.session_id)}.${record.agent_id ? safeName(record.agent_id) : 'main'}.json`; // the reader's bindingPath in scripts/lib/jev-compaction-state.mjs
     const settled = await withDeadline($, $.fs.write(path, JSON.stringify({ ts: record.ts, blocks })), HOST_MS);
     if ('value' in settled) record.binding_saved = blocks.length;
   } catch { /* the summary runs without the file */ }
