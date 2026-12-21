@@ -252,14 +252,23 @@ export interface LedgerRow {
 }
 
 export function readLedger(): LedgerRow[] {
+  let text: string;
   try {
-    return readFileSync(skillCuratorPaths().ledgerFile, 'utf8')
-      .split('\n')
-      .filter((line) => line.trim() !== '')
-      .map((line) => JSON.parse(line) as LedgerRow);
+    text = readFileSync(skillCuratorPaths().ledgerFile, 'utf8');
   } catch {
     return [];
   }
+  // Appends are not atomic across processes: a torn final line must not hide the valid history before it.
+  const rows: LedgerRow[] = [];
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue;
+    try {
+      rows.push(JSON.parse(line) as LedgerRow);
+    } catch {
+      // Skip the malformed record; the other rows stay readable.
+    }
+  }
+  return rows;
 }
 
 function appendLedger(row: LedgerRow): void {
@@ -405,8 +414,13 @@ export function archiveSkill(path: string, now: number): string {
     try {
       appendLedger({ action: 'archive', path, archive: candidate, sha256, at: now });
     } catch (error) {
-      // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
-      moveFile(candidate, path);
+      // An archive the ledger does not record cannot be restored, so the file goes back where it was. A skill that a
+      // concurrent learner recreated at that path is never overwritten; the archive copy is kept when the path is taken.
+      try {
+        moveFileNoClobber(candidate, path);
+      } catch {
+        // The path is occupied again: keep the archived copy and report the ledger failure.
+      }
       throw error;
     }
     return candidate;

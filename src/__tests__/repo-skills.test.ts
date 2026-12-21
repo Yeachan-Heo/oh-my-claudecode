@@ -280,6 +280,26 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     ]);
   });
 
+  it('keys the default series by the GH_REPO target', () => {
+    const repo = join(root, 'gh-repo-target');
+    mkdirSync(repo, { recursive: true });
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+
+    for (const target of ['alpha/one', 'beta/two']) {
+      const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+        cwd: repo,
+        encoding: 'utf8',
+        env: { ...process.env, OMC_STATE_DIR: '', GH_REPO: target, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      expect(result.status, result.stderr).toBe(0);
+    }
+
+    const series = readdirSync(join(repo, '.omc', 'repo-health')).sort();
+
+    expect(series).toHaveLength(2);
+    expect(series.map((name) => name.replace(/-[0-9a-f]{16}$/, ''))).toEqual(['one', 'two']);
+  });
+
   it('exits 2 and writes nothing for an impossible date', () => {
     const out = join(root, 'bad-date.csv');
     const result = runCollector(okDir, ['--out', out, '--date', '2026-02-30']);

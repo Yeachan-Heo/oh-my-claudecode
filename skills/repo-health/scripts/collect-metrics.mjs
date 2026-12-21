@@ -6,7 +6,8 @@
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
 // Default FILE: repo-health/<repository>-<hash>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
-// The repository directory keeps sibling repositories in a shared .omc-workspace on separate series.
+// The repository directory uses GH_REPO when it is set and the git root otherwise, so sibling repositories in a shared
+// .omc-workspace keep separate series.
 // Merge windows are UTC days: the 7 days that end on --date.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row written; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
@@ -117,7 +118,13 @@ function writeRow(out, row) {
 }
 
 // One directory per repository: sibling repositories under a shared .omc-workspace resolve to the same state root.
+// GH_REPO selects the repository for the gh queries, so it also selects the series when it is set.
 function repositoryKey(directory) {
+  const target = process.env.GH_REPO?.trim();
+  if (target) {
+    const name = (target.split('/').pop() || target).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repository';
+    return `${name}-${createHash('sha256').update(target).digest('hex').slice(0, 16)}`;
+  }
   let root = directory;
   try {
     root = execFileSync('git', ['rev-parse', '--show-toplevel'], {

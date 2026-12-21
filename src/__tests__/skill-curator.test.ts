@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -479,6 +479,17 @@ describe('restore and archive (review fix)', () => {
 
     expect(existsSync(path)).toBe(true);
     expect(listArchived()).toEqual([]);
+  });
+
+  it('keeps valid ledger rows when a torn record follows them', () => {
+    const path = writeUserSkill('torn', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    appendFileSync(skillCuratorPaths().ledgerFile, '{"action":"archive"');
+
+    expect(latestArchiveOf(path)?.archive).toBe(archive);
+
+    restoreSkill(archive, path, NOW + DAY);
+    expect(existsSync(path)).toBe(true);
   });
 
   it('finds the older archive after the newest copy is purged', () => {
