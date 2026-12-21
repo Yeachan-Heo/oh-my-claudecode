@@ -109,7 +109,7 @@ function writeFakeGh(
   pulls: { open: unknown[]; merged: unknown[] } | null,
   issues: unknown[] = ISSUES,
   logArgs = true,
-  defaultUrl: string | null = null,
+  repoView: object | null = null,
 ): void {
   mkdirSync(dir, { recursive: true });
   const prBody = (rows: unknown[]) => `cat <<'EOF'\n${JSON.stringify(rows)}\nEOF`;
@@ -134,7 +134,7 @@ EOF
     ${prOutput}
     ;;
   "repo view")
-    ${defaultUrl ? `cat <<'EOF'\n${JSON.stringify({ url: defaultUrl })}\nEOF` : 'exit 1'}
+    ${repoView ? `cat <<'EOF'\n${JSON.stringify(repoView)}\nEOF` : 'exit 1'}
     ;;
   *) exit 1 ;;
 esac
@@ -231,9 +231,9 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     });
     writeFakeGh(failDir, null);
     writeFakeGh(noLogDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, false);
-    writeFakeGh(defaultDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'https://ghe.one/alpha/one');
-    writeFakeGh(githubDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'https://github.com/alpha/one');
-    writeFakeGh(enterpriseDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'https://ghe.corp/alpha/one');
+    writeFakeGh(defaultDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://ghe.one/alpha/one' });
+    writeFakeGh(githubDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://github.com/alpha/one' });
+    writeFakeGh(enterpriseDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'https://ghe.corp/alpha/one' });
   });
 
   afterAll(() => {
@@ -398,6 +398,41 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(explicit.stdout.trim()).toBe(inferred.stdout.trim());
     expect(explicit.stdout).toContain('github_com_alpha_one-');
     expect(readRows(explicit.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('falls back to the working directory when gh reports no usable repository URL', () => {
+    const plain = join(root, 'plain-no-url');
+    const stateDir = join(root, 'no-url-state');
+    mkdirSync(plain, { recursive: true });
+    const cases = [
+      { dir: join(root, 'gh-no-url'), payload: {} },
+      { dir: join(root, 'gh-bad-url'), payload: { url: 'nonsense' } },
+    ];
+    for (const { dir, payload } of cases) writeFakeGh(dir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, payload);
+    for (const { dir } of cases) {
+      const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+        cwd: plain,
+        encoding: 'utf8',
+        env: { ...process.env, GH_HOST: '', GH_REPO: '', OMC_STATE_DIR: stateDir, PATH: `${dir}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(`repo-health/${seriesDirectory(resolve(plain), basename(plain))}/metrics-timeseries.csv`);
+      expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    }
+  });
+
+  it('falls back to github.com for an unqualified GH_REPO with an unusable URL', () => {
+    const badDir = join(root, 'gh-bad-url-repo');
+    writeFakeGh(badDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, { url: 'nonsense' });
+    const stateDir = join(root, 'bad-url-repo-state');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: 'alpha/one', OMC_STATE_DIR: stateDir, PATH: `${badDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('github_com_alpha_one-');
+    expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
   it('keys the default output by the repository gh repo view reports', () => {
