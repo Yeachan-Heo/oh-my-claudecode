@@ -2758,7 +2758,7 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
       else assert.ok(!w.warnings.includes('success_without_changes'), `${label}: not downgraded`);
     };
     runCase('integrated rollback', null, { base: 'leader', files: 1, added: 1, removed: 1 });
-    runCase('baseline probe failure', "if (args[0] === 'rev-list' && args.includes('--first-parent') && args.includes('--no-merges')) process.exit(1);", { base: 'worktree', files: 0, added: 0, removed: 0 });
+    runCase('baseline probe failure', "if (args[0] === 'rev-list' && args.includes('--first-parent')) process.exit(1);", { base: 'worktree', files: 0, added: 0, removed: 0 });
   });
 
   it('(66) the newer inherited state wins, an interior rewritten commit is worker content, and a later leader commit does not move the baseline', () => {
@@ -2848,5 +2848,136 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     runCase('stale-rebase-target');
     runCase('interior-rewrite');
     runCase('later-leader-commit');
+  });
+  it('(67) feature fast-forwards, leader merge baselines, interior rewritten targets and failed rewrite-range probes', () => {
+    const { taskRow } = logModule();
+    const runCase = (kind) => {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      const rebase = (args, date) => {
+        const r = spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', 'rebase', '--force-rebase', ...args], { encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: date } });
+        assert.equal(r.status, 0, `${kind}: rebase ${args.join(' ')}: ${r.stderr}`);
+        return git('rev-parse', 'HEAD').stdout.trim();
+      };
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${kind}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'old\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${kind}: git add`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${kind}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      let expectedBase = baseSha;
+      let expectedFiles = 1;
+      let expectedAdded = 1;
+      let expectedRemoved = 0;
+      let expectDowngraded = false;
+      let wrapBody = null;
+      if (kind === 'feature-fast-forward') {
+        assert.equal(git('checkout', '-q', '-b', 'feature', baseSha).status, 0, `${kind}: feature branch`);
+        writeFileSync(join(repo, 'w.txt'), 'worker\n');
+        assert.equal(git('add', 'w.txt').status, 0, `${kind}: add feature`);
+        assert.equal(git('commit', '-q', '-m', 'feature impl').status, 0, `${kind}: feature commit`);
+        assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${kind}: worker branch`);
+        assert.equal(git('merge', '-q', '--ff-only', 'feature').status, 0, `${kind}: feature fast-forward`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--no-ff', '-m', 'integration merge', branch).status, 0, `${kind}: leader integration`);
+        assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: back branch`);
+        assert.equal(git('merge', '-q', '--ff-only', main).status, 0, `${kind}: worker ff to integration`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+      } else if (kind === 'leader-merge-baseline') {
+        assert.equal(git('checkout', '-q', '-b', 'side', baseSha).status, 0, `${kind}: side branch`);
+        writeFileSync(join(repo, 'a.txt'), 'upstream\n');
+        assert.equal(git('add', 'a.txt').status, 0, `${kind}: add side`);
+        assert.equal(git('commit', '-q', '-m', 'side change').status, 0, `${kind}: side commit`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--no-ff', '-m', 'leader merge side', 'side').status, 0, `${kind}: leader merge side`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${kind}: worker branch`);
+        assert.equal(git('merge', '-q', '--ff-only', main).status, 0, `${kind}: worker ff to leader merge`);
+        writeFileSync(join(repo, 'a.txt'), 'old\n');
+        assert.equal(git('commit', '-q', '-am', 'rollback').status, 0, `${kind}: rollback`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+        assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge rollback', branch).status, 0, `${kind}: leader integration`);
+        assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: back branch`);
+        assert.equal(git('merge', '-q', '--ff-only', main).status, 0, `${kind}: worker ff to integration`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 3`);
+        expectedRemoved = 1;
+      } else if (kind === 'interior-rewrite-target') {
+        writeFileSync(join(repo, 'l.txt'), 'lead\n');
+        assert.equal(git('add', 'l.txt').status, 0, `${kind}: add lead`);
+        assert.equal(git('commit', '-q', '-m', 'leader').status, 0, `${kind}: leader commit`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${kind}: worker branch`);
+        writeFileSync(join(repo, 'w.txt'), 'worker\n');
+        assert.equal(git('add', 'w.txt').status, 0, `${kind}: add impl`);
+        assert.equal(git('commit', '-q', '-m', 'impl').status, 0, `${kind}: impl commit`);
+        writeFileSync(join(repo, 'temp.txt'), 'temp\n');
+        assert.equal(git('add', 'temp.txt').status, 0, `${kind}: add temp`);
+        assert.equal(git('commit', '-q', '-m', 'add temp').status, 0, `${kind}: commit temp`);
+        assert.equal(git('rm', '-q', 'temp.txt').status, 0, `${kind}: rm temp`);
+        assert.equal(git('commit', '-q', '-m', 'rm temp').status, 0, `${kind}: commit rm temp`);
+        rebase([expectedBase], '2030-01-01T00:00:00Z');
+        const rewritten = git('log', '--format=%H', '--grep', '^impl$', '-n', '1').stdout.trim();
+        rebase(['--onto', rewritten, rewritten], '2031-01-01T00:00:00Z');
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status, 0, `${kind}: leader integration`);
+        assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: back branch`);
+        assert.equal(git('merge', '-q', '--ff-only', main).status, 0, `${kind}: worker ff to integration`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+      } else {
+        writeFileSync(join(repo, 'l.txt'), 'lead\n');
+        assert.equal(git('add', 'l.txt').status, 0, `${kind}: add lead`);
+        assert.equal(git('commit', '-q', '-m', 'leader').status, 0, `${kind}: leader commit`);
+        const leaderSha = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${kind}: worker branch`);
+        writeFileSync(join(repo, 'w.txt'), 'worker\n');
+        assert.equal(git('add', 'w.txt').status, 0, `${kind}: add impl`);
+        assert.equal(git('commit', '-q', '-m', 'impl').status, 0, `${kind}: impl commit`);
+        writeFileSync(join(repo, 'temp.txt'), 'temp\n');
+        assert.equal(git('add', 'temp.txt').status, 0, `${kind}: add temp`);
+        assert.equal(git('commit', '-q', '-m', 'add temp').status, 0, `${kind}: commit temp`);
+        assert.equal(git('rm', '-q', 'temp.txt').status, 0, `${kind}: rm temp`);
+        assert.equal(git('commit', '-q', '-m', 'rm temp').status, 0, `${kind}: commit rm temp`);
+        rebase([leaderSha], '2030-01-01T00:00:00Z');
+        const rewritten = git('log', '--format=%H', '--grep', '^impl$', '-n', '1').stdout.trim();
+        const suffixTip = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--ff-only', rewritten).status, 0, `${kind}: leader integrates only the implementation`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+        wrapBody = kind === 'interior-probe-onto-fail'
+          ? `if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[2] === '${leaderSha}' && args[3] === '${rewritten}') process.exit(1);`
+          : `if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[2] === '${rewritten}' && args[3] === '${suffixTip}') process.exit(1);`;
+        expectedBase = rewritten;
+        expectedFiles = 0;
+        expectedAdded = 0;
+        expectedRemoved = 0;
+        expectDowngraded = true;
+      }
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      const metaDir = join(repo, '.omc', 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+      let env = f.env;
+      if (wrapBody) {
+        const wrapper = join(f.dir, 'git-wrap.cjs');
+        writeFileSync(wrapper, `#!${process.execPath}\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\n${wrapBody}\nconst r = spawnSync('git', args, { stdio: 'inherit' });\nprocess.exit(r.status === null ? 1 : r.status);\n`, { mode: 0o755 });
+        env = { ...f.env, OMC_PROVIDER_TASK_GIT_BIN: wrapper };
+      }
+      const w = taskRow(z.id, { env });
+      assert.equal(w.base_sha, expectedBase.slice(0, 12), `${kind}: selected base`);
+      assert.equal(w.files_changed, expectedFiles, `${kind}: change count`);
+      assert.equal(w.added, expectedAdded, `${kind}: added`);
+      assert.equal(w.removed, expectedRemoved, `${kind}: removed`);
+      if (expectDowngraded) assert.ok(w.warnings.includes('success_without_changes'), `${kind}: downgraded`);
+      else assert.ok(!w.warnings.includes('success_without_changes'), `${kind}: not downgraded`);
+    };
+    runCase('feature-fast-forward');
+    runCase('leader-merge-baseline');
+    runCase('interior-rewrite-target');
+    runCase('interior-probe-onto-fail');
+    runCase('interior-probe-range-fail');
   });
 });
