@@ -275,6 +275,19 @@ describe('curation plan and apply (sub-step b)', () => {
     expect(existsSync(kept)).toBe(false);
   });
 
+  it('rechecks pinned and locked flags when a planned archive runs', () => {
+    const path = writeUserSkill('protected-late', 'extracted', NOW - 90 * DAY);
+    writeUsage({ [path]: usageRecord({ lastInjected: NOW - 31 * DAY }) });
+    const plan = planCuration(NOW, [{ path, scope: 'user', source: 'extracted', mtimeMs: NOW - 90 * DAY }], readSkillUsage(), TRACKING_STARTED_AT);
+    setSkillFlag(path, 'locked', true, NOW);
+
+    const result = applyCuration(plan, NOW);
+
+    expect(existsSync(path)).toBe(true);
+    expect(result.failed.map((failure) => failure.path)).toEqual([path]);
+    expect(result.failed[0].reason).toMatch(/locked skills are not archived/);
+  });
+
   it('applies the stale state to the usage map', () => {
     const path = writeUserSkill('stale', 'extracted', NOW - 90 * DAY);
     writeUsage({ [path]: usageRecord({ lastInjected: NOW - 15 * DAY }) });
@@ -513,12 +526,12 @@ describe('restore and archive (review fix)', () => {
     expect(latestArchiveOf(b)?.archive).toBe(archiveB);
   });
 
-  it('does not allocate an archive destination while another curator holds the archive lock', () => {
+  it('does not archive while another curator holds the lifecycle lock', () => {
     const path = writeUserSkill('contended', 'extracted', NOW - 90 * DAY);
-    const { archiveDir } = skillCuratorPaths();
-    mkdirSync(archiveDir, { recursive: true });
+    const { root } = skillCuratorPaths();
+    mkdirSync(root, { recursive: true });
 
-    withFileLockSync(lockPathFor(join(archiveDir, '.archive')), () => {
+    withFileLockSync(lockPathFor(join(root, 'lifecycle')), () => {
       expect(() => archiveSkill(path, NOW)).toThrow(/Failed to acquire file lock/);
     });
 

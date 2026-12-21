@@ -366,36 +366,47 @@ export function latestArchiveOf(path: string): { path: string; archive: string }
   return null;
 }
 
+/** One lifecycle operation at a time: archive, restore, purge and flag changes share this lock. */
+function withCuratorLock<T>(fn: () => T): T {
+  const { root } = skillCuratorPaths();
+  mkdirSync(root, { recursive: true });
+  return withFileLockSync(lockPathFor(join(root, 'lifecycle')), fn, { timeoutMs: 2000 });
+}
+
 /** Moves an archived skill back to the path it was archived from. Never overwrites, and the move is retryable. */
 export function restoreSkill(archive: string, path: string, now: number): void {
-  if (existsSync(path)) throw new Error(`already exists: ${path}`);
-  moveFileNoClobber(archive, path);
-  try {
-    updateUsage((usage) => {
-      const record = usage[path] ?? newUsageRecord(now);
-      record.state = 'active';
-      record.restoredAt = now;
-      usage[path] = record;
-    });
-  } catch (error) {
-    // A restore the usage file does not record would be archived again on the next pass, so the file goes back.
+  withCuratorLock(() => {
+    if (existsSync(path)) throw new Error(`already exists: ${path}`);
+    moveFileNoClobber(archive, path);
     try {
-      moveFileNoClobber(path, archive);
-    } catch {
-      // The file stays restored; the caller still sees why the state update failed.
+      updateUsage((usage) => {
+        const record = usage[path] ?? newUsageRecord(now);
+        record.state = 'active';
+        record.restoredAt = now;
+        usage[path] = record;
+      });
+    } catch (error) {
+      // A restore the usage file does not record would be archived again on the next pass, so the file goes back.
+      try {
+        moveFileNoClobber(path, archive);
+      } catch {
+        // The file stays restored; the caller still sees why the state update failed.
+      }
+      throw error;
     }
-    throw error;
-  }
-  const compatName = omcLearnedCompatName(path);
-  if (compatName !== null) ensureClaudeCodeUserSkillCompat(compatName, path);
-  appendLedger({ action: 'restore', path, archive, at: now });
+    const compatName = omcLearnedCompatName(path);
+    if (compatName !== null) ensureClaudeCodeUserSkillCompat(compatName, path);
+    appendLedger({ action: 'restore', path, archive, at: now });
+  });
 }
 
 /** Removes an archived file for good. The only operation that deletes learned skill content. */
 export function purgeArchived(archive: string, path: string, now: number): void {
-  const sha256 = sha256Hex(readFileSync(archive));
-  unlinkSync(archive);
-  appendLedger({ action: 'purge', path, archive, sha256, at: now });
+  withCuratorLock(() => {
+    const sha256 = sha256Hex(readFileSync(archive));
+    unlinkSync(archive);
+    appendLedger({ action: 'purge', path, archive, sha256, at: now });
+  });
 }
 
 export function setUsageState(path: string, state: SkillUsageRecord['state']): void {
@@ -410,12 +421,14 @@ export function setUsageState(path: string, state: SkillUsageRecord['state']): v
  * Never deletes: the archive file keeps the exact bytes, and `restore` moves it back.
  */
 export function archiveSkill(path: string, now: number): string {
-  const { archiveDir } = skillCuratorPaths();
-  const sha256 = sha256Hex(readFileSync(path));
-  mkdirSync(archiveDir, { recursive: true });
-  // Allocation, move and ledger row are one critical section: two curators archiving the same file name at the same
-  // stamp would otherwise both see the destination as absent and the second move would overwrite the first archive.
-  const target = withFileLockSync(lockPathFor(join(archiveDir, '.archive')), () => {
+  return withCuratorLock(() => {
+    // Recheck the protection flags under the lifecycle lock: a pin or lock that lands after planning must win.
+    const record = readSkillUsage()[path];
+    if (record?.pinned) throw new Error(`pinned skills are not archived: ${path}`);
+    if (record?.locked) throw new Error(`locked skills are not archived: ${path}`);
+    const { archiveDir } = skillCuratorPaths();
+    const sha256 = sha256Hex(readFileSync(path));
+    mkdirSync(archiveDir, { recursive: true });
     // Names stay unique across ledger history, not only current files: a concurrent restore can free a name whose
     // ledger rows still map another source path to it.
     const used = new Set(readLedger().flatMap((row) => (row.archive === undefined ? [] : [row.archive])));
@@ -436,16 +449,15 @@ export function archiveSkill(path: string, now: number): string {
       }
       throw error;
     }
+    // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
+    const compatName = omcLearnedCompatName(path);
+    if (compatName !== null) {
+      removeClaudeCodeUserSkillCompat(compatName, path, candidate);
+      removeEmptyOmcLearnedSourceDir(path);
+    }
+    setUsageState(path, 'archived');
     return candidate;
-  }, { timeoutMs: 2000 });
-  // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
-  const compatName = omcLearnedCompatName(path);
-  if (compatName !== null) {
-    removeClaudeCodeUserSkillCompat(compatName, path, target);
-    removeEmptyOmcLearnedSourceDir(path);
-  }
-  setUsageState(path, 'archived');
-  return target;
+  });
 }
 
 /** Applies a plan: archives the `archive` entries and updates the stale state of the others. */
@@ -483,12 +495,14 @@ export function setSkillFlag(
   value: boolean,
   now: number,
 ): void {
-  updateUsage((usage) => {
-    const record = usage[path] ?? newUsageRecord(now);
-    record[flag] = value;
-    usage[path] = record;
+  withCuratorLock(() => {
+    updateUsage((usage) => {
+      const record = usage[path] ?? newUsageRecord(now);
+      record[flag] = value;
+      usage[path] = record;
+    });
+    appendLedger({ action: 'flag', path, at: now, flag, value });
   });
-  appendLedger({ action: 'flag', path, at: now, flag, value });
 }
 
 export function isSkillLocked(path: string): boolean {
