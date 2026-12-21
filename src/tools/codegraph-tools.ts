@@ -4,11 +4,11 @@
  * never edits files. Opt-in group `codegraph` (OMC_ENABLE_TOOLS). Ported from gajae-code docs/codegraph-custom-tool.md (MIT).
  */
 
-import { spawn, type ChildProcess } from 'child_process';
+import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import { statSync } from 'fs';
-import { isAbsolute } from 'path';
+import { isAbsolute, resolve } from 'path';
 import { z } from 'zod';
-import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { getGitTopLevel, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 const CODEGRAPH_TIMEOUT_MS = 60_000;
@@ -70,16 +70,30 @@ interface CodeNode extends CodeRef {
 
 /** Children of running queries, so the MCP shutdown can kill them instead of orphaning them. */
 const activeChildren = new Set<ChildProcess>();
+let exitHookRegistered = false;
 
 /**
  * Kills the child and its descendants. On POSIX the CLI runs in its own process group (detached), so the group is
  * killed: a launcher that spawns the CLI instead of replacing itself with it must not leave the CLI behind.
  */
-function killChildTree(child: ChildProcess, platform: NodeJS.Platform = process.platform): void {
+function killChildTree(child: ChildProcess, platform: NodeJS.Platform = process.platform, sync = false): void {
   const pid = child.pid;
   if (pid === undefined) return;
   if (platform === 'win32') {
     // Windows has no process groups: taskkill ends the tree.
+    if (sync) {
+      // An exit listener cannot await a child process, so the kill must finish synchronously.
+      try {
+        spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 2_000 });
+      } catch {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Best effort while the process is exiting.
+        }
+      }
+      return;
+    }
     const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     killer.on('error', () => child.kill('SIGKILL'));
     return;
@@ -88,14 +102,45 @@ function killChildTree(child: ChildProcess, platform: NodeJS.Platform = process.
     process.kill(-pid, 'SIGKILL');
   } catch {
     // The group may already be gone; kill the direct child anyway.
-    child.kill('SIGKILL');
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // Best effort while the process is exiting.
+    }
   }
+}
+
+function untrackExitHook(): void {
+  if (!exitHookRegistered) return;
+  exitHookRegistered = false;
+  process.off('exit', onProcessExit);
+}
+
+function onProcessExit(): void {
+  // process.exit() in an in-process SDK host drops the deadline timer with the host; kill the detached group synchronously.
+  for (const child of activeChildren) killChildTree(child, process.platform, true);
+  activeChildren.clear();
+  exitHookRegistered = false;
+}
+
+function trackChild(child: ChildProcess): void {
+  activeChildren.add(child);
+  if (!exitHookRegistered) {
+    exitHookRegistered = true;
+    process.on('exit', onProcessExit);
+  }
+}
+
+function untrackChild(child: ChildProcess): void {
+  activeChildren.delete(child);
+  if (activeChildren.size === 0) untrackExitHook();
 }
 
 /** Kills the children of running queries; the standalone MCP server calls this on shutdown. */
 export function killActiveCodegraphChildren(platform: NodeJS.Platform = process.platform): void {
   for (const child of activeChildren) killChildTree(child, platform);
   activeChildren.clear();
+  untrackExitHook();
 }
 
 export interface CodegraphRun {
@@ -144,7 +189,7 @@ export function runCodegraphCli(
     const settle = (finish: () => void): void => {
       if (settled) return;
       settled = true;
-      activeChildren.delete(child);
+      untrackChild(child);
       clearTimeout(deadline);
       finish();
     };
@@ -186,7 +231,7 @@ export function runCodegraphCli(
         resolve({ code: code ?? 1, stdout, stderr });
       });
     });
-    activeChildren.add(child);
+    trackChild(child);
     // The deadline is enforced here: SIGKILL cannot be ignored, and the promise settles on time even when a launcher
     // keeps running.
     const deadline = setTimeout(() => {
@@ -328,34 +373,44 @@ function fail(text: string): CodegraphResult {
   return { content: [{ type: 'text', text }], isError: true };
 }
 
-async function codegraphHandler(args: unknown): Promise<CodegraphResult> {
-  const parsed = inputSchema.safeParse(args ?? {});
-  if (!parsed.success) {
-    return fail(`Invalid input: ${parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`);
+function sessionProjectRoot(projectRoot: string): string {
+  const resolved = resolve(projectRoot);
+  if (!statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`workingDirectory '${projectRoot}' does not exist or is not accessible.`);
   }
-  const input = parsed.data;
-  const op = input.op;
-  const target = input.target?.trim() ?? '';
-  if (op !== 'status' && target === '') return fail(`${op} needs a non-empty target.`);
-  if (target.startsWith('-')) return fail('target cannot start with "-".');
-  try {
-    const executable = codegraphExecutable();
-    const cwd = validateWorkingDirectory();
-    const run = await runCodegraphCli(executable, buildArgs(op, target, input, cwd), cwd);
-    if (run.code !== 0) {
-      const stderr = run.stderr.toLowerCase();
-      if (stderr.includes('not initialized') || stderr.includes('no index')) {
-        return fail(INIT_ADVICE);
-      }
-      const diagnostic = run.stderr.trim() || 'no diagnostic output';
-      // The prefix goes inside the frame, so the whole error stays under the output cap.
-      return fail(framed(`codegraph ${op} exited with code ${run.code}.\n${diagnostic}`, op));
+  return getGitTopLevel(resolved) ?? resolved;
+}
+
+function createCodegraphHandler(boundProjectRoot?: string): (args: unknown) => Promise<CodegraphResult> {
+  return async (args: unknown): Promise<CodegraphResult> => {
+    const parsed = inputSchema.safeParse(args ?? {});
+    if (!parsed.success) {
+      return fail(`Invalid input: ${parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`);
     }
-    return { content: [{ type: 'text', text: framed(render(op, target, run.stdout, input.limit), op) }] };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail(INSTALL_ADVICE);
-    return fail(error instanceof Error ? error.message : String(error));
-  }
+    const input = parsed.data;
+    const op = input.op;
+    const target = input.target?.trim() ?? '';
+    if (op !== 'status' && target === '') return fail(`${op} needs a non-empty target.`);
+    if (target.startsWith('-')) return fail('target cannot start with "-".');
+    try {
+      const executable = codegraphExecutable();
+      const cwd = boundProjectRoot === undefined ? validateWorkingDirectory() : sessionProjectRoot(boundProjectRoot);
+      const run = await runCodegraphCli(executable, buildArgs(op, target, input, cwd), cwd);
+      if (run.code !== 0) {
+        const stderr = run.stderr.toLowerCase();
+        if (stderr.includes('not initialized') || stderr.includes('no index')) {
+          return fail(INIT_ADVICE);
+        }
+        const diagnostic = run.stderr.trim() || 'no diagnostic output';
+        // The prefix goes inside the frame, so the whole error stays under the output cap.
+        return fail(framed(`codegraph ${op} exited with code ${run.code}.\n${diagnostic}`, op));
+      }
+      return { content: [{ type: 'text', text: framed(render(op, target, run.stdout, input.limit), op) }] };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail(INSTALL_ADVICE);
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  };
 }
 
 export const codegraphTool = {
@@ -364,5 +419,10 @@ export const codegraphTool = {
     'Project code graph via the local CodeGraph CLI: explore context for a question, search symbols, callers, callees, impact of a symbol, index status. Read-only; needs codegraph init.',
   annotations: { readOnlyHint: true },
   schema: codegraphSchema,
-  handler: codegraphHandler,
+  handler: createCodegraphHandler(),
 };
+
+/** The same tool with its project root bound to an SDK session's working directory. */
+export function bindCodegraphTool(projectRoot: string) {
+  return { ...codegraphTool, handler: createCodegraphHandler(projectRoot) };
+}

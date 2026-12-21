@@ -3,12 +3,15 @@
  * CLI output inside the untrusted frame, the index and binary advice, the output cap and the time limit. The CLI is a
  * fake executable that records its arguments, so no real index is needed.
  */
+import { spawn } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { fileURLToPath } from 'url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools } from '../../mcp/tool-registry.js';
 import { codegraphTool, killActiveCodegraphChildren, runCodegraphCli } from '../codegraph-tools.js';
+import { shortenSessionId } from '../python-repl/paths.js';
 
 let projectRoot = '';
 
@@ -21,6 +24,7 @@ vi.mock('../../lib/worktree-paths.js', async () => {
 });
 
 const POSIX = process.platform !== 'win32';
+const PROJECT_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
 let dir: string;
 let savedBin: string | undefined;
@@ -73,8 +77,9 @@ if (${options.sleepMs ?? 0} > 0) setTimeout(finish, ${options.sleepMs ?? 0}); el
  * A launcher CLI: it spawns a SIGTERM-ignoring descendant and then waits, like a wrapper that does not replace itself
  * with the CLI. Killing only the launcher leaves the descendant behind.
  */
-function launcherCli(label: string): { file: string; descendantPidFile: string } {
+function launcherCli(label: string): { file: string; launcherPidFile: string; descendantPidFile: string } {
   const file = join(dir, `launcher-${label}`);
+  const launcherPidFile = join(dir, `launcher-${label}.launcher.pid`);
   const descendantPidFile = join(dir, `launcher-${label}.descendant.pid`);
   writeFileSync(
     file,
@@ -82,13 +87,14 @@ function launcherCli(label: string): { file: string; descendantPidFile: string }
 const { spawn } = require('child_process');
 const fs = require('fs');
 const descendant = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+fs.writeFileSync(${JSON.stringify(launcherPidFile)}, String(process.pid));
 fs.writeFileSync(${JSON.stringify(descendantPidFile)}, String(descendant.pid));
 process.on('SIGTERM', () => {});
 setInterval(() => {}, 1000);
 `,
   );
   chmodSync(file, 0o755);
-  return { file, descendantPidFile };
+  return { file, launcherPidFile, descendantPidFile };
 }
 
 /** A launcher that exits at once, leaving the CLI it spawned to run on its own. */
@@ -474,6 +480,187 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     const pid = Number(readFileSync(pidFile, 'utf8'));
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
   });
+
+  it('kills a running query when the in-process SDK host calls process.exit()', async () => {
+    if (!POSIX) return;
+    const { file, launcherPidFile, descendantPidFile } = launcherCli('sdk-exit');
+    const script = `
+      import { existsSync } from 'node:fs';
+      import { runCodegraphCli } from './src/tools/codegraph-tools.ts';
+      runCodegraphCli(${JSON.stringify(file)}, [], ${JSON.stringify(dir)}).catch(() => {});
+      const started = Date.now();
+      const timer = setInterval(() => {
+        if (existsSync(${JSON.stringify(descendantPidFile)})) {
+          clearInterval(timer);
+          process.exit(0);
+        }
+        if (Date.now() - started > 10000) process.exit(2);
+      }, 20);
+    `;
+    const host = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', script], {
+      cwd: PROJECT_ROOT,
+      stdio: 'ignore',
+    });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      host.on('error', reject);
+      host.on('exit', (code) => resolve(code));
+    });
+    expect(exitCode).toBe(0);
+    const launcherPid = Number(readFileSync(launcherPidFile, 'utf8'));
+    const descendantPid = Number(readFileSync(descendantPidFile, 'utf8'));
+    try {
+      await vi.waitFor(() => expect(() => process.kill(descendantPid, 0)).toThrow(), { timeout: 3000 });
+    } finally {
+      for (const pid of [launcherPid, descendantPid]) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Already gone when cleanup works.
+        }
+      }
+    }
+  });
+
+  it('kills an active query before stalled Python cleanup when the standalone MCP server shuts down', async () => {
+    if (!POSIX) return;
+    const runtimeRoot = join(dir, 'runtime');
+    mkdirSync(runtimeRoot, { mode: 0o700 });
+    chmodSync(runtimeRoot, 0o700);
+    const { file, launcherPidFile, descendantPidFile } = launcherCli('standalone-shutdown');
+    const sessionId = 'codegraph-shutdown-session';
+    const bridgeMetaPath = join(runtimeRoot, 'omc', shortenSessionId(sessionId), 'bridge_meta.json');
+
+    const child = spawn(
+      process.execPath,
+      ['--import', 'tsx', join(PROJECT_ROOT, 'src/mcp/standalone-server.ts')],
+      {
+        cwd: PROJECT_ROOT,
+        env: {
+          ...process.env,
+          OMC_ENABLE_TOOLS: 'codegraph',
+          OMC_DISABLE_TOOLS: '',
+          OMC_TASK_LIST: '',
+          OMC_CODEGRAPH_BIN: file,
+          XDG_RUNTIME_DIR: runtimeRoot,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    let serverExitCode: number | null | undefined;
+    child.on('exit', (code) => {
+      serverExitCode = code;
+    });
+    const pending = new Map<number, (message: unknown) => void>();
+    let buffer = '';
+    child.stdout?.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString();
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf('\n');
+        if (!line) continue;
+        let message: { id?: number };
+        try {
+          message = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (typeof message.id === 'number') {
+          const resolve = pending.get(message.id);
+          pending.delete(message.id);
+          resolve?.(message);
+        }
+      }
+    });
+    const request = (id: number, method: string, params: unknown) =>
+      new Promise<any>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`timed out waiting for ${method}; stderr: ${stderr}`));
+        }, 20_000);
+        pending.set(id, (message) => {
+          clearTimeout(timer);
+          resolve(message);
+        });
+        child.stdin?.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+    let bridgePid: number | undefined;
+    let launcherPid: number | undefined;
+    let descendantPid: number | undefined;
+    try {
+      const initialized = await request(1, 'initialize', {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'codegraph-shutdown-test', version: '1.0.0' },
+      });
+      expect(initialized.error).toBeUndefined();
+      child.stdin?.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+      const python = await request(2, 'tools/call', {
+        name: 'python_repl',
+        arguments: { action: 'execute', researchSessionID: sessionId, code: 'print(1)' },
+      });
+      expect(python.error).toBeUndefined();
+      expect(python.result?.isError).not.toBe(true);
+      await vi.waitFor(() => expect(existsSync(bridgeMetaPath)).toBe(true), { timeout: 5000 });
+      bridgePid = (JSON.parse(readFileSync(bridgeMetaPath, 'utf8')) as { pid: number }).pid;
+      process.kill(bridgePid, 'SIGSTOP');
+
+      child.stdin?.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'codegraph', arguments: { op: 'explore', target: 'shutdown' } },
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(existsSync(descendantPidFile)).toBe(true), { timeout: 5000 });
+      launcherPid = Number(readFileSync(launcherPidFile, 'utf8'));
+      descendantPid = Number(readFileSync(descendantPidFile, 'utf8'));
+
+      // Closing stdin triggers the real shutdown callback; the stopped bridge keeps Python cleanup pending.
+      child.stdin?.end();
+
+      // The CodeGraph tree dies immediately, before the 5 s force-exit fallback.
+      await vi.waitFor(
+        () => {
+          expect(() => process.kill(descendantPid!, 0)).toThrow();
+          expect(() => process.kill(launcherPid!, 0)).toThrow();
+        },
+        { timeout: 3000 },
+      );
+
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        if (serverExitCode !== undefined) {
+          resolve(serverExitCode);
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error(`server did not exit; stderr: ${stderr}`)), 15_000);
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      expect(exitCode).toBe(1);
+      expect(() => process.kill(descendantPid!, 0)).toThrow();
+    } finally {
+      child.kill('SIGKILL');
+      for (const pid of [bridgePid, launcherPid, descendantPid]) {
+        if (pid === undefined) continue;
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+  }, 40_000);
 
   it('kills a running query on MCP shutdown, so no CLI is orphaned', async () => {
     if (!POSIX) return;

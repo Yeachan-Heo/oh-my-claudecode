@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -135,5 +135,36 @@ describe('createOmcSession workingDirectory', () => {
     expectExecutorModel(session, 'sonnet');
     expectLocation(session, projectB);
     expect(session.queryOptions.options.systemPrompt).not.toContain(contextPrefix);
+  });
+
+  it.skipIf(process.platform === 'win32')('runs CodeGraph against the session project instead of the host cwd', async () => {
+    const logFile = join(workspace, 'codegraph-calls.jsonl');
+    const fakeCli = join(workspace, 'codegraph-fake');
+    writeFileSync(
+      fakeCli,
+      `#!/usr/bin/env node\nconst fs = require('fs');\nfs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2) }) + '\\n');\nprocess.stdout.write(JSON.stringify({ initialized: true, projectPath: process.cwd(), fileCount: 0, nodeCount: 0, edgeCount: 0 }));\n`,
+    );
+    chmodSync(fakeCli, 0o755);
+    vi.stubEnv('OMC_ENABLE_TOOLS', 'codegraph');
+    vi.stubEnv('OMC_CODEGRAPH_BIN', fakeCli);
+    vi.resetModules();
+
+    const fresh = await import('../index.js');
+    const sessionB = fresh.createOmcSession({ workingDirectory: projectB });
+    const sessionA = fresh.createOmcSession();
+    type SessionServer = {
+      instance: { _registeredTools: Record<string, { handler: (args: unknown) => Promise<{ isError?: boolean }> }> };
+    };
+    const callCodegraph = (session: { queryOptions: { options: { mcpServers: Record<string, unknown> } } }) => {
+      const server = session.queryOptions.options.mcpServers['t'] as unknown as SessionServer;
+      return server.instance._registeredTools.codegraph.handler({ op: 'status' });
+    };
+
+    expect((await callCodegraph(sessionB)).isError).toBeFalsy();
+    expect((await callCodegraph(sessionA)).isError).toBeFalsy();
+
+    const calls = readFileSync(logFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(calls[0]).toEqual({ cwd: projectB, argv: ['status', projectB, '--json'] });
+    expect(calls[1]).toEqual({ cwd: projectA, argv: ['status', projectA, '--json'] });
   });
 });

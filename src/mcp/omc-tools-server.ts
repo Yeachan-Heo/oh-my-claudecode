@@ -6,9 +6,11 @@
  * Node.js Agent SDK integrations. This is not a VS Code extension host or CI runner by itself.
  */
 
+import { resolve } from "node:path";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { getInteropTools } from "../interop/mcp-bridge.js";
 import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
+import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -38,16 +40,36 @@ const allTools: ToolDef[] = [
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
-// Convert to SDK tool format
+// Convert to SDK tool format, binding tools without a directory argument to the session's project root.
 // The SDK's tool() expects a ZodRawShape directly (not wrapped in z.object())
-const sdkTools = enabledTools.map(t =>
-  tool(
-    t.name,
-    t.description,
-    t.schema as Parameters<typeof tool>[2],
-    async (args: unknown) => await t.handler(args)
-  )
-);
+function buildSdkTools(workingDirectory: string) {
+  return enabledTools.map(t => {
+    const def: ToolDef = t.name === codegraphTool.name ? (bindCodegraphTool(workingDirectory) as ToolDef) : t;
+    return tool(
+      def.name,
+      def.description,
+      def.schema as Parameters<typeof tool>[2],
+      async (args: unknown) => await def.handler(args)
+    );
+  });
+}
+
+/** One in-process server per target project, so a session in another project does not query the host cwd. */
+const serversByWorkingDirectory = new Map<string, ReturnType<typeof createSdkMcpServer>>();
+
+export function getOmcToolsServerForWorkingDirectory(workingDirectory: string) {
+  const key = resolve(workingDirectory);
+  let server = serversByWorkingDirectory.get(key);
+  if (!server) {
+    server = createSdkMcpServer({
+      name: "t",
+      version: "1.0.0",
+      tools: buildSdkTools(key)
+    });
+    serversByWorkingDirectory.set(key, server);
+  }
+  return server;
+}
 
 /**
  * In-process MCP server exposing all OMC custom tools
@@ -55,13 +77,9 @@ const sdkTools = enabledTools.map(t =>
  * Tools will be available as mcp__t__<tool_name>.
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
-export const omcToolsServer = createSdkMcpServer({
-  name: "t",
-  version: "1.0.0",
-  tools: sdkTools
-});
+export const omcToolsServer = getOmcToolsServerForWorkingDirectory(process.cwd());
 
-/** Async callers share the same eagerly constructed ESM singleton. */
+/** Async callers share the same eagerly constructed ESM singleton for the host working directory. */
 export async function getOmcToolsServer() {
   return omcToolsServer;
 }
