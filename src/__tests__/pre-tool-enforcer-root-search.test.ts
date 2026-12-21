@@ -281,6 +281,10 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('printf needle | rg needle 0>>out.txt', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('printf needle | rg needle >/dev/null', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('rg needle 0>/dev/null < input.txt', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg needle < /dev/stdin', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg needle < /proc/self/fd/0', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf needle | rg needle < /dev/stdin', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('exec < input.txt; rg needle < /proc/self/fd/0', { cwd: homeDir }))).toBe('allow');
   });
 
   it('resolves symlink components before applying .. in path operands', () => {
@@ -587,6 +591,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('{ cd "$HOME/projekty"; } < input.txt; find . -name needle', { cwd: homeDir }))).toBe('allow');
   });
 
+  it('analyzes brace group redirection expansions in the entry scope', () => {
+    expect(verdictOf(bash('{ cd "$HOME/projekty"; } <<< "$(find . -name needle)"', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('{ cd "$HOME/projekty"; } <<EOF\n$(find . -name needle)\nEOF', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('{ cd "$HOME"; } <<< "$(find . -name needle)"', { cwd: projectDir }))).toBe('allow');
+  });
+
   it('keeps conditionally entered brace groups conditional throughout', () => {
     expect(verdictOf(bash('false && { :; cd "$HOME/projekty"; }; find . -name needle', { cwd: homeDir }))).toBe('deny');
   });
@@ -738,6 +748,8 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`find ${homeDir} -exec printf '%s' -maxdepth 1 {} +`))).toBe('deny');
     expect(verdictOf(bash(`find ${homeDir} -exec printf '%s' -maxdepth 1 {} \\;`))).toBe('deny');
     expect(verdictOf(bash(`find ${projectDir} -exec printf '%s' -maxdepth 1 {} +`))).toBe('allow');
+    expect(verdictOf(bash(`find "$HOME" -exec printf x + -maxdepth 1 {} +`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`find src -exec printf x + -maxdepth 1 {} +`, { cwd: projectDir }))).toBe('allow');
   });
 
   it('reads recursive tree roots and ANSI-C quoted literal paths', () => {

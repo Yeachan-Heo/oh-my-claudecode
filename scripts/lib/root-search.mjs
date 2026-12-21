@@ -381,10 +381,18 @@ function partsTarget(parts, src, ctx, heredocs, inheritedStdin = false) {
   return null;
 }
 
+function isSelfStdinPath(path) {
+  const normalized = resolve(path);
+  return (
+    normalized === '/dev/stdin' || normalized === '/dev/fd/0' ||
+    normalized === '/proc/self/fd/0' || normalized === '/proc/thread-self/fd/0'
+  );
+}
+
 // Whether the command's effective stdin redirection supplies input to search. A here-string or here-document does; a file
 // redirection does unless its target is a non-regular file (such as /dev/null), where rg/ag/ack fall back to searching the
 // working directory.
-function stdinRedirection(tokens, src, ctx) {
+function stdinRedirection(tokens, src, ctx, shellStdin = false) {
   let seen = false;
   let supplied = false;
   for (let i = 0; i < tokens.length; i += 1) {
@@ -420,6 +428,10 @@ function stdinRedirection(tokens, src, ctx) {
     const path = target ? bashOperand(target, ctx) : null;
     if (typeof path !== 'string') {
       supplied = false;
+      continue;
+    }
+    if (isSelfStdinPath(path)) {
+      supplied = shellStdin;
       continue;
     }
     let stat;
@@ -602,7 +614,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           }
         }
       }
-      const redirected = stdinRedirection(tokensInCommand, src, scope);
+      const redirected = stdinRedirection(tokensInCommand, src, scope, shellStdin);
       const stdinInput = redirected === null ? shellStdin : redirected;
       const hit = commandTarget(words, src, scope, stdinInput);
       if (hit) return hit;
@@ -717,9 +729,9 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     const end = skipRedirections(closeIndex + 1);
     return tokens.slice(closeIndex + 1, end);
   };
-  const groupRedirValue = (redirTokens) => {
+  const groupRedirValue = (redirTokens, shellStdin = false) => {
     if (redirTokens.length === 0) return null;
-    const results = scopes.map((scope) => stdinRedirection(redirTokens, src, scope)).filter((value) => value !== null);
+    const results = scopes.map((scope) => stdinRedirection(redirTokens, src, scope, shellStdin)).filter((value) => value !== null);
     return results.length === 0 ? null : results.every(Boolean);
   };
   const openGroup = (redir, background = false) => {
@@ -770,8 +782,10 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const hit = flush(false);
         if (hit) return hit;
         const closeIndex = findGroupClose(ti, 'paren');
-        const redir = groupRedirValue(trailingGroupRedir(closeIndex));
-        openGroup(redir, backgroundContinuation(closeIndex));
+        const backgroundAfter = backgroundContinuation(closeIndex);
+        const groupStdin = piped ? true : backgroundAfter ? false : currentShellStdin();
+        const redir = groupRedirValue(trailingGroupRedir(closeIndex), groupStdin);
+        openGroup(redir, backgroundAfter);
         listStdin = captureStdinState();
         scopeStack.push({ scopes, blockDepth, listScopes, execStdin });
         listScopes = scopes;
@@ -863,9 +877,29 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const stage = pipelineStage || piped;
         const closeIndex = findGroupClose(ti, 'brace');
         const redirTokens = trailingGroupRedir(closeIndex);
-        const redir = groupRedirValue(redirTokens);
-        const redirStatuses = redirTokens.length > 0 ? scopes.map((scope) => redirectionFailure(redirTokens, src, scope)) : [];
         const asyncGroup = backgroundContinuation(closeIndex);
+        const groupStdin = piped ? true : asyncGroup ? false : currentShellStdin();
+        const redir = groupRedirValue(redirTokens, groupStdin);
+        const redirStatuses = redirTokens.length > 0 ? scopes.map((scope) => redirectionFailure(redirTokens, src, scope)) : [];
+        for (const scope of scopes) {
+          for (const redirToken of redirTokens) {
+            if (redirToken.type === 'word') {
+              const hit = partsTarget(redirToken.parts, src, scope, heredocs, groupStdin);
+              if (hit) return hit;
+            } else if (redirToken.type === 'redir') {
+              if (redirToken.target) {
+                const hit = partsTarget(redirToken.target.parts, src, scope, heredocs, groupStdin);
+                if (hit) return hit;
+              }
+              for (const doc of heredocs) {
+                if (doc.redirStart === redirToken.start && doc.parts) {
+                  const hit = partsTarget(doc.parts, src, scope, heredocs, groupStdin);
+                  if (hit) return hit;
+                }
+              }
+            }
+          }
+        }
         openGroup(redir, asyncGroup);
         listStdin = captureStdinState();
         braceStack.push({
@@ -883,7 +917,8 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
       } else if (raw === '}' && atStart && braceStack.length > 0) {
         const frame = braceStack.pop();
         const groupEntry = groupPipes.pop();
-        const next = skipNewlines(skipRedirections(ti + 1));
+        const redirEnd = skipRedirections(ti + 1);
+        const next = skipNewlines(redirEnd);
         const trailingPipe = tokens[next]?.type === 'op' && (tokens[next].value === '|' || tokens[next].value === '|&');
         listScopes = frame.listScopes;
         if (frame.stage || trailingPipe || frame.asyncGroup) {
@@ -914,6 +949,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           scopes = nextScopes;
         }
         commandTokens.push(token);
+        ti = redirEnd - 1;
       } else {
         commandTokens.push(token);
       }
@@ -1303,7 +1339,15 @@ function isShallow(name, args) {
     const text = options[i].text;
     if (name === 'find' && findExecOption(text)) {
       let j = i + 1;
-      while (j < options.length && options[j].text !== ';' && options[j].text !== '+') j += 1;
+      while (j < options.length) {
+        const end = options[j].text;
+        if (end === ';') break;
+        if (
+          end === '+' && (text === '-exec' || text === '-execdir') &&
+          j > i + 1 && options[j - 1].text === '{}'
+        ) break;
+        j += 1;
+      }
       i = j;
       continue;
     }
