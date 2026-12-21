@@ -60,22 +60,24 @@ export function runLimited(jobs, { max, providerMax }) {
 // One provider CLI call with the read-only argv. Resolves with the outcome; never rejects.
 export function dispatch({ provider, prompt, cwd, env }) {
   return new Promise((resolve) => {
-    const pipe = shouldPipePromptViaStdin(provider, prompt);
+    // On Windows the prompt always goes over stdin, so the command line given to cmd.exe holds no prompt text.
+    const windows = process.platform === 'win32';
+    const pipe = windows || shouldPipePromptViaStdin(provider, prompt);
     const args = buildProviderArgs(provider, prompt, { pipePromptViaStdin: pipe, readOnly: true });
     const started = Date.now();
     let stdout = '';
     let stderr = '';
     let child;
     try {
-      // On Windows the npm shims (codex.cmd, gemini.cmd, claude.cmd) start only through cmd.exe. Every seat prompt is
-      // multi-line, so shouldPipePromptViaStdin sends it over stdin and no prompt text reaches the shell.
-      child = spawn(PROVIDER_BINARIES[provider], args, {
-        cwd,
-        env: buildProviderEnv(provider, env),
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        shell: process.platform === 'win32',
-      });
+      const options = { cwd, env: buildProviderEnv(provider, env), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true };
+      // The npm shims (codex.cmd, gemini.cmd, claude.cmd) start only through cmd.exe, so on Windows it gets a command
+      // line built from the binary name and the fixed read-only flags.
+      child = windows
+        ? spawn(process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', [PROVIDER_BINARIES[provider], ...args].join(' ')], {
+          ...options,
+          windowsVerbatimArguments: true,
+        })
+        : spawn(PROVIDER_BINARIES[provider], args, { ...options });
     } catch (error) {
       resolve({ ok: false, stdout, stderr: String(error.message), ms: 0 });
       return;
