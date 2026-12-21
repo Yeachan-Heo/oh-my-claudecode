@@ -1,9 +1,10 @@
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
+import { lockPathFor, withFileLockSync } from '../../../lib/file-lock.js';
 import { SandboxError } from '../spi.js';
 
 function git(cwd: string, args: string[]): string {
@@ -27,6 +28,10 @@ function codeOf(fn: () => unknown): string | undefined {
     return error instanceof SandboxError ? error.code : 'not-a-sandbox-error';
   }
   return undefined;
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 /** Runs `fn` with a fixed commit clock, so the same tree and parent give the same shadow commit. */
@@ -181,6 +186,50 @@ describe('local_worktree sandbox provider', () => {
     } finally {
       git(repo, ['worktree', 'remove', '--force', linked]);
       rmSync(linkedParent, { recursive: true, force: true });
+    }
+  });
+
+  it('creates the checkpoint ref while it holds the registry lock', async () => {
+    const registryPath = registryPathFor(repo);
+    const marker = join(repo, '..', `snapshot-started-${process.pid}`);
+    const moduleUrl = new URL('../local-worktree.ts', import.meta.url).href;
+    const script = `
+      import { writeFileSync } from 'node:fs';
+      import { createLocalWorktreeProvider, LOCAL_WORKTREE_HANDLE } from ${JSON.stringify(moduleUrl)};
+      writeFileSync(${JSON.stringify(marker)}, 'ready');
+      createLocalWorktreeProvider(${JSON.stringify(repo)}).snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    `;
+    let child: ReturnType<typeof spawn> | undefined;
+    let refDuringLock = '';
+    try {
+      // Hold the registry lock, then start a snapshot in another process. The child writes the marker before it takes a
+      // snapshot; if the checkpoint were created outside the lock, its ref would appear while this lock is still held.
+      withFileLockSync(lockPathFor(registryPath), () => {
+        child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+          cwd: process.cwd(),
+          env: process.env,
+          stdio: 'ignore',
+        });
+        const markerDeadline = Date.now() + 5000;
+        while (Date.now() < markerDeadline && !existsSync(marker)) sleepSync(25);
+        expect(existsSync(marker), 'the child reached the snapshot call').toBe(true);
+
+        const refDeadline = Date.now() + 500;
+        while (Date.now() < refDeadline && refDuringLock === '') {
+          refDuringLock = git(repo, ['for-each-ref', 'refs/omc/checkpoints/']);
+          if (refDuringLock === '') sleepSync(25);
+        }
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        child!.once('error', reject);
+        child!.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`snapshot child exited ${code}`))));
+      });
+      expect(refDuringLock).toBe('');
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).not.toBe('');
+    } finally {
+      if (child && child.exitCode === null) child.kill('SIGKILL');
+      rmSync(marker, { force: true });
     }
   });
 

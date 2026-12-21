@@ -128,17 +128,19 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
     snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor {
       assertSnapshotRequest(handle, request.target_tier, 'filesystem_only');
-      const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths });
-      const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
-      const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
-      const descriptor: SandboxSnapshotDescriptor = {
-        snapshot_id: shortId,
-        parent_sandbox_id: handle.sandbox_id,
-        fidelity_tier: 'filesystem_only',
-        rootfs_digest: tree,
-        byte_size: treeByteSize(root, tree),
-      };
-      update((registry) => {
+      // The checkpoint ref is created under the registry lock. A release of the previous holder of the same commit
+      // (same HEAD, tree and commit second) cannot delete the ref between its creation and this holder's registration.
+      return update((registry) => {
+        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths });
+        const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
+        const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
+        const descriptor: SandboxSnapshotDescriptor = {
+          snapshot_id: shortId,
+          parent_sandbox_id: handle.sandbox_id,
+          fidelity_tier: 'filesystem_only',
+          rootfs_digest: tree,
+          byte_size: treeByteSize(root, tree),
+        };
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
         if (existing) {
@@ -152,8 +154,8 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           };
         }
         save(registry);
+        return descriptor;
       });
-      return descriptor;
     },
 
     fork(snapshotId: string): SandboxBranchHandle {
