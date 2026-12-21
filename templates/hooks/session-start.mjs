@@ -776,6 +776,28 @@ function isTruthyProviderFlag(value) {
   return normalized === '1' || normalized === 'true';
 }
 
+// Mirrors isTransparentLoopbackProxyUrl in scripts/lib/provider-env-helpers.mjs: change them together.
+function isTransparentLoopbackProxyUrl(baseUrl, env = process.env) {
+  if (env.OMC_PROXY_TRANSPARENT !== '1') return false;
+  const raw = env.OMC_ALLOW_LOOPBACK_PROXY_PORT || '';
+  if (!/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  if (!(port >= 1 && port <= 65535)) return false;
+  let parsed;
+  try {
+    parsed = new URL(String(baseUrl));
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:') return false;
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname !== '127.0.0.1' && hostname !== 'localhost') return false;
+  if (parsed.port !== String(port)) return false;
+  if (parsed.username || parsed.password) return false;
+  const pathLower = parsed.pathname.toLowerCase();
+  return !['/metadata', '/meta-data', '/latest/meta-data', '/computeMetadata'].some((dangerous) => pathLower.startsWith(dangerous));
+}
+
 // The first non-blank of CLAUDE_MODEL and ANTHROPIC_MODEL, trimmed ('' when neither is set).
 function getSessionModelId() {
   return [process.env.CLAUDE_MODEL, process.env.ANTHROPIC_MODEL].map((v) => (v || '').trim()).find(Boolean) || '';
@@ -844,7 +866,7 @@ async function shouldEmitModelRoutingOverride(directory) {
   if (modelId && !modelId.toLowerCase().includes('claude')) return true;
 
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) return true;
+  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
 
   return false;
 }

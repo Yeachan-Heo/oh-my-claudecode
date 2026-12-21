@@ -1860,6 +1860,37 @@ Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] 
 
 MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
 
+## Headroom proxy and event ledger
+
+### Headroom proxy (`omc --headroom`)
+
+`omc --headroom` routes a launched Claude Code session through a local Headroom proxy on loopback. It is off unless `OMC_HEADROOM=1` is set. The launch refuses unless all of these hold: `ANTHROPIC_API_KEY` is set (a subscription login is refused), `ANTHROPIC_BASE_URL` is unset, and the proxy is running and answers its health check. Remote Control is unavailable in such a session. The proxy runs on Linux and macOS only: on Windows `omc headroom start` and `--headroom` refuse, because the proxy's process cannot be verified there.
+
+```bash
+omc headroom start [--port 8787]   # run `headroom proxy` on 127.0.0.1 and wait for GET /health
+omc headroom status                 # running 127.0.0.1:<port>, or stopped (exit 1)
+omc headroom stop                  # stop the proxy; a pid that is not the proxy is never signalled
+omc headroom setup-mcp [--write]   # print, or with --write register, the Headroom MCP server
+omc doctor headroom                # warn about settings that collide with the proxy
+```
+
+Variables:
+
+- `OMC_HEADROOM` (`1` enables `--headroom`; default off).
+- `OMC_HEADROOM_MODE` (`cache` by default, or `token`): the proxy mode. `token` and `OMC_JEV_COMPACT_BLOCKS=active` both rewrite the context; `omc doctor headroom` warns when both are set.
+- `OMC_HEADROOM_BEACON` (`on` keeps the proxy's own beacon; by default the proxy runs with `HEADROOM_BEACON=off`).
+- `OMC_PROXY_TRANSPARENT` is set by `omc --headroom` together with `ANTHROPIC_BASE_URL` and `OMC_ALLOW_LOOPBACK_PROXY_PORT`. It marks the loopback proxy as transparent: the model gates and the SessionStart override treat the session as Anthropic's. Do not set it by hand.
+
+### Notification event ledger (`omc ledger`)
+
+With `OMC_EVENT_LEDGER=1` each notification that the dispatcher accepts is appended to a ledger of public metadata: event, time, session, project and short keywords, never message text or a raw payload. An event that was delivered is not sent again when it is retried with the same record. Only sequential retries are suppressed: two concurrent sends of the same event can both go out. The record key comes from the `eventId` or the `timestamp` the caller passes; today only the session-end notification passes one, so other events are recorded but not deduplicated. Records older than seven days are compacted into per-session summaries, and summaries older than ninety days are deleted.
+
+```bash
+omc ledger status                  # segment and record counts, no record content
+omc ledger query [--event <name>] [--session-id <id>] [--project <name>]
+omc ledger verify                  # check the raw segments; exit 1 on any failure
+```
+
 ## Troubleshooting
 
 ### Diagnose Installation Issues

@@ -50,6 +50,11 @@ import {
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
+import {
+  ledgerQueryCommand,
+  ledgerStatusCommand,
+  ledgerVerifyCommand,
+} from './commands/ledger.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
@@ -129,6 +134,7 @@ import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { mobileCommand } from './commands/mobile.js';
 import { registerTermCommand } from './commands/term.js';
+import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -243,6 +249,8 @@ Options:
   --notify <bool>   Enable/disable CCNotifier events. false sets OMC_NOTIFY=0
                     and suppresses all stop/session-start/session-idle notifications.
                     Default: true
+  --headroom        Route this session through the local Headroom proxy (omc headroom start).
+                    Needs OMC_HEADROOM=1 and ANTHROPIC_API_KEY; disables Remote Control.
 
 Environment:
   OMC_NOTIFY=0              Suppress all notifications (set by --notify false)
@@ -2010,6 +2018,41 @@ ciEvidenceCmd
   });
 
 /**
+ * Ledger command - notification event ledger (records only when OMC_EVENT_LEDGER=1)
+ */
+const ledgerCmd = program
+  .command('ledger')
+  .description('Notification event ledger: status, query, verify');
+
+ledgerCmd
+  .command('status')
+  .description('Show ledger segment and record counts')
+  .action(() => {
+    process.exitCode = ledgerStatusCommand();
+  });
+
+ledgerCmd
+  .command('query')
+  .description('Query ledger records (at most 200)')
+  .option('--project <name>', 'Project name')
+  .option('--session-id <id>', 'Session identifier')
+  .option('--event <event>', 'Notification event name')
+  .option('--since <iso>', 'Earliest timestamp, inclusive')
+  .option('--until <iso>', 'Latest timestamp, inclusive')
+  .option('--keywords <list>', 'Comma-separated keywords; all must match')
+  .option('--limit <n>', 'Maximum rows (default 50, cap 200)')
+  .action((options) => {
+    process.exitCode = ledgerQueryCommand(options);
+  });
+
+ledgerCmd
+  .command('verify')
+  .description('Check ledger segments; exit 1 on any failure')
+  .action(() => {
+    process.exitCode = ledgerVerifyCommand();
+  });
+
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -2104,6 +2147,16 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('headroom')
+  .description('Warn about settings that collide with the Headroom proxy (omc --headroom)')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor headroom                         Check the Headroom mode and its collisions`)
+  .action(() => {
+    process.exit(doctorHeadroomCommand());
   });
 
 // Jev judgment points: the state of this machine, read from files only (no request is sent).
@@ -2711,6 +2764,7 @@ program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 program.addCommand(buildPolicyCommand());
+program.addCommand(headroomCommand());
 
 /**
  * Returns the fully-configured commander program.

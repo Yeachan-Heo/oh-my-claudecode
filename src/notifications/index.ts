@@ -131,6 +131,7 @@ import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { appendRecord, compactLedger, isLedgerRecorded, prepareLedgerRecord } from "./ledger.js";
 
 /**
  * High-level notification function.
@@ -160,6 +161,25 @@ export async function notify(
     // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off).
     if (isOffRecordEgress({ sessionId: data.sessionId })) {
       return null;
+    }
+
+    // Event ledger (OMC_EVENT_LEDGER=1). Invalid input throws before anything is sent. An event whose
+    // record is already in the day segment was delivered earlier and is not sent again. The record is
+    // written after the dispatcher accepts the notification, so a failed attempt is retried. The check
+    // and the append are not one atomic step: suppression covers sequential retries only, and two
+    // concurrent calls with the same key can both send. Dedupe keys come from the caller's eventId or
+    // timestamp; an event without either gets a fresh key per call and is never suppressed.
+    const ledgerRecord = process.env.OMC_EVENT_LEDGER === '1' ? prepareLedgerRecord(event, data) : null;
+    if (ledgerRecord !== null) {
+      try {
+        compactLedger(); // at most once an hour; best-effort
+      } catch {
+        // compaction failure must not block the notification
+      }
+      if (isLedgerRecorded(ledgerRecord)) {
+        // Delivered earlier: report success without sending again, so a retry is not taken for a failure.
+        return { event, results: [], anySuccess: true };
+      }
     }
 
     const config = getNotificationConfig(data.profileName);
@@ -310,6 +330,11 @@ export async function notify(
     const result = data.platforms === undefined
       ? await dispatchNotifications(config, event, payload, platformMessages)
       : await dispatchNotifications(config, event, payload, platformMessages, data.platforms);
+
+    if (ledgerRecord !== null && result.anySuccess) {
+      // The notification is delivered; a record that cannot be written does not undo that.
+      await appendRecord(ledgerRecord).catch(() => undefined);
+    }
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
     // a pane: a chat reply to it would otherwise be typed into that shell.

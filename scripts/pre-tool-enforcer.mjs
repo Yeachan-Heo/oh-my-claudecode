@@ -37,7 +37,7 @@ import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
 import { agentLimit, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
-import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, jevLogContextOf, resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -143,7 +143,7 @@ function isNonClaudeProviderEnv(forNamedGate = false) {
     if (modelId && !modelId.toLowerCase().includes('claude')) return true;
   }
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl)) return true;
+  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
   return isConfigForceInheritProxyEnv();
 }
 // The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and

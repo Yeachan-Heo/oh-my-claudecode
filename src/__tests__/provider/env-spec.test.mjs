@@ -81,8 +81,14 @@ describe.skipIf(process.platform === 'win32')('provider environment specificatio
   });
 
   it('deny-list equals the key set plus credentials, markers and the fable model variable', () => {
-    const expected = [...EXPECTED_KEYS, 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OMC_PROVIDER', 'OMC_PROVIDER_SETTINGS_FILE', 'ANTHROPIC_DEFAULT_FABLE_MODEL'];
+    const expected = [...EXPECTED_KEYS, 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OMC_PROVIDER', 'OMC_PROVIDER_SETTINGS_FILE', 'ANTHROPIC_DEFAULT_FABLE_MODEL', 'OMC_PROXY_TRANSPARENT'];
     expect([...env.DENY_ENV].sort()).toEqual([...new Set(expected)].sort());
+  });
+
+  it('an inherited OMC_PROXY_TRANSPARENT is stripped from a child env and never reaches the executor env', () => {
+    const inherited = { PATH: '/bin', OMC_PROXY_TRANSPARENT: '1' };
+    expect(env.stripProviderEnv(inherited)).toEqual({ PATH: '/bin' });
+    expect(env.executorEnv(inherited)).toEqual({ PATH: '/bin' });
   });
 
   it('both Anthropic user credentials are in the deny-list', () => {

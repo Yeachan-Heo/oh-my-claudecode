@@ -242,6 +242,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EVENT_LEDGER",
+      "class": "public"
+    },
+    {
       "name": "OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL",
       "class": "internal"
     },
@@ -362,6 +366,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_HEADROOM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HEADROOM_BEACON",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HEADROOM_MODE",
+      "class": "public"
+    },
+    {
       "name": "OMC_HINDSIGHT_API_KEY",
       "class": "public"
     },
@@ -435,6 +451,10 @@
     },
     {
       "name": "OMC_JEV_CHECKPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_COMPACT_BLOCKS",
       "class": "public"
     },
     {
@@ -759,6 +779,10 @@
     },
     {
       "name": "OMC_PROVIDER_PROXY_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROXY_TRANSPARENT",
       "class": "public"
     },
     {

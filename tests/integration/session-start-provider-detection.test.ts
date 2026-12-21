@@ -143,5 +143,19 @@ describe("SessionStart hooks: provider detection from the session model", () => 
     it("the Vertex flag with ' true ' (padded) announces the override (issue #5131)", () => {
       expect(context(entrypoint, { CLAUDE_CODE_USE_VERTEX: " true ", ANTHROPIC_MODEL: "claude-sonnet-4-6" })).toContain("[MODEL ROUTING OVERRIDE");
     }, 20000);
+
+    const LOOPBACK = { ANTHROPIC_BASE_URL: "http://127.0.0.1:18787", ANTHROPIC_MODEL: "claude-sonnet-4-6" };
+
+    it("the loopback proxy of omc --headroom (OMC_PROXY_TRANSPARENT=1, its port) is not a foreign provider", () => {
+      expect(context(entrypoint, { ...LOOPBACK, OMC_PROXY_TRANSPARENT: "1", OMC_ALLOW_LOOPBACK_PROXY_PORT: "18787" })).not.toContain("[MODEL ROUTING OVERRIDE");
+    }, 20000);
+
+    it("the same loopback URL without the transparent marker still announces the override", () => {
+      expect(context(entrypoint, { ...LOOPBACK, OMC_ALLOW_LOOPBACK_PROXY_PORT: "18787" })).toContain("[MODEL ROUTING OVERRIDE");
+    }, 20000);
+
+    it("the transparent marker does not exempt a loopback URL on another port", () => {
+      expect(context(entrypoint, { ...LOOPBACK, OMC_PROXY_TRANSPARENT: "1", OMC_ALLOW_LOOPBACK_PROXY_PORT: "19999" })).toContain("[MODEL ROUTING OVERRIDE");
+    }, 20000);
   });
 });

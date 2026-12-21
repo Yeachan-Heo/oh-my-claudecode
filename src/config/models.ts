@@ -1,4 +1,4 @@
-import { validateAnthropicBaseUrl } from '../utils/ssrf-guard.js';
+import { isAllowedLoopbackProxyUrl, validateAnthropicBaseUrl } from '../utils/ssrf-guard.js';
 
 /**
  * Loopback proxy port that ANTHROPIC_BASE_URL may point to, from
@@ -26,6 +26,15 @@ function isAccountPoolGateway(baseUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * True for the loopback proxy that `omc --headroom` sets up (OMC_PROXY_TRANSPARENT=1). The address
+ * must pass the loopback-port rule of validateAnthropicBaseUrl, so only that proxy is exempt from
+ * the foreign-provider check; any other address keeps its meaning.
+ */
+function isTransparentLoopbackProxy(baseUrl: string): boolean {
+  return process.env.OMC_PROXY_TRANSPARENT === '1' && isAllowedLoopbackProxyUrl(baseUrl, loopbackProxyPort());
 }
 
 export type ModelTier = 'LOW' | 'MEDIUM' | 'HIGH';
@@ -456,7 +465,7 @@ export function isNonClaudeProvider(): boolean {
       // Treat invalid URLs as non-Claude to prevent potential SSRF
       return true;
     }
-    if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) {
+    if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxy(baseUrl)) {
       return true;
     }
   }
@@ -499,7 +508,7 @@ export function shouldAutoForceInherit(): boolean {
       console.error(`[SSRF Guard] Rejecting ANTHROPIC_BASE_URL: ${validation.reason}`);
       return true;
     }
-    if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) {
+    if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxy(baseUrl)) {
       return true;
     }
   }
