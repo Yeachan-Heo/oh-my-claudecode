@@ -160,13 +160,14 @@ function coerceLookupValue(key: string, type: string): Binding {
 }
 
 /**
- * The values to try, in order, for a primary key lookup. A column with no declared type or a BLOB type has no type
- * affinity: an integer stored there does not match the text '2'. So an integer-looking key is tried as an integer first,
- * then as text.
+ * The values to try, in order, for a primary key lookup. A column with no declared type, a BLOB type, or `ANY` (a STRICT
+ * table gives it no affinity) does not match an integer against the text '2'. So an integer-looking key is tried as an
+ * integer first, then as text.
  */
 function lookupCandidates(key: string, type: string): Binding[] {
   const normalized = type.trim().toUpperCase();
-  if ((normalized === '' || normalized.includes('BLOB')) && /^-?\d+$/.test(key.trim())) {
+  const noAffinity = normalized === '' || normalized === 'ANY' || normalized.includes('BLOB');
+  if (noAffinity && /^-?\d+$/.test(key.trim())) {
     return [coerceIntegerKey(key, `Primary key '${key}'`), key];
   }
   return [coerceLookupValue(key, type)];
@@ -215,6 +216,18 @@ function tableColumns(db: SqliteConnection, table: string): ColumnInfo[] {
     .all()
     .filter((row) => Number(row.hidden) !== 1)
     .map((row) => ({ name: String(row.name), type: String(row.type ?? ''), pk: Number(row.pk) }));
+}
+
+const HIDDEN_ROWID_NAMES = ['_rowid_', 'oid', 'rowid'] as const;
+
+/** The hidden rowid, under a name that no declared column shadows; a declared `rowid` column would hide it. */
+function hiddenRowidName(columns: readonly ColumnInfo[]): string {
+  const declared = new Set(columns.map((column) => column.name.toLowerCase()));
+  const name = HIDDEN_ROWID_NAMES.find((candidate) => !declared.has(candidate));
+  if (name === undefined) {
+    throw new Error("SQLite table declares columns named 'rowid', '_rowid_' and 'oid'; use 'where' to read one row");
+  }
+  return name;
 }
 
 function listTables(db: SqliteConnection): SqliteOperationResult {
@@ -267,7 +280,7 @@ function readRow(db: SqliteConnection, table: string, key: string): SqliteOperat
     clause = `${quoteSqliteIdentifier(primary[0].name)} = ?`;
     bindings = lookupCandidates(key, primary[0].type);
   } else {
-    clause = 'rowid = ?';
+    clause = `${hiddenRowidName(columns)} = ?`;
     bindings = [coerceIntegerKey(key, 'SQLite ROWID')];
   }
   const names = columns.map((column) => column.name);

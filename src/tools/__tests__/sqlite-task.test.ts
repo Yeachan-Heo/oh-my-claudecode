@@ -177,6 +177,48 @@ describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
     });
   });
 
+  run('reads a row by the hidden rowid when declared columns shadow rowid names', () => {
+    const path = fixture(`shadowed-rowid-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE shadowed (rowid TEXT, v TEXT); INSERT INTO shadowed VALUES ('one', 'x'), ('two', 'y'); " +
+          "CREATE TABLE shadowed2 (rowid TEXT, _rowid_ TEXT, v TEXT); INSERT INTO shadowed2 VALUES ('a', 'b', 'x'), ('c', 'd', 'y'); " +
+          "CREATE TABLE allshadowed (rowid TEXT, _rowid_ TEXT, oid TEXT, v TEXT); INSERT INTO allshadowed VALUES ('a', 'b', 'c', 'x');",
+      );
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'shadowed', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['rowid', 'v'],
+      row: ['two', 'y'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'shadowed2', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['rowid', '_rowid_', 'v'],
+      row: ['c', 'd', 'y'],
+    });
+    expect(() => runSqliteOperation({ op: 'row', path, table: 'allshadowed', key: '1' }, engines)).toThrow(
+      /columns named 'rowid', '_rowid_' and 'oid'/,
+    );
+  });
+
+  run('finds an integer key in a STRICT ANY primary key before the text fallback', () => {
+    const path = fixture(`strict-any-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE anykey (id ANY PRIMARY KEY, v TEXT) STRICT; INSERT INTO anykey VALUES (2, 'int two'), ('2', 'text two'); " +
+          "CREATE TABLE anytext (id ANY PRIMARY KEY, v TEXT) STRICT; INSERT INTO anytext VALUES ('2', 'text two');",
+      );
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'anykey', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['2', 'int two'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'anytext', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['2', 'text two'],
+    });
+  });
+
   run('reads a WITHOUT ROWID table by its text primary key, and returns null for a missing key', () => {
     const path = fixture(`wr-${engine}.db`, (db) => {
       db.exec("CREATE TABLE wr (code TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO wr VALUES ('A1', 'alpha');");
