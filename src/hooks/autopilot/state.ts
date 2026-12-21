@@ -735,7 +735,7 @@ Task(subagent_type="oh-my-claudecode:code-reviewer", model="opus",
 \`\`\`
 
 Aggregate verdicts:
-- All APPROVED → Signal: AUTOPILOT_COMPLETE
+- All APPROVED → Signal: VALIDATION_COMPLETE
 - Any REJECTED → Fix issues and re-validate (max 3 rounds)
 `;
   }

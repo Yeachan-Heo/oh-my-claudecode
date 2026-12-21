@@ -110,6 +110,12 @@ describe("Prompt Generation", () => {
       expect(prompt).toContain("evidence highlights");
       expect(prompt).toContain("files checked");
     });
+
+    it("should ask for the VALIDATION_COMPLETE signal that enforcement waits for", () => {
+      const prompt = getValidationPrompt("spec.md");
+      expect(prompt).toContain("VALIDATION_COMPLETE");
+      expect(prompt).not.toContain("AUTOPILOT_COMPLETE");
+    });
   });
 
   describe("getPhasePrompt", () => {

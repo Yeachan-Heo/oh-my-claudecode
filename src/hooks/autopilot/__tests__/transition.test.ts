@@ -83,5 +83,11 @@ describe('Phase Transitions', () => {
       const prompt = getTransitionPrompt('qa', 'validation');
       expect(prompt).toContain('QA → Validation');
     });
+
+    it('should ask for the VALIDATION_COMPLETE signal when entering validation', () => {
+      const prompt = getTransitionPrompt('qa', 'validation');
+      expect(prompt).toContain('VALIDATION_COMPLETE');
+      expect(prompt).not.toContain('AUTOPILOT_COMPLETE');
+    });
   });
 });
