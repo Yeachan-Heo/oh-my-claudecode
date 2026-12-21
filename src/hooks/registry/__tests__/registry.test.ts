@@ -21,28 +21,42 @@ function loadInstalledHooksJson(): HooksJson {
   return raw.hooks;
 }
 
+/**
+ * Every installed hook with the registry order it takes: its position among the
+ * hooks sharing its event and matcher, in hooks.json array order.
+ */
+function installedHooks(hooksJson: HooksJson) {
+  const hooks: { event: string; matcher: string; order: number; timeout?: number }[] = [];
+  for (const [event, groups] of Object.entries(hooksJson)) {
+    const positions = new Map<string, number>();
+    for (const group of groups) {
+      for (const hook of group.hooks) {
+        const order = positions.get(group.matcher) ?? 0;
+        positions.set(group.matcher, order + 1);
+        hooks.push({ event, matcher: group.matcher, order, timeout: hook.timeout });
+      }
+    }
+  }
+  return hooks;
+}
+
 describe('hook registry — derivation from installed hooks.json (#3707)', () => {
   const hooksJson = loadInstalledHooksJson();
   const registry = buildHookRegistry(hooksJson);
 
   it('covers every installed command exactly once, in declared order', () => {
-    let installedCount = 0;
-    for (const [event, groups] of Object.entries(hooksJson)) {
-      for (const group of groups) {
-        group.hooks.forEach((_, order) => {
-          installedCount += 1;
-          const matches = registry.filter(
-            (e) =>
-              e.event === event &&
-              e.matcher === group.matcher &&
-              e.order === order,
-          );
-          expect(matches).toHaveLength(1);
-        });
-      }
+    const installed = installedHooks(hooksJson);
+    for (const hook of installed) {
+      const matches = registry.filter(
+        (e) =>
+          e.event === hook.event &&
+          e.matcher === hook.matcher &&
+          e.order === hook.order,
+      );
+      expect(matches).toHaveLength(1);
     }
-    expect(registry.length).toBe(installedCount);
-    expect(installedCount).toBeGreaterThan(0);
+    expect(registry.length).toBe(installed.length);
+    expect(installed.length).toBeGreaterThan(0);
   });
 
   it('declares contract fields for every entry (event/order/timeout/risk/fail-mode)', () => {
@@ -78,18 +92,14 @@ describe('hook registry — derivation from installed hooks.json (#3707)', () =>
   });
 
   it('mirrors installed timeouts (seconds → ms)', () => {
-    for (const [event, groups] of Object.entries(hooksJson)) {
-      for (const group of groups) {
-        group.hooks.forEach((hook, order) => {
-          const entry = registry.find(
-            (e) =>
-              e.event === event &&
-              e.matcher === group.matcher &&
-              e.order === order,
-          );
-          expect(entry?.timeoutMs).toBe((hook.timeout ?? 0) * 1000);
-        });
-      }
+    for (const hook of installedHooks(hooksJson)) {
+      const entry = registry.find(
+        (e) =>
+          e.event === hook.event &&
+          e.matcher === hook.matcher &&
+          e.order === hook.order,
+      );
+      expect(entry?.timeoutMs).toBe((hook.timeout ?? 0) * 1000);
     }
   });
 
@@ -187,10 +197,10 @@ describe('hook registry — selection and ordering', () => {
       'SessionStart',
       undefined,
     );
-    // Two SessionStart groups have no matcher (session-start.mjs and beads-prime.mjs); equal order falls back to the id.
+    // Two SessionStart groups share the '*' matcher; hooks.json array order (session-start, then beads-prime) decides.
     expect(sessionStartAll.map((e) => e.entrypoint)).toEqual([
-      'beads-prime.mjs',
       'session-start.mjs',
+      'beads-prime.mjs',
     ]);
     const sessionStartInit = selectApplicableEntries(
       registry,
