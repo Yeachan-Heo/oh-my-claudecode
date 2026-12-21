@@ -32,6 +32,7 @@
     "bridge",
     "bridge/mcp-server.cjs",
     "bridge/team-mcp.cjs",
+    "bridge/session-coordinator-mcp.cjs",
     "bridge/claude-md-coordinator.cjs",
     "bridge/cli.cjs",
     "bridge/runtime-cli.cjs",
