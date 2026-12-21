@@ -515,7 +515,6 @@ export function speak(text: string, options: TtsOptions = {}): number | null {
   if (template.some((token) => token.includes("{audio_path}"))) {
     throw new Error("OMC_VOICE_TTS_CMD has {audio_path}, which only a voice note fills in: move that template to OMC_VOICE_TTS_WAV_CMD");
   }
-  stopSpeaking();
 
   const stateRoot = getGlobalOmcStateRoot();
   mkdirSync(stateRoot, { recursive: true });
