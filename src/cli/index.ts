@@ -80,6 +80,7 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
 import { sessionSearchCommand } from './commands/session-search.js';
+import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
@@ -281,6 +282,7 @@ Requirements:
   });
 
 registerVoiceCommand(program);
+registerMediaMemoryCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)

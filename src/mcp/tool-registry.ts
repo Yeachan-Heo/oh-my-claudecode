@@ -29,6 +29,7 @@ import { wikiToolsFor } from '../tools/wiki-tools.js';
 import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
 import { memoryGuardTools } from '../tools/memory-guard-tools.js';
 import { memoryUtilityTools } from '../tools/memory-utility-tools.js';
+import { mediaMemoryTools } from '../tools/media-memory-tools.js';
 import { externalMemoryToolsFor } from '../tools/external-memory-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
@@ -92,6 +93,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     // Opt-in: the external memory tools exist only when OMC_MEMORY_EXTERNAL_CONFIG names a valid configuration.
     ...tagCategory(externalMemoryToolsFor(env) as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
+    // Opt-in: the media memory recall tool exists only when OMC_MEDIA_MEMORY=1 is set when the server starts.
+    ...(env.OMC_MEDIA_MEMORY === '1'
+      ? tagCategory(mediaMemoryTools as unknown as ToolDef[], TOOL_CATEGORIES.MEDIA)
+      : []),
     ...tagCategory(traceTools as unknown as ToolDef[], TOOL_CATEGORIES.TRACE),
     // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
     ...(isSharedMemoryEnabled()

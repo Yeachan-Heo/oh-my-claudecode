@@ -554,6 +554,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_MEDIA_MEMORY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEDIA_RECALL",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_CAPTURE",
       "class": "public"
     },

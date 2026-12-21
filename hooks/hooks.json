@@ -185,7 +185,7 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 3,
+            "timeout": 30,
             "async": true,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
