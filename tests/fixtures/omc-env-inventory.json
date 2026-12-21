@@ -814,6 +814,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SKILL_STRICT_FUZZY",
+      "class": "public"
+    },
+    {
       "name": "OMC_SKIP_HOOKS",
       "class": "public"
     },
