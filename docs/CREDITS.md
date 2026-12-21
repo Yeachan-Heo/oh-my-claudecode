@@ -62,3 +62,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |
 | `scripts/check-omc-playbooks.mjs` | mechanism | pstack check-playbooks | extends/anchor validation for project playbook extensions |
 | `co-change` skill and `skills/co-change/scripts/check.mjs` | text | loom `.claude/skills/loom-change/SKILL.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | companion-file table layout and procedure wording |
+| `graph-design` skill | text | zeroshot `npm/zeroshot/skills/zeroshot-graph-design/SKILL.md` (MIT, The Open Engine Company) | guided interview, node kinds and acceptance steps, adapted to OMC graph descriptors |
+| `review` skill units (`skills/review/references/units.md`) | text | zeroshot `native_v2_templates/code_review/triage.md`, `unit_review.md` and `unit_design.md` (MIT) | triage and per-unit error and design briefs |
+| `review` skill angles 1d and 1e (`skills/review/references/angles.md`) | text | qwen-code `packages/cli/src/commands/review/lib/agent-briefs.ts` (Apache-2.0) | language pitfalls and wrapper routing briefs |
+| `src/features/review-plan/plan.ts` | mechanism | qwen-code `packages/cli/src/commands/review/lib/diff-plan.ts` (Apache-2.0); zeroshot `triage.md` (MIT) | wrapper vocabulary and substring match; unit grouping by pair and directory |

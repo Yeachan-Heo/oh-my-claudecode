@@ -17,7 +17,7 @@ so crash recovery (kill mid-run, rerun, resume from journal) works for real.
 
 ```
 /oh-my-claudecode:graph <descriptor.json>
-/oh-my-claudecode:graph "build then test then ask me before deploy"   (author the descriptor first with graph-design)
+/oh-my-claudecode:graph "build then test then ask me before deploy"   (author the descriptor first with /oh-my-claudecode:graph-design)
 ```
 
 The execution surface is always the CLI subcommand:
@@ -42,10 +42,12 @@ anything needing adaptive re-planning mid-run (graphs are deterministic).
 ## Workflow
 
 1. **Descriptor given** -> go to step 3.
-2. **Pipeline described** -> no descriptor exists yet: run the `graph-design`
-   skill. It interviews the user, shows the diagram and node texts, and writes
-   `.omc/graphs/<name>.json` after acceptance. `run_id` must be unique per
-   logical pipeline; rerunning with the same `run_id` RESUMES, not restarts.
+2. **Pipeline described** -> no descriptor exists yet. Ask the user to run
+   `/oh-my-claudecode:graph-design <description>` and stop until the file exists:
+   that skill is user-invoked and cannot be run from here. It interviews the user,
+   shows the diagram and node texts, and writes `.omc/graphs/<name>.json` after
+   acceptance. `run_id` must be unique per logical pipeline; rerunning with the
+   same `run_id` RESUMES, not restarts.
 3. **Approval nodes**: if the descriptor contains any `"kind": "human-approval"`
    node, do NOT run it through the Bash tool (stdin is not interactive there;
    EOF fails closed to denied). Tell the user to run interactively instead:

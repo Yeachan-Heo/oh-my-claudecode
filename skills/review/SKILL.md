@@ -37,9 +37,9 @@ A substantial diff is reviewed as two parallel sub-agent passes, reported separa
 
 Keep each sub-agent brief under ~400 words and pointed at one axis. Aggregate without picking a single winner across axes — that reranking is what the separation exists to prevent; state each axis's verdict on its own. A small diff stays one pass.
 
-## Review units
+## Review units (opt-in with `--units`)
 
-For a change too large for one reader, run `omc review plan --base <ref> --json` (read-only). It lists at most six units with their files, the excluded files with their reason, and `wrapperSignal`. Give each unit its own error pass and design pass, using [units](references/units.md); report them apart from the two axes above. Angle 1d (language pitfalls) runs on a substantial diff. Angle 1e (wrapper routing) runs when `wrapperSignal` is not explicitly `false`; see [angles](references/angles.md).
+Only when the invocation includes `--units`, and only for a change too large for one reader, run `omc review plan --base <ref> --json` (read-only). It lists at most six units with their files, the excluded files with their reason, and `wrapperSignal`. Give each unit its own error pass and design pass, using [units](references/units.md); report them apart from the two axes above. Angle 1d (language pitfalls) and angle 1e (wrapper routing) run in this mode only; angle 1e runs when `wrapperSignal` is not explicitly `false`; see [angles](references/angles.md). Without `--units` the review is the two-axis pass above, with no unit passes and no angles 1d or 1e.
 
 ## Rules
 - Separate lanes: the reviewer must not be the author's same active context.
