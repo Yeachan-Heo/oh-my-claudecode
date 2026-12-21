@@ -248,6 +248,15 @@ describe.skipIf(process.platform === 'win32')('omc deck reply', () => {
     expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
   });
 
+  it('sends for the first of two questions when the screen shows it', async () => {
+    writeEntry({ kind: 'question', tool_name: 'AskUserQuestion', question: 'Which branch?\nWhich env?' });
+    setAgents([{ sessionId: SESSION, state: 'blocked', status: 'idle', waitingFor: 'question: Which branch?' }]);
+    process.env.FAKE_CMUX_SCREEN = 'Which branch?\n  1. main\n  2. dev';
+    const result = await deckReply(SESSION, { id: 'evt-42', key: '1' }, replyEnv());
+    expect(result.exitCode).toBe(0);
+    expect(sendCalls()).toEqual([`send-key-surface --surface ${SURFACE} --workspace ${WORKSPACE} 1`]);
+  });
+
   it('sends to an idle session when the screen is an idle prompt', async () => {
     writeEntry({ kind: 'idle', tool_name: null });
     setAgents([{ sessionId: SESSION, status: 'idle' }]);

@@ -230,4 +230,16 @@ describe('session-events deck entry (cleanup in the existing hooks)', () => {
     expect(entry.tool_name).toBe('AskUserQuestion');
     expect(entry.question).toContain('Which branch to use?');
   });
+
+  it('writes one line per question of an AskUserQuestion call, so the first question is the first line', () => {
+    enableDeck(true);
+    runHook('pre-tool-enforcer.mjs', [], {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'AskUserQuestion',
+      tool_input: { questions: [{ question: 'Which branch?' }, { question: 'Which env?' }] },
+      tool_use_id: 'toolu_3',
+    }, cmuxEnv);
+    const entry = JSON.parse(readFileSync(entryPath(), 'utf8'));
+    expect(entry.question).toBe('Which branch?\nWhich env?');
+  });
 });
