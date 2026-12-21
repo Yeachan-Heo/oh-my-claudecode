@@ -34,9 +34,14 @@ import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { posix } from 'node:path';
 import { tokenizeBash } from './shell-parse.mjs';
 import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
+import { editFileTargets, isEditFileTool } from './edit-file-targets.mjs';
 
 export const DEV_GUARD_CLASS = 'dev-path';
 export const DEV_FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+/** The file writers the /dev check judges: the host's file tools and edit_file. */
+export function isDevFileTool(toolName) {
+  return DEV_FILE_TOOLS.has(toolName) || isEditFileTool(toolName);
+}
 const DEV_SINK = /^\/dev\/(?:null|zero|full|random|urandom|stdout|stderr|tty|fd\/\d+|tcp\/.+|udp\/.+)$/; // pseudo devices that redirects, tee and dd of= may write
 const DEV_SCRATCH = /^\/dev\/shm\/./; // tmpfs scratch space: ordinary files of the session
 const DEV_MAX_DEPTH = 6; // nested bash -c, eval, ssh, here-documents and find -exec
@@ -896,7 +901,9 @@ export function checkDevFileTool(toolName, data) {
   try {
     startDevScan(data?.cwd);
     const input = data?.tool_input || data?.toolInput || {};
-    const path = [input.file_path, input.notebook_path].filter((v) => typeof v === 'string').map((v) => devChanged(v)).find(Boolean);
+    const names = [input.file_path, input.notebook_path, ...(isEditFileTool(toolName) && typeof input.input === 'string' ? editFileTargets(input.input) : [])]
+      .filter((v) => typeof v === 'string');
+    const path = names.map((v) => devChanged(v)).find(Boolean);
     return path ? { decision: 'deny', reason: `[SHELL CHECK] ${devReason(`${toolName} tool`, path)}`, context: '', checks: [DEV_GUARD_CLASS] } : { decision: 'allow', reason: '', context: '', checks: [] };
   } catch {
     return { decision: 'allow', reason: '', context: '', checks: ['dev-path-error'] }; // visible in checks.jsonl: the guard itself failed

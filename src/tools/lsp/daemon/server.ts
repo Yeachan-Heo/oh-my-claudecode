@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import { createHash, randomBytes } from 'crypto';
+import type { OutputContext } from '../../grouped-file-output.js';
 import { getCurrentProcessStartTime, isProcessAlive } from '../../python-repl/session-lock.js';
 import { withProcessIdentityFileLock } from '../../../team/process-identity-lock.js';
 import {
@@ -27,7 +28,8 @@ export const LSP_DAEMON_STOP_RETRY_MS = 1_000;
 
 export interface LspDaemonTool {
   name: string;
-  handler: (args: Record<string, unknown>) => Promise<LspToolResult>;
+  /** Runs one call. context is the output settings of that call, not of the daemon process. */
+  handler: (args: Record<string, unknown>, context: OutputContext) => Promise<LspToolResult>;
 }
 
 export interface LspDaemonServerOptions {
@@ -192,6 +194,8 @@ interface PidRecord {
   pid: number;
   startTime?: number;
   protocol?: number;
+  /** The socket (or pipe) the daemon listens on, read by the clients that attach to it. */
+  socketPath?: string;
   staging?: StagingRecord;
   retained?: StagingRecord[];
   /** Set when a failed start kept this record so a later start can reclaim the staging entry it could not remove. */
@@ -214,6 +218,7 @@ function readPidRecord(pidPath: string): PidRecord | null {
       pid?: unknown;
       startTime?: unknown;
       protocol?: unknown;
+      socketPath?: unknown;
       staging?: unknown;
       retained?: unknown;
       failed?: unknown;
@@ -223,6 +228,7 @@ function readPidRecord(pidPath: string): PidRecord | null {
       pid: value.pid,
       startTime: typeof value.startTime === 'number' ? value.startTime : undefined,
       protocol: typeof value.protocol === 'number' ? value.protocol : undefined,
+      socketPath: typeof value.socketPath === 'string' ? value.socketPath : undefined,
       staging: readStagingRecord(value.staging),
       retained: Array.isArray(value.retained)
         ? value.retained
@@ -407,7 +413,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       const token = Symbol(request.id);
       inFlight.set(request.id, token);
       Promise.resolve()
-        .then(() => tool.handler(request.args))
+        .then(() => tool.handler(request.args, request.context))
         .then(
           (result) => finish(request.id, token, { result }),
           (error: unknown) => finish(request.id, token, { error: errorMessage(error) }),
@@ -439,7 +445,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   // The pid file is the start gate: it is claimed before anything listens. A second daemon for these paths fails here while the
   // first one runs, and never touches its socket or pid file. Clients see the pid as alive and do not start another daemon.
   const startTime = await getCurrentProcessStartTime();
-  const pidRecord: PidRecord = { pid: process.pid, startTime, protocol: LSP_DAEMON_PROTOCOL_VERSION };
+  const pidRecord: PidRecord = { pid: process.pid, startTime, protocol: LSP_DAEMON_PROTOCOL_VERSION, socketPath: options.socketPath };
   const stalePid = await claimPidFile(options.pidPath, pidRecord);
 
   const server = net.createServer(serveConnection);

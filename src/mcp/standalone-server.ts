@@ -20,7 +20,8 @@ import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
-import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
+import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
+import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
@@ -110,13 +111,15 @@ async function gracefulShutdown(signal: string): Promise<void> {
   } catch {
     // Best-effort — do not block exit
   }
+  // A debug adapter started by the debug tool is a child process too; close it with the server.
+  await shutdownDebugSessions();
   try {
     await cleanupOwnedBridgeSessions();
   } catch {
     // Best-effort — do not block exit
   }
   try {
-    await disconnectAllLsp();
+    await closeLspOnShutdown();
   } catch {
     // Best-effort — do not block exit
   }

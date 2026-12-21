@@ -486,6 +486,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_LSP_DAEMON",
+      "class": "public"
+    },
+    {
       "name": "OMC_LSP_IDLE_CHECK_INTERVAL_MS",
       "class": "internal"
     },

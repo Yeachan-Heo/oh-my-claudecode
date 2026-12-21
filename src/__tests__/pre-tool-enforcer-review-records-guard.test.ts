@@ -59,13 +59,13 @@ function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.Process
   return env;
 }
 
-function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string } = {}) {
-  const { agentType = null, strict = '1' } = options;
+function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string; input?: string } = {}) {
+  const { agentType = null, strict = '1', input } = options;
   const field = tool === 'NotebookEdit' ? 'notebook_path' : 'file_path';
   const payload: Record<string, unknown> = {
     hook_event_name: 'PreToolUse',
     tool_name: tool,
-    tool_input: { [field]: path },
+    tool_input: input === undefined ? { [field]: path } : { input },
     session_id: 'ses-review-records',
     tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}`,
     cwd: projectDir,
@@ -122,8 +122,25 @@ describe('review records guard (OMC_ULTRAGOAL_STRICT_GATE=1)', () => {
     expect(rows.some((row) => row.point === 'review-records-guard' && row.decision === 'deny')).toBe(true);
   });
 
+  it('denies an edit_file section that names the records file, and a quoted MV onto it', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    expect(decisionOf(callTool(EDIT_FILE, '', { input: `[${RECORDS}#ABCD]\nPUT 1.=1:\n+x` }))).toBe('deny');
+    expect(decisionOf(callTool(EDIT_FILE, '', { input: `[notes.txt#ABCD]\nMV "${RECORDS}"` }))).toBe('deny');
+  });
+
+  it('allows the ledger through edit_file under the same strict gate', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    expect(decisionOf(callTool(EDIT_FILE, '', { agentType: EXECUTOR, input: '[.omc/ultragoal/ledger.jsonl#ABCD]\nPUT 1.=1:\n+x' }))).toBe('allow');
+  });
+
   it('allows the ledger and other ultragoal files under the same strict gate', () => {
     expect(decisionOf(callTool('Write', join(projectDir, '.omc', 'ultragoal', 'ledger.jsonl'), { agentType: EXECUTOR }))).toBe('allow');
+  });
+
+  it('lets an edit_file section that names the records file through when the strict gate is off', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    expect(decisionOf(callTool(EDIT_FILE, '', { strict: '', input: `[${RECORDS}#ABCD]\nPUT 1.=1:\n+x` }))).toBe('allow');
+    expect(decisionOf(callTool(EDIT_FILE, '', { strict: '', input: `[notes.txt#ABCD]\nMV "${RECORDS}"` }))).toBe('allow');
   });
 
   it('allows writes to the records file when the strict gate is off', () => {

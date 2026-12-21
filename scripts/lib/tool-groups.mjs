@@ -41,6 +41,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'acp': 'acp',
   'binary': 'binary',
   'memory-directives': 'memory-directives',
+  'edit': 'edit',
+  'debug': 'debug',
   'artifact': 'artifact',
 };
 
@@ -60,6 +62,8 @@ const OPT_IN_GROUPS = [
   'acp',
   'binary',
   'memory-directives',
+  'edit',
+  'debug',
   'artifact',
 ];
 

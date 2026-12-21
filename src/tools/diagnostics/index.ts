@@ -30,11 +30,13 @@ export interface DirectoryDiagnosticResult {
  * Run directory-level diagnostics using the best available strategy
  * @param directory - Project directory to check
  * @param strategy - Strategy to use ('tsc', 'lsp', or 'auto')
+ * @param grouped - Grouped LSP output; the caller's setting, defaults to this process's OMC_GROUPED_OUTPUT
  * @returns Diagnostic results
  */
 export async function runDirectoryDiagnostics(
   directory: string,
-  strategy: DiagnosticsStrategy = 'auto'
+  strategy: DiagnosticsStrategy = 'auto',
+  grouped: boolean = isGroupedOutputEnabled(),
 ): Promise<DirectoryDiagnosticResult> {
   const tsconfigPath = join(directory, 'tsconfig.json');
   const hasTsconfig = existsSync(tsconfigPath);
@@ -51,9 +53,7 @@ export async function runDirectoryDiagnostics(
   if (useStrategy === 'tsc' && hasTsconfig) {
     return formatTscResult(runTscDiagnostics(directory));
   } else {
-    return formatLspResult(await runLspAggregatedDiagnostics(directory), {
-      grouped: isGroupedOutputEnabled(),
-    });
+    return formatLspResult(await runLspAggregatedDiagnostics(directory), { grouped });
   }
 }
 

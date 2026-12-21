@@ -6,6 +6,7 @@ import * as net from 'net';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
+import type { OutputContext } from '../../grouped-file-output.js';
 import {
   LSP_DAEMON_MAX_LINE_LENGTH,
   LSP_DAEMON_PROTOCOL_VERSION,
@@ -22,6 +23,11 @@ export const LSP_DAEMON_CALL_TIMEOUT_MS = 120_000;
 
 /** How long an attach may take before the daemon counts as unavailable. */
 export const ATTACH_TIMEOUT_MS = 5_000;
+
+/** Whether LSP tools are routed through the shared daemon (OMC_LSP_DAEMON=1). */
+export function isLspDaemonEnabled(): boolean {
+  return process.env.OMC_LSP_DAEMON === '1';
+}
 
 /** Arguments that name a filesystem path. The client makes them absolute before sending, so the daemon's cwd is irrelevant. */
 const PATH_ARGUMENTS = ['file', 'directory'];
@@ -48,8 +54,8 @@ export class LspDaemonUnavailableError extends Error {
 }
 
 export interface LspDaemonCallOptions {
-  /** Directory that relative `file` and `directory` arguments are resolved against. */
-  cwd: string;
+  /** The caller's output settings: the daemon formats the result with them, and relative path arguments resolve against cwd. */
+  context: OutputContext;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -185,7 +191,7 @@ export class LspDaemonConnection {
     return new Promise<LspToolResult>((resolve, reject) => {
       let payload: string;
       try {
-        const envelope = JSON.stringify({ id, method: 'call', tool, args: resolvePathArguments(args, options.cwd) });
+        const envelope = JSON.stringify({ id, method: 'call', tool, args: resolvePathArguments(args, options.context.cwd), context: options.context });
         if (envelope.length > LSP_DAEMON_MAX_LINE_LENGTH) {
           reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));
           return;
@@ -199,7 +205,8 @@ export class LspDaemonConnection {
           id,
           method: 'call',
           tool,
-          args: resolvePathArguments(serializedArgs as Record<string, unknown>, options.cwd),
+          args: resolvePathArguments(serializedArgs as Record<string, unknown>, options.context.cwd),
+          context: options.context,
         });
         if (payload.length > LSP_DAEMON_MAX_LINE_LENGTH) {
           reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));

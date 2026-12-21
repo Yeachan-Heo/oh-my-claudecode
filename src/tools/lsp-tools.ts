@@ -25,7 +25,9 @@ import {
   formatDiagnostics,
   formatCodeActions,
   formatWorkspaceEdit,
-  countEdits
+  countEdits,
+  DEFAULT_LSP_REQUEST_TIMEOUT_MS,
+  LSP_SERVERS
 } from './lsp/index.js';
 import type {
   Diagnostic,
@@ -37,8 +39,10 @@ import type {
 } from './lsp/index.js';
 import { applyWorkspaceEdit, lspApplyEnabled } from './lsp/apply-edit.js';
 import { runDirectoryDiagnostics } from './diagnostics/index.js';
-import { isGroupedOutputEnabled } from './grouped-file-output.js';
+import { currentOutputContext, type OutputContext } from './grouped-file-output.js';
 import { ToolDefinition } from './types.js';
+import { LspDaemonUnavailableError, isLspDaemonEnabled } from './lsp/daemon/client.js';
+import type { LspToolResult } from './lsp/daemon/protocol.js';
 
 /**
  * Helper to handle LSP errors gracefully.
@@ -164,11 +168,11 @@ export const lspGotoDefinitionTool: ToolDefinition<{
     line: z.number().int().min(1).describe('Line number (1-indexed)'),
     character: z.number().int().min(0).describe('Character position in the line (0-indexed)')
   },
-  handler: async (args) => {
+  handler: async (args, outputContext: OutputContext = currentOutputContext()) => {
     const { file, line, character } = args;
     return withLspClient(file, 'goto definition', async (client) => {
       const locations = await client!.definition(file, line - 1, character);
-      return formatLocations(locations, { grouped: isGroupedOutputEnabled() });
+      return formatLocations(locations, { grouped: outputContext.groupedOutput });
     });
   }
 };
@@ -190,14 +194,14 @@ export const lspFindReferencesTool: ToolDefinition<{
     character: z.number().int().min(0).describe('Character position in the line (0-indexed)'),
     includeDeclaration: z.boolean().optional().describe('Include the declaration in results (default: true)')
   },
-  handler: async (args) => {
+  handler: async (args, outputContext: OutputContext = currentOutputContext()) => {
     const { file, line, character, includeDeclaration = true } = args;
     return withLspClient(file, 'find references', async (client) => {
       const locations = await client!.references(file, line - 1, character, includeDeclaration);
       if (!locations || locations.length === 0) {
         return 'No references found';
       }
-      return `Found ${locations.length} reference(s):\n\n${formatLocations(locations, { grouped: isGroupedOutputEnabled() })}`;
+      return `Found ${locations.length} reference(s):\n\n${formatLocations(locations, { grouped: outputContext.groupedOutput })}`;
     });
   }
 };
@@ -235,14 +239,14 @@ export const lspWorkspaceSymbolsTool: ToolDefinition<{
     query: z.string().describe('Symbol name or pattern to search'),
     file: z.string().describe('Any file in the workspace (used to determine which language server to use)')
   },
-  handler: async (args) => {
+  handler: async (args, outputContext: OutputContext = currentOutputContext()) => {
     const { query, file } = args;
     return withLspClient(file, 'workspace symbols', async (client) => {
       const symbols = await client!.workspaceSymbols(query);
       if (!symbols || symbols.length === 0) {
         return `No symbols found matching: ${query}`;
       }
-      return `Found ${symbols.length} symbol(s) matching "${query}":\n\n${formatWorkspaceSymbols(symbols, { grouped: isGroupedOutputEnabled() })}`;
+      return `Found ${symbols.length} symbol(s) matching "${query}":\n\n${formatWorkspaceSymbols(symbols, { grouped: outputContext.groupedOutput })}`;
     });
   }
 };
@@ -568,10 +572,10 @@ export const lspDiagnosticsDirectoryTool: ToolDefinition<{
     directory: z.string().describe('Project directory to check'),
     strategy: z.enum(['tsc', 'lsp', 'auto']).optional().describe('Strategy to use: "tsc" (TypeScript compiler), "lsp" (Language Server iteration), or "auto" (default: auto-detect)')
   },
-  handler: async (args) => {
+  handler: async (args, outputContext: OutputContext = currentOutputContext()) => {
     const { directory, strategy = 'auto' } = args;
     try {
-      const result = await runDirectoryDiagnostics(directory, strategy);
+      const result = await runDirectoryDiagnostics(directory, strategy, outputContext.groupedOutput);
 
       let output = `## Directory Diagnostics\n\n`;
       output += `Strategy: ${result.strategy}\n`;
@@ -602,9 +606,9 @@ export const lspDiagnosticsDirectoryTool: ToolDefinition<{
 };
 
 /**
- * Get all LSP tool definitions
+ * Local LSP tool definitions: each runs in this process with its own client manager.
  */
-export const lspTools = [
+export const lspLocalTools = [
   lspHoverTool,
   lspGotoDefinitionTool,
   lspFindReferencesTool,
@@ -620,3 +624,52 @@ export const lspTools = [
   // Registered only when writes are switched on, so the default tool list is unchanged.
   ...(lspApplyEnabled() ? [lspReplaceSymbolTool] : [])
 ];
+
+let daemonFallbackReported = false;
+
+/** The longest delay a timer accepts; a longer timeout would fire at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/**
+ * Client-side bound for one routed call. A local call starts its server (up to the longest initialize timeout) and then makes one
+ * request, so the daemon call gets the same bound.
+ */
+function daemonCallTimeoutMs(): number {
+  const longestStart = Math.max(
+    DEFAULT_LSP_REQUEST_TIMEOUT_MS,
+    ...Object.values(LSP_SERVERS).map((server) => server.initializeTimeoutMs ?? 0),
+  );
+  return Math.min(longestStart + DEFAULT_LSP_REQUEST_TIMEOUT_MS, MAX_TIMER_MS);
+}
+
+/**
+ * Sends a tool call to the shared LSP daemon. When the daemon is unavailable, the local handler answers
+ * and one line on stderr says why (once per process).
+ */
+function routeThroughDaemon<T extends { name: string; handler: (args: any) => Promise<LspToolResult> }>(tool: T): T {
+  const localHandler = tool.handler;
+  const timeoutMs = daemonCallTimeoutMs();
+  const routed = {
+    ...tool,
+    handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
+      try {
+        // Loaded on first use: the daemon's ensure module pulls in the session lock, which local tools do not need.
+        const { callLspDaemon } = await import('./lsp/daemon/ensure.js');
+        return await callLspDaemon(tool.name, args, currentOutputContext(), timeoutMs);
+      } catch (error) {
+        if (!(error instanceof LspDaemonUnavailableError)) throw error;
+        if (!daemonFallbackReported) {
+          daemonFallbackReported = true;
+          console.error(`LSP daemon unavailable, using local LSP tools: ${error.message}`);
+        }
+        return localHandler(args);
+      }
+    },
+  };
+  return routed as unknown as T;
+}
+
+/**
+ * LSP tool definitions served to clients. With OMC_LSP_DAEMON=1 every tool is routed through the shared daemon.
+ */
+export const lspTools = isLspDaemonEnabled() ? lspLocalTools.map(routeThroughDaemon) : lspLocalTools;

@@ -8,8 +8,10 @@
  */
 
 import { StringDecoder } from 'string_decoder';
+import type { OutputContext } from '../../grouped-file-output.js';
 
-export const LSP_DAEMON_PROTOCOL_VERSION = 1;
+// Version 2 added the output context of each call. A daemon of another version is not attached to.
+export const LSP_DAEMON_PROTOCOL_VERSION = 2;
 
 /** Upper bound on one message, so a broken peer cannot grow the read buffer without limit. */
 export const LSP_DAEMON_MAX_LINE_LENGTH = 8 * 1024 * 1024;
@@ -21,7 +23,7 @@ export interface LspToolResult {
 
 export type LspDaemonRequest =
   | { id: string; method: 'attach' }
-  | { id: string; method: 'call'; tool: string; args: Record<string, unknown> }
+  | { id: string; method: 'call'; tool: string; args: Record<string, unknown>; context: OutputContext }
   | { id: string; method: 'cancel' };
 
 export type LspDaemonResponse = { id: string; result: unknown } | { id: string; error: string };
@@ -77,6 +79,10 @@ export function parseResponse(line: string): LspDaemonResponse | null {
 }
 
 /** Parses one line into a request, or null when it is not a well-formed request. */
+function isOutputContext(value: unknown): value is OutputContext {
+  return isRecord(value) && typeof value.cwd === 'string' && typeof value.groupedOutput === 'boolean';
+}
+
 export function parseRequest(line: string): LspDaemonRequest | null {
   let value: unknown;
   try {
@@ -86,7 +92,7 @@ export function parseRequest(line: string): LspDaemonRequest | null {
   }
   if (!isRecord(value) || typeof value.id !== 'string') return null;
   if (value.method === 'attach' || value.method === 'cancel') return value as LspDaemonRequest;
-  if (value.method === 'call' && typeof value.tool === 'string' && isRecord(value.args)) {
+  if (value.method === 'call' && typeof value.tool === 'string' && isRecord(value.args) && isOutputContext(value.context)) {
     return value as LspDaemonRequest;
   }
   return null;

@@ -85,6 +85,8 @@ const BUDGET_BYTES: Record<string, number> = {
   acp: 900,
   binary: 2500,
   'memory-directives': 700,
+  edit: 2600,
+  debug: 3800,
   artifact: 1800,
 };
 
@@ -231,3 +233,23 @@ function startStandaloneServer(env: Record<string, string>): Promise<string> {
     });
   });
 }
+
+describe('OMC_ENABLE_TOOLS edit group', () => {
+  const editNames = (env: Record<string, string>) =>
+    buildAllTools(env).filter((tool) => tool.category === 'edit').map((tool) => tool.name);
+
+  it('registers edit_file only when the edit group is named', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('edit_file');
+    expect(editNames({ OMC_ENABLE_TOOLS: 'edit' })).toEqual(['edit_file']);
+  });
+
+  it('removes edit_file when the edit group is also named in OMC_DISABLE_TOOLS', () => {
+    expect(editNames({ OMC_ENABLE_TOOLS: 'edit', OMC_DISABLE_TOOLS: 'edit' })).toEqual([]);
+  });
+
+  it('gives the edit group one server instruction line', () => {
+    const lines = (optInInstructions({ OMC_ENABLE_TOOLS: 'edit' }) ?? '').split('\n');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^edit:/);
+  });
+});

@@ -1,0 +1,219 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { DapSpawnSpec } from '../dap-client.js';
+import {
+  assertNoLiveSession,
+  currentSession,
+  DebugSession,
+  endSession,
+  IDLE_TIMEOUT_MS,
+  requireSession,
+  setActiveSession,
+  shutdownDebugSessions,
+} from '../session.js';
+import { FAKE_ADAPTER } from './fake-dap-adapter.js';
+
+let work: string;
+let spec: DapSpawnSpec;
+
+beforeAll(() => {
+  work = mkdtempSync(join(tmpdir(), 'omc-debug-session-'));
+  const fakePath = join(work, 'fake-adapter.mjs');
+  writeFileSync(fakePath, FAKE_ADAPTER);
+  spec = { name: 'fake', command: process.execPath, args: [fakePath], cwd: work, connectMode: 'stdio' };
+});
+
+afterEach(async () => {
+  vi.useRealTimers();
+  await shutdownDebugSessions();
+});
+
+afterAll(() => {
+  rmSync(work, { recursive: true, force: true });
+});
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe('debug session', () => {
+  it('opens against the adapter, and talks to it through its client', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    expect(session.adapter).toBe('fake');
+    expect(session.isLive).toBe(true);
+    const body = (await session.client.request('initialize', { adapterID: 'omc' })) as { supportsConfigurationDoneRequest?: boolean };
+    expect(body.supportsConfigurationDoneRequest).toBe(true);
+  });
+
+  it('records a stop, then forgets it when the program continues', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
+    expect(session.state).toBe('stopped');
+    expect(session.stopReason).toBe('breakpoint');
+    expect(session.stoppedThreadId).toBe(7);
+
+    session.handleEvent({ event: 'continued', body: { threadId: 7 } });
+    expect(session.state).toBe('running');
+    expect(session.stopReason).toBeUndefined();
+    expect(session.stoppedThreadId).toBeUndefined();
+  });
+
+  it('keeps the program output, and drops the oldest bytes past the cap', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'first\n' } });
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'second\n' } });
+    expect(session.outputText()).toBe('first\nsecond\n');
+
+    const chunk = 'a'.repeat(100 * 1024);
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: chunk } });
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: chunk } });
+    expect(Buffer.byteLength(session.outputText())).toBeLessThanOrEqual(128 * 1024);
+    expect(session.outputText().endsWith('a'.repeat(1024))).toBe(true);
+  });
+
+  it('trims one output event larger than the cap to its newest bytes', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: `head${'z'.repeat(200 * 1024)}tail` } });
+
+    expect(Buffer.byteLength(session.outputText())).toBeLessThanOrEqual(128 * 1024);
+    expect(session.outputText().endsWith('tail')).toBe(true);
+  });
+
+  it.each(['terminated', 'exited'])('a %s event makes the session not live', async (event) => {
+    const session = await DebugSession.open(spec);
+
+    session.handleEvent({ event, body: {} });
+
+    expect(session.isLive).toBe(false);
+    await session.dispose();
+  });
+
+  it('closes an idle session after IDLE_TIMEOUT_MS without a tool call', async () => {
+    vi.useFakeTimers();
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    // The check runs every 30 s, and the session is closed by the first check after the limit.
+    vi.advanceTimersByTime(IDLE_TIMEOUT_MS);
+    expect(currentSession()).toBe(session);
+
+    vi.advanceTimersByTime(30_000);
+    expect(currentSession()).toBeNull();
+    expect(session.state).toBe('terminated');
+    await vi.waitFor(() => expect(session.client.isClosed).toBe(true));
+  });
+
+  it('requireSession throws without a session, and a tool call keeps the session alive past the idle limit', async () => {
+    expect(() => requireSession()).toThrow('No active debug session');
+    vi.useFakeTimers();
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    vi.advanceTimersByTime(IDLE_TIMEOUT_MS - 60_000);
+    expect(requireSession()).toBe(session);
+    vi.advanceTimersByTime(IDLE_TIMEOUT_MS - 60_000);
+
+    expect(currentSession()).toBe(session);
+    expect(session.isLive).toBe(true);
+  });
+
+  it('assertNoLiveSession refuses while the session is live, and forgets a dead one', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    expect(() => assertNoLiveSession()).toThrow('still active');
+    expect(currentSession()).toBe(session);
+
+    session.handleEvent({ event: 'terminated', body: {} });
+    expect(() => assertNoLiveSession()).not.toThrow();
+    expect(currentSession()).toBeNull();
+    await vi.waitFor(() => expect(session.client.isClosed).toBe(true));
+  });
+
+  it('a second session cannot replace a live active one, and is closed instead', async () => {
+    const first = await DebugSession.open(spec);
+    const second = await DebugSession.open(spec);
+    setActiveSession(first);
+
+    expect(() => setActiveSession(second)).toThrow('still active');
+
+    expect(currentSession()).toBe(first);
+    expect(first.isLive).toBe(true);
+    expect(second.isLive).toBe(false);
+    await vi.waitFor(() => expect(second.client.isClosed).toBe(true));
+  });
+
+  it('endSession closes a session that is not the current one, and leaves the current one', async () => {
+    const current = await DebugSession.open(spec);
+    const other = await DebugSession.open(spec);
+    setActiveSession(current);
+
+    await endSession(other);
+
+    expect(other.isLive).toBe(false);
+    expect(currentSession()).toBe(current);
+    expect(current.isLive).toBe(true);
+  });
+
+  it.each([
+    ['launched', true],
+    ['attached', false],
+  ] as const)('dispose asks a %s session to disconnect with terminateDebuggee %s, then closes the client', async (mode, terminate) => {
+    const session = await DebugSession.open(spec);
+    session.mode = mode;
+    const request = vi.spyOn(session.client, 'request');
+
+    await session.dispose();
+
+    expect(request).toHaveBeenCalledWith('disconnect', { terminateDebuggee: terminate }, expect.any(Number));
+    await expect(request.mock.results[0]?.value).resolves.toEqual({});
+    expect(session.client.isClosed).toBe(true);
+  });
+
+  it('closes the adapter process when the host process exits, for a server with no shutdown hook', async () => {
+    // --keep-alive: the adapter ignores the end of its stdin, so only the kill in dispose can end it.
+    const pidFile = join(work, 'exit-hook.pid');
+    const keepAlive: DapSpawnSpec = { ...spec, args: [...spec.args, '--keep-alive'] };
+    const before = new Set(process.listeners('exit'));
+    process.env.FAKE_DAP_PID_FILE = pidFile;
+    const session = await DebugSession.open(keepAlive).finally(() => {
+      delete process.env.FAKE_DAP_PID_FILE;
+    });
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(processAlive(pid)).toBe(true);
+
+    const added = process.listeners('exit').filter((listener) => !before.has(listener));
+    expect(added).toHaveLength(1);
+    (added[0] as (code: number) => void)(0);
+
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false));
+    expect(session.client.isClosed).toBe(true);
+  });
+
+  it('shutdown closes the adapter of the live session', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    await shutdownDebugSessions();
+
+    expect(currentSession()).toBeNull();
+    expect(session.isLive).toBe(false);
+    expect(session.client.isClosed).toBe(true);
+  });
+});
