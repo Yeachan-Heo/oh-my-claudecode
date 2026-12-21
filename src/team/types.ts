@@ -7,10 +7,11 @@
  */
 
 import type { TeamTaskStatus } from './contracts.js';
+import type { CliAgentType } from './model-contract.js';
 import type { WorkerBinaryAttestation } from './binary-attestation.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
-import type { CanonicalTeamRole, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
+import type { CanonicalTeamRole, CliHome, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
 
 /**
  * Immutable identity of the tmux server incarnation selected for a team.
@@ -322,10 +323,12 @@ export interface TeamRecoveryAttempt {
 
 export interface WorkerLaunchDescriptor {
   schema_version: 1;
-  provider: 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  provider: CliAgentType;
   model: string | null;
   binary: string;
   args: string[];
+  /** Set for a custom provider: sha256 of its `team.customProviders` entry when the launch was built. */
+  provider_config_sha256?: string;
   /** Identity of `binary` captured at preflight; present when OMC_WORKER_BINARY_ATTEST=1. */
   binary_attestation?: WorkerBinaryAttestation;
 }
@@ -417,7 +420,7 @@ export interface WorkerInfo {
   name: string;
   index: number;
   role: string;
-  worker_cli?: 'codex' | 'claude' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  worker_cli?: CliAgentType;
   assigned_tasks: string[];
   pid?: number;
   pane_id?: string;
@@ -441,6 +444,8 @@ export interface WorkerInfo {
   proven_unspawned_pane?: boolean;
   operational_state?: 'starting' | 'active' | 'dead' | 'stopped';
   launch_descriptor?: WorkerLaunchDescriptor;
+  /** CLI home of the account this worker's role names. Kept on the worker so a recovered worker gets the same home. */
+  cli_home?: CliHome;
 }
 
 export interface TeamScaleDownAttempt {

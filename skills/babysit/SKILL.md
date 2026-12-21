@@ -85,6 +85,7 @@ Verify the exact repository, PR, base, head branch, and SHA before any mutation.
 - Conflict. Use `fix-merge-conflicts` in its no-rebase mode on an owned checkout. Resolve through a merge commit only. Report to the owner if the branch is not yours.
 - Waiting. Report the missing gate and return control for the next authorized external observation. Do not self-approve or start a watcher.
 - Clear. Report merge-readiness and stop. The user retains the merge decision.
+- Fleet record. When `OMC_FLEET=1`, record the round only after a lane ran (a waiting or clear observation is not recorded: every recorded round counts toward the limit): `omc fleet record --repo <owner/repo> --pr <N> --round <K> --verdict <verdict>`. Verdicts: `progress` (a fix lane pushed), `blocked` (a lane ran and nothing was pushed), `failed` (a lane errored). `blocked` and `failed` both count as failed rounds. Three failed rounds in a row, or `OMC_FLEET_MAX_ROUNDS` records (default 8), escalate the PR with `omc:needs-human` and a comment. When the record reports the escalation, stop and report it. A person clears the escalation with `omc fleet rearm --repo <owner/repo> --pr <N>`. `omc fleet list` shows the PRs under takeover and `omc fleet sweep` releases takeovers stopped longer than `OMC_FLEET_AUTO_RELEASE_DAYS` (default 3). Without the switch, skip the record.
 
 Never merge, rebase, force-push, or approve a review through this skill.
 

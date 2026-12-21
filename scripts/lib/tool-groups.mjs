@@ -38,6 +38,9 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'desktop': 'desktop',
   'acp': 'acp',
   'binary': 'binary',
+  'memory-directives': 'memory-directives',
+  'sandbox': 'sandbox',
+  'effect': 'effect',
   'artifact': 'artifact',
 };
 
@@ -56,6 +59,9 @@ const OPT_IN_GROUPS = [
   'image',
   'acp',
   'binary',
+  'memory-directives',
+  'sandbox',
+  'effect',
   'artifact',
 ];
 

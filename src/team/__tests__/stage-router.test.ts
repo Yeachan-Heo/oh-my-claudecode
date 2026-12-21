@@ -291,4 +291,35 @@ describe('stage-router resolveRoleAssignment', () => {
       expect(snap['code-reviewer'].primary.provider).toBe('codex');
     });
   });
+
+  describe('cli account of a role', () => {
+    const CODEX_2_DIR = '/home/tester/.codex-2';
+    const cfg: PluginConfig = {
+      team: {
+        accounts: [{ id: 'codex-2', type: 'cli', key: { dir: CODEX_2_DIR } }],
+        roleRouting: {
+          critic: { provider: 'codex', account: 'codex-2' },
+        } as TeamRoleRoutingConfig,
+      },
+    };
+
+    it('resolves the account of a role to its CLI home variable and directory', () => {
+      expect(resolveRoleAssignment('critic', cfg).cliHome).toEqual({
+        account: 'codex-2',
+        variable: 'CODEX_HOME',
+        dir: CODEX_2_DIR,
+      });
+    });
+
+    it('gives a role without an account no CLI home', () => {
+      expect(resolveRoleAssignment('executor', cfg).cliHome).toBeUndefined();
+    });
+
+    it('keeps the CLI home out of the Claude fallback of the same role', () => {
+      const snap = buildResolvedRoutingSnapshot(cfg);
+      expect(snap.critic.primary.cliHome?.account).toBe('codex-2');
+      expect(snap.critic.fallback.provider).toBe('claude');
+      expect(snap.critic.fallback.cliHome).toBeUndefined();
+    });
+  });
 });
