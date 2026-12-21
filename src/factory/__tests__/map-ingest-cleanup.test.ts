@@ -398,4 +398,48 @@ describe('tracked gh cleanup', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform !== 'linux')('captures and falls back from Windows child identity probes', () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-win-identity-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\nprintf win-ok\n');
+    chmodSync(join(bin, 'gh'), 0o755);
+    const powershell = join(bin, 'powershell');
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    const oldPlatform = process.env.OMC_FLEET_GH_TEST_PLATFORM;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_TEST_PLATFORM = 'win32';
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    try {
+      writeFileSync(powershell, '#!/bin/sh\nprintf 123456789\n');
+      chmodSync(powershell, 0o755);
+      const okPidFile = join(root, 'ok.pid');
+      process.env.OMC_FLEET_GH_PID_FILE = okPidFile;
+      expect(defaultGhRunner(['--version'], { timeoutMs: 2000 })).toMatchObject({ status: 0, stdout: 'win-ok' });
+      const captured = JSON.parse(readFileSync(okPidFile, 'utf8')) as { pid: number; start: string | null };
+      expect(Number.isInteger(captured.pid)).toBe(true);
+      expect(captured.start).toBe('ticks:123456789');
+
+      writeFileSync(powershell, '#!/bin/sh\nexit 1\n');
+      chmodSync(powershell, 0o755);
+      const fallbackPidFile = join(root, 'fallback.pid');
+      process.env.OMC_FLEET_GH_PID_FILE = fallbackPidFile;
+      expect(defaultGhRunner(['--version'], { timeoutMs: 2000 })).toMatchObject({ status: 0, stdout: 'win-ok' });
+      const fallback = JSON.parse(readFileSync(fallbackPidFile, 'utf8')) as { pid: number; start: string | null };
+      expect(Number.isInteger(fallback.pid)).toBe(true);
+      expect(fallback.start).toBeNull();
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      if (oldPlatform === undefined) delete process.env.OMC_FLEET_GH_TEST_PLATFORM;
+      else process.env.OMC_FLEET_GH_TEST_PLATFORM = oldPlatform;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
