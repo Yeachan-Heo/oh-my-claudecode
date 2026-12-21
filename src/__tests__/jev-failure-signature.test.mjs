@@ -411,6 +411,7 @@ describe('errorSeriesKey', () => {
       'echo banner; declare -A a; v=1 >/dev/null a[foo  bar]=x; declare -p a; false',
       'echo banner; declare -A a; >/dev/null a[foo  bar]=x; declare -p a; false',
       'echo banner; declare -A a; v=1 a[foo  bar]+=x; declare -p a; false',
+      'echo banner; declare -A a; a\\\n[foo  bar]=x; declare -p a; false',
     ];
     for (const command of prefixedDirectArrayAssignments) {
       expect(exit(command)).not.toBe(exit(command.replace('foo  bar', 'foo bar')));
@@ -419,6 +420,8 @@ describe('errorSeriesKey', () => {
     const nonAssignmentSubscriptArgument = 'echo banner; >/dev/null echo a[foo  bar]=x';
     expect(exit(nonAssignmentSubscriptArgument)).toBe(exit(nonAssignmentSubscriptArgument.replace('foo  bar', 'foo bar')));
     expect(exit('echo banner; a[foo  bar')).toBe(exit('echo banner; a[foo bar'));
+    const truncatedExtglobChild = 'echo banner; a=(@($(printf fooa';
+    expect(exit(truncatedExtglobChild)).not.toBe(exit('echo banner; a=(@($(printf foob'));
     const quotedArrayElement = 'echo banner; declare -A a=(["v\\"q" [foo  bar]=x); declare -p a; false';
     expect(exit(quotedArrayElement)).not.toBe(exit(quotedArrayElement.replace('[foo  bar]', '[foo bar]')));
     expect(exit(quotedArrayElement)).toBe(exit(quotedArrayElement.replace('; declare -p', ';   declare -p')));
@@ -878,6 +881,10 @@ describe('errorSeriesKey', () => {
       .toBe(exit(`test -f "$(case x in x)   echo 'a  b'; esac)"/missing`));
     expect(exit(bodyEsac))
       .not.toBe(exit(`test -f "$(case x in x) echo 'a b'; esac)"/missing`));
+    const rootArm = 'echo banner; case x in x) false ;; esac';
+    expect(exit(rootArm)).toBe(exit('echo banner; case x in x)\nfalse ;; esac'));
+    expect(exit(rootArm)).toBe(exit('echo banner; case x in x)   false ;; esac'));
+    expect(exit(rootArm)).not.toBe(exit('echo banner; case x in x) true ;; esac'));
   });
 
   it('normalizes continuation newlines after list operators', () => {
@@ -989,6 +996,9 @@ describe('errorSeriesKey', () => {
     const lookupSubscriptAnsiBackslash = "declare -A a=([$'back\\\\slash']=x); echo banner; echo ${a[$'back\\\\slash']:-missing}; false";
     expect(exit(lookupSubscriptAnsiBackslash)).not.toBe(exit(lookupSubscriptAnsiBackslash.replace("$'back\\\\slash']:-missing", "$'back\\\\other']:-missing")));
     expect(exit(lookupSubscriptAnsiBackslash)).toBe(exit(lookupSubscriptAnsiBackslash.replace('; false', ';   false')));
+    const lookupDoubleQuotedSubstitution = "echo banner; declare -A a=(['x]x$(printf foo  bar)']=x); echo \"${a[\"$(printf \"%s\" \"x]x\")\"'$(printf foo  bar)']:-missing}\"; false";
+    expect(exit(lookupDoubleQuotedSubstitution)).not.toBe(exit(lookupDoubleQuotedSubstitution.replace("'$(printf foo  bar)'", "'$(printf foo bar)'")));
+    expect(exit(lookupDoubleQuotedSubstitution)).toBe(exit(lookupDoubleQuotedSubstitution.replace('; false', ';   false')));
     const truncatedLookupSubstitutions = [
       ['echo ${a[$(printf foo', 'echo ${a[$(printf baz'],
       ['echo ${a[${x:-foo', 'echo ${a[${x:-baz'],

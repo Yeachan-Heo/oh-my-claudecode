@@ -306,19 +306,28 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             let assignmentPrefix = false;
             if (atCommandStart && !redirectionTarget) {
               let nameEnd = startAbs;
-              while (nameEnd < command.length && /[A-Za-z0-9_]/.test(command[nameEnd])) nameEnd++;
+              while (nameEnd < command.length) {
+                if (command[nameEnd] === '\\' && command[nameEnd + 1] === '\n') {
+                  nameEnd += 2;
+                  continue;
+                }
+                if (!/[A-Za-z0-9_]/.test(command[nameEnd])) break;
+                nameEnd++;
+              }
+              let headerEnd = nameEnd;
+              while (command[headerEnd] === '\\' && command[headerEnd + 1] === '\n') headerEnd += 2;
               if (nameEnd > startAbs) {
-                if (command[nameEnd] === '[') {
-                  const close = findAssignmentSubscriptEnd(nameEnd, command.length);
+                if (command[headerEnd] === '[') {
+                  const close = findAssignmentSubscriptEnd(headerEnd, command.length);
                   if (close >= 0) {
                     const after = command[close + 1] === '+' ? close + 2 : close + 1;
                     if (command[after] === '=') {
-                      assignmentSubscripts.set(nameEnd, close);
+                      assignmentSubscripts.set(headerEnd, close);
                       assignmentPrefix = true;
                     }
                   }
                 } else {
-                  let after = nameEnd;
+                  let after = headerEnd;
                   if (command[after] === '+') after++;
                   assignmentPrefix = command[after] === '=';
                 }
@@ -596,6 +605,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         if (quote === 'double') {
           if (ch === '\\') {
             k++;
+            continue;
+          }
+          if (ch === '`' || (ch === '$' && (command[k + 1] === '(' || command[k + 1] === '{'))) {
+            k = skipSubstitution(k, end) - 1;
             continue;
           }
           if (ch === '"') quote = null;
@@ -961,7 +974,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         j++;
       }
     }
-    return command.length - 1;
+    return command.length;
   };
   const previousEffectiveIndex = (index) => {
     let j = index - 1;
@@ -1718,6 +1731,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         wordStart = false;
         afterListOperator = false;
       }
+    } else if (ch === ')' && shell === 'Bash' && caseArmClosers.has(i)) {
+      flushSpace();
+      out += ch;
+      top.start = out.length;
+      wordStart = true;
+      afterListOperator = false;
     } else if (ch === '(' && shell === 'Bash' && subshellOpens.has(i)) {
       flushSpace();
       out += ch;
