@@ -318,28 +318,37 @@ function buildTmuxServerIdentity(
 
 function parseTmuxCreationRecord(
   output: string,
-  resourceFields: 3 | 4,
+  resourceFields: 3 | 4 | 5,
   processIdentity: (
     pid: number,
   ) => string | null = currentStrictProcessStartIdentity,
   knownIdentity?: TmuxServerIdentity,
-): { resource: string; paneId: string; identity: TmuxServerIdentity } | null {
+): {
+  resource: string;
+  paneId: string;
+  identity: TmuxServerIdentity;
+  windowId?: string;
+} | null {
   const lines = output.split(/\r?\n/).filter((line) => line.length > 0);
   const candidates = lines.filter(
     (line) => line.split("\t").length === resourceFields,
   );
   if (candidates.length !== 1) return null;
   const fields = candidates[0]!.split("\t");
-  const resource = resourceFields === 4 ? fields[0]! : "";
+  // A 5-field record appends the window's native id after the pid.
+  const trailing = resourceFields === 5 ? 1 : 0;
+  const resource = resourceFields >= 4 ? fields[0]! : "";
   const paneIndex = resourceFields === 3 ? 0 : 1;
   const paneId = fields[paneIndex]!;
-  const socketPath = fields[resourceFields - 2]!;
-  const pid = parseExactPositivePid(fields[resourceFields - 1]!);
+  const socketPath = fields[resourceFields - 2 - trailing]!;
+  const pid = parseExactPositivePid(fields[resourceFields - 1 - trailing]!);
+  const windowId = trailing ? fields[resourceFields - 1]! : undefined;
   if (
-    (resourceFields === 4 && !resource) ||
+    (resourceFields >= 4 && !resource) ||
     !/^%\d+$/.test(paneId) ||
     !pid ||
-    !socketPath
+    !socketPath ||
+    (windowId !== undefined && !/^@\d+$/.test(windowId))
   )
     return null;
   const identity =
@@ -349,7 +358,9 @@ function parseTmuxCreationRecord(
       ? knownIdentity
       : buildTmuxServerIdentity(socketPath, pid, processIdentity);
   if (!identity) return null;
-  return { resource, paneId, identity };
+  return windowId === undefined
+    ? { resource, paneId, identity }
+    : { resource, paneId, identity, windowId };
 }
 
 /**
@@ -3090,6 +3101,7 @@ export async function createTeamSession(
   let detachedCreationKnown = false;
   let createdDetachedSession = false;
   let createdDedicatedWindow = false;
+  let createdDedicatedWindowId: string | undefined;
   // Herdr teams never touch the ambient tmux server, even when invoked inside
   // tmux: a stale TMUX variable must not block a herdr workspace.
   if (inTmux && !herdrBackend) {
@@ -3472,7 +3484,7 @@ export async function createTeamSession(
       "-d",
       "-P",
       "-F",
-      "#S:#I\t#{pane_id}\t#{socket_path}\t#{pid}",
+      "#S:#I\t#{pane_id}\t#{socket_path}\t#{pid}\t#{window_id}",
       "-t",
       `=${targetSession}`,
       "-n",
@@ -3513,7 +3525,7 @@ export async function createTeamSession(
       newWindowResult.outcome === "executed"
         ? parseTmuxCreationRecord(
             newWindowResult.stdout,
-            4,
+            5,
             currentStrictProcessStartIdentity,
             tmuxServerIdentity,
           )
@@ -3548,6 +3560,7 @@ export async function createTeamSession(
     leaderPaneId = newWindowRecord.paneId;
     sessionMode = "dedicated-window";
     createdDedicatedWindow = true;
+    createdDedicatedWindowId = newWindowRecord.windowId;
   }
 
   const teamTarget = sessionAndWindow; // "session:window" or "cmux:workspace" form
@@ -3616,6 +3629,7 @@ export async function createTeamSession(
         sessionMode,
         ...(tmuxServerIdentity ? { tmuxServerIdentity } : {}),
         windowCreatedByCaller: createdDedicatedWindow,
+        createdWindowId: createdDedicatedWindowId,
       });
     } catch {
       return false;
@@ -6129,6 +6143,8 @@ export async function killTeamSession(
     tmuxServerIdentity?: TmuxServerIdentity;
     /** True only when this run created the dedicated window itself. */
     windowCreatedByCaller?: boolean;
+    /** Native `#{window_id}` recorded when this run created the window. */
+    createdWindowId?: string;
   } = {},
 ): Promise<boolean> {
   const sessionMode =
@@ -6226,11 +6242,13 @@ export async function killTeamSession(
       return true;
     }
 
-    // Matching session and index is not ownership: the window must still hold
-    // one of this team's recorded panes before it is killed. A window that the
-    // caller created in this run is owned by its creation record, so the pane
-    // query is skipped for it.
-    if (!options.windowCreatedByCaller) {
+    // Matching session and index is not ownership. A window this run created
+    // is owned by its recorded native window id: an index reused by another
+    // window has a different id and is left alone. Without that id, the window
+    // must still hold one of this team's recorded panes before it is killed.
+    if (options.windowCreatedByCaller && options.createdWindowId) {
+      if (window.id !== options.createdWindowId) return false;
+    } else {
       const recordedPaneIds = [leaderPaneId, ...(workerPaneIds ?? [])].filter(
         (paneId): paneId is string => Boolean(paneId),
       );
