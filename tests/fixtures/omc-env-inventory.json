@@ -178,6 +178,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_DELEGATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER",
       "class": "internal"
     },

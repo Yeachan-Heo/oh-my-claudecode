@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (116 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (117 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 118 entries: 116 canonical skills (88 + 23 dev skills, agent-topology to whats-new, + 5 base skills: aside, ui-design-qa, import-session, migrate-config, guard) + 2 aliases
-      expect(skills).toHaveLength(118);
+      // 119 entries: 117 canonical skills (88 + 23 dev skills, agent-topology to whats-new, + 5 base skills: aside, ui-design-qa, import-session, migrate-config, guard, + the delegate skill of the E07 step) + 2 aliases
+      expect(skills).toHaveLength(119);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -157,6 +157,7 @@ describe('Builtin Skills', () => {
         'deep-interview',
         'deepinit',
         'design-audit',
+        'delegate',
         'diagram',
         'doc-delivery',
         'doc-sync',
@@ -1021,8 +1022,11 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 116 canonical skills: 88 + 23 dev skills (agent-topology to whats-new) + 5 base skills (aside, ui-design-qa, import-session, migrate-config, guard)
-      expect(names).toHaveLength(116);
+  it('classifies all 117 installed skills and 22 installed commands exactly once', () => {
+    const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
+    const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
+    // execute/review/research and graph ship as real skill directories; 117 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new (dev) + aside, ui-design-qa, import-session, migrate-config and guard (base) + delegate (E07 step).
+    expect(skills).toHaveLength(117);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1065,7 +1069,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger (111 canonical + 2 aliases)
-      expect(names).toHaveLength(118); // 116 canonical + 2 aliases (5 base skills added: aside, ui-design-qa, import-session, migrate-config, guard)
+      expect(names).toHaveLength(119); // 117 canonical + 2 aliases (5 base skills and delegate added)
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

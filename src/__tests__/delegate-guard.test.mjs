@@ -1,0 +1,205 @@
+/**
+ * The delegate guard (OMC_DELEGATE=1): a refusal of send on level 1, a refusal of a hard block on every level, the audit
+ * journal of the send, draft, admin and hard-block calls, and the fail-open read of the delegate file. The unit tests call
+ * scripts/lib/delegate-guard.mjs; the hook test runs scripts/pre-tool-enforcer.mjs as Claude Code does.
+ */
+import { execFile } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import process from 'node:process';
+import { fileURLToPath, URL } from 'node:url';
+import { afterAll, describe, expect, it } from 'vitest';
+import { delegateGuardDenial } from '../../scripts/lib/delegate-guard.mjs';
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const CLEANUPS = [];
+
+afterAll(() => {
+  for (const path of CLEANUPS.splice(0)) rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+});
+
+function makeProject(config) {
+  const root = mkdtempSync(join(tmpdir(), 'delegate-guard-'));
+  CLEANUPS.push(root);
+  const cwd = join(root, 'project');
+  const stateDir = join(root, 'state');
+  mkdirSync(join(cwd, '.omc'), { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  if (config !== undefined) writeFileSync(join(cwd, '.omc', 'delegate.jsonc'), typeof config === 'string' ? config : JSON.stringify(config));
+  return { root, cwd, stateDir };
+}
+
+const TOOLS = {
+  read: ['mcp__gmail__search*'],
+  draft: ['mcp__gmail__draft*'],
+  send: ['mcp__gmail__send*'],
+  admin: ['mcp__gmail__settings*'],
+};
+
+function call(project, toolName, extra = {}) {
+  const data = { session_id: 'session-1', tool_name: toolName, tool_input: { body: 'SECRET-BODY' }, ...extra };
+  return delegateGuardDenial(toolName, data, { cwd: project.cwd, stateDir: project.stateDir, env: {} });
+}
+
+/** The journal files under a state directory: the hook derives its own state root (OMC_STATE_DIR, then the workspace id). */
+function journalFiles(dir) {
+  let entries = [];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries.flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return journalFiles(path);
+    return entry.name === 'audit.jsonl' && basename(dir) === 'delegate' ? [path] : [];
+  });
+}
+
+function auditText(project) {
+  const files = journalFiles(project.stateDir);
+  if (files.length === 0) return null;
+  return files.map((file) => readFileSync(file, 'utf8')).join('');
+}
+
+function auditRows(project) {
+  const text = auditText(project);
+  return text === null ? null : text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+}
+
+describe('delegate guard decisions (sub-step 2)', () => {
+  it('refuses send on level 1 with the fixed reason', () => {
+    const project = makeProject({ level: 1, tools: TOOLS });
+    expect(call(project, 'mcp__gmail__send_message')).toBe('[DELEGATE] level 1 allows read and draft only');
+  });
+
+  it('passes send on level 2 and leaves the question to the native ask rule', () => {
+    const project = makeProject({ level: 2, tools: TOOLS });
+    expect(call(project, 'mcp__gmail__send_message')).toBeNull();
+    expect(auditRows(project)).toEqual([expect.objectContaining({ class: 'send', level: 2, decision: 'ask' })]);
+  });
+
+  it('passes send on level 3 without a question', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: [] });
+    expect(call(project, 'mcp__gmail__send_message')).toBeNull();
+  });
+
+  it('refuses a hard block on every level', () => {
+    for (const level of [1, 2, 3]) {
+      const project = makeProject({ level, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+      expect(call(project, 'mcp__gmail__export_contacts'), `level ${level}`).toContain('hard block');
+    }
+  });
+
+  it('passes a read and a draft at every level', () => {
+    const project = makeProject({ level: 1, tools: TOOLS });
+    expect(call(project, 'mcp__gmail__search_threads')).toBeNull();
+    expect(call(project, 'mcp__gmail__draft_reply')).toBeNull();
+  });
+
+  it('gives no decision and writes no row for a tool outside the classes', () => {
+    const project = makeProject({ level: 1, tools: TOOLS });
+    expect(call(project, 'Bash')).toBeNull();
+    expect(auditRows(project)).toBeNull();
+  });
+
+  it('gives no decision without a delegate file', () => {
+    const project = makeProject(undefined);
+    expect(call(project, 'mcp__gmail__send_message')).toBeNull();
+  });
+
+  it('refuses every call while the delegate file is invalid, with the reason', () => {
+    const project = makeProject('{ "level": 9 }');
+    expect(call(project, 'mcp__gmail__search_threads')).toContain('[DELEGATE] .omc/delegate.jsonc is invalid');
+  });
+
+  it('passes when the delegate file cannot be read (fail-open on a read error)', () => {
+    const project = makeProject(undefined);
+    mkdirSync(join(project.cwd, '.omc', 'delegate.jsonc'));
+    expect(call(project, 'mcp__gmail__send_message')).toBeNull();
+  });
+});
+
+describe('delegate audit journal (sub-step 3)', () => {
+  it('writes one row per send, draft, admin and hard-block call, without the message content', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    call(project, 'mcp__gmail__send_message');
+    call(project, 'mcp__gmail__draft_reply');
+    call(project, 'mcp__gmail__export_contacts');
+    const rows = auditRows(project);
+    expect(rows).toHaveLength(3);
+    expect(rows.map((row) => row.class)).toEqual(['send', 'draft', 'hardBlock']);
+    for (const row of rows) {
+      expect(row).toEqual(expect.objectContaining({
+        ts: expect.any(String),
+        session_id: 'session-1',
+        tool_name: expect.any(String),
+        level: 3,
+        decision: expect.any(String),
+        input_sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+      }));
+    }
+    expect(auditText(project)).not.toContain('SECRET-BODY');
+  });
+
+  it('keeps the decision when the journal directory cannot be written', () => {
+    const project = makeProject({ level: 1, tools: TOOLS });
+    writeFileSync(join(project.stateDir, 'delegate'), 'a file where the journal directory should be');
+    expect(call(project, 'mcp__gmail__send_message')).toBe('[DELEGATE] level 1 allows read and draft only');
+    expect(readdirSync(project.stateDir)).toEqual(['delegate']);
+  });
+});
+
+describe('delegate guard in the PreToolUse hook (sub-step 2)', () => {
+  function runHook(project, input, env) {
+    return new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, [join(ROOT, 'scripts', 'pre-tool-enforcer.mjs')], {
+        cwd: project.cwd,
+        encoding: 'utf8',
+        timeout: 60_000,
+        env: {
+          ...process.env,
+          HOME: project.root,
+          USERPROFILE: project.root,
+          CLAUDE_CONFIG_DIR: join(project.root, '.claude'),
+          CLAUDE_PLUGIN_ROOT: '',
+          DISABLE_OMC: '',
+          OMC_SKIP_HOOKS: '',
+          OMC_JEV: '',
+          OMC_STATE_DIR: project.stateDir,
+          OMC_DELEGATE: '1',
+          ...env,
+        },
+      }, (error, stdout) => {
+        if (error) return reject(error);
+        resolve(JSON.parse(stdout.trim()));
+      });
+      child.stdin.end(JSON.stringify({ cwd: project.cwd, session_id: 'session-1', tool_use_id: 'toolu_1', ...input }));
+    });
+  }
+
+  it('denies send on level 1 through the hook output', async () => {
+    const project = makeProject({ level: 1, tools: TOOLS });
+    const output = await runHook(project, { tool_name: 'mcp__gmail__send_message', tool_input: { body: 'x' } });
+    expect(output.hookSpecificOutput).toMatchObject({
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringContaining('[DELEGATE] level 1 allows read and draft only'),
+    });
+  });
+
+  it('gives no permission decision for send on level 2 and still journals the call', async () => {
+    const project = makeProject({ level: 2, tools: TOOLS });
+    const output = await runHook(project, { tool_name: 'mcp__gmail__send_message', tool_input: { body: 'x' } });
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    expect(auditRows(project)).toEqual([expect.objectContaining({ class: 'send', decision: 'ask' })]);
+  });
+
+  it('leaves the call alone when the switch is off', async () => {
+    const project = makeProject({ level: 1, tools: TOOLS });
+    const output = await runHook(project, { tool_name: 'mcp__gmail__send_message', tool_input: { body: 'x' } }, { OMC_DELEGATE: '' });
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    expect(auditRows(project)).toBeNull();
+  });
+});

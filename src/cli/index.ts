@@ -74,6 +74,7 @@ import { publicCheckCommand } from './commands/public-check.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
+import { buildDelegateCommand } from './commands/delegate.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
@@ -2296,6 +2297,7 @@ program.addCommand(sshCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(buildPolicyCommand());
+program.addCommand(buildDelegateCommand());
 
 /**
  * Returns the fully-configured commander program.

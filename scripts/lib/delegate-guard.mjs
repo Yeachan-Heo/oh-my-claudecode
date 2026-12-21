@@ -1,0 +1,81 @@
+/**
+ * The delegate guard of the PreToolUse hook (opt-in: OMC_DELEGATE=1). It refuses a send call on level 1 and a hard block on
+ * every level; level 2 send gives no decision here, the native ask rule of the permissions asks. A call outside the classes
+ * gives no decision. A delegate file that exists but cannot be read passes the call: the guard opens on a read error and
+ * never refuses on its own failure. An invalid delegate file refuses every call, with the findings, until it is fixed.
+ * The permission rules that `omc delegate init` prints are the second line of defence, for calls the hook does not see.
+ *
+ * The audit journal `<state dir>/delegate/audit.jsonl` takes one row per call of the send, draft, admin and hard-block
+ * classes (not read). A row holds the time, the session, the tool name, the class, the level, the decision (deny, ask or
+ * pass) and a SHA-256 of the tool input; the input itself is never written. It is skipped when the file sets audit false,
+ * and a failed write never changes the decision. Rotation follows OMC_JEV_LOG_MAX_MB like the Jev logs.
+ */
+
+import { createHash } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { classifyDelegateTool, readDelegateConfig } from './delegate-config.mjs';
+import { appendRegularFile } from './regular-file.mjs';
+import { resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
+
+const LEVEL_1_SEND_REASON = '[DELEGATE] level 1 allows read and draft only';
+const JOURNALED_CLASSES = new Set(['send', 'draft', 'admin', 'hardBlock']);
+
+function sessionIdOf(data) {
+  if (typeof data?.session_id === 'string') return data.session_id;
+  if (typeof data?.sessionId === 'string') return data.sessionId;
+  return null;
+}
+
+function journal({ stateDir, env, now, data, toolName, klass, level, decision }) {
+  if (!stateDir) return;
+  try {
+    const dir = join(stateDir, 'delegate');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, 'audit.jsonl');
+    rotateJevLog(path, resolveJevLogMaxBytes(env), now);
+    const input = data?.tool_input ?? data?.toolInput ?? null;
+    const row = {
+      ts: now.toISOString(),
+      session_id: sessionIdOf(data),
+      tool_name: toolName,
+      class: klass,
+      level,
+      decision,
+      input_sha256: createHash('sha256').update(JSON.stringify(input) ?? 'null').digest('hex'),
+    };
+    appendRegularFile(path, `${JSON.stringify(row)}\n`);
+  } catch {
+    // The journal never changes a decision.
+  }
+}
+
+/**
+ * The refusal text for a call of the tool `toolName`, or null when the guard gives no decision. `data` is the hook input;
+ * `cwd` is the working directory of the session, where the delegate file is read; `stateDir` holds the journal.
+ */
+export function delegateGuardDenial(toolName, data, { cwd, stateDir, env = {}, now = new Date() }) {
+  let loaded;
+  try {
+    loaded = readDelegateConfig(cwd);
+  } catch {
+    return null;
+  }
+  if (!loaded.exists) return null;
+  if (loaded.config === null) {
+    return `[DELEGATE] .omc/delegate.jsonc is invalid: ${loaded.findings.join('; ')}`;
+  }
+  const config = loaded.config;
+  const klass = classifyDelegateTool(config, toolName);
+  if (klass === null) return null;
+
+  let reason = null;
+  if (klass === 'hardBlock') reason = `[DELEGATE] "${toolName}" is a hard block and is never allowed`;
+  else if (klass === 'send' && config.level === 1) reason = LEVEL_1_SEND_REASON;
+  const decision = reason !== null ? 'deny' : klass === 'send' && config.level === 2 ? 'ask' : 'pass';
+
+  if (JOURNALED_CLASSES.has(klass) && config.audit !== false) {
+    journal({ stateDir, env, now, data, toolName, klass, level: config.level, decision });
+  }
+  return reason;
+}
