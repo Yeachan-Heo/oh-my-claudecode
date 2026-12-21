@@ -38,6 +38,7 @@ import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
 import { parseHookInvocation } from '../../scripts/lib/hook-command-normalizer.mjs';
+import { hookIntegrityMode, storeBaseline } from '../../scripts/lib/hook-integrity.mjs';
 import { buildStatusLineCommand as buildSharedStatusLineCommand, isOmcStatusLine } from '../../scripts/lib/hud-statusline.mjs';
 
 /** Claude Code configuration directory */
@@ -312,6 +313,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
+  'completion-claim.mjs',
   'config-dir.mjs',
   'model-routing-override-message.mjs',
   'plan-turn-guard.mjs',
@@ -994,6 +996,16 @@ function ensureStandaloneHookScripts(log: (msg: string) => void): void {
   }
 
   log('  Installed standalone hook scripts');
+
+  // A standalone directory has no hooks.json, so its baseline names the files the installer just copied (read back by
+  // `omc hook-integrity verify --root`). Nothing is stored unless OMC_HOOK_INTEGRITY is warn or enforce.
+  if (hookIntegrityMode()) {
+    storeBaseline(HOOKS_DIR, getOmcRoot(process.cwd()), [
+      ...STANDALONE_HOOK_TEMPLATE_FILES,
+      ...STANDALONE_HOOK_LIB_FILES.map((filename) => `lib/${filename}`),
+    ], VERSION);
+    log('  Stored standalone hook integrity baseline');
+  }
 }
 
 export function mergeHookGroups(

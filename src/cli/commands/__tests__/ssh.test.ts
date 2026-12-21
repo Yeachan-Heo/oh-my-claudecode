@@ -326,6 +326,30 @@ describe('omc ssh add, list, remove', () => {
   });
 });
 
+describe.skipIf(!posix)('omc ssh add --root', () => {
+  it('stores the canonical root that the remote shell reports', async () => {
+    installFake('ssh', "printf '/srv/app\\n'");
+    await run(['add', 'prod', 'example.com', '--root', '/home/u/app']);
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com', root: '/srv/app' }]);
+  });
+
+  it('refuses a root that is not an absolute path, before ssh runs', async () => {
+    installFake('ssh', `echo ran > "${join(root, 'ssh-ran')}"`);
+    await run(['add', 'prod', 'example.com', '--root', 'app']);
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(userRegistryPath())).toBe(false);
+    expect(existsSync(join(root, 'ssh-ran'))).toBe(false);
+  });
+
+  it('refuses the host when the remote directory cannot be entered', async () => {
+    installFake('ssh', 'exit 1');
+    await run(['add', 'prod', 'example.com', '--root', '/home/u/app']);
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+});
+
 describe.skipIf(!posix)('omc ssh add --trust-host', () => {
   beforeEach(() => {
     installFake(

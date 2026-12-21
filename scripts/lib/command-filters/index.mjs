@@ -1,0 +1,83 @@
+/**
+ * Output filters per Bash command, run by the PostToolUse hook (scripts/post-tool-verifier.mjs) before the generic
+ * compressor (scripts/lib/tool-output-compress.mjs). A filter is chosen by the command text. A compound or piped command
+ * (`|`, `&&`, `;`, `&`, redirections, `$(`, backticks, newlines) and a command that starts with `rtk ` get no filter, so
+ * their output reaches the model unchanged. A filter result is used only when it saves at least the generic minimum.
+ */
+
+import { Buffer } from 'node:buffer';
+
+import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO } from '../tool-output-compress.mjs';
+import { CARGO_FILTERS } from './cargo.mjs';
+import { DOCKER_FILTERS } from './docker.mjs';
+import { GIT_FILTERS } from './git.mjs';
+import { GROUPED_FILTERS } from './grouped.mjs';
+import { JS_FILTERS } from './js-test.mjs';
+import { PYTHON_FILTERS } from './python.mjs';
+
+const COMPOUND = /[|&;<>`\n]|\$\(/;
+const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g; // eslint-disable-line no-control-regex
+
+const filters = [];
+
+/**
+ * Adds a filter: `{ id, match, apply, fixtures }`. `match` is a RegExp without the g or y flag, tested against the trimmed
+ * command; `apply(text)` returns the cut text; `fixtures` lists `{ file, command }` samples under fixtures/command-output/.
+ * The first registered filter whose `match` fits a command wins. Throws on invalid input or a repeated id.
+ */
+export function registerCommandFilter({ id, match, apply, fixtures }) {
+  if (typeof id !== 'string' || id === '') throw new TypeError('a command filter needs an id');
+  if (!(match instanceof RegExp) || match.global || match.sticky) {
+    throw new TypeError(`command filter ${id} needs a RegExp match without the g or y flag`);
+  }
+  if (typeof apply !== 'function') throw new TypeError(`command filter ${id} needs an apply function`);
+  if (!Array.isArray(fixtures)) throw new TypeError(`command filter ${id} needs a fixtures array`);
+  if (filters.some((filter) => filter.id === id)) throw new Error(`command filter ${id} is registered already`);
+  filters.push({ id, match, apply, fixtures });
+}
+
+/** The filter for a command text: `{ id, apply }`, or null when no filter applies. */
+export function filterFor(command) {
+  if (typeof command !== 'string') return null;
+  const text = command.trim();
+  if (text === '' || COMPOUND.test(text) || text.startsWith('rtk ')) return null;
+  const filter = filters.find((candidate) => candidate.match.test(text));
+  return filter ? { id: filter.id, apply: filter.apply } : null;
+}
+
+/** The registered filters, in the order they are tried. */
+export function commandFilters() {
+  return filters.slice();
+}
+
+/**
+ * Cuts a tool result with the filter of its command. Returns `{ id, text }`, or null when no filter applies, the filter
+ * throws, or its result saves less than the generic compressor requires (1 KiB and 20%). ANSI sequences are removed first.
+ */
+export function runCommandFilter(command, text) {
+  const filter = filterFor(command);
+  if (!filter) return null;
+  const plain = text.replace(ANSI, '');
+  let out;
+  try {
+    out = filter.apply(plain);
+  } catch {
+    return null;
+  }
+  if (typeof out !== 'string') return null;
+  const inputBytes = Buffer.byteLength(plain, 'utf8');
+  const savedBytes = inputBytes - Buffer.byteLength(out, 'utf8');
+  if (savedBytes < COMPRESS_MIN_SAVED_BYTES || savedBytes < inputBytes * COMPRESS_MIN_SAVED_RATIO) return null;
+  return { id: filter.id, text: out };
+}
+
+for (const filter of [
+  ...GIT_FILTERS,
+  ...CARGO_FILTERS,
+  ...JS_FILTERS,
+  ...PYTHON_FILTERS,
+  ...DOCKER_FILTERS,
+  ...GROUPED_FILTERS,
+]) {
+  registerCommandFilter(filter);
+}

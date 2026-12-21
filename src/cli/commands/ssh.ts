@@ -20,11 +20,13 @@ import {
   projectSshHostsPath,
   readSshHostFileEntries,
   sshHostScopeSchema,
+  sshTargetArgs,
   userSshHostsPath,
   validateSshHostEntry,
   type SshHostEntry,
   type SshHostScope,
 } from '../../lib/ssh-hosts.js';
+import { quotePosix, runSsh } from '../../tools/ssh/transport.js';
 import { integerOption } from '../utils/integer-option.js';
 
 export type ConfirmTrust = (question: string) => Promise<boolean>;
@@ -40,6 +42,7 @@ interface AddOptions {
   user?: string;
   port?: number;
   key?: string;
+  root?: string;
   scope: string;
   trustHost?: boolean;
 }
@@ -273,11 +276,28 @@ async function guard(task: () => Promise<number>): Promise<void> {
   if (code !== 0) process.exitCode = code;
 }
 
+/** The canonical form of a remote directory: the physical path that the host's shell reports after `cd`. */
+async function resolveRemoteRoot(
+  entry: SshHostEntry,
+  root: string,
+): Promise<{ ok: true; root: string } | { ok: false; message: string }> {
+  const run = await runSsh([...sshTargetArgs(entry), `cd -- ${quotePosix(root)} && pwd -P`], COMMAND_TIMEOUT_MS);
+  if (run.failure !== undefined || run.timedOut) {
+    return { ok: false, message: `ssh did not answer for "${entry.name}"` };
+  }
+  const canonical = run.stdout.trim().split('\n').pop()?.trim() ?? '';
+  if (run.exitCode !== 0 || !canonical.startsWith('/')) {
+    return { ok: false, message: `root "${root}" is not a directory on "${entry.name}" (exit code ${run.exitCode})` };
+  }
+  return { ok: true, root: canonical };
+}
+
 function describeEntry(host: SshHostEntry & { scope: SshHostScope }): string {
   const target = host.user !== undefined ? `${host.user}@${host.host}` : host.host;
   const port = host.port !== undefined ? `  port ${host.port}` : '';
   const key = host.key !== undefined ? `  key ${host.key}` : '';
-  return `${host.name}  ${target}${port}${key}  [${host.scope}]`;
+  const root = host.root !== undefined ? `  root ${host.root}` : '';
+  return `${host.name}  ${target}${port}${key}${root}  [${host.scope}]`;
 }
 
 export function sshCommand(options: SshCommandOptions = {}): Command {
@@ -292,6 +312,7 @@ export function sshCommand(options: SshCommandOptions = {}): Command {
     .option('--user <user>', 'remote user')
     .option('--port <n>', 'remote port', integerOption(1, 65535))
     .option('--key <path>', 'identity file, resolved to an absolute path')
+    .option('--root <path>', 'absolute remote directory for the ssh file tools, resolved on the host and stored canonical')
     .option('--scope <scope>', 'user or project registry', 'user')
     .option('--trust-host', 'fetch the host key with ssh-keyscan, show its fingerprint, and add it to known_hosts after confirmation')
     .action(async (name: string, host: string, addOptions: AddOptions) => {
@@ -370,6 +391,7 @@ async function addHost(
   if (options.user !== undefined) candidate.user = options.user;
   if (options.port !== undefined) candidate.port = options.port;
   if (options.key !== undefined) candidate.key = resolve(options.key);
+  if (options.root !== undefined) candidate.root = options.root;
   const check = validateSshHostEntry(candidate);
   if (!check.ok) {
     console.error(`host not added: ${check.reason}`);
@@ -383,6 +405,15 @@ async function addHost(
     return 1;
   };
   if (nameTaken(readSshHostFileEntries(initialPath))) return refuseTaken();
+
+  if (check.entry.root !== undefined) {
+    const resolved = await resolveRemoteRoot(check.entry, check.entry.root);
+    if (resolved.ok === false) {
+      console.error(`host not added: ${resolved.message}`);
+      return 1;
+    }
+    check.entry.root = resolved.root;
+  }
 
   // The key is confirmed before anything is written. The registry is read again after the prompt, which can wait for
   // a long time, so an entry added meanwhile is kept. known_hosts changes only after the registry is written, under

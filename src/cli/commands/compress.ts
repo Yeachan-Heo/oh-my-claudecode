@@ -1,0 +1,183 @@
+/**
+ * `omc compress stats` - the bytes saved by the tool-result compression, read from the savings log that the PostToolUse hook writes
+ * under OMC_COMPRESS_OUTPUT. `omc compress simulate <file>` - what the cut would save on a file; it writes nothing.
+ *
+ * A percentage is the byte ratio of the tool results. Tokens are bytes / 4 and approximate; the saving on the bill is smaller.
+ */
+
+import { Buffer } from 'node:buffer';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { readSavingsRows, savingsLogPath, type SavingsRow } from '../../../scripts/lib/compress-savings-log.mjs';
+import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import {
+  COMPRESS_MIN_INPUT_BYTES,
+  COMPRESS_MIN_SAVED_BYTES,
+  COMPRESS_MIN_SAVED_RATIO,
+  compressToolOutput,
+} from '../../../scripts/lib/tool-output-compress.mjs';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** The savings log keeps 30 days of rows, so a window cannot reach further back. */
+const MAX_WINDOW_DAYS = 30;
+const DEFAULT_SINCE = '7d';
+const DEFAULT_TOOL = 'Bash';
+const GROUP_FIELDS = ['tool', 'kind', 'rule', 'agent'] as const;
+type GroupField = (typeof GROUP_FIELDS)[number];
+const NOTE = 'Percentages are the byte ratio of the tool results. Tokens are bytes / 4, approximate; the saving on the bill is smaller.';
+
+export interface CompressStatsOptions {
+  since?: string;
+  by?: string;
+  json?: boolean;
+}
+
+export interface CompressSimulateOptions {
+  tool?: string;
+  json?: boolean;
+}
+
+interface Totals {
+  rows: number;
+  before: number;
+  after: number;
+  saved: number;
+  pct: number;
+}
+
+interface GroupTotals extends Totals {
+  key: string;
+}
+
+function isGroupField(value: string): value is GroupField {
+  return (GROUP_FIELDS as readonly string[]).includes(value);
+}
+
+/** The start of a window in epoch milliseconds: `today` is local midnight, `<N>d` is N days before `now`. */
+export function windowStart(since: string, now: number): number {
+  if (since === 'today') {
+    const midnight = new Date(now);
+    midnight.setHours(0, 0, 0, 0);
+    return midnight.getTime();
+  }
+  const match = /^(\d+)d$/.exec(since);
+  const days = match ? Number(match[1]) : Number.NaN;
+  if (!(days >= 1 && days <= MAX_WINDOW_DAYS)) {
+    throw new Error(`--since takes "today" or a number of days from 1d to ${MAX_WINDOW_DAYS}d, got "${since}"`);
+  }
+  return now - days * DAY_MS;
+}
+
+function percent(saved: number, before: number): number {
+  return before === 0 ? 0 : Math.round((saved / before) * 1000) / 10;
+}
+
+const tokens = (bytes: number): number => Math.round(bytes / 4);
+
+function totalsOf(rows: SavingsRow[]): Totals {
+  let before = 0;
+  let after = 0;
+  for (const row of rows) {
+    before += row.before;
+    after += row.after;
+  }
+  const saved = before - after;
+  return { rows: rows.length, before, after, saved, pct: percent(saved, before) };
+}
+
+function groupsOf(rows: SavingsRow[], field: GroupField): GroupTotals[] {
+  const byKey = new Map<string, SavingsRow[]>();
+  for (const row of rows) {
+    const value = row[field];
+    const key = value ? String(value) : '(none)';
+    const members = byKey.get(key);
+    if (members) members.push(row);
+    else byKey.set(key, [row]);
+  }
+  return [...byKey]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([key, members]) => ({ key, ...totalsOf(members) }));
+}
+
+const totalsLine = (t: Totals): string =>
+  `before ${t.before} B, after ${t.after} B, saved ${t.saved} B (${t.pct.toFixed(1)}%)`;
+
+/** `omc compress stats`: prints the savings of the window, optionally grouped. Exit code 1 for a bad option or an unreadable log. */
+export function compressStatsCommand(
+  options: CompressStatsOptions,
+  directory: string = process.cwd(),
+  now: number = Date.now(),
+): number {
+  const since = options.since ?? DEFAULT_SINCE;
+  const by = options.by;
+  if (by !== undefined && !isGroupField(by)) {
+    console.error(`omc compress stats: --by takes one of ${GROUP_FIELDS.join(', ')}, got "${by}"`);
+    return 1;
+  }
+  let rows: SavingsRow[];
+  try {
+    rows = readSavingsRows(savingsLogPath(getOmcRoot(directory)), windowStart(since, now));
+  } catch (error) {
+    console.error(`omc compress stats: ${(error as Error).message}`);
+    return 1;
+  }
+  const total = totalsOf(rows);
+  const groups = by === undefined ? undefined : groupsOf(rows, by);
+
+  if (options.json) {
+    console.log(JSON.stringify({ since, ...total, ...(by === undefined ? {} : { by, groups }) }, null, 2));
+    return 0;
+  }
+  const lines = [
+    `Tool-result compression, since ${since}: ${total.rows} calls`,
+    totalsLine(total),
+    `tokens, approximate (bytes / 4): before ${tokens(total.before)}, after ${tokens(total.after)}, saved ${tokens(total.saved)}`,
+  ];
+  if (groups !== undefined) {
+    lines.push(`by ${by}:`);
+    for (const group of groups) lines.push(`  ${group.key}: ${group.rows} calls, ${totalsLine(group)}`);
+  }
+  lines.push(NOTE);
+  console.log(lines.join('\n'));
+  return 0;
+}
+
+/**
+ * `omc compress simulate <file>`: runs the cut on the file as a result of `--tool` (Bash by default) and prints the kind and the
+ * sizes. The cut runs without a store, so nothing is written. Exit code 1 when the file cannot be read.
+ */
+export function compressSimulateCommand(file: string, options: CompressSimulateOptions): number {
+  const tool = options.tool ?? DEFAULT_TOOL;
+  let before: number;
+  let cut: ReturnType<typeof compressToolOutput>;
+  try {
+    const text = readRegularFile(file);
+    before = Buffer.byteLength(text, 'utf8');
+    cut = compressToolOutput({ toolName: tool, text });
+  } catch (error) {
+    console.error(`omc compress simulate: cannot cut ${file}: ${(error as Error).message}`);
+    return 1;
+  }
+  const kind = cut?.kind ?? 'none';
+  const saved = cut?.savedBytes ?? 0;
+  const after = before - saved;
+  const pct = percent(saved, before);
+
+  if (options.json) {
+    console.log(JSON.stringify({ tool, kind, before, after, saved, pct }, null, 2));
+    return 0;
+  }
+  const lines = [
+    `kind=${kind} tool=${tool}`,
+    `before=${before} B after=${after} B saved=${saved} B (${pct.toFixed(1)}%)`,
+    `tokens, approximate (bytes / 4): before ${tokens(before)}, after ${tokens(after)}, saved ${tokens(saved)}`,
+  ];
+  if (kind === 'none') {
+    lines.push(
+      `not cut: a Read, Edit, Write or NotebookEdit result is never cut; a text under ${COMPRESS_MIN_INPUT_BYTES} B, or a cut that saves ` +
+        `under ${COMPRESS_MIN_SAVED_BYTES} B and ${COMPRESS_MIN_SAVED_RATIO * 100}%, is left as it is`,
+    );
+  }
+  lines.push('nothing was written: this is a dry run', NOTE);
+  console.log(lines.join('\n'));
+  return 0;
+}
