@@ -36,7 +36,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a project memory directive by id.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
-  [TOOL_CATEGORIES.COMPRESS]: 'compress: ctx_compress cuts a file or text on request; output_fetch reads the original back by its hash.',
+  [TOOL_CATEGORIES.COMPRESS]: 'compress: ctx_compress cuts a file or text on request; output_fetch, when the output category is on, reads the original back by its hash.',
 };
 
 /**

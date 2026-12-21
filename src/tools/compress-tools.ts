@@ -5,14 +5,16 @@
  * sums. The cut text comes from outside the model's context, so the reply frames it as untrusted.
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { appendSavingsRows, savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { ftsStoreUnavailableReason } from '../../scripts/lib/fts-store.mjs';
-import { readRegularFile } from '../../scripts/lib/regular-file.mjs';
+import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { compressToolOutput, indexOriginal, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
 import { REDACT_BUDGET_MS, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
+import { TOOL_CATEGORIES } from '../constants/index.js';
+import { parseDisabledGroups } from '../mcp/disable-tools.js';
 import { resolveSessionId } from '../lib/session-id.js';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
@@ -51,11 +53,24 @@ const currentSession = (): string => resolveSessionId({ context: 'cli' }) ?? 'un
 // The subagent that made the call, from OMC_AGENT_ID. Null for the main agent.
 const currentAgent = (): string | null => process.env.OMC_AGENT_ID?.trim() || null;
 
-// The text of a project file. A relative path is read from the project root; the file must lie inside it.
+// output_fetch is in the output category: OMC_DISABLE_TOOLS=output hides it, and then the reply does not name it.
+const outputFetchOn = (): boolean => !parseDisabledGroups(process.env.OMC_DISABLE_TOOLS).has(TOOL_CATEGORIES.OUTPUT);
+
+// The text of a project file. A relative path is read from the project root; the file must lie inside it. openRegularFile refuses a
+// FIFO, a device or a directory without waiting for a writer. The size is read from the open descriptor, and the bytes read are
+// checked too, so a file that grows after the check is refused.
 function readProjectFile(path: string): string {
   const file = resolveToolFile(isAbsolute(path) ? path : join(validateWorkingDirectory(), path), { insideProject: true });
-  if (statSync(file).size > FILE_MAX_BYTES) throw new Error(`ctx_compress: ${path} is larger than 50 MiB`);
-  return readFileSync(file, 'utf8');
+  const tooLarge = new Error(`ctx_compress: ${path} is larger than 50 MiB`);
+  const fd = openRegularFile(file);
+  try {
+    if (fstatSync(fd).size > FILE_MAX_BYTES) throw tooLarge;
+    const bytes = readFileSync(fd);
+    if (bytes.length > FILE_MAX_BYTES) throw tooLarge;
+    return bytes.toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // Masks the text, cuts it, keeps the masked original in the output index and the state root, and writes the savings row.
@@ -106,16 +121,16 @@ function compressText(label: string, raw: string): Reply {
     `savings_percent=${(((originalBytes - compressedBytes) / originalBytes) * 100).toFixed(1)}`,
     `transforms=${result.kind}]`,
   ].join(' ');
-  const retrieve = `retrieve: output_fetch {sha: ${sha}, pattern}`;
+  const tail = outputFetchOn() ? [`retrieve: output_fetch {sha: ${sha}, pattern}`] : [];
   // The meta and retrieve lines always fit; the cut text takes what is left of the reply.
-  const fixed = Buffer.byteLength([meta, frameUntrusted('', frame), retrieve].join('\n'), 'utf8');
+  const fixed = Buffer.byteLength([meta, frameUntrusted('', frame), ...tail].join('\n'), 'utf8');
   const body = capToolText(result.text, REPLY_MAX_BYTES - fixed);
-  return reply([meta, frameUntrusted(body, frame), retrieve].join('\n'));
+  return reply([meta, frameUntrusted(body, frame), ...tail].join('\n'));
 }
 
 const ctxCompressTool = {
   name: 'ctx_compress',
-  description: 'Compress a file of this project (path) or a text (content) on request. Returns the compressed text and a hash: output_fetch {sha: hash} reads the original back. A text the cut does not shrink enough is not returned.',
+  description: 'Compress a file of this project (path) or a text (content) on request. Returns the compressed text and a hash; when the output category is on, output_fetch {sha: hash} reads the original back. A text the cut does not shrink enough is not returned.',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: ctxCompressSchema,
   handler: async (args: unknown): Promise<Reply> => {
@@ -170,7 +185,7 @@ function summary(label: string, totals: Totals): string {
 
 const ctxStatsTool = {
   name: 'ctx_stats',
-  description: 'Sums of ctx_compress: compressions and bytes before and after, for the session (default) or for all sessions kept in the savings log (30 days); subagent rows are shown apart.',
+  description: "Sums of ctx_compress: compressions and bytes before and after, for the session (default) or for all sessions kept in the savings log (30 days); subagent rows are shown apart. The session is OMC_SESSION_ID; without it every call shares the session 'unknown'.",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   schema: ctxStatsSchema,
   handler: async (args: unknown): Promise<Reply> => {
