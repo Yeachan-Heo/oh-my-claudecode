@@ -196,13 +196,13 @@ function run(store, fallback, action) {
 
 /**
  * Opens (creating when missing) the index `name` under `<stateRoot>/state/fts`. `retentionDays` is a positive integer or
- * null (no expiry); it is stored in the file, so the session-start purge (pruneFtsStores) uses it. Returns null when the
- * index is unavailable; a schema newer than this code throws.
+ * null (no expiry); when given, it is stored in the file, so the session-start purge (pruneFtsStores) uses it. When omitted,
+ * the stored value is kept. Returns null when the index is unavailable; a schema newer than this code throws.
  */
-export function openStore(name, { stateRoot, retentionDays = null } = {}) {
+export function openStore(name, { stateRoot, retentionDays } = {}) {
   if (typeof name !== 'string' || !NAME_PATTERN.test(name)) throw new TypeError(`index name must match ${NAME_PATTERN}: ${String(name)}`);
   if (typeof stateRoot !== 'string' || stateRoot === '') throw new TypeError('openStore needs the state root');
-  if (retentionDays !== null && !(Number.isInteger(retentionDays) && retentionDays > 0)) {
+  if (retentionDays !== undefined && retentionDays !== null && !(Number.isInteger(retentionDays) && retentionDays > 0)) {
     throw new TypeError('retentionDays must be a positive integer or null');
   }
   const { Database } = loadEngine();
@@ -218,9 +218,30 @@ export function closeStore(store) {
   if (store) store.db.close();
 }
 
-/** Splits text into chunks of about CHUNK_BYTES, whole lines, each following chunk starting CHUNK_OVERLAP_LINES lines back. */
+// Cuts a line longer than CHUNK_BYTES into pieces of at most CHUNK_BYTES bytes, never inside a code point.
+function splitLongLine(line) {
+  const pieces = [];
+  let piece = '';
+  let bytes = 0;
+  for (const char of line) {
+    const size = Buffer.byteLength(char, 'utf8');
+    if (piece !== '' && bytes + size > CHUNK_BYTES) {
+      pieces.push(piece);
+      piece = '';
+      bytes = 0;
+    }
+    piece += char;
+    bytes += size;
+  }
+  pieces.push(piece);
+  return pieces;
+}
+
+/** Splits text into chunks of about CHUNK_BYTES, whole lines (a longer line is cut), each following chunk starting CHUNK_OVERLAP_LINES lines back. */
 function chunkText(text) {
-  const lines = text.split('\n');
+  const lines = text
+    .split('\n')
+    .flatMap((line) => (Buffer.byteLength(line, 'utf8') > CHUNK_BYTES ? splitLongLine(line) : [line]));
   const chunks = [];
   let start = 0;
   while (start < lines.length) {

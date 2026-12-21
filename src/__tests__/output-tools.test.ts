@@ -4,7 +4,7 @@
  * compressed tool result: its marker names the sha12 that output_fetch reads back.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -239,6 +239,19 @@ describe('compressed tool results point at their original', () => {
     const reply = await call('output_fetch', { sha: match![1], pattern: 'FAIL src/pool', context_lines: 0 });
     expect(reply.isError).toBeUndefined();
     expect(replyText(reply)).toContain('FAIL src/pool.test.ts: timeout after 5000 ms');
+  });
+
+  it('shadow mode counts the size of the on-mode text with the hint and writes nothing to the index', () => {
+    const response = { stdout: log60k(), stderr: '', interrupted: false, isImage: false };
+    const data = { tool_name: 'Bash', session_id: 'sess-shadow', tool_response: response };
+    const stateRoot = mkdtempSync(join(stateDir, 'shadow-'));
+    const shadow = withEnv({ OMC_COMPRESS_OUTPUT: 'shadow', OMC_OUTPUT_INDEX: '1' }, () => composeToolOutput(data, '', { stateRoot }));
+    expect(shadow.updatedToolOutput).toBeUndefined();
+    expect(existsSync(join(stateRoot, 'state', 'fts', 'output.db'))).toBe(false);
+
+    const on = withEnv({ OMC_COMPRESS_OUTPUT: '1', OMC_OUTPUT_INDEX: '1' }, () => composeToolOutput(data, '', { stateRoot }));
+    expect(on.updatedToolOutput.stdout).toContain('output_fetch {sha: ');
+    expect(shadow.savings[0].after).toBe(on.savings[0].after);
   });
 
   it('the hook adds no hint without the index switch', () => {
