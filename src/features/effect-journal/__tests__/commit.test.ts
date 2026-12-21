@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { canonicalJson, effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
+import { PROVIDER_TIMEOUT_MS } from '../provider.js';
 import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../journal.js';
 
 // Simulates another process winning a race after this caller wrote the intent record or after a refused move.
@@ -140,6 +141,27 @@ describe('effect_commit', () => {
 
     expect(await pending).toMatchObject({ ok: true, decision: 'rejected', receipt_id: null, projection: null, replayed: true });
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
+  it('distinguishes strict and explicit guarantees for a weaker-only provider', async () => {
+    const c = freshCase();
+    setMode(c, 'weak_only');
+    const strictRules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' }];
+    const explicitRules: EffectRule[] = [
+      { tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'explicit_no_blind_retry' },
+    ];
+
+    expect(await effectCommit(RELEASE_INPUT, c.options({ rules: strictRules }))).toMatchObject({
+      ok: false,
+      error: 'provider_not_qualified',
+    });
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 0, query: 0 });
+    expect(effectFileCount(c, 'release')).toBe(0);
+
+    expect(
+      await effectCommit({ ...RELEASE_INPUT, effect_id: 'e47' }, c.options({ rules: explicitRules })),
+    ).toMatchObject({ ok: true, decision: 'accepted' });
+    expect(callCounts(c)).toEqual({ describe: 2, accept: 1, query: 0 });
   });
 
   it('ignores strict rules for other effect kinds during qualification', async () => {
@@ -275,6 +297,24 @@ describe('effect_commit', () => {
     await effectCommit(RELEASE_INPUT, c.options());
     const replay = await effectCommit(RELEASE_INPUT, c.options({ providerCommand: undefined }));
     expect(replay).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e1', replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
+  it('uses the default 60-second timeout when timeoutMs is omitted', async () => {
+    const c = freshCase();
+    const options = c.options();
+    delete (options as Partial<EffectCommitOptions>).timeoutMs;
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      expect(await effectCommit(RELEASE_INPUT, options)).toMatchObject({
+        ok: true,
+        decision: 'accepted',
+        replayed: false,
+      });
+      expect(timeoutSpy.mock.calls.some(([, delay]) => delay === PROVIDER_TIMEOUT_MS)).toBe(true);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
   });
 

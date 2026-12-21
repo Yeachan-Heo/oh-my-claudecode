@@ -14,7 +14,8 @@
 // invalid UTF-8 inside the receipt_id string), truncated_utf8 (accept and query write an unfinished UTF-8 byte at EOF),
 // split_utf8 (accept writes a valid receipt with a multibyte character split across stdout chunks), describe_null
 // (describe answers JSON null), gated_accept (accept answers once the accept-gate file exists), null_projection
-// (accept and query answer a receipt with nested null projection values).
+// (accept and query answer a receipt with nested null projection values), weak_only (describe advertises only the
+// explicit_no_blind_retry guarantee).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -93,6 +94,8 @@ if (request.op === 'describe') {
     respond({ guarantees: ['strict_provider_acceptance_v0', 7], readback: true });
   } else if (mode === 'describe_null') {
     respond(null);
+  } else if (mode === 'weak_only') {
+    respond({ guarantees: ['explicit_no_blind_retry_v0'], readback: true });
   } else if (mode === 'describe_string_readback') {
     respond({ guarantees: ['strict_provider_acceptance_v0'], readback: 'false' });
   } else if (mode === 'gated_describe') {
