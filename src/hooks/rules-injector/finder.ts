@@ -58,6 +58,11 @@ function isWithin(dir: string, root: string): boolean {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+/** Symlinks in rule directories are followed, and bounded by real path, only when OMC_RULES_FOLLOW_SYMLINKS=1. */
+function followsRuleSymlinks(): boolean {
+  return process.env.OMC_RULES_FOLLOW_SYMLINKS === '1';
+}
+
 /**
  * Find project root by walking up from startPath.
  * Checks for PROJECT_MARKERS (.git, package.json, etc.)
@@ -101,7 +106,8 @@ export function findGitRoot(startPath: string): string | null {
  * In a project walk (projectRealRoot set) a symlink is followed only when its real path lies inside the project root, and
  * a rule directory whose real path lies outside it is not walked at all. Any other link is skipped, so a link in a cloned
  * project cannot bring a file from outside it into the model context. Without a project root (user rules) the bound is
- * the real path of the directory the walk started in (walkRealRoot).
+ * the real path of the directory the walk started in (walkRealRoot). Unless OMC_RULES_FOLLOW_SYMLINKS=1, every link is
+ * skipped and no real-path bound applies.
  */
 function findRuleFilesRecursive(
   dir: string,
@@ -111,12 +117,15 @@ function findRuleFilesRecursive(
   visited = new Set<string>()
 ): void {
   if (!existsSync(dir)) return;
-  // A symlink can lead back to a directory already walked; each real directory is walked once.
-  const realDir = safeRealpathSync(dir);
-  if (visited.has(realDir)) return;
-  // The walk start is not a trusted bound: a rule directory that is itself a link out of the project is skipped.
-  if (projectRealRoot && !isWithin(realDir, projectRealRoot)) return;
-  visited.add(realDir);
+  const follow = followsRuleSymlinks();
+  if (follow) {
+    // A symlink can lead back to a directory already walked; each real directory is walked once.
+    const realDir = safeRealpathSync(dir);
+    if (visited.has(realDir)) return;
+    // The walk start is not a trusted bound: a rule directory that is itself a link out of the project is skipped.
+    if (projectRealRoot && !isWithin(realDir, projectRealRoot)) return;
+    visited.add(realDir);
+  }
   const bounds = projectRealRoot ? [projectRealRoot] : [walkRealRoot];
 
   try {
@@ -128,7 +137,7 @@ function findRuleFilesRecursive(
 
       // A symlink's Dirent is neither a file nor a directory: follow it when its target is within bounds.
       // A broken link, or a link that points outside bounds, is skipped.
-      if (entry.isSymbolicLink()) {
+      if (follow && entry.isSymbolicLink()) {
         try {
           const stat = statSync(fullPath);
           const target = realpathSync(fullPath);

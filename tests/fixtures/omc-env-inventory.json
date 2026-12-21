@@ -770,6 +770,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RULES_FOLLOW_SYMLINKS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_RULES_NATIVE_DEDUPE",
       "class": "public"
     },
