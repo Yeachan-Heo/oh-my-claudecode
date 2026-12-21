@@ -125,14 +125,17 @@ export async function runSpeechChain(job: SpeechJob, chain: readonly TtsProvider
       }
       throw error;
     }
+    let bytes: Buffer;
     try {
-      const bytes = await call.send();
-      const size = writeAudio(job.file, bytes);
-      attempts.push(`${provider}: saved (${call.detail})`);
-      return { file: job.file, bytes: size, provider, codec: job.codec, attempts };
+      bytes = await call.send();
     } catch (error) {
       attempts.push(`${provider}: failed: ${maskSecrets(messageOf(error), call.secret)}`);
+      continue;
     }
+    // A local write error is not a provider failure: it stops the chain, so the same text is not synthesized again.
+    const size = writeAudio(job.file, bytes);
+    attempts.push(`${provider}: saved (${call.detail})`);
+    return { file: job.file, bytes: size, provider, codec: job.codec, attempts };
   }
   throw new Error(`No speech provider produced the audio: ${attempts.join('; ')}`);
 }

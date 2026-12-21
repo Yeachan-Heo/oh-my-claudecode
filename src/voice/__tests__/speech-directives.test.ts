@@ -1,10 +1,10 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Command } from "commander";
 import { registerVoiceCommand } from "../../cli/commands/voice.js";
-import { rememberReply } from "../reply.js";
+import { rememberReply, speakReply } from "../reply.js";
 import { speak } from "../tts.js";
 import { cutSpeechText, maxSpeechLength, parseTtsDirectives } from "../speech-text.js";
 
@@ -47,6 +47,24 @@ describe("parseTtsDirectives", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("speed"));
   });
 
+  it("warns that the voice engine does not use a speed or language directive", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    parseTtsDirectives("[[tts:speed=1.3 language=pl]]\nHi");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("speed"));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("language"));
+  });
+
+  it("ignores a voice directive that is not a plain voice name, with a warning", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(parseTtsDirectives("[[tts:voice=/tmp/x.onnx]]\nHi").overrides).toEqual({});
+    expect(parseTtsDirectives("[[tts:voice=-model]]\nHi").overrides).toEqual({});
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("voice"));
+  });
+
+  it("keeps a voice directive that is a plain voice name", () => {
+    expect(parseTtsDirectives("[[tts:voice=en_US-lessac-medium]]\nHi").overrides).toEqual({ voice: "en_US-lessac-medium" });
+  });
+
   it("speaks a text block that spans lines, keeping its line breaks", () => {
     expect(parseTtsDirectives("Intro\n[[tts:text]]Linia 1\nLinia 2[[/tts:text]]").speech).toBe("Linia 1\nLinia 2");
   });
@@ -67,6 +85,16 @@ describe("cutSpeechText", () => {
 
   it("cuts at a word boundary when no sentence ends within the limit", () => {
     expect(cutSpeechText("alfa beta gamma delta", 12)).toBe("alfa beta");
+  });
+
+  it("does not cut at a sentence end in the first half of the limit when the text goes on", () => {
+    const cut = cutSpeechText(`Gotowe. ${"lista ".repeat(300)}`, 1500);
+    expect(cut.startsWith("Gotowe. lista")).toBe(true);
+    expect(cut.length).toBeGreaterThan(1400);
+  });
+
+  it("does not take a dot inside a number as a sentence end at the edge of the limit", () => {
+    expect(cutSpeechText("Wersja 3.14 jest gotowa", 9)).toBe("Wersja");
   });
 });
 
@@ -150,5 +178,23 @@ describe("omc voice latest and say", () => {
     await runVoice(["say", "Cześć"]);
     expect(speak).toHaveBeenCalledTimes(1);
     expect(vi.mocked(speak).mock.calls[0][0]).toContain("Cześć");
+    expect(existsSync(join(home, "state", "voice-latest.json"))).toBe(false);
+  });
+
+  it("leaves the stored last reply unchanged when text is said", async () => {
+    rememberReply("Ostatnia odpowiedź.");
+    await runVoice(["say", "Cześć"]);
+    const latest = JSON.parse(readFileSync(join(home, "state", "voice-latest.json"), "utf8"));
+    expect(latest.text).toBe("Ostatnia odpowiedź.");
+    expect(latest.spokenHash).toBeUndefined();
+  });
+
+  it("keeps a reply stored while an earlier reply is being spoken, unread", async () => {
+    const pending = speakReply("Pierwsza odpowiedź.", {});
+    rememberReply("Druga odpowiedź.");
+    expect(await pending).toBe(true);
+    const latest = JSON.parse(readFileSync(join(home, "state", "voice-latest.json"), "utf8"));
+    expect(latest.text).toBe("Druga odpowiedź.");
+    expect(latest.spokenHash).toBeUndefined();
   });
 });

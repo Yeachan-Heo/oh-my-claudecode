@@ -167,6 +167,39 @@ describe("Stop hook speech (scripts/lib/voice-speak.mjs)", () => {
     }, 60_000);
   });
 
+  it("stores the spoken reply, so omc voice latest finds it already read", async () => {
+    const out = fakeTts();
+    const { speakStopReply } = await import(pathToFileURL(HOOK_LIB).href);
+    const env = { ...process.env, OMC_VOICE: "1", OMC_VOICE_TTS_CMD: "fake-tts {text_path}" };
+
+    expect(await speakStopReply({ last_assistant_message: "Done." }, env)).toBe(true);
+    await waitFor(() => written(out));
+    const latestFile = join(dir, "omc-home", "state", "voice-latest.json");
+    await waitFor(() => existsSync(latestFile) && JSON.parse(readFileSync(latestFile, "utf8")).spokenHash !== undefined);
+    const { speakLatest } = await import(pathToFileURL(REPLY_MODULE).href);
+    expect(await speakLatest(env)).toBe("already-read");
+  });
+
+  it("stores no reply while OMC_VOICE is not 1, so omc voice latest has none to read", async () => {
+    const { speakStopReply } = await import(pathToFileURL(HOOK_LIB).href);
+    const env = { ...process.env, OMC_VOICE: "0" };
+
+    expect(await speakStopReply({ last_assistant_message: "Done." }, env)).toBe(false);
+    // A store that ran in the background would show within this second; none may appear.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    expect(existsSync(join(dir, "omc-home", "state", "voice-latest.json"))).toBe(false);
+  });
+
+  it("stores the reply before speech starts, so a missing engine command does not lose it", async () => {
+    const { speakStopReply } = await import(pathToFileURL(HOOK_LIB).href);
+    const env = { ...process.env, OMC_VOICE: "1", OMC_VOICE_TTS_CMD: "no-such-tts-engine {text_path}" };
+
+    expect(await speakStopReply({ last_assistant_message: "Done." }, env)).toBe(true);
+    const latestFile = join(dir, "omc-home", "state", "voice-latest.json");
+    await waitFor(() => existsSync(latestFile), 15000);
+    expect(JSON.parse(readFileSync(latestFile, "utf8")).text).toBe("Done.");
+  });
+
   it("starts the detached speech runner without a console window on Windows", () => {
     // Source assertion: a Windows console window opens for a detached child with ignored stdio unless windowsHide is set.
     expect(readFileSync(HOOK_LIB, "utf8")).toMatch(/detached: true, stdio: 'ignore', windowsHide: true/);

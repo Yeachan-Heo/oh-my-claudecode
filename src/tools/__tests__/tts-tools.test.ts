@@ -154,6 +154,35 @@ describe('tts: openai-compatible route', () => {
     expect(readFileSync(target, 'utf8')).toBe('keep');
   });
 
+  it('refuses a symbolic link that appears at the file name while the speech request runs', async () => {
+    const target = join(projectRoot, 'keep.txt');
+    writeFileSync(target, 'source');
+    fetchMock.mockImplementation(async () => {
+      symlinkSync(target, join(projectRoot, 'race.mp3'));
+      return audioReply(Buffer.alloc(900, 3));
+    });
+    const result = await run({ text: 'hi', output_path: 'race.mp3' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('symbolic link');
+    expect(readFileSync(target, 'utf8')).toBe('source');
+  });
+
+  it('refuses an existing file that is not .mp3 or .wav before any request, and leaves it as it is', async () => {
+    writeFileSync(join(projectRoot, 'README.md'), '# Project');
+    const result = await run({ text: 'hi', output_path: 'README.md' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('README.md');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(readFileSync(join(projectRoot, 'README.md'), 'utf8')).toBe('# Project');
+  });
+
+  it('replaces an existing MP3 file at output_path', async () => {
+    writeFileSync(join(projectRoot, 'old.mp3'), 'old');
+    const result = await run({ text: 'hi', output_path: 'old.mp3' });
+    expect(result.isError).toBeUndefined();
+    expect(statSync(join(projectRoot, 'old.mp3')).size).toBe(1000);
+  });
+
   it('names the variable when OMC_TTS_MODEL is not set, before any request', async () => {
     delete process.env.OMC_TTS_MODEL;
     const result = await run({ text: 'hi', output_path: 'a.mp3' });
@@ -188,6 +217,21 @@ describe('tts: openai-compatible route', () => {
     expect(text).toContain('[redacted]');
     expect(text).toContain('failed (401)');
     expect(text.length).toBeLessThan(500);
+  });
+
+  it('frames the error text of a non-2xx reply as untrusted and reads only its first kilobytes', async () => {
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1024;
+        controller.enqueue(new Uint8Array(1024).fill(65));
+      },
+    });
+    fetchMock.mockResolvedValueOnce(new Response(stream, { status: 500 }));
+    const result = await run({ text: 'hi', output_path: 'e.mp3' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('UNTRUSTED CLI RESPONSE (tts:');
+    expect(pulled).toBeLessThan(64 * 1024);
   });
 
   it('refuses a reply larger than 32 MB without reading it', async () => {
@@ -267,6 +311,38 @@ describe('tts: candidate chain', () => {
     expect(textOf(result)).toContain('sample_rate');
   });
 
+  it('skips openai when a bit rate is asked for, since it cannot honour it', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,xai';
+    const result = await run({ text: 'hi', output_path: 'a.mp3', bit_rate: 128000 });
+    expect(urls()).toEqual(['https://api.x.ai/v1/tts']);
+    expect(textOf(result)).toContain('bit_rate');
+  });
+
+  it('stops the chain when the audio cannot be written, without a second paid synthesis', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,xai';
+    mkdirSync(join(projectRoot, 'd.mp3'));
+    const result = await run({ text: 'hi', output_path: 'd.mp3' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('EISDIR');
+    expect(urls()).toEqual([`${BASE}/audio/speech`]);
+  });
+
+  it('reports a speech request that passes the 60 second limit as a timeout', async () => {
+    const controller = new AbortController();
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+    try {
+      fetchMock.mockImplementation(async () => {
+        controller.abort();
+        throw new Error('aborted');
+      });
+      const result = await run({ text: 'hi', output_path: 'slow.mp3' });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('did not finish within 60 seconds');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('refuses local in OMC_TTS_CHAIN, since the voice engine writes no files', async () => {
     process.env.OMC_TTS_CHAIN = 'openai,local';
     const result = await run({ text: 'hi', output_path: 'a.mp3' });
@@ -339,6 +415,21 @@ describe('tts: personas', () => {
     writeVoiceSection({ persona: 'narr', personas: NARR });
     await run({ text: 'hi', output_path: 'p.mp3' });
     expect(bodyOf(0)).toMatchObject({ voice: 'alloy' });
+  });
+
+  it('ignores a persona provider that is not in OMC_TTS_CHAIN', async () => {
+    writeVoiceSection({ personas: { rex: { label: 'Rex', provider: 'xai', providers: { xai: { voice: 'rex' } } } } });
+    const result = await run({ text: 'hi', output_path: 'p.mp3', persona: 'rex' });
+    expect(result.isError).toBeUndefined();
+    expect(urls()).toEqual([`${BASE}/audio/speech`]);
+  });
+
+  it('refuses a persona that binds a key which is not a speech provider, before any request', async () => {
+    writeVoiceSection({ personas: { odd: { label: 'Odd', provider: 'openai', providers: { local: { voice: 'a' } } } } });
+    const result = await run({ text: 'hi', output_path: 'p.mp3', persona: 'odd' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('unknown provider "local"');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('refuses an unknown persona before any request', async () => {

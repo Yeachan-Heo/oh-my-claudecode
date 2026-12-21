@@ -138,6 +138,24 @@ describe("voice-pending note in the prompt hook", () => {
     expect(existsSync(text)).toBe(false);
   });
 
+  it("keeps a speaker record whose start identity is still pending", async () => {
+    speaker = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+    speaker.unref();
+    const pid = speaker.pid as number;
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "the whole reply");
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${pid}\npending\n${text}\n`);
+    writePending(Date.now() - 5_000);
+
+    runHook(true);
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(isAlive(pid)).toBe(true);
+    expect(existsSync(record)).toBe(true);
+    expect(existsSync(text)).toBe(true);
+  });
+
   it("separates the note from the notes after it with a blank line", () => {
     writePending(Date.now() - 10_000);
 
