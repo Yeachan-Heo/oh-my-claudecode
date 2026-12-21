@@ -46,9 +46,10 @@ describe('repo-health skill', () => {
     expect(readSkill('repo-health')).toContain('gemini-cli/tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md');
   });
 
-  it('runs the collector through the host-substituted, quoted skill directory', () => {
+  it('resolves the collector through the skill directory or the plugin root', () => {
     const body = readSkill('repo-health');
-    expect(body).toContain('node "${CLAUDE_SKILL_DIR}/scripts/collect-metrics.mjs"');
+    expect(body).toContain('"${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/repo-health" "${OMC_PLUGIN_ROOT:-}/skills/repo-health"');
+    expect(body).toContain('node "$H/scripts/collect-metrics.mjs"');
     expect(body).not.toContain('{skill_dir}');
   });
 });
@@ -79,12 +80,16 @@ const ODD_MERGED_AND_OPEN_PRS = [
 ];
 
 const MERGED_AND_OPEN_PRS = [
+  // merged exactly at the inclusive window start: 12 h to merge, counted
+  { number: 19, state: 'MERGED', createdAt: '2026-12-09T12:00:00Z', mergedAt: '2026-12-10T00:00:00Z' },
   // 10 h to merge, merged inside the 7 days ending on 2026-12-16
   { number: 20, state: 'MERGED', createdAt: '2026-12-10T00:00:00Z', mergedAt: '2026-12-10T10:00:00Z' },
   // 24 h to merge, merged inside the window
   { number: 21, state: 'MERGED', createdAt: '2026-12-12T00:00:00Z', mergedAt: '2026-12-13T00:00:00Z' },
   // merged before the window: not counted
   { number: 22, state: 'MERGED', createdAt: '2026-11-30T00:00:00Z', mergedAt: '2026-12-01T00:00:00Z' },
+  // merged exactly at the exclusive window end: not counted
+  { number: 24, state: 'MERGED', createdAt: '2026-12-16T12:00:00Z', mergedAt: '2026-12-17T00:00:00Z' },
   { number: 23, state: 'OPEN', createdAt: '2026-12-15T00:00:00Z', mergedAt: null },
 ];
 
@@ -233,7 +238,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const out = join(root, 'merged.csv');
     const result = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);
     expect(result.status, result.stderr).toBe(0);
-    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,3,12,2']);
   });
 
   it('takes the middle of an odd number of unsorted merge durations', () => {
@@ -362,6 +367,29 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('invokes the collector from the plugin root in a compacted install', () => {
+    const plugin = join(root, 'plugin');
+    cpSync(join(SKILLS_DIR, 'repo-health'), join(plugin, 'skills', 'repo-health'), { recursive: true });
+    cpSync(join(REPO_ROOT, 'scripts', 'lib'), join(plugin, 'scripts', 'lib'), { recursive: true });
+    const out = join(root, 'compacted.csv');
+    const block = readSkill('repo-health').match(/```bash\n([\s\S]*?)```/)?.[1];
+    expect(block).toBeDefined();
+    const command = `${block!.trimEnd()} --out ${JSON.stringify(out)} --date 2026-12-16`;
+    const result = spawnSync('bash', ['-c', command], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CLAUDE_SKILL_DIR: '',
+        CLAUDE_PLUGIN_ROOT: plugin,
+        OMC_PLUGIN_ROOT: '',
+        GH_REPO: '',
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
   it('reports a missing shared helper when neither layout exists', () => {
     const config = join(root, 'broken-install');
     const skillRoot = join(config, 'skills', 'repo-health');
@@ -382,7 +410,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(first.status, first.stderr).toBe(0);
     const second = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);
     expect(second.status, second.stderr).toBe(0);
-    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,3,12,2']);
   });
 
   it('defaults to the last completed UTC day, not the local date', () => {
