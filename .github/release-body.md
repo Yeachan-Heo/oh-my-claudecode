@@ -1,29 +1,35 @@
-# oh-my-claudecode v5.27.0: account notices, gateway, add the SQL, attest worker CLI
+# oh-my-claudecode v5.28.0: root search guard, SSH and LSP clients, voice runner and SQLite worker
 
 ## Release Notes
 
-Release with **6 new features** across **6 merged PRs**.
-
-### Highlights
-
-- **feat(provider): account notices, gateway restart and account status line in account sessions** (#5641)
-- **feat(tools): add the SQL validator for the read-only SQLite reader** (#5794)
-- **feat(team): attest worker CLI binaries at preflight and before launch spawns behind OMC_WORKER_BINARY_ATTEST** (#5757)
-- **feat(tools): add the opt-in research_ledger tool** (#5775)
-- **feat(cli): add omc term for named Claude Code shell sessions** (#5767)
+Release with **10 new features**, **3 bug fixes** and **1 documentation update** across **14 merged PRs**.
 
 ### New Features
 
-- **feat(provider): account notices, gateway restart and account status line in account sessions** (#5641)
-- **feat(tools): add the SQL validator for the read-only SQLite reader** (#5794)
-- **feat(team): attest worker CLI binaries at preflight and before launch spawns behind OMC_WORKER_BINARY_ATTEST** (#5757)
-- **feat(tools): add the opt-in research_ledger tool** (#5775)
-- **feat(cli): add omc term for named Claude Code shell sessions** (#5767)
-- **feat(provider): enable and disable accounts in an account session** (#5639)
+- **feat(skills): add manual bot-webhook-ui skill** (#5789)
+- **feat(hooks): add opt-in root search guard for Grep, Glob and Bash** (#5763)
+- **feat(lsp): add shared LSP daemon wire protocol, server and client connection** (#5765)
+- **feat(tools): add the opt-in github_view tool with a per-credential view cache** (#5771)
+- **feat(sandbox): add the local_worktree provider with snapshot, fork, destroy, release and list** (#5780)
+- **feat(cli): add omc ssh add, list and remove** (#5796)
+- **feat(voice): add text-to-speech engine runner** (#5811)
+- **feat(team): refuse recovery spawns of a changed worker binary with worker_binary_attestation_failed** (#5760)
+- **feat: add opt-in subagent questions, MCP payload filter, live mission board and desktop tools** (#5805)
+- **feat(tools): add the SQLite worker task with node:sqlite and better-sqlite3 engines** (#5809)
+
+### Bug Fixes
+
+- **fix(jev): make the failure-series signature specific for `Exit code N` errors** (#5739)
+- **jev-state-mask: mask the -p password of docker/podman/helm/oc login** (#5740)
+- **fix(cache-occupancy): bound the life of foreign occupancy records (DRAFT, question to the maintainer)** (#5738)
+
+### Documentation
+
+- **docs(jev): measured recommended value for OMC_JEV_COMPACT_MAX_PARALLEL** (#5352)
 
 ### Stats
 
-- **6 PRs merged** | **6 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **14 PRs merged** | **10 new features** | **3 bug fixes** | **0 security/hardening improvements** | **1 other changes**
 
 ### Install / Update
 
@@ -32,7 +38,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.27.0
+npm install -g oh-my-claude-sisyphus@5.28.0
 ```
 
 **Claude Code plugin:**
@@ -41,7 +47,7 @@ npm install -g oh-my-claude-sisyphus@5.27.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.26.0...v5.27.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.27.0...v5.28.0
 
 ## Contributors
 
