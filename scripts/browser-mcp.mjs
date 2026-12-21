@@ -129,10 +129,11 @@ async function runSession({ profile, env }) {
   } finally {
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigterm);
+    const guardClosed = guard ? guard.close() : Promise.resolve();
     try {
-      if (guard) await guard.close();
-    } finally {
       if (acquired) await releaseBrowser({ profile, ownerPid });
+    } finally {
+      await guardClosed;
     }
   }
 }

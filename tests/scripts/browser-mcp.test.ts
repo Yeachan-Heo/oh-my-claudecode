@@ -1165,6 +1165,52 @@ describe('dialog guard', () => {
     await guard.close();
   });
 
+  it('close resolves at its deadline when the peer never answers the close handshake', async () => {
+    let closed = false;
+    let terminated = false;
+    class HangingCloseSocket {
+      static CLOSED = 3;
+      readyState = 0;
+      private listeners = new Map<string, Array<(event?: Record<string, unknown>) => void>>();
+      constructor() {
+        setTimeout(() => {
+          this.readyState = 1;
+          this.emit('open', {});
+        }, 0);
+      }
+      addEventListener(type: string, listener: (event?: Record<string, unknown>) => void): void {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+      }
+      emit(type: string, event: Record<string, unknown>): void {
+        for (const listener of this.listeners.get(type) ?? []) listener(event);
+      }
+      send(data: string): void {
+        const message = JSON.parse(data) as { id: number; method: string };
+        if (message.method === 'Target.setAutoAttach') {
+          setTimeout(() => {
+            this.emit('message', { data: JSON.stringify({ id: message.id, result: {} }) });
+          }, 0);
+        }
+      }
+      close(): void {
+        closed = true;
+      }
+      terminate(): void {
+        terminated = true;
+      }
+    }
+    const guard = await startDialogGuard({
+      wsUrl: 'ws://unused',
+      WebSocketImpl: HangingCloseSocket,
+      closeTimeoutMs: 50,
+    });
+    const started = Date.now();
+    await guard.close();
+    expect(closed).toBe(true);
+    expect(terminated).toBe(true);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
   it('gives up on an attach that the browser never answers, and closes the socket', async () => {
     // Opens, then ignores every message, as a proxy that drops browser-level methods does.
     let closed = false;

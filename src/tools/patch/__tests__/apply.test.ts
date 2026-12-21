@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, join, resolve } from 'path';
 import { applyPatch, writeChange, type ApplyPatchOptions, type PatchRestorer, type PatchWriter } from '../apply.js';
@@ -252,7 +252,7 @@ describe('applyPatch', () => {
     writeFileSync(join(root, 'a.txt'), 'alpha\n');
     const swapParent: PatchWriter = (path, content, mode, planned) => {
       if (basename(path) === 'new.txt') {
-        rmSync(join(root, 'dir'), { recursive: true, force: true });
+        renameSync(join(root, 'dir'), join(root, 'dir-old'));
         mkdirSync(join(root, 'dir'));
       }
       writeChange(path, content, mode, planned);
@@ -295,6 +295,38 @@ describe('applyPatch', () => {
     expect(existsSync(join(undoDir, id, 'manifest.json'))).toBe(true);
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('edited during apply\n');
     expect(readFileSync(join(root, 'b.txt'), 'utf8')).toBe('beta\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the recovery record instead of blocking when rollback finds a FIFO', () => {
+    writeFileSync(join(root, 'a.txt'), 'alpha\n');
+    let writes = 0;
+    const replaceWithFifo: PatchWriter = (path, content, mode, planned) => {
+      writes++;
+      if (writes === 2) {
+        rmSync(join(root, 'a.txt'));
+        expect(spawnSync('mkfifo', [join(root, 'a.txt')]).status).toBe(0);
+        throw new Error('disk full');
+      }
+      writeChange(path, content, mode, planned);
+    };
+    const started = Date.now();
+    let caught: unknown;
+    try {
+      applyPatch(
+        patch(['*** Update File: a.txt', '@@', '-alpha', '+ALPHA', '*** Add File: b.txt', '+beta']),
+        options(replaceWithFifo),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(caught).toBeInstanceOf(PatchError);
+    const message = (caught as Error).message;
+    expect(message).toMatch(/Restoring a\.txt failed; undo with id /);
+    const id = /undo with id ([0-9a-f-]{36})/.exec(message)?.[1] ?? '';
+    expect(UUID.test(id)).toBe(true);
+    expect(existsSync(join(undoDir, id, 'manifest.json'))).toBe(true);
+    expect(existsSync(join(root, 'b.txt'))).toBe(false);
   });
 
   it.skipIf(process.platform === 'win32')('refuses a FIFO target without blocking', () => {

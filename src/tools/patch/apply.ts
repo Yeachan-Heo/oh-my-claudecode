@@ -5,8 +5,9 @@
  */
 
 import { createHash, randomUUID } from 'crypto';
-import { existsSync, readFileSync } from 'fs';
+import { closeSync, readFileSync } from 'fs';
 import { relative } from 'path';
+import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { PatchError, parsePatch } from './parser.js';
 import { planPatch, type PatchTargetResolver, type PlannedChange } from './plan.js';
 import {
@@ -95,6 +96,23 @@ export function applyPatch(input: string, options: ApplyPatchOptions): AppliedPa
   return { id, operations: ops.length, changes };
 }
 
+function currentRollbackHash(path: string): string | null {
+  let fd: number;
+  try {
+    fd = openRegularFile(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') return null;
+    if (code === 'ENOTREG') throw new Error(`${path} is not a regular file`);
+    throw error;
+  }
+  try {
+    return createHash('sha256').update(readFileSync(fd)).digest('hex');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Puts the original bytes back, last change first. Returns the paths that could not be restored. */
 function restoreChanges(changes: PlannedChange[], root: string, restore: PatchRestorer): string[] {
   const stuck: string[] = [];
@@ -103,7 +121,7 @@ function restoreChanges(changes: PlannedChange[], root: string, restore: PatchRe
     try {
       const after = change.after === null ? null : sha256(Buffer.from(change.after, 'utf8'));
       const before = change.before === null ? null : sha256(change.before);
-      const current = existsSync(change.path) ? sha256(readFileSync(change.path)) : null;
+      const current = currentRollbackHash(change.path);
       // The failed write may not have changed this file, or an earlier restore may already have put it back.
       if (current === before) continue;
       // An intervening edit is not overwritten: the record is kept so the user can inspect or undo it.

@@ -10,6 +10,8 @@
 export const DIALOG_TIMEOUT_MS = 300_000;
 // A browser that does not answer the attach within this time is not guarded: the launcher must not wait on it forever.
 export const ATTACH_TIMEOUT_MS = 10_000;
+// A peer that stops answering WebSocket close frames must not block launcher cleanup indefinitely.
+export const CLOSE_TIMEOUT_MS = 1_000;
 
 function defaultSchedule(fn, ms) {
   const timer = setTimeout(fn, ms);
@@ -36,6 +38,7 @@ export async function startDialogGuard({
   policy = 'must_respond',
   timeoutMs = DIALOG_TIMEOUT_MS,
   attachTimeoutMs = ATTACH_TIMEOUT_MS,
+  closeTimeoutMs = CLOSE_TIMEOUT_MS,
   schedule = defaultSchedule,
   WebSocketImpl,
   signal,
@@ -50,6 +53,7 @@ export async function startDialogGuard({
     let attached = false;
     let closing = false;
     let onClosed = null;
+    let closePromise = null;
     const detachSignal = () => {
       if (signal) signal.removeEventListener('abort', onAbort);
     };
@@ -78,17 +82,37 @@ export async function startDialogGuard({
     };
     const answer = (sessionId, accept) => send('Page.handleJavaScriptDialog', { accept }, sessionId);
 
-    const close = () => new Promise((resolveClose) => {
-      closing = true;
-      for (const cancel of timers.values()) cancel();
-      timers.clear();
-      if (socket.readyState === Socket.CLOSED) {
-        resolveClose();
-        return;
-      }
-      onClosed = () => resolveClose();
-      socket.close();
-    });
+    const close = () => {
+      if (closePromise !== null) return closePromise;
+      closePromise = new Promise((resolveClose) => {
+        closing = true;
+        for (const cancel of timers.values()) cancel();
+        timers.clear();
+        if (socket.readyState === Socket.CLOSED) {
+          resolveClose();
+          return;
+        }
+        let settled = false;
+        let cancelCloseTimer = null;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (cancelCloseTimer) cancelCloseTimer();
+          resolveClose();
+        };
+        cancelCloseTimer = schedule(() => {
+          if (typeof socket.terminate === 'function') socket.terminate();
+          finish();
+        }, closeTimeoutMs);
+        onClosed = finish;
+        try {
+          socket.close();
+        } catch {
+          finish();
+        }
+      });
+      return closePromise;
+    };
 
     socket.addEventListener('open', () => {
       attachId = nextId;
