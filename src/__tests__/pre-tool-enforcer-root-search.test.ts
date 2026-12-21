@@ -438,6 +438,16 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('cd deepalias/../../project/..; find . -name needle', { cwd: projectDir }))).toBe('deny');
   });
 
+  it('preserves the incoming cwd for unresolved cd globs', () => {
+    expect(verdictOf(bash('cd "$HOME/projekty"/missing*; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('cd "$HOME/projekty"/missing*; find . -name needle', { cwd: projectDir }))).toBe('allow');
+  });
+
+  it('accounts for descriptor-duplication failures before changing cwd', () => {
+    expect(verdictOf(bash('exec 9<&-; cd "$HOME/projekty" <&9; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('cd "$HOME/projekty" 2>&1; find . -name needle', { cwd: homeDir }))).toBe('allow');
+  });
+
   it('keeps cwd when a redirection prevents cd from executing', () => {
     expect(verdictOf(bash('cd "$HOME/projekty" < missing; find -name needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('cd "$HOME/projekty" < input.txt; find -name needle', { cwd: homeDir }))).toBe('allow');
@@ -568,6 +578,11 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("printf needle | bash -c 'command -v exec; rg needle'", { cwd: homeDir }))).toBe('allow');
   });
 
+  it('gives redirection substitutions the preceding stdin state', () => {
+    expect(verdictOf(bash(`printf pipeonly | : < /dev/null > "$(rg UNIQUE_DEEP_MARKER >&2; printf out)"`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`printf needle | : > "$(rg needle)" < /dev/null`, { cwd: homeDir }))).toBe('allow');
+  });
+
   it('parses exec options before deciding that it has a command', () => {
     expect(verdictOf(bash("printf needle | bash -c 'exec -c < /dev/null; rg needle'", { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash("printf needle | bash -c 'exec -l < /dev/null; rg needle'", { cwd: homeDir }))).toBe('deny');
@@ -587,6 +602,9 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('exec < input.txt; rg needle || : & wait', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('exec < input.txt; rg needle && printf { & wait', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('exec < input.txt; rg needle && { :; } & wait', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; if true; then rg needle; fi & wait', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; for x in a; do rg needle; done & wait', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; if true; then rg needle; fi; wait', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('exec < input.txt; (rg needle) & wait', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('exec < input.txt; { rg needle; } & wait', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('printf needle | rg needle & wait', { cwd: homeDir }))).toBe('allow');

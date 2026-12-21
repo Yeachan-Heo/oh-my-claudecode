@@ -389,67 +389,68 @@ function isSelfStdinPath(path) {
   );
 }
 
+// Apply one redirection to the accumulated stdin state. The supplied value tracks the shell stdin before any fd-0
+// redirection, then each fd-0 redirection updates it in order.
+function applyStdinRedirection(state, token, target, src, ctx) {
+  if (token.type !== 'redir') return;
+  if (!(token.fd === null || token.fd === undefined || token.fd === '0')) return;
+  if (token.value === '<<' || token.value === '<<-' || token.value === '<<<') {
+    state.seen = true;
+    state.supplied = true;
+    return;
+  }
+  if (token.value === '<&') {
+    const targetText = target ? wordValue(target, src) : null;
+    if (targetText === '0') return;
+    state.seen = true;
+    state.supplied = false;
+    return;
+  }
+  if (token.value === '>&' && token.fd === '0') {
+    state.seen = true;
+    state.supplied = false;
+    return;
+  }
+  if ((token.value === '>' || token.value === '>>' || token.value === '>|') && token.fd === '0') {
+    state.seen = true;
+    state.supplied = false;
+    return;
+  }
+  if (token.value !== '<' && token.value !== '<>') return;
+  state.seen = true;
+  if (target?.parts?.some((part) => part.kind === 'procsub' && part.op === '<(')) {
+    state.supplied = true;
+    return;
+  }
+  const path = target ? bashOperand(target, ctx) : null;
+  if (typeof path !== 'string') {
+    state.supplied = false;
+    return;
+  }
+  if (isSelfStdinPath(path)) return;
+  let stat;
+  try {
+    stat = statSync(realOf(path) ?? path);
+  } catch {
+    // The shell redirection would fail, so the search never runs.
+    state.supplied = true;
+    return;
+  }
+  state.supplied = stat.isFile() || stat.isFIFO() || stat.isSocket();
+}
+
 // Whether the command's effective stdin redirection supplies input to search. A here-string or here-document does; a file
 // redirection does unless its target is a non-regular file (such as /dev/null), where rg/ag/ack fall back to searching the
 // working directory.
 function stdinRedirection(tokens, src, ctx, shellStdin = false) {
-  let seen = false;
-  let supplied = false;
+  const state = { seen: false, supplied: shellStdin };
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token.type !== 'redir') continue;
-    if (!(token.fd === null || token.fd === undefined || token.fd === '0')) continue;
-    if (token.value === '<<' || token.value === '<<-' || token.value === '<<<') {
-      seen = true;
-      supplied = true;
-      continue;
-    }
-    if (token.value === '<&') {
-      const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
-      const targetText = target ? wordValue(target, src) : null;
-      if (targetText === '0') continue;
-      seen = true;
-      supplied = false;
-      continue;
-    }
-    if (token.value === '>&' && token.fd === '0') {
-      seen = true;
-      supplied = false;
-      continue;
-    }
-    if ((token.value === '>' || token.value === '>>' || token.value === '>|') && token.fd === '0') {
-      seen = true;
-      supplied = false;
-      continue;
-    }
-    if (token.value !== '<' && token.value !== '<>') continue;
-    const previousSupplied = seen ? supplied : shellStdin;
-    seen = true;
     const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
-    if (target?.parts?.some((part) => part.kind === 'procsub' && part.op === '<(')) {
-      supplied = true;
-      continue;
-    }
-    const path = target ? bashOperand(target, ctx) : null;
-    if (typeof path !== 'string') {
-      supplied = false;
-      continue;
-    }
-    if (isSelfStdinPath(path)) {
-      supplied = previousSupplied;
-      continue;
-    }
-    let stat;
-    try {
-      stat = statSync(realOf(path) ?? path);
-    } catch {
-      // The shell redirection would fail, so the search never runs.
-      supplied = true;
-      continue;
-    }
-    supplied = stat.isFile() || stat.isFIFO() || stat.isSocket();
+    applyStdinRedirection(state, token, target, src, ctx);
   }
-  return seen ? supplied : null;
+  return state.seen ? state.supplied : null;
 }
 
 // Whether a redirection fails before the command (such as cd) can run. Input files must exist; output parents must exist and
@@ -459,6 +460,13 @@ function redirectionFailure(tokens, src, ctx) {
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token.type !== 'redir') continue;
+    if (token.value === '<&' || token.value === '>&') {
+      const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
+      const targetText = target ? wordValue(target, src) : null;
+      if (targetText === '-' || targetText === '0' || targetText === '1' || targetText === '2') continue;
+      unknown = true;
+      continue;
+    }
     if (
       token.value !== '<' && token.value !== '<>' && token.value !== '>' && token.value !== '>>' && token.value !== '>|' &&
       token.value !== '&>' && token.value !== '&>>'
@@ -581,6 +589,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
   const functionStack = [];
   const groupPipes = [];
   const braceStack = [];
+  const blockStack = [];
   const currentShellStdin = () => {
     if (groupPipes.length > 0) return groupPipes[groupPipes.length - 1].stdin;
     return execStdin !== null ? execStdin : inheritedStdin;
@@ -628,30 +637,53 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     const conditional = conditionalNext || blockDepth > 0 || braceStack.some((frame) => frame.conditional);
     const redirOnlyExec = redirectionOnlyExec(words, src);
     const execBaseStdin = currentShellStdin();
-    const shellStdin = piped ? true : background ? false : currentShellStdin();
+    const backgroundCommand = background || blockStack.some((entry) => entry.background);
+    const shellStdin = piped ? true : backgroundCommand ? false : currentShellStdin();
     let execStdinResult = null;
     let execStdinChanged = false;
     let execStdinUncertain = conditional;
     let execStdinFailed = false;
     for (const scope of scopes) {
-      for (const token of tokensInCommand) {
+      const stdinState = { seen: false, supplied: shellStdin };
+      let skipTargetWord = false;
+      let pendingRedir = null;
+      for (let index = 0; index < tokensInCommand.length; index += 1) {
+        const token = tokensInCommand[index];
         if (token.type === 'word') {
-          const hit = partsTarget(token.parts, src, scope, heredocs, shellStdin);
-          if (hit) return hit;
+          if (skipTargetWord) {
+            skipTargetWord = false;
+            const hit = partsTarget(token.parts, src, scope, heredocs, stdinState.supplied);
+            if (hit) return hit;
+            if (pendingRedir !== null) {
+              applyStdinRedirection(stdinState, pendingRedir, token, src, scope);
+              pendingRedir = null;
+            }
+          } else {
+            const hit = partsTarget(token.parts, src, scope, heredocs, shellStdin);
+            if (hit) return hit;
+          }
         } else if (token.type === 'redir') {
           if (token.target) {
-            const hit = partsTarget(token.target.parts, src, scope, heredocs, shellStdin);
+            const hit = partsTarget(token.target.parts, src, scope, heredocs, stdinState.supplied);
             if (hit) return hit;
           }
           for (const doc of heredocs) {
             if (doc.redirStart === token.start && doc.parts) {
-              const hit = partsTarget(doc.parts, src, scope, heredocs, shellStdin);
+              const hit = partsTarget(doc.parts, src, scope, heredocs, stdinState.supplied);
               if (hit) return hit;
             }
           }
+          if (token.target) {
+            applyStdinRedirection(stdinState, token, token.target, src, scope);
+          } else if (tokensInCommand[index + 1]?.type === 'word') {
+            skipTargetWord = true;
+            pendingRedir = token;
+          } else {
+            applyStdinRedirection(stdinState, token, null, src, scope);
+          }
         }
       }
-      const redirected = stdinRedirection(tokensInCommand, src, scope, shellStdin);
+      const redirected = stdinState.seen ? stdinState.supplied : null;
       const stdinInput = redirected === null ? shellStdin : redirected;
       const hit = commandTarget(words, src, scope, stdinInput);
       if (hit) return hit;
@@ -666,7 +698,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         }
       }
     }
-    if (redirOnlyExec && !pipelineStage && !pipeNext && !background && execStdinChanged) {
+    if (redirOnlyExec && !pipelineStage && !pipeNext && !backgroundCommand && execStdinChanged) {
       const uncertain = execStdinUncertain || execStdinFailed;
       const nextStdin = uncertain ? execStdinResult && execBaseStdin : execStdinResult;
       if (groupPipes.length > 0) {
@@ -685,8 +717,9 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const next = redirection === 'failed' ? undefined : afterCd(words, src, scope);
         if (next === undefined) addScope(nextScopes, scope);
         else {
-          if (conditional || redirection === 'unknown') addScope(nextScopes, scope);
-          addScope(nextScopes, next);
+          const nextScope = next.ambiguous ? next.scope : next;
+          if (conditional || redirection === 'unknown' || next.ambiguous) addScope(nextScopes, scope);
+          addScope(nextScopes, nextScope);
         }
       }
       scopes = nextScopes;
@@ -745,6 +778,49 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
       if (commandStart) {
         if (
           CONTROL_WORDS.has(text) || text === '!' || text === 'then' || text === 'else' || text === 'elif' ||
+          text === 'do' || text === 'in' || text === 'time'
+        ) continue;
+        commandStart = false;
+      }
+    }
+    return -1;
+  };
+  const findBlockEnd = (startIndex, startText) => {
+    const expected = startText === 'if' ? 'fi' : startText === 'case' ? 'esac' : 'done';
+    const stack = [expected];
+    let commandStart = true;
+    let skipTarget = false;
+    for (let j = startIndex + 1; j < tokens.length; j += 1) {
+      const part = tokens[j];
+      if (part.type === 'op') {
+        commandStart = true;
+        skipTarget = false;
+        continue;
+      }
+      if (part.type === 'redir') {
+        skipTarget = part.target === undefined;
+        continue;
+      }
+      if (part.type !== 'word') continue;
+      if (skipTarget) {
+        skipTarget = false;
+        continue;
+      }
+      const text = wordValue(part, src);
+      if (commandStart) {
+        if (BLOCK_STARTS.has(text)) {
+          stack.push(text === 'if' ? 'fi' : text === 'case' ? 'esac' : 'done');
+          continue;
+        }
+        if (BLOCK_ENDS.has(text)) {
+          if (text === stack[stack.length - 1]) {
+            stack.pop();
+            if (stack.length === 0) return j;
+          }
+          continue;
+        }
+        if (
+          CONTROL_WORDS.has(text) || text === 'then' || text === 'else' || text === 'elif' ||
           text === 'do' || text === 'in' || text === 'time'
         ) continue;
         commandStart = false;
@@ -890,6 +966,14 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
       const raw = src.slice(token.start, token.end);
       const syntacticBrace = raw === '{' || raw === '}';
       const atStart = commandTokens.every((part) => part.type === 'word' && CONTROL_WORDS.has(wordValue(part, src)));
+      if (atStart && BLOCK_STARTS.has(text)) {
+        const endIndex = findBlockEnd(ti, text);
+        const inherited = blockStack.some((entry) => entry.background);
+        const background = inherited || (endIndex !== -1 && backgroundContinuation(endIndex));
+        blockStack.push({ end: text === 'if' ? 'fi' : text === 'case' ? 'esac' : 'done', background });
+      } else if (atStart && BLOCK_ENDS.has(text) && blockStack.length > 0 && blockStack[blockStack.length - 1].end === text) {
+        blockStack.pop();
+      }
       if (atStart) {
         if (text === 'function') pendingFunctionBody = true;
         else {
@@ -941,20 +1025,42 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const redir = groupRedirValue(redirTokens, groupStdin);
         const redirStatuses = redirTokens.length > 0 ? scopes.map((scope) => redirectionFailure(redirTokens, src, scope)) : [];
         for (const scope of scopes) {
-          for (const redirToken of redirTokens) {
+          const stdinState = { seen: false, supplied: groupStdin };
+          let skipTargetWord = false;
+          let pendingRedir = null;
+          for (let ri = 0; ri < redirTokens.length; ri += 1) {
+            const redirToken = redirTokens[ri];
             if (redirToken.type === 'word') {
-              const hit = partsTarget(redirToken.parts, src, scope, heredocs, groupStdin);
-              if (hit) return hit;
+              if (skipTargetWord) {
+                skipTargetWord = false;
+                const hit = partsTarget(redirToken.parts, src, scope, heredocs, stdinState.supplied);
+                if (hit) return hit;
+                if (pendingRedir !== null) {
+                  applyStdinRedirection(stdinState, pendingRedir, redirToken, src, scope);
+                  pendingRedir = null;
+                }
+              } else {
+                const hit = partsTarget(redirToken.parts, src, scope, heredocs, stdinState.supplied);
+                if (hit) return hit;
+              }
             } else if (redirToken.type === 'redir') {
               if (redirToken.target) {
-                const hit = partsTarget(redirToken.target.parts, src, scope, heredocs, groupStdin);
+                const hit = partsTarget(redirToken.target.parts, src, scope, heredocs, stdinState.supplied);
                 if (hit) return hit;
               }
               for (const doc of heredocs) {
                 if (doc.redirStart === redirToken.start && doc.parts) {
-                  const hit = partsTarget(doc.parts, src, scope, heredocs, groupStdin);
+                  const hit = partsTarget(doc.parts, src, scope, heredocs, stdinState.supplied);
                   if (hit) return hit;
                 }
+              }
+              if (redirToken.target) {
+                applyStdinRedirection(stdinState, redirToken, redirToken.target, src, scope);
+              } else if (redirTokens[ri + 1]?.type === 'word') {
+                skipTargetWord = true;
+                pendingRedir = redirToken;
+              } else {
+                applyStdinRedirection(stdinState, redirToken, null, src, scope);
               }
             }
           }
@@ -2009,6 +2115,7 @@ function afterCd(words, src, ctx) {
     if (!isDirectoryPath(ctx.oldpwd)) return ctx;
     return { ...ctx, oldpwd: ctx.cwd, cwd: ctx.oldpwd };
   }
+  const expandedTarget = bashWordText(args[0], ctx);
   const rawTarget = bashOperand(args[0], ctx);
   if (typeof rawTarget !== 'string') return { ...ctx, oldpwd: ctx.cwd, cwd: null };
   // Bash's cd defaults to logical resolution (-L): .. is processed before resolving symlinks, but the original pathname must
@@ -2017,7 +2124,9 @@ function afterCd(words, src, ctx) {
   // A failed cd leaves the shell in its incoming directory.
   if (!isDirectoryPath(target)) return ctx;
   if (!physical && !traversableDirectory(rawTarget)) return ctx;
-  return { ...ctx, oldpwd: ctx.cwd, cwd: target };
+  const next = { ...ctx, oldpwd: ctx.cwd, cwd: target };
+  if (expandedTarget !== null && expandedTarget.glob) return { ambiguous: true, scope: next };
+  return next;
 }
 
 function bashTarget(command, ctx, inheritedStdin = false) {
