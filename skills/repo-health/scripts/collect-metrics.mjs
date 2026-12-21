@@ -5,7 +5,7 @@
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
 // Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
-// Merge windows are UTC days: the 7 days that end on --date.
+// Merge windows are UTC days: the 7 days that end on --date. The default --date is today in UTC.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
@@ -23,14 +23,12 @@ const HOUR_MS = 3_600_000;
 const WINDOW_DAYS = 7;
 const GH_LIMIT = '1000';
 
-function localToday() {
-  const now = new Date();
-  const pad = (value) => String(value).padStart(2, '0');
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+function utcToday() {
+  return new Date().toISOString().slice(0, 10);
 }
 
 function parseArgs(argv) {
-  const options = { out: null, date: localToday() };
+  const options = { out: null, date: utcToday() };
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index];
     const value = argv[index + 1];

@@ -39,7 +39,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py" data.csv --describe
 - `--limit N` caps printed rows (default 1000); the output says when it was capped.
 - Exit codes: 2 for bad input, 3 when `duckdb` is not installed, 1 when the query fails.
 
-For repeated queries on a large CSV, convert once to Parquet with DuckDB `COPY (SELECT * FROM read_csv_auto('data.csv')) TO 'data.parquet' (FORMAT parquet)`, then query the Parquet file. Placement rules are in [where to compute](references/placement.md).
+For repeated queries on a large CSV, create a scratch directory (`mkdir -p /tmp/omc-data-analysis`), convert once to Parquet there with DuckDB `COPY (SELECT * FROM read_csv_auto('data.csv')) TO '/tmp/omc-data-analysis/data.parquet' (FORMAT parquet)`, then query that Parquet file and report its scratch path. Placement rules are in [where to compute](references/placement.md).
 
 ## Excel files
 

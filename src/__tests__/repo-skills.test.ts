@@ -223,4 +223,23 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(result.status).toBe(2);
     expect(existsSync(out)).toBe(false);
   });
+
+  it('defaults --date to the UTC day when the host timezone has rolled over', () => {
+    const now = new Date();
+    const timeZone = now.getUTCHours() < 10 ? 'Pacific/Pago_Pago' : 'Pacific/Kiritimati';
+    const localDate = new Intl.DateTimeFormat('en-US', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(now);
+    const local = ['year', 'month', 'day'].map((type) => localDate.find((part) => part.type === type)?.value).join('-');
+    const utcDate = now.toISOString().slice(0, 10);
+    expect(local).not.toBe(utcDate);
+
+    const out = join(root, 'utc-default.csv');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--out', out], {
+      encoding: 'utf8',
+      env: { ...process.env, TZ: timeZone, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, `${utcDate},4,3,0,,2`]);
+  });
 });

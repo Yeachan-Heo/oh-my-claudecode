@@ -207,6 +207,13 @@ describe('data-analysis skill text', () => {
     }
   });
 
+  it('converts to Parquet in a scratch path and reports it', () => {
+    const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+    expect(skill).not.toContain("TO 'data.parquet'");
+    expect(skill).toContain("TO '/tmp/omc-data-analysis/data.parquet'");
+    expect(skill).toMatch(/report its scratch path/i);
+  });
+
   it('runs the script through the host-substituted, quoted skill directory', () => {
     const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
     expect(skill).toContain('python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py"');
