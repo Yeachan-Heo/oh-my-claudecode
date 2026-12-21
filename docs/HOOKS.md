@@ -1227,3 +1227,11 @@ Both features are off unless their variable is set; the command is not registere
 |----------|---------|-------------|
 | `OMC_CRON` | (unset) | `1` registers `omc cron`. `omc cron add` writes `OMC_CRON=1` into the scheduled command (crontab line, or the `cmd /c` task on Windows), so the host scheduler runs the job without the switch in its own environment. |
 | `OMC_PLANS` | (unset) | `1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders. |
+
+## Prompt Prerequisite Switches
+
+The prompt prerequisites hook (`src/hooks/prompt-prerequisites`) reads this variable. It changes nothing unless it is set to `1`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-segment absolute token without an extension, such as `/ralph` or `/Makefile`, as a slash command and not as a required file. Unset, such a token is a required file path, as before. `./Makefile` and absolute paths with more than one segment or an extension are required paths in both cases. |

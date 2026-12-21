@@ -114,6 +114,13 @@ function canonicalizeFilePath(directory: string, value: string): string {
   return isAbsolute(normalized) ? relative(directory, normalized) : normalized;
 }
 
+// Opt-in, off by default: with OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS=1 a single-segment
+// absolute token such as "/ralph" or "/Makefile" (no extension) is a slash command, not a file.
+// Read at call time so tests can toggle it.
+function slashCommandsAreNotPaths(): boolean {
+  return process.env.OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS === "1";
+}
+
 function isLikelyPath(value: string): boolean {
   if (!value) return false;
   if (/^https?:\/\//i.test(value)) return false;
@@ -122,9 +129,8 @@ function isLikelyPath(value: string): boolean {
   // Require an explicit path prefix to avoid false positives on
   // slash-separated English words like "read/write", "input/output".
   if (value.startsWith("./") || value.startsWith("../")) return true;
-  // A single-segment slash token such as "/ralph" is a slash command, not a file,
-  // unless it carries a file extension.
   if (value.startsWith("/")) {
+    if (!slashCommandsAreNotPaths()) return true;
     return value.slice(1).includes("/") || /\.[a-z0-9]{1,10}$/i.test(value);
   }
   // For bare relative paths (e.g. "src/foo.ts"), require a recognisable
