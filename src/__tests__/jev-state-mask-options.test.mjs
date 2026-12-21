@@ -1362,6 +1362,13 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('records executable scopes in conditional process substitutions', () => {
+    for (const input of [
+      `[[ -n <(mysql --help >/dev/null; command -p redis-cli -a ${SECRET}) ]]`,
+      `bash -c '[[ -n <(mysql --help >/dev/null; command -p redis-cli -a ${SECRET}) ]]'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('restores command position after an arithmetic for header', () => {
     for (const input of [
       `command $(for ((i=0;i<1;i++)) do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,

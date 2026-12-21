@@ -825,7 +825,14 @@ function lexShell(text) {
             closeParen = flatCloseParen(p, limit, false, false, cache);
             if (cache && closeParen < limit && text[closeParen] === ')') cache[p] = closeParen + 1;
           }
-          k = closeParen < limit && text[closeParen] === ')' ? closeParen + 1 : limit;
+          const closed = closeParen < limit && text[closeParen] === ')';
+          if (record && closed) {
+            if (stack.length >= LEX_MAX_DEPTH) { tooDeep = p; return limit; }
+            open(GROUP, p);
+            recordNestedSubs(p + 1, closeParen);
+            shut(closeParen);
+          }
+          k = closed ? closeParen + 1 : limit;
           expansionEnds.add(k);
           continue;
         }
@@ -2931,7 +2938,28 @@ function lexShell(text) {
           i++;
           continue;
         }
-        if (ch === '$' && i + 1 < end && text[i + 1] === '(') {
+        if ((ch === '@' || ch === '?' || ch === '*' || ch === '+' || ch === '!') && i + 1 < end) {
+          const p = skipContinuations(i + 1, end);
+          if (p < end && text[p] === '(') {
+            const closeParen = flatCloseParen(p, end, false, serializedNewlines);
+            if (closeParen < end && text[closeParen] === ')') {
+              // Extglob groups are word data: scan only their nested substitutions, not literal words or separators.
+              scanContext(p + 1, closeParen, flat, () => {}, () => {}, onQuote, onSub, serializedNewlines);
+              value += text.slice(i, closeParen + 1);
+              has = true;
+              i = closeParen + 1;
+              continue;
+            }
+          }
+        }
+        if (ch === '$' && i + 1 < end && text[i + 1] === '(' && text[i + 2] === '(') {
+          const afterArith = Math.min(skipRawArithmetic(i + 3, end, false), end);
+          value += text.slice(i, afterArith);
+          has = true;
+          i = afterArith;
+          continue;
+        }
+        if (ch === '$' && i + 1 < end && text[i + 1] === '{') {
           if (close[i + 1] !== 0) {
             i = afterRegion(i + 1, end);
             has = true;
@@ -3368,6 +3396,7 @@ function lexShell(text) {
       }
       const outer = [false];
       const quoted = [false];
+      const quotedOuter = [];
       const serializedSaved = [];
       let p = 0;
       let m = 0;
@@ -3388,10 +3417,15 @@ function lexShell(text) {
             } else if (what === 2) {
               if (outer.length > 1) outer.pop();
               if (quoted.length > 1) quoted.pop();
-            } else if (what === 3) quoted[quoted.length - 1] = false;
-            else if (what === 4) quoted.push(quoted[quoted.length - 1]);
-            else if (what === 5) {
+            } else if (what === 3) {
+              quoted[quoted.length - 1] = false;
+              if (quotedOuter.length > 0) outer[outer.length - 1] = quotedOuter[quotedOuter.length - 1];
+            } else if (what === 4) {
+              quoted.push(quoted[quoted.length - 1]);
+              quotedOuter.push(outer[outer.length - 1]);
+            } else if (what === 5) {
               if (quoted.length > 1) quoted.pop();
+              quotedOuter.pop();
             } else if (what === 6) {
               if (kind === 'password') serializedSaved.push([outer[outer.length - 1], quoted[quoted.length - 1]]);
             } else if (what === 7) {
