@@ -1,7 +1,8 @@
 /**
  * HUD line for an account session: the account of this session, its mode (auto, soft pin, hard pin), the bench still in force and the last
- * change of account with its reset time. The state comes from OMC_ACCOUNTS_STATE_DIR (set by the account session launcher). The HUD reads
- * only the pool state and journal there: no usage API, no credential file, no rate limits from stdin. Ids and reasons only; no label.
+ * change of account with its reset time, and the rate limit notice of this session with the command that resumes it on the next account.
+ * The state comes from OMC_ACCOUNTS_STATE_DIR (set by the account session launcher). The HUD reads only the pool state, the journal and the
+ * notice there: no usage API, no credential file, no rate limits from stdin. Ids and reasons only; no label.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -22,11 +23,30 @@ export interface AccountPoolView {
   benched: { reason: string; reset: number } | null;
   /** Last change of account of this session; null when there was none. */
   lastChange: AccountChange | null;
-  /** True when the gateway process recorded in proxy.pid is not running. */
+  /** Rate limit notice of this session (one hour old at most): the account that hit the limit and the next free one, null when none. */
+  notice: { session: string; account: string; next: string | null } | null;
+  /** True when the gateway process recorded in proxy.pid is not running (a session with the gateway marker only). */
   gatewayDown: boolean;
 }
 
 const nonEmpty = (value: string | undefined): string | null => (value && value.trim() !== '' ? value.trim() : null);
+const NOTICE_MAX_AGE_MS = 3_600_000;
+const SESSION_NAME_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+
+// The notice file of a session (accounts/notices/<session>.json, written by scripts/accounts-notice.mjs), or null when there is none, it is
+// unreadable or it is older than an hour.
+function noticeOf(accountsDir: string, sessionId: string | null, now: number): AccountPoolView['notice'] {
+  if (sessionId === null || !SESSION_NAME_RE.test(sessionId)) return null;
+  let raw: { t?: unknown; account?: unknown; next?: unknown };
+  try {
+    raw = JSON.parse(readFileSync(join(accountsDir, 'notices', `${sessionId}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+  const at = typeof raw.t === 'string' ? Date.parse(raw.t) : NaN;
+  if (!Number.isFinite(at) || now - at > NOTICE_MAX_AGE_MS || typeof raw.account !== 'string') return null;
+  return { session: sessionId, account: raw.account, next: typeof raw.next === 'string' ? raw.next : null };
+}
 
 /** The state directory of an account session, or null outside one. */
 export function accountsStateDir(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -73,9 +93,12 @@ export function accountPoolView(
   now: number,
   env: NodeJS.ProcessEnv = process.env,
 ): AccountPoolView {
+  // The gateway state matters only to a session that runs through the gateway (the marker is set by the launcher); a session that resumed
+  // without it has no gateway to report.
   const gatewayDir = nonEmpty(env.OMC_PROVIDER_PROXY_DIR) ?? join(dirname(accountsDir), 'proxy');
-  const base = { gatewayDown: gatewayIsDown(gatewayDir) };
-  if (sessionId === null) return { accountId: null, mode: 'auto', benched: null, lastChange: null, ...base };
+  const gatewayDown = nonEmpty(env.OMC_ACCOUNT_POOL) !== null && gatewayIsDown(gatewayDir);
+  const notice = noticeOf(accountsDir, sessionId, now);
+  if (sessionId === null) return { accountId: null, mode: 'auto', benched: null, lastChange: null, notice, gatewayDown };
   const state = readState(accountsDir);
   const view = sessionAccount(state, sessionId, now);
   const { changes } = journalChanges(accountsDir, sessionId);
@@ -85,7 +108,8 @@ export function accountPoolView(
     mode: view.mode,
     benched: view.benched,
     lastChange: last,
-    ...base,
+    notice,
+    gatewayDown,
   };
 }
 
@@ -102,9 +126,16 @@ function lastChangeLabel(change: AccountChange): string {
   return `${move} (${causeWord(change.cause)}, reset ${formatTime(change.reset)})`;
 }
 
+// The notice: the account that hit the limit, then the command that resumes this session on the next free account (ids only).
+function noticeLabel(notice: NonNullable<AccountPoolView['notice']>): string {
+  if (notice.next === null) return `limit on ${notice.account}, no free account`;
+  return `limit on ${notice.account}, continue: provider-accounts-launch --resume-on ${notice.next} --session ${notice.session}`;
+}
+
 /** One line for the HUD. */
 export function renderAccountPool(view: AccountPoolView): string {
   const parts = [`pool: ${view.accountId ?? 'no account yet'}`, MODE_LABEL[view.mode]];
+  if (view.notice) parts.push(noticeLabel(view.notice));
   if (view.benched) parts.push(`benched (${causeWord(view.benched.reason)}) until ${formatTime(view.benched.reset)}`);
   if (view.lastChange) parts.push(lastChangeLabel(view.lastChange));
   if (view.gatewayDown) parts.push('account gateway down');

@@ -12,9 +12,9 @@
 import { existsSync } from 'fs';
 import { readFile, mkdir, rm, writeFile, rename } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
-import { dirname } from 'path';
-import { CANONICAL_TEAM_ROLES, KNOWN_AGENT_NAMES } from '../shared/types.js';
-import type { RoleAssignment } from '../shared/types.js';
+import { dirname, isAbsolute } from 'path';
+import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, KNOWN_AGENT_NAMES, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
+import type { CliHome, RoleAssignment, TeamRoleProvider } from '../shared/types.js';
 
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
@@ -167,7 +167,16 @@ function isWorkerInfo(value: unknown): boolean {
     && (value.operational_state === undefined || ['starting', 'active', 'dead', 'stopped'].includes(value.operational_state as string))
     && (value.launch_attempt_id === undefined || isNonEmptyString(value.launch_attempt_id))
     && (value.proven_unspawned_pane === undefined || typeof value.proven_unspawned_pane === 'boolean')
-    && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor));
+    && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor))
+    && (value.cli_home === undefined || (isRecord(value.launch_descriptor) && isCliHome(value.cli_home, value.launch_descriptor.provider)));
+}
+
+/** A CLI home names the account directory under the variable that its provider reads its home from. */
+function isCliHome(value: unknown, provider: unknown): value is CliHome {
+  const variable = typeof provider === 'string' ? CLI_HOME_VARIABLE_BY_PROVIDER[provider as TeamRoleProvider] : undefined;
+  return isRecord(value) && variable !== undefined && value.variable === variable
+    && typeof value.account === 'string' && TEAM_CLI_ACCOUNT_ID.test(value.account)
+    && typeof value.dir === 'string' && isAbsolute(value.dir);
 }
 
 function isLaunchDescriptor(value: unknown): boolean {
@@ -341,7 +350,8 @@ function isRoleAssignment(value: unknown, allowEmptyExternalModel = false): valu
   return isRecord(value)
     && ['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity'].includes(provider as string)
     && (isNonEmptyString(value.model) || (allowEmptyExternalModel && provider !== 'claude' && value.model === ''))
-    && KNOWN_AGENT_NAMES.some(agent => agent === value.agent);
+    && KNOWN_AGENT_NAMES.some(agent => agent === value.agent)
+    && (value.cliHome === undefined || isCliHome(value.cliHome, provider));
 }
 
 function hasMatchingActiveFenceRevisions(value: Record<string, unknown>): boolean {

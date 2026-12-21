@@ -1,3 +1,4 @@
+/* global process */
 import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, unlinkSync, mkdirSync, writeFileSync, renameSync, openSync, closeSync, writeSync } from 'fs';
 import { type as osType } from 'os';
 import { dirname, isAbsolute, join, resolve, sep } from 'path';
@@ -12,7 +13,8 @@ export function pathIdentity(path) {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-function identity(pid, probeTimeoutMs = 3000) {
+/** Start identity of a live process (Linux: /proc start time; macOS and Windows: a bounded probe), or null when unknown. */
+export function identity(pid, probeTimeoutMs = 3000) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   if (process.platform === 'linux') {
     try {
@@ -121,7 +123,7 @@ function identities(pids, probeTimeoutMs = 3000, records = []) {
 function machineId() {
   let machine = '';
   for (const file of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
-    try { machine = readFileSync(file, 'utf8').trim(); } catch {}
+    try { machine = readFileSync(file, 'utf8').trim(); } catch { /* unreadable: try the next file */ }
     if (machine) break;
   }
   return machine || systemMachineId();
@@ -141,13 +143,13 @@ function systemMachineId() {
       const found = result.status === 0 && (windows ? /MachineGuid\s+REG_SZ\s+(\S+)/ : /"IOPlatformUUID" = "([^"]+)"/).exec(result.stdout ?? '');
       if (found) systemMachine = `${kind}:${found[1]}`;
     }
-  } catch {}
+  } catch { /* the machine stays unnamed */ }
   return systemMachine;
 }
 function placeId() {
   const machine = machineId();
   let namespace = '';
-  try { namespace = readlinkSync('/proc/self/ns/pid'); } catch {}
+  try { namespace = readlinkSync('/proc/self/ns/pid'); } catch { /* no PID namespace link: the place has none */ }
   return `${machine}|${namespace}`;
 }
 // Only a record that names this very place is local. A record without the field (made by the previous publisher, possibly on another machine
@@ -293,7 +295,7 @@ export function publishCacheOccupancy(pluginRoot, configDir, pid = process.ppid,
     writeFileSync(temp, JSON.stringify({ version: 1, pid, processStartIdentity: start, pluginRoot: root, host, updatedAt: new Date().toISOString() }), { mode: 0o600 });
     renameSync(temp, target);
     return true;
-  } catch { try { unlinkSync(temp); } catch {} return false; }
+  } catch { try { unlinkSync(temp); } catch { /* best effort */ } return false; }
 }
 
 // readdir reports ENOENT both for a registry that was never created and for a
@@ -356,7 +358,7 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
     }
     try { record = JSON.parse(content); } catch { try { unlinkSync(path); } catch { /* best effort */ } continue; }
     if (record?.version !== 1 || !Number.isSafeInteger(record?.pid) || !record?.processStartIdentity || !record?.pluginRoot || !Number.isFinite(Date.parse(record?.updatedAt)) || (!windows && stale(record))) {
-      try { unlinkSync(path); } catch {}
+      try { unlinkSync(path); } catch { /* best effort */ }
       continue;
     }
     records.push({ path, record });

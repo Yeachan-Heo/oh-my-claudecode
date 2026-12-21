@@ -4,6 +4,7 @@ import * as readline from 'readline';
 import { runSessionEndDeferredAction } from './callbacks.js';
 import { getOMCConfig } from '../../features/auto-update.js';
 import { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
+import { secretsEnvironment } from '../../notifications/secrets-helper.js';
 import type { NotificationPlatform } from '../../notifications/types.js';
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
@@ -19,6 +20,7 @@ import {
   sweepAgentResults,
 } from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
+import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 
@@ -108,7 +110,7 @@ function hasExplicitNotificationConfig(profileName?: string): boolean {
     return true;
   }
 
-  return buildConfigFromEnv() !== null;
+  return buildConfigFromEnv(secretsEnvironment()) !== null;
 }
 
 function getLegacyPlatformsCoveredByNotifications(
@@ -452,6 +454,11 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
           try {
             const stat = fs.statSync(sessionDir);
             if (!stat.isDirectory()) continue;
+
+            // report_metric charts (see scripts/lib/report-metric.mjs): the ending session's go with it, and files not written
+            // for 14 days go in every session.
+            if (isEndingSession(sid)) removeSessionReportMetrics(sessionDir);
+            pruneReportMetricFiles(sessionDir, Date.now());
 
             const activePatterns = isEndingSession(sid)
               ? [...crossSessionSafePatterns, ...endingSessionOnlyPatterns]

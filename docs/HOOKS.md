@@ -506,7 +506,7 @@ Enforces continuation when an execution mode is active. This is the hook that ke
 
 #### accounts-notice (`accounts-notice.mjs`)
 
-Runs on `Stop`, `UserPromptSubmit` and `StopFailure`. Only in an account session (`OMC_ACCOUNTS_STATE_DIR` set; otherwise no output): shows each account change of the session once as a `systemMessage`, restarts a stopped account gateway on `UserPromptSubmit`, and on `StopFailure` records the error in `accounts/failures.jsonl` and returns a `terminalSequence` (the only output that event shows). `failures.jsonl` rotates at 1 MB, keeping its newest half; `omc provider-accounts status` lists the last three failures of each account. A cursor write removes the cursors of sessions untouched for 30 days; a session without a cursor shows only the changes of those 30 days. See `docs/PROVIDER-WORKERS.md`.
+Runs on `Stop`, `UserPromptSubmit` and `StopFailure`. Only in an account session (`OMC_ACCOUNTS_STATE_DIR` set; otherwise no output): shows each account change of the session once as a `systemMessage`, restarts a stopped account gateway on `UserPromptSubmit`, and on `StopFailure` records the error in `accounts/failures.jsonl` and returns a `terminalSequence` (the only output that event shows); the row's `worker_id` is `OMC_ACCOUNTS_WORKER_ID`, which a Claude worker of the account pool gets for each start. A `rate_limit` in a session without the gateway (no `OMC_ACCOUNT_POOL`) also writes `accounts/notices/<session>.json` (the account that hit the limit, the next free account and the `--resume-on` command) and puts that command in the terminal's window title; `Stop` removes the notice. `failures.jsonl` rotates at 1 MB, keeping its newest half; `omc provider-accounts status` lists the last three failures of each account. A cursor write removes the cursors of sessions untouched for 30 days; a session without a cursor shows only the changes of those 30 days. See `docs/PROVIDER-WORKERS.md`.
 
 #### budget-guard (`budget-guard.mjs`)
 
@@ -783,6 +783,25 @@ The rules are found from the working directory up to the git root (outside git, 
 
 The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text. Reasons: `host-loaded-dir`, `invalid-field`, `invalid-condition`, `unsafe-condition`, `unreadable`, `timeout`, `call-budget`, `text-truncated` and `dist-missing`.
 
+#### Session Guard (`pre-tool-enforcer.mjs`, `session-guard-cli.mjs`)
+
+Opt-in guard for one Claude Code session, set with the `guard` skill (`/oh-my-claudecode:guard`), which runs `scripts/session-guard-cli.mjs`. With `OMC_SESSION_GUARD=1` and a state for the session, the hook applies two rules:
+
+- Freeze. A `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call whose target the kernel does not reach inside the frozen directory is denied. Links are followed the way the kernel follows them, and a path that cannot be resolved is denied. The reason names the frozen directory.
+- Careful mode. A `Bash` call that runs a destructive command gets `ask`, and the user decides. The commands: `rm` with a recursive flag; `git push` with `--force`, `--force-with-lease` or a short option cluster that holds `f` (`-f`, `-uf`); `git reset --hard`; `git clean` with `-f`; and SQL `DROP TABLE|DATABASE|SCHEMA`, `TRUNCATE` or `DELETE FROM` without `WHERE` in the same statement (statements are split at `;`), in the arguments or here-document of `psql`, `mysql`, `mariadb` or `sqlite3`. The same commands are checked inside a `sh -c` or `bash -c` text and inside a command substitution, and after the reserved words that lead a command (`do`, `then`, `else`, `{`, `!`, and the others of the shell's list), so a loop or a conditional does not hide them. A command the tokenizer cannot read, or whose name holds an expansion (`$RM -rf x`), gets `ask` too. Other Bash text, such as `echo "rm -rf x"`, is not a command.
+
+The state is `<state dir>/guard/<session id>.json` with `careful`, `freeze` and `since`, where the state dir is `<OMC_STATE_DIR or ~/.omc>/state`: the same folder whatever the working directory, so a `cd` into another repository keeps the state. The session id is `CLAUDE_CODE_SESSION_ID`, the `session_id` of the hook input. A call of another session, or a session without a state, is not judged.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_SESSION_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. It is read from the environment that starts Claude Code, so it is set before the session starts. |
+
+The CLI (`scripts/session-guard-cli.mjs`, run as `node scripts/session-guard-cli.mjs <command>`): `guard <dir>` turns on careful mode and freezes `<dir>` (a bare `<dir>` is the same); `careful`; `freeze <dir>`; `unfreeze` (lifts the freeze, keeps careful mode); `off`; `status`. It prints the resolved directory. When `OMC_SESSION_GUARD` is not `1` in its environment, it prints a `WARNING:` line, because the hook enforces nothing then. Without `CLAUDE_CODE_SESSION_ID`, or with a missing directory, it exits 2 and leaves the state as it was.
+
+Probe: whether the `ask` reaches the user under `bypassPermissions` and in a background subagent. Not run yet; it needs a logged-in Claude Code session. `scripts/session-guard-probe.sh` starts that session. Until the outcome is recorded, `ask` is the variant in both places. If the probe shows no prompt in a background subagent, the variant changes to `deny` there.
+
+Limits, by design. The guard protects against mistakes, not against the model: a model that runs the CLI can call `off` itself. The careful `ask` comes after the other PreToolUse guards of this hook that can refuse a call (planner, role Bash, content rules, shell checks), so their deny wins; a call they allow gets the `ask`. The freeze covers the four write tools only: a `Bash` command can still write outside the directory. Not read by the careful mode: SQL that reaches a client through a pipe or a file (`echo 'DROP TABLE t' | psql`, `psql -f x.sql`, `psql < x.sql`), a command run by `eval`, and a command run by `find -exec` or `find -delete`. A statement that reaches `psql` through a heredoc is read; one that comes from another command's output is not.
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
@@ -808,6 +827,73 @@ While the guard applies, the call may write only inside these roots: the OMC sta
 The denial text names the active mode, the plans directory, and the `/oh-my-claudecode:cancel` command that ends planning. Each own denial adds one row with `point` `plan-phase-write-guard` to `plan-write-guard.jsonl` (`OMC_JEV_LOG_DIR`, or `<state root>/state/jev`). With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-phase-write-guard`.
 
 Limits: the guard checks only the four write tools, so a `Bash` command can still write. A memory directory of a project that has no entry under `projects/` yet is not in the roots.
+
+#### Public Boundary (`OMC_PUBLIC_BOUNDARY`)
+
+An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. The same check runs as the command `omc public-check` (see below).
+
+What it checks before a write that sends text out:
+
+- `gh issue`, `gh pr`, `gh release` and `gh gist` writes (`create`, `edit`, `comment`, `review`): the values of `--body`, `--title`, `--notes`, the file of `--body-file` and the files of `gh gist create`, read up to 256 KiB each.
+- `git push`: the added lines and the commit messages of `@{push}..HEAD`, when the remote matches `publicBoundary.publicRemotes`. The git calls are bounded by 2000 ms. A push whose upstream or diff cannot be read in time is not denied. `git commit -m` is not checked: a local commit does not leave the machine, and `git push` checks its message.
+- GitHub MCP writes (`mcp__<server>__<tool>` where the server name holds `github` and the tool name starts with `create`, `add`, `update`, `push` or `merge`): the top-level `body`, `title`, `message`, `content` and `description` values.
+
+The categories, all from the text owner `scripts/lib/public-safe-text.mjs`:
+
+| Category | What it recognizes |
+|----------|--------------------|
+| `credential` | A credential label (`Bearer`, `token`, `password`, `secret`) with a value, an `Authorization` header or assignment, a `Basic` value, a provider token shape (a `gh_`, `sk-`, `AKIA` prefix and similar), URL userinfo, a `PRIVATE KEY` block. |
+| `local_path` | An absolute path under `/Users`, `/home`, `/private`, `/tmp`, `/var`, `/etc` and similar roots, a Windows drive path or a UNC share. A home-relative `~/` path and a `path:` locator are not recognized by default. |
+| `org_marker` | A configured expression from `publicBoundary.orgMarkers`. None by default. |
+| `remote_location` | An `https://` or `file://` address. Recognized by the owner, not part of the public-boundary policy. |
+| `credential_word` | A bare `Bearer`, `password` or `secret` word. Recognized by the owner, not part of the public-boundary policy. |
+
+The policy rejects the first three categories (`credential`, `local_path`, `org_marker`). A plain URL and a bare credential word are not private here, so a documentation link is not denied.
+
+The denial reason names the category and the line, for example `[PUBLIC BOUNDARY] pushed diff of notes.md holds local_path at line 3`. It never contains the matched text.
+
+Configuration (`.omc-config.json` in the Claude config directory, section `publicBoundary`):
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `orgMarkers` | `[]` | Regular expressions that mark organization-internal text. |
+| `allowPrivateDocUrls` | `[]` | Regular expressions of documentation URLs that are not private: a matching `http(s)` URL is not read by any rule. |
+| `publicRemotes` | `[]` | Address patterns (`*` matches any run of characters) of remotes that the `git push` check covers. An empty list covers every remote. |
+
+An invalid section (a key that is not a list of strings, or an expression that does not compile) makes every checked write deny with a reason that says so. `omc public-check` exits with code 2 instead.
+
+`omc public-check` reads the same rules without a write:
+
+- `omc public-check` (default `--tracked`): the tracked files of the repository, binary files skipped. A tracked file under `.omc/state/` is reported by its path, since OMC state is not meant to be committed.
+- `omc public-check --staged`: the added lines of the staged diff.
+- `omc public-check --range <rev>`: the added lines of the diff against a revision, including the working tree.
+- `--json` prints `{ ok, findings }` with the file, line, category and reason of each finding. Text output prints `file:line category`.
+
+Exit codes: `0` clean, `1` findings, `2` error (not a repository, unreadable file, invalid configuration, more than one source).
+
+Limits, all by design. The guard covers the commands above only; a private text sent by `curl`, another CLI or a plain `Bash` command is not checked. The `git push` check relies on the upstream (`@{push}`): a push without an upstream is not checked. The owner is pattern-based: a secret in a shape it does not know is not recognized. The guard does not depend on the other pre-tool switches.
+
+#### Standing Consents (`permission-handler`, `pre-tool-enforcer.mjs`, `omc consent`)
+
+Opt-in advance approval of one exact subject, for a `PermissionRequest` that the host would otherwise show the user. With `OMC_STANDING_CONSENTS=1`:
+
+- A `Bash` command whose full text equals a consent is allowed. Shell metacharacters or extra text make it a different command, so no consent covers it.
+- An `Edit`, `Write`, `MultiEdit` or `NotebookEdit` call whose resolved path equals an `edit` consent is allowed.
+- A `WebFetch` call whose URL host equals a `webfetch` consent is allowed.
+
+A consent is granted only from a terminal: `omc consent grant --bash <command> | --edit <path> | --webfetch <host>`, with `--max-uses N` (default 1), `--ttl 2h` (optional term) and `--global` (every project, not only the current one). The command needs an interactive stdin and a typed `yes`; without a TTY it exits 2 and records nothing. `omc consent list` shows each grant with its status and use count; `omc consent revoke <id>` ends a grant.
+
+A use is recorded under the consent-log lock before the allow is returned, so a failed or interrupted call still spends one use. A log that cannot be locked within one second decides nothing, and the normal permission flow asks. Deny rules still apply: a `PermissionRequest` exists only when the host would ask.
+
+The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`), never in a project. The model cannot write it: with the same switch, `pre-tool-enforcer.mjs` denies `Write`, `Edit`, `MultiEdit` and `NotebookEdit` to the log (links followed), and a `Bash` command that names the log or runs `omc consent grant`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_STANDING_CONSENTS` | (unset) | Only `1` enables consent use and the log protection. Any other value leaves them off. |
+
+The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
+
+Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory and is not resolved through links, unlike the log protection.
 
 #### Team Runtime Variables
 

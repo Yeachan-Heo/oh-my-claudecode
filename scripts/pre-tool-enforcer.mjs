@@ -15,6 +15,8 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
+import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
+import { carefulLabel, freezeVerdict, guardStateRoot, readGuardState } from './lib/session-guard.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
@@ -24,6 +26,7 @@ import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
+import { checkApprovedSpec } from './lib/spec-approval.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -3194,55 +3197,14 @@ const wholeTexts = [];
 // (fail-open). With the guard on, each call of a guarded tool adds one row to
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
-const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
-const PLAN_WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
 const PLAN_WRITE_MAX_LINKS = 40;
 const PLAN_WRITE_DEFAULT_TYPES = ['oh-my-claudecode:planner'];
 
 function planWriteGuardTypes(env = process.env) {
   const list = String(env.OMC_PLANNER_WRITE_GUARD_TYPES ?? '').split(',').map((name) => name.trim()).filter(Boolean);
   return list.length > 0 ? list : PLAN_WRITE_DEFAULT_TYPES;
-}
-
-// The path the kernel reaches for `filePath`, walked from `cwd` one component at a time on the raw text: a link is followed
-// where it stands, so ".." after a link goes to the parent of the link target, not to the parent of the link. A component that
-// does not exist has no link below it; the rest is walked as text and a ".." after it only removes it again. With `followLast`
-// false the last component is not followed: the result is the real path of its directory joined with its name, which may be a
-// link. Returns null when a component cannot be resolved (a link that dangles or loops, a file used as a directory).
-function walkKernelPath(filePath, cwd, followLast = true) {
-  try {
-    const root = isAbsolute(filePath) ? parse(filePath).root : '';
-    let current = realpathSync.native(root || cwd);
-    let missing = 0;
-    const parts = filePath.slice(root.length).split(process.platform === 'win32' ? /[\\/]+/ : /\/+/).filter((part) => part !== '' && part !== '.');
-    for (const [index, part] of parts.entries()) {
-      if (part === '..') {
-        current = dirname(current);
-        if (missing > 0) missing -= 1;
-        continue;
-      }
-      const next = join(current, part);
-      if (missing === 0) {
-        try {
-          lstatSync(next);
-        } catch (error) {
-          if (error?.code !== 'ENOENT') return null;
-          missing = 1;
-          current = next;
-          continue;
-        }
-        current = followLast || index < parts.length - 1 ? realpathSync.native(next) : next;
-      } else {
-        missing += 1;
-        current = next;
-      }
-    }
-    return current;
-  } catch {
-    return null;
-  }
 }
 
 // A real directory and a name: the entry the tool opens is that name, followed through every link the way the kernel does,
@@ -3582,6 +3544,37 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
   };
 }
 
+// Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
+// directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
+// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash command that names it or runs `omc consent
+// grant`, is denied. The log path is resolved as the kernel reaches it (walkKernelPath).
+const CONSENT_LOG_NAME = 'consents.jsonl';
+function evaluateConsentLogGuard(toolName, data, directory) {
+  if (process.env.OMC_STANDING_CONSENTS !== '1') return null;
+  try {
+    const logPath = walkKernelPath(join(getClaudeConfigDir(), CONSENT_LOG_NAME), directory);
+    if (logPath === null) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    let hit = false;
+    if (PLAN_WRITE_TOOLS.has(toolName)) {
+      const target = writeTargetPath(toolName, data, directory);
+      hit = target !== null && walkKernelPath(target, cwd) === logPath;
+    } else if (toolName === 'Bash') {
+      const command = (data.tool_input ?? data.toolInput)?.command;
+      hit = typeof command === 'string' && (command.includes(CONSENT_LOG_NAME) || /\bomc\s+consent\s+grant\b/.test(command));
+    }
+    if (!hit) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: '[CONSENT] The standing consent log is written only by the user, through omc consent grant in a terminal. This call is refused.',
+      },
+    };
+  } catch { return null; }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3635,6 +3628,35 @@ async function main() {
           ? data.sessionId
           : '';
 
+    // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
+    // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
+    // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
+    const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? readGuardState(guardStateRoot(), sessionId) : null;
+    if (sessionGuard) {
+      const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
+      if (frozen) {
+        const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('session-guard', reason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
+    }
+
+    // Opt-in standing consents (OMC_STANDING_CONSENTS=1): the model cannot write the consent log or grant a consent.
+    const consentLogDeny = evaluateConsentLogGuard(toolName, data, directory);
+    if (consentLogDeny) {
+      consentLogDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('consent-log-guard', consentLogDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(consentLogDeny, data);
+      return;
+    }
+
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
     if (PLAN_WRITE_TOOLS.has(toolName)) {
       const reviewRecordsDeny = evaluateReviewRecordsGuard(toolName, data, directory, stateDir);
@@ -3650,7 +3672,6 @@ async function main() {
         return;
       }
     }
-
 
     // Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is refused.
     const generatedFileDeny = evaluateGeneratedFileGuard(toolName, data, directory);
@@ -3740,6 +3761,29 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
+    // Opt-in public boundary (OMC_PUBLIC_BOUNDARY=1): private text must not leave the machine through gh, git push or a
+    // GitHub MCP write. Fail-open where git cannot answer within its time limit.
+    if (process.env.OMC_PUBLIC_BOUNDARY === '1') {
+      const { publicBoundaryDenial } = await import('./lib/public-boundary.mjs');
+      const boundaryReason = publicBoundaryDenial({
+        toolName,
+        toolInput: data.tool_input ?? data.toolInput ?? {},
+        cwd: directory,
+        configPath: join(getClaudeConfigDir(), '.omc-config.json'),
+      });
+      if (boundaryReason) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('public-boundary', boundaryReason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
+    }
+
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -3772,6 +3816,15 @@ async function main() {
       if (skillName) {
         const sid = typeof data.session_id === 'string' ? data.session_id
           : typeof data.sessionId === 'string' ? data.sessionId : '';
+        // A crystallized spec approved in deep-interview: an execution skill is refused while the approved spec differs on disk.
+        const specApproval = checkApprovedSpec(omcRoot, sid, skillName);
+        if (!specApproval.allowed) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: specApproval.reason },
+          }, data);
+          return;
+        }
         // Pass rawSkillName to distinguish OMC skills from project custom skills (issue #1581)
         const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
         const rawSkillName = typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
@@ -4186,6 +4239,23 @@ async function main() {
       message = generateMessage(toolName, todoStatus, modeActive);
     }
     message = combineHookMessages(delegationHint, slopWarning, message);
+
+    // Opt-in session guard, careful mode: asks before a destructive Bash command. It comes after every guard above that can refuse the
+    // call, so their deny wins, and before the Bash rewrites, which see the command as the user wrote it.
+    if (sessionGuard?.careful && toolName === 'Bash') {
+      const label = carefulLabel(bashCommand);
+      if (label) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'ask',
+            permissionDecisionReason: `[GUARD] ${label}: confirm to run it, or lift the careful mode with the guard skill.`,
+          },
+        }, data);
+        return;
+      }
+    }
 
     // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and rewriteNote says why. Decided here, last,
     // so a refusal above leaves no note behind. Not in auto mode, where an input changed without a decision may be rejected.

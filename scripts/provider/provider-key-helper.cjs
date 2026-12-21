@@ -9,9 +9,9 @@
 //
 //   provider-key-helper.cjs --profile <name> [--file <profiles file>] [--account <id>]
 
-const { spawnSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const { accountsOf, loadProfile, testBaseUrl, ProfileError, expandHome } = require('./lib/profile.cjs');
+const { runSecretCommand } = require('../lib/secret-command.cjs');
 
 const COMMAND_TIMEOUT_MS = 10000;
 
@@ -33,12 +33,8 @@ function readSource(source, env) {
   }
   if (source.env) return clean(env[source.env]);
   if (source.command) {
-    const run = spawnSync(expandHome(source.command), [], {
-      stdio: ['ignore', 'pipe', 'ignore'],
-      encoding: 'utf8',
-      timeout: COMMAND_TIMEOUT_MS,
-    });
-    if (run.error || run.status !== 0) return { error: 'the key command failed' };
+    const run = runSecretCommand([expandHome(source.command)], COMMAND_TIMEOUT_MS);
+    if (!run.ok) return { error: 'the key command failed' };
     return clean(run.stdout);
   }
   return { error: 'the profile has no key source' };

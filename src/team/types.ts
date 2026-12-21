@@ -10,7 +10,7 @@ import type { TeamTaskStatus } from './contracts.js';
 import type { WorkerBinaryAttestation } from './binary-attestation.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
-import type { CanonicalTeamRole, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
+import type { CanonicalTeamRole, CliHome, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
 
 /**
  * Immutable identity of the tmux server incarnation selected for a team.
@@ -441,6 +441,8 @@ export interface WorkerInfo {
   proven_unspawned_pane?: boolean;
   operational_state?: 'starting' | 'active' | 'dead' | 'stopped';
   launch_descriptor?: WorkerLaunchDescriptor;
+  /** CLI home of the account this worker's role names. Kept on the worker so a recovered worker gets the same home. */
+  cli_home?: CliHome;
 }
 
 export interface TeamScaleDownAttempt {

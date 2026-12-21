@@ -22,6 +22,7 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { recordTurnCompleted } from './lib/coordinator-events.mjs';
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -1855,8 +1856,15 @@ const wholeTexts = [];
 // With the switch on, every text that a Stop output carries is cleaned and bounded here, at the one place where the hook emits, so
 // that no branch (a delegation to the bridge, a fallback, a tool error notice, a workflow stage prompt) can skip it. With the
 // switch off the output is written as it is.
-function emit(output) {
+// The Stop input of this run, once it is read. A release (an output that lets the Stop through) ends the turn, and the turn is
+// recorded in the session coordinator's log from here, so every release path records it, not only the last one. A block never
+// ends the turn. turnEnds: false is for the one release that leaves the turn open (owned async work still running).
+let stopInput = null;
+function emit(output, { turnEnds = true } = {}) {
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
+  if (turnEnds && stopInput && output?.continue === true && output.decision !== "block") {
+    recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
+  }
 }
 
 // The reviewer prompt that the bridge composes quotes the original task, the completion claim and the earlier reviewer feedback
@@ -1944,6 +1952,7 @@ async function main() {
       writeSafeContinue();
       return;
     }
+    stopInput = data;
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
@@ -1999,7 +2008,7 @@ async function main() {
     }
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
-      emit({ continue: true, suppressOutput: true });
+      emit({ continue: true, suppressOutput: true }, { turnEnds: false });
       return;
     }
 
