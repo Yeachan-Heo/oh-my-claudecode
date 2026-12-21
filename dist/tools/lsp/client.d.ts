@@ -97,6 +97,7 @@ export declare class LspClient {
     private notificationWaiterRejectors;
     private openDocuments;
     private persistentDocuments;
+    private openTexts;
     private documentOpenPromises;
     private documentOperationTails;
     private documentQueueCancellation;
@@ -166,6 +167,12 @@ export declare class LspClient {
      * Initialize the LSP connection
      */
     private initialize;
+    /** Host-side workspace root this client was started for. */
+    get rootDirectory(): string;
+    /** Text the server read at didOpen, or undefined when the document is not open. */
+    getOpenDocumentText(filePath: string): string | undefined;
+    /** The URI of a document as the server knows it: the URI it was opened with, or fileUri() when it is not open. */
+    private openedUri;
     /**
      * Open a document for editing
      */
@@ -177,6 +184,11 @@ export declare class LspClient {
      */
     closeDocument(filePath: string): Promise<void>;
     private closeTransientDocument;
+    /**
+     * Read every open document from disk again. Positions the server answers with come from its copy of a document, so a
+     * file edited since it was opened must be reloaded before those positions are used to write the file.
+     */
+    reloadOpenDocuments(): Promise<void>;
     /**
      * Run an operation while a document is open, closing only documents opened
      * by this operation. Calls for the same document are serialized so one
