@@ -434,6 +434,17 @@ Opt-in masking for the strings that `redactTokens` produces (notification and re
 |----------|---------|-------------|
 | `OMC_REDACT_KEY_SHAPES` | (unset) | `1` enables the key-shape masking above. Any other value leaves it off. |
 
+#### Time envelope (`scripts/keyword-detector.mjs`)
+
+Opt-in line of local time for every user turn. Set `OMC_TIME_ENVELOPE=1` and the `UserPromptSubmit` hook adds one line to `hookSpecificOutput.additionalContext`, the text the model sees, for example `[time] Wed 2026-12-16 23:45:10 CET (Europe/Berlin)`. From the second prompt of a session on, the line ends with the time since the previous prompt of that session: `+30s`, `+4m`, `+2h`, `+3d` (days from 48 hours on). The last prompt time of each session is kept in `<state root>/state/time-envelope/<session_id>.json`; a session id that is not a plain name (letters, digits, `_` and `-`) gets no suffix and no state. A state file that cannot be read or written leaves the line without the suffix; the hook still runs. The line is added to the context of the current turn only; earlier messages are not changed.
+
+`OMC_USER_TIMEZONE` names the IANA zone for the line (for example `Europe/Berlin`). Without it, or when the name is not a zone, the host zone is used.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TIME_ENVELOPE` | (unset) | `1` adds the time line to every user turn. Any other value leaves it off. |
+| `OMC_USER_TIMEZONE` | (unset) | IANA zone name for the time line. Read only while `OMC_TIME_ENVELOPE=1`. |
+
 ---
 
 ## Core Hooks
