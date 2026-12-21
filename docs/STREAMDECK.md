@@ -41,7 +41,8 @@ the first, so two parallel permission prompts of one session cannot both be list
 - A PostToolUse or PostToolUseFailure hook removes the entry only when the finished tool call answers it: the same
   `tool_use_id`, or the same tool name when either side has no id. A parallel call leaves the entry in place.
 - The UserPromptSubmit hook, every Stop hook (blocked or not) and the SessionEnd hook remove the entry.
-- `omc deck status` and `omc deck reply` remove an entry whose host process is gone, and skip a file that is not an entry.
+- `omc deck status` removes an entry whose host process is gone, and skips a file that is not an entry. `omc deck reply`
+  refuses such an entry (check 3) and leaves it in place.
 - A successful `omc deck reply` removes the entry it answered.
 
 The hooks write nothing and the commands list and send nothing while `deck.enabled` is off. The PermissionRequest and
@@ -66,7 +67,9 @@ exits with code 1.
    id finds no entry and sends nothing.
 
 The screen checks for a permission and a question are verified only against test fakes; they have not been checked on a live
-cmux (see the probe below).
+cmux (see the probe below). A permission check finds the raw tool name only. For an MCP tool, whose dialog may show another
+name, or for an Edit or Write dialog whose long diff pushes the tool name above the last 12 lines, the reply is refused at check
+5 with exit code 2 and nothing is sent. Until the probe records those dialogs, this is a known limit, not a verified behaviour.
 
 ## Probe status
 

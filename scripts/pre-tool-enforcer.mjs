@@ -3925,7 +3925,8 @@ async function main() {
           kind: 'question',
           toolName,
           toolUseId: data.tool_use_id || data.toolUseId || null,
-          question: questions.map(q => q?.question || '').filter(Boolean).join('; '),
+          // One line per question: the operator's screen shows the first question first, and the reply matches its first line.
+          question: questions.map(q => q?.question || '').filter(Boolean).join('\n'),
           env: process.env,
         });
       } catch {
