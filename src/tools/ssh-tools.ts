@@ -93,7 +93,7 @@ function remoteCommand(
   if (info?.os === 'windows') {
     if (info.shell === 'powershell') return `Set-Location -Path ${quotePowerShell(cwd)} -ErrorAction Stop; ${command}`;
     if (info.shell !== 'bash' && info.shell !== 'zsh' && info.shell !== 'sh') {
-      return `cd /d ${quoteCmd(cwd)} && ${command}`;
+      return `cd /d ${quoteCmd(cwd)} && (${command})`;
     }
   }
   return `cd -- ${quotePosix(cwd)} && {\n${command}\n}`;

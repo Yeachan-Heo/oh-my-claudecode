@@ -437,7 +437,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     const result = await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\work' });
     expect(result.isError).toBeFalsy();
     expect(result.content[0].text).toContain('hello');
-    expect(argv().at(-1)).toBe('cd /d "C:\\work" && dir');
+    expect(argv().at(-1)).toBe('cd /d "C:\\work" && (dir)');
   });
 
   it('stores the host info that follows a login banner, and nothing when the marker is missing', async () => {
@@ -542,7 +542,14 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/cmd']);
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\my dir' });
-    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" && dir');
+    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" && (dir)');
+  });
+
+  it('groups the entire cmd script behind the guarded cwd change', async () => {
+    storeHostInfo({ os: 'windows', shell: 'cmd' });
+    installFakeSsh('exit 0');
+    await sshExec.handler({ host: 'prod', command: 'echo ready & del *.tmp', cwd: 'C:\\work' });
+    expect(argv().at(-1)).toBe('cd /d "C:\\work" && (echo ready & del *.tmp)');
   });
 
   it('doubles the double quote in a cmd working directory', async () => {
@@ -550,7 +557,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     await sshExec.handler({ host: 'prod', command: 'dir' });
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'a"b' });
-    expect(argv().at(-1)).toBe('cd /d "a""b" && dir');
+    expect(argv().at(-1)).toBe('cd /d "a""b" && (dir)');
   });
 
   it('classifies a quoted cmd probe line and sets cwd with cd /d', async () => {
@@ -561,7 +568,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/cmd']);
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\my dir' });
-    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" && dir');
+    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" && (dir)');
   });
 });
 
