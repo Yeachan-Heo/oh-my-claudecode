@@ -75,10 +75,10 @@ const activeChildren = new Set<ChildProcess>();
  * Kills the child and its descendants. On POSIX the CLI runs in its own process group (detached), so the group is
  * killed: a launcher that spawns the CLI instead of replacing itself with it must not leave the CLI behind.
  */
-function killChildTree(child: ChildProcess): void {
+function killChildTree(child: ChildProcess, platform: NodeJS.Platform = process.platform): void {
   const pid = child.pid;
   if (pid === undefined) return;
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     // Windows has no process groups: taskkill ends the tree.
     const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     killer.on('error', () => child.kill('SIGKILL'));
@@ -93,8 +93,8 @@ function killChildTree(child: ChildProcess): void {
 }
 
 /** Kills the children of running queries; the standalone MCP server calls this on shutdown. */
-export function killActiveCodegraphChildren(): void {
-  for (const child of activeChildren) killChildTree(child);
+export function killActiveCodegraphChildren(platform: NodeJS.Platform = process.platform): void {
+  for (const child of activeChildren) killChildTree(child, platform);
   activeChildren.clear();
 }
 
@@ -170,6 +170,8 @@ export function runCodegraphCli(
     // A spawn failure (ENOENT, EACCES) has no exit code; reject it so the handler's install advice still applies.
     child.on('error', (error) => settle(() => reject(error)));
     child.on('close', (code, signal) => {
+      // A launcher can exit while its descendants still run: clean the group before dropping the tracking and deadline.
+      killChildTree(child);
       settle(() => {
         const stdout = Buffer.concat(stdoutChunks).toString('utf8');
         const stderr = Buffer.concat(stderrChunks).toString('utf8');

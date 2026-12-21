@@ -92,18 +92,23 @@ setStandaloneCallToolRequestHandler(CallToolRequestSchema, async (request) => {
 // is killed here too: its deadline dies with this process, so it would be orphaned.
 async function gracefulShutdown(signal: string): Promise<void> {
   // Hard deadline: exit even if cleanup hangs (e.g. unresponsive LSP server)
-  const forceExitTimer = setTimeout(() => process.exit(1), 5_000);
+  const forceExitTimer = setTimeout(() => {
+    killActiveCodegraphChildren();
+    process.exit(1);
+  }, 5_000);
   forceExitTimer.unref();
 
   console.error(`OMC MCP Server: received ${signal}, disconnecting LSP servers...`);
 
+  // Before the first await: the Python bridge cleanup can use the whole force-exit budget, and a CodeGraph query
+  // left behind then has lost its deadline with this process.
   try {
-    await cleanupOwnedBridgeSessions();
+    killActiveCodegraphChildren();
   } catch {
     // Best-effort — do not block exit
   }
   try {
-    killActiveCodegraphChildren();
+    await cleanupOwnedBridgeSessions();
   } catch {
     // Best-effort — do not block exit
   }

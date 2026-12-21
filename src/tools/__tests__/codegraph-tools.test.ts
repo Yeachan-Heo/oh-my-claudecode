@@ -91,6 +91,24 @@ setInterval(() => {}, 1000);
   return { file, descendantPidFile };
 }
 
+/** A launcher that exits at once, leaving the CLI it spawned to run on its own. */
+function earlyExitLauncherCli(label: string): { file: string; descendantPidFile: string } {
+  const file = join(dir, `early-launcher-${label}`);
+  const descendantPidFile = join(dir, `early-launcher-${label}.descendant.pid`);
+  writeFileSync(
+    file,
+    `#!/usr/bin/env node
+const { spawn } = require('child_process');
+const fs = require('fs');
+const descendant = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+fs.writeFileSync(${JSON.stringify(descendantPidFile)}, String(descendant.pid));
+process.exit(0);
+`,
+  );
+  chmodSync(file, 0o755);
+  return { file, descendantPidFile };
+}
+
 function calledWith(argvFile: string): string[] | undefined {
   return existsSync(argvFile) ? (JSON.parse(readFileSync(argvFile, 'utf8')) as string[]) : undefined;
 }
@@ -428,6 +446,32 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     killActiveCodegraphChildren();
     await running;
     const pid = Number(readFileSync(descendantPidFile, 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+  });
+
+  it('kills the descendants of a launcher that exits before them', async () => {
+    if (!POSIX) return;
+    const { file, descendantPidFile } = earlyExitLauncherCli('early');
+    const result = await runCodegraphCli(file, [], dir);
+    expect(result.code).toBe(0);
+    const pid = Number(readFileSync(descendantPidFile, 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+  });
+
+  it('kills a running query through the Windows taskkill branch and its startup-error fallback', async () => {
+    const pidFile = join(dir, 'win-branch.pid');
+    const file = join(dir, 'win-branch-cli');
+    writeFileSync(
+      file,
+      `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nprocess.on('SIGTERM', () => {});\nsetInterval(() => {}, 1000);\n`,
+    );
+    chmodSync(file, 0o755);
+    const running = runCodegraphCli(file, [], dir);
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+    // On Windows taskkill ends the tree; elsewhere taskkill is missing and the startup-error fallback kills the child.
+    killActiveCodegraphChildren('win32');
+    await running;
+    const pid = Number(readFileSync(pidFile, 'utf8'));
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
   });
 
