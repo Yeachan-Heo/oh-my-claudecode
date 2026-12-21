@@ -532,6 +532,8 @@ function tddBashOutcome(rawResponse, fallbackText) {
 // a failure marker or a test-runner completion summary. A progress/header read keeps the mapping for a later read.
 const TDD_BACKGROUND_READ_FAILURE_PATTERNS = [
   /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+failed\b/i,
+  /\b[1-9]\d*\s+failed\b[^\n]*\bin\s+\d/i,
+  /\b[1-9]\d*\s+errors?\b[^\n]*\bin\s+\d/i,
   /^\s*(?:FAIL|FAILED)\b/m,
   /^\s*not ok\b/m,
   /#\s+fail\s+[1-9]\d*\b/i,

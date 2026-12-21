@@ -480,6 +480,26 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the final failing TAP output still records red').toBe(false);
   });
 
+  it('records red for a pytest summary with failed and passed counts', () => {
+    editTest();
+    FAIL_BASH('pytest -q --tb=no --no-summary', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('pytest -q --tb=no --no-summary', 'bg-pytest-mixed', STRICT);
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: '/tmp/bg-pytest-mixed.output' },
+      tool_response: {
+        type: 'text',
+        file: {
+          filePath: '/tmp/bg-pytest-mixed.output',
+          content: 'F. [100%]\n1 failed, 1 passed in 0.01s\n',
+        },
+      },
+    }, STRICT);
+    expect(preEditSource().denied, 'the failed pytest count must not be accepted as green').toBe(false);
+  });
+
   it('records green for a complete TAP background run', () => {
     editTest();
     START_BACKGROUND_BASH('node --test', 'bg-tap-complete', STRICT);

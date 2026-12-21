@@ -305,6 +305,21 @@ describe('session audit bundle', () => {
     expect(textOf(bundle.workspace.diff)).toContain('subdirDiffMarker');
   });
 
+  it('captures staged changes when the repository has no HEAD commit', () => {
+    const repo = join(root, 'repo-unborn-head');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'app.js'), 'export const unbornHeadMarker = 3;\n');
+    git('add', 'app.js');
+    const sid = 'sess-unborn-head';
+    writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Dodaj plik.' } }) + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-unborn-head') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(textOf(bundle.workspace.diff)).toContain('unbornHeadMarker');
+  });
+
   it('snapshots session-written artifacts that git ignores', () => {
     const repo = join(root, 'repo-ignored-artifact');
     mkdirSync(repo, { recursive: true });

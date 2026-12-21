@@ -145,15 +145,23 @@ function isCredentialAuditPath(raw, cwd) {
 }
 
 function diffOf(cwd) {
-  // Diff output and pathspec arguments are repository-root-relative; run both passes from the root so a workspace
-  // cwd below the root does not interpret those paths as relative to the subdirectory.
+  // Diff output and pathspec arguments are repository-root-relative; run every pass from the root so a workspace
+  // cwd below the root does not interpret those paths as relative to the subdirectory. An unborn HEAD has no
+  // commit to compare against, so collect the staged and unstaged passes instead.
   const top = gitOut(cwd, ['rev-parse', '--show-toplevel']);
   const root = top && top.trim() ? resolve(top.trim()) : cwd;
-  const listed = gitOut(root, ['--literal-pathspecs', 'diff', '--name-only', '--no-renames', '-z', 'HEAD']);
-  if (listed === null) return '';
-  const paths = listed.split('\0').filter((rel) => rel && !isCredentialAuditPath(rel, root));
-  if (paths.length === 0) return '';
-  return gitOut(root, ['--literal-pathspecs', 'diff', 'HEAD', '--', ...paths]) ?? '';
+  const hasHead = gitOut(root, ['rev-parse', '--verify', '--quiet', 'HEAD']) !== null;
+  const passes = hasHead ? [['HEAD']] : [['--cached'], []];
+  const patches = [];
+  for (const baseArgs of passes) {
+    const listed = gitOut(root, ['--literal-pathspecs', 'diff', ...baseArgs, '--name-only', '--no-renames', '-z']);
+    if (listed === null) continue;
+    const paths = listed.split('\0').filter((rel) => rel && !isCredentialAuditPath(rel, root));
+    if (paths.length === 0) continue;
+    const patch = gitOut(root, ['--literal-pathspecs', 'diff', ...baseArgs, '--', ...paths]);
+    if (patch) patches.push(patch);
+  }
+  return patches.join('');
 }
 
 // Contents of untracked files in a git workspace: `git diff HEAD` omits them. Generated audit files under the excluded
