@@ -1,11 +1,11 @@
 import {
   applyTools,
   proposeTools,
-  pruneProjectRoot,
   quietCheck,
   readStats,
   restoreTools,
   toolPruneMode,
+  toolPruneProjectKey,
   toolPruneThresholds,
 } from '../../../scripts/lib/toolprune.mjs';
 
@@ -15,7 +15,7 @@ Usage: omc toolprune status|propose|apply|restore
 
   status    Show the mode, the thresholds and whether the project is quiet (read only)
   propose   List the unused tools (needs OMC_TOOLPRUNE=propose or apply)
-  apply     Write their deny rules to .claude/settings.local.json of this directory (needs OMC_TOOLPRUNE=apply;
+  apply     Write their deny rules to .claude/settings.local.json (needs OMC_TOOLPRUNE=apply;
             refused while a session of this project was active within OMC_TOOLPRUNE_QUIET_MINUTES)
   restore   Remove the deny rules apply added; rules you wrote stay. With OMC_TOOLPRUNE=apply still set,
             the next quiet SessionStart writes them again`;
@@ -30,8 +30,7 @@ export interface ToolPruneCommandOptions {
 /** Runs one `omc toolprune` subcommand and returns the exit code. */
 export function toolpruneCommand(args: string[], options: ToolPruneCommandOptions = {}): number {
   const env = options.env ?? process.env;
-  const cwd = options.cwd ?? process.cwd();
-  const project = pruneProjectRoot(cwd, env);
+  const project = toolPruneProjectKey(options.cwd ?? process.cwd(), env);
   const mode = toolPruneMode(env);
   const thresholds = toolPruneThresholds(env);
   const stats = readStats(options.statsFile);
@@ -69,7 +68,7 @@ export function toolpruneCommand(args: string[], options: ToolPruneCommandOption
         console.error(`omc toolprune apply refused: ${quiet.message}`);
         return 1;
       }
-      const result = applyTools(cwd, proposeTools(stats, project, thresholds));
+      const result = applyTools(project, proposeTools(stats, project, thresholds));
       if (!result.ok) {
         console.error(`omc toolprune apply refused: ${result.message}`);
         return 1;
@@ -80,7 +79,7 @@ export function toolpruneCommand(args: string[], options: ToolPruneCommandOption
       return 0;
     }
     case 'restore': {
-      const result = restoreTools(cwd);
+      const result = restoreTools(project);
       if (!result.ok) {
         console.error(`omc toolprune restore refused: ${result.message}`);
         return 1;

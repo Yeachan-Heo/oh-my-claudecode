@@ -13,16 +13,15 @@ import process from 'node:process';
 import { TOOLPRUNE_CANDIDATES } from '../../scripts/lib/toolprune.mjs';
 
 const SCRIPT_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'session-start.mjs');
-const SESSION_SEARCH = 'mcp__plugin_oh-my-claudecode_t__session_search';
-// Every candidate is used by the sessions except NotebookEdit and session_search, so those two are the proposal.
+const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
+// Every candidate is used by the sessions except NotebookEdit and lsp_rename, so those two are the proposal.
 const USAGE = Object.fromEntries([
   ['Read', 20],
-  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== SESSION_SEARCH).map((tool) => [tool, 1]),
+  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== LSP_RENAME).map((tool) => [tool, 1]),
 ]);
 
-// Runs the hook once in a fresh project with statistics of six sessions that used every candidate but NotebookEdit and session_search.
-// The hook runs in launchDir (relative to the project): the session cwd, which is where the deny rules go.
-function runSessionStart(env, { sessionUpdatedAgo = 7200, launchDir = '' } = {}) {
+// Runs the hook once in a fresh project with statistics of six sessions that used every candidate but NotebookEdit and lsp_rename.
+function runSessionStart(env, { sessionUpdatedAgo = 7200 } = {}) {
   const sandbox = mkdtempSync(join(tmpdir(), 'session-start-toolprune-'));
   try {
     const projectDir = join(sandbox, 'project');
@@ -30,8 +29,6 @@ function runSessionStart(env, { sessionUpdatedAgo = 7200, launchDir = '' } = {})
     mkdirSync(projectDir, { recursive: true });
     mkdirSync(claudeDir, { recursive: true });
     execFileSync('git', ['init', '-q'], { cwd: projectDir, stdio: 'ignore' });
-    const launchedIn = join(projectDir, launchDir);
-    mkdirSync(launchedIn, { recursive: true });
 
     const now = Math.floor(Date.now() / 1000);
     const sessions = {};
@@ -57,19 +54,17 @@ function runSessionStart(env, { sessionUpdatedAgo = 7200, launchDir = '' } = {})
       ...env,
     });
     const result = spawnSync(process.execPath, [SCRIPT_PATH], {
-      cwd: launchedIn,
-      input: JSON.stringify({ cwd: launchedIn, session_id: 'sess-toolprune', hook_event_name: 'SessionStart' }),
+      cwd: projectDir,
+      input: JSON.stringify({ cwd: projectDir, session_id: 'sess-toolprune', hook_event_name: 'SessionStart' }),
       encoding: 'utf8',
       env: childEnv,
       timeout: 55000,
     });
     expect(result.status, `stderr: ${result.stderr}`).toBe(0);
-    const settingsPath = join(launchedIn, '.claude', 'settings.local.json');
+    const settingsPath = join(projectDir, '.claude', 'settings.local.json');
     return {
       context: String(JSON.parse(result.stdout.trim()).hookSpecificOutput?.additionalContext ?? ''),
       settings: existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null,
-      rootSettingsExists: existsSync(join(projectDir, '.claude', 'settings.local.json')),
-      recordExists: existsSync(join(projectDir, '.omc', 'state', 'toolprune-record.json')),
     };
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
@@ -81,15 +76,7 @@ describe('session-start tool pruning (OMC_TOOLPRUNE)', () => {
     const { context, settings } = runSessionStart({ OMC_TOOLPRUNE: 'apply' });
     expect(context).toContain('Tool pruning removed 2 unused tool(s)');
     expect(context).toContain('omc toolprune restore');
-    expect(settings.permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
-  }, 120000);
-
-  it('launched from a subdirectory, the rules go to that subdirectory and the record to the project root', () => {
-    const { context, settings, rootSettingsExists, recordExists } = runSessionStart({ OMC_TOOLPRUNE: 'apply' }, { launchDir: join('packages', 'app') });
-    expect(context).toContain('Tool pruning removed 2 unused tool(s)');
-    expect(settings.permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
-    expect(rootSettingsExists).toBe(false);
-    expect(recordExists).toBe(true);
+    expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
   }, 120000);
 
   it('writes nothing and adds no line in mode propose or when the switch is unset', () => {

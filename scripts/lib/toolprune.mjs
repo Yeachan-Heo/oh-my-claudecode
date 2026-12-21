@@ -9,9 +9,8 @@
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
-import { homedir } from 'os';
-import { dirname, isAbsolute, join, relative, resolve } from 'path';
+import { mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { dirname, join } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
 export const TOOLPRUNE_MCP_PREFIX = 'mcp__plugin_oh-my-claudecode_t__';
@@ -23,7 +22,7 @@ const BUILTIN_CANDIDATES = ['NotebookEdit'];
 // MCP tools of the OMC server (src/mcp/tool-registry.ts) that no skill, agent, command or AGENTS.md names. A parity test checks
 // that every registry tool is either a candidate or in MCP_NEVER_PRUNED.
 const MCP_CANDIDATES = [
-  'lsp_prepare_rename', 'lsp_rename', 'lsp_code_actions', 'lsp_code_action_resolve', 'session_search',
+  'lsp_prepare_rename', 'lsp_rename', 'lsp_code_actions', 'lsp_code_action_resolve',
   'shared_memory_write', 'shared_memory_read', 'shared_memory_list', 'shared_memory_delete', 'shared_memory_cleanup',
   'deepinit_manifest',
 ];
@@ -37,7 +36,7 @@ const MCP_NEVER_PRUNED = [
   'state_read', 'state_write', 'state_clear', 'state_list_active', 'state_get_status', 'state_migrate_non_git',
   'notepad_read', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'notepad_stats',
   'project_memory_read', 'project_memory_write', 'project_memory_add_note', 'project_memory_add_directive',
-  'trace_timeline', 'trace_summary',
+  'trace_timeline', 'trace_summary', 'session_search',
   'wiki_ingest', 'wiki_query', 'wiki_lint', 'wiki_add', 'wiki_list', 'wiki_read', 'wiki_delete',
   'load_omc_skills_local', 'load_omc_skills_global', 'list_omc_skills',
 ];
@@ -60,32 +59,7 @@ function canonicalToolName(name) {
 }
 
 const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
-// The record of the deny rules this module added: the state directory of the project root, not OMC_STATE_DIR, so the hook and a shell
-// that resolve that variable differently find the same record.
-const RECORD_RELATIVE = join('.omc', 'state', 'toolprune-record.json');
-
-/**
- * The project of a directory, the same for every directory below it: the workspace root (a .omc-workspace marker, searched below
- * the home directory), else the git root, else the directory itself. A session's statistics, its quiet window, its settings and its
- * record all use this root, so a call made in a subdirectory does not move the project.
- */
-export function pruneProjectRoot(directory, env = process.env) {
-  const start = resolve(directory);
-  const home = resolve(homedir());
-  const findUp = (marker, stopAt) => {
-    for (let dir = start; ; dir = dirname(dir)) {
-      if (dir === stopAt) return null;
-      if (existsSync(join(dir, marker))) return dir;
-      if (dirname(dir) === dir) return null;
-    }
-  };
-  return (env.OMC_DISABLE_MULTIREPO !== '1' ? findUp('.omc-workspace', home) : null) ?? findUp('.git', null) ?? start;
-}
-
-/** The record of the deny rules this module added to a project: the state directory of the project root. */
-export function pruneRecordFile(directory) {
-  return join(pruneProjectRoot(directory), RECORD_RELATIVE);
-}
+const STATE_RELATIVE = join('.omc', 'state', 'toolprune.json');
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -99,6 +73,26 @@ function positiveInteger(raw, fallback) {
 export function toolPruneMode(env = process.env) {
   const value = env.OMC_TOOLPRUNE;
   return value === 'propose' || value === 'apply' ? value : 'off';
+}
+
+/**
+ * The project key that a session's statistics and deny rules belong to: CLAUDE_PROJECT_DIR when Claude Code sets it (hooks), else the
+ * working directory of the Claude Code process (CLAUDE_PID, see claudeProcessDir), else `directory`. The Bash tool gets CLAUDE_PID but
+ * not CLAUDE_PROJECT_DIR, and a `cd` moves the directory of a call but not the one of that process.
+ */
+export function toolPruneProjectKey(directory, env = process.env) {
+  return env.CLAUDE_PROJECT_DIR || claudeProcessDir(env) || directory;
+}
+
+// The working directory of the Claude Code process named by CLAUDE_PID (Linux procfs only); null when it is not known.
+function claudeProcessDir(env) {
+  if (process.platform !== 'linux' || !/^[1-9]\d*$/.test(String(env.CLAUDE_PID || ''))) return null;
+  try {
+    const target = readlinkSync(`/proc/${env.CLAUDE_PID}/cwd`);
+    return target.endsWith(' (deleted)') ? null : target;
+  } catch {
+    return null; // no such process, no access: the next link of the chain
+  }
 }
 
 /** Sessions to look back over, calls a session needs to count, and the quiet window before SessionStart writes. */
@@ -176,8 +170,9 @@ function writeFileAtomic(path, text) {
   }
 }
 
-// Reads a settings file. A file that is not a JSON object, or whose permissions.deny is not a list, is refused.
-function readSettings(path) {
+// Reads the project settings. A file that is not a JSON object, or whose permissions.deny is not a list, is refused.
+function readSettings(projectDir) {
+  const path = join(projectDir, SETTINGS_RELATIVE);
   if (!existsSync(path)) return { ok: true, settings: {}, deny: [] };
   let settings;
   try {
@@ -195,81 +190,64 @@ function readSettings(path) {
   return { ok: true, settings, deny };
 }
 
-// A record entry: the settings file (a path relative to the project root, inside it) and the deny rules this module added to it.
-function isOwnedFile(entry) {
-  return isRecord(entry) && typeof entry.settings === 'string' && !isAbsolute(entry.settings)
-    && !entry.settings.split(/[\\/]/).includes('..') && Array.isArray(entry.tools) && entry.tools.every((rule) => typeof rule === 'string');
-}
-
-// The deny rules this module added, per settings file of the project. A broken record is refused, because it would not know which rules
-// are its own.
-function readOwned(path) {
-  if (!existsSync(path)) return { ok: true, files: [] };
+// The deny rules this module added in the project. A broken file is refused, because it would not know which rules are its own.
+function readOwned(projectDir) {
+  const path = join(projectDir, STATE_RELATIVE);
+  if (!existsSync(path)) return { ok: true, tools: [] };
   try {
     const state = JSON.parse(readFileSync(path, 'utf8'));
-    if (isRecord(state) && Array.isArray(state.files) && state.files.every(isOwnedFile)) return { ok: true, files: state.files };
+    if (isRecord(state) && Array.isArray(state.tools) && state.tools.every((rule) => typeof rule === 'string')) {
+      return { ok: true, tools: state.tools };
+    }
   } catch {
     // Handled below with the same message.
   }
-  return { ok: false, message: 'the tool pruning record is not readable; nothing was changed' };
+  return { ok: false, message: `${STATE_RELATIVE} is not readable; nothing was changed` };
 }
 
 /**
- * Adds a deny rule for each tool that the settings file of `directory` (its .claude/settings.local.json: the directory the session
- * started in) do not already deny, and records those rules as this module's own in the record of the project root.
+ * Adds a deny rule for each tool that the settings do not already deny, and records those rules as this module's own.
  * Returns { ok, added } or { ok: false, message } with no file changed.
  */
-export function applyTools(directory, tools) {
+export function applyTools(projectDir, tools) {
   try {
-    const root = pruneProjectRoot(directory);
-    const record = join(root, RECORD_RELATIVE);
-    const settingsFile = join(resolve(directory), SETTINGS_RELATIVE);
-    const owner = relative(root, settingsFile);
-    const owned = readOwned(record);
+    const owned = readOwned(projectDir);
     if (!owned.ok) return owned;
-    const current = readSettings(settingsFile);
+    const current = readSettings(projectDir);
     if (!current.ok) return current;
     const existing = new Set(current.deny);
     const added = [...new Set(tools)].filter((tool) => !existing.has(tool));
     if (added.length === 0) return { ok: true, added };
     const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
-    const earlier = owned.files.find((file) => file.settings === owner)?.tools ?? [];
-    const files = [
-      ...owned.files.filter((file) => file.settings !== owner),
-      { settings: owner, tools: [...new Set([...earlier, ...added])] },
-    ];
+    const ownTools = [...new Set([...owned.tools, ...added])];
     // The record goes first. If the settings write then fails, the record names rules the settings lack, and restore removes only
     // the rules that are there. The other order could leave rules in the settings that no record names.
-    writeFileAtomic(record, `${JSON.stringify({ schemaVersion: 2, files }, null, 2)}\n`);
-    writeFileAtomic(settingsFile, `${JSON.stringify(settings, null, 2)}\n`);
+    writeFileAtomic(join(projectDir, STATE_RELATIVE), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
+    writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     return { ok: true, added };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
   }
 }
 
-/**
- * Removes only the deny rules this module added, in every settings file the record of the project names, then forgets them. Rules the
- * user wrote stay. Runs from any directory of the project.
- */
-export function restoreTools(directory) {
+/** Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. */
+export function restoreTools(projectDir) {
   try {
-    const root = pruneProjectRoot(directory);
-    const record = join(root, RECORD_RELATIVE);
-    const owned = readOwned(record);
+    const owned = readOwned(projectDir);
     if (!owned.ok) return owned;
-    const removed = [];
-    for (const file of owned.files) {
-      const settingsFile = join(root, file.settings);
-      const current = readSettings(settingsFile);
-      if (!current.ok) return current;
-      const gone = current.deny.filter((rule) => file.tools.includes(rule));
-      if (gone.length === 0) continue;
-      const deny = current.deny.filter((rule) => !file.tools.includes(rule));
-      writeFileAtomic(settingsFile, `${JSON.stringify({ ...current.settings, permissions: { ...current.settings.permissions, deny } }, null, 2)}\n`);
-      removed.push(...gone);
+    if (owned.tools.length === 0) {
+      rmSync(join(projectDir, STATE_RELATIVE), { force: true });
+      return { ok: true, removed: [] };
     }
-    rmSync(record, { force: true });
+    const current = readSettings(projectDir);
+    if (!current.ok) return current;
+    const removed = current.deny.filter((rule) => owned.tools.includes(rule));
+    if (removed.length > 0) {
+      const deny = current.deny.filter((rule) => !owned.tools.includes(rule));
+      const settings = { ...current.settings, permissions: { ...current.settings.permissions, deny } };
+      writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    }
+    rmSync(join(projectDir, STATE_RELATIVE), { force: true });
     return { ok: true, removed };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
@@ -282,13 +260,13 @@ export function restoreTools(directory) {
  */
 export function applyToolPruneAtSessionStart(projectDir, { env = process.env, statsFile, nowSec } = {}) {
   if (toolPruneMode(env) !== 'apply') return null;
-  const root = pruneProjectRoot(projectDir, env);
+  const project = toolPruneProjectKey(projectDir, env);
   const thresholds = toolPruneThresholds(env);
   const stats = readStats(statsFile);
-  if (!quietCheck(stats, root, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
-  const proposal = proposeTools(stats, root, thresholds);
+  if (!quietCheck(stats, project, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
+  const proposal = proposeTools(stats, project, thresholds);
   if (proposal.length === 0) return null;
-  const result = applyTools(projectDir, proposal);
+  const result = applyTools(project, proposal);
   if (!result.ok || result.added.length === 0) return null;
   return `[OMC] Tool pruning removed ${result.added.length} unused tool(s) from permissions.deny in .claude/settings.local.json. Undo with: omc toolprune restore (keep it undone by unsetting OMC_TOOLPRUNE)`;
 }

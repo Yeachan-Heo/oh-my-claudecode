@@ -1,18 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { spawn } from 'child_process';
+import { once } from 'events';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { toolpruneCommand } from '../toolprune.js';
-import { applyToolPruneAtSessionStart, TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
+import { TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
 
-const SESSION_SEARCH = 'mcp__plugin_oh-my-claudecode_t__session_search';
+const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
 const NOW = Math.floor(Date.now() / 1000);
 
-// Every candidate is used by the sessions except NotebookEdit and session_search.
+// Every candidate is used by the sessions except NotebookEdit and lsp_rename.
 const USAGE: Record<string, number> = Object.fromEntries([
   ['Read', 20],
-  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== SESSION_SEARCH).map((tool) => [tool, 1]),
+  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== LSP_RENAME).map((tool) => [tool, 1]),
 ]);
 
 function statsFor(project: string, count: number, updatedAgo: number) {
@@ -68,7 +70,7 @@ describe('omc toolprune', () => {
     expect(await run(['propose'], { OMC_TOOLPRUNE: 'propose' })).toBe(0);
     const printed = logs.join('\n');
     expect(printed).toContain('NotebookEdit');
-    expect(printed).toContain(SESSION_SEARCH);
+    expect(printed).toContain(LSP_RENAME);
     expect(printed).not.toContain('Read');
     expect(printed).not.toContain('Bash');
   });
@@ -100,46 +102,14 @@ describe('omc toolprune', () => {
     writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['WebFetch'] } }));
 
     expect(await run(['apply'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
-    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', SESSION_SEARCH]);
-    const state = JSON.parse(readFileSync(join(project, '.omc', 'state', 'toolprune-record.json'), 'utf8'));
-    expect(state.files).toEqual([{ settings: join('.claude', 'settings.local.json'), tools: ['NotebookEdit', SESSION_SEARCH] }]);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', LSP_RENAME]);
+    const state = JSON.parse(readFileSync(join(project, '.omc', 'state', 'toolprune.json'), 'utf8'));
+    expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
 
     // restore needs no switch: it only undoes what apply added.
     expect(await run(['restore'], {})).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch']);
-    expect(existsSync(join(project, '.omc', 'state', 'toolprune-record.json'))).toBe(false);
-  });
-
-  it('restores the rules SessionStart applied from a shell that has no OMC_STATE_DIR', async () => {
-    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
-    expect(applyToolPruneAtSessionStart(project, { env: { OMC_TOOLPRUNE: 'apply' }, statsFile })).not.toBeNull();
-
-    expect(toolpruneCommand(['restore'], { env: {}, cwd: project, statsFile })).toBe(0);
-    expect(logs.join('\n')).toContain('Removed 2 deny rule(s)');
-    expect(JSON.parse(readFileSync(join(project, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
-  });
-
-  it('restores the rules SessionStart applied when the shell sets another OMC_STATE_DIR', async () => {
-    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
-    const hookEnv = { OMC_TOOLPRUNE: 'apply', OMC_STATE_DIR: join(sandbox, 'hook-state') };
-    expect(applyToolPruneAtSessionStart(project, { env: hookEnv, statsFile })).not.toBeNull();
-
-    expect(toolpruneCommand(['restore'], { env: { OMC_STATE_DIR: join(sandbox, 'shell-state') }, cwd: project, statsFile })).toBe(0);
-    expect(logs.join('\n')).toContain('Removed 2 deny rule(s)');
-  });
-
-  it('apply from a subdirectory writes the rules there, and restore from the project root removes them', async () => {
-    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
-    mkdirSync(join(project, '.git'));
-    const sub = join(project, 'src');
-    mkdirSync(sub, { recursive: true });
-    expect(toolpruneCommand(['apply'], { env: { OMC_TOOLPRUNE: 'apply' }, cwd: sub, statsFile })).toBe(0);
-    const subSettings = join(sub, '.claude', 'settings.local.json');
-    expect(JSON.parse(readFileSync(subSettings, 'utf8')).permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
-    expect(existsSync(join(project, '.claude'))).toBe(false);
-
-    expect(toolpruneCommand(['restore'], { env: {}, cwd: project, statsFile })).toBe(0);
-    expect(JSON.parse(readFileSync(subSettings, 'utf8')).permissions.deny).toEqual([]);
+    expect(existsSync(join(project, '.omc', 'state', 'toolprune.json'))).toBe(false);
   });
 
   it('restore under mode apply says the next quiet start writes the rules again', async () => {
@@ -166,6 +136,26 @@ describe('omc toolprune', () => {
     expect(printed).toContain('mode: off');
     expect(printed).toContain('quiet: no');
     expect(existsSync(join(project, '.claude'))).toBe(false);
+  });
+
+  it('names the project by CLAUDE_PROJECT_DIR when the call comes from a subdirectory', () => {
+    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 600)));
+    expect(toolpruneCommand(['status'], { env: { CLAUDE_PROJECT_DIR: project }, cwd: join(project, 'sub'), statsFile })).toBe(0);
+    expect(logs.join('\n')).toContain('quiet: no');
+  });
+
+  it.skipIf(process.platform !== 'linux')('names the project by the working directory of CLAUDE_PID when CLAUDE_PROJECT_DIR is unset, so a cd in the shell does not move it', async () => {
+    // The session process keeps its directory when the Bash tool runs `cd`; the CLI call inherits CLAUDE_PID from the session.
+    const repo = realpathSync(project);
+    writeFileSync(statsFile, JSON.stringify(statsFor(repo, 6, 600)));
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { cwd: repo, stdio: 'ignore' });
+    try {
+      await once(child, 'spawn');
+      expect(toolpruneCommand(['status'], { env: { CLAUDE_PID: String(child.pid) }, cwd: join(repo, 'sub'), statsFile })).toBe(0);
+      expect(logs.join('\n')).toContain('quiet: no');
+    } finally {
+      child.kill();
+    }
   });
 
   it('prints usage and exits 1 for an unknown subcommand', async () => {
