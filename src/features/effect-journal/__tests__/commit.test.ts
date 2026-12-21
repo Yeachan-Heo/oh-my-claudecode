@@ -621,6 +621,40 @@ describe('effect_commit', () => {
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
   });
 
+  it('accepts and replays nested null argument values', async () => {
+    const c = freshCase();
+    const input = {
+      effect_kind: 'release',
+      effect_id: 'e45',
+      args: { target: null, nested: { value: null }, list: [null] },
+    };
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
+  it('accepts and replays a provider receipt with nested null projection values', async () => {
+    const c = freshCase();
+    setMode(c, 'null_projection');
+    const input = { effect_kind: 'release', effect_id: 'e46', args: { tag: 'v1' } };
+
+    expect(await effectCommit(input, c.options())).toMatchObject({
+      ok: true,
+      decision: 'accepted',
+      receipt_id: 'r-e46',
+      projection: { target: null, items: [null] },
+      replayed: false,
+    });
+    expect(await effectCommit(input, c.options())).toMatchObject({
+      ok: true,
+      receipt_id: 'r-e46',
+      projection: { target: null, items: [null] },
+      replayed: true,
+    });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
   it('replays a terminal decision settled during an unconfirmed reread', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e18', args: { tag: 'v1' } };

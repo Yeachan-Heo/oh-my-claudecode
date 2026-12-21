@@ -13,7 +13,8 @@
 // describe_string_readback (describe declares readback as the string 'false'), invalid_utf8 (accept and query write
 // invalid UTF-8 inside the receipt_id string), truncated_utf8 (accept and query write an unfinished UTF-8 byte at EOF),
 // split_utf8 (accept writes a valid receipt with a multibyte character split across stdout chunks), describe_null
-// (describe answers JSON null), gated_accept (accept answers once the accept-gate file exists).
+// (describe answers JSON null), gated_accept (accept answers once the accept-gate file exists), null_projection
+// (accept and query answer a receipt with nested null projection values).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -70,6 +71,10 @@ function writeSplitUtf8Response(effectId) {
   const bytes = Buffer.from(`{"decision":"accepted","receipt_id":"r-€-${effectId}","projection":{}}`);
   const cut = bytes.indexOf(0xe2) + 1;
   process.stdout.write(bytes.subarray(0, cut), () => setTimeout(() => process.stdout.write(bytes.subarray(cut)), 50));
+}
+
+function nullProjectionResponse(effectId) {
+  return `{"decision":"accepted","receipt_id":"r-${effectId}","projection":{"target":null,"items":[null]}}`;
 }
 
 // The decision a mode settles on: rejected and no_change modes answer that decision, every other mode answers accepted.
@@ -129,6 +134,8 @@ if (request.op === 'describe') {
       }
     };
     respondWhenOpen();
+  } else if (mode === 'null_projection') {
+    process.stdout.write(`${nullProjectionResponse(request.effect_id)}\n`);
   } else if (mode === 'hang') {
     // Never answers: the caller's timeout ends the call.
     setTimeout(() => undefined, 5_000);
@@ -159,6 +166,8 @@ if (request.op === 'describe') {
     writeTruncatedUtf8Response(request.effect_id);
   } else if (mode === 'split_utf8') {
     writeSplitUtf8Response(request.effect_id);
+  } else if (mode === 'null_projection') {
+    process.stdout.write(`${nullProjectionResponse(request.effect_id)}\n`);
   } else if (mode === 'slow_query') setTimeout(() => respond({ decision: 'unknown' }), 400);
   else if (existsSync(storedPath)) respond(stored());
   else respond({ decision: 'unknown' });
