@@ -1,0 +1,99 @@
+import { describe, expect, it } from 'vitest';
+import { buildAiCommentPrompt, detectAiComments } from '../detect.js';
+
+describe('detectAiComments', () => {
+  it('marks a trailing AI! comment as an action', () => {
+    expect(detectAiComments('a.py', '# Make a snake game. AI!')).toEqual([
+      { file: 'a.py', line: 1, text: 'Make a snake game. AI!', kind: 'action' },
+    ]);
+  });
+
+  it('marks a trailing AI? comment after code as a question', () => {
+    expect(detectAiComments('a.py', 'x = f() // What is this? AI?')).toEqual([
+      { file: 'a.py', line: 1, text: 'What is this? AI?', kind: 'question' },
+    ]);
+  });
+
+  it('marks a leading AI comment without a mark as a note', () => {
+    expect(detectAiComments('a.py', '# AI refactor later')).toEqual([
+      { file: 'a.py', line: 1, text: 'AI refactor later', kind: 'note' },
+    ]);
+  });
+
+  it('accepts the SQL-style -- comment marker', () => {
+    expect(detectAiComments('q.sql', '-- SELECT 1 AI!')).toEqual([
+      { file: 'q.sql', line: 1, text: 'SELECT 1 AI!', kind: 'action' },
+    ]);
+  });
+
+  it('ignores AI inside a string literal without a comment marker', () => {
+    expect(detectAiComments('a.js', 'y = "a AI! b"')).toEqual([]);
+  });
+
+  it('ignores a marker inside a quoted string on a line that also has a later comment', () => {
+    expect(detectAiComments('a.py', 'msg = "see #1 AI!"\n')).toEqual([]);
+    expect(detectAiComments('a.py', 'msg = "see #1" # AI!\n')).toEqual([expect.objectContaining({ line: 1, kind: 'action' })]);
+  });
+
+  it('finds the comment after a marker that is not its start: a flag, a decrement, a division or a colour before it', () => {
+    expect(detectAiComments('a.sh', 'docker run --rm img  # AI! pin the version')).toEqual([
+      { file: 'a.sh', line: 1, text: 'AI! pin the version', kind: 'action' },
+    ]);
+    expect(detectAiComments('a.js', 'n--; // AI! check underflow')).toEqual([
+      { file: 'a.js', line: 1, text: 'AI! check underflow', kind: 'action' },
+    ]);
+    expect(detectAiComments('a.py', 'half = n // 2  # AI! why floor?')).toEqual([
+      { file: 'a.py', line: 1, text: 'AI! why floor?', kind: 'action' },
+    ]);
+    expect(detectAiComments('a.scss', 'color: #fff; // AI! use token')).toEqual([
+      { file: 'a.scss', line: 1, text: 'AI! use token', kind: 'action' },
+    ]);
+  });
+
+  it('finds the comment after a lifetime that opens a quote that never closes on the line', () => {
+    expect(detectAiComments('a.rs', "fn f<'a>(x: &'a str) -> &'a str { // AI! x")).toEqual([
+      { file: 'a.rs', line: 1, text: 'AI! x', kind: 'action' },
+    ]);
+  });
+
+  it('finds no comment in Markdown or plain text, where a heading is not a comment', () => {
+    expect(detectAiComments('README.md', '# What is AI?\n')).toEqual([]);
+    expect(detectAiComments('notes.txt', '// AI! do x\n')).toEqual([]);
+  });
+
+  it('ignores lowercase ai', () => {
+    expect(detectAiComments('a.js', '// ai! lower')).toEqual([]);
+  });
+
+  it('ignores AI in the middle of a comment', () => {
+    expect(detectAiComments('a.py', '# we use AI here')).toEqual([]);
+  });
+
+  it('reports 1-based line numbers across a file', () => {
+    const content = 'import x\n\n# AI!\n';
+    expect(detectAiComments('m.py', content)).toEqual([
+      { file: 'm.py', line: 3, text: 'AI!', kind: 'action' },
+    ]);
+  });
+
+  it('builds a prompt with three lines of context and a skip marker', () => {
+    const content = 'l1\nl2\nl3\nl4\n# AI!\nl6\nl7\nl8\nl9\nl10';
+    const comments = detectAiComments('m.py', content);
+    expect(buildAiCommentPrompt([{ file: 'm.py', content, comments }])).toBe([
+      'The lines marked █ are AI comments in the files shared with you.',
+      'An "AI!" comment asks for a change, an "AI?" comment asks a question, and other AI comments are notes.',
+      'Act on them, then remove these AI comments from the code.',
+      '',
+      'm.py:',
+      '⋮...',
+      '│l2',
+      '│l3',
+      '│l4',
+      '█# AI!',
+      '│l6',
+      '│l7',
+      '│l8',
+      '⋮...',
+    ].join('\n'));
+  });
+});
