@@ -482,6 +482,7 @@ describe('restore and archive (review fix)', () => {
       fs.writeSync(fd, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
       setTimeout(() => {
         const sourceStillThere = fs.existsSync(source);
+        if (sourceStillThere) fs.writeFileSync(source, 'rewritten while waiting');
         fs.closeSync(fd);
         fs.unlinkSync(lockPath);
         process.stdout.write(JSON.stringify({ sourceStillThere }));
@@ -504,6 +505,9 @@ describe('restore and archive (review fix)', () => {
 
       await holderExit;
       expect(JSON.parse(holderOutput)).toEqual({ sourceStillThere: true });
+      expect(readFileSync(archive, 'utf8')).toBe('rewritten while waiting');
+      const row = readLedger().filter((entry) => entry.action === 'archive' && entry.path === path).at(-1);
+      expect(row?.sha256).toBe(createHash('sha256').update(readFileSync(archive)).digest('hex'));
       expect(existsSync(archive)).toBe(true);
       expect(existsSync(path)).toBe(false);
     } finally {

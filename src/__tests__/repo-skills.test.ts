@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -225,6 +225,49 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
   });
 
+  it('bounds historical merge queries so later merges cannot trigger truncation', () => {
+    const boundedDir = join(root, 'gh-bounded');
+    mkdirSync(boundedDir, { recursive: true });
+    const futureMerges = JSON.stringify(rows(1000, (number) => ({
+      number,
+      createdAt: '2026-12-20T00:00:00Z',
+      mergedAt: '2026-12-20T00:00:00Z',
+    })));
+    writeFileSync(join(boundedDir, 'gh'), `#!/bin/sh
+case "$1 $2" in
+  "repo view")
+    printf 'acme/demo\\n'
+    ;;
+  "issue list")
+    printf '[{"number":1,"labels":[]}]\\n'
+    ;;
+  "pr list")
+    case "$*" in
+      *"--state open"*)
+        printf '[]\\n'
+        ;;
+      *"merged:2026-12-10..2026-12-16"*)
+        printf '[{"number":1,"createdAt":"2026-12-10T00:00:00Z","mergedAt":"2026-12-10T10:00:00Z"}]\\n'
+        ;;
+      *)
+        cat <<'EOF'
+${futureMerges}
+EOF
+        ;;
+    esac
+    ;;
+  *) exit 1 ;;
+esac
+`);
+    chmodSync(join(boundedDir, 'gh'), 0o755);
+    const out = join(root, 'bounded.csv');
+
+    const result = runCollector(boundedDir, ['--out', out, '--date', '2026-12-16']);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,1,0,1,10,1']);
+  });
+
   it('exits 2 and leaves an existing file unchanged when gh fails', () => {
     const out = join(root, 'fail.csv');
     writeFileSync(out, 'OLD\n');
@@ -277,6 +320,17 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(result.status).toBe(2);
     expect(existsSync(out)).toBe(false);
   });
+
+  it('times out instead of spinning when lock metadata cannot be read', () => {
+    const out = join(root, 'dangling-lock.csv');
+    symlinkSync(join(root, 'missing-lock-target'), `${out}.lock`);
+
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/timed out waiting for .*dangling-lock\.csv\.lock/);
+    expect(existsSync(out)).toBe(false);
+  }, 12_000);
 
   it('serializes CSV initialization so concurrent collectors write one header and both rows', async () => {
     const out = join(root, 'concurrent.csv');

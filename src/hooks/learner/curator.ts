@@ -55,6 +55,33 @@ function canonicalUsagePath(path: string): string {
   }
 }
 
+/** Merges live canonical-equivalent records into one record stored at `path`. Archived records are left to the caller. */
+function reconcileLiveUsageRecord(usage: SkillUsageMap, path: string, now: number): SkillUsageRecord {
+  const real = canonicalUsagePath(path);
+  const equivalent = [path, ...Object.keys(usage).filter((key) => key !== path && canonicalUsagePath(key) === real)];
+  let base: SkillUsageRecord | undefined;
+  for (const key of equivalent) {
+    const candidate = usage[key];
+    if (!candidate || candidate.state === 'archived') continue;
+    if (!base) {
+      base = { ...candidate };
+      continue;
+    }
+    base.pinned ||= candidate.pinned;
+    base.locked ||= candidate.locked;
+    base.adopted ||= candidate.adopted;
+    base.injections = Math.max(base.injections, candidate.injections);
+    if (candidate.lastInjected !== null && (base.lastInjected === null || candidate.lastInjected > base.lastInjected)) {
+      base.lastInjected = candidate.lastInjected;
+    }
+    if ((candidate.restoredAt ?? 0) > (base.restoredAt ?? 0)) base.restoredAt = candidate.restoredAt;
+  }
+  const record = base ?? newUsageRecord(now);
+  for (const key of equivalent) delete usage[key];
+  usage[path] = record;
+  return record;
+}
+
 /** Finds a usage record by path or by a symlink-alias equivalent of that path. */
 export function usageRecordForPath(usage: SkillUsageMap, path: string): SkillUsageRecord | undefined {
   const exact = usage[path];
@@ -139,13 +166,11 @@ export function recordSkillUsage(paths: string[], now: number): void {
   if (paths.length === 0) return;
   updateUsage((usage) => {
     for (const path of paths) {
-      const existing = usage[path];
       // An archived record belongs to the previous file at this path, not to a recreated skill.
-      const record = existing && existing.state !== 'archived' ? existing : newUsageRecord(now);
+      const record = reconcileLiveUsageRecord(usage, path, now);
       record.injections += 1;
       record.lastInjected = now;
       record.state = 'active';
-      usage[path] = record;
     }
   });
 }
@@ -352,7 +377,13 @@ export function restoreSkill(archive: string, path: string, now: number): void {
     const record = usageRecordForPath(usage, path) ?? newUsageRecord(now);
     record.state = 'active';
     record.restoredAt = now;
-    usage[path] = record;
+    if (usage[path] !== record) {
+      const real = canonicalUsagePath(path);
+      for (const key of Object.keys(usage)) {
+        if (key !== path && canonicalUsagePath(key) === real) delete usage[key];
+      }
+      usage[path] = record;
+    }
   });
   const compatName = omcLearnedCompatName(path);
   if (compatName !== null) ensureClaudeCodeUserSkillCompat(compatName, path);
@@ -368,8 +399,16 @@ export function purgeArchived(archive: string, path: string, now: number): void 
 
 export function setUsageState(path: string, state: SkillUsageRecord['state']): void {
   updateUsage((usage) => {
-    const record = usage[path];
-    if (record) record.state = state;
+    const record = usageRecordForPath(usage, path);
+    if (!record) return;
+    record.state = state;
+    if (usage[path] !== record) {
+      const real = canonicalUsagePath(path);
+      for (const key of Object.keys(usage)) {
+        if (key !== path && canonicalUsagePath(key) === real) delete usage[key];
+      }
+      usage[path] = record;
+    }
   });
 }
 
@@ -379,15 +418,15 @@ export function setUsageState(path: string, state: SkillUsageRecord['state']): v
  */
 export function archiveSkill(path: string, now: number): string {
   const { archiveDir } = skillCuratorPaths();
-  const sha256 = sha256Hex(readFileSync(path));
   // Serialize target allocation and the move, so two archives of the same file name never choose one target.
-  const target = withFileLockSync(lockPathFor(join(archiveDir, 'archive-allocation')), () => {
+  const { target, sha256 } = withFileLockSync(lockPathFor(join(archiveDir, 'archive-allocation')), () => {
     let candidate = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
     for (let suffix = 1; pathEntryExists(candidate); suffix += 1) {
       candidate = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
     }
     moveFile(path, candidate);
-    return candidate;
+    // Hash the bytes that actually landed in the archive, not an earlier read of the source.
+    return { target: candidate, sha256: sha256Hex(readFileSync(candidate)) };
   }, { timeoutMs: 2000 });
   try {
     appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
@@ -415,15 +454,15 @@ export function applyCuration(entries: CurationEntry[], now: number): CurationRe
   if (entries.some((entry) => entry.decision === 'stale' || entry.decision === 'active')) {
     updateUsage((usage) => {
       for (const entry of entries) {
-        const current = usage[entry.path];
         if (entry.decision === 'stale') {
-          const record = current && current.state !== 'archived' ? current : newUsageRecord(now);
+          const record = reconcileLiveUsageRecord(usage, entry.path, now);
           record.state = 'stale';
-          usage[entry.path] = record;
-        } else if (entry.decision === 'active' && current) {
-          const record = current.state === 'archived' ? newUsageRecord(now) : current;
-          record.state = 'active';
-          usage[entry.path] = record;
+        } else if (entry.decision === 'active') {
+          const current = usageRecordForPath(usage, entry.path);
+          if (current) {
+            const record = reconcileLiveUsageRecord(usage, entry.path, now);
+            record.state = 'active';
+          }
         }
       }
     });
@@ -448,29 +487,8 @@ export function setSkillFlag(
   now: number,
 ): void {
   updateUsage((usage) => {
-    const real = canonicalUsagePath(path);
-    const equivalent = [path, ...Object.keys(usage).filter((key) => key !== path && canonicalUsagePath(key) === real)];
-    let base: SkillUsageRecord | undefined;
-    for (const key of equivalent) {
-      const candidate = usage[key];
-      if (!candidate || candidate.state === 'archived') continue;
-      if (!base) {
-        base = { ...candidate };
-        continue;
-      }
-      base.pinned ||= candidate.pinned;
-      base.locked ||= candidate.locked;
-      base.adopted ||= candidate.adopted;
-      base.injections = Math.max(base.injections, candidate.injections);
-      if (candidate.lastInjected !== null && (base.lastInjected === null || candidate.lastInjected > base.lastInjected)) {
-        base.lastInjected = candidate.lastInjected;
-      }
-      if ((candidate.restoredAt ?? 0) > (base.restoredAt ?? 0)) base.restoredAt = candidate.restoredAt;
-    }
-    const record = base ?? newUsageRecord(now);
+    const record = reconcileLiveUsageRecord(usage, path, now);
     record[flag] = value;
-    for (const key of equivalent) delete usage[key];
-    usage[path] = record;
   });
   appendLedger({ action: 'flag', path, at: now, flag, value });
 }

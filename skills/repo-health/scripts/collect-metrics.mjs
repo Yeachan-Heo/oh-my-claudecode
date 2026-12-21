@@ -109,9 +109,9 @@ function buildRow(date) {
   const { start, end, startDay } = windowBounds(date);
   const issues = ghList(['issue', 'list', '--state', 'open', '--json', 'number,labels']);
   const openPulls = ghList(['pr', 'list', '--state', 'open', '--json', 'number']);
-  // merged:>= is a day filter; the exact window is applied below on mergedAt.
+  // A bounded search keeps later merges from consuming the row limit; the exact window is applied below on mergedAt.
   const mergedPulls = ghList([
-    'pr', 'list', '--state', 'merged', '--search', `merged:>=${startDay}`, '--json', 'number,createdAt,mergedAt',
+    'pr', 'list', '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt',
   ]);
   const merged = mergedPulls.filter((pull) => {
     if (!pull.mergedAt) return false;
@@ -136,12 +136,18 @@ function appendRow(out, row) {
       break;
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
+      let stale = false;
       try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
-          unlinkSync(lockPath);
-          continue;
-        }
+        stale = Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS;
       } catch {
+        // Missing metadata (including a dangling symlink) must still respect the deadline.
+      }
+      if (stale) {
+        try {
+          unlinkSync(lockPath);
+        } catch (unlinkError) {
+          if (unlinkError?.code !== 'ENOENT') throw unlinkError;
+        }
         continue;
       }
       if (Date.now() >= deadline) throw new Error(`timed out waiting for ${lockPath}`);

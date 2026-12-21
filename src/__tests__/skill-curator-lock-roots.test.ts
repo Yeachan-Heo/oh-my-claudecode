@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 // @ts-expect-error Standalone runtime source is intentionally JavaScript-only.
 import { skillCuratorLockDeny } from '../../scripts/lib/skill-curator-lock.mjs';
-import { setSkillFlag, skillCuratorPaths } from '../hooks/learner/curator.js';
+import { planCuration, readSkillUsage, recordSkillUsage, setSkillFlag, skillCuratorPaths } from '../hooks/learner/curator.js';
 
 function withPlatformAndEnv<T>(platform: NodeJS.Platform, env: Record<string, string | undefined>, run: () => T): T {
   const savedPlatform = process.platform;
@@ -99,5 +99,42 @@ describe('skill curator lock guard state-root parity', () => {
       return skillCuratorLockDeny('Edit', { file_path: aliasSkill }, tmp, process.env);
     });
     expect(after).toBeNull();
+  });
+
+  it.skipIf(process.platform === 'win32')('preserves canonical policy records when recording injections through a symlink alias', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'skill-curator-use-alias-'));
+    tmpDirs.push(tmp);
+    const config = join(tmp, 'config');
+    const alias = join(tmp, 'config-alias');
+    const realSkill = join(config, 'skills', 'omc-learned', 'alpha.md');
+    mkdirSync(dirname(realSkill), { recursive: true });
+    writeFileSync(realSkill, '---\nid: alpha\nname: alpha\ndescription: d\ntriggers: [x]\nsource: extracted\n---\n\n# alpha\n');
+    symlinkSync(config, alias, 'dir');
+    const aliasSkill = join(alias, 'skills', 'omc-learned', 'alpha.md');
+    const env = {
+      OMC_HOME: join(tmp, 'omc-home'),
+      OMC_SKILL_CURATOR: '1',
+      CLAUDE_CONFIG_DIR: alias,
+      HOME: join(tmp, 'home'),
+      USERPROFILE: join(tmp, 'home'),
+    };
+
+    const decision = withPlatformAndEnv(process.platform, env, () => {
+      setSkillFlag(realSkill, 'locked', true, 1000);
+      recordSkillUsage([aliasSkill], 2000);
+      const usage = readSkillUsage();
+      expect(Object.keys(usage)).toEqual([aliasSkill]);
+      expect(usage[aliasSkill]).toMatchObject({ locked: true, injections: 1, lastInjected: 2000 });
+      const dayMs = 24 * 60 * 60 * 1000;
+      return planCuration(
+        2000 + 60 * dayMs,
+        [{ path: aliasSkill, scope: 'user', source: 'extracted', mtimeMs: 1000 }],
+        usage,
+        1000,
+      )[0];
+    });
+
+    expect(decision.decision).toBe('skipped');
+    expect(decision.reason).toContain('locked');
   });
 });

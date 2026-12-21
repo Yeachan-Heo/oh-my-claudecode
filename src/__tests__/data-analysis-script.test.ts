@@ -27,10 +27,18 @@ class _Connection:
     def execute(self, sql):
         with open(os.environ["QUERY_LOG"], "a", encoding="utf-8") as fh:
             fh.write(sql + "\\n")
+        fail_mode = os.environ.get("QUERY_FAIL")
+        if fail_mode == "view" and sql.startswith("CREATE VIEW"):
+            raise RuntimeError("view creation failed")
+        if fail_mode == "query" and not sql.startswith("CREATE VIEW"):
+            raise RuntimeError("query execution failed")
         return _Cursor([(1,), (2,)])
 
     def close(self):
-        pass
+        close_log = os.environ.get("QUERY_CLOSE_LOG")
+        if close_log:
+            with open(close_log, "a", encoding="utf-8") as fh:
+                fh.write("closed\\n")
 
 
 def connect(*args, **kwargs):
@@ -73,17 +81,19 @@ function dataFile(name: string): string {
   return path;
 }
 
-function runQuery(args: string[], pythonPath = fakeDir) {
+function runQuery(args: string[], pythonPath = fakeDir, extraEnv: Record<string, string> = {}) {
   logCount += 1;
   const log = join(root, `log-${logCount}.txt`);
+  const closeLog = join(root, `close-${logCount}.txt`);
   const result = spawnSync('python3', [SCRIPT, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, PYTHONPATH: pythonPath, QUERY_LOG: log },
+    env: { ...process.env, ...extraEnv, PYTHONPATH: pythonPath, QUERY_LOG: log, QUERY_CLOSE_LOG: closeLog },
   });
   const queries = existsSync(log)
     ? readFileSync(log, 'utf8').trim().split('\n')
     : [];
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr, queries };
+  const closed = existsSync(closeLog) && readFileSync(closeLog, 'utf8').includes('closed');
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, queries, closed };
 }
 
 function lastLine(text: string): string {
@@ -149,6 +159,24 @@ describe('data-analysis quick_query.py', () => {
     const result = runQuery([dataFile('d.csv')], brokenDir);
     expect(result.status).toBe(3);
     expect(result.stderr).toContain('duckdb not installed');
+  });
+
+  itPython('exits 1, closes the connection, and prints no summary when view creation fails', () => {
+    const result = runQuery([dataFile('d.csv')], fakeDir, { QUERY_FAIL: 'view' });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('query failed: view creation failed');
+    expect(result.closed).toBe(true);
+    expect(result.stdout).not.toContain('rows=');
+    expect(result.queries).toEqual([expect.stringContaining('CREATE VIEW t')]);
+  });
+
+  itPython('exits 1, closes the connection, and prints no summary when query execution fails', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT * FROM t'], fakeDir, { QUERY_FAIL: 'query' });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('query failed: query execution failed');
+    expect(result.closed).toBe(true);
+    expect(result.stdout).not.toContain('rows=');
+    expect(result.queries).toHaveLength(2);
   });
 
   itPython('caps printed rows at --limit and says so before the summary', () => {
