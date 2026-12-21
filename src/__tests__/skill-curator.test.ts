@@ -530,12 +530,42 @@ describe('run schedule helpers (review fix)', () => {
   });
 
   it('keeps a session that ended before its start registration from staying active', () => {
-    recordSkillCuratorSessionEnd('quick', NOW);
+    // The SessionStart event happened at NOW; SessionEnd arrived at NOW + 1000 before the detached child registered.
+    recordSkillCuratorSessionEnd('quick', NOW + 1000);
 
-    runSkillCuratorAtSessionStart(NOW + 1000, 'quick');
+    runSkillCuratorAtSessionStart(NOW, 'quick');
 
     expect(readCuratorSessions().active).toEqual({});
     expect(readCuratorSessions().ended).toEqual({});
+  });
+
+  it('registers a genuine resume even when an old end tombstone exists', () => {
+    registerSkillCuratorSession('resumed', NOW - 4 * HOUR);
+    recordSkillCuratorSessionEnd('resumed', NOW - 3 * HOUR);
+
+    runSkillCuratorAtSessionStart(NOW, 'resumed');
+
+    expect(readCuratorSessions().active).toEqual({ resumed: NOW });
+    expect(readCuratorSessions().ended).toEqual({});
+  });
+
+  it('reclaims active sessions recorded before a host reboot', () => {
+    const path = writeUserSkill('rebooted', 'extracted', NOW - 400 * DAY);
+    writeUsage({ [path]: usageRecord({ lastInjected: NOW - 60 * DAY }) });
+    writeSchedule({ lastRunAt: NOW - 8 * DAY, sessionStartAt: NOW - 3 * HOUR, trackingStartedAt: NOW - 400 * DAY });
+    const { sessionsFile } = skillCuratorPaths();
+    mkdirSync(dirname(sessionsFile), { recursive: true });
+    writeFileSync(sessionsFile, JSON.stringify({
+      active: { 'dead-before-reboot': NOW - 5 * HOUR },
+      ended: {},
+      bootId: 'a-previous-boot',
+      bootTimeMs: 0,
+    }));
+
+    const result = runSkillCuratorAtSessionStart(NOW, 'fresh-session');
+
+    expect(result?.archived).toEqual([path]);
+    expect(readCuratorSessions().active).toEqual({ 'fresh-session': NOW });
   });
 });
 

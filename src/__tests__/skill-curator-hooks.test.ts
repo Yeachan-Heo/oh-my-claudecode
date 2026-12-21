@@ -134,8 +134,9 @@ describe('skill curator lock guard (sub-step d)', () => {
   });
 
   it('denies edits to a copy-style compatibility entry of a locked skill', () => {
-    const source = join(omcHome, 'skills', 'copy-locked.md');
+    const source = join(homeDir, '.claude', 'skills', 'omc-learned', 'copy-locked.md');
     const body = '---\nid: copy-locked\nname: copy-locked\ndescription: d\ntriggers: [x]\nsource: extracted\n---\n\n# copy\n';
+    mkdirSync(dirname(source), { recursive: true });
     writeFileSync(source, body);
     const savedHome = process.env.OMC_HOME;
     process.env.OMC_HOME = omcHome;
@@ -147,6 +148,22 @@ describe('skill curator lock guard (sub-step d)', () => {
     writeFileSync(compat, body);
 
     expect(decisionOf(runPreTool('Write', compat, { OMC_SKILL_CURATOR: '1' }))).toBe('deny');
+  });
+
+  it('does not deny an unrelated user skill that shares a locked project skill name', () => {
+    const projectSkill = join(projectDir, '.omc', 'skills', 'alpha.md');
+    mkdirSync(dirname(projectSkill), { recursive: true });
+    writeFileSync(projectSkill, '# project alpha\n');
+    const savedHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = omcHome;
+    setSkillFlag(projectSkill, 'locked', true, Date.now());
+    if (savedHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedHome;
+    const unrelated = join(homeDir, '.claude', 'skills', 'alpha', 'SKILL.md');
+    mkdirSync(dirname(unrelated), { recursive: true });
+    writeFileSync(unrelated, '# unrelated user alpha\n');
+
+    expect(decisionOf(runPreTool('Write', unrelated, { OMC_SKILL_CURATOR: '1' }))).not.toBe('deny');
   });
 });
 
@@ -227,6 +244,26 @@ describe('skill curator session-start trigger with the switch on', () => {
     expect(schedule.sessionStartAt).toBe(schedule.trackingStartedAt);
     const sessions = JSON.parse(readFileSync(join(home, 'state', 'skill-curator', 'sessions.json'), 'utf8'));
     expect(sessions.active['ses-child']).toBeGreaterThanOrEqual(before);
+  }, 60000);
+
+  it('the detached child registers using the session-start event time', () => {
+    const home = join(tmp, 'omc-home-child-started-at');
+    const startedAt = Date.now() - 5000;
+    const result = spawnSync(process.execPath, [SESSION_START_SCRIPT, SKILL_CURATOR_CHILD_FLAG], {
+      env: hookEnv({
+        OMC_SKILL_CURATOR: '1',
+        OMC_HOME: home,
+        OMC_SKILL_CURATOR_SESSION_ID: 'ses-event-time',
+        OMC_SKILL_CURATOR_STARTED_AT: String(startedAt),
+      }),
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: true,
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    const sessions = JSON.parse(readFileSync(join(home, 'state', 'skill-curator', 'sessions.json'), 'utf8'));
+    expect(sessions.active['ses-event-time']).toBe(startedAt);
   }, 60000);
 
   it('the detached child writes nothing when the switch is off', () => {

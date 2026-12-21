@@ -1492,6 +1492,8 @@ function runSkillCuratorInBackground(source, sessionId) {
         ...process.env,
         OMC_HOOK_BACKGROUND_CHILD: '1',
         OMC_SKILL_CURATOR_SESSION_ID: sessionId || '',
+        // The event time, not the child's later start, keeps a SessionEnd race attached to this session start.
+        OMC_SKILL_CURATOR_STARTED_AT: String(Date.now()),
         OMC_SKILL_CURATOR_REGISTER_ONLY: registerOnly ? '1' : '0',
       },
     });
@@ -1512,10 +1514,12 @@ async function runSkillCuratorAndExit() {
       pathToFileURL(join(__dirname, '..', 'dist', 'hooks', 'learner', 'index.js')).href
     );
     const sessionId = process.env.OMC_SKILL_CURATOR_SESSION_ID || undefined;
+    const startedAt = Number(process.env.OMC_SKILL_CURATOR_STARTED_AT);
+    const now = Number.isFinite(startedAt) && startedAt > 0 ? startedAt : Date.now();
     if (process.env.OMC_SKILL_CURATOR_REGISTER_ONLY === '1') {
-      if (typeof learner.registerSkillCuratorSession === 'function') learner.registerSkillCuratorSession(sessionId, Date.now());
+      if (typeof learner.registerSkillCuratorSession === 'function') learner.registerSkillCuratorSession(sessionId, now);
     } else if (typeof learner.runSkillCuratorAtSessionStart === 'function') {
-      learner.runSkillCuratorAtSessionStart(Date.now(), sessionId);
+      learner.runSkillCuratorAtSessionStart(now, sessionId);
     }
   } catch {
     // dist/ is missing or the pass failed: a detached child has nowhere to report it.

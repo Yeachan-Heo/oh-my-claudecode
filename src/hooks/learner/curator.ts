@@ -7,6 +7,7 @@
 
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
+import { uptime } from 'os';
 import { basename, dirname, join } from 'path';
 
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -414,6 +415,10 @@ export interface CuratorSessions {
   active: Record<string, number>;
   /** Session ends that arrived before their SessionStart child registered them; consumed on start. */
   ended: Record<string, number>;
+  /** Boot identity of the host that wrote the active map; sessions from an earlier boot cannot still be alive. */
+  bootId?: string;
+  /** Host boot time estimate (epoch ms), used when the platform exposes no stable boot id. */
+  bootTimeMs?: number;
 }
 
 function readSessionTimes(value: unknown): Record<string, number> {
@@ -421,6 +426,32 @@ function readSessionTimes(value: unknown): Record<string, number> {
   const entries = Object.entries(value as Record<string, unknown>)
     .filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]));
   return Object.fromEntries(entries);
+}
+
+const BOOT_TIME_TOLERANCE_MS = 10_000;
+
+/** Boot identity of the running host. `/proc` gives an exact id on Linux; os.uptime() approximates it elsewhere. */
+function currentBoot(): { bootId?: string; bootTimeMs: number } {
+  let bootId: string | undefined;
+  try {
+    const id = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    if (id) bootId = id;
+  } catch {
+    // Not Linux, or the kernel does not expose a boot id.
+  }
+  return { bootId, bootTimeMs: Date.now() - Math.round(uptime() * 1000) };
+}
+
+/** True/false when the stored boot can be compared; null when the file predates boot metadata. */
+function sameBoot(
+  sessions: Partial<CuratorSessions>,
+  boot: { bootId?: string; bootTimeMs: number },
+): boolean | null {
+  if (sessions.bootId && boot.bootId) return sessions.bootId === boot.bootId;
+  if (typeof sessions.bootTimeMs === 'number') {
+    return Math.abs(sessions.bootTimeMs - boot.bootTimeMs) <= BOOT_TIME_TOLERANCE_MS;
+  }
+  return null;
 }
 
 function hasSession(sessions: Record<string, number>, sessionId: string): boolean {
@@ -459,9 +490,26 @@ function pruneEndedSessions(sessions: Record<string, number>, now: number): Reco
 export function readCuratorSessions(): CuratorSessions {
   try {
     const parsed = JSON.parse(readFileSync(skillCuratorPaths().sessionsFile, 'utf8')) as Partial<CuratorSessions>;
+    const boot = currentBoot();
+    const active = readSessionTimes(parsed.active);
+    const ended = readSessionTimes(parsed.ended);
+    const bootStatus = sameBoot(parsed, boot);
+    if (bootStatus === false) {
+      // The host rebooted after these sessions started: none of them can still be live.
+      return { active: {}, ended, bootId: boot.bootId, bootTimeMs: boot.bootTimeMs };
+    }
+    if (bootStatus === null) {
+      // A sessions file from before boot metadata: keep only starts after this boot began.
+      const live = Object.fromEntries(
+        Object.entries(active).filter(([, startedAt]) => startedAt >= boot.bootTimeMs - BOOT_TIME_TOLERANCE_MS),
+      );
+      return { active: live, ended, bootId: boot.bootId, bootTimeMs: boot.bootTimeMs };
+    }
     return {
-      active: readSessionTimes(parsed.active),
-      ended: readSessionTimes(parsed.ended),
+      active,
+      ended,
+      bootId: parsed.bootId ?? boot.bootId,
+      bootTimeMs: typeof parsed.bootTimeMs === 'number' ? parsed.bootTimeMs : boot.bootTimeMs,
     };
   } catch {
     return { active: {}, ended: {} };
@@ -471,7 +519,15 @@ export function readCuratorSessions(): CuratorSessions {
 function writeCuratorSessions(sessions: CuratorSessions): void {
   const { sessionsFile } = skillCuratorPaths();
   mkdirSync(dirname(sessionsFile), { recursive: true });
-  atomicWriteJsonSync(sessionsFile, sessions);
+  const boot = currentBoot();
+  const bootStatus = sameBoot(sessions, boot);
+  atomicWriteJsonSync(sessionsFile, {
+    active: sessions.active,
+    ended: sessions.ended,
+    ...(bootStatus === true
+      ? { bootId: sessions.bootId ?? boot.bootId, bootTimeMs: sessions.bootTimeMs ?? boot.bootTimeMs }
+      : { bootId: boot.bootId, bootTimeMs: boot.bootTimeMs }),
+  });
 }
 
 /**
@@ -512,14 +568,22 @@ export function registerSkillCuratorSession(sessionId: string | null | undefined
       lockPathFor(sessionsFile),
       () => {
         const sessions = readCuratorSessions();
-        if (hasSession(sessions.ended, sessionId)) {
+        const endedAt = hasSession(sessions.ended, sessionId) ? sessions.ended[sessionId] : undefined;
+        // A tombstone at or after this start event belongs to this same occurrence: SessionEnd won the race.
+        // An older tombstone is from a finished session; resuming the id starts a genuinely live session.
+        if (endedAt !== undefined && endedAt >= now) {
           writeCuratorSessions({
-            active: sessions.active,
+            ...sessions,
+            active: withoutSession(sessions.active, sessionId),
             ended: pruneEndedSessions(withoutSession(sessions.ended, sessionId), now),
           });
           return;
         }
-        writeCuratorSessions({ active: withSession(sessions.active, sessionId, now), ended: sessions.ended });
+        writeCuratorSessions({
+          ...sessions,
+          active: withSession(sessions.active, sessionId, now),
+          ended: pruneEndedSessions(withoutSession(sessions.ended, sessionId), now),
+        });
       },
       { timeoutMs: 5000 },
     );
@@ -541,7 +605,7 @@ export function recordSkillCuratorSessionEnd(sessionId: string | null | undefine
         const wasActive = hasSession(sessions.active, sessionId);
         const active = wasActive ? withoutSession(sessions.active, sessionId) : sessions.active;
         const ended = wasActive ? sessions.ended : withSession(sessions.ended, sessionId, now);
-        writeCuratorSessions({ active, ended: pruneEndedSessions(ended, now) });
+        writeCuratorSessions({ ...sessions, active, ended: pruneEndedSessions(ended, now) });
       },
       { timeoutMs: 5000 },
     );

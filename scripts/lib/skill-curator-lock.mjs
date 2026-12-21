@@ -54,10 +54,10 @@ function compatSkillName(path) {
   return name && name !== 'omc-learned' ? name : null;
 }
 
-/** The skill name a usage key belongs to, in either flat `<name>.md` or nested `<name>/SKILL.md` form. */
-function sourceSkillName(path) {
-  if (basename(path) === 'SKILL.md') return basename(dirname(path));
-  return path.endsWith('.md') ? basename(path, '.md') : null;
+/** True when a usage key is the user-scope source the compat writer aliases at <config>/skills/<name>/SKILL.md. */
+function isCompatSource(path, skillName) {
+  const learnedRoot = canonicalPath(join(getClaudeConfigDir(), 'skills', 'omc-learned'));
+  return path === join(learnedRoot, `${skillName}.md`) || path === join(learnedRoot, skillName, 'SKILL.md');
 }
 
 /**
@@ -80,7 +80,7 @@ export function skillCuratorLockDeny(toolName, toolInput, cwd, env = process.env
   const locked = Object.keys(usage).some((key) => {
     if (usage[key]?.locked !== true) return false;
     const realKey = canonicalPath(key);
-    return realKey === real || (copyName !== null && sourceSkillName(realKey) === copyName);
+    return realKey === real || (copyName !== null && isCompatSource(realKey, copyName));
   });
   if (!locked) return null;
   return `[SKILL CURATOR] "${target}" is a locked learned skill. Only the user unlocks it, with "omc skill-curator unlock <name>"; do not edit it.`;
