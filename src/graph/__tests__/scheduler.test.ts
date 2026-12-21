@@ -14,6 +14,7 @@ import {
 } from "../descriptor.js";
 import {
   GraphSchedulerError,
+  applyHumanAnswer,
   applyHumanApproval,
   applyNodeResult,
   beginActivationAttempt,
@@ -21,6 +22,7 @@ import {
   isGraphSucceeded,
   listReadyApprovalActivations,
   listReadyExecutableActivations,
+  listReadyHumanAskActivations,
   listReadyJoinActivations,
   releaseAttemptForRetry,
   resolveJoin,
@@ -39,6 +41,7 @@ import {
   approvalDescriptor,
   executableNode,
   forkJoinDescriptor,
+  humanAskDescriptor,
   loopDescriptor,
 } from "./fixtures.js";
 
@@ -1948,5 +1951,129 @@ describe("S29 - traversal counter key closed error boundary", () => {
         }),
       "invalid_input",
     );
+  });
+});
+
+describe("human-ask transitions (E12-05 sub-step 3)", () => {
+  const previous = process.env.OMC_GRAPH_WAITS;
+  const setup = () => {
+    process.env.OMC_GRAPH_WAITS = "1";
+    const sealed = sealGraphDescriptor(humanAskDescriptor());
+    const projection = initializeGraphProjection(sealed, { ask: "ask-act0" });
+    return { sealed, projection };
+  };
+  const restore = () => {
+    if (previous === undefined) delete process.env.OMC_GRAPH_WAITS;
+    else process.env.OMC_GRAPH_WAITS = previous;
+  };
+
+  it("answered follows the fixed edge and creates the next activation", () => {
+    try {
+      const { sealed, projection } = setup();
+      const applied = applyHumanAnswer(sealed, projection, {
+        activation_id: "ask-act0",
+        transition_id: "ask-act0-tx0",
+        answer: { env: "staging" },
+        identities: { next_activation_ids: { "e-ask-deploy": "deploy-act0" } },
+      });
+      expect(applied.transition).toMatchObject({
+        outcome: "answered",
+        selected_edge_ids: ["e-ask-deploy"],
+        created_activation_ids: ["deploy-act0"],
+        answer: { env: "staging" },
+      });
+      expect(applied.transition.evidence_refs.length).toBeGreaterThan(0);
+      expect(applied.projection.activations["ask-act0"].status).toBe("completed");
+      expect(applied.projection.activations["deploy-act0"].status).toBe("ready");
+    } finally {
+      restore();
+    }
+  });
+
+  it("an identical repeated answer returns the stored transition without a new one", () => {
+    try {
+      const { sealed, projection } = setup();
+      const input = {
+        activation_id: "ask-act0",
+        transition_id: "ask-act0-tx0",
+        answer: { env: "staging" },
+        identities: { next_activation_ids: { "e-ask-deploy": "deploy-act0" } },
+      };
+      const first = applyHumanAnswer(sealed, projection, input);
+      const second = applyHumanAnswer(sealed, first.projection, input);
+      expect(second.replayed).toBe(true);
+      expect(second.transition).toEqual(first.transition);
+      expect(Object.keys(second.projection.committed_transitions)).toEqual(["ask-act0-tx0"]);
+      expect(Object.keys(second.projection.activations).sort()).toEqual(["ask-act0", "deploy-act0"]);
+    } finally {
+      restore();
+    }
+  });
+
+  it("expired follows the timeout edge when the node declares one", () => {
+    try {
+      const { sealed, projection } = setup();
+      const applied = applyHumanAnswer(sealed, projection, {
+        activation_id: "ask-act0",
+        transition_id: "ask-act0-tx0",
+        answer: null,
+        identities: { next_activation_ids: { "e-ask-notify": "notify_timeout-act0" } },
+      });
+      expect(applied.transition).toMatchObject({
+        outcome: "expired",
+        selected_edge_ids: ["e-ask-notify"],
+        created_activation_ids: ["notify_timeout-act0"],
+        evidence_refs: [],
+      });
+      expect(applied.projection.activations["ask-act0"].status).toBe("completed");
+    } finally {
+      restore();
+    }
+  });
+
+  it("expired without a timeout edge fails the activation", () => {
+    try {
+      process.env.OMC_GRAPH_WAITS = "1";
+      const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+      const projection = initializeGraphProjection(sealed, { ask: "ask-act0" });
+      const applied = applyHumanAnswer(sealed, projection, {
+        activation_id: "ask-act0",
+        transition_id: "ask-act0-tx0",
+        answer: null,
+      });
+      expect(applied.transition).toMatchObject({
+        outcome: "expired",
+        selected_edge_ids: [],
+        created_activation_ids: [],
+      });
+      expect(applied.projection.activations["ask-act0"].status).toBe("failed");
+      expect(listReadyHumanAskActivations(sealed, applied.projection)).toHaveLength(0);
+    } finally {
+      restore();
+    }
+  });
+
+  it("refuses an answer for a node that is not a human-ask", () => {
+    try {
+      const { sealed, projection } = setup();
+      const answered = applyHumanAnswer(sealed, projection, {
+        activation_id: "ask-act0",
+        transition_id: "ask-act0-tx0",
+        answer: { env: "staging" },
+        identities: { next_activation_ids: { "e-ask-deploy": "deploy-act0" } },
+      });
+      expect(answered.projection.activations["deploy-act0"]).toBeDefined();
+      expectCode(
+        () =>
+          applyHumanAnswer(sealed, answered.projection, {
+            activation_id: "deploy-act0",
+            transition_id: "x-tx0",
+            answer: {},
+          }),
+        "unsupported_node_kind",
+      );
+    } finally {
+      restore();
+    }
   });
 });
