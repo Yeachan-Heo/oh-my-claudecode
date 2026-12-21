@@ -12,7 +12,7 @@ import type { ToolDefinition } from '../types.js';
 import { DesktopRevisionEngine } from './revision.js';
 import { DesktopError, type DesktopAction, type DesktopBackend } from './types.js';
 
-const observeSchema = {
+const observeObjectSchema = z.object({
   window: z.string().min(1).max(200).describe('Title of the top-level window to observe.'),
   maxDepth: z
     .number()
@@ -21,9 +21,9 @@ const observeSchema = {
     .max(100)
     .optional()
     .describe('Levels to read, the window counting as level 1: 2 gives the window and its children. Default: the whole tree.'),
-};
+});
 
-const actSchema = {
+const actObjectSchema = z.object({
   token: z.string().min(1).max(64).describe('Token of an element, from the last desktop_observe result.'),
   action: z
     .enum(['invoke', 'focus', 'set_text', 'click', 'key'])
@@ -38,7 +38,10 @@ const actSchema = {
     .describe(
       'Raise the window before acting. Default: true for click and key, which act on the screen; false for invoke, focus and set_text, which run in the background when the system allows it.',
     ),
-};
+});
+
+const observeSchema = observeObjectSchema.shape;
+const actSchema = actObjectSchema.shape;
 
 /**
  * An observation whose JSON is larger than this is refused, and its tree is not kept as a base. This is the tool's own cap:
@@ -63,6 +66,13 @@ function text(payload: unknown, isError = false) {
     content: [{ type: 'text' as const, text: typeof payload === 'string' ? payload : JSON.stringify(payload) }],
     ...(isError ? { isError: true } : {}),
   };
+}
+
+function invalidArguments(issues: z.ZodIssue[]) {
+  const message = issues
+    .map((issue) => `${issue.path.length > 0 ? issue.path.join('.') : 'arguments'}: ${issue.message}`)
+    .join('; ');
+  return text({ error: 'invalid_arguments', message }, true);
 }
 
 /** Maps a DesktopError to a structured error result; any other error is a bug and is rethrown. */
@@ -102,12 +112,15 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
     category: TOOL_CATEGORIES.DESKTOP,
     annotations: { readOnlyHint: true, openWorldHint: false },
     schema: observeSchema,
-    handler: async (args) => {
+    handler: async (rawArgs) => {
+      const parsed = observeObjectSchema.safeParse(rawArgs ?? {});
+      if (!parsed.success) return invalidArguments(parsed.error.issues);
+      const { window, maxDepth } = parsed.data;
       try {
-        const result = deps.engine.observe(args.window, await deps.backend().snapshot(args.window, args.maxDepth));
+        const result = deps.engine.observe(window, await deps.backend().snapshot(window, maxDepth));
         const body = JSON.stringify(result);
         if (Buffer.byteLength(body) > MAX_RESULT_BYTES) {
-          deps.engine.forget(args.window);
+          deps.engine.forget(window);
           return text(
             {
               error: 'too_large',
@@ -130,7 +143,10 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
     category: TOOL_CATEGORIES.DESKTOP,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     schema: actSchema,
-    handler: async (args) => {
+    handler: async (rawArgs) => {
+      const parsed = actObjectSchema.safeParse(rawArgs ?? {});
+      if (!parsed.success) return invalidArguments(parsed.error.issues);
+      const args = parsed.data;
       try {
         const action = toDesktopAction(args);
         if (typeof action === 'string') return text({ error: 'invalid_arguments', message: action }, true);

@@ -140,6 +140,20 @@ describe('encodeValue and decodeValue', () => {
     });
   });
 
+  it('keeps string requestId and progressToken routing values opaque', () => {
+    expect(encodeValue({ method: 'notifications/cancelled', params: { requestId: 'Acme-1' } }, matcher)).toEqual({
+      method: 'notifications/cancelled',
+      params: { requestId: 'Acme-1' },
+    });
+    expect(encodeValue({ method: 'notifications/progress', params: { progressToken: 'Acme-1', progress: 1 } }, matcher)).toEqual({
+      method: 'notifications/progress',
+      params: { progressToken: 'Acme-1', progress: 1 },
+    });
+    expect(decodeValue({ params: { progressToken: '[[x:41636d65]]-1' } }, matcher)).toEqual({
+      params: { progressToken: '[[x:41636d65]]-1' },
+    });
+  });
+
   it('keeps a blob byte for byte in an MCP resource content or an embedded resource block', () => {
     expect(encodeValue({ type: 'resource', resource: { uri: 'acme://notes/1', mimeType: 'application/pdf', blob: 'xxAcmexx' } }, matcher)).toEqual({
       type: 'resource',

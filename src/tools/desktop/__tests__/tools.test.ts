@@ -129,6 +129,16 @@ describe('desktop_observe and desktop_act', () => {
     expect(t.acts).toHaveLength(0);
   });
 
+  it('refuses set_text text past the 4000-character schema limit before resolving the token or calling the backend', async () => {
+    const t = setup();
+    const first = t.parse(await t.observe({ window: 'W' }));
+    const token = first.nodes.find((n: { id: string }) => n.id === 'b2').token;
+    const result = await t.act({ token, action: 'set_text', text: 'x'.repeat(4001) });
+    expect(result.isError).toBe(true);
+    expect(t.parse(result)).toMatchObject({ error: 'invalid_arguments' });
+    expect(t.acts).toHaveLength(0);
+  });
+
   it('passes the backend error code through: no_focused_text_input from the system is returned as it is', async () => {
     const t = setup();
     const first = t.parse(await t.observe({ window: 'W' }));
@@ -273,6 +283,14 @@ describe('desktop_observe size and description', () => {
     await t.observe({ window: 'W', maxDepth: 2 });
     await t.observe({ window: 'W' });
     expect(t.fake.depths).toEqual([2, undefined]);
+  });
+
+  it('refuses maxDepth 0 from the schema before calling the backend', async () => {
+    const t = setup();
+    const result = await t.observe({ window: 'W', maxDepth: 0 });
+    expect(result.isError).toBe(true);
+    expect(t.parse(result)).toMatchObject({ error: 'invalid_arguments' });
+    expect(t.fake.depths).toEqual([]);
   });
 
   it('names maxDepth in the too_large answer as the way to narrow the observation', async () => {

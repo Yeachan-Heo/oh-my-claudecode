@@ -35,9 +35,23 @@ export const MCP_PROTOCOL_WORDS: readonly string[] = [
   'properties', 'required', 'items', 'enum', 'title', 'default', 'object', 'string', 'number', 'boolean', 'array', 'integer',
   'image', 'audio', 'resource', 'resource_link', '_meta', 'instructions', 'listChanged', 'progressToken', 'level', 'logger',
   'cursor', 'messages', 'model', 'stopReason', 'uriTemplate', 'resourceTemplates', 'size', 'audience', 'priority',
+  // Remaining MCP message fields and opaque correlation fields.
+  'contents', 'requestId', 'progress', 'total', 'roots', 'root', 'prompt', 'hints', 'costPriority', 'speedPriority',
+  'intelligencePriority', 'modelPreferences', 'maxTokens', 'temperature', 'stopSequences', 'includeContext', 'metadata',
+  'systemPrompt', 'ref', 'argument', 'values', 'hasMore', 'completion', 'requestedSchema', 'url', 'icons', 'websiteUrl',
+  'author', 'registry', 'execution', 'taskSupport', 'lastModified',
+  // JSON Schema keywords.
+  '$schema', '$id', '$ref', '$defs', '$anchor', '$dynamicRef', '$dynamicAnchor', '$comment', 'definitions',
+  'additionalProperties', 'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else', 'pattern', 'patternProperties',
+  'propertyNames', 'additionalItems', 'prefixItems', 'contains', 'minContains', 'maxContains', 'minItems', 'maxItems',
+  'uniqueItems', 'minProperties', 'maxProperties', 'dependentRequired', 'dependentSchemas', 'dependencies',
+  'multipleOf', 'maximum', 'exclusiveMaximum', 'minimum', 'exclusiveMinimum', 'maxLength', 'minLength', 'format',
+  'contentEncoding', 'contentMediaType', 'contentSchema', 'examples', 'readOnly', 'writeOnly', 'deprecated', 'const',
+  'unevaluatedProperties', 'unevaluatedItems', 'nullable', 'example',
 ];
 
 const PROTOCOL_KEYS: ReadonlySet<string> = new Set(MCP_PROTOCOL_WORDS);
+const OPAQUE_VALUE_KEYS: ReadonlySet<string> = new Set(['requestId', 'progressToken']);
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -100,7 +114,8 @@ function mapValue(value: unknown, transform: (text: string) => string, context: 
         : key === 'resource' && record.type === 'resource' && item !== null && typeof item === 'object' && !Array.isArray(item)
           ? 'resourceContents'
           : null;
-      const outValue = isBinaryField(record, key, context) && typeof item === 'string' ? item : mapValue(item, transform, childContext);
+      const keepWhole = typeof item === 'string' && (OPAQUE_VALUE_KEYS.has(key) || isBinaryField(record, key, context));
+      const outValue = keepWhole ? item : mapValue(item, transform, childContext);
       // Define the key as an own data property so an own `__proto__` key stays a field instead of changing the prototype.
       Object.defineProperty(out, outKey, { value: outValue, enumerable: true, writable: true, configurable: true });
     }

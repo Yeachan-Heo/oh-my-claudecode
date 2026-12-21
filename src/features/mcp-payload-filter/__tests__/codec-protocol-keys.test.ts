@@ -20,4 +20,15 @@ describe('payload codec and protocol words', () => {
     const encoded = encodeValue({ content: [{ type: 'text', text: 'x' }] }, matcher);
     expect(encoded).toEqual({ content: [{ type: '[[x:74657874]]', text: 'x' }] });
   });
+
+  it('protects the MCP contents key and JSON Schema structural keywords from key rewriting', () => {
+    const contentsMatcher = createTermMatcher(['contents'])!;
+    expect(encodeValue({ contents: [{ uri: 'x', text: 'contents' }] }, contentsMatcher)).toEqual({
+      contents: [{ uri: 'x', text: '[[x:636f6e74656e7473]]' }],
+    });
+    const schemaMatcher = createTermMatcher(['allOf', 'additionalProperties'])!;
+    expect(encodeValue({ inputSchema: { allOf: [{ type: 'object' }], additionalProperties: false } }, schemaMatcher)).toEqual({
+      inputSchema: { allOf: [{ type: 'object' }], additionalProperties: false },
+    });
+  });
 });
