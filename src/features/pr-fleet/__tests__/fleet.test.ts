@@ -5,11 +5,27 @@ import { join } from 'path';
 import type { GhRunner } from '../../../factory/map-ingest.js';
 
 const cryptoMock = vi.hoisted(() => ({ forcedUUID: undefined as string | undefined }));
+const lockMock = vi.hoisted(() => ({ beforeLock: undefined as (() => void) | undefined }));
 vi.mock('crypto', async (importOriginal) => {
   const actual = await importOriginal<typeof import('crypto')>();
   return {
     ...actual,
     randomUUID: () => cryptoMock.forcedUUID ?? actual.randomUUID(),
+  };
+});
+vi.mock('../../../lib/file-lock.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/file-lock.js')>();
+  return {
+    ...actual,
+    withFileLockSync: (
+      lockPath: string,
+      fn: () => unknown,
+      opts: { timeoutMs?: number },
+    ) => {
+      const hook = lockMock.beforeLock;
+      if (hook) hook();
+      return actual.withFileLockSync(lockPath, fn, opts);
+    },
   };
 });
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
@@ -864,6 +880,38 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12'].rearmPending).toBeUndefined();
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
     expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('revalidates enrollment ownership inside the clearing transaction', () => {
+    const at = Date.now();
+    mkdirSync(stateDir, { recursive: true });
+    const fake = fakeGh();
+    const path = join(stateDir, 'pr-fleet.json');
+    let locks = 0;
+    lockMock.beforeLock = () => {
+      locks++;
+      if (locks === 2) {
+        const state = readFleetState(stateDir);
+        state.prs['o/r#12'] = {
+          ...state.prs['o/r#12'], rounds: 3, consecutiveFailures: 3, rearmPending: true,
+        };
+        delete state.prs['o/r#12'].enrollmentPendingToken;
+        writeFileSync(path, JSON.stringify(state));
+        fake.labels.set(12, new Set([FLEET_NEEDS_HUMAN_LABEL, FLEET_TAKEOVER_LABEL]));
+      }
+    };
+    const ctx = { stateDir, gh: fake.runner, settings: { maxRounds: 8, autoReleaseDays: 3 }, now: at, enabled: true };
+    try {
+      recordFleetRound(ctx, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    } finally {
+      lockMock.beforeLock = undefined;
+    }
+
+    expect(locks).toBeGreaterThanOrEqual(2);
+    expect(readFleetState(stateDir).prs['o/r#12'].rearmPending).toBe(true);
+    recordFleetRound({ ...ctx, gh: fake.runner, now: at + 1000 }, { repo: 'o/r', pr: 12, round: 4, verdict: 'progress' });
+    expect(readFleetState(stateDir).prs['o/r#12'].rearmPending).toBeUndefined();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
   });
 
   it('gives every rearm a distinct generation when ctx.now is reused', () => {
@@ -1928,6 +1976,36 @@ describe('PR fleet sweep', () => {
     expect(recovered.releasePending).toBeUndefined();
     expect(recovered.releasePendingToken).toBeUndefined();
     expect(live.get(89)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('leaves a reclaimable release claim when release-lease initialization fails', () => {
+    writeStopped({ 86: 4 });
+    const live = new Map([[86, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[86, BOTH]]), live, []);
+    const healthy = sweepRunner(new Map(), live, []);
+    const leaseDir = join(stateDir, '.pr-fleet-release-release-setup-fail.lease');
+    mkdirSync(leaseDir, { recursive: true });
+    cryptoMock.forcedUUID = 'release-setup-fail';
+    try {
+      expect(() => sweepFleetPrs(
+        { stateDir, gh: base, settings: SETTINGS, now: NOW, enabled: true }, 'o/r',
+      )).toThrow();
+      expect(readFleetState(stateDir).prs['o/r#86']).toMatchObject({
+        takeover: true, releasePending: true, releasePendingToken: 'release-setup-fail',
+      });
+      expect(live.get(86)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+      expect(live.get(86)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    } finally {
+      rmSync(leaseDir, { recursive: true, force: true });
+      cryptoMock.forcedUUID = undefined;
+    }
+
+    sweepFleetPrs({ stateDir, gh: healthy, settings: SETTINGS, now: NOW + 1000, enabled: true }, 'o/r');
+    const recovered = readFleetState(stateDir).prs['o/r#86'];
+    expect(recovered.takeover).toBe(true);
+    expect(recovered.releasePending).toBeUndefined();
+    expect(recovered.releasePendingToken).toBeUndefined();
+    expect(live.get(86)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
   it('reclaims a same-PID release lease whose stored process start is stale', () => {

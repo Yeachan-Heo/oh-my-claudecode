@@ -417,21 +417,37 @@ function removeStaleNeedsHumanLabel(ctx: FleetContext, repo: string, pr: number,
 }
 
 function reconcileReleasePending(ctx: FleetContext, repo: string, pr: number, key: string, ownedToken?: string): void {
-  const initial = readFleetState(ctx.stateDir).prs[key];
-  if (!initial?.releasePending) return;
-  if (initial.releasePendingToken !== undefined && initial.releasePendingToken !== ownedToken
-    && releaseClaimActive(ctx.stateDir, initial)) return;
-  reconcileTakeoverLabel(ctx, repo, pr, key);
-  withFleetStateLock(ctx, () => {
+  const recoveryToken = withFleetStateLock(ctx, () => {
     const state = readFleetState(ctx.stateDir);
     const current = state.prs[key];
-    if (!current?.releasePending) return;
-    if (current.releasePendingToken !== undefined && current.releasePendingToken !== ownedToken
-      && releaseClaimActive(ctx.stateDir, current)) return;
-    delete current.releasePending;
-    delete current.releasePendingToken;
+    if (!current?.releasePending) return undefined;
+    if (ownedToken !== undefined && current.releasePendingToken === ownedToken) {
+      if (!existsSync(releaseLeasePath(ctx.stateDir, ownedToken))) {
+        createReleaseLease(ctx.stateDir, ownedToken);
+      }
+      return ownedToken;
+    }
+    if (releaseClaimActive(ctx.stateDir, current)) return undefined;
+    const token = randomUUID();
+    current.releasePendingToken = token;
     writeFleetState(ctx.stateDir, state);
+    createReleaseLease(ctx.stateDir, token);
+    return token;
   });
+  if (recoveryToken === undefined) return;
+  try {
+    reconcileTakeoverLabel(ctx, repo, pr, key);
+    withFleetStateLock(ctx, () => {
+      const state = readFleetState(ctx.stateDir);
+      const current = state.prs[key];
+      if (!current?.releasePending || current.releasePendingToken !== recoveryToken) return;
+      delete current.releasePending;
+      delete current.releasePendingToken;
+      writeFleetState(ctx.stateDir, state);
+    });
+  } finally {
+    releaseReleaseLease(ctx.stateDir, recoveryToken);
+  }
 }
 
 function reconcileTakeoverLabel(ctx: FleetContext, repo: string, pr: number, key: string): void {
@@ -671,7 +687,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
     if (current) {
       if (enrolledArm !== undefined && current.armToken === enrolledArm && current.takeover === true
         && current.rearmPending === true && current.enrollmentPendingToken === enrolledArm) {
-        clearRearmPending(ctx, key, enrolledArm);
+        clearEnrollmentPending(ctx, key, enrolledArm);
       } else if (current.takeover === false) {
         reconcilePendingRearm(ctx, input.repo, input.pr, key);
       } else if (!current.rearmPending) {
@@ -1122,6 +1138,18 @@ function clearRearmPending(ctx: FleetContext, key: string, arm?: string): void {
     const current = state.prs[key];
     if (!current?.rearmPending) return;
     if (arm !== undefined && armIdentity(current) !== arm) return;
+    delete current.rearmPending;
+    delete current.enrollmentPendingToken;
+    writeFleetState(ctx.stateDir, state);
+  });
+}
+
+function clearEnrollmentPending(ctx: FleetContext, key: string, arm: string): void {
+  withFleetStateLock(ctx, () => {
+    const state = readFleetState(ctx.stateDir);
+    const current = state.prs[key];
+    if (!current?.rearmPending || current.takeover !== true || current.armToken !== arm
+      || current.enrollmentPendingToken !== arm) return;
     delete current.rearmPending;
     delete current.enrollmentPendingToken;
     writeFleetState(ctx.stateDir, state);
