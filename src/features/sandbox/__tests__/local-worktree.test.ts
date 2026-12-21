@@ -316,6 +316,23 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
   });
 
+  it.skipIf(process.platform === 'win32')('destroys a hand-deleted branch under a symlinked state directory', () => {
+    const physical = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-state-')));
+    rmSync(join(repo, '.omc'), { recursive: true, force: true });
+    symlinkSync(physical, join(repo, '.omc'), 'dir');
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      rmSync(branch.location, { recursive: true, force: true });
+
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+      expect(provider.list().branches).toEqual([]);
+    } finally {
+      rmSync(physical, { recursive: true, force: true });
+    }
+  });
+
   it('does not prune another missing linked worktree when destroying a sandbox', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });

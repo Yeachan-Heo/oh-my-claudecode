@@ -6,7 +6,7 @@
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, realpathSync, rmSync } from 'fs';
-import { dirname, isAbsolute, join, relative, sep } from 'path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
@@ -67,8 +67,25 @@ function isInside(parent: string, path: string): boolean {
 }
 
 /**
- * Whether `path` is strictly below `parent` once symlinks are resolved. A path that does not exist has nothing to
- * remove and is checked lexically.
+ * Resolves a path to its physical form even when it does not exist: the deepest existing ancestor is resolved with
+ * realpath and the missing components are appended, so a path through a symlinked state directory compares in the
+ * same namespace as the sandbox root.
+ */
+function resolveThroughExisting(path: string): string {
+  const missing: string[] = [];
+  let current = path;
+  while (!existsSync(current)) {
+    missing.unshift(basename(current));
+    const parent = dirname(current);
+    if (parent === current) return path;
+    current = parent;
+  }
+  return join(realpathSync(current), ...missing);
+}
+
+/**
+ * Whether `path` is strictly below `parent` once symlinks are resolved. A path that does not exist is resolved through
+ * its nearest existing ancestor, so a missing branch under a symlinked state directory still compares correctly.
  */
 function isInsideResolved(parent: string, path: string): boolean {
   let resolvedParent = parent;
@@ -77,8 +94,7 @@ function isInsideResolved(parent: string, path: string): boolean {
   } catch {
     // No parent directory: nothing below it can exist, so the lexical form decides.
   }
-  if (!existsSync(path)) return isInside(resolvedParent, path);
-  return isInside(resolvedParent, realpathSync(path));
+  return isInside(resolvedParent, resolveThroughExisting(path));
 }
 
 function git(cwd: string, args: readonly string[], timeoutMs?: number, input?: Buffer): string {
