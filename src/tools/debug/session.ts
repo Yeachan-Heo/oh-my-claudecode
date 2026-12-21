@@ -114,7 +114,7 @@ export class DebugSession {
       case 'terminated':
         this.state = 'terminated';
         // The adapter can stay up until it is disconnected; dispose is idempotent and keeps the captured output.
-        void disposeSession(this);
+        retireSession(this);
         return;
       case 'exited':
         // The process ended, not the DAP session: output and a terminated event can still follow, so keep the client
@@ -208,14 +208,29 @@ let shuttingDown = false;
 /** Disposals that were started without an await, such as the idle check's, so shutdown can wait for them too. */
 const disposals = new Set<Promise<void>>();
 
-/** Close `session`, and keep the promise so shutdownDebugSessions can await an in-flight disposal. */
-function disposeSession(session: DebugSession): Promise<void> {
-  const disposal = session.dispose();
-  const tracked = disposal.finally(() => {
+/** Start a disposal whose result nobody awaits; the tracked promise never rejects, so it cannot go unhandled. */
+function retireSession(session: DebugSession): void {
+  const settled = session.dispose().catch(() => undefined);
+  const tracked = settled.finally(() => {
     disposals.delete(tracked);
   });
   disposals.add(tracked);
-  return tracked;
+}
+
+/** Await a disposal and record it. The returned promise rejects like dispose(), for callers that await cleanup. */
+function disposeSession(session: DebugSession): Promise<void> {
+  const disposal = session.dispose();
+  const tracked = disposal.catch(() => undefined).finally(() => {
+    disposals.delete(tracked);
+  });
+  disposals.add(tracked);
+  return disposal;
+}
+
+function clearCleanupTimer(): void {
+  if (!cleanupTimer) return;
+  clearInterval(cleanupTimer);
+  cleanupTimer = null;
 }
 
 /** The session the tools act on, or null. */
@@ -239,8 +254,9 @@ export function assertNoLiveSession(): void {
   if (active.isLive) {
     throw new Error(`Debug session ${active.id} is still active. Terminate it before launching another.`);
   }
-  void disposeSession(active);
+  retireSession(active);
   active = null;
+  clearCleanupTimer();
 }
 
 /**
@@ -249,20 +265,22 @@ export function assertNoLiveSession(): void {
  */
 export function setActiveSession(session: DebugSession): void {
   if (shuttingDown) {
-    void disposeSession(session);
+    retireSession(session);
     throw new Error('Debug sessions are shutting down. Launch is refused.');
   }
   if (active && active !== session) {
     if (active.isLive) {
-      void disposeSession(session);
+      retireSession(session);
       throw new Error(`Debug session ${active.id} is still active. Terminate it before launching another.`);
     }
-    void disposeSession(active);
+    retireSession(active);
   }
   active = session;
   if (!cleanupTimer) {
     cleanupTimer = setInterval(() => {
-      if (active && Date.now() - active.lastUsed > IDLE_TIMEOUT_MS) void endSession(active);
+      if (active && Date.now() - active.lastUsed > IDLE_TIMEOUT_MS) {
+        void endSession(active).catch(() => undefined);
+      }
     }, CLEANUP_INTERVAL_MS);
     cleanupTimer.unref();
   }
@@ -272,10 +290,7 @@ export function setActiveSession(session: DebugSession): void {
 export async function endSession(session: DebugSession): Promise<void> {
   if (active === session) {
     active = null;
-    if (cleanupTimer) {
-      clearInterval(cleanupTimer);
-      cleanupTimer = null;
-    }
+    clearCleanupTimer();
   }
   await disposeSession(session);
 }
@@ -297,5 +312,6 @@ export async function shutdownDebugSessions(): Promise<void> {
     }
   } finally {
     shuttingDown = false;
+    if (!active) clearCleanupTimer();
   }
 }

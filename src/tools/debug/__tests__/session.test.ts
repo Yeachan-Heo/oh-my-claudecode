@@ -321,6 +321,19 @@ describe('debug session', () => {
     expect(currentSession()).toBeNull();
   });
 
+  it('does not leave a rejected fire-and-forget disposal unhandled', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+    vi.spyOn(session.client, 'dispose').mockRejectedValue(new Error('cleanup failed'));
+
+    session.handleEvent({ event: 'terminated', body: {} });
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assertNoLiveSession();
+    expect(currentSession()).toBeNull();
+  });
+
   it('shutdown waits for a disposal that the idle check started', async () => {
     vi.useFakeTimers();
     const session = await DebugSession.open(spec);

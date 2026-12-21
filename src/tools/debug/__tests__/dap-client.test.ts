@@ -125,6 +125,17 @@ process.stdout.write('Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' +
 setInterval(() => {}, 1000);
 `;
 
+// On the first request, sends a reverse request and no response, leaving the request pending.
+const REVERSE_ON_REQUEST = String.raw`
+import { writeFileSync } from 'node:fs';
+writeFileSync(process.argv[2], String(process.pid));
+process.stdin.once('data', () => {
+  const text = JSON.stringify({ seq: 5, type: 'request', command: 'runInTerminal' });
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' + text);
+});
+setInterval(() => {}, 1000);
+`;
+
 let work: string;
 let fakePath: string;
 const clients: DapClient[] = [];
@@ -143,6 +154,7 @@ beforeAll(() => {
   writeFileSync(join(work, 'missing-length-then-event.mjs'), MISSING_LENGTH_THEN_EVENT);
   writeFileSync(join(work, 'object-error-message.mjs'), OBJECT_ERROR_MESSAGE);
   writeFileSync(join(work, 'deep-reverse-then-event.mjs'), DEEP_REVERSE_THEN_EVENT);
+  writeFileSync(join(work, 'reverse-on-request.mjs'), REVERSE_ON_REQUEST);
   writeFileSync(join(work, 'many-big-events.mjs'), MANY_BIG_EVENTS);
 });
 
@@ -316,6 +328,26 @@ describe('DAP client over stdio', () => {
 
     await expect(client.request('x-circular', circular, 50)).rejects.toThrow(/circular/i);
     await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
+  });
+
+  it('closes the client when the reverse response cannot be written, and rejects the pending request', async () => {
+    const pidFile = join(work, 'reverse-write.pid');
+    const client = await start(spec('reverse-write', [join(work, 'reverse-on-request.mjs'), pidFile]));
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+
+    // Let the request itself through, then make the reverse-response write throw.
+    const internals = client as unknown as { write: (message: Record<string, unknown>) => void };
+    const original = internals.write.bind(client);
+    const write = vi.spyOn(internals, 'write');
+    write.mockImplementationOnce((message) => original(message));
+    write.mockImplementation(() => {
+      throw new Error('write failed');
+    });
+
+    await expect(client.request('x-go', {}, 5_000)).rejects.toThrow('could not be answered');
+    expect(client.isClosed).toBe(true);
+    await vi.waitFor(() => expect(isRunning(pid)).toBe(false), { timeout: 5_000 });
   });
 
   it('ignores a reverse request with a deeply nested seq and keeps reading the stream', async () => {
