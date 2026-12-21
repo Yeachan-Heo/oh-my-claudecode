@@ -96,6 +96,25 @@ send('done', {});
 setInterval(() => {}, 1000);
 `;
 
+// A header block without Content-Length, then a valid event: the bad block is skipped.
+const MISSING_LENGTH_THEN_EVENT = String.raw`
+process.stdout.write('No-Length: here\r\n\r\n');
+const text = JSON.stringify({ seq: 0, type: 'event', event: 'after-missing-length', body: { ok: true } });
+process.stdout.write('Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' + text);
+setInterval(() => {}, 1000);
+`;
+
+// An error response whose message is an object that cannot become a string.
+const OBJECT_ERROR_MESSAGE = String.raw`
+process.stdin.once('data', () => {
+  const response = JSON.stringify({ seq: 1, type: 'response', request_seq: 1, command: 'x-bad', success: false, message: { toString: null } });
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(response) + '\r\n\r\n' + response);
+  const event = JSON.stringify({ seq: 2, type: 'event', event: 'after-bad-error', body: { ok: true } });
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(event) + '\r\n\r\n' + event);
+});
+setInterval(() => {}, 1000);
+`;
+
 let work: string;
 let fakePath: string;
 const clients: DapClient[] = [];
@@ -111,6 +130,8 @@ beforeAll(() => {
   writeFileSync(join(work, 'null-then-event.mjs'), NULL_THEN_EVENT);
   writeFileSync(join(work, 'malformed-then-event.mjs'), MALFORMED_JSON_THEN_EVENT);
   writeFileSync(join(work, 'deep-then-event.mjs'), DEEP_EVENT_THEN_EVENT);
+  writeFileSync(join(work, 'missing-length-then-event.mjs'), MISSING_LENGTH_THEN_EVENT);
+  writeFileSync(join(work, 'object-error-message.mjs'), OBJECT_ERROR_MESSAGE);
   writeFileSync(join(work, 'many-big-events.mjs'), MANY_BIG_EVENTS);
 });
 
@@ -256,6 +277,25 @@ describe('DAP client over stdio', () => {
 
     await expect(client.waitForEvent(['ev'], 50)).rejects.toBeInstanceOf(DapTimeoutError);
     await expect(client.waitForEvent(['done'], 1_000)).resolves.toMatchObject({ event: 'done' });
+  });
+
+  it('skips a header block without Content-Length and keeps reading the stream', async () => {
+    const client = await start(spec('missing-length', [join(work, 'missing-length-then-event.mjs')]));
+
+    const event = await client.waitForEvent(['after-missing-length'], 2_000);
+
+    expect(event.body).toEqual({ ok: true });
+    expect(client.isClosed).toBe(false);
+  });
+
+  it('rejects an error response with an object message and keeps reading the stream', async () => {
+    const client = await start(spec('object-error', [join(work, 'object-error-message.mjs')]));
+
+    await expect(client.request('x-bad', {}, 2_000)).rejects.toThrow('DAP request x-bad failed');
+    const event = await client.waitForEvent(['after-bad-error'], 2_000);
+
+    expect(event.body).toEqual({ ok: true });
+    expect(client.isClosed).toBe(false);
   });
 
   it('ignores a framed null message and keeps reading the stream', async () => {

@@ -296,7 +296,10 @@ export class DapClient {
       this.pending.delete(message.request_seq);
       clearTimeout(pending.timer);
       if (message.success) pending.resolve(message.body);
-      else pending.reject(new Error(message.message ?? `DAP request ${pending.command} failed`));
+      else {
+        const reason = typeof message.message === 'string' ? message.message : `DAP request ${pending.command} failed`;
+        pending.reject(new Error(reason));
+      }
       return;
     }
     if (message.type === 'event') {
@@ -305,13 +308,14 @@ export class DapClient {
     }
     if (message.type === 'request') {
       // Reverse requests (runInTerminal, startDebugging) are not supported. Answer them so the adapter does not wait.
+      const command = typeof message.command === 'string' ? message.command : 'request';
       this.write({
         seq: this.nextSeq++,
         type: 'response',
         request_seq: message.seq,
-        command: message.command,
+        command,
         success: false,
-        message: `${message.command ?? 'request'} is not supported`,
+        message: `${command} is not supported`,
       });
     }
   }

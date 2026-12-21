@@ -100,7 +100,8 @@ export class DebugSession {
         this.frames = [];
         return;
       case 'continued': {
-        const allThreads = body.allThreadsContinued === true;
+        // DAP says an omitted allThreadsContinued means true; only an explicit false is per-thread.
+        const allThreads = body.allThreadsContinued !== false;
         const threadId = typeof body.threadId === 'number' ? body.threadId : undefined;
         // A continued event for one thread leaves a stop on another thread in place.
         if (allThreads || threadId === undefined || this.stoppedThreadId === undefined || threadId === this.stoppedThreadId) {

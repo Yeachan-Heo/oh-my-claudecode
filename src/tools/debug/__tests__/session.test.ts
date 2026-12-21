@@ -87,6 +87,17 @@ describe('debug session', () => {
     expect(session.stoppedThreadId).toBeUndefined();
   });
 
+  it('treats an omitted allThreadsContinued as all threads', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
+    session.handleEvent({ event: 'continued', body: { threadId: 8 } });
+
+    expect(session.state).toBe('running');
+    expect(session.stoppedThreadId).toBeUndefined();
+  });
+
   it('clears the stop when all threads continued', async () => {
     const session = await DebugSession.open(spec);
     setActiveSession(session);
