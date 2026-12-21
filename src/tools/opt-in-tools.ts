@@ -12,6 +12,7 @@ import { createRenderMermaidTool } from './mermaid-tools.js';
 import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { binaryTools } from './binary/tools.js';
+import { researchLedgerTool } from './research-ledger-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 
@@ -28,7 +29,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph answers questions about the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes by id.',
@@ -47,6 +48,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
     ...(isToolGroupEnabled(TOOL_CATEGORIES.MEMORY_DIRECTIVES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? [{ ...(projectMemoryRemoveDirectiveTool as unknown as ToolDef), category: TOOL_CATEGORIES.MEMORY_DIRECTIVES }]
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([researchLedgerTool as unknown as ToolDef], TOOL_CATEGORIES.RESEARCH)
       : []),
     ...(groupOn(TOOL_CATEGORIES.MERMAID, env)
       ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
