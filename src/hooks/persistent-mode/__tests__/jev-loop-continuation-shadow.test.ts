@@ -304,6 +304,21 @@ describe('applyLoopContinuationShadow active mode reads Noul as a probability', 
     expect(result).toEqual(TWIN);
   });
 
+  it('says that the mode stays active and names /cancel, because only this Stop is released', async () => {
+    const result = await activeResult(0.9);
+    expect(result.message).toContain(`${TWIN.mode} mode stays active`);
+    expect(result.message).toContain('/oh-my-claudecode:cancel');
+    expect(result.message).not.toContain('exiting loop');
+  });
+
+  it('keeps the message of a twin that already released the stop', async () => {
+    process.env.TYPESAFE_API_KEY = 'test-key-123';
+    process.env.OMC_JEV = 'loop-continuation:active';
+    const released: PersistentModeResult = { shouldBlock: false, message: '[RALPLAN CIRCUIT BREAKER] Stop released.', mode: 'ralplan' };
+    const result = await applyLoopContinuationShadow({ result: released, sessionId: 'sess-1', fetchFn: noulFetch(0.9) });
+    expect(result).toEqual(released);
+  });
+
   it('keeps the twin decision in shadow mode whatever the answer is', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key-123';
     process.env.OMC_JEV = 'loop-continuation';
