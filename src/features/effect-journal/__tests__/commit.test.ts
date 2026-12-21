@@ -550,6 +550,17 @@ describe('effect_commit', () => {
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
   });
 
+  it('records outcome_unknown when the provider emits truncated UTF-8 at EOF', async () => {
+    const c = freshCase();
+    setMode(c, 'truncated_utf8');
+    const input = { effect_kind: 'release', effect_id: 'e40', args: { tag: 'v1' } };
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e40')?.state).toBe('outcome_unknown');
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
+  });
+
   it('replays a terminal decision settled during an unconfirmed reread', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e18', args: { tag: 'v1' } };

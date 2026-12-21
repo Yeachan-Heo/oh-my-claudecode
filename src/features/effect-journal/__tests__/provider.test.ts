@@ -162,6 +162,15 @@ describe('readProviderDecision', () => {
     });
   });
 
+  it('refuses truncated UTF-8 at EOF', async () => {
+    const code = `process.stdout.write(Buffer.concat([Buffer.from('{"receipt_id":"r1"}'), Buffer.from([0xe2])]))`;
+    const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
+    await expect(callProvider(command, { op: 'accept' }, 5_000)).resolves.toEqual({
+      ok: false,
+      failure: 'invalid_output',
+    });
+  });
+
   it.each([
     ['an unknown decision', { decision: 'unknown', receipt_id: 'r1', projection: {} }],
     ['a missing receipt', { decision: 'accepted', projection: {} }],

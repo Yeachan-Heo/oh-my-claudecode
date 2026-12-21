@@ -11,7 +11,7 @@
 // (accept and query answer a receipt whose projection contains 1e400), gated_describe (describe answers once the
 // describe-gate file exists), describe_mixed_shape (describe lists the strict guarantee with a non-string element),
 // describe_string_readback (describe declares readback as the string 'false'), invalid_utf8 (accept and query write
-// invalid UTF-8 inside the receipt_id string).
+// invalid UTF-8 inside the receipt_id string), truncated_utf8 (accept and query write an unfinished UTF-8 byte at EOF).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -51,6 +51,15 @@ function writeInvalidUtf8Response() {
       Buffer.from('{"decision":"accepted","receipt_id":"bad'),
       Buffer.from([0xff]),
       Buffer.from('id","projection":{}}\n'),
+    ]),
+  );
+}
+
+function writeTruncatedUtf8Response(effectId) {
+  process.stdout.write(
+    Buffer.concat([
+      Buffer.from(`{"decision":"accepted","receipt_id":"r-${effectId}","projection":{}}`),
+      Buffer.from([0xe2]),
     ]),
   );
 }
@@ -96,6 +105,8 @@ if (request.op === 'describe') {
     process.stdout.write(`${nonFiniteProjectionResponse(request.effect_id)}\n`);
   } else if (mode === 'invalid_utf8') {
     writeInvalidUtf8Response();
+  } else if (mode === 'truncated_utf8') {
+    writeTruncatedUtf8Response(request.effect_id);
   } else if (mode === 'hang') {
     // Never answers: the caller's timeout ends the call.
     setTimeout(() => undefined, 5_000);
@@ -122,6 +133,8 @@ if (request.op === 'describe') {
     process.stdout.write(`${nonFiniteProjectionResponse(request.effect_id)}\n`);
   } else if (mode === 'invalid_utf8') {
     writeInvalidUtf8Response();
+  } else if (mode === 'truncated_utf8') {
+    writeTruncatedUtf8Response(request.effect_id);
   } else if (mode === 'slow_query') setTimeout(() => respond({ decision: 'unknown' }), 400);
   else if (existsSync(storedPath)) respond(stored());
   else respond({ decision: 'unknown' });
