@@ -1,15 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn, spawnSync } from "child_process";
 import { EventEmitter } from "events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "fs";
+import { buildSync } from "esbuild";
 import { tmpdir } from "os";
 import { join } from "path";
+import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 import { getProcessStartIdentitySync } from "../../platform/process-utils.js";
-import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking } from "../tts.js";
+import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking } from "../index.js";
 
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>();
   return { ...actual, spawn: vi.fn(actual.spawn), spawnSync: vi.fn(actual.spawnSync) };
+});
+
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs")>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync), writeFileSync: vi.fn(actual.writeFileSync) };
 });
 
 vi.mock("../../platform/process-utils.js", async (importOriginal) => {
@@ -64,12 +72,21 @@ describe("speak", () => {
   });
 
   afterEach(() => {
-    process.env.PATH = savedPath;
-    if (savedHome === undefined) delete process.env.OMC_HOME;
-    else process.env.OMC_HOME = savedHome;
-    if (savedToken === undefined) delete process.env.OMC_TELEGRAM_BOT_TOKEN;
-    else process.env.OMC_TELEGRAM_BOT_TOKEN = savedToken;
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      // A test may leave a detached speaker running; end it before removing its state directory.
+      try {
+        stopSpeaking();
+      } catch {
+        // Best-effort cleanup; the temporary directory is removed below either way.
+      }
+    } finally {
+      process.env.PATH = savedPath;
+      if (savedHome === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = savedHome;
+      if (savedToken === undefined) delete process.env.OMC_TELEGRAM_BOT_TOKEN;
+      else process.env.OMC_TELEGRAM_BOT_TOKEN = savedToken;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("passes the text to the engine and keeps OMC secrets out of its environment", async () => {
@@ -234,6 +251,339 @@ describe("speak", () => {
     expect(stopSpeaking()).toBe(false);
     expect(existsSync(join(stateDir, "voice-speaker.pid"))).toBe(false);
   });
+
+  it("waits for another OMC process's speaker operation before it starts an engine", async () => {
+    const out = join(dir, "serialized.txt");
+    fakeEngine(dir, "serialized-tts", `cat "$1" > "${out}"`);
+    const bundle = join(dir, "tts.mjs");
+    buildSync({
+      entryPoints: [fileURLToPath(new URL("../tts.ts", import.meta.url))],
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      outfile: bundle,
+      logLevel: "silent",
+    });
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const lock = join(stateDir, "voice-speaker.lock");
+    // A valid JSON owner keeps this process as the live holder; the wait is longer than the ownerless threshold so the
+    // live-owner path, not the ownerless aging path, is what keeps the child waiting.
+    writeFileSync(
+      lock,
+      JSON.stringify({ pid: process.pid, processStart: getProcessStartIdentitySync(process.pid), nonce: randomUUID() }),
+    );
+
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const m = await import(${JSON.stringify(bundle)}); console.log("ready"); m.speak("locked", { env: process.env });`,
+      ],
+      {
+        cwd: dir,
+        env: { ...process.env, OMC_HOME: join(dir, "omc-home"), OMC_VOICE_TTS_CMD: "serialized-tts {text_path}" },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const ready = new Promise<void>((resolve) => {
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (chunk.toString().includes("ready")) resolve();
+      });
+    });
+    const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
+    try {
+      await ready;
+      await new Promise((resolve) => setTimeout(resolve, 2200));
+      // The child holds no lock yet, so it has not started its engine while this process holds the lock.
+      expect(existsSync(out)).toBe(false);
+    } finally {
+      rmSync(lock, { force: true });
+    }
+    expect(await exited).toBe(0);
+    await waitFor(() => written(out));
+    expect(readFileSync(out, "utf8")).toBe("locked");
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it("takes over a lock whose pid was reused by an unrelated process", async () => {
+    const out = join(dir, "reused-pid.txt");
+    fakeEngine(dir, "reused-pid-tts", `cat "$1" > "${out}"`);
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    // The pid is alive (this process), but its start identity is from another process generation.
+    const lock = join(stateDir, "voice-speaker.lock");
+    writeFileSync(
+      lock,
+      JSON.stringify({ pid: process.pid, processStart: "previous-generation", nonce: randomUUID() }),
+    );
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+
+    speak("after the reused pid", { env: { ...process.env, OMC_VOICE_TTS_CMD: "reused-pid-tts {text_path}" } });
+
+    await waitFor(() => written(out));
+    expect(readFileSync(out, "utf8")).toBe("after the reused pid");
+    expect(existsSync(join(stateDir, "voice-speaker.lock"))).toBe(false);
+  });
+
+  it("keeps tracking when the speaker record cannot be read", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${process.pid}\nrecorded-identity\n/x\n`);
+    vi.mocked(readFileSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    });
+
+    expect(stopSpeaking()).toBe(false);
+    expect(existsSync(record)).toBe(true);
+  });
+
+  it("escalates to SIGKILL when the engine ignores SIGTERM", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${process.pid}\nrecorded-identity\n${text}\n`);
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce("recorded-identity");
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      expect(stopSpeaking()).toBe(true);
+      expect(kill).toHaveBeenCalledWith(-process.pid, "SIGTERM");
+      expect(kill).toHaveBeenCalledWith(-process.pid, "SIGKILL");
+    } finally {
+      kill.mockRestore();
+    }
+    expect(existsSync(record)).toBe(false);
+    expect(existsSync(text)).toBe(false);
+  });
+
+  it("keeps tracking when a dead runner's group cannot be verified", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const dead = spawnSync(process.execPath, ["-e", ""]);
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${dead.pid}\nrecorded-identity\n${text}\n`);
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce(null);
+    const signals: Array<[number, string | number | undefined]> = [];
+    const kill = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+      if (target === dead.pid) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      // The group id is still in use, but it cannot be proven to be the recorded runner's group.
+      signals.push([target, signal]);
+      return true;
+    });
+    try {
+      expect(stopSpeaking()).toBe(false);
+    } finally {
+      kill.mockRestore();
+    }
+    // Only the liveness probe ran; the ambiguous group was not signalled.
+    expect(signals.every(([, signal]) => signal === 0)).toBe(true);
+    expect(existsSync(record)).toBe(true);
+    expect(existsSync(text)).toBe(true);
+  });
+
+  it("force-stops the runner when the identity record cannot be published", async () => {
+    const actualFs = await vi.importActual<typeof import("fs")>("fs");
+    const stateDir = join(dir, "omc-home", "state");
+    fakeEngine(dir, "rollback-tts", "exec sleep 30");
+    const record = join(stateDir, "voice-speaker.pid");
+    vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
+      // The final record has pid, identity and text lines; the pending one has only three parts.
+      if (typeof data === "string" && data.split("\n").length === 4) throw new Error("disk full");
+      return actualFs.writeFileSync(path, data, options);
+    });
+    try {
+      expect(() => speak("rollback", { env: { ...process.env, OMC_VOICE_TTS_CMD: "rollback-tts {text_path}" } })).toThrow(
+        "disk full",
+      );
+    } finally {
+      vi.mocked(writeFileSync).mockImplementation(actualFs.writeFileSync);
+    }
+
+    await waitFor(() => !existsSync(record) && !existsSync(join(stateDir, "voice-speaker.lock")));
+  });
+
+  it("removes the spoken text and speaker record when the engine cannot start", async () => {
+    const stateDir = join(dir, "omc-home", "state");
+    speak("missing engine", { env: { ...process.env, OMC_VOICE_TTS_CMD: `missing-tts-${randomUUID()} {text_path}` } });
+
+    await waitFor(
+      () =>
+        !existsSync(join(stateDir, "voice-speaker.pid")) &&
+        readdirSync(stateDir).every((name) => !name.startsWith("voice-speech-")),
+    );
+  });
+
+  it("keeps the speaker record when the start identity cannot be verified", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${process.pid}\nrecorded-identity\n${text}\n`);
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce(null);
+    expect(stopSpeaking()).toBe(false);
+    expect(existsSync(record)).toBe(true);
+    expect(existsSync(text)).toBe(true);
+
+    // A later stop with a verified identity still ends the speaker that the first attempt could not verify.
+    let signalled = false;
+    const kill = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+      if (target < 0) {
+        if (signal === 0) {
+          if (signalled) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+          return true;
+        }
+        signalled = true;
+        return true;
+      }
+      return true;
+    });
+    try {
+      vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce("recorded-identity");
+      expect(stopSpeaking()).toBe(true);
+    } finally {
+      kill.mockRestore();
+    }
+    expect(existsSync(record)).toBe(false);
+    expect(existsSync(text)).toBe(false);
+  });
+
+  it("does not start a second engine while the running speaker cannot be verified", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${process.pid}\nrecorded-identity\n${text}\n`);
+    const out = join(dir, "second.txt");
+    fakeEngine(dir, "second-tts", `cat "$1" > "${out}"`);
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce(null);
+    expect(() => speak("second", { env: { ...process.env, OMC_VOICE_TTS_CMD: "second-tts {text_path}" } })).toThrow(
+      "could not verify the running speaker",
+    );
+    expect(existsSync(out)).toBe(false);
+    expect(existsSync(record)).toBe(true);
+    expect(existsSync(text)).toBe(true);
+  });
+
+  it("takes over a lock whose owner process is gone", async () => {
+    const out = join(dir, "dead-owner.txt");
+    fakeEngine(dir, "dead-owner-tts", `cat "$1" > "${out}"`);
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const dead = spawnSync(process.execPath, ["-e", ""]);
+    writeFileSync(join(stateDir, "voice-speaker.lock"), JSON.stringify({ pid: dead.pid, nonce: randomUUID() }));
+
+    speak("after the dead owner", { env: { ...process.env, OMC_VOICE_TTS_CMD: "dead-owner-tts {text_path}" } });
+
+    expect(existsSync(join(stateDir, "voice-speaker.lock"))).toBe(false);
+    await waitFor(() => written(out));
+    expect(readFileSync(out, "utf8")).toBe("after the dead owner");
+  });
+
+  it("recovers an ownerless lock left by a write that never finished", async () => {
+    const out = join(dir, "ownerless.txt");
+    fakeEngine(dir, "ownerless-tts", `cat "$1" > "${out}"`);
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const lock = join(stateDir, "voice-speaker.lock");
+    writeFileSync(lock, "");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+
+    speak("after the ownerless lock", { env: { ...process.env, OMC_VOICE_TTS_CMD: "ownerless-tts {text_path}" } });
+
+    expect(existsSync(lock)).toBe(false);
+    await waitFor(() => written(out));
+    expect(readFileSync(out, "utf8")).toBe("after the ownerless lock");
+  });
+
+  it("keeps tracking when a live speaker cannot be signalled", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${process.pid}\nrecorded-identity\n${text}\n`);
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce("recorded-identity");
+    const kill = vi.spyOn(process, "kill").mockImplementation((target) => {
+      if (target < 0) throw Object.assign(new Error("signal denied"), { code: "EPERM" });
+      return true;
+    });
+    try {
+      expect(stopSpeaking()).toBe(false);
+    } finally {
+      kill.mockRestore();
+    }
+    expect(existsSync(record)).toBe(true);
+    expect(existsSync(text)).toBe(true);
+  });
+
+  it("keeps a pending record when the startup identity lookup fails", async () => {
+    const stateDir = join(dir, "omc-home", "state");
+    const enginePid = join(dir, "pending-engine.pid");
+    fakeEngine(dir, "pending-tts", `echo $$ > "${enginePid}"; exec sleep 30`);
+    const record = join(stateDir, "voice-speaker.pid");
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce(null);
+    const pid = speak("pending identity", { env: { ...process.env, OMC_VOICE_TTS_CMD: "pending-tts {text_path}" } });
+    expect(pid).toBeTypeOf("number");
+    const lines = readFileSync(record, "utf8").split("\n");
+    expect(lines[0]).toBe(String(pid));
+    expect(lines[1]).toBe("pending");
+
+    // The live pid cannot be verified, so a stop blocks and keeps the record for a later attempt.
+    expect(stopSpeaking()).toBe(false);
+    expect(existsSync(record)).toBe(true);
+
+    // Once the runner is gone the pending record is discarded.
+    try {
+      process.kill(-(pid as number), "SIGKILL");
+    } catch {
+      // already gone
+    }
+    await waitFor(() => !isAlive(pid as number));
+    expect(stopSpeaking()).toBe(false);
+    expect(existsSync(record)).toBe(false);
+  });
+
+  it("discards the record of a speaker whose pid is gone", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const dead = spawnSync(process.execPath, ["-e", ""]);
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${dead.pid}\nrecorded-identity\n${text}\n`);
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce(null);
+
+    expect(stopSpeaking()).toBe(false);
+    expect(existsSync(record)).toBe(false);
+    expect(existsSync(text)).toBe(false);
+  });
+
+  it("treats a speaker record removed by the runner as absent", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "voice-speaker.pid"), `4242\nrecorded-identity\n/x\n`);
+    vi.mocked(readFileSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("the runner removed the record"), { code: "ENOENT" });
+    });
+
+    expect(stopSpeaking()).toBe(false);
+  });
 });
 
 describe("splitArgv, engineEnv and describeEngine", () => {
@@ -247,13 +597,25 @@ describe("splitArgv, engineEnv and describeEngine", () => {
       engineEnv({
         PATH: "/bin",
         HOME: "/home/u",
+        LANG: "en_US.UTF-8",
         FOO_API_KEY: "x",
         DB_SECRET: "y",
         DB_PASSWORD: "z",
         GITHUB_TOKEN: "t",
+        AWS_SECRET_ACCESS_KEY: "access",
+        AWS_ACCESS_KEY_ID: "id",
+        MY_PRIVATE_KEY: "pem",
         OMC_TELEGRAM_BOT_TOKEN: "o",
       }),
-    ).toEqual({ PATH: "/bin", HOME: "/home/u" });
+    ).toEqual({ PATH: "/bin", HOME: "/home/u", LANG: "en_US.UTF-8" });
+  });
+
+  it("keeps ordinary names that only contain a credential word", () => {
+    expect(engineEnv({ MONKEY: "m", KEYBOARD_LAYOUT: "us", TOKENIZER_MODEL: "t" })).toEqual({
+      MONKEY: "m",
+      KEYBOARD_LAYOUT: "us",
+      TOKENIZER_MODEL: "t",
+    });
   });
 
   it("names the default engine per platform, and says none without one", () => {

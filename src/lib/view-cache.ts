@@ -1,5 +1,5 @@
 /**
- * Memory of the view results of github_view and gitlab_view: one JSON file per view, in the plugin data directory
+ * Memory of the view results of gitlab_view: one JSON file per view, in the plugin data directory
  * (outside a plugin, in the OMC state directory). The file name is a hash of the credential fingerprint of the caller,
  * the provider, the target, the kind, the number and the comments flag, so neither a token nor a config file is ever
  * written. Ported from the view cache of gajae-code (packages/coding-agent/src/tools/github-cache.ts, MIT): the TTL
@@ -13,14 +13,14 @@ import { join } from 'path';
 import { atomicWriteJsonSync } from './atomic-write.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 
-export type ViewProvider = 'github' | 'gitlab';
+export type ViewProvider = 'gitlab';
 export type ViewStatus = 'fresh' | 'stale' | 'miss' | 'disabled';
 
 export interface ViewRequest {
   /** The fingerprint of the caller's credentials (credentialFingerprint); undefined when there are none, and then nothing is stored. */
   authKey: string | undefined;
   provider: ViewProvider;
-  /** What the view is of: a repository for GitHub, a host and a project for GitLab. */
+  /** What the view is of: a host and a project. */
   target: string;
   /** The kind of view, for example issue, pr or mr. */
   kind: string;
@@ -124,7 +124,7 @@ function removeStoredView(dir: string, file: string): void {
 export interface DropRequest {
   authKey: string | undefined;
   provider: ViewProvider;
-  /** The repository or host and project that the views are of. */
+  /** The host and project that the views are of. */
   target: string;
   number: number;
   /** The kinds of view to drop, for example mr, mr_diff and issue. */

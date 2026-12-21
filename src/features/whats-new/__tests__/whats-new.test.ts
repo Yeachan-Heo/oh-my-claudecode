@@ -1,14 +1,21 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { whatsNewList, whatsNewRecord } from '../../../cli/commands/whats-new.js';
+import { lockPathFor, acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock.js';
 import { getRuntimePackageVersion } from '../../../lib/version.js';
-import { ledgerPath, readLedger, writeLedger } from '../ledger.js';
-import { WHATS_NEW_MANIFEST, type WhatsNewEntry } from '../manifest.js';
-import { whatsNewNotice } from '../notice.js';
-import { buildWhatsNewReport } from '../report.js';
+import {
+  WHATS_NEW_MANIFEST,
+  buildWhatsNewReport,
+  ledgerPath,
+  readLedger,
+  whatsNewNotice,
+  writeLedger,
+  type WhatsNewEntry,
+} from '../index.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 const NOTICE_MODULE = join(REPO_ROOT, 'dist', 'notifications', 'index.js');
@@ -129,6 +136,27 @@ describe('whats-new consent', () => {
     expect(() => readLedger(ledgerPath())).toThrow();
   });
 
+  it('refuses a ledger whose shape does not match the schema', () => {
+    mkdirSync(dirname(ledgerPath()), { recursive: true });
+    writeFileSync(ledgerPath(), JSON.stringify({ seenVersion: CURRENT, answered: { OMC_JEV: 'maybe' } }));
+    expect(() => readLedger(ledgerPath())).toThrow('unexpected shape');
+  });
+
+  it('accepts event-level telegram credentials as meeting the reply requirement', async () => {
+    writeFileSync(
+      join(config, '.omc-config.json'),
+      JSON.stringify({
+        notifications: {
+          enabled: true,
+          events: { 'session-end': { telegram: { enabled: true, botToken: '123:abc', chatId: '42' } } },
+        },
+      }),
+    );
+    vi.resetModules();
+    const fresh = await import('../index.js');
+    expect(fresh.defaultRequirementMet('telegram-token')).toBe(true);
+  });
+
   it('offers the switches without a requirement and blocks the one whose requirement is missing', () => {
     const report = buildWhatsNewReport({
       manifest: TEST_MANIFEST,
@@ -140,6 +168,56 @@ describe('whats-new consent', () => {
     expect(report.offer.every((entry) => entry.new)).toBe(true);
     expect(report.blocked).toEqual([expect.objectContaining({ id: 'OMC_TEST_C', requires: 'telegram-token' })]);
   });
+
+  it('record waits for the ledger lock so a concurrent answer cannot be lost', async () => {
+    const script = join(home, 'record-child.mts');
+    const commandUrl = pathToFileURL(join(REPO_ROOT, 'src', 'cli', 'commands', 'whats-new.ts')).href;
+    writeFileSync(
+      script,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `const { whatsNewRecord } = await import(${JSON.stringify(commandUrl)});`,
+        'const [id, ready, done] = process.argv.slice(2);',
+        "writeFileSync(ready, 'ready');",
+        "const result = whatsNewRecord({ id, decision: 'off', manifest: [{ id, env: id, value: '1', since: '5.13.0', summary: 'Test', decision: 'required' }] });",
+        'writeFileSync(done, JSON.stringify(result));',
+      ].join('\n'),
+    );
+    const ready = join(home, 'ready');
+    const done = join(home, 'done');
+    const handle = acquireFileLockSync(lockPathFor(ledgerPath()));
+    expect(handle).not.toBeNull();
+    const child = spawn(process.execPath, ['--import', 'tsx', script, 'OMC_CHILD', ready, done], {
+      cwd: REPO_ROOT,
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: config,
+        OMC_HOME: process.env.OMC_HOME ?? '',
+      },
+      stdio: 'ignore',
+    });
+    try {
+      const deadline = Date.now() + 15_000;
+      while (!existsSync(ready) && Date.now() < deadline) await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+      expect(existsSync(ready)).toBe(true);
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 300));
+      expect(existsSync(done)).toBe(false);
+    } finally {
+      releaseFileLockSync(handle!);
+    }
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(done) && Date.now() < deadline) await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+    expect(existsSync(done)).toBe(true);
+    const exitCode = await new Promise<number | null>((resolveExit) => {
+      if (child.exitCode !== null) resolveExit(child.exitCode);
+      else child.once('exit', resolveExit);
+    });
+    expect(exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(done, 'utf8')).exitCode).toBe(0);
+    expect(readLedger(ledgerPath()).answered).toEqual({ OMC_CHILD: 'off' });
+  }, 30000);
 
   it('omc whats-new --json: offer has 2 entries and blocked has 1 without the token', () => {
     const result = whatsNewList({ json: true, manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
@@ -177,6 +255,34 @@ describe('whats-new consent', () => {
     expect(existsSync(`${settings}.bak`)).toBe(false);
   });
 
+  it('record on refuses settings.json with a non-object root before writing', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '[]\n');
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain('unexpected shape');
+    expect(readFileSync(settings, 'utf8')).toBe('[]\n');
+    expect(existsSync(`${settings}.bak`)).toBe(false);
+    expect(readLedger(ledgerPath()).answered).toEqual({});
+  });
+
+  it('record on writes through a symlinked settings.json and keeps the link', { skip: process.platform === 'win32' }, () => {
+    const dotfiles = join(home, 'dotfiles');
+    mkdirSync(dotfiles, { recursive: true });
+    const target = join(dotfiles, 'settings.json');
+    const before = '{\n  "theme": "dark"\n}\n';
+    writeFileSync(target, before);
+    const settings = join(config, 'settings.json');
+    symlinkSync(target, settings);
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(0);
+    expect(lstatSync(settings).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(target, 'utf8')).env).toEqual({ OMC_JEV: 'compaction' });
+    expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
+  });
+
   it('record on reads the ledger before it changes settings.json, so a corrupt ledger leaves the settings alone', () => {
     const settings = join(config, 'settings.json');
     writeFileSync(settings, '{}\n');
@@ -187,6 +293,18 @@ describe('whats-new consent', () => {
     expect(result.exitCode).toBe(1);
     expect(readFileSync(settings, 'utf8')).toBe('{}\n');
     expect(existsSync(`${settings}.bak`)).toBe(false);
+  });
+
+  it('record on accepts OMC_JEV already listing compaction and keeps the other points', () => {
+    const settings = join(config, 'settings.json');
+    const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,compaction"\n  }\n}\n';
+    writeFileSync(settings, before);
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(0);
+    expect(readFileSync(settings, 'utf8')).toBe(before);
+    expect(existsSync(`${settings}.bak`)).toBe(false);
+    expect(readLedger(ledgerPath()).answered).toEqual({ OMC_JEV: 'on' });
   });
 
   it('record on names the --force hazard when the existing value is a list of points', () => {
@@ -394,21 +512,118 @@ describe('whats-new consent', () => {
     expect(additionalContextOf(result.stdout)).not.toContain('wait for a decision');
   }, 120000);
 
-  it('importing the notifications module reads no ledger while the notice is off', async () => {
-    const actual = await vi.importActual<typeof import('../ledger.js')>('../ledger.js');
-    const readLedgerSpy = vi.fn(actual.readLedger);
+  it('standalone session-start template shows the whats-new notice when opted in', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-whats-new-standalone-'));
+    try {
+      mkdirSync(join(root, 'hooks', 'lib'), { recursive: true });
+      cpSync(join(REPO_ROOT, 'scripts', 'lib'), join(root, 'hooks', 'lib'), { recursive: true });
+      copyFileSync(join(REPO_ROOT, 'templates', 'hooks', 'session-start.mjs'), join(root, 'hooks', 'session-start.mjs'));
+      const project = join(home, 'standalone-project');
+      mkdirSync(join(project, '.git'), { recursive: true });
+      const run = (env: NodeJS.ProcessEnv) =>
+        spawnSync(process.execPath, [join(root, 'hooks', 'session-start.mjs')], {
+          cwd: project,
+          input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'standalone-notice', cwd: project }),
+          encoding: 'utf8',
+          timeout: 60_000,
+          env: {
+            ...process.env,
+            PATH: process.env.PATH ?? '',
+            HOME: home,
+            USERPROFILE: home,
+            CLAUDE_CONFIG_DIR: config,
+            CLAUDE_PLUGIN_ROOT: '',
+            OMC_HOME: join(home, 'omc'),
+            OMC_STATE_DIR: '',
+            OMC_NOTIFY: '0',
+            OMC_WHATS_NEW_NOTICE: '1',
+            ...env,
+          },
+        });
+      const shown = run({});
+      expect(shown.status, shown.stderr).toBe(0);
+      expect(additionalContextOf(shown.stdout)).toContain('1 new switch waits for a decision');
+      const off = run({ OMC_WHATS_NEW_NOTICE: '0' });
+      expect(additionalContextOf(off.stdout)).not.toContain('wait for a decision');
+      writeLedger(join(home, 'omc', 'state', 'features-ledger.json'), {
+        seenVersion: CURRENT,
+        answered: { OMC_JEV: 'off' },
+      });
+      const answered = run({});
+      expect(additionalContextOf(answered.stdout)).not.toContain('wait for a decision');
+      mkdirSync(config, { recursive: true });
+      writeFileSync(
+        join(config, '.omc-config.json'),
+        JSON.stringify({
+          notificationProfiles: {
+            work: {
+              enabled: true,
+              events: { 'session-end': { telegram: { enabled: true, botToken: '123:abc', chatId: '42' } } },
+            },
+          },
+        }),
+      );
+      const profiled = run({ OMC_NOTIFY_PROFILE: 'work' });
+      expect(additionalContextOf(profiled.stdout)).toContain('1 new switch waits for a decision');
+      writeFileSync(
+        join(config, '.omc-config.json'),
+        JSON.stringify({ notifications: null, stopHookCallbacks: { telegram: { enabled: true, botToken: '123:abc', chatId: '42' } } }),
+      );
+      const legacy = run({});
+      expect(additionalContextOf(legacy.stdout)).toContain('1 new switch waits for a decision');
+      writeFileSync(
+        join(config, '.omc-config.json'),
+        JSON.stringify({ notifications: { enabled: true, telegram: { enabled: false, botToken: '123:abc' }, events: {} } }),
+      );
+      const disabledTop = run({});
+      expect(additionalContextOf(disabledTop.stdout)).not.toContain('wait for a decision');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120000);
+
+  it('notifications module imports without node_modules while the notice is off', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-whats-new-nomodules-'));
+    try {
+      writeFileSync(join(root, 'package.json'), '{"type":"module"}\n');
+      cpSync(join(scriptRoot, 'dist'), join(root, 'dist'), { recursive: true });
+      cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
+      expect(existsSync(join(root, 'node_modules'))).toBe(false);
+      const moduleUrl = pathToFileURL(join(root, 'dist', 'notifications', 'index.js')).href;
+      const env: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH ?? '',
+        HOME: root,
+        USERPROFILE: root,
+        CLAUDE_CONFIG_DIR: join(root, '.claude'),
+        OMC_HOME: join(root, 'omc'),
+      };
+      delete env.NODE_PATH;
+      const result = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import { whatsNewNotice } from ${JSON.stringify(moduleUrl)}; if ((await whatsNewNotice()) !== '') process.exit(3); process.env.OMC_WHATS_NEW_NOTICE = '1'; const notice = await whatsNewNotice(); if (notice !== '1 new switch waits for a decision: /oh-my-claudecode:whats-new') process.exit(4);` ,
+        ],
+        { cwd: root, env, encoding: 'utf8', timeout: 30_000 },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).not.toContain('ERR_MODULE_NOT_FOUND');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('notifications notice reads the ledger only when the switch is on', async () => {
+    mkdirSync(dirname(ledgerPath()), { recursive: true });
+    writeFileSync(ledgerPath(), '{not json');
     vi.resetModules();
-    vi.doMock('../ledger.js', () => ({ ...actual, readLedger: readLedgerSpy }));
     try {
       const { whatsNewNotice: barrelNotice } = await import('../../../notifications/index.js');
-      expect(readLedgerSpy).not.toHaveBeenCalled();
-
-      // Positive control: the same spy sees the read once the switch is on, so the zero count above is not a broken mock.
+      await expect(barrelNotice()).resolves.toBe('');
       process.env.OMC_WHATS_NEW_NOTICE = '1';
-      barrelNotice();
-      expect(readLedgerSpy).toHaveBeenCalledTimes(1);
+      await expect(barrelNotice()).rejects.toThrow();
     } finally {
-      vi.doUnmock('../ledger.js');
       vi.resetModules();
     }
   });
