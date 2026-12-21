@@ -37,6 +37,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'image': 'image',
   'patch': 'patch',
   'encoding': 'encoding',
+  'desktop': 'desktop',
   'acp': 'acp',
   'binary': 'binary',
   'artifact': 'artifact',

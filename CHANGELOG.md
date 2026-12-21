@@ -1,3 +1,58 @@
+# oh-my-claudecode v5.29.0: time envelope, local Jev ONNX server, manual skills, codegraph and archive readers
+
+## Release Notes
+
+Release with **5 new features** and **1 bug fix** across **6 merged PRs**.
+
+### New Features
+
+- **feat: add opt-in time envelope and local jev-onnx server** (#5688)
+- **feat(skills): add eight manual-only skills and the beads session hint** (#5773)
+- **feat(cli): add omc skill-curator command and learned-skill scan** (#5802)
+- **feat(tools): add the opt-in codegraph tool** (#5774)
+- **feat(tools): add the opt-in archive_read tool for zip archives** (#5819)
+
+### Bug Fixes
+
+- **fix(jev): mask and bound task, error and learner state; fix subagent claim and lock deadline** (#5718)
+
+### Stats
+
+**6 PRs merged** | **5 new features** | **1 bug fix**
+
+# oh-my-claudecode v5.28.0: root search guard, SSH and LSP clients, voice runner and SQLite worker
+
+## Release Notes
+
+Release with **10 new features**, **3 bug fixes** and **1 documentation update** across **14 merged PRs**.
+
+### New Features
+
+- **feat(skills): add manual bot-webhook-ui skill** (#5789)
+- **feat(hooks): add opt-in root search guard for Grep, Glob and Bash** (#5763)
+- **feat(lsp): add shared LSP daemon wire protocol, server and client connection** (#5765)
+- **feat(tools): add the opt-in github_view tool with a per-credential view cache** (#5771)
+- **feat(sandbox): add the local_worktree provider with snapshot, fork, destroy, release and list** (#5780)
+- **feat(cli): add omc ssh add, list and remove** (#5796)
+- **feat(voice): add text-to-speech engine runner** (#5811)
+- **feat(team): refuse recovery spawns of a changed worker binary with worker_binary_attestation_failed** (#5760)
+- **feat: add opt-in subagent questions, MCP payload filter, live mission board and desktop tools** (#5805)
+- **feat(tools): add the SQLite worker task with node:sqlite and better-sqlite3 engines** (#5809)
+
+### Bug Fixes
+
+- **fix(jev): make the failure-series signature specific for `Exit code N` errors** (#5739)
+- **jev-state-mask: mask the -p password of docker/podman/helm/oc login** (#5740)
+- **fix(cache-occupancy): bound the life of foreign occupancy records (DRAFT, question to the maintainer)** (#5738)
+
+### Documentation
+
+- **docs(jev): measured recommended value for OMC_JEV_COMPACT_MAX_PARALLEL** (#5352)
+
+### Stats
+
+**14 PRs merged** | **10 new features** | **3 bug fixes** | **1 documentation update**
+
 # oh-my-claudecode v5.27.0: account notices, gateway, add the SQL, attest worker CLI
 
 ## Release Notes

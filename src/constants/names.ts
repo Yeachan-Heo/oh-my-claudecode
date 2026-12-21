@@ -35,6 +35,7 @@ export const TOOL_CATEGORIES = {
   IMAGE: 'image',
   PATCH: 'patch',
   ENCODING: 'encoding',
+  DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',
   BINARY: 'binary',
