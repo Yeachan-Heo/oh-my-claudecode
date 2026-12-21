@@ -47,7 +47,8 @@ function hookEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   };
 }
 
-function runStart(extra: Record<string, string> = {}): Record<string, unknown> {
+// Runs the hook with exactly these OMC_* values, so a test can see the default (no fingerprint switch set).
+function runHook(extra: Record<string, string>): Record<string, unknown> {
   const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'session-start.mjs')], {
     cwd: project,
     input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: SESSION_ID, cwd: project, source: 'startup' }),
@@ -57,6 +58,11 @@ function runStart(extra: Record<string, string> = {}): Record<string, unknown> {
   });
   const line = result.stdout.trim().split('\n').pop() ?? '{}';
   return JSON.parse(line) as Record<string, unknown>;
+}
+
+// The fingerprint recording is opt-in; the runs of these tests turn it on unless a test passes its own value.
+function runStart(extra: Record<string, string> = {}): Record<string, unknown> {
+  return runHook({ OMC_START_FINGERPRINT: '1', ...extra });
 }
 
 function contextOf(out: Record<string, unknown>): string {
@@ -158,6 +164,11 @@ describe('start-context fingerprint: recording', () => {
     expect(sectionMarker('[PROJECT MEMORY]\nsecret body')).toBe('[PROJECT MEMORY]');
     expect(sectionMarker('<handoff-context>\nsecret body')).toBe('<handoff-context>');
     expect(sectionMarker('plain secret body')).toBe('(unlabelled)');
+  });
+
+  it('writes no file when OMC_START_FINGERPRINT is not set: the recording is off by default', () => {
+    runHook({});
+    expect(existsSync(startFingerprintPath(omcRoot))).toBe(false);
   });
 
   it('writes no line when OMC_START_FINGERPRINT=0 turns the recording off', () => {
