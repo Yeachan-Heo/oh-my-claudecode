@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type GraphClient } from '../client.js';
-import { handleTranscriptNotification, type TranscriptEvent } from '../transcript.js';
+import { handleTranscriptNotification, TRANSCRIPT_NOTICE, type TranscriptEvent } from '../transcript.js';
 
 // The ffmpeg and speech-to-text commands are shell fakes on PATH, so the test runs on POSIX only.
 const RESOURCE = "communications/onlineMeetings('MEET-2')/transcripts('TR-2')";
@@ -55,7 +55,7 @@ describe.skipIf(process.platform === 'win32')('transcript from a recording when 
     expect(graph.recordingContent).toHaveBeenCalledWith('MEET-2', 'REC-1');
     const [eventId, event] = emit.mock.calls[0];
     expect(eventId).toBe('stt-1');
-    expect(event.content).toBe('hello');
+    expect(event.content).toBe(`${TRANSCRIPT_NOTICE}\n\nhello`);
     expect(event.meta.meeting_id).toBe('MEET-2');
     expect(event.meta.transcript_path.endsWith('transcript.txt')).toBe(true);
     expect(readFileSync(event.meta.transcript_path, 'utf8')).toBe('hello\n');
