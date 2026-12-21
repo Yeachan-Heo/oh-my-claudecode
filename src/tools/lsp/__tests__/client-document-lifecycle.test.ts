@@ -832,6 +832,81 @@ describe('LspClient disk-backed document refresh', () => {
       rmSync(workspace, { recursive: true });
     }
   });
+
+  it('preserves fresh diagnostics published while a dependency refresh is blocked', async () => {
+    vi.useFakeTimers();
+    const workspace = tempWorkspace();
+    const importer = join(workspace, 'a.ts');
+    const dependency = join(workspace, 'b.ts');
+    const blocker = join(workspace, 'c.ts');
+    writeFileSync(importer, "import { value } from './b';\nconst probe: string = value;\n");
+    writeFileSync(dependency, "export const value = 'old';\n");
+    writeFileSync(blocker, 'export const other = 1;\n');
+    const writes: Array<Record<string, unknown>> = [];
+    const stdin = Object.assign(new EventEmitter(), {
+      write: vi.fn((message: string) => {
+        writes.push(JSON.parse(message.slice(message.indexOf('\r\n\r\n') + 4)) as Record<string, unknown>);
+        return true;
+      }),
+    });
+    const client = new LspClient(workspace, SERVER_CONFIG);
+    (client as unknown as { process: { stdin: typeof stdin } }).process = { stdin };
+    const state = client as unknown as {
+      diagnostics: Map<string, unknown[]>;
+      handleNotification: (notification: Record<string, unknown>) => void;
+    };
+    const importerUri = pathToFileURL(importer).href;
+    const dependencyUri = pathToFileURL(dependency).href;
+    const gate = deferred();
+
+    try {
+      for (const file of [importer, dependency, blocker]) {
+        const opening = client.openDocument(file);
+        await vi.advanceTimersByTimeAsync(100);
+        await opening;
+      }
+      state.diagnostics.set(importerUri, []);
+
+      let blockerStarted = false;
+      const holdingBlocker = client.withOpenDocument(blocker, async () => {
+        blockerStarted = true;
+        await gate.promise;
+      });
+      for (let i = 0; i < 10 && !blockerStarted; i++) await Promise.resolve();
+      expect(blockerStarted).toBe(true);
+
+      writeFileSync(dependency, "export const value = 'fresh';\n");
+      const refreshing = client.openDocument(importer);
+      for (let i = 0; i < 20 && !writes.some((message) =>
+        message.method === 'textDocument/didChange'
+        && (message.params as { textDocument?: { uri?: string } } | undefined)?.textDocument?.uri === dependencyUri
+      ); i++) {
+        await Promise.resolve();
+      }
+      expect(writes.some((message) => message.method === 'textDocument/didChange')).toBe(true);
+
+      const diagnostic = {
+        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+        severity: 1,
+        message: 'fresh importer error',
+      };
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri: importerUri, version: 1, diagnostics: [diagnostic] },
+      });
+      expect(client.getDiagnostics(importer)).toEqual([diagnostic]);
+
+      gate.resolve();
+      await holdingBlocker;
+      await refreshing;
+
+      expect(client.getDiagnostics(importer)).toEqual([diagnostic]);
+    } finally {
+      vi.useRealTimers();
+      rmSync(workspace, { recursive: true });
+    }
+  });
 });
 
 describe('LspClient concurrent pull diagnostics', () => {

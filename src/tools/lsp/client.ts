@@ -983,7 +983,11 @@ export class LspClient {
    * their server clients, so a document another session opened must not keep its stale snapshot when
    * the file has changed. Unchanged documents keep their existing version and diagnostics.
    */
-  private async refreshOpenDocument(filePath: string, key: string): Promise<boolean> {
+  private async refreshOpenDocument(
+    filePath: string,
+    key: string,
+    onBeforeNotification?: () => void
+  ): Promise<boolean> {
     const sentText = this.openTexts.get(key);
     const hostUri = this.openDocuments.get(key);
     if (sentText === undefined || hostUri === undefined) return false;
@@ -1003,6 +1007,7 @@ export class LspClient {
 
     // Diagnostics for the old content are stale until the server publishes for the new version. The text and version are
     // updated before the write is queued so a concurrent request snapshot and outbound write order agree with them.
+    onBeforeNotification?.();
     this.diagnostics.delete(uriKey(hostUri));
     this.openTexts.set(key, content);
     this.openVersions.set(key, version);
@@ -1064,8 +1069,21 @@ export class LspClient {
    */
   async refreshOpenDocuments(skipFilePath?: string): Promise<void> {
     const skipKey = skipFilePath === undefined ? undefined : documentKey(skipFilePath);
-    const openUris = [...this.openDocuments.values()];
-    let refreshedAny = false;
+    const staleDiagnostics = new Map<string, Diagnostic[]>();
+    for (const hostUri of this.openDocuments.values()) {
+      const key = uriKey(hostUri);
+      const cached = this.diagnostics.get(key);
+      if (cached !== undefined) staleDiagnostics.set(key, cached);
+    }
+    // A changed dependency can alter diagnostics for every open importer. Drop only the entries that were cached before
+    // notifications were sent, so fresh diagnostics published during a slow refresh are preserved.
+    const invalidateStaleDiagnostics = () => {
+      for (const [key, cached] of staleDiagnostics) {
+        if (this.diagnostics.get(key) === cached) {
+          this.diagnostics.delete(key);
+        }
+      }
+    };
     for (const key of [...this.openDocuments.keys()]) {
       if (key === skipKey) continue;
       await this.queueDocumentOperation(key, async () => {
@@ -1073,20 +1091,12 @@ export class LspClient {
         if (hostUri === undefined) return;
         const filePath = fileURLToPath(hostUri);
         if (!existsSync(filePath)) {
+          invalidateStaleDiagnostics();
           await this.closeTransientDocument(filePath);
-          refreshedAny = true;
           return;
         }
-        if (await this.refreshOpenDocument(filePath, key)) {
-          refreshedAny = true;
-        }
+        await this.refreshOpenDocument(filePath, key, invalidateStaleDiagnostics);
       });
-    }
-    if (refreshedAny) {
-      // A changed dependency can alter diagnostics for every open importer, not only the file that changed.
-      for (const hostUri of openUris) {
-        this.diagnostics.delete(uriKey(hostUri));
-      }
     }
   }
 
