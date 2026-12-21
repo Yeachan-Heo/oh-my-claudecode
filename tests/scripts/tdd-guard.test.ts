@@ -421,6 +421,26 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the explicit failed test summary records red').toBe(false);
   });
 
+  it('records green for a completed background Go test run', () => {
+    editTest();
+    FAIL_BASH('go test ./...', STRICT);
+    expect(preEditSource().denied, 'red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('go test ./...', 'bg-go-pass', STRICT);
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: '/tmp/bg-go-pass.output' },
+      tool_response: {
+        type: 'text',
+        file: {
+          filePath: '/tmp/bg-go-pass.output',
+          content: 'ok  \texample.com/pkg\t0.002s\n',
+        },
+      },
+    }, STRICT);
+    expect(preEditSource().denied, 'the Go ok summary records green').toBe(true);
+  });
+
   it('recognizes completed Rust test failures in background output', () => {
     editTest();
     START_BACKGROUND_BASH('cargo test', 'bg-rust-fail', STRICT);

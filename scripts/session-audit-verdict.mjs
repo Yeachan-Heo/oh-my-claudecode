@@ -70,14 +70,16 @@ function parseArgs(argv) {
 }
 
 // SubagentStop payload: the critic of the audit (agent_type ends with `critic`) whose last message carries the pending token.
-// subagent-tracker.mjs calls it on every stop; it never throws.
+// subagent-tracker.mjs calls it on every stop; it never throws. Returns true when the message was a token-validated audit
+// answer (so the stop verdict gate can accept the audit vocabulary).
 export async function verdictHook(payload) {
-  if (!payload || typeof payload !== 'object') return;
-  if (!/(^|:)critic$/.test(String(payload.agent_type ?? ''))) return;
-  if (typeof payload.session_id !== 'string' || typeof payload.last_assistant_message !== 'string') return;
+  if (!payload || typeof payload !== 'object') return false;
+  if (!/(^|:)critic$/.test(String(payload.agent_type ?? ''))) return false;
+  if (typeof payload.session_id !== 'string' || typeof payload.last_assistant_message !== 'string') return false;
   try {
-    await judgeAnswer({ sessionId: payload.session_id, cwd: payload.cwd || process.cwd(), answer: payload.last_assistant_message });
-  } catch { /* an invalid or missing bundle writes nothing */ }
+    const result = await judgeAnswer({ sessionId: payload.session_id, cwd: payload.cwd || process.cwd(), answer: payload.last_assistant_message });
+    return result?.status === 'ok';
+  } catch { /* an invalid or missing bundle writes nothing */ return false; }
 }
 
 async function main(argv) {
