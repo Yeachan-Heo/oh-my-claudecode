@@ -82,7 +82,9 @@ import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
 import { sandboxCommand } from './sandbox.js';
 import { lookoutCommand } from './lookout.js';
+import { mcpFilterCommand } from './mcp-filter.js';
 import { intakeCommand } from './commands/intake.js';
+import { rtkCheckCommand } from './commands/rtk-check.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
@@ -174,6 +176,7 @@ program
   .name('omc')
   .description('Multi-agent orchestration system for Claude Agent SDK')
   .version(version)
+  .enablePositionalOptions()
   .allowUnknownOption()
   .action(defaultAction);
 
@@ -1584,39 +1587,51 @@ program
   .description('Render the opt-in mission board snapshot for the current workspace')
   .option('--json', 'Print raw mission-board JSON')
   .option('-s, --session <id>', 'Restrict the snapshot to a single session id')
+  .option('--serve', 'Serve the live mission board over HTTP (needs OMC_MISSION_BOARD_SERVE=1)')
+  .option('--port <port>', 'Port for --serve; 0 picks a free port', integerOption(0, 65535), 0)
+  .option('--host <host>', 'Address for --serve; a non-loopback address needs --token', '127.0.0.1')
+  .option('--token <token>', 'Token every --serve request must present (Bearer header or token query parameter)')
   .action(async (options) => {
-    const {
-      discoverTeamMissionBoardState,
-      listMissionBoardSessionIds,
-      mergeMissionBoardStates,
-      refreshMissionBoardState,
-      renderMissionBoard,
-    } = await import('../hud/mission-board.js');
-
-    const config = {
-      enabled: true,
-      maxMissions: 5,
-      maxAgentsPerMission: 8,
-      maxTimelineEvents: 8,
-      persistCompletedForMinutes: 20,
-    };
     const cwd = process.cwd();
+
+    if (options.serve) {
+      if (process.env.OMC_MISSION_BOARD_SERVE !== '1') {
+        console.error(chalk.red('Error: --serve needs OMC_MISSION_BOARD_SERVE=1'));
+        process.exitCode = 1;
+        return;
+      }
+      const { startMissionBoardServer } = await import('../hud/mission-board-serve.js');
+      try {
+        const board = await startMissionBoardServer(cwd, {
+          host: options.host,
+          port: options.port,
+          token: options.token,
+          session: options.session,
+          onError: (error) => console.error(chalk.yellow(`mission board: ${error instanceof Error ? error.message : String(error)}`)),
+        });
+        console.log(`Mission board: ${board.url}`);
+      } catch (error) {
+        console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    const { renderMissionBoard } = await import('../hud/mission-board.js');
+    const {
+      collectMissionBoardSnapshot,
+      listSnapshotSessionIds,
+      MISSION_BOARD_SNAPSHOT_CONFIG,
+    } = await import('../hud/mission-board-serve.js');
 
     // This command has no [CC] stdin, so session ids must come from persisted
     // snapshots. With none, discover teams in memory rather than using a
     // process-scoped session id that would create disposable state on every read.
-    const sessionIds = options.session
-      ? [options.session]
-      : listMissionBoardSessionIds(cwd).slice(0, 5);
+    const sessionIds = options.session ? [options.session] : listSnapshotSessionIds(cwd);
 
     let state;
     try {
-      state = sessionIds.length === 0
-        ? discoverTeamMissionBoardState(cwd, config)
-        : mergeMissionBoardStates(
-          sessionIds.map((sessionId) => refreshMissionBoardState(cwd, config, sessionId)),
-          config,
-        );
+      state = collectMissionBoardSnapshot(cwd, sessionIds);
     } catch (error) {
       console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
       process.exitCode = 1;
@@ -1628,7 +1643,7 @@ program
       return;
     }
 
-    const lines = renderMissionBoard(state, config);
+    const lines = renderMissionBoard(state, MISSION_BOARD_SNAPSHOT_CONFIG);
 
     console.log(lines.length > 0 ? lines.join('\n') : '(no active missions)');
   });
@@ -1770,7 +1785,9 @@ program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(sandboxCommand());
 program.addCommand(lookoutCommand());
+program.addCommand(mcpFilterCommand());
 program.addCommand(intakeCommand());
+program.addCommand(rtkCheckCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
