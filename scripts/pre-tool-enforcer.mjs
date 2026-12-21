@@ -872,14 +872,13 @@ let maxEffortWarned = false;
 
 function resolveMaxEffort(env = process.env) {
   const raw = String(env.OMC_JEV_MAX_EFFORT ?? '').trim().toLowerCase();
-  if (!raw) return DEFAULT_MAX_EFFORT;
   if (EFFORT_LEVELS.includes(raw)) return raw;
-  // A typo in a cap must not silently lift it to the most expensive level: it falls back to high.
-  if (env.OMC_JEV_QUIET !== '1' && !maxEffortWarned) {
+  // A typo in a cap must not silently lift it to the most expensive level.
+  if (raw && env.OMC_JEV_QUIET !== '1' && !maxEffortWarned) {
     maxEffortWarned = true;
-    console.error('[jev] model-routing: OMC_JEV_MAX_EFFORT=' + raw.slice(0, 40) + ' is not one of ' + EFFORT_LEVELS.join(', ') + '; using high');
+    console.error('[jev] model-routing: OMC_JEV_MAX_EFFORT=' + raw.slice(0, 40) + ' is not one of ' + EFFORT_LEVELS.join(', ') + '; using ' + DEFAULT_MAX_EFFORT);
   }
-  return 'high';
+  return DEFAULT_MAX_EFFORT;
 }
 
 function capEffort(effort, maxEffort) {
@@ -1056,6 +1055,7 @@ function readParentLastUserMessage(transcriptPath, sessionId) {
       read += n;
     }
     const lines = buffer.toString('utf8', 0, read).split('\n');
+    let followedByLocalOutput = false;
     for (let i = lines.length - 1; i >= 0; i--) {
       let entry;
       try { entry = JSON.parse(lines[i]); } catch { continue; }
@@ -1066,9 +1066,11 @@ function readParentLastUserMessage(transcriptPath, sessionId) {
         ? content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n')
         : '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
       // A slash command keeps the text typed after it in <command-args>; that text is the user's message.
-      const commandArgs = text.startsWith('<command-name>') || text.startsWith('<command-message>')
+      // A local command (such as /model) writes its output in the next entry, so its arguments are not a task.
+      const commandArgs = !followedByLocalOutput && (text.startsWith('<command-name>') || text.startsWith('<command-message>'))
         ? /<command-args>([\s\S]*?)<\/command-args>/.exec(text)?.[1].trim()
         : '';
+      followedByLocalOutput = text.startsWith('<local-command-stdout>') || text.startsWith('<local-command-stderr>');
       if (commandArgs) return commandArgs.slice(0, PARENT_MESSAGE_MAX_CHARS);
       if (text && !PARENT_MESSAGE_SKIP_PREFIXES.some((prefix) => text.startsWith(prefix))) {
         return text.slice(0, PARENT_MESSAGE_MAX_CHARS);
@@ -1627,10 +1629,10 @@ function generateSlopWarning(data, toolName) {
     .join('\n');
   let warned = shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText);
   let appliedAction = null;
-  const applyAnswer = isSlopWarningApplyEnabled();
+  // The heuristic inspects only SLOP_RISK_TOOL_NAMES, so only their calls wait for and take the active answer.
+  const applyAnswer = isSlopWarningApplyEnabled() && SLOP_RISK_TOOL_NAMES.has(toolName);
   const jevResult = recordSlopWarningShadow(toolName, toolInput, warned, data.permission_mode, applyAnswer);
-  // The heuristic inspects only SLOP_RISK_TOOL_NAMES, so only their calls take the active answer.
-  if (applyAnswer && SLOP_RISK_TOOL_NAMES.has(toolName)) {
+  if (applyAnswer) {
     // Only an active answer decides; shadow, degraded and missing answers keep the heuristic.
     const noul = jevNoulOf(jevResult, 'slop_advisory');
     if (noul !== undefined) {

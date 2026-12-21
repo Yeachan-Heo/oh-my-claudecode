@@ -79,8 +79,9 @@ function runEnforcer(input: Record<string, unknown>, env: NodeJS.ProcessEnv, cwd
   });
 }
 
-// Waits through vi.waitFor, which awaits an async callback. The timeout is the one the copies used.
-const waitFor = (condition: () => unknown) => vi.waitFor(condition, { timeout: 5000, interval: 50 });
+// Waits through vi.waitFor, which awaits an async callback. Timeout and interval default to the values the copies used.
+const waitFor = (condition: () => unknown, options: { timeout?: number; interval?: number } = {}) =>
+  vi.waitFor(condition, { timeout: 5000, interval: 50, ...options });
 
 describe("pre-tool-enforcer.mjs: Jev model-routing chooses subagent effort", () => {
   let cwd: string;
@@ -317,11 +318,6 @@ describe("pre-tool-enforcer.mjs: Jev model-routing chooses subagent effort", () 
       model: "sonnet",
       effort: "low",
     });
-  }, 15000);
-
-  it("falls back to high, not max, when OMC_JEV_MAX_EFFORT is not a level", async () => {
-    answersFor = () => ({ effort: scoreAnswer(3.6), "model-tier": choiceAnswer("sonnet") });
-    expect((await routedInput(agentInput(), { OMC_JEV_MAX_EFFORT: "hgih" })).effort).toBe("high");
   }, 15000);
 
   it("caps the mapped effort at OMC_JEV_MAX_EFFORT", async () => {

@@ -51,8 +51,9 @@ function runEnforcer(input: Record<string, unknown>, env: NodeJS.ProcessEnv, cwd
   });
 }
 
-// Waits through vi.waitFor, which awaits an async callback. The timeout is the one the copies used.
-const waitFor = (condition: () => unknown) => vi.waitFor(condition, { timeout: 5000, interval: 50 });
+// Waits through vi.waitFor, which awaits an async callback. Timeout and interval default to the values the copies used.
+const waitFor = (condition: () => unknown, options: { timeout?: number; interval?: number } = {}) =>
+  vi.waitFor(condition, { timeout: 5000, interval: 50, ...options });
 
 describe("pre-tool-enforcer.mjs: Jev model-routing for every agent call", () => {
   let cwd: string;

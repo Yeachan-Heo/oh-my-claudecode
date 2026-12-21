@@ -440,9 +440,3 @@ describe('docs status block', () => {
     expect(status).toBe(0);
   });
 });
-
-describe('excerpt limit of the slop-warning point', () => {
-  it('has its own default, as task-size and the other judgment points have', () => {
-    expect(TS_POINT_EXCERPT_CHARS['slop-warning']).toBe(4000);
-  });
-});

@@ -69,8 +69,9 @@ function runEnforcer(input: Record<string, unknown>, env: NodeJS.ProcessEnv, pro
   });
 }
 
-// Waits through vi.waitFor, which awaits an async callback. The timeout is the one the copies used.
-const waitFor = (condition: () => unknown) => vi.waitFor(condition, { timeout: 5000, interval: 50 });
+// Waits through vi.waitFor, which awaits an async callback. Timeout and interval default to the values the copies used.
+const waitFor = (condition: () => unknown, options: { timeout?: number; interval?: number } = {}) =>
+  vi.waitFor(condition, { timeout: 5000, interval: 50, ...options });
 
 describe("pre-tool-enforcer.mjs: OMC_JEV_MAX_EFFORT_ALWAYS caps every explicit Task/Agent effort", () => {
   // The hooks run with `root` as their working directory, and so do the detached
