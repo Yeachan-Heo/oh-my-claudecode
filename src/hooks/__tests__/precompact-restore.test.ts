@@ -1397,6 +1397,24 @@ describe('writer → restore lifecycle (issue #3730)', () => {
     expect(readFileSync(statePath, 'utf-8')).toBe(stateBefore);
   });
 
+  it('writes and restores a checkpoint from a git subdirectory at the repository anchor', async () => {
+    const subdir = join(tempDir, 'docs');
+    mkdirSync(subdir, { recursive: true });
+
+    const out = await processPreCompact(makePreCompactInput(subdir, 'auto', 'subdir-session'));
+    expect(out.continue).toBe(true);
+    expect(existsSync(join(tempDir, '.omc', 'state', 'checkpoints'))).toBe(true);
+    expect(existsSync(join(subdir, '.omc'))).toBe(false);
+
+    const candidate = findLatestCheckpointForRestore(subdir, 'subdir-session');
+    expect(candidate.ok).toBe(true);
+    const restored = restorePreCompactCheckpoint(subdir, 'subdir-session');
+    expect(restored?.marker_status).toBe('written');
+    expect(restored?.text).toContain('Raw checkpoint:');
+    expect(restored?.text).toContain(join(tempDir, '.omc', 'state', 'checkpoints'));
+    expect(existsSync(join(tempDir, '.omc', 'state', 'checkpoints-restored'))).toBe(true);
+  });
+
   it('reads legacy modes only when no session ID is supplied', async () => {
     expect(initAutopilot(tempDir, 'Other idea', 'other-session')).not.toBeNull();
     const stateDir = join(getOmcRootForTest(tempDir), 'state');
