@@ -321,8 +321,104 @@ function isGoMultiPackageTestCommand(command) {
   return targets.some((target) => target.includes('...')) || targets.length > 1;
 }
 
+const GOOS_VALUES = new Set(['aix', 'android', 'darwin', 'dragonfly', 'freebsd', 'hurd', 'illumos', 'ios', 'js', 'linux', 'netbsd', 'openbsd', 'plan9', 'solaris', 'wasip1', 'windows']);
+const GOARCH_VALUES = new Set(['386', 'amd64', 'arm', 'arm64', 'loong64', 'mips', 'mips64', 'mips64le', 'mipsle', 'ppc64', 'ppc64le', 'riscv64', 's390x', 'wasm']);
+const GO_UNIX_OS = new Set(['aix', 'android', 'darwin', 'dragonfly', 'freebsd', 'hurd', 'illumos', 'ios', 'linux', 'netbsd', 'openbsd', 'solaris']);
+
+function currentNodeGoTarget() {
+  const platformToGoos = { linux: 'linux', darwin: 'darwin', win32: 'windows', freebsd: 'freebsd', openbsd: 'openbsd', sunos: 'solaris', aix: 'aix' };
+  const archToGoarch = { x64: 'amd64', arm64: 'arm64', ia32: '386', arm: 'arm', ppc64: 'ppc64', s390x: 's390x', riscv64: 'riscv64', loong64: 'loong64' };
+  return {
+    goos: process.env.GOOS || platformToGoos[process.platform] || process.platform,
+    goarch: process.env.GOARCH || archToGoarch[process.arch] || process.arch,
+  };
+}
+
+function evalGoBuildExpression(expression, tags) {
+  const source = expression.trim();
+  let index = 0;
+  const skip = () => { while (index < source.length && /\s/.test(source[index])) index += 1; };
+  const parseOr = () => {
+    let value = parseAnd();
+    skip();
+    while (source.slice(index, index + 2) === '||') {
+      index += 2;
+      const right = parseAnd();
+      value = value || right;
+      skip();
+    }
+    return value;
+  };
+  const parseAnd = () => {
+    let value = parseUnary();
+    skip();
+    while (source.slice(index, index + 2) === '&&') {
+      index += 2;
+      const right = parseUnary();
+      value = value && right;
+      skip();
+    }
+    return value;
+  };
+  const parseUnary = () => {
+    skip();
+    if (source[index] === '!') { index += 1; return !parseUnary(); }
+    if (source[index] === '(') {
+      index += 1;
+      const value = parseOr();
+      skip();
+      if (source[index] === ')') index += 1;
+      return value;
+    }
+    const start = index;
+    while (index < source.length && /[A-Za-z0-9_.]/.test(source[index])) index += 1;
+    return tags.has(source.slice(start, index));
+  };
+  try { return parseOr(); } catch { return true; }
+}
+
+function evalLegacyBuildLine(line, tags) {
+  return line.trim().split(/\s+/).some((option) => option.split(',').every((term) => {
+    const negated = term.startsWith('!');
+    const name = negated ? term.slice(1) : term;
+    const present = tags.has(name);
+    return negated ? !present : present;
+  }));
+}
+
+function goFileBuildable(fullPath, name, goos, goarch) {
+  if (name.startsWith('_') || name.startsWith('.') || !name.endsWith('.go')) return false;
+  let base = name.slice(0, -3);
+  if (base.endsWith('_test')) base = base.slice(0, -5);
+  const parts = base.split('_');
+  if (parts.length >= 2) {
+    const last = parts[parts.length - 1];
+    if (GOARCH_VALUES.has(last)) {
+      if (last !== goarch) return false;
+      if (parts.length >= 3 && GOOS_VALUES.has(parts[parts.length - 2]) && parts[parts.length - 2] !== goos) return false;
+    } else if (GOOS_VALUES.has(last)) {
+      if (last !== goos) return false;
+    }
+  }
+  let header;
+  try { header = readFileSync(fullPath, 'utf8').slice(0, 4096); } catch { return true; }
+  const tags = new Set([goos, goarch]);
+  if (GO_UNIX_OS.has(goos)) tags.add('unix');
+  const goBuild = header.match(/^\s*\/\/go:build\s+(.+)$/m);
+  if (goBuild) return evalGoBuildExpression(goBuild[1], tags);
+  const legacyLines = header.match(/^\s*\/\/\s*\+build\s+(.+)$/gm);
+  if (legacyLines && legacyLines.length > 0) {
+    for (const legacy of legacyLines) {
+      const line = legacy.replace(/^\s*\/\/\s*\+build\s+/, '').trim();
+      if (!evalLegacyBuildLine(line, tags)) return false;
+    }
+  }
+  return true;
+}
+
 function goPackageDirsUnder(directory) {
   const dirs = new Set();
+  const { goos, goarch } = currentNodeGoTarget();
   const walk = (current) => {
     let entries;
     try { entries = readdirSync(current, { withFileTypes: true }); } catch { return; }
@@ -332,7 +428,7 @@ function goPackageDirsUnder(directory) {
         if (entry.name === 'vendor' || entry.name === 'testdata' || entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
         if (existsSync(join(current, entry.name, 'go.mod'))) continue;
         walk(join(current, entry.name));
-      } else if (entry.isFile() && entry.name.endsWith('.go')) {
+      } else if (entry.isFile() && goFileBuildable(join(current, entry.name), entry.name, goos, goarch)) {
         hasGo = true;
       }
     }
@@ -443,9 +539,17 @@ function expectedCargoPackageSummaryCount(root, selection) {
   const totalBins = mainBin + binDirCount;
   const testCount = countCargoTargetsInDirectory(join(root, 'tests'), (name) => name.endsWith('.rs'));
   const exampleCount = countCargoTargetsInDirectory(join(root, 'examples'), (name) => name.endsWith('.rs'));
-  if (!selection.any || selection.allTargets) {
+  const benchCount = countCargoTargetsInDirectory(join(root, 'benches'), (name) => name.endsWith('.rs'));
+  if (!selection.any) {
     let all = hasLib ? 2 : 0; // library unit tests + doctest summary
     all += totalBins + testCount;
+    return all;
+  }
+  if (selection.allTargets) {
+    // `cargo test --all-targets` includes lib, bins, examples, tests and benches, but excludes doctests.
+    let all = hasLib ? 1 : 0;
+    all += totalBins + testCount + exampleCount + benchCount;
+    if (selection.doc && hasLib) all += 1;
     return all;
   }
   let count = 0;

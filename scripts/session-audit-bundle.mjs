@@ -144,6 +144,19 @@ function repositoryRootOf(cwd) {
   return top && top.trim() ? resolve(top.trim()) : resolve(cwd);
 }
 
+function canonicalPathOf(path) {
+  let current = resolve(path);
+  const rest = [];
+  while (true) {
+    try { return resolve(realpathSync(current), ...rest); } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      rest.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
 function auditComponentRefusal(rel, { allowPlans = false } = {}) {
   if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null;
   const folded = rel.split('/').map((part) => part.toLowerCase().replace(/[. ]+$/, ''));
@@ -162,8 +175,9 @@ function auditComponentRefusal(rel, { allowPlans = false } = {}) {
 // OMC planning documents under .omc/plans while still excluding generated audit directories and other .omc state.
 function auditPathRefusal(raw, base, { allowPlans = false, excludeDirs = [], anchorRoot = null } = {}) {
   const anchorBase = anchorRoot ? resolve(anchorRoot) : resolve(base);
+  const canonicalAnchor = canonicalPathOf(anchorBase);
   const absolute = isAbsolute(raw) ? raw : resolve(base, raw);
-  const lexicalRel = relative(anchorBase, absolute).split(sep).join('/');
+  const lexicalRel = relative(canonicalAnchor, canonicalPathOf(absolute)).split(sep).join('/');
   const lexicalRefusal = auditComponentRefusal(lexicalRel, { allowPlans });
   if (lexicalRefusal) return lexicalRefusal;
   const verdict = verifyPath(raw, base);
@@ -174,9 +188,9 @@ function auditPathRefusal(raw, base, { allowPlans = false, excludeDirs = [], anc
   if (!allowPlans || !/^component \.git/.test(verdict.refusal)) return verdict.refusal;
   let real;
   try { real = realpathSync(absolute); } catch { return verdict.refusal; }
-  const rel = relative(anchorBase, real).split(sep).join('/');
+  const rel = relative(canonicalAnchor, real).split(sep).join('/');
   if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return verdict.refusal;
-  if (excludeDirs.some((dir) => isInsideDirectory(anchorBase, rel, dir))) return verdict.refusal;
+  if (excludeDirs.some((dir) => isInsideDirectory(canonicalAnchor, rel, dir))) return verdict.refusal;
   const realRefusal = auditComponentRefusal(rel, { allowPlans });
   if (realRefusal) return realRefusal;
   const parts = rel.split('/');

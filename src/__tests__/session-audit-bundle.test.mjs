@@ -1,6 +1,6 @@
 // Session audit bundle: the transcript reader and the bundle script, end to end, with fixtures only.
 import { spawnSync, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
@@ -320,6 +320,24 @@ describe('session audit bundle', () => {
     expect(r.status, r.stderr).toBe(0);
     const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
     expect(text).not.toContain('subdirProtectedSecret-123!');
+  });
+
+  it('resolves symlink cwd paths against the canonical repository root', () => {
+    const repo = join(root, 'repo-symlink-protected');
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'base.txt'), 'base\n');
+    git('add', 'base.txt');
+    git('commit', '-q', '-m', 'base');
+    writeFileSync(join(repo, '.claude', 'settings.json'), '{"DATABASE_PASSWORD":"symlinkProtectedSecret-123!"}\n');
+    symlinkSync('.claude', join(repo, 'config-alias'));
+    const sid = 'sess-symlink-protected';
+    writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Sprawdź.' } }) + '\n');
+    const r = run(['--session', sid, '--cwd', join(repo, 'config-alias')], { env: { OMC_STATE_DIR: join(root, 'state-symlink-protected') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    expect(text).not.toContain('symlinkProtectedSecret-123!');
   });
 
   it('excludes deleted files under protected directories from the audit diff', () => {

@@ -572,6 +572,21 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the option value is not counted as a package target').toBe(true);
   });
 
+  it('excludes build-constrained Go packages from the expected package count', () => {
+    editTest();
+    FAIL_BASH('go test ./...', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    writeFileSync(join(ws, 'main.go'), 'package main\n');
+    const excludedOs = process.platform === 'win32' ? 'linux' : 'windows';
+    mkdirSync(join(ws, 'windows-only'), { recursive: true });
+    writeFileSync(join(ws, 'windows-only', `child_${excludedOs}.go`), 'package child\n');
+    mkdirSync(join(ws, 'tagged'), { recursive: true });
+    writeFileSync(join(ws, 'tagged', 'child.go'), `//go:build ${excludedOs}\n\npackage tagged\n`);
+    START_BACKGROUND_BASH('go test ./...', 'bg-go-build-constraints', STRICT);
+    READ_FILE('/tmp/bg-go-build-constraints.output', 'ok  \texample.com/root\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'build-ineligible packages are not counted').toBe(true);
+  });
+
   it('excludes nested Go modules from the expected package count', () => {
     editTest();
     FAIL_BASH('go test ./...', STRICT);
@@ -631,6 +646,27 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'two workspace members are not all members').toBe(false);
     READ_FILE('/tmp/bg-cargo-workspace.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
     expect(preEditSource().denied, 'the final workspace member failure records red').toBe(false);
+  });
+
+  it('counts all Cargo targets without doctests for --all-targets', () => {
+    editTest();
+    mkdirSync(join(ws, 'src'), { recursive: true });
+    mkdirSync(join(ws, 'examples'), { recursive: true });
+    writeFileSync(join(ws, 'Cargo.toml'), '[package]\nname = "sample"\nversion = "0.1.0"\n');
+    writeFileSync(join(ws, 'src', 'lib.rs'), 'pub fn add(a: i32, b: i32) -> i32 { a + b }\n');
+    writeFileSync(join(ws, 'examples', 'a.rs'), 'fn main() {}\n');
+    writeFileSync(join(ws, 'examples', 'b.rs'), 'fn main() {}\n');
+    FAIL_BASH('cargo test --offline --all-targets', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('cargo test --offline --all-targets', 'bg-cargo-all-targets', STRICT);
+    READ_FILE('/tmp/bg-cargo-all-targets.output', [
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      '',
+    ].join('\n'), STRICT);
+    expect(preEditSource().denied, 'the second example is still pending').toBe(false);
+    READ_FILE('/tmp/bg-cargo-all-targets.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
+    expect(preEditSource().denied, 'the example failure records red').toBe(false);
   });
 
   it('counts only selected Cargo targets with --lib', () => {
