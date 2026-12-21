@@ -355,12 +355,12 @@ interface GhFleetPrPage {
 }
 
 /**
- * One page of open takeover PRs. `gh pr list` stops at its `--limit`, so every page of this connection is fetched
- * instead: a PR past the first page must still be listed and swept.
+ * One page of the open PRs carrying `label`; `gh api graphql --paginate` follows the connection to its last page.
  */
-const FLEET_PR_QUERY = `query($owner: String!, $name: String!, $endCursor: String) {
+function fleetPrQuery(label: string): string {
+  return `query($owner: String!, $name: String!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, labels: ["${FLEET_TAKEOVER_LABEL}"], first: 100, after: $endCursor) {
+    pullRequests(states: OPEN, labels: ["${label}"], first: 100, after: $endCursor) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number
@@ -372,6 +372,7 @@ const FLEET_PR_QUERY = `query($owner: String!, $name: String!, $endCursor: Strin
     }
   }
 }`;
+}
 
 function splitRepo(repo: string): { owner: string; name: string } {
   const parts = repo.split('/');
@@ -388,9 +389,10 @@ const FAILED_ROLLUP_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
  * (CONFLICTING or DIRTY), ci-red (a failed check), idle (no record, or the last
  * round was a wait), working (otherwise).
  */
-function classifyFleetPr(pr: GhFleetPr, entry: FleetEntry | undefined): FleetPrState {
-  // The registry is the record of the stop: an escalation whose label write failed still counts.
-  if (entry?.needsHumanAt) return 'needs-human';
+function classifyFleetPr(pr: GhFleetPr, entry: FleetEntry | undefined, needsHumanLabel: boolean): FleetPrState {
+  // The registry records the stop (even when its label write failed); the label covers another state root or a PR
+  // escalated elsewhere.
+  if (entry?.needsHumanAt || needsHumanLabel) return 'needs-human';
   if (pr.mergeable === 'CONFLICTING' || pr.mergeStateStatus === 'DIRTY') return 'conflicting';
   // The aggregate rollup state covers every check on the head: the individual contexts are capped at one page.
   if (FAILED_ROLLUP_STATES.has(pr.statusCheckRollupState ?? '')) return 'ci-red';
@@ -406,16 +408,25 @@ export function resolveFleetRepo(ctx: FleetContext, repo?: string): string {
   return view.nameWithOwner;
 }
 
-/** Every open PR that carries omc:takeover, gathered from all pages of the paginated query. */
-function listTakeoverPrs(ctx: FleetContext, repo: string): GhFleetPr[] {
+/** Every open PR that carries `label`, from every page of the connection (`gh pr list --limit` would cap it). */
+function listPrNodes(ctx: FleetContext, repo: string, label: string): GhFleetPrNode[] {
   const { owner, name } = splitRepo(repo);
   const pages = parseJson<GhFleetPrPage[]>(
     // owner and name are raw strings: -F would turn a name like "123" or "true" into a JSON number or boolean.
-    run(ctx, ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${FLEET_PR_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`]),
-    `pr list ${repo}`,
+    run(ctx, ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${fleetPrQuery(label)}`, '-f', `owner=${owner}`, '-f', `name=${name}`]),
+    `pr list ${repo} (${label})`,
   );
-  const nodes = pages.flatMap((page) => page.data?.repository?.pullRequests?.nodes ?? []);
-  return nodes.map((node) => ({
+  return pages.flatMap((page) => page.data?.repository?.pullRequests?.nodes ?? []);
+}
+
+/** The numbers of the open PRs carrying `label`: a label read that must not stop at one page. */
+function listPrNumbersWithLabel(ctx: FleetContext, repo: string, label: string): Set<number> {
+  return new Set(listPrNodes(ctx, repo, label).map((node) => node.number));
+}
+
+/** Every open PR that carries omc:takeover, gathered from all pages of the paginated query. */
+function listTakeoverPrs(ctx: FleetContext, repo: string): GhFleetPr[] {
+  return listPrNodes(ctx, repo, FLEET_TAKEOVER_LABEL).map((node) => ({
     number: node.number,
     title: node.title,
     mergeable: node.mergeable,
@@ -438,11 +449,12 @@ function readPrLabels(ctx: FleetContext, repo: string, pr: number): Set<string> 
 export function listFleetPrs(ctx: FleetContext, repo: string): FleetListRow[] {
   const state = readFleetState(ctx.stateDir);
   const prs = listTakeoverPrs(ctx, repo);
+  const needsHuman = listPrNumbersWithLabel(ctx, repo, FLEET_NEEDS_HUMAN_LABEL);
   return prs.map((pr) => ({
     repo,
     pr: pr.number,
     title: pr.title,
-    state: classifyFleetPr(pr, state.prs[prKey(repo, pr.number)]),
+    state: classifyFleetPr(pr, state.prs[prKey(repo, pr.number)], needsHuman.has(pr.number)),
   }));
 }
 
@@ -540,11 +552,13 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
     const entry = readFleetState(ctx.stateDir).prs[key];
     if (!entry) throw new FleetError(`no fleet record for ${key}`);
 
+    // The takeover comes back first: if the removal fails, the PR keeps both labels and still reads as escalated,
+    // instead of losing its only label and dropping out of list and sweep.
+    editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
     const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
     if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
       throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
     }
-    editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
 
     return updateFleetState(ctx, (state) => {
       const rearmed: FleetEntry = {

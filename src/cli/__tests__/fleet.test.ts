@@ -128,7 +128,9 @@ describe('omc fleet', () => {
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
       status: 0,
       stdout: args[0] === 'api' && args[1] === 'graphql'
-        ? JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 5, title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }] } } } }])
+        ? JSON.stringify([{ data: { repository: { pullRequests: { nodes: (args.find((arg) => arg.startsWith('query=')) ?? '').includes('omc:needs-human')
+          ? []
+          : [{ number: 5, title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }] } } } }])
         : '',
       stderr: '',
     }));
@@ -143,9 +145,12 @@ describe('omc fleet', () => {
     process.env.OMC_FLEET = '1';
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => {
       if (args[0] === 'repo') return { status: 0, stdout: '{"nameWithOwner":"o/r"}', stderr: '' };
+      const nodes = (args.find((arg) => arg.startsWith('query=')) ?? '').includes('omc:needs-human')
+        ? []
+        : [{ number: 5, title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }];
       return {
         status: 0,
-        stdout: JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 5, title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }] } } } }]),
+        stdout: JSON.stringify([{ data: { repository: { pullRequests: { nodes } } } }]),
         stderr: '',
       };
     });

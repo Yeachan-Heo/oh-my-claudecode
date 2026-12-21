@@ -313,6 +313,20 @@ describe('PR fleet rearm', () => {
     expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(2);
   });
 
+  it('keeps both labels when the needs-human removal fails after the takeover restore', () => {
+    const fake = fakeGh();
+    escalate(fake.runner, Date.now());
+    const failing: GhRunner = (args) =>
+      args.includes('--remove-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)
+        ? { status: 1, stdout: '', stderr: 'forbidden' }
+        : fake.runner(args);
+
+    expect(() => rearmFleetPr(ctxWith(failing), 'o/r', 12)).toThrow(/forbidden/);
+    expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+  });
+
   it('refuses a PR with no fleet record', () => {
     expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
   });
@@ -367,14 +381,20 @@ describe('PR fleet list', () => {
   });
 
   /** Each entry of `pages` is one page of the paginated takeover query, as `--slurp` prints it. */
-  function pagedRunner(pages: unknown[][], seen: string[][] = []): GhRunner {
+  /**
+   * Each entry of `pages` is one page of the takeover query and each entry of `needsHuman` one page of the needs-human
+   * label query, as `--slurp` prints them.
+   */
+  function pagedRunner(pages: unknown[][], seen: string[][] = [], needsHuman: unknown[][] = [[]]): GhRunner {
     return (args) => {
       seen.push(args);
       if (args[0] === 'repo' && args[1] === 'view') return { status: 0, stdout: JSON.stringify({ nameWithOwner: 'o/r' }), stderr: '' };
       if (args[0] === 'api' && args[1] === 'graphql') {
+        const query = args.find((arg) => arg.startsWith('query=')) ?? '';
+        const pagesToServe = query.includes(FLEET_NEEDS_HUMAN_LABEL) ? needsHuman : pages;
         return {
           status: 0,
-          stdout: JSON.stringify(pages.map((nodes) => ({ data: { repository: { pullRequests: { nodes } } } }))),
+          stdout: JSON.stringify(pagesToServe.map((nodes) => ({ data: { repository: { pullRequests: { nodes } } } }))),
           stderr: '',
         };
       }
@@ -420,6 +440,15 @@ describe('PR fleet list', () => {
   it('reports needs-human from the registry when the label write failed', () => {
     writeRegistry({ 'o/r#5': { lastVerdict: 'progress', needsHumanAt: new Date(0).toISOString() } });
     expect(listFleetPrs(ctxWith(listRunner([pr(5)])), 'o/r').map((r) => r.state)).toEqual(['needs-human']);
+  });
+
+  it('reports needs-human from the GitHub label when the local registry is empty', () => {
+    const seen: string[][] = [];
+    const rows = listFleetPrs(ctxWith(pagedRunner([[pr(7)]], seen, [[{ number: 7 }]])), 'o/r');
+    expect(rows.map((r) => r.state)).toEqual(['needs-human']);
+
+    const queries = seen.filter((args) => args[0] === 'api' && args[1] === 'graphql').map((args) => args.find((arg) => arg.startsWith('query=')) ?? '');
+    expect(queries.some((query) => query.includes(`labels: ["${FLEET_NEEDS_HUMAN_LABEL}"]`))).toBe(true);
   });
 
   it('reads every page of the takeover query, so a PR past the first page is still listed', () => {
