@@ -856,6 +856,8 @@ describe('errorSeriesKey', () => {
       .toBe(exit('echo banner; a=(@("${v:-"$((1 + 2))"}")); false'));
     const arithSubstNewline = 'echo $((1 +\n2))';
     expect(exit(arithSubstNewline)).toBe(exit('echo $((1 + 2))'));
+    const dollarBracketNewline = 'echo $[1 +\n2]; false';
+    expect(exit(dollarBracketNewline)).toBe(exit('echo $[1 + 2]; false'));
     const arithChildNewline = 'echo banner; echo $(( $(printf 1 >&2\nprintf 2) + 1 )); false';
     expect(exit(arithChildNewline)).not.toBe(exit(arithChildNewline.replace('\n', ' ')));
     const arithSubscript = "echo banner; declare -A a=(['foo  bar']=1 ['foo bar']=2); echo $((a[foo  bar])); false";
@@ -1144,6 +1146,14 @@ describe('errorSeriesKey', () => {
     expect(exit(globParamProcessSubOut)).toBe(exit('unset v; echo banner; [[ x == @(${v:->(printf  x)}) ]]; false'));
     const globQuotedParamProcessSub = 'unset v; echo banner; [[ x == @(${v:-"<(printf x)"}) ]]; false';
     expect(exit(globQuotedParamProcessSub)).not.toBe(exit('unset v; echo banner; [[ x == @(${v:-"<(printf  x)"}) ]]; false'));
+  });
+
+  it('normalizes many arithmetic commands without scanning every span per newline', () => {
+    const command = `${'((1))\n'.repeat(25000)}false`;
+    const started = Date.now();
+    const result = errorSeriesKey('Bash', { command }, 'Exit code 1');
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(result.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
   });
 
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
