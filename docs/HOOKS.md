@@ -275,7 +275,7 @@ Fires after a tool use completes.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `post-tool-verifier.mjs` | Verifies tool results and injects additional context | 10s |
-| `project-memory-posttool.mjs` | Updates project memory, for Read, Write, Edit, Glob, Grep, and Bash results | 3s |
+| `project-memory-posttool.mjs` | Updates project memory, for Read, Write, Edit, Glob, Grep, and Bash results | 30s for a Read with `OMC_MEDIA_MEMORY=1`; otherwise the hook answers `continue` 3s after its start |
 | `post-tool-rules-injector.mjs` | Injects matching project rules and the README.md and AGENTS.md files from the file's directory up to the working directory, for Read, Write, Edit, and MultiEdit (both parts together within 9000 characters; a rule or context file that does not fit is named in a notice, not injected, and is injected by a later call that has room) | 3s |
 
 Injects additional guidance based on Read, Write, Edit, and Bash results. For example, after reading a file it may hint "consider using parallel reads."

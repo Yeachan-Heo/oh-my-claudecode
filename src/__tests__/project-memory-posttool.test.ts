@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -196,4 +196,67 @@ describe('project-memory-posttool through run.cjs', () => {
     runDirect(directRoot);
     expect(hotPathsAfter(directRoot)).toEqual(hotPathsAfter(wrappedRoot));
   }, 60_000);
+});
+
+describe('project-memory-posttool answer deadline', () => {
+  // A plugin root whose learner takes delayMs and leaves a marker file when it is allowed to finish.
+  function runSlowHook(delayMs: number, env: Record<string, string>, toolName: string) {
+    const root = mkdtempSync(join(tmpdir(), 'project-memory-posttool-slow-'));
+    tempDirs.push(root);
+    for (const path of ['scripts/run.cjs', 'scripts/lib', 'scripts/project-memory-posttool.mjs', 'hooks/hooks.json']) {
+      cpSync(join(process.cwd(), path), join(root, path), { recursive: true });
+    }
+    writeFileSync(join(root, 'package.json'), '{"type":"module"}');
+    mkdirSync(join(root, 'dist', 'hooks', 'project-memory'), { recursive: true });
+    mkdirSync(join(root, 'dist', 'hooks', 'rules-injector'), { recursive: true });
+    writeFileSync(join(root, 'dist', 'hooks', 'project-memory', 'learner.js'), [
+      "import { writeFileSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      'export async function learnFromToolOutput(_tool, _input, _response, projectRoot) {',
+      `  await new Promise((resolve) => setTimeout(resolve, ${delayMs}));`,
+      "  writeFileSync(join(projectRoot, 'learned'), '');",
+      '}',
+    ].join('\n'));
+    writeFileSync(
+      join(root, 'dist', 'hooks', 'rules-injector', 'finder.js'),
+      'export function findProjectRoot(directory) { return directory; }',
+    );
+    const startedAt = Date.now();
+    const result = spawnSync(process.execPath, [join(root, 'scripts', 'run.cjs'), join(root, 'scripts', 'project-memory-posttool.mjs')], {
+      cwd: root,
+      encoding: 'utf8',
+      input: JSON.stringify({
+        cwd: root,
+        hook_event_name: 'PostToolUse',
+        tool_name: toolName,
+        tool_input: { file_path: join(root, 'package.json') },
+        tool_response: 'ok',
+      }),
+      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', OMC_MEDIA_MEMORY: '', HOME: root, CLAUDE_PLUGIN_ROOT: root, ...env },
+      timeout: 25_000,
+    });
+    const elapsed = Date.now() - startedAt;
+    expect(result.error, result.error?.message).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    return { output: JSON.parse(result.stdout), stderr: result.stderr, elapsed, learned: existsSync(join(root, 'learned')) };
+  }
+
+  it.each<[string, Record<string, string>, string]>([
+    ['the media switch is off', {}, 'Read'],
+    ['the media switch is on and the tool is not Read', { OMC_MEDIA_MEMORY: '1' }, 'Bash'],
+  ])('answers continue after about 3 s when %s', (_case, env, toolName) => {
+    const result = runSlowHook(20_000, env, toolName);
+
+    expect(result.output, result.stderr).toEqual({ continue: true });
+    expect(result.elapsed).toBeGreaterThanOrEqual(2900);
+    expect(result.elapsed).toBeLessThan(8000);
+    expect(result.learned).toBe(false);
+  }, 30_000);
+
+  it('keeps the full limit for a Read with the media switch on', () => {
+    const result = runSlowHook(4000, { OMC_MEDIA_MEMORY: '1' }, 'Read');
+
+    expect(result.output, result.stderr).toEqual({ continue: true });
+    expect(result.learned, result.stderr).toBe(true);
+  }, 30_000);
 });

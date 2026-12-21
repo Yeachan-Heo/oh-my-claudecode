@@ -202,7 +202,6 @@ describe('run.cjs Windows/protocol stdio contract (#3920)', () => {
       'observation-capture.mjs',
       'post-tool-rules-injector.mjs',
       'post-tool-use-failure.mjs',
-      'project-memory-posttool.mjs',
       'subagent-tracker.mjs',
     ]);
   });

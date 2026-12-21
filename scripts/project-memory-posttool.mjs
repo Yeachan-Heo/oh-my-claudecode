@@ -12,8 +12,14 @@ const debugLog = (...args) => {
   if (process.env.OMC_DEBUG) console.error('[omc:debug:project-memory]', ...args);
 };
 
+// The hook is registered with 30 s for a media Read (OMC_MEDIA_MEMORY=1); every other run answers within 3 s of its start.
+const ANSWER_DEADLINE_MS = 3000;
+let answered = false;
+
 // The answer of this hook. The media memory context, when there is one, goes out as PostToolUse additional context.
 function answer(additionalContext) {
+  if (answered) return;
+  answered = true;
   console.log(JSON.stringify(additionalContext
     ? { continue: true, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } }
     : { continue: true }));
@@ -69,10 +75,17 @@ async function main() {
     return;
   }
 
+  // Unref'd: the timer never keeps a finished hook alive. It exits once the answer is flushed.
+  const deadline = setTimeout(() => {
+    answer();
+    process.stdout.write('', () => process.exit(0));
+  }, ANSWER_DEADLINE_MS).unref();
+
   let mediaContext = null;
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+    if (process.env.OMC_MEDIA_MEMORY === '1' && data.tool_name === 'Read') clearTimeout(deadline);
     mediaContext = await loadMediaContext(data);
     await loadRuntimeModules();
 
