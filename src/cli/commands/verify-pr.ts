@@ -8,10 +8,12 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getBuiltinSkill } from '../../features/builtin-skills/skills.js';
-import { checkRound, sha256Hex } from '../../features/verify-pr/check.js';
+import { canonical, checkRound, sha256Hex } from '../../features/verify-pr/check.js';
 import { prepareRound, watchStateDir, type ExecutionMode, EXECUTION_MODES, type PrepareContext } from '../../features/verify-pr/prepare.js';
 import { startContainer, execInContainer, scanArtifacts, removeContainer } from '../../features/verify-pr/container.js';
 import { publishRound } from '../../features/verify-pr/publish.js';
+import { parseVmConfig } from '../../features/verify-pr/vm/plan.js';
+import { runVmRound } from '../../features/verify-pr/vm/runner.js';
 import { completeHead, releaseWatch, restartWatch, registerRound, runWatchGate } from '../../features/verify-pr/watch.js';
 import { defaultLedgerPath } from '../../features/verification-ledger/ledger.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
@@ -44,6 +46,35 @@ function readContext(path: string): PrepareContext {
 
 function skillDigest(): string {
   return sha256Hex(getBuiltinSkill('verify-pr')?.template ?? '');
+}
+
+interface ExecOptions {
+  timeout: string;
+  execution?: string;
+  context?: string;
+  script?: string;
+  config?: string;
+}
+
+/** One scenario round in a VM. The boundary written by prepare must equal the host-held approval. */
+async function execVmRound(dir: string, options: ExecOptions): Promise<number> {
+  if (!options.context || !options.script || !options.config) {
+    throw new Error('--execution vm needs --context, --script and --config');
+  }
+  const context = readContext(options.context);
+  const boundary = JSON.parse(readFileSync(join(dir, 'boundary.json'), 'utf8')) as unknown;
+  if (canonical(boundary) !== canonical(context.executionApproval)) {
+    throw new Error('boundary.json does not match the executionApproval in the context');
+  }
+  const result = await runVmRound({
+    roundDir: dir,
+    context,
+    config: parseVmConfig(readFileSync(options.config, 'utf8')),
+    scriptPath: options.script,
+  });
+  console.log(`log: ${result.logs.head} exit ${result.headExit}`);
+  console.log(`log: ${result.logs.base} exit ${result.baseExit}`);
+  return 0;
 }
 
 export function verifyPrCommand(program: Command): Command {
@@ -106,10 +137,20 @@ export function verifyPrCommand(program: Command): Command {
     }));
 
   group
-    .command('exec <dir> <command...>')
-    .description('Run one command of the PR in the container; its output goes to a log in the round')
+    .command('exec <dir> [command...]')
+    .description('Run one command of the PR in the container, or the scenario in a VM with --execution vm (the VM run exits 0 once both logs are written)')
     .option('--timeout <seconds>', 'time limit for the command', '600')
-    .action(guarded((dir: string, command: string[], options: { timeout: string }) => {
+    .option('--execution <mode>', 'container (default) or vm')
+    .option('--context <file>', 'context.json of the vm round (vm only)')
+    .option('--script <file>', 'scenario script run in head and base (vm only)')
+    .option('--config <file>', 'VM run config JSON (vm only)')
+    .action(guarded((dir: string, command: string[] = [], options: ExecOptions) => {
+      if (options.execution === 'vm') return execVmRound(dir, options);
+      if (options.execution !== undefined && options.execution !== 'container') throw new Error('--execution must be container or vm');
+      if (options.context !== undefined || options.script !== undefined || options.config !== undefined) {
+        throw new Error('--context, --script and --config are for --execution vm');
+      }
+      if (command.length === 0) throw new Error('exec needs a command to run in the container');
       const result = execInContainer({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command });
       console.log(`log: logs/${result.logFile} exit ${result.exitCode}`);
       return result.exitCode;

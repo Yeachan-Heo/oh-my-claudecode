@@ -43,7 +43,8 @@ export function sha256Hex(text: string | Buffer): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-function canonical(value: unknown): string {
+/** Canonical JSON text: object keys sorted, no whitespace. Used for digests that must not depend on key order. */
+export function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value && typeof value === 'object') {
     const entries = Object.keys(value as Record<string, unknown>).sort()
