@@ -902,6 +902,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_LEADER_STALE_MS",
       "class": "internal"
     },
