@@ -56,8 +56,10 @@ function resetMs(value) {
 
 function snapshotOf(fiveHour, week, resetsAt, source) {
   const fiveHourPct = percentOf(fiveHour);
-  if (fiveHourPct === null) return null;
-  return { fiveHourPct, weekPct: percentOf(week), resetsAtMs: resetMs(resetsAt), source };
+  const weekPct = percentOf(week);
+  // A reading with only one of the two percentages is still a reading: a critical week must not be dropped for a missing five-hour value.
+  if (fiveHourPct === null && weekPct === null) return null;
+  return { fiveHourPct, weekPct, resetsAtMs: resetMs(resetsAt), source };
 }
 
 function readHudSnapshot(omcRoot, sessionId, now) {
@@ -101,7 +103,15 @@ function readUsageCacheSnapshot(now) {
  * Both are read without the network. A source older than 15 minutes is no source.
  */
 export function readUsageSnapshot({ omcRoot, sessionId = sessionIdFromEnv(), now = Date.now() }) {
-  return readHudSnapshot(omcRoot, sessionId, now) ?? readUsageCacheSnapshot(now);
+  const hud = readHudSnapshot(omcRoot, sessionId, now);
+  // A HUD reading with the five-hour figure wins.
+  if (hud !== null && hud.fiveHourPct !== null) return hud;
+  const usage = readUsageCacheSnapshot(now);
+  if (hud === null || usage === null) return usage ?? hud;
+  // A HUD reading with only the week figure keeps it, and the usage cache supplies the five-hour figure. The week is the higher of the two,
+  // so a critical week from the session is not replaced by a calmer or older one from the cache.
+  const weeks = [hud.weekPct, usage.weekPct].filter((pct) => pct !== null);
+  return { ...usage, weekPct: Math.max(...weeks), source: hud.source };
 }
 
 /** The ultragoal goals of the legacy layout, `.omc/ultragoal/goals.json`. A missing or unreadable file has no goals. */
@@ -117,8 +127,8 @@ export function readGoals(omcRoot) {
 }
 
 function postureOf({ fiveHourPct, weekPct }) {
-  if (fiveHourPct >= CRITICAL_PERCENT || (weekPct ?? 0) >= CRITICAL_PERCENT) return 'critical';
-  if (fiveHourPct >= TIGHT_FIVE_HOUR_PERCENT || (weekPct ?? 0) >= TIGHT_WEEK_PERCENT) return 'tight';
+  if ((fiveHourPct ?? 0) >= CRITICAL_PERCENT || (weekPct ?? 0) >= CRITICAL_PERCENT) return 'critical';
+  if ((fiveHourPct ?? 0) >= TIGHT_FIVE_HOUR_PERCENT || (weekPct ?? 0) >= TIGHT_WEEK_PERCENT) return 'tight';
   return 'ample';
 }
 
@@ -147,9 +157,10 @@ export function buildHorizon({ snapshot, goals, now = Date.now() }) {
     ? ''
     : ` (resets in ${Math.max(0, Math.round((snapshot.resetsAtMs - now) / 60000))} min)`;
   const week = snapshot.weekPct === null ? '' : ` | week ${Math.round(snapshot.weekPct)}%`;
+  const fiveHour = snapshot.fiveHourPct === null ? '' : ` | 5h ${Math.round(snapshot.fiveHourPct)}%${resets}`;
   const head = [
     '[QUOTA HORIZON] Recommendation only; the order of work stays your decision.',
-    `Quota: ${posture} | 5h ${Math.round(snapshot.fiveHourPct)}%${resets}${week}`,
+    `Quota: ${posture}${fiveHour}${week}`,
     `Core goal: ${active ? clip(`${active.id} ${active.title ?? ''}`.trim(), CORE_GOAL_CHARS) : 'none in progress'}`,
   ];
   const tail = [ADVICE[posture], `basis: ${basis}`];

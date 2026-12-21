@@ -6,7 +6,27 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ToolDef } from '../../../mcp/tool-registry.js';
 import { toolsCommand } from '../tools-serve.js';
+
+// A tool that is not read-only and has no category: only OMC_TOOLS_HTTP_ALLOW lets the policy run it, so a test that runs it
+// proves that the CLI reads the allow list.
+const writeTool: ToolDef = {
+  name: 'fake_write',
+  description: 'changes something',
+  schema: {},
+  annotations: { readOnlyHint: false },
+  handler: async () => ({ content: [{ type: 'text', text: 'written' }] }),
+};
+
+// A read-only tool that ran and reported an error: the handler answers isError instead of throwing.
+const failingTool: ToolDef = {
+  name: 'fake_failing',
+  description: 'answers an error result',
+  schema: {},
+  annotations: { readOnlyHint: true },
+  handler: async () => ({ isError: true, content: [{ type: 'text', text: 'tool failed: bad input' }] }),
+};
 
 let dir: string;
 let logs: string[];
@@ -41,18 +61,41 @@ describe('omc tools call', () => {
     expect(process.exitCode ?? 0).toBe(0);
   });
 
-  it('exits 1 with the 404 envelope for a tool the policy does not allow', async () => {
-    await toolsCommand({ env: {} }).parseAsync(['call', 'state_clear', '--args', '{}'], { from: 'user' });
-    const body = JSON.parse(logs.join('\n')) as { ok: boolean; error: string };
-    expect(body.ok).toBe(false);
-    expect(process.exitCode).toBe(1);
-  });
-
-  it('honours OMC_TOOLS_HTTP_ALLOW', async () => {
-    await toolsCommand({ env: { OMC_TOOLS_HTTP_ALLOW: 'state_clear' } }).parseAsync(
+  it('exits 1 with the 404 envelope for a tool the policy does not allow, and does not run it', async () => {
+    await toolsCommand({ env: {} }).parseAsync(
       ['call', 'state_clear', '--args', JSON.stringify({ mode: 'ralph', workingDirectory: dir })],
       { from: 'user' },
     );
+    const body = JSON.parse(logs.join('\n')) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toBe('tool not found: state_clear');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('exits 1 when the tool ran and answered an error result', async () => {
+    await toolsCommand({ env: {}, tools: [failingTool] }).parseAsync(['call', 'fake_failing', '--args', '{}'], { from: 'user' });
+    const body = JSON.parse(logs.join('\n')) as { ok: boolean; result: { isError?: boolean } };
+    expect(body.ok).toBe(true);
+    expect(body.result.isError).toBe(true);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('refuses a tool that is not read-only when OMC_TOOLS_HTTP_ALLOW does not name it', async () => {
+    await toolsCommand({ env: {}, tools: [writeTool] }).parseAsync(['call', 'fake_write', '--args', '{}'], { from: 'user' });
+    const body = JSON.parse(logs.join('\n')) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toBe('tool not found: fake_write');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('runs a tool named in OMC_TOOLS_HTTP_ALLOW and exits 0 for its success', async () => {
+    await toolsCommand({ env: { OMC_TOOLS_HTTP_ALLOW: 'fake_write' }, tools: [writeTool] }).parseAsync(
+      ['call', 'fake_write', '--args', '{}'],
+      { from: 'user' },
+    );
+    const body = JSON.parse(logs.join('\n')) as { ok: boolean; result: { isError?: boolean } };
+    expect(body.ok).toBe(true);
+    expect(body.result.isError).not.toBe(true);
     expect(process.exitCode ?? 0).toBe(0);
   });
 

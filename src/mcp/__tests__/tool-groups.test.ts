@@ -47,7 +47,7 @@ describe('isToolGroupEnabled', () => {
 
 describe('group names', () => {
   it('has nineteen opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus acp, binary, memory-directives, artifact, testreport, web, review and secrets.
+    // The fourteen earlier opt-in groups (acp, binary and artifact included), plus memory-directives, testreport, web, review and secrets.
     expect(OPT_IN_GROUPS).toHaveLength(19);
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');

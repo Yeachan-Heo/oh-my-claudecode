@@ -3,6 +3,11 @@ name: graph-design
 description: Design an OMC graph descriptor through a guided interview grounded in repository evidence. Shows a diagram and every node text for acceptance, then saves and validates the descriptor. Running the graph is a separate request.
 argument-hint: "[what the pipeline should do]"
 disable-model-invocation: true
+metadata:
+  credits:
+    zeroshot: npm/zeroshot/skills/zeroshot-graph-design/SKILL.md
+    author: The Open Engine Company
+    license: MIT
 ---
 
 # Graph design
@@ -32,7 +37,7 @@ Read repository guidance (AGENTS.md, CONTRIBUTING, README), scripts (package.jso
 - `agent`: read-only, with only Read, Glob and Grep. An agent that must change files is a command node instead; say so when you propose one.
 - `human-approval`: exactly one fixed outgoing edge. It runs only interactively (`! omc graph run <file>`).
 - `human-ask` and `gate`: need `OMC_GRAPH_WAITS=1`; see the graph skill.
-- `conditional` and `back_edge`: built-in executors never emit a route, so the run fails with `route_required`. Prefer `fixed` edges and `fan_out`/`join` pairs.
+- `conditional` and `back_edge`: built-in executors emit a route only with `OMC_GRAPH_OUTPUT_ROUTE=on` (a `ROUTE:` or `SCORE:` line of the node result; see the graph skill). Without it the run fails with `route_required`. Prefer `fixed` edges and `fan_out`/`join` pairs.
 
 Set `timeout_ms` and `max_attempts` on each executable node and explain them in one sentence. Leave optional budgets unset unless the user asks for them.
 

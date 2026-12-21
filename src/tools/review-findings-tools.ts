@@ -53,6 +53,7 @@ export type FindingInput = z.infer<typeof findingSchema>;
 
 export const reportFindingsSchema = {
   level: z.enum(REVIEW_LEVELS).optional().describe('The review effort the findings came from.'),
+  session: z.string().max(200).optional().describe('Session to save under; default: the session the server started in'),
   findings: z.array(findingSchema).describe('The complete list. An empty array means nothing was found.'),
 };
 
@@ -268,9 +269,12 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
   if (!parsed.success) {
     return fail(parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
   }
-  const reviewId = process.env.CLAUDE_CODE_SESSION_ID;
+  // The server keeps the id of the session it started in, which stays the same after /clear. A reviewer that knows its session
+  // passes it as `session`, and the findings are saved under that id.
+  const reviewId = parsed.data.session ?? process.env.CLAUDE_CODE_SESSION_ID;
+  const explicitSession = parsed.data.session !== undefined;
   if (reviewId === undefined || !REVIEW_ID_PATTERN.test(reviewId)) {
-    return fail('report_findings needs CLAUDE_CODE_SESSION_ID: the findings are saved per session, and that id is not set.');
+    return fail('report_findings needs a session id: pass session, or start the server with CLAUDE_CODE_SESSION_ID set. The id is a file name: letters, digits, dots, dashes and underscores.');
   }
   const problem = checkFindings(parsed.data.findings);
   if (problem !== undefined) return fail(problem);
@@ -286,7 +290,9 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
     findings,
   };
   atomicWriteJsonSync(reviewFilePath(reviewId), review);
-  return ok(`Saved ${review.findings.length} finding(s) for review ${reviewId}: verdict ${review.verdict}. Nothing else changed.`);
+  const saved = `Saved ${review.findings.length} finding(s) for review ${reviewId}: verdict ${review.verdict}. Nothing else changed.`;
+  // /clear does not change the id the server started in: without `session` the findings may land on an old review's file.
+  return ok(explicitSession ? saved : `${saved} The id is the session the server started in: after /clear, pass session with the current session id to save under it.`);
 }
 
 export const reportFindingsTool = {

@@ -246,6 +246,8 @@ export const TeamPaths = {
     `.omc/state/team/${teamName}/recovery/attempts`,
   recoveryAttempt: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/attempts/${recoveryId}.json`,
+  recoveryRefusalSettlement: (teamName: string, recoveryId: string) =>
+    `.omc/state/team/${teamName}/recovery/refusal-settlement/${recoveryId}.json`,
   recoveryActivation: (teamName: string, recoveryId: string, paneAttemptId: string) =>
     `.omc/state/team/${teamName}/recovery/activation/${recoveryId}/${paneAttemptId}`,
   recoveryReady: (teamName: string, recoveryId: string, paneAttemptId: string) =>

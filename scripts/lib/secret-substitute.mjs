@@ -1,25 +1,37 @@
 // Secret markers in a Bash command (OMC_ENABLE_TOOLS=secrets). The model writes {{omc-secret:NAME}}; the PreToolUse hook
 // replaces it in the command it runs, as the last step before the output. An env secret becomes a read through
-// `omc secret get NAME --nonce N`: the nonce is one use and valid for 60 seconds. The model cannot write that read itself, and a
-// command that tries is refused. The host check reads the text of the command: it is a guard, not a sandbox.
+// `omc secret get NAME --nonce N`: the nonce is one use and valid for ten minutes. The model cannot write that read, or the
+// `omc secret proxy` wrapper of a protected marker, itself: a command that tries is refused. The host check reads the text of the command: it is a guard, not a sandbox. The hook asks the
+// person before a rewritten command runs, and shows the command as the model wrote it.
 
+import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { resolve, sep } from 'node:path';
 import { issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
 
 const MARKER = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}/g;
 const MARKER_START = /\{\{omc-secret:/;
-const MODEL_SECRET_GET = /\bomc\s+secret\s+get\b/;
+const MARKER_STARTS = /\{\{omc-secret:/g;
+// The commands only the hook writes: the nonce read (`omc secret get`) and the wrapper of a protected marker (`omc secret proxy`
+// with its command). `omc secret proxy doctor` is the person's diagnostic and stays allowed.
+const MODEL_HOOK_ONLY = /\bomc\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b))/;
 // The host of an http(s) URL: without scheme, userinfo, port or path.
 const URL_HOST = /\bhttps?:\/\/(?:[^/\s"'`<>?#@]*@)?([^/\s"'`<>?#:]+)/gi;
+// A Bash command that names the secrets directory, its store or its CA: `.omc/secrets`, `$OMC_HOME/secrets`, `secrets/store.json`.
+const STORE_NAMED_IN_BASH = /\.omc\/secrets\b|OMC_HOME\}?\/secrets\b|secrets\/(?:store\.json|ca\b|egress\.jsonl)/;
+const STORE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const SEARCH_TOOLS = new Set(['Grep', 'Glob']);
+const STORE_DENIED = '[SECRETS] the secret store is not read or changed by the agent: it holds every stored value. Use secret_list for the names, or ask the person to set a value.';
 
 /** True when the command holds a secret marker. */
 export function hasSecretMarker(command) {
   return typeof command === 'string' && MARKER_START.test(command);
 }
 
-/** The refusal for a command the model wrote with `omc secret get`, or null. */
+/** The refusal for a command the model wrote with `omc secret get` or `omc secret proxy` (not `doctor`), or null. */
 export function denyModelSecretGet(command) {
-  if (typeof command !== 'string' || !MODEL_SECRET_GET.test(command)) return null;
-  return '[SECRETS] omc secret get is run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead.';
+  if (typeof command !== 'string' || !MODEL_HOOK_ONLY.test(command)) return null;
+  return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead.';
 }
 
 /** The host names of the http(s) URLs in a command, lowercased. */
@@ -32,18 +44,48 @@ function shellQuote(text) {
   return `'${text.replace(/'/g, `'\\''`)}'`;
 }
 
+// The quoting at a position of a command: 'single', 'double' or 'bare'. A backslash escapes the next character outside single quotes.
+function quotingAt(command, index) {
+  let state = 'bare';
+  for (let i = 0; i < index; i += 1) {
+    const ch = command[i];
+    if (state === 'single') {
+      if (ch === "'") state = 'bare';
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (state === 'double') {
+      if (ch === '"') state = 'bare';
+    } else if (ch === "'") {
+      state = 'single';
+    } else if (ch === '"') {
+      state = 'double';
+    }
+  }
+  return state;
+}
+
 /**
  * Replaces the markers of a command. Returns null when the command has no marker; `{ command }` with every marker replaced;
- * or `{ deny }` with the reason, when a marker names no stored secret, or a secret the command may not use.
+ * or `{ deny }` with the reason, when a marker is malformed, names no stored secret, sits in single quotes, or names a secret the
+ * command may not use.
  *
- * An env marker becomes a nonce read. A protected marker becomes the variable `$NAME`, and the whole command runs under
+ * An env marker becomes a nonce read: `$(omc secret get NAME --nonce N)` inside double quotes, `"$(...)"` where it stands bare. A
+ * protected marker becomes the variable `${NAME}`, and the whole command runs under
  * `omc secret proxy --names NAME -- bash -c '<command>'`, which starts the egress proxy for that command only. The host text check
  * applies to env secrets only: the proxy checks the host of every request for a protected secret.
  */
 export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.now() } = {}) {
   if (!hasSecretMarker(command)) return null;
+  const matches = [...command.matchAll(MARKER)];
+  if ((command.match(MARKER_STARTS) ?? []).length !== matches.length) {
+    return { deny: '[SECRETS] a secret marker is {{omc-secret:NAME}} with NAME in capitals, for example {{omc-secret:STRIPE_KEY}}' };
+  }
   const entries = new Map(loadEntries(dir).map((entry) => [entry.name, entry]));
-  const names = [...new Set([...command.matchAll(MARKER)].map((match) => match[1]))];
+  const names = [...new Set(matches.map((match) => match[1]))];
   const hosts = hostsIn(command);
   for (const name of names) {
     const entry = entries.get(name);
@@ -61,10 +103,54 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
       return { deny: `[SECRETS] ${name} may not be sent to ${outside.join(', ')}: allowed hosts are ${entry.allowedHosts.join(', ')}` };
     }
   }
+  for (const match of matches) {
+    if (quotingAt(command, match.index) === 'single') {
+      return { deny: `[SECRETS] ${match[1]} is written inside single quotes, where it is not read: move the marker out of the quotes` };
+    }
+  }
   const protectedNames = names.filter((name) => entries.get(name).kind === 'protected');
-  const replaced = command.replace(MARKER, (_, name) => (entries.get(name).kind === 'protected'
-    ? `$${name}`
-    : `"$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})"`));
+  const replaced = command.replace(MARKER, (_, name, offset, whole) => {
+    if (entries.get(name).kind === 'protected') return `\${${name}}`;
+    const read = `$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})`;
+    return quotingAt(whole, offset) === 'double' ? read : `"${read}"`;
+  });
   if (protectedNames.length === 0) return { command: replaced };
   return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(replaced)}` };
+}
+
+// An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed.
+function canonical(path, base) {
+  const expanded = path === '~' || path.startsWith('~/') ? resolve(homedir(), path.slice(2)) : path;
+  const absolute = resolve(base, expanded);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+function within(child, parent) {
+  return child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
+}
+
+/**
+ * The refusal for a call that reads, searches or changes the secret store, or for a Bash command that names it, or null. The
+ * store holds every value in plain text, so the agent's file tools may not reach it (a Grep whose search root contains it is
+ * refused too). The Bash check reads the text of the command: it is a guard, not a sandbox.
+ */
+export function secretStoreDenial(toolName, toolInput, { dir = secretsDir(), cwd = process.cwd() } = {}) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (toolName === 'Bash') {
+    const command = typeof input.command === 'string' ? input.command : '';
+    if (command.includes(resolve(dir)) || STORE_NAMED_IN_BASH.test(command)) return STORE_DENIED;
+    return null;
+  }
+  if (!STORE_TOOLS.has(toolName) && !SEARCH_TOOLS.has(toolName)) return null;
+  const root = canonical(dir, cwd);
+  if (STORE_TOOLS.has(toolName)) {
+    const file = input.file_path ?? input.notebook_path ?? input.path;
+    return typeof file === 'string' && within(canonical(file, cwd), root) ? STORE_DENIED : null;
+  }
+  const scope = canonical(typeof input.path === 'string' ? input.path : cwd, cwd);
+  return within(root, scope) || within(scope, root) ? STORE_DENIED : null;
 }

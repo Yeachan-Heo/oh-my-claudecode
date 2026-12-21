@@ -87,6 +87,7 @@ export function parseJudgeResponse(text: string, rubric: Rubric): { criteria: Ju
   const names = new Set(rubric.criteria.map((criterion) => criterion.name));
   const seen = new Set<string>();
   const typed: JudgeCriterion[] = criteria.map((entry) => {
+    if (typeof entry !== 'object' || entry === null) throw invalidResponse('a criterion is not an object');
     const item = entry as Partial<JudgeCriterion>;
     if (typeof item.id !== 'string' || !names.has(item.id)) throw invalidResponse('unknown criterion id');
     if (seen.has(item.id)) throw invalidResponse('duplicate criterion id');

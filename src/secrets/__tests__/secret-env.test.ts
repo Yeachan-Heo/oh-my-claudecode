@@ -13,6 +13,7 @@ const STRIPE_CALL = 'curl -H "Authorization: Bearer {{omc-secret:STRIPE_KEY}}" h
 let home: string;
 let dir: string;
 let savedEnv: Record<string, string | undefined>;
+let errors: string[];
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'secret-env-'));
@@ -20,6 +21,8 @@ beforeEach(() => {
   savedEnv = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS };
   process.env.OMC_HOME = join(home, 'omc');
   process.env.OMC_ENABLE_TOOLS = 'secrets';
+  errors = [];
+  vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
   store.setSecret(dir, { name: 'STRIPE_KEY', kind: 'env', value: VALUE, allowedHosts: ['api.stripe.com'] });
 });
 
@@ -29,17 +32,32 @@ afterEach(() => {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
+  process.exitCode = undefined;
   rmSync(home, { recursive: true, force: true });
 });
 
 describe('env secrets in a Bash command', () => {
-  it('replaces the marker with a one-use nonce read, and the value is not in the command', () => {
+  it('replaces a marker inside double quotes with a nonce read that stays inside them, and the value is not in the command', () => {
     const result = rewriteSecretCommand(STRIPE_CALL, { dir });
     expect(result).not.toBeNull();
     expect(result?.deny).toBeUndefined();
-    expect(result?.command).toMatch(/"\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)"/);
+    expect(result?.command).toMatch(/Bearer \$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)"/);
     expect(result?.command).not.toContain(VALUE);
     expect(result?.command).not.toContain('{{omc-secret');
+  });
+
+  it('quotes the nonce read when the marker stands bare', () => {
+    const result = rewriteSecretCommand('printf %s {{omc-secret:STRIPE_KEY}} https://api.stripe.com/x', { dir });
+    expect(result?.command).toMatch(/"\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)"/);
+  });
+
+  it('refuses a marker inside single quotes, where it would not be read', () => {
+    expect(rewriteSecretCommand("curl -H 'Authorization: {{omc-secret:STRIPE_KEY}}' https://api.stripe.com/x", { dir })?.deny)
+      .toMatch(/single quotes/);
+  });
+
+  it('refuses a marker whose name is not in capitals, instead of sending the literal marker', () => {
+    expect(rewriteSecretCommand('echo {{omc-secret:stripe_key}}', { dir })?.deny).toMatch(/secret marker/);
   });
 
   it('writes a rewritten command that the shell parses', () => {
@@ -65,10 +83,18 @@ describe('env secrets in a Bash command', () => {
     expect(denyModelSecretGet('omc secret get STRIPE_KEY')).toMatch(/omc secret get/);
     expect(denyModelSecretGet('echo hello')).toBeNull();
   });
+
+  it('refuses a wrapper the model wrote with omc secret proxy, and allows proxy doctor', () => {
+    expect(denyModelSecretGet('omc secret proxy --names STRIPE_KEY -- bash -c "curl -H \"Authorization: Bearer $STRIPE_KEY\" https://api.stripe.com/v1"')).toMatch(/\{\{omc-secret:NAME\}\}/);
+    expect(denyModelSecretGet('omc secret proxy --names STRIPE_KEY')).not.toBeNull();
+    expect(denyModelSecretGet('omc secret proxy -- curl https://x.test')).not.toBeNull();
+    expect(denyModelSecretGet('echo ok && omc secret proxy --names=STRIPE_KEY -- env')).not.toBeNull();
+    expect(denyModelSecretGet('omc secret proxy doctor')).toBeNull();
+  });
 });
 
 describe('omc secret get', () => {
-  it('prints the value once for a valid nonce and refuses the same nonce again', async () => {
+  it('prints the value once for a valid nonce and reports the same nonce as spent', async () => {
     const nonce = store.issueNonce(dir, 'STRIPE_KEY', Date.now());
     const written: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
@@ -77,17 +103,27 @@ describe('omc secret get', () => {
     });
     await secretCommand().parseAsync(['node', 'secret', 'get', 'STRIPE_KEY', '--nonce', nonce], { from: 'node' });
     expect(written.join('')).toBe(VALUE);
-    await expect(secretCommand().parseAsync(['node', 'secret', 'get', 'STRIPE_KEY', '--nonce', nonce], { from: 'node' }))
-      .rejects.toThrow(/not valid|already used/);
+    await secretCommand().parseAsync(['node', 'secret', 'get', 'STRIPE_KEY', '--nonce', nonce], { from: 'node' });
+    expect(errors.join('\n')).toMatch(/not valid|already used/);
+    expect(process.exitCode).toBe(1);
   });
 
-  it('refuses a call without a nonce, and a nonce that is not issued', async () => {
-    await expect(secretCommand().parseAsync(['node', 'secret', 'get', 'STRIPE_KEY'], { from: 'node' })).rejects.toThrow();
-    await expect(secretCommand().parseAsync(['node', 'secret', 'get', 'STRIPE_KEY', '--nonce', 'made-up'], { from: 'node' }))
-      .rejects.toThrow(/not valid/);
+  it('reports a call without a nonce, and a nonce that is not issued, with exit code 1 and no stack trace', async () => {
+    await secretCommand().parseAsync(['node', 'secret', 'get', 'STRIPE_KEY'], { from: 'node' });
+    expect(errors.join('\n')).toMatch(/nonce is required/);
+    expect(errors.join('\n')).not.toMatch(/\n\s+at /);
+    process.exitCode = undefined;
+    await secretCommand().parseAsync(['node', 'secret', 'get', 'STRIPE_KEY', '--nonce', 'made-up'], { from: 'node' });
+    expect(errors.join('\n')).toMatch(/not valid/);
+    expect(process.exitCode).toBe(1);
   });
 
-  it('refuses a nonce older than its 60 seconds', () => {
+  it('accepts a nonce redeemed within the ten minutes it lasts, the time a person may take to approve a command', () => {
+    const nonce = store.issueNonce(dir, 'STRIPE_KEY', 1_000);
+    expect(store.redeemNonce(dir, 'STRIPE_KEY', nonce, 1_000 + 9 * 60_000)).toBe(VALUE);
+  });
+
+  it('refuses a nonce older than NONCE_TTL_MS', () => {
     const nonce = store.issueNonce(dir, 'STRIPE_KEY', 1_000);
     expect(() => store.redeemNonce(dir, 'STRIPE_KEY', nonce, 1_000 + store.NONCE_TTL_MS + 1)).toThrow(/expired/);
   });

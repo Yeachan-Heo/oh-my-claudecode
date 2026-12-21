@@ -1,6 +1,7 @@
 import { readFileSync } from "fs";
 import { join } from "path";
 import { describe, expect, it } from "vitest";
+import { planReview } from "../../src/features/review-plan/index.js";
 
 // The review skill points to the unit and angle references that `omc review plan` feeds. These checks hold the pointers
 // and the headings that the skill relies on.
@@ -47,5 +48,24 @@ describe("review skill: unit and angle references", () => {
   it("gates angle 1e on wrapperSignal, which runs unless the signal is explicitly false", () => {
     expect(angles).toContain("wrapperSignal");
     expect(angles).toMatch(/not explicitly `false`/);
+  });
+
+  it("keeps the unit mode opt-in behind --units, so an ordinary review runs as before", () => {
+    const section = skill.slice(skill.indexOf("## Review units"), skill.indexOf("## Rules"));
+
+    expect(section).toContain("`--units`");
+  });
+
+  it("ties the command the skill runs to the CLI flags and the plan JSON keys", () => {
+    const cli = readFileSync(join(REPO_ROOT, "src/cli/commands/review.ts"), "utf-8");
+    const plan = planReview("a".repeat(40), []);
+
+    expect(skill).toContain("omc review plan --base <ref> --json");
+    expect(cli).toContain("[--base REF]");
+    expect(cli).toContain("[--json]");
+    for (const key of ["units", "excluded", "wrapperSignal"]) {
+      expect(Object.keys(plan)).toContain(key);
+      expect(skill).toContain(key);
+    }
   });
 });

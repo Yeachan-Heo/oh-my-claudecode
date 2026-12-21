@@ -35,7 +35,8 @@ export function evaluateGate(
   const gate = spec.gate;
   const elapsed = nowMs - startedAtMs;
   if (gate.type === "timer") {
-    if (elapsed >= gate.wait_ms) return { status: "satisfied" };
+    // A wait longer than the timeout cannot end before the deadline: such a gate expires at its deadline and is never satisfied after it.
+    if (gate.wait_ms <= spec.timeout_ms && elapsed >= gate.wait_ms) return { status: "satisfied" };
     return { status: elapsed >= spec.timeout_ms ? "expired" : "open" };
   }
   // A diagnosed open (gh failed or unreadable) still expires: the deadline is checked before the diagnosis is returned.
