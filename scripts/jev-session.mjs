@@ -47,14 +47,12 @@ import { maskSecrets } from './lib/jev-mask.mjs';
 import { PRIVATE_PATH_MARKER as SHARED_PATH_MARKER, privatePathMask as sharedPrivatePathMask } from './lib/jev-private-paths.mjs';
 import { capEffort, decideRoutingFromAnswers, getModelRoutingQuestions, parseUseMarker, resolveMaxEffort, ROUTING_TIERS } from './lib/jev-routing.mjs';
 import { recordJevShadow, setJevHookContext } from './lib/jev-shadow.mjs';
-import { resolveJevLogDir, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
+import { jevSessionStrict, resolveJevLogDir, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { countSessions, poolEnabled, releaseSession, reserveSession, sessionLimit } from './lib/jev-pool.mjs';
 import { appendRegularFile, readRegularFile } from './lib/regular-file.mjs';
 
 const POINT = 'session-routing';
-// OMC_JEV_SESSION_STRICT=1 turns on the stricter reading of the launcher's inputs: the suffix rule of parseJevCore for named entries, a
-// case-insensitive OFF, and the trust walk from the real path with the worktree listing. By default the released reading runs.
-const sessionStrict = (env) => String(env.OMC_JEV_SESSION_STRICT ?? '').trim() === '1';
+// OMC_JEV_SESSION_STRICT=1 (jevSessionStrict) also turns on the trust walk from the real path with the worktree listing.
 const ROLES = ['coordinator', 'worker'];
 const BRIEF_MAX_BYTES = 400_000;
 const MODES = ['shadow', 'active', 'off'];
@@ -107,14 +105,14 @@ function parseArgs(argv) {
 
 // The mode of the point from OMC_JEV: undefined when the point is not named (the default is then shadow), else shadow, active or off.
 export function namedLauncherMode(env = process.env) {
-  const strict = sessionStrict(env);
+  const strict = jevSessionStrict(env);
   let mode;
   for (const entry of String(env.OMC_JEV || '').split(',')) {
     const token = entry.trim();
     const colon = token.lastIndexOf(':');
     const name = colon === -1 ? token : token.slice(0, colon);
     if (name !== POINT) continue;
-    const suffix = colon === -1 ? '' : strict ? token.slice(colon + 1).trim().toLowerCase() : token.slice(colon + 1);
+    const suffix = colon === -1 ? '' : strict ? token.slice(colon + 1).trim().toLowerCase() : token.slice(colon + 1).toLowerCase();
     if (strict && colon !== -1 && !['active', 'shadow', 'off'].includes(suffix)) continue; // as parseJevCore: other suffixes are ignored
     mode = suffix === 'active' ? 'active' : suffix === 'off' ? 'off' : 'shadow';
   }
@@ -123,7 +121,7 @@ export function namedLauncherMode(env = process.env) {
 
 export function resolveLauncherMode({ mode: modeArg }, env = process.env) {
   const globalOff = String(env.OMC_JEV || '').trim();
-  if ((sessionStrict(env) ? globalOff.toLowerCase() : globalOff) === 'off') return 'off'; // the global switch (as parseJevEnv); --mode does not break it
+  if ((jevSessionStrict(env) ? globalOff.toLowerCase() : globalOff) === 'off') return 'off'; // the global switch (as parseJevEnv); --mode does not break it
   const wanted = modeArg || env.OMC_JEV_SESSION_MODE || namedLauncherMode(env) || 'shadow';
   return MODES.includes(wanted) ? wanted : 'shadow'; // a bad value never turns active on
 }
@@ -215,7 +213,7 @@ export function checkTrust(dir, env = process.env) {
     if (!existsSync(configFile)) return { verdict: 'unknown', reason: 'no-config', configFile };
     const config = JSON.parse(readRegularFile(configFile));
     if (!config || typeof config !== 'object' || !config.projects || typeof config.projects !== 'object') return { verdict: 'unknown', reason: 'no-projects', configFile };
-    const found = trustCandidates(dir, sessionStrict(env));
+    const found = trustCandidates(dir, jevSessionStrict(env));
     if (found.unknown) return { verdict: 'unknown', reason: found.unknown, configFile };
     const trustedAt = [...found.candidates].find((p) => config.projects[p]?.hasTrustDialogAccepted);
     return trustedAt ? { verdict: 'trusted', trustedAt, configFile } : { verdict: 'untrusted', configFile };

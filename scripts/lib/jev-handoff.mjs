@@ -10,8 +10,8 @@
 //   OMC_JEV_HANDOFF_FILE      base name of the handoff file (default HANDOFF.md)
 //   OMC_JEV_HANDOFF_MARKER    the takeover line the successor appends: "<marker> <successor name> <ISO time>" (default "TAKEN OVER:")
 //   OMC_JEV_HANDOFF_COMMAND   the launcher command allowed in handoff mode and printed in the steps (default jev-session);
-//                             the first word of a Bash command must be this name or a path to the same file as the launcher
-//                             found on PATH (a wrapper on PATH that runs scripts/jev-session.mjs)
+//                             the first word of a Bash command must be this name or a path whose base name is it (with
+//                             OMC_JEV_HANDOFF_STRICT=1: a path to the same file as the launcher found on PATH, a wrapper that runs scripts/jev-session.mjs)
 //   OMC_JEV_HANDOFF_WARN_MIB  warning threshold in MiB (default 20); OMC_JEV_HANDOFF_STEP_MIB: the growth between warnings (default 1)
 import { createHash } from 'crypto';
 import { existsSync, lstatSync, readSync, closeSync, realpathSync, statSync } from 'fs';
@@ -90,8 +90,8 @@ export function isHandoffFileName(path, env = process.env) {
 // Strict (OMC_JEV_HANDOFF_STRICT=1): Bash (PowerShell) in handoff mode only with one launcher command: the first word is the launcher command, or a path whose real
 // path is the real path of the launcher found on PATH; the arguments are only --role, --brief, --name and --coordinator, once each
 // (launcherArgs). Refused: `;`, `&`, `|`, `<`, `>`, `$`, backtick, globs and braces, a new line, a doubled quote, in bash a backslash and, in PowerShell, a double quote inside a word.
-// The switch OMC_JEV_HANDOFF_STRICT=1 turns on the strict grammar (launcherArgs) and the launcher-on-PATH rule. By default the released check
-// runs, with one addition (launcherPathSafe): a bare launcher word is refused when an empty or relative PATH entry comes before the launcher.
+// The switch OMC_JEV_HANDOFF_STRICT=1 turns on the strict grammar (launcherArgs) and the launcher-on-PATH rule: a bare launcher word is refused
+// when an empty or relative PATH entry comes before the launcher. By default the released check runs.
 function handoffStrict(env) {
   return String(env?.OMC_JEV_HANDOFF_STRICT ?? '').trim() === '1';
 }
@@ -109,20 +109,8 @@ function releasedLauncherCommand(command, env) {
   if (!text || /[;&|<>`\n\r]|\$\(/.test(text)) return false;
   const first = text.split(/\s+/)[0];
   const name = launcherCommand(env);
-  if (first === name) return launcherPathSafe(name, env);
+  if (first === name) return true;
   return basename(first.replace(/\\/g, '/')) === name;
-}
-
-// The bare launcher word and the PATH: the shell searches an empty or relative entry (the working directory) before the launcher, so no
-// launcher is trusted on such a PATH. An entry after the launcher is never reached. Without PATH the word passes, as released.
-function launcherPathSafe(name, env) {
-  const path = env?.PATH;
-  if (path === undefined) return true;
-  for (const dir of String(path).split(delimiter)) {
-    if (!isAbsolute(dir)) return false;
-    try { if (statSync(join(dir, name)).isFile()) return true; } catch { /* not in this directory */ }
-  }
-  return true;
 }
 
 // The words of a command line as the shell passes them to the launcher (quotes removed), or null for a construct this check does not
@@ -259,6 +247,11 @@ function argumentValue(command, name) {
   return m ? (m[2] ?? m[3] ?? m[1]).trim() : '';
 }
 
+// The flag appears more than once: argumentValue reads the first value, the launcher reads the last one, so the call is refused instead.
+function repeatedFlag(command, name) {
+  return [...String(command || '').matchAll(new RegExp(`(?:^|\\s)--${name}(?=[\\s=]|$)`, 'g'))].length > 1;
+}
+
 // The outcome of the last launcher call of this handoff, from the launcher's own journal (sessions.jsonl in the Jev log directory, with
 // its rotated archives): the hook sees a launcher call only before it runs, so the journal is the only evidence whether a session was
 // started. 'started': a row for this brief since the call whose starter exited 0; 'failed': a row for this brief since the call that is
@@ -332,7 +325,7 @@ export function handoffModeTools(toolName, toolInput, { cwd = '', sessionStateDi
     const handoffState = state && typeof state === 'object' ? state : null;
     const brief = handoffStrict(env)
       ? launcherArgs(command, env, { cwd, shell: toolName === 'PowerShell' ? 'powershell' : 'bash' })?.brief
-      : isLauncherCommand(command, env) ? argumentValue(command, 'brief') : '';
+      : (isLauncherCommand(command, env) && !repeatedFlag(command, 'brief') ? argumentValue(command, 'brief') : '');
     if (!handoffState?.handoff_path || !brief) return false;
     if (resolve(brief) !== resolve(String(handoffState.handoff_path))) return false;
     return launcherGate({ state: handoffState, logDir, now, env }).allow;

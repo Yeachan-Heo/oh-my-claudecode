@@ -263,7 +263,8 @@ export function jevProfilePoints(env = process.env) {
  */
 export function parseJevEnv(point, env = process.env, permissionMode) {
   const raw = (env.OMC_JEV || "").trim();
-  if (!jevMayAsk(env) || raw.toLowerCase() === "off") return "off";
+  const strict = jevSessionStrict(env);
+  if (!jevMayAsk(env) || (strict ? raw.toLowerCase() : raw) === "off") return "off";
   // The profile lists its points (shadow) before the OMC_JEV entries, which decide the points they name.
   const profile = jevProfilePoints(env);
   let sawAll = false;
@@ -277,11 +278,13 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
     if (!token) continue;
     const colon = token.lastIndexOf(":");
     const name = colon === -1 ? token : token.slice(0, colon);
-    const modifier = colon === -1 ? "" : token.slice(colon + 1).trim().toLowerCase();
-    // Only active, shadow and off are modifiers: an entry with any other suffix is ignored (as parseJevCore).
-    if (colon !== -1 && !["active", "shadow", "off"].includes(modifier)) continue;
+    const suffix = colon === -1 ? "" : token.slice(colon + 1);
+    const offSuffix = suffix.trim().toLowerCase(); // `point: off` is off, with the spaces trimmed as before
+    const modifier = strict ? offSuffix : suffix.toLowerCase();
+    // Strict: only active, shadow and off are modifiers; an entry with any other suffix is ignored (as parseJevCore).
+    if (strict && colon !== -1 && !["active", "shadow", "off"].includes(modifier)) continue;
     const isActive = modifier === "active";
-    const isOff = modifier === "off";
+    const isOff = offSuffix === "off";
     if (name === "all") {
       if (isOff) {
         // `all:off` withdraws the wildcard instead of enabling it.
@@ -289,8 +292,9 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
         activateAll = false;
       } else {
         sawAll = true;
-        // The last `all` entry decides, as in parseJevCore: a bare `all` clears an earlier `all:active`.
-        activateAll = isActive;
+        // Strict: the last `all` entry decides, so a bare `all` clears an earlier `all:active`.
+        if (isActive) activateAll = true;
+        else if (strict) activateAll = false;
       }
     } else if (name === point) {
       explicitShadow = modifier === "shadow"; // `point:shadow` wins over `all:active` and over an earlier `point:active` (last entry of the name wins)
@@ -301,8 +305,9 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
       } else {
         off = false;
         listed = true;
-        // The last entry of the name decides: a bare entry after `point:active` clears the activation.
-        active = isActive;
+        // Strict: the last entry of the name decides, so a bare entry after `point:active` clears the activation.
+        if (isActive) active = true;
+        else if (strict) active = false;
       }
     }
   }
@@ -539,6 +544,14 @@ async function logDirFor(env) {
 /** The Jev endpoint every channel sends to. Mirror of `endpoint` in config.ts. */
 export function resolveJevEndpoint(env = process.env) {
   return env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT;
+}
+
+/**
+ * OMC_JEV_SESSION_STRICT=1 turns on the stricter reading of OMC_JEV in every channel (the switch of the session launcher): the suffix rule,
+ * the last entry of a name deciding, and a case-insensitive `off` for the whole variable. By default the released reading runs.
+ */
+export function jevSessionStrict(env = process.env) {
+  return String(env.OMC_JEV_SESSION_STRICT ?? "").trim() === "1";
 }
 
 /**
