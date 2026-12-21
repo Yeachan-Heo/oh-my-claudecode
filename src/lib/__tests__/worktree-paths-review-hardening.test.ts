@@ -31,6 +31,7 @@ describe('worktree-paths review hardening', () => {
   let originalHome: string | undefined;
   let originalTmpdir: string | undefined;
   let originalConfigDir: string | undefined;
+  let originalTmpRootsSensitive: string | undefined;
 
   beforeEach(() => {
     scratch = [];
@@ -38,6 +39,7 @@ describe('worktree-paths review hardening', () => {
     originalHome = process.env.HOME;
     originalTmpdir = process.env.TMPDIR;
     originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    originalTmpRootsSensitive = process.env.OMC_STATE_TMP_ROOTS_SENSITIVE;
     clearWorktreeCache();
     vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   });
@@ -47,6 +49,7 @@ describe('worktree-paths review hardening', () => {
     restoreEnv('HOME', originalHome);
     restoreEnv('TMPDIR', originalTmpdir);
     restoreEnv('CLAUDE_CONFIG_DIR', originalConfigDir);
+    restoreEnv('OMC_STATE_TMP_ROOTS_SENSITIVE', originalTmpRootsSensitive);
     vi.restoreAllMocks();
     clearWorktreeCache();
     for (const dir of scratch) {
@@ -78,12 +81,26 @@ describe('worktree-paths review hardening', () => {
     expect(existsSync(join(anchor, '.omc', 'state', 'sibling-retrofit-warned-session-valid-1.json'))).toBe(true);
   });
 
-  it('treats /tmp subdirectories as sensitive when TMPDIR points elsewhere', () => {
+  it('treats only the exact /tmp and /private/tmp as sensitive by default when TMPDIR points elsewhere', () => {
     const elsewhere = makeTempDir('tmpdir-elsewhere-');
     scratch.push(elsewhere);
     process.env.TMPDIR = elsewhere;
+    delete process.env.OMC_STATE_TMP_ROOTS_SENSITIVE;
 
-    expect(isSensitiveStateLocation('/tmp/omc-sensitive-probe')).toBe(true);
+    expect(isSensitiveStateLocation('/tmp')).toBe(true);
+    expect(isSensitiveStateLocation('/private/tmp')).toBe(true);
+    expect(isSensitiveStateLocation('/tmp/omc-sensitive-probe')).toBe(false);
+  });
+
+  it('treats /tmp and /private/tmp subdirectories as sensitive when OMC_STATE_TMP_ROOTS_SENSITIVE=1', () => {
+    const elsewhere = makeTempDir('tmpdir-elsewhere-');
+    scratch.push(elsewhere);
+    process.env.TMPDIR = elsewhere;
+    process.env.OMC_STATE_TMP_ROOTS_SENSITIVE = '1';
+
+    // Build the probe from the real /tmp: on macOS /tmp is a link to /private/tmp, and the root is compared canonically.
+    expect(isSensitiveStateLocation(join(realpathSync('/tmp'), 'omc-sensitive-probe'))).toBe(true);
+    expect(isSensitiveStateLocation('/private/tmp/omc-sensitive-probe')).toBe(true);
   });
 
   it('stops the workspace walk at $HOME when HOME is reached through a symlink', () => {
@@ -122,8 +139,8 @@ describe('worktree-paths review hardening', () => {
     expect(isValidTranscriptPath(join(linkConfig, 'projects', '-foo', 'missing.jsonl'))).toBe(true);
   });
 
-  it('rejects a transcript reached through a symlinked subdirectory whose target lies outside the allowed prefixes', () => {
-    const base = realpathSync(mkdtempSync(join('/var/tmp', 'cfg-subdir-')));
+  it('accepts a transcript reached through a projects directory that is itself a symlink to another disk', () => {
+    const base = realpathSync(mkdtempSync(join('/var/tmp', 'cfg-projects-link-')));
     scratch.push(base);
     const configDir = join(base, 'config');
     const elsewhere = join(base, 'elsewhere');
@@ -131,6 +148,20 @@ describe('worktree-paths review hardening', () => {
     mkdirSync(join(elsewhere, 'p'), { recursive: true });
     writeFileSync(join(elsewhere, 'p', 's.jsonl'), '');
     symlinkSync(elsewhere, join(configDir, 'projects'));
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+
+    expect(isValidTranscriptPath(join(configDir, 'projects', 'p', 's.jsonl'))).toBe(true);
+  });
+
+  it('rejects a transcript reached through a symlink inside projects whose target lies outside the allowed prefixes', () => {
+    const base = realpathSync(mkdtempSync(join('/var/tmp', 'cfg-subdir-')));
+    scratch.push(base);
+    const configDir = join(base, 'config');
+    const elsewhere = join(base, 'elsewhere');
+    mkdirSync(join(configDir, 'projects'), { recursive: true });
+    mkdirSync(join(elsewhere, 'p'), { recursive: true });
+    writeFileSync(join(elsewhere, 'p', 's.jsonl'), '');
+    symlinkSync(join(elsewhere, 'p'), join(configDir, 'projects', 'p'));
     process.env.CLAUDE_CONFIG_DIR = configDir;
 
     expect(isValidTranscriptPath(join(configDir, 'projects', 'p', 's.jsonl'))).toBe(false);
