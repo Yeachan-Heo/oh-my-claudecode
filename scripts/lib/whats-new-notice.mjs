@@ -18,8 +18,7 @@ function globalOmcStateRoot(env = process.env) {
     const stateDir = env.XDG_STATE_HOME || join(homedir(), '.local', 'state');
     return join(stateDir, 'omc');
   }
-  const userHome = process.platform === 'win32' ? env.USERPROFILE || env.HOME || homedir() : env.HOME || homedir();
-  return join(userHome, '.omc', 'state');
+  return join(homedir(), '.omc', 'state');
 }
 
 function readLedger(path) {
