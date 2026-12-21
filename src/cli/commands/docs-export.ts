@@ -11,6 +11,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 
 export const DOC_FORMATS = ['pptx', 'docx', 'pdf', 'md'] as const;
 export type DocFormat = (typeof DOC_FORMATS)[number];
@@ -75,7 +76,8 @@ function fail(message: string, code: number): number {
 
 /**
  * `omc docs export <file> --to <format>`: writes `<file>` converted to the format, next to the input unless `--out` names
- * the path. The output extension must match `--to`, so pandoc infers the same format the user asked for.
+ * the path. The output extension must match `--to`, so pandoc infers the same format the user asked for. The output path
+ * is locked across the existence check and the pandoc run, so concurrent exports cannot both pass the check.
  */
 export function docsExportCommand(input: string, options: DocsExportOptions): number {
   if (!isDocFormat(options.to)) {
@@ -105,6 +107,22 @@ export function docsExportCommand(input: string, options: DocsExportOptions): nu
     return fail(`output directory does not exist: ${outDir}`, 1);
   }
 
+  const initialTarget = outputTarget(outArg);
+  if (initialTarget === 'dangling') {
+    return fail(`output is a dangling symbolic link: ${outArg}`, 1);
+  }
+  try {
+    return withFileLockSync(
+      lockPathFor(initialTarget.path),
+      () => exportLocked(input, outArg, outDir, format, options),
+      { timeoutMs: PANDOC_TIMEOUT_MS + 10_000 },
+    );
+  } catch (error) {
+    return fail(`could not lock output ${outArg}: ${error instanceof Error ? error.message : String(error)}`, 1);
+  }
+}
+
+function exportLocked(input: string, outArg: string, outDir: string, format: DocFormat, options: DocsExportOptions): number {
   const target = outputTarget(outArg);
   if (target === 'dangling') {
     return fail(`output is a dangling symbolic link: ${outArg}`, 1);

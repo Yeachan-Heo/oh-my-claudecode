@@ -295,6 +295,18 @@ describe('whats-new consent', () => {
     expect(existsSync(`${settings}.bak`)).toBe(false);
   });
 
+  it('record on accepts OMC_JEV already listing compaction and keeps the other points', () => {
+    const settings = join(config, 'settings.json');
+    const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,compaction"\n  }\n}\n';
+    writeFileSync(settings, before);
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(0);
+    expect(readFileSync(settings, 'utf8')).toBe(before);
+    expect(existsSync(`${settings}.bak`)).toBe(false);
+    expect(readLedger(ledgerPath()).answered).toEqual({ OMC_JEV: 'on' });
+  });
+
   it('record on names the --force hazard when the existing value is a list of points', () => {
     const settings = join(config, 'settings.json');
     const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,skill-trigger"\n  }\n}\n';
