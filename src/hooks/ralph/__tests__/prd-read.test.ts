@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { ensurePrdForStartup, findPrdPath, getPrdPath, getSessionPrdPath, markStoryComplete, readPrd, readPrdFromPath } from '../prd.js';
 
 const PRD = {
@@ -98,6 +99,56 @@ describe('legacy subdirectory PRD locations', () => {
       else process.env.HOME = savedHome.HOME;
       if (savedHome.USERPROFILE === undefined) delete process.env.USERPROFILE;
       else process.env.USERPROFILE = savedHome.USERPROFILE;
+      if (savedState === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedState;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates a PRD from a legacy centralized submodule store before scaffolding', () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-prd-legacy-central-submodule-'));
+    const savedState = process.env.OMC_STATE_DIR;
+    const git = (cwd: string, args: string[]) => execFileSync('git', args, {
+      cwd,
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'test',
+        GIT_AUTHOR_EMAIL: 'test@test.com',
+        GIT_COMMITTER_NAME: 'test',
+        GIT_COMMITTER_EMAIL: 'test@test.com',
+      },
+    });
+    try {
+      const parent = join(base, 'parent');
+      const childRepo = join(base, 'child-repo');
+      mkdirSync(parent, { recursive: true });
+      mkdirSync(childRepo, { recursive: true });
+      git(parent, ['init', '--quiet']);
+      git(parent, ['commit', '--allow-empty', '-m', 'parent init']);
+      git(childRepo, ['init', '--quiet']);
+      git(childRepo, ['commit', '--allow-empty', '-m', 'child init']);
+      git(parent, ['-c', 'protocol.file.allow=always', 'submodule', 'add', childRepo, 'mysub']);
+      const nested = join(parent, 'mysub', 'nested');
+      mkdirSync(nested, { recursive: true });
+      process.env.OMC_STATE_DIR = join(base, 'central');
+      const legacyRoot = getOmcRoot(nested);
+      const normalizedRoot = getOmcRoot(join(parent, 'mysub'));
+      expect(legacyRoot).not.toBe(normalizedRoot);
+      mkdirSync(legacyRoot, { recursive: true });
+      const legacyPath = join(legacyRoot, 'prd.json');
+      writeFileSync(legacyPath, JSON.stringify({
+        ...PRD,
+        userStories: [{ ...PRD.userStories[0], title: 'legacy central story' }],
+      }));
+
+      expect(findPrdPath(nested)).toBe(legacyPath);
+      expect(readPrd(nested)?.userStories[0]?.title).toBe('legacy central story');
+      const startup = ensurePrdForStartup(nested, 'demo', 'main', 'desc');
+      expect(startup).toMatchObject({ ok: true, created: false, path: legacyPath });
+      expect(startup.prd?.userStories[0]?.title).toBe('legacy central story');
+      expect(existsSync(join(normalizedRoot, 'prd.json'))).toBe(false);
+    } finally {
       if (savedState === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedState;
       rmSync(base, { recursive: true, force: true });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* global process, console, setTimeout, clearTimeout */
 import { createRequire } from 'module';
-import { join } from 'path';
+import { join, resolve } from 'path';
 const require = createRequire(import.meta.url);
 import { readStdin } from './lib/stdin.mjs';
 const { roleOf, writeAgentRole } = require('./provider/lib/agent-role.cjs');
@@ -141,10 +141,24 @@ async function ownedTasksOf(data) {
   if (process.env.OMC_BG_JOBS_GATE !== '1') return [];
   try {
     const { hookSessionId } = await import('./lib/agent-result-store.mjs');
-    const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+    const { resolveLegacyOmcStateRoot, resolveOmcStateRoot } = await import('./lib/state-root.mjs');
     const { readOwnedJobs } = await import('./lib/owned-jobs.mjs');
-    const omcRoot = await resolveOmcStateRoot(typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd());
-    return readOwnedJobs(omcRoot, hookSessionId(data), data.agent_id);
+    const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+    const omcRoot = await resolveOmcStateRoot(cwd);
+    const sessionId = hookSessionId(data);
+    const current = readOwnedJobs(omcRoot, sessionId, data.agent_id);
+    let legacyRoot = null;
+    try {
+      legacyRoot = await resolveLegacyOmcStateRoot(cwd);
+    } catch {
+      // Keep the normalized records when the legacy root cannot be resolved.
+    }
+    if (!legacyRoot || resolve(legacyRoot) === resolve(omcRoot)) return current;
+    const legacy = readOwnedJobs(legacyRoot, sessionId, data.agent_id);
+    if (legacy.length === 0) return current;
+    if (current.length === 0) return legacy;
+    const legacyIds = new Set(legacy.map((job) => job?.id).filter((id) => typeof id === 'string' && id.length > 0));
+    return [...legacy, ...current.filter((job) => !legacyIds.has(job?.id))];
   } catch {
     return [];
   }

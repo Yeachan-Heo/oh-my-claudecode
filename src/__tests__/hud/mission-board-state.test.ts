@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   discoverTeamMissionBoardState,
@@ -12,11 +12,12 @@ import {
   recordMissionAgentStop,
   refreshMissionBoardState,
 } from '../../hud/mission-board.js';
-import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 
 const tempDirs: string[] = [];
 const originalHome = process.env.HOME;
 const originalUserProfile = process.env.USERPROFILE;
+const originalStateDir = process.env.OMC_STATE_DIR;
 
 function makeTempDir(): string {
   const dir = mkdtempSync(join(homedir(), 'omc-mission-board-'));
@@ -36,6 +37,8 @@ afterEach(() => {
   else process.env.HOME = originalHome;
   if (originalUserProfile === undefined) delete process.env.USERPROFILE;
   else process.env.USERPROFILE = originalUserProfile;
+  if (originalStateDir === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = originalStateDir;
 });
 
 describe('mission board state tracking', () => {
@@ -112,6 +115,81 @@ describe('mission board state tracking', () => {
     expect(readMissionBoardState(subdir, sessionId)?.missions.some((mission) => mission.agents.some((agent) => agent.ownership === 'agent-legacy-mission'))).toBe(true);
     expect(listMissionBoardSessionIds(subdir)).toContain(sessionId);
     expect(refreshMissionBoardState(subdir, { enabled: true }, sessionId).missions.some((mission) => mission.agents.some((agent) => agent.ownership === 'agent-legacy-mission'))).toBe(true);
+  });
+
+  it('probes a legacy centralized submodule mission snapshot before writing', () => {
+    const base = makeTempDir();
+    const git = (cwd: string, args: string[]) => execFileSync('git', args, {
+      cwd,
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'test',
+        GIT_AUTHOR_EMAIL: 'test@test.com',
+        GIT_COMMITTER_NAME: 'test',
+        GIT_COMMITTER_EMAIL: 'test@test.com',
+      },
+    });
+    const parent = join(base, 'parent');
+    const childRepo = join(base, 'child-repo');
+    mkdirSync(parent, { recursive: true });
+    mkdirSync(childRepo, { recursive: true });
+    git(parent, ['init', '--quiet']);
+    git(parent, ['commit', '--allow-empty', '-m', 'parent init']);
+    git(childRepo, ['init', '--quiet']);
+    git(childRepo, ['commit', '--allow-empty', '-m', 'child init']);
+    git(parent, ['-c', 'protocol.file.allow=always', 'submodule', 'add', childRepo, 'mysub']);
+    const nested = join(parent, 'mysub', 'nested');
+    mkdirSync(nested, { recursive: true });
+    process.env.OMC_STATE_DIR = join(base, 'central');
+    const sessionId = 'sess-central-submodule';
+    const legacyRoot = getOmcRoot(nested);
+    const normalizedRoot = getOmcRoot(getGitTopLevel(nested)!);
+    expect(legacyRoot).not.toBe(normalizedRoot);
+    const legacyFile = join(legacyRoot, 'state', 'sessions', sessionId, 'mission-state.json');
+    mkdirSync(dirname(legacyFile), { recursive: true });
+    writeFileSync(legacyFile, JSON.stringify({
+      updatedAt: '2026-03-09T07:00:00.000Z',
+      missions: [{
+        id: `session:${sessionId}:ultrawork`,
+        source: 'session',
+        name: 'ultrawork',
+        objective: 'Keep the running worker',
+        createdAt: '2026-03-09T07:00:00.000Z',
+        updatedAt: '2026-03-09T07:00:00.000Z',
+        status: 'running',
+        workerCount: 1,
+        taskCounts: { total: 1, pending: 0, blocked: 0, inProgress: 1, completed: 0, failed: 0 },
+        agents: [{
+          name: 'executor:worker-a',
+          role: 'executor',
+          ownership: 'worker-a',
+          status: 'running',
+          currentStep: 'Running A',
+          latestUpdate: 'Running A',
+          completedSummary: null,
+          updatedAt: '2026-03-09T07:00:00.000Z',
+        }],
+        timeline: [],
+      }],
+    }));
+
+    expect(readMissionBoardState(nested, sessionId)?.missions[0]?.agents[0]?.ownership).toBe('worker-a');
+    expect(listMissionBoardSessionIds(nested)).toContain(sessionId);
+    const updated = recordMissionAgentStart(nested, {
+      sessionId,
+      agentId: 'worker-b',
+      agentType: 'oh-my-claudecode:executor',
+      parentMode: 'ultrawork',
+      taskDescription: 'Start worker B',
+      at: '2026-03-09T07:05:00.000Z',
+    }, sessionId);
+    expect(updated.missions[0]?.agents.map((agent) => agent.ownership)).toEqual(['worker-a', 'worker-b']);
+    const persisted = JSON.parse(readFileSync(
+      join(normalizedRoot, 'state', 'sessions', sessionId, 'mission-state.json'),
+      'utf8',
+    ));
+    expect(persisted.missions[0].agents.map((agent: { ownership: string }) => agent.ownership)).toEqual(['worker-a', 'worker-b']);
   });
 
   it('discovers team missions from the launch directory state anchor', () => {

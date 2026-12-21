@@ -553,12 +553,17 @@ export function getLegacyStatePrdPath(directory: string): string {
  * first, then legacy project-level paths are treated as migration inputs.
  */
 function legacyRawPrdPaths(directory: string): string[] {
-  if (process.env.OMC_STATE_DIR || !getGitTopLevel(directory)) return [];
+  if (!getGitTopLevel(directory)) return [];
   const workspaceRoot = findWorkspaceRoot(directory);
   if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot)) return [];
   const rawDirectory = resolve(directory);
-  if (rawDirectory === resolve(resolvePrdDirectory(directory))) return [];
-  const legacyOmcDir = getProjectOmcDir(rawDirectory);
+  const normalizedDirectory = resolve(resolvePrdDirectory(directory));
+  if (rawDirectory === normalizedDirectory) return [];
+  const legacyOmcDir = process.env.OMC_STATE_DIR
+    ? getOmcRoot(rawDirectory)
+    : getProjectOmcDir(rawDirectory);
+  const normalizedOmcDir = getOmcRoot(normalizedDirectory);
+  if (resolve(legacyOmcDir) === resolve(normalizedOmcDir)) return [];
   return [join(legacyOmcDir, PRD_FILENAME), join(legacyOmcDir, 'state', PRD_FILENAME)];
 }
 

@@ -230,7 +230,6 @@ function resolveMissionDirectory(directory: string): string {
 }
 
 function legacyMissionSessionFile(directory: string, sessionId: string, normalizedPath: string): string | null {
-  if (process.env.OMC_STATE_DIR) return null;
   try {
     const rawDirectory = resolve(directory);
     const normalizedDirectory = resolve(resolveMissionDirectory(directory));
@@ -244,7 +243,6 @@ function legacyMissionSessionFile(directory: string, sessionId: string, normaliz
 }
 
 function legacyMissionSessionsRoot(directory: string): string | null {
-  if (process.env.OMC_STATE_DIR) return null;
   try {
     const rawDirectory = resolve(directory);
     const normalizedDirectory = resolve(resolveMissionDirectory(directory));

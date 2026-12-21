@@ -6,10 +6,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { readOwnedJobs } from '../../scripts/lib/owned-jobs.mjs';
+import { readOwnedJobs, recordOwnedJob } from '../../scripts/lib/owned-jobs.mjs';
 
 const REPO = resolve(process.cwd());
 const SESSION = 'sess-owned-jobs-hooks';
@@ -46,9 +46,9 @@ describe('owned background jobs through the hooks (OMC_BG_JOBS_GATE=1, OMC_SUBAG
         encoding: 'utf8',
       }).trim();
 
-  const base = (agentId) => ({
+  const base = (agentId, cwd = home) => ({
     session_id: SESSION,
-    cwd: home,
+    cwd,
     transcript_path: join(home, 'transcript.jsonl'),
     permission_mode: 'default',
     agent_id: agentId,
@@ -57,21 +57,21 @@ describe('owned background jobs through the hooks (OMC_BG_JOBS_GATE=1, OMC_SUBAG
 
   const omcRoot = () => join(home, '.omc');
 
-  const callBash = (agentId, toolInput) =>
+  const callBash = (agentId, toolInput, cwd = home) =>
     run('pre-tool-enforcer.mjs', [], {
-      ...base(agentId),
+      ...base(agentId, cwd),
       hook_event_name: 'PreToolUse',
       tool_name: 'Bash',
       tool_use_id: 'tu-bash-1',
       tool_input: toolInput,
     });
 
-  const start = (agentId) => run('subagent-tracker.mjs', ['start'], { ...base(agentId), hook_event_name: 'SubagentStart', prompt: 'do the task' });
+  const start = (agentId, cwd = home) => run('subagent-tracker.mjs', ['start'], { ...base(agentId, cwd), hook_event_name: 'SubagentStart', prompt: 'do the task' });
 
-  const stop = (agentId, background_tasks) =>
+  const stop = (agentId, background_tasks, cwd = home) =>
     JSON.parse(
       run('subagent-tracker.mjs', ['stop'], {
-        ...base(agentId),
+        ...base(agentId, cwd),
         hook_event_name: 'SubagentStop',
         last_assistant_message: REPORT,
         background_tasks,
@@ -106,5 +106,25 @@ describe('owned background jobs through the hooks (OMC_BG_JOBS_GATE=1, OMC_SUBAG
     const output = stop('ag-owned-3', [{ id: 'b3', type: 'shell', status: 'running', command: 'npm test' }]);
 
     expect(output.decision).toBeUndefined();
+  }, 120_000);
+
+  it('holds the stop for a job recorded under the legacy git-subdirectory root', { timeout: 120_000 }, () => {
+    const repo = join(home, 'repo');
+    const subdir = join(repo, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+    recordOwnedJob(join(subdir, '.omc'), SESSION, 'ag-owned-4', {
+      id: 'b4',
+      type: 'shell',
+      description: 'npm test',
+    });
+
+    start('ag-owned-4', subdir);
+    const output = stop('ag-owned-4', [
+      { id: 'b4', type: 'shell', status: 'running', command: 'npm test' },
+    ], subdir);
+
+    expect(output.decision).toBe('block');
+    expect(output.reason).toContain('b4');
   }, 120_000);
 });
