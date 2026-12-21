@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -239,9 +239,13 @@ function fixtureProject(): string {
 }
 
 function runKeywordHook(cwd: string, prompt: string, sessionId: string, env: NodeJS.ProcessEnv = {}): string {
+  return runDetectorHook(KEYWORD_DETECTOR, cwd, prompt, sessionId, env);
+}
+
+function runDetectorHook(detectorPath: string, cwd: string, prompt: string, sessionId: string, env: NodeJS.ProcessEnv = {}): string {
   const home = mkdtempSync(join(tmpdir(), 'work-context-home-'));
   try {
-    const raw = execFileSync(process.execPath, [KEYWORD_DETECTOR], {
+    const raw = execFileSync(process.execPath, [detectorPath], {
       cwd,
       input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: sessionId, prompt }),
       encoding: 'utf-8',
@@ -320,6 +324,20 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
   it('gives no note for a document project while the switch is off', () => {
     const cwd = projectWith({ 'notes/a.md': '', 'notes/b.docx': '' });
     expect(runKeywordHook(cwd, 'hello there', 'session-docs-off')).not.toContain(NOTE_START);
+  });
+
+  it('gives the stored knowledge note in the standalone keyword-detector template', () => {
+    const cwd = fixtureProject();
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+    const root = mkdtempSync(join(tmpdir(), 'work-context-standalone-'));
+    try {
+      mkdirSync(join(root, 'lib'), { recursive: true });
+      cpSync(join(ROOT, 'scripts', 'lib'), join(root, 'lib'), { recursive: true });
+      copyFileSync(join(ROOT, 'templates', 'hooks', 'keyword-detector.mjs'), join(root, 'keyword-detector.mjs'));
+      expect(runDetectorHook(join(root, 'keyword-detector.mjs'), cwd, 'hello there', 'session-standalone', ON)).toContain(NOTE_START);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

@@ -4,6 +4,7 @@
 // Cross-platform: Windows, macOS, Linux
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { whatsNewNotice } from './lib/whats-new-notice.mjs';
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
 import { homedir } from 'os';
@@ -1228,6 +1229,16 @@ ${notepadContext}
         if (escalation) messages.push(escalation);
       } catch {
         // A failure of the escalation store never breaks session start.
+      }
+    }
+
+    // Opt-in (OMC_WHATS_NEW_NOTICE=1): switches that wait for a decision.
+    if (process.env.OMC_WHATS_NEW_NOTICE === '1') {
+      try {
+        const notice = whatsNewNotice(configDir, process.env);
+        if (notice) messages.push(notice);
+      } catch {
+        // A failure of the notice never breaks session start.
       }
     }
 

@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -510,6 +510,50 @@ describe('whats-new consent', () => {
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout.trim()).continue).toBe(true);
     expect(additionalContextOf(result.stdout)).not.toContain('wait for a decision');
+  }, 120000);
+
+  it('standalone session-start template shows the whats-new notice when opted in', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-whats-new-standalone-'));
+    try {
+      mkdirSync(join(root, 'hooks', 'lib'), { recursive: true });
+      cpSync(join(REPO_ROOT, 'scripts', 'lib'), join(root, 'hooks', 'lib'), { recursive: true });
+      copyFileSync(join(REPO_ROOT, 'templates', 'hooks', 'session-start.mjs'), join(root, 'hooks', 'session-start.mjs'));
+      const project = join(home, 'standalone-project');
+      mkdirSync(join(project, '.git'), { recursive: true });
+      const run = (env: NodeJS.ProcessEnv) =>
+        spawnSync(process.execPath, [join(root, 'hooks', 'session-start.mjs')], {
+          cwd: project,
+          input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'standalone-notice', cwd: project }),
+          encoding: 'utf8',
+          timeout: 60_000,
+          env: {
+            ...process.env,
+            PATH: process.env.PATH ?? '',
+            HOME: home,
+            USERPROFILE: home,
+            CLAUDE_CONFIG_DIR: config,
+            CLAUDE_PLUGIN_ROOT: '',
+            OMC_HOME: join(home, 'omc'),
+            OMC_STATE_DIR: '',
+            OMC_NOTIFY: '0',
+            OMC_WHATS_NEW_NOTICE: '1',
+            ...env,
+          },
+        });
+      const shown = run({});
+      expect(shown.status, shown.stderr).toBe(0);
+      expect(additionalContextOf(shown.stdout)).toContain('1 new switch waits for a decision');
+      const off = run({ OMC_WHATS_NEW_NOTICE: '0' });
+      expect(additionalContextOf(off.stdout)).not.toContain('wait for a decision');
+      writeLedger(join(home, 'omc', 'state', 'features-ledger.json'), {
+        seenVersion: CURRENT,
+        answered: { OMC_JEV: 'off' },
+      });
+      const answered = run({});
+      expect(additionalContextOf(answered.stdout)).not.toContain('wait for a decision');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }, 120000);
 
   it('notifications module imports without node_modules while the notice is off', () => {

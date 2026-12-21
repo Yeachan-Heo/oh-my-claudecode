@@ -4,6 +4,7 @@
  * the switch into the user's settings.json. Nothing here changes routing or gates on its own.
  */
 
+import { z } from 'zod';
 import {
   SwitchConflictError,
   WHATS_NEW_MANIFEST,
@@ -13,7 +14,6 @@ import {
   readLedger,
   writeLedger,
   writeSwitchToUserSettings,
-  type WhatsNewAnswer,
   type WhatsNewEntry,
   type WhatsNewReport,
   type WhatsNewRequirement,
@@ -32,7 +32,7 @@ export interface WhatsNewCommandResult {
   output: string;
 }
 
-const DECISIONS: readonly string[] = ['on', 'off', 'later'];
+const DecisionSchema = z.enum(['on', 'off', 'later']);
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -79,10 +79,12 @@ export function whatsNewList(options: WhatsNewCommandOptions & { json?: boolean 
 export function whatsNewRecord(
   options: WhatsNewCommandOptions & { id: string; decision: string; force?: boolean },
 ): WhatsNewCommandResult {
-  const { id, decision } = options;
-  if (!DECISIONS.includes(decision)) {
-    return { exitCode: 2, output: `decision must be on, off or later: ${decision}` };
+  const { id } = options;
+  const parsedDecision = DecisionSchema.safeParse(options.decision);
+  if (!parsedDecision.success) {
+    return { exitCode: 2, output: `decision must be on, off or later: ${options.decision}` };
   }
+  const decision = parsedDecision.data;
   const entry = (options.manifest ?? WHATS_NEW_MANIFEST).find((candidate) => candidate.id === id);
   if (!entry) return { exitCode: 2, output: `unknown switch: ${id}` };
   if (entry.decision !== 'required') return { exitCode: 2, output: `${id} does not ask for a decision` };
@@ -102,7 +104,7 @@ export function whatsNewRecord(
       () => {
         const ledger = readLedger(path);
         if (decision === 'on') writeSwitchToUserSettings(entry, { force: options.force === true });
-        ledger.answered[id] = decision as WhatsNewAnswer;
+        ledger.answered[id] = decision;
         ledger.seenVersion = options.currentVersion ?? getRuntimePackageVersion();
         writeLedger(path, ledger);
         return { exitCode: 0, output: `${id}: ${decision}` };

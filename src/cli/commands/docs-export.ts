@@ -11,10 +11,12 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { z } from 'zod';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 
 export const DOC_FORMATS = ['pptx', 'docx', 'pdf', 'md'] as const;
 export type DocFormat = (typeof DOC_FORMATS)[number];
+const DocFormatSchema = z.enum(DOC_FORMATS);
 
 export interface DocsExportOptions {
   to: string;
@@ -33,11 +35,6 @@ const PROBE_TIMEOUT_MS = 10 * 1000;
 const PANDOC_HINT =
   'pandoc is not installed or not on PATH. Install it from https://pandoc.org/installing.html, for example: apt install pandoc, or brew install pandoc.';
 
-function isDocFormat(value: string): value is DocFormat {
-  return (DOC_FORMATS as readonly string[]).includes(value);
-}
-
-/** True when the tool starts and exits 0 on `--version`. A missing binary, or one that fails, is not available. */
 function toolAvailable(name: string): boolean {
   const probe = spawnSync(name, ['--version'], { stdio: 'ignore', timeout: PROBE_TIMEOUT_MS });
   return probe.error === undefined && probe.status === 0;
@@ -80,10 +77,11 @@ function fail(message: string, code: number): number {
  * is locked across the existence check and the pandoc run, so concurrent exports cannot both pass the check.
  */
 export function docsExportCommand(input: string, options: DocsExportOptions): number {
-  if (!isDocFormat(options.to)) {
+  const parsedFormat = DocFormatSchema.safeParse(options.to);
+  if (!parsedFormat.success) {
     return fail(`--to must be one of: ${DOC_FORMATS.join(', ')}`, 1);
   }
-  const format: DocFormat = options.to;
+  const format: DocFormat = parsedFormat.data;
 
   if (!existsSync(input) || !statSync(input).isFile()) {
     return fail(`input file not found: ${input}`, 1);

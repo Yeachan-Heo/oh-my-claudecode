@@ -23,6 +23,7 @@
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { writeFileSync, mkdirSync, existsSync, unlinkSync, readFileSync } from 'fs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { join, dirname, resolve, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -36,7 +37,7 @@ const __dirname = dirname(__filename);
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, 'lib', 'config-dir.mjs')).href);
-const { resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
 const { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, 'lib', 'workflow-profile-runtime.mjs')).href);
 
 
@@ -1890,6 +1891,36 @@ async function main() {
     }
 
     const cleanPrompt = sanitizeForKeywordDetection(prompt).toLowerCase();
+    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
+    const taskSizeNotes = [];
+    const taskSizeNoteCommits = [];
+    const commitTaskSizeNotes = () => {
+      for (const commit of taskSizeNoteCommits) commit();
+    };
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
+      const omcRoot = await resolveOmcStateRoot(directory);
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(directory),
+        state: readWorkContextMode(omcRoot),
+      });
+      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
+      let seenPaths = null;
+      if (safeSessionId) {
+        try {
+          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
+        } catch {
+          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
+        }
+      }
+      const workContextNotes = workContextNoteFor(seenPaths, workContext);
+      if (workContextNotes.text) {
+        taskSizeNotes.push(workContextNotes.text);
+        taskSizeNoteCommits.push(workContextNotes.commit);
+      }
+    }
 
     // Collect all matching keywords
     const matches = [];
@@ -1975,9 +2006,12 @@ async function main() {
       ? matches.filter((m) => !disabledKeywords.has(m.name))
       : matches;
 
-    // No matches - pass through
+    // No matches - pass through (with any opt-in note that is due)
     if (enabledMatches.length === 0) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      console.log(JSON.stringify(taskSizeNotes.length > 0
+        ? createHookOutput(taskSizeNotes.join(''))
+        : { continue: true, suppressOutput: true }));
+      commitTaskSizeNotes();
       return;
     }
 
@@ -2001,7 +2035,6 @@ async function main() {
     }
 
     // Activate states for modes that need them
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const stateModes = resolved.filter(m => ['ralph', 'autopilot'].includes(m.name));
     for (const mode of stateModes) {
       const activationError = await activateState(directory, prompt, mode.name, sessionId, {
@@ -2013,13 +2046,14 @@ async function main() {
       }
       if (activationError) {
         console.log(JSON.stringify(createHookOutput(
-          `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
+          taskSizeNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
+        commitTaskSizeNotes();
         return;
       }
     }
 
-    const additionalContextParts = [];
+    const additionalContextParts = [...taskSizeNotes];
     for (const [keywordName, message] of [
       ['deepsearch', SEARCH_MESSAGE],
       ['analyze', ANALYZE_MESSAGE],
@@ -2036,6 +2070,7 @@ async function main() {
 
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      commitTaskSizeNotes();
       return;
     }
 
@@ -2045,6 +2080,7 @@ async function main() {
 
     if (additionalContextParts.length > 0) {
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      commitTaskSizeNotes();
       return;
     }
   } catch (error) {
