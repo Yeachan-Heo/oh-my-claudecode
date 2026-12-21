@@ -1,3 +1,4 @@
+/* global setTimeout */
 /**
  * OMC_JEV_APPLIED_LOG: the hook scripts that act on an active Jev answer write
  * what the answer changed to applied.jsonl, next to shadow.jsonl, and nothing
@@ -630,7 +631,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(line).toMatchObject({ point: 'context-pruning', applied: { action: { from: 'warn', to: 'none' }, staleness: 'fresh', message: 'none' } });
   }, 60_000);
 
-  it('context-pruning: a stale answer below the critical threshold leads to the warning message, then to a suppressed one inside the cooldown', async () => {
+  it('context-pruning: a stale answer leads to the critical message, then to a suppressed one inside the cooldown', async () => {
     stubAnswers = { staleness: { type: 'score', score: 3 } };
     const context = makeContext();
     const input = {
@@ -641,9 +642,31 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
       context_window: { used_percentage: 80 },
     };
     const first = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning');
+    expect(JSON.stringify(first)).toContain('[OMC CRITICAL]');
+    const second = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning');
+    expect(JSON.stringify(second)).not.toContain('[OMC CRITICAL]');
+    const applied = { action: { from: 'warn', to: 'compact' }, staleness: 'stale' };
+    expect(readLog(context, 'applied.jsonl')).toEqual([
+      expect.objectContaining({ point: 'context-pruning', applied: { ...applied, message: 'critical' } }),
+      expect.objectContaining({ point: 'context-pruning', applied: { ...applied, message: 'suppressed' } }),
+    ]);
+  }, 90_000);
+
+  it('context-pruning with OMC_JEV_CRITICAL_THRESHOLD_ONLY=1: a stale answer below the critical threshold leads to the warning message, then to a suppressed one inside the cooldown', async () => {
+    stubAnswers = { staleness: { type: 'score', score: 3 } };
+    const context = makeContext();
+    const input = {
+      cwd: context.cwd,
+      session_id: 'session-1',
+      tool_name: 'Read',
+      tool_response: 'A retained tool result with useful context.\nMore content.',
+      context_window: { used_percentage: 80 },
+    };
+    const env = { OMC_JEV_CRITICAL_THRESHOLD_ONLY: '1' };
+    const first = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning', env);
     expect(JSON.stringify(first)).toContain('[OMC WARNING]');
     expect(JSON.stringify(first)).not.toContain('[OMC CRITICAL]');
-    const second = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning');
+    const second = await runHook(context, 'post-tool-verifier.mjs', input, 'context-pruning', env);
     expect(JSON.stringify(second)).not.toContain('[OMC CRITICAL]');
     const applied = { action: { from: 'warn', to: 'compact' }, staleness: 'stale' };
     expect(readLog(context, 'applied.jsonl')).toEqual([
@@ -652,7 +675,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     ]);
   }, 90_000);
 
-  it('context-pruning: at the critical threshold the hook prints the critical message without waiting for Jev', async () => {
+  it('context-pruning with OMC_JEV_CRITICAL_THRESHOLD_ONLY=1: at the critical threshold the hook prints the critical message without waiting for Jev', async () => {
     stubAnswers = { staleness: { type: 'score', score: 3 } };
     stubDelayMs = 4000;
     try {
@@ -664,7 +687,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
         tool_name: 'Read',
         tool_response: 'A retained tool result with useful context.\nMore content.',
         context_window: { used_percentage: 95 },
-      }, 'context-pruning', { OMC_JEV_TIMEOUT_MS: '2000' });
+      }, 'context-pruning', { OMC_JEV_CRITICAL_THRESHOLD_ONLY: '1', OMC_JEV_TIMEOUT_MS: '2000' });
       expect(Date.now() - started).toBeLessThan(2000);
       expect(JSON.stringify(output)).toContain('[OMC CRITICAL]');
     } finally {

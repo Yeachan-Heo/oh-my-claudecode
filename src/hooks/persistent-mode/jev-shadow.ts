@@ -68,14 +68,15 @@ export async function applyLoopContinuationShadow(args: LoopContinuationShadowAr
   const mapTaskCompletionAnswer = (answer: JevAnswer): PersistentModeResult => {
     // Jev Noul answer: noul is the probability of "yes" (0-1); "yes" means the task is complete
     const taskComplete = noulAnswerIsYes(answer);
-    // A twin that already released the Stop keeps its own message (circuit breaker, max runtime notices).
-    if (taskComplete && result.shouldBlock) {
-      // This Stop is released once; the mode is not completed here, so it stays active until /cancel.
-      return { ...result, shouldBlock: false, message: `[jev-completion] task complete; this Stop is released and ${result.mode} mode stays active. Run /oh-my-claudecode:cancel to end it.` };
-    } else {
-      // Task is not complete (or the twin already released the Stop): keep the twin decision
-      return result;
+    if (!taskComplete) return result;
+    // Off by default (OMC_JEV_LOOP_RELEASE_TEXT unset): the released Stop reads "exiting loop", as before.
+    if (process.env.OMC_JEV_LOOP_RELEASE_TEXT !== '1') {
+      return { ...result, shouldBlock: false, message: '[jev-completion] task complete; exiting loop' };
     }
+    // A twin that already released the Stop keeps its own message (circuit breaker, max runtime notices).
+    if (!result.shouldBlock) return result;
+    // This Stop is released once; the mode is not completed here, so it stays active until /cancel.
+    return { ...result, shouldBlock: false, message: `[jev-completion] task complete; this Stop is released and ${result.mode} mode stays active. Run /oh-my-claudecode:cancel to end it.` };
   };
   
   const mapHeuristicForLoopContinuation = (r: PersistentModeResult, questionSet?: number): boolean | number | null => {
