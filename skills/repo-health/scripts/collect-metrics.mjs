@@ -212,7 +212,8 @@ function effectiveGhRepository(cwd) {
   const ghRepo = canonicalRepositorySelector(rawGhRepo, defaultHost.host);
   if (ghRepo) return { id: identifierFromCanonical(ghRepo), repo: ghRepo };
   if (rawGhRepo) throw new Error(`invalid GH_REPO: ${rawGhRepo}`);
-  const gitRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
+  const workTreeRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
+  const gitRoot = workTreeRoot || gitText(['rev-parse', '--absolute-git-dir'], cwd);
   if (!gitRoot) return { id: 'non-git', repo: '' };
   const knownHosts = new Set(['github.com']);
   for (const host of configuredGhHosts()) {
@@ -244,8 +245,11 @@ function effectiveGhRepository(cwd) {
   if (remotes.length > 0) {
     return { id: identifierFromCanonical(remotes[0].canonical), repo: remotes[0].canonical };
   }
-  const commonDir = gitText(['rev-parse', '--path-format=absolute', '--git-common-dir'], gitRoot);
-  const primaryRoot = basename(commonDir) === '.git'
+  const commonDir = workTreeRoot
+    ? gitText(['rev-parse', '--path-format=absolute', '--git-common-dir'], gitRoot)
+    : '';
+  const primaryRoot = workTreeRoot
+    && basename(commonDir) === '.git'
     && !commonDir.includes('/.git/modules/')
     && dirname(commonDir) !== gitRoot
     ? dirname(commonDir)

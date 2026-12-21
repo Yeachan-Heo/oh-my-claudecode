@@ -31,7 +31,7 @@ class _Connection:
             fh.write(sql + "\\n")
         if os.environ.get("QUERY_FAIL") == "execute" and sql == "SELECT fail":
             raise RuntimeError("execute failed")
-        return _Cursor([(1,), (2,)])
+        return _Cursor([] if "WHERE false" in sql else [(1,), (2,)])
 
     def close(self):
         path = os.environ.get("QUERY_CLOSE_LOG")
@@ -112,6 +112,13 @@ describe('data-analysis quick_query.py', () => {
       'SELECT count(*) FROM t',
     ]);
     expect(lastLine(result.stdout)).toMatch(/^rows=2 elapsed_ms=\d+$/);
+  });
+
+  itPython('prints rows=0 without an output-cap warning when a query returns no rows', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT * FROM t WHERE false']);
+    expect(result.status).toBe(0);
+    expect(result.stdout).not.toContain('output capped at --limit');
+    expect(lastLine(result.stdout)).toMatch(/^rows=0 elapsed_ms=\d+$/);
   });
 
   itPython('runs the default LIMIT 20 query when no SQL is given', () => {
@@ -206,6 +213,15 @@ describe('data-analysis quick_query.py with the real duckdb', () => {
     expect(result.stdout).toMatch(/^east\s+\| 17\s*$/m);
     expect(result.stdout).toMatch(/^west\s+\| 5\s*$/m);
     expect(lastLine(result.stdout)).toMatch(/^rows=2 elapsed_ms=\d+$/);
+  });
+
+  itDuckdb('prints rows=0 without an output-cap warning for an empty result', () => {
+    const file = join(dataDir, 'empty-result.csv');
+    writeFileSync(file, 'x\n1\n');
+    const result = spawnSync('python3', [SCRIPT, file, 'SELECT * FROM t WHERE false'], { encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('output capped at --limit');
+    expect(lastLine(result.stdout)).toMatch(/^rows=0 elapsed_ms=\d+$/);
   });
 
   itDuckdb('describes a CSV with --describe and reads NDJSON through the real reader', () => {

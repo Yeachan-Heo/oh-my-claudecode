@@ -615,6 +615,52 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('pins and namespaces repositories from bare clones', () => {
+    const home = join(root, 'bare-home');
+    const configDir = join(root, 'bare-config');
+    const workspace = join(root, 'bare-workspace');
+    const repoA = join(workspace, 'alpha.git');
+    const repoB = join(workspace, 'beta.git');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    expect(spawnSync('git', ['init', '--bare', '-q', repoA]).status).toBe(0);
+    expect(spawnSync('git', ['init', '--bare', '-q', repoB]).status).toBe(0);
+    expect(spawnSync('git', ['-C', repoA, 'remote', 'add', 'origin', 'https://github.com/example/alpha.git']).status).toBe(0);
+    expect(spawnSync('git', ['-C', repoB, 'remote', 'add', 'origin', 'https://github.com/example/beta.git']).status).toBe(0);
+    const run = (repo: string, argsLog: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: home,
+        OMC_STATE_DIR: '',
+        OMC_DISABLE_MULTIREPO: '',
+        GH_CONFIG_DIR: configDir,
+        GH_REPO: '',
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    const firstLog = join(root, 'bare-alpha.log');
+    const secondLog = join(root, 'bare-beta.log');
+    const first = run(repoA, firstLog);
+    const second = run(repoB, secondLog);
+    expect(first.status, first.stderr).toBe(0);
+    expect(second.status, second.stderr).toBe(0);
+    for (const [log, expected] of [[firstLog, 'github.com/example/alpha'], [secondLog, 'github.com/example/beta']] as const) {
+      const lines = readFileSync(log, 'utf8').trimEnd().split('\n');
+      expect(lines).toHaveLength(3);
+      expect(lines.every((line) => line.includes(`--repo ${expected}`))).toBe(true);
+    }
+    const seriesA = join(home, '.omc', 'repo-health', idFromCanonical('github.com/example/alpha'), 'metrics-timeseries.csv');
+    const seriesB = join(home, '.omc', 'repo-health', idFromCanonical('github.com/example/beta'), 'metrics-timeseries.csv');
+    expect(readRows(seriesA)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(seriesB)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(seriesA).not.toBe(seriesB);
+  });
+
   it('keeps sibling repositories separate in a shared workspace state root', () => {
     const workspace = join(root, 'workspace');
     const central = join(root, 'central-state');
