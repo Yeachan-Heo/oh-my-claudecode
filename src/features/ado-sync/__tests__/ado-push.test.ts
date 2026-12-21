@@ -5,7 +5,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as L from '../../../../scripts/lib/jev-task-list.mjs';
 import { tasksCommand } from '../../../cli/commands/tasks.js';
 import { AdoClient, AdoError } from '../client.js';
@@ -172,6 +172,49 @@ describe('omc tasks ado push', () => {
     expect(server.requests.filter((request) => request.method === 'POST')).toHaveLength(1);
   });
 
+  it('does not create a work item twice when the link is saved and the state write after it fails', async () => {
+    await server.close();
+    let patchFails = true;
+    server = await startFakeAdo(serviceRoute({ patch: () => (patchFails ? { status: 500, json: { message: 'boom' } } : undefined) }));
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }]);
+
+    const first = await push(sid);
+    patchFails = false;
+    const second = await push(sid);
+
+    expect(first.code).toBe(1);
+    expect(second.code).toBe(0);
+    expect(server.requests.filter((request) => request.method === 'POST')).toHaveLength(1);
+    expect(server.requests.filter((request) => request.method === 'PATCH')).toHaveLength(2);
+  });
+
+  it('makes one attempt at a state write that the service answers with 503', async () => {
+    await server.close();
+    server = await startFakeAdo(serviceRoute({ patch: () => ({ status: 503, json: { message: 'busy' } }) }));
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }]);
+
+    const result = await push(sid);
+
+    expect(result.code).toBe(1);
+    expect(server.requests.filter((request) => request.method === 'PATCH')).toHaveLength(1);
+  });
+
+  it('stops with a refusal, and sends nothing, when the link file cannot be read', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
+    mkdirSync(join(LOGS, 'ado', sid), { recursive: true });
+    writeFileSync(linksFile(sid), '{ not json');
+
+    const result = await push(sid);
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('the link file is not readable');
+    expect(writes(server.requests)).toHaveLength(0);
+    expect(readFileSync(linksFile(sid), 'utf8')).toBe('{ not json');
+  });
+
   it('does not send abandoned tasks, nor host tasks, and never writes the token into the list or the link file', async () => {
     const sid = session();
     saveList(sid, [{ content: 'Dropped', status: 'abandoned' }, { content: 'Alpha', status: 'in_progress' }]);
@@ -233,15 +276,54 @@ describe('Azure DevOps client retries', () => {
     server = await startFakeAdo(() => {
       calls += 1;
       return calls === 1
-        ? { status: 429, json: { message: 'slow down' }, headers: { 'retry-after': '0' } }
+        ? { status: 429, json: { message: 'slow down' }, headers: { 'retry-after': '2' } }
         : { status: 200, json: { count: 1, value: [{ name: 'Alpha' }] } };
     });
+    const timers = vi.spyOn(globalThis, 'setTimeout');
 
-    const names = await new AdoClient(connection()).projects();
+    try {
+      const names = await new AdoClient(connection()).projects();
 
-    expect(names).toEqual(['Alpha']);
-    expect(server.requests).toHaveLength(2);
-  });
+      expect(names).toEqual(['Alpha']);
+      expect(server.requests).toHaveLength(2);
+      expect(timers.mock.calls.some(([, ms]) => ms === 2000)).toBe(true);
+    } finally {
+      timers.mockRestore();
+    }
+  }, 15_000);
+
+  it('backs off 1 s, then 2 s, between the attempts of a GET that sends no Retry-After', async () => {
+    await server.close();
+    let calls = 0;
+    server = await startFakeAdo(() => {
+      calls += 1;
+      return calls <= 2
+        ? { status: 503, json: { message: 'busy' } }
+        : { status: 200, json: { count: 1, value: [{ name: 'Alpha' }] } };
+    });
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+
+    try {
+      await new AdoClient(connection()).projects();
+
+      const waits = timers.mock.calls.map(([, ms]) => ms as number).filter((ms) => ms >= 1000 && ms < 4000);
+      expect(waits).toHaveLength(2);
+      expect(waits[0]).toBeGreaterThanOrEqual(1000);
+      expect(waits[0]).toBeLessThan(1500);
+      expect(waits[1]).toBeGreaterThanOrEqual(2000);
+      expect(waits[1]).toBeLessThan(3000);
+    } finally {
+      timers.mockRestore();
+    }
+  }, 15_000);
+
+  it('does not wait for a Retry-After longer than 60 s, and names it in the refusal', async () => {
+    await server.close();
+    server = await startFakeAdo(() => ({ status: 429, json: { message: 'slow down' }, headers: { 'retry-after': '3600' } }));
+
+    await expect(new AdoClient(connection()).projects()).rejects.toThrow('Retry-After 3600 s');
+    expect(server.requests).toHaveLength(1);
+  }, 15_000);
 
   it('retries a GET at most three times and then fails with the status', async () => {
     await server.close();

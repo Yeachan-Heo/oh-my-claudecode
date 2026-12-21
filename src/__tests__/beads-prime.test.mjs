@@ -1,8 +1,9 @@
 /**
  * scripts/beads-prime.mjs, the SessionStart hook of the beads task tracker. Every case runs the hook as a child process with
  * a temporary HOME, config directory and project. `bd`, `npm` and `go` are fakes on PATH. They are Node scripts with an
- * absolute shebang, so the sandbox PATH needs only the fake directory and the node directory. Each fake records its
- * arguments in a file. The hook builds its beads instructions from dist/, so the suite builds dist/ first when it is missing.
+ * absolute shebang, so the sandbox PATH is the fake directory alone. Each fake records its arguments in a file, and the
+ * npm and go fakes record their working directory too. The hook builds its beads instructions from dist/, so the suite
+ * builds dist/ first when it is missing.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -15,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO_ROOT, 'scripts', 'beads-prime.mjs');
-const DIST_BEADS = join(REPO_ROOT, 'dist', 'hooks', 'beads-context', 'index.js');
+const DIST_BEADS = join(REPO_ROOT, 'dist', 'hooks', 'beads-context', 'core.js');
 const CONTEXT_LIMIT = 9500;
 const created = [];
 
@@ -33,6 +34,7 @@ if (args[0] === 'prime') process.stdout.write(readFileSync(process.env.PRIME_OUT
 const FAKE_NPM = fakeScript(`const { appendFileSync, copyFileSync, chmodSync } = require('node:fs');
 const { join } = require('node:path');
 appendFileSync(process.env.CALLS, 'npm ' + process.argv.slice(2).join(' ') + '\\n');
+appendFileSync(process.env.CWD_LOG, process.cwd() + '\\n');
 if (process.env.NPM_FAILS) process.exitCode = 1;
 else {
   const bd = join(process.env.BIN, 'bd');
@@ -46,6 +48,7 @@ const FAKE_GO = fakeScript(`const { appendFileSync } = require('node:fs');
 const args = process.argv.slice(2);
 if (args[0] !== 'version') {
   appendFileSync(process.env.CALLS, 'go ' + args.join(' ') + ' CGO_ENABLED=' + process.env.CGO_ENABLED + ' GOFLAGS=' + process.env.GOFLAGS + '\\n');
+  appendFileSync(process.env.CWD_LOG, process.cwd() + '\\n');
 }
 `);
 
@@ -93,10 +96,11 @@ function installFakeBd(ctx) {
   installFake(ctx, 'bd', FAKE_BD);
 }
 
-// The hook sees only the fake bin directory and the node directory on PATH, so a real bd or npm cannot answer.
+// The hook sees only the fake bin directory on PATH, so a real bd, npm or go cannot answer. The hook starts node by its
+// absolute path, and the fakes run through their absolute shebang.
 function hookEnv(ctx, extra = {}) {
   return {
-    PATH: `${ctx.bin}:${dirname(process.execPath)}`,
+    PATH: ctx.bin,
     HOME: ctx.home,
     USERPROFILE: ctx.home,
     CLAUDE_CONFIG_DIR: ctx.config,
@@ -105,6 +109,7 @@ function hookEnv(ctx, extra = {}) {
     OMC_NOTIFY: '0',
     BIN: ctx.bin,
     CALLS: ctx.calls,
+    CWD_LOG: join(ctx.home, 'cwd.log'),
     PRIME_OUTPUT: ctx.primeOutput,
     FAKE_BD_SOURCE: ctx.fakeBdSource,
     ...extra,
@@ -221,6 +226,17 @@ describe('beads-prime SessionStart hook: install in a remote web session', () =>
     await waitFor(() => installFinished(ctx));
     expect(callLines(ctx).filter(line => line.startsWith('npm '))).toEqual(['npm install -g @beads/bd']);
     expect(callLines(ctx).filter(line => line === 'bd init --quiet')).toEqual(['bd init --quiet']);
+  }, 120_000);
+
+  it('runs npm and go outside the project, so the project .npmrc is not read', async () => {
+    const ctx = setup({ taskTool: 'beads' });
+    installFake(ctx, 'npm', FAKE_NPM);
+    installFake(ctx, 'go', FAKE_GO);
+    runHook(ctx, { env: { OMC_BEADS_WEB_INSTALL: '1', CLAUDE_CODE_REMOTE: 'true', NPM_FAILS: '1' } });
+    await waitFor(() => installFinished(ctx));
+    const dirs = readFileSync(join(ctx.home, 'cwd.log'), 'utf8').split('\n').filter(Boolean);
+    expect(dirs).toHaveLength(2);
+    for (const dir of dirs) expect(dir.startsWith(ctx.project)).toBe(false);
   }, 120_000);
 
   it('retries with go install using the no-ICU build flags when npm fails', async () => {

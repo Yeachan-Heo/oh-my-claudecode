@@ -3,7 +3,7 @@
  * --reconcile is given. A work item the service no longer has drops its link and abandons its task. The service is a fake on the
  * loopback interface; nothing reaches a real endpoint.
  */
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -206,6 +206,27 @@ describe('omc tasks ado sync', () => {
     expect(result.stdout).toContain('#1');
     expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('abandoned');
     expect(writes()).toHaveLength(before);
+  });
+
+  it('refuses to drop the link of a deleted work item while the list holds host tasks, and keeps the link', async () => {
+    const sid = session();
+    await sync(sid);
+    L.recordListCall({
+      session_id: sid,
+      tool_name: 'TaskCreate',
+      tool_input: { subject: 'Host task' },
+      tool_response: { task: { id: '7' } },
+    }, processEnv());
+    remote.delete(1);
+    const before = writes().length;
+
+    const result = await sync(sid, { pushOnly: true, reconcile: true });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('host tasks');
+    expect(writes()).toHaveLength(before);
+    expect(mainList(sid).some((item) => item.id !== undefined)).toBe(true);
+    expect(readFileSync(join(LOGS, 'ado', sid, 'main.links.json'), 'utf8')).toContain('"id": 1');
   });
 
   it('reports a work item the token cannot read, and keeps its link and its task', async () => {

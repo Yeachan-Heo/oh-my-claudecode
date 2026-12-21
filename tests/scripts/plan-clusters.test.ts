@@ -38,6 +38,10 @@ if ((cmd === 'issue' || cmd === 'pr') && sub === 'view') {
   process.stdout.write(JSON.stringify({ comments: fixture.comments[args[2]] ?? [] }));
   process.exit(0);
 }
+if (cmd === 'repo' && sub === 'view') {
+  process.stdout.write(JSON.stringify({ nameWithOwner: 'octo/demo' }));
+  process.exit(0);
+}
 process.stderr.write('fake gh: unexpected call ' + JSON.stringify(args) + '\\n');
 process.exit(2);
 `;
@@ -210,6 +214,46 @@ describe('plan-clusters issues-snapshot: --check-end-state', () => {
     expect(r.stdout).not.toContain('#1');
     expect(r.stdout).not.toContain('#2');
     expect(r.calls.some((c) => c[0] === 'issue' && c[1] === 'view')).toBe(false);
+  });
+});
+
+describe('plan-clusters issues-snapshot: the repository without --repo', () => {
+  it('asks gh for the repository and checks the end state of it', () => {
+    const fixture: Fixture = {
+      items: [issue(5)],
+      comments: {},
+    };
+    const r = run(['--check-end-state'], fixture);
+
+    expect(r.status).toBe(1);
+    expect(r.calls.some((c) => c[0] === 'repo' && c[1] === 'view')).toBe(true);
+    expect(r.stdout).toContain('#5');
+  });
+});
+
+describe('plan-clusters issues-snapshot: --check-end-state success and incomplete', () => {
+  it('exits 0 and says so when every open item carries the plan label', () => {
+    const fixture: Fixture = {
+      items: [issue(1, ['plan']), issue(2, ['plan'])],
+      comments: {},
+    };
+    const r = run(['--repo', 'octo/demo', '--check-end-state'], fixture);
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('no open issues without the plan label');
+  });
+
+  it('exits 1 with incomplete when the search counts more open items than it lists', () => {
+    const fixture: Fixture = {
+      items: [issue(5)],
+      total_count: 3,
+      comments: {},
+    };
+    const r = run(['--repo', 'octo/demo', '--check-end-state'], fixture);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('incomplete:');
+    expect(r.stdout).not.toContain('no open issues');
   });
 });
 

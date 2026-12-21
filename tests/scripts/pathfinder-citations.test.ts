@@ -183,6 +183,24 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report.problems).toEqual([]);
   });
 
+  it('reports a mermaid block that is never closed, so its node without a file:line is not passed', () => {
+    writeArtifacts({
+      flowchart: ['```mermaid', 'flowchart TD', '  A["Start"] --> B["Next<br/>src/a.ts:10-10"]', ''].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(expect.objectContaining({ kind: 'node-no-citation' }));
+  });
+
+  it('does not read a host and port, or an IP address and port, as a file, and reads a path with brackets as one path', () => {
+    mkdirSync(join(repo, 'app', '[id]'), { recursive: true });
+    writeFileSync(join(repo, 'app', '[id]', 'page.tsx'), 'a\nb\nc\n');
+    writeArtifacts({ features: '# Features\n\n- Serve on 0.0.0.0:3000 and 127.0.0.1:8080\n- Route: `app/[id]/page.tsx:3`\n' });
+    const { status, report } = run();
+    expect(report.problems).toEqual([]);
+    expect(status).toBe(0);
+  });
+
   it('reports no-artifacts with exit 1 when the directory holds no checked artifact', () => {
     // A wrong date directory: it exists and holds only the unchecked proposal.
     writeFileSync(join(art, '03-unified-proposal.md'), VALID.proposal);

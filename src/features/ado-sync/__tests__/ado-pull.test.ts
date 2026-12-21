@@ -35,6 +35,8 @@ let remote: Map<number, Remote>;
 let queried: number[] | null;
 /** A failure the query answers with instead of its ids; null answers normally. */
 let failQuery: FakeResponse | null = null;
+/** Runs when a query reaches the service, before it is answered. */
+let onQuery: (() => void) | null = null;
 
 function processEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
@@ -73,6 +75,7 @@ const workItem = (r: Remote) => ({
 /** The service: the query answers with the ids in `queried` (or all of them), the batch read with the work items of the ids asked for. */
 function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
   return (request) => {
+    if (request.method === 'POST' && request.path.endsWith('/wit/wiql')) onQuery?.();
     if (failQuery && request.method === 'POST' && request.path.endsWith('/wit/wiql')) return failQuery;
     if (request.method === 'POST' && request.path === `/${PROJECT}/_apis/wit/wiql`) {
       const ids = queried ?? [...remote.keys()];
@@ -113,6 +116,7 @@ beforeEach(async () => {
   ]);
   queried = null;
   failQuery = null;
+  onQuery = null;
   server = await startFakeAdo(serviceRoute());
 });
 
@@ -137,7 +141,7 @@ describe('omc tasks ado pull', () => {
     expect(wiqlQueries()[0]).not.toContain('[System.ChangedDate] >=');
   });
 
-  it('narrows the query with the filters, and reads from the day of the last sync on the next pull', async () => {
+  it('narrows the query with the filters', async () => {
     const sid = session();
 
     await pull(sid, { areaPath: 'Alpha\\Team', types: 'Bug,Task', states: 'New,Active' });
@@ -145,12 +149,31 @@ describe('omc tasks ado pull', () => {
     expect(wiqlQueries()[0]).toContain("[System.AreaPath] UNDER 'Alpha\\Team'");
     expect(wiqlQueries()[0]).toContain("[System.WorkItemType] IN ('Bug', 'Task')");
     expect(wiqlQueries()[0]).toContain("[System.State] IN ('New', 'Active')");
+  });
 
-    await pull(sid);
+  it('reads from the UTC day before the last sync on the next pull with the same filters', async () => {
+    const sid = session();
+    const filters = { areaPath: 'Alpha\\Team', states: 'New,Active' };
+    await pull(sid, filters);
+
+    await pull(sid, filters);
 
     const lastSync = JSON.parse(readFileSync(linksFile(sid), 'utf8')).last_sync as string;
     expect(lastSync).toBeTypeOf('string');
-    expect(wiqlQueries()[1]).toContain(`[System.ChangedDate] >= '${new Date(lastSync).toISOString().slice(0, 10)}'`);
+    const day = new Date(Date.parse(lastSync) - 86_400_000).toISOString().slice(0, 10);
+    expect(wiqlQueries()[1]).toContain(`[System.ChangedDate] >= '${day}'`);
+  });
+
+  it('reads the whole query, with no ChangedDate, when the filters differ from the last pull', async () => {
+    const sid = session();
+    await pull(sid, { areaPath: 'Alpha\\Team' });
+
+    await pull(sid, { areaPath: 'Beta\\Team' });
+    await pull(sid);
+
+    expect(wiqlQueries()[1]).toContain("[System.AreaPath] UNDER 'Beta\\Team'");
+    expect(wiqlQueries()[1]).not.toContain('[System.ChangedDate] >=');
+    expect(wiqlQueries()[2]).not.toContain('[System.ChangedDate] >=');
   });
 
   it('refuses a filter with a quote in it, before any request', async () => {
@@ -219,6 +242,42 @@ describe('omc tasks ado pull', () => {
     expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('completed');
   });
 
+  it('takes the service change when it is newer, with no preference flag (the default is newer)', async () => {
+    const sid = session();
+    await pull(sid);
+    saveList(sid, [
+      { content: 'Alpha', status: 'completed' },
+      { content: 'Beta', status: 'completed' },
+      { content: 'Gamma', status: 'pending' },
+    ]);
+    remote.set(1, { id: 1, rev: 4, title: 'Alpha', state: 'New', changed: '2099-01-01T00:00:00Z' });
+
+    const result = await pull(sid, {});
+
+    expect(result.stdout).toContain('took the service state New');
+    expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('pending');
+  });
+
+  it('keeps a task the agent adds while the pull waits for the service', async () => {
+    const sid = session();
+    await pull(sid);
+    onQuery = () => {
+      saveList(sid, [
+        { content: 'Alpha', status: 'completed' },
+        { content: 'Beta', status: 'completed' },
+        { content: 'Gamma', status: 'pending' },
+        { content: 'Agent task', status: 'pending' },
+      ]);
+    };
+
+    const result = await pull(sid);
+    onQuery = null;
+
+    expect(result.code).toBe(0);
+    expect(mainList(sid).map((item) => item.content)).toContain('Agent task');
+    expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('completed');
+  });
+
   it('does not bring back a task whose text the list no longer has', async () => {
     const sid = session();
     await pull(sid);
@@ -253,6 +312,7 @@ describe('omc tasks ado pull', () => {
 
     expect(result.code).toBe(1);
     expect(result.stdout).toContain('at most 50');
+    expect(result.stdout).toContain('--states');
     expect(mainList(sid)).toEqual([]);
     expect(existsSync(linksFile(sid))).toBe(false);
   });
@@ -309,4 +369,15 @@ describe('omc tasks ado pull', () => {
     expect(result.stdout).toMatch(/^Not pulled: /);
     expect(wiqlQueries()).toHaveLength(4);
   });
+
+  it('does not wait for a Retry-After longer than 60 s, and names it in the refusal', async () => {
+    failQuery = { status: 503, headers: { 'retry-after': '3600' }, json: { message: 'unavailable' } };
+    const sid = session();
+
+    const result = await pull(sid);
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('Retry-After 3600 s');
+    expect(wiqlQueries()).toHaveLength(1);
+  }, 15_000);
 });

@@ -123,6 +123,19 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
+  it('compares with the merge base when --base names a branch that moved on after the branch point', () => {
+    const cwd = makeRepo();
+    git(cwd, ['checkout', '-q', 'main']);
+    write(cwd, 'src/added-on-main.ts', 'export const added = 1;\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'main moves on']);
+    git(cwd, ['checkout', '-q', 'feature']);
+
+    const result = scan(cwd, ['--base', 'main']);
+
+    expect(result.diff_stat).not.toContain('added-on-main');
+  });
+
   it('exits 1 when there is no main, no master, and no remote to compare with', () => {
     const cwd = tempDir();
     git(cwd, ['init', '-q', '-b', 'trunk']);

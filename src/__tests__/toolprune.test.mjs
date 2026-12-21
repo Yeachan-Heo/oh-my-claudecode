@@ -115,6 +115,26 @@ describe('proposeTools', () => {
     expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', SESSION_SEARCH]);
   });
 
+  it('reads only the five newest sessions: a use in the sixth, oldest one does not withdraw a candidate', () => {
+    const project = '/work/p';
+    const counts = usageExcept(['NotebookEdit', SESSION_SEARCH]);
+    const stats = statsOf([
+      session(project, { ...counts, NotebookEdit: 1, Read: 30 }, 100),
+      ...[2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', SESSION_SEARCH]);
+  });
+
+  it('withdraws a candidate that one of the five newest sessions used', () => {
+    const project = '/work/p';
+    const counts = usageExcept(['NotebookEdit', SESSION_SEARCH]);
+    const stats = statsOf([
+      session(project, { ...counts, NotebookEdit: 1, Read: 30 }, 600),
+      ...[1, 2, 3, 4, 5].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual([SESSION_SEARCH]);
+  });
+
   it('proposes nothing with four qualifying sessions', () => {
     const project = '/work/p';
     const stats = statsOf([1, 2, 3, 4].map((n) => session(project, usageExcept([]), n * 100)));
@@ -251,6 +271,8 @@ describe('applyToolPruneAtSessionStart', () => {
   });
 });
 
+// The state file is <project>/.omc/state/toolprune.json by design: it sits next to .claude/settings.local.json, and it is not under the OMC
+// state root (OMC_STATE_DIR, a workspace marker or a non-git root). The tests below pin that location.
 describe('applyTools and restoreTools', () => {
   it('adds the deny rules next to the user entries and restores only the rules it added', () => {
     withTempDir((repo) => {

@@ -29,6 +29,13 @@ describe('advisor input: the name rules of a write', () => {
     expect(writeRefusal('.Git/config', '.Git/config')).toMatch(/component/);
   });
 
+  it.each(['GIT~1/hooks/pre-commit', 'CLAUDE~1/settings.json', '.env::$DATA', 'certs/key.pem::$DATA', '.git::$INDEX_ALLOCATION'])(
+    'refuses %s: a short 8.3 name or an alternate data stream of a protected file on Windows',
+    (path) => {
+      expect(writeRefusal(path, path)).not.toBeNull();
+    },
+  );
+
   it('allows an ordinary path', () => {
     expect(writeRefusal('src/a.ts', 'src/a.ts')).toBeNull();
     expect(writeRefusal('docs/git.md', 'docs/git.md')).toBeNull();

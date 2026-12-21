@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, watch as fsWatch } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -141,5 +141,37 @@ describe('startAiCommentWatch when the watch cannot cover the repository', () =>
     startAiCommentWatch({ root: repo, omcRoot: join(repo, '.omc'), deliver: () => true, onFatal });
 
     expect(onFatal).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('startAiCommentWatch with a directory created after the start', () => {
+  it('sends an AI comment written into the new directory before its watch started', async () => {
+    let onRootChange: ((event: string, name: string | null) => void) | undefined;
+    vi.mocked(fsWatch).mockImplementation(((path: unknown, listener: unknown) => {
+      if (String(path) === repo) onRootChange = listener as (event: string, name: string | null) => void;
+      return fakeWatcher();
+    }) as unknown as typeof fsWatch);
+    const prompts: string[] = [];
+    const handle = startAiCommentWatch({
+      root: repo,
+      omcRoot: join(repo, '.omc'),
+      debounceMs: 0,
+      deliver: ({ prompt }) => {
+        prompts.push(prompt);
+        return true;
+      },
+      onFatal: vi.fn(),
+    });
+
+    try {
+      mkdirSync(join(repo, 'fresh'));
+      writeFileSync(join(repo, 'fresh', 'a.py'), '# add retry AI!\n');
+      onRootChange?.('rename', 'fresh');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      expect(prompts.join('\n')).toContain('add retry');
+    } finally {
+      handle.close();
+    }
   });
 });

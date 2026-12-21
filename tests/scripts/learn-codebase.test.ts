@@ -6,7 +6,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -218,7 +218,24 @@ describe('learn-codebase list-sources.mjs --done', () => {
       p.endsWith(join('learn-codebase', 'progress.json')),
     );
     expect(written).toHaveLength(1);
+    // The state root is the workspace's identifier, <basename>-<hash>, not the shared non-git directory.
+    expect(written[0]).toContain(`${basename(workspace)}-`);
+    expect(written[0]).not.toContain('non-git');
     expect(existsSync(join(repo, 'src', '.omc'))).toBe(false);
+  });
+
+  it('leaves the whole state directory of a workspace out of the listing, not only the progress file', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'learn-codebase-ws-state-'));
+    dirs.push(workspace);
+    writeFileSync(join(workspace, '.omc-workspace'), '');
+    writeFileSync(join(workspace, 'a.ts'), 'export const a = 1;\n');
+    mkdirSync(join(workspace, '.omc', 'state'), { recursive: true });
+    writeFileSync(join(workspace, '.omc', 'state', 'toolprune.json'), '{}\n');
+    // No OMC_STATE_DIR: the state root of the workspace is <workspace>/.omc.
+    const r = run(workspace, ['--next', '100'], null);
+
+    expect(r.status, r.stderr).toBe(0);
+    expect((JSON.parse(r.stdout) as Next).next.map((f) => f.path)).toEqual(['a.ts']);
   });
 });
 

@@ -155,6 +155,23 @@ describe('omc tasks events serve', () => {
     expect(reply.status).toBe(403);
   });
 
+  it('accepts the Host of the loopback address or of localhost with the port, and refuses every other Host', async () => {
+    const path = '/v0/tasks/events?since=5';
+    expect((await getWithHeaders(server.port, path, { Host: `127.0.0.1:${server.port}` })).status).toBe(200);
+    expect((await getWithHeaders(server.port, path, { Host: `localhost:${server.port}` })).status).toBe(200);
+    for (const host of ['127.0.0.1', `127.0.0.1:${server.port + 1}`, `127.0.0.1.evil.example:${server.port}`, `localhost.attacker.example:${server.port}`]) {
+      const reply = await getWithHeaders(server.port, path, { Host: host });
+      expect(reply.status, host).toBe(403);
+      expect(JSON.parse(reply.body)).toEqual({ code: 'forbidden_host' });
+    }
+  });
+
+  it('answers a request with an Origin header with forbidden_origin, even under the loopback Host', async () => {
+    const reply = await getWithHeaders(server.port, '/v0/tasks/events?since=5', { Host: `127.0.0.1:${server.port}`, Origin: 'https://page.example' });
+
+    expect(JSON.parse(reply.body)).toEqual({ code: 'forbidden_origin' });
+  });
+
   it('answers a checkpoint below the retained window with 410 and the window', async () => {
     const reply = await get(server.port, '/v0/tasks/events?since=2');
 
