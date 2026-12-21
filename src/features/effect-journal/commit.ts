@@ -15,9 +15,8 @@ import {
   readEffectRecord,
   sha256Hex,
   transitionEffect,
-  type EffectDecision,
-  type EffectRecord,
 } from './journal.js';
+import type { EffectDecision, EffectRecord } from './types.js';
 
 const EFFECT_ID_MAX_CHARS = 200;
 const ARGS_MAX_BYTES = 64 * 1024;
@@ -222,6 +221,9 @@ async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
   const known = call.ok ? readProviderDecision(call.value) : undefined;
   if (known) return settleWith(locator, known, true);
   if (acceptMayStillBeRunning(locator)) return unknownOutcome(locator.key);
+  if (readEffectRecord(locator.stateDir, locator.scope, locator.key)?.state === 'outcome_unknown') {
+    return unknownOutcome(locator.key);
+  }
   const unknown = transitionEffect({
     stateDir: locator.stateDir,
     scope: locator.scope,

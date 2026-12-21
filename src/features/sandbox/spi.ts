@@ -2,7 +2,7 @@
  * Provider-neutral sandbox snapshot and fork SPI.
  *
  * Record shapes and fidelity tiers follow the loopx RFC provider-neutral-sandbox-snapshot-fork-spi-v0 (Apache-2.0).
- * The local_worktree provider (local-worktree.ts) is the only one; a provider adds what its backend can do.
+ * The local_worktree provider, added in a later part of this change, is the only one; a provider adds what its backend can do.
  */
 
 export type SandboxProviderId = 'local_worktree';
@@ -78,16 +78,9 @@ export interface SandboxProvider {
   list(): SandboxListing;
 }
 
-const TIER_RANK: Readonly<Record<FidelityTier, number>> = {
-  filesystem_only: 0,
-  filesystem_and_env: 1,
-  process_tree_quiesced: 2,
-  microvm_memory_exact: 3,
-};
-
-/** Whether a provider whose peak is `peak` reaches the requested tier. */
+/** Whether a provider whose peak is `peak` reaches the requested tier. The order is the order of FIDELITY_TIERS. */
 export function isTierAchievable(requested: FidelityTier, peak: FidelityTier): boolean {
-  return TIER_RANK[requested] <= TIER_RANK[peak];
+  return FIDELITY_TIERS.indexOf(requested) <= FIDELITY_TIERS.indexOf(peak);
 }
 
 /** Checks a snapshot request before it runs: a tier above the provider peak is unavailable. */

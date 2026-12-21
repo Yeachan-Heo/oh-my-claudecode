@@ -8,7 +8,7 @@
 
 import { spawn, type ChildProcess } from 'child_process';
 import { isProcessAlive, killProcessTree } from '../../platform/process-utils.js';
-import type { EffectDecision } from './journal.js';
+import type { EffectDecision } from './types.js';
 
 export const PROVIDER_TIMEOUT_MS = 60_000;
 const MAX_OUTPUT_CHARS = 64 * 1024;

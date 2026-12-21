@@ -28,6 +28,20 @@ describe('fidelity tiers', () => {
     ]);
   });
 
+  it('ranks every pair of tiers by their order in FIDELITY_TIERS', () => {
+    for (const requested of FIDELITY_TIERS) {
+      for (const peak of FIDELITY_TIERS) {
+        expect(isTierAchievable(requested, peak)).toBe(FIDELITY_TIERS.indexOf(requested) <= FIDELITY_TIERS.indexOf(peak));
+      }
+    }
+  });
+
+  it('reaches the top tiers as requests', () => {
+    expect(isTierAchievable('process_tree_quiesced', 'microvm_memory_exact')).toBe(true);
+    expect(isTierAchievable('microvm_memory_exact', 'process_tree_quiesced')).toBe(false);
+    expect(isTierAchievable('microvm_memory_exact', 'microvm_memory_exact')).toBe(true);
+  });
+
   it('achieves a requested tier only at or below the provider peak', () => {
     expect(isTierAchievable('filesystem_only', 'filesystem_only')).toBe(true);
     expect(isTierAchievable('filesystem_only', 'filesystem_and_env')).toBe(true);

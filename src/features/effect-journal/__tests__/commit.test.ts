@@ -240,9 +240,10 @@ describe('effect_commit', () => {
     expect(callCounts(c).accept).toBe(1);
   });
 
-  it('does not call accept when the record is settled between begin and the dispatched transition', async () => {
+  it('does not call accept when the record is already terminal at the dispatched transition', async () => {
     const c = freshCase();
     dispatchHook.beforeDispatch = () => {
+      transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e13', to: 'dispatched' });
       transitionEffect({
         stateDir: c.stateDir,
         scope: 'release',

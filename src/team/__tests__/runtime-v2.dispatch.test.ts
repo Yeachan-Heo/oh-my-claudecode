@@ -181,6 +181,9 @@ const mocks = vi.hoisted(() => {
     nextStartupTaskId: 1,
     nextSplitPaneId: 2,
     cmuxSplitPaneId: null as string | null,
+    // Runs once after preflight and before the lifecycle lock body (set by a test).
+    beforeLifecycleLock: undefined as (() => Promise<void>) | undefined,
+    reserveUnderLockCalls: 0,
     workerPaneBelongsToProviderTarget: workerPaneBelongsToOwnedProviderTarget,
     workerPaneBelongsToOwnedProviderTarget,
   };
@@ -378,6 +381,23 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
     killTeamSession: mocks.killTeamSession,
     getWorkerLiveness: mocks.getWorkerLiveness,
     getOwnedWorkerLiveness: mocks.getOwnedWorkerLiveness,
+  };
+});
+
+vi.mock('../team-instance.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../team-instance.js')>();
+  return {
+    ...actual,
+    withTeamInstanceLifecycleLock: async <T>(cwd: string, teamName: string, fn: () => Promise<T> | T): Promise<T> => {
+      const beforeLock = mocks.beforeLifecycleLock;
+      mocks.beforeLifecycleLock = undefined;
+      if (beforeLock) await beforeLock();
+      return actual.withTeamInstanceLifecycleLock(cwd, teamName, fn);
+    },
+    reserveTeamInstanceUnderLock: async (...args: Parameters<typeof actual.reserveTeamInstanceUnderLock>) => {
+      mocks.reserveUnderLockCalls += 1;
+      return actual.reserveTeamInstanceUnderLock(...args);
+    },
   };
 });
 
@@ -5914,8 +5934,10 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(mocks.sendToWorker).not.toHaveBeenCalled();
   });
 
-  describe('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
-    async function startWithBinaryReplacedAfterPreflight(): Promise<Error | undefined> {
+  describe.skipIf(process.platform === 'win32')('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
+    async function startWithBinaryReplacedAfterPreflight(
+      swapAt: 'before_lifecycle_lock' | 'before_first_spawn' | 'none' = 'before_first_spawn',
+    ): Promise<Error | undefined> {
       cwd = await mkdtempFixture('omc-runtime-v2-binary-attest-');
       const binDir = join(cwd, 'bin');
       const binaryPath = join(binDir, 'codex');
@@ -5924,12 +5946,24 @@ describe('runtime v2 startup inbox dispatch', () => {
       await chmod(binaryPath, 0o755);
       await chmod(binDir, 0o755);
       modelContractMocks.resolveValidatedBinaryPath.mockReturnValue(binaryPath);
-      // Runs after preflight and before the first worker spawn: a same-path swap.
-      mocks.applyMainVerticalLayout.mockImplementationOnce(async () => {
+      const replaceBinary = async () => {
         await writeFile(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n', 'utf-8');
         await chmod(`${binaryPath}.new`, 0o755);
         await rename(`${binaryPath}.new`, binaryPath);
-      });
+      };
+      if (swapAt === 'none') {
+        // No swap: the attested binary stays as it was, so an enabled launch must proceed.
+      } else if (swapAt === 'before_lifecycle_lock') {
+        // Runs after preflight attestation, before the lock body reserves any state.
+        mocks.beforeLifecycleLock = replaceBinary;
+      } else {
+        // Runs after preflight and after the lifecycle lock, on the split-target check that precedes the recheck: a
+        // same-path swap.
+        mocks.workerPaneBelongsToOwnedProviderTarget.mockImplementationOnce(async () => {
+          await replaceBinary();
+          return true;
+        });
+      }
       const { startTeamV2 } = await import('../runtime-v2.js');
       try {
         await startTeamV2({
@@ -5998,6 +6032,46 @@ describe('runtime v2 startup inbox dispatch', () => {
           outcome: 'failed',
           result: { error: 'worker_binary_attestation_failed' },
         });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('refuses before the split allocates a pane, so no pane is left behind', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight();
+        expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('re-checks the binary under the lifecycle lock before any state is reserved', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        mocks.reserveUnderLockCalls = 0;
+        const error = await startWithBinaryReplacedAfterPreflight('before_lifecycle_lock');
+        expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
+        expect(mocks.reserveUnderLockCalls).toBe(0);
+        expect(mocks.createTeamSession).not.toHaveBeenCalled();
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
+      } finally {
+        mocks.beforeLifecycleLock = undefined;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('starts an unchanged attested binary when the switch is on', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight('none');
+        expect(error).toBeUndefined();
+        expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
       } finally {
         vi.unstubAllEnvs();
       }
