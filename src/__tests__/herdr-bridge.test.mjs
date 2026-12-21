@@ -526,6 +526,17 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w1:p1', session_id: 's2' })]);
   });
 
+  it('does not report idle for a workflow-preserving SessionEnd after the next session claimed the pane', async () => {
+    const stamp = new Date(Date.now() - 60 * 1000).toISOString();
+    writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's2', acquired_at: stamp, updated_at: stamp });
+    mkdirSync(join(stateRoot, 'state'), { recursive: true });
+    writeFileSync(join(stateRoot, 'state', 'ralph-state.json'), JSON.stringify({ active: true }));
+    await reportHerdrLifecycle('SessionEnd', { cwd: dir, session_id: 's1', reason: 'clear' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    // The active workflow keeps the successor's pane, so the stale idle report must be skipped as well.
+    expect(readArgv()).toEqual([]);
+    expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w1:p1', session_id: 's2' })]);
+  });
+
   // A team of the session, in the layout the team runtime writes: manifest.json names the leader session, phase-state.json the phase.
   function writeTeam(team, { leaderSession = 's1', createdAt = '2026-12-19T10:00:00Z', phase = 'executing' } = {}) {
     const teamDir = join(stateRoot, 'state', 'team', team);
@@ -797,6 +808,60 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
     expect(readArgv()).toEqual([
       'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
     ]);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('persistent-mode emits one answer when the safety timer fires while the Herdr report is pending', async () => {
+    // Active Ralph state: if the pending Stop work finishes during the report it would emit a block answer.
+    const stateDir = join(dir, 'omc-state', 'non-git', 'state');
+    mkdirSync(stateDir, { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(join(stateDir, 'ralph-state.json'), JSON.stringify({
+      active: true,
+      iteration: 1,
+      max_iterations: 10,
+      started_at: now,
+      last_checked_at: now,
+      prompt: 'finish the task',
+    }));
+    // The socket answers after 180 ms: the 30 ms safety timer fires first, and the Stop work completes in between.
+    const path = join(dir, 'slow.sock');
+    const server = createServer((socket) => {
+      let buffer = '';
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        let newline = buffer.indexOf('\n');
+        while (newline !== -1) {
+          const request = JSON.parse(buffer.slice(0, newline));
+          buffer = buffer.slice(newline + 1);
+          setTimeout(() => socket.write(`${JSON.stringify({ id: request.id, result: {} })}\n`), 180);
+          newline = buffer.indexOf('\n');
+        }
+      });
+    });
+    await new Promise((resolve) => server.listen(path, resolve));
+    try {
+      const child = spawn(process.execPath, [join(SCRIPTS_DIR, 'persistent-mode.mjs')], {
+        cwd: dir,
+        env: hookEnv({ extraEnv: { OMC_PERSISTENT_MODE_TIMEOUT_MS: '30', HERDR_SOCKET_PATH: path } }),
+      });
+      let stdout = '';
+      let sent = false;
+      child.stdout.on('data', (chunk) => { stdout += chunk; });
+      child.stderr.on('data', (chunk) => {
+        if (sent || !String(chunk).includes('Safety timeout reached')) return;
+        sent = true;
+        child.stdin.write(JSON.stringify({ cwd: dir, hook_event_name: 'Stop' }));
+        child.stdin.end();
+      });
+      child.stdin.on('error', () => {});
+      await new Promise((resolve) => child.on('exit', resolve));
+      expect(sent).toBe(true);
+      const lines = stdout.trim().split('\n').filter(Boolean);
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0])).toEqual({ continue: true, suppressOutput: true });
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   }, HOOK_TEST_TIMEOUT_MS);
 
   it('permission-handler reports blocked for a Bash permission the user decides', async () => {

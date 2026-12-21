@@ -568,9 +568,10 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     // A /clear or /resume ends this session and a new one follows in the same pane, so a running workflow keeps the pane.
     // Any other end of the session hands the pane back to Herdr, whatever the workflow state.
     const successorFollows = event === 'SessionEnd' && SUCCESSOR_REASONS.has(payload.reason) && await workflowActive(stateRoot, cwd, sessionId);
+    // The next session can claim the pane before this asynchronous SessionEnd runs. A stale end must neither release the pane nor
+    // report idle over the successor's authority record.
+    if (event === 'SessionEnd' && paneOwnedByAnotherSession(stateRoot, paneId, sessionId)) return skipped('pane owned by another session');
     if (event === 'SessionEnd' && !successorFollows) {
-      // The next session can claim the pane before this asynchronous SessionEnd runs; a stale release must not supersede it.
-      if (paneOwnedByAnotherSession(stateRoot, paneId, sessionId)) return skipped('pane owned by another session');
       const seq = nextSeq(stateRoot, HERDR_BRIDGE_SOURCE, seqLock);
       if (seq === null) return skipped(SEQ_LOCK_BUSY_REASON);
       const released = await deliver(env, {
