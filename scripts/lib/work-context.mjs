@@ -30,7 +30,7 @@ export const KNOWLEDGE_WORK_NOTE = [
 
 // Word stems, matched at the start of a word (so 'api' matches 'api' but not 'capital').
 const KNOWLEDGE_TERMS = [
-  'raport', 'report', 'badawcz', 'research', 'literatur', 'literature', 'strategi', 'strategy',
+  'raport', 'report', 'badawcz', 'research', 'literatur', 'strategi', 'strategy',
   'prezentacj', 'presentation', 'podsumowani', 'summar', 'interview', 'market', 'stakeholder', 'proposal',
 ];
 const DEV_TERMS = [

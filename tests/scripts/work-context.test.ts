@@ -41,6 +41,16 @@ describe('detectWorkContext', () => {
     expect(result.signals.explicit_override).toBe(true);
   });
 
+  it('counts a word matched by overlapping stems only once', () => {
+    const single = detectWorkContext({ prompt: 'literature', files: [], state: 'auto' });
+    expect(single.signals.knowledge_terms).toEqual(['literature']);
+    expect(single.confidence).toBe('low');
+
+    const mixed = detectWorkContext({ prompt: 'test literature research', files: [], state: 'auto' });
+    expect(mixed.signals.knowledge_terms).toEqual(['research', 'literature']);
+    expect(mixed.confidence).toBe('low');
+  });
+
   it('reads two knowledge terms in the prompt as knowledge with medium confidence', () => {
     const result = detectWorkContext({ prompt: 'summarize the interviews', files: [], state: 'auto' });
 
