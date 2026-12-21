@@ -19,9 +19,9 @@ const CUT_RANGE = /^CUT (\d+)\.=(\d+)$/;
 const PUT_BLOCK = /^PUT (\d+)\*:$/;
 const CUT_BLOCK = /^CUT (\d+)\*$/;
 const MV = /^MV (.+)$/;
-const BODY_ROW = /^\+(.*)$/;
+const BODY_ROW = /^\+(.*)$/s;
 const ESCAPED_HEADER = /^\\+(?:@@:|\[)/;
-const BARE_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const BARE_IDENTIFIER = /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u;
 const FIND_ACTIONS = new Set(['@@:rep', '@@:repn', '@@:before', '@@:after']);
 
 /**
@@ -142,6 +142,7 @@ export function parseHashline(body) {
       ops.push(open.op);
     } else if ((match = PUT_AFTER.exec(line))) {
       const gap = match[1] === '$' ? 'end' : Number(match[1]);
+      if (gap !== 'end' && gap < 1) fail('parse', `bad line in ${line}`);
       open = { text: line, op: { type: 'insert', gap, body: [] } };
       ops.push(open.op);
     } else if ((match = PUT_BLOCK.exec(line))) {
@@ -227,25 +228,32 @@ function rowsAt(lines, at, rows) {
   return true;
 }
 
-// The matches of a find block: { start, end, captured }. A … row on the old side matches any run of lines between the
-// rows around it; the shortest run is taken. A non-overlapping scan skips the lines of a match.
+// The matches of a find block: { start, end, capture }. A … row on the old side matches any run of lines between the
+// rows around it; the shortest run is taken. A non-overlapping scan skips the lines of a match. The capture is kept as
+// bounds and sliced once the edit is accepted, so an ambiguous edit does not retain a capture per head.
 function matchFind(lines, find, nonOverlapping) {
   const at = find.indexOf(ELLIPSIS);
   const hasGap = at >= 0;
   const head = hasGap ? find.slice(0, at) : find;
   const tail = hasGap ? find.slice(at + 1) : [];
+  // The tail positions are indexed once: a head that matches many lines must not rescan the suffix per head (n² on a
+  // rejected ellipsis edit). The first tail at or after a head is the shortest run for that head.
+  const tails = [];
+  if (hasGap) {
+    for (let j = 0; j + tail.length <= lines.length; j++) if (rowsAt(lines, j, tail)) tails.push(j);
+  }
   const matches = [];
+  let nextTail = 0;
   for (let i = 0; i <= lines.length; i++) {
     if (!rowsAt(lines, i, head)) continue;
     let found = null;
     if (!hasGap) {
-      found = { start: i, end: i + head.length, captured: null };
+      found = { start: i, end: i + head.length, capture: null };
     } else {
-      for (let j = i + head.length; j + tail.length <= lines.length; j++) {
-        if (rowsAt(lines, j, tail)) {
-          found = { start: i, end: j + tail.length, captured: lines.slice(i + head.length, j) };
-          break;
-        }
+      while (nextTail < tails.length && tails[nextTail] < i + head.length) nextTail++;
+      if (nextTail < tails.length) {
+        const j = tails[nextTail];
+        found = { start: i, end: j + tail.length, capture: [i + head.length, j] };
       }
     }
     if (!found) continue;
@@ -257,20 +265,25 @@ function matchFind(lines, find, nonOverlapping) {
 
 // The replacement rows with the … row replaced by the lines the old side captured.
 function substitute(body, captured) {
-  if (!body.includes(ELLIPSIS)) return body;
   return body.flatMap((row) => (row === ELLIPSIS ? captured : [row]));
 }
 
 // @@:repn on a bare identifier: every whole-word occurrence on every line becomes the one replacement line.
 function bareIdentifierRepn(lines, word, body) {
   if (body.length !== 1) fail('parse', '@@:repn on an identifier takes one replacement line');
-  const pattern = new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExp(word)}(?![A-Za-z0-9_$])`, 'g');
+  const pattern = new RegExp(`(?<![\\p{ID_Continue}$])${escapeRegExp(word)}(?![\\p{ID_Continue}$])`, 'gu');
   const ops = [];
+  let matched = 0;
   lines.forEach((line, i) => {
-    const next = line.replace(pattern, () => body[0]);
+    const next = line.replace(pattern, () => {
+      matched++;
+      return body[0];
+    });
     if (next !== line) ops.push({ type: 'range', a: i, b: i + 1, body: [next] });
   });
-  if (ops.length === 0) fail('no_match', `no whole-word ${word} in the file`);
+  // A replacement equal to the word still matches: leave the no-op to applyOps, which refuses only a whole edit that
+  // changes nothing. A mixed section keeps its other edits.
+  if (matched === 0) fail('no_match', `no whole-word ${word} in the file`);
   return ops;
 }
 
@@ -293,7 +306,8 @@ function compileEdit(lines, edit) {
     fail('ambiguous_boundary', `${matches.length} matches; @@:${action} needs one`);
   }
   return matches.map((match) => {
-    const rows = substitute(body, match.captured);
+    const captured = match.capture ? lines.slice(match.capture[0], match.capture[1]) : null;
+    const rows = bodyGaps === 0 ? body : substitute(body, captured);
     if (action === 'before') return { type: 'insert', gap: match.start, body: rows };
     if (action === 'after') return { type: 'insert', gap: match.end, body: rows };
     return { type: 'range', a: match.start, b: match.end, body: rows };
@@ -323,7 +337,9 @@ export function applyOps(lines, ops) {
     } else if (op.type === 'insert') {
       const gap = op.gap === 'end' ? n : op.gap;
       if (!Number.isInteger(gap) || gap < 0 || gap > n) fail('out_of_range', `insert at ${op.gap} is not in the file`);
-      gaps.set(gap, [...(gaps.get(gap) ?? []), ...op.body]);
+      const rows = gaps.get(gap);
+      if (rows) for (const row of op.body) rows.push(row);
+      else gaps.set(gap, op.body.slice());
     } else {
       fail('parse', 'a block operation must be resolved to lines first');
     }
@@ -333,19 +349,34 @@ export function applyOps(lines, ops) {
     if (ranges[k - 1].b > ranges[k].a) fail('overlap', 'two operations change the same line');
   }
   for (const gap of gaps.keys()) {
-    for (const range of ranges) {
-      if (range.a < gap && gap < range.b) fail('overlap', 'an insert falls inside a changed range');
+    // Ranges are sorted and disjoint, so only the last range that starts before the gap can contain it.
+    let lo = 0;
+    let hi = ranges.length - 1;
+    let before = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (ranges[mid].a < gap) {
+        before = ranges[mid];
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
+    if (before && gap < before.b) fail('overlap', 'an insert falls inside a changed range');
   }
   const starts = new Map(ranges.map((range) => [range.a, range]));
   const out = [];
+  // Append rows one by one: push(...rows) passes every row as a call argument and overflows the stack on a large edit.
+  const append = (rows) => {
+    for (const row of rows) out.push(row);
+  };
   let i = 0;
   for (;;) {
-    if (gaps.has(i)) out.push(...gaps.get(i));
+    if (gaps.has(i)) append(gaps.get(i));
     if (i >= n) break;
     const range = starts.get(i);
     if (range) {
-      out.push(...range.body);
+      append(range.body);
       i = range.b;
     } else {
       out.push(lines[i]);

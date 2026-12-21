@@ -245,6 +245,14 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   });
 });
 
+describe('hindsight group', () => {
+  it('registers its three tools only when the group is enabled', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('hindsight_recall');
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'hindsight' }).map((tool) => tool.name);
+    expect(names.slice(-3)).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
+  });
+});
+
 describe('standalone server start with an unknown group name', () => {
   it('prints exactly one warning line on stderr', async () => {
     const stderr = await startStandaloneServer({ OMC_ENABLE_TOOLS: 'sqllite,sqlite' });

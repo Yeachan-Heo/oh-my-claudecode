@@ -99,6 +99,29 @@ describe('captureTerminalCommand --from-file', () => {
     }
   });
 
+  // Each row lists the secret values that must be absent from every evidence file. A Digest header has several secret parameters,
+  // and each is checked on its own: a mask that keeps the username and masks only the response would otherwise pass.
+  it.each([
+    ['Bot', 'NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrSt', ['NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrSt']],
+    ['Token', 'tokenValueZ9xQ7wE5rT3yU1', ['tokenValueZ9xQ7wE5rT3yU1']],
+    ['Basic', 'dXNlcjpwYXNzd29yZDEyMzQ1', ['dXNlcjpwYXNzd29yZDEyMzQ1']],
+    ['Bearer', 'bearerValueZ9xQ7wE5rT3yU1', ['bearerValueZ9xQ7wE5rT3yU1']],
+    ['Digest', 'username="alice-Q7x", realm="r", nonce="n0ncE1", response="9f3c1a7e5b2d4f60a8c1e3b5d7f9a2c4"', ['alice-Q7x', 'n0ncE1', '9f3c1a7e5b2d4f60a8c1e3b5d7f9a2c4']],
+  ])('masks the credential of an Authorization: %s header in every evidence file', async (scheme, credential, secrets) => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, `\x1b[33mAuthorization: ${scheme} ${credential}\x1b[0m\nAuthorization header is required for this call\n`);
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      for (const secret of secrets) expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+    }
+    // The control: a line that only names the header is not a credential and stays as it is.
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization header is required for this call');
+  });
+
   it('masks a secret that an escape sequence splits, and writes no colour for that capture', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');
@@ -112,6 +135,24 @@ describe('captureTerminalCommand --from-file', () => {
     }
     expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ ansi: false });
   });
+
+  // The escape sequences split the text. The stripped text joins `Key` and the secret, which no rule masks; the text between the
+  // sequences shows the whole secret, which the masking finds. No evidence file may keep it.
+  it.each([['sk-123456789012'], ['ghp_1234567890abcd'], ['AKIAIOSFODNN7EXAMPLE']])(
+    'masks the secret %s that only the text between escape sequences shows, in every evidence file',
+    async (secret) => {
+      const dir = tempDir();
+      const fixture = join(dir, 'in.ans');
+      writeFileSync(fixture, `\x1b[1;1HKey\x1b[1;10H${secret}\n`);
+      const out = join(dir, 'out');
+
+      expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+      for (const file of EVIDENCE_FILES) {
+        expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+      }
+    },
+  );
 
   it('keeps the colour of a 30-character word that the masking leaves alone, and writes no masked escape for it', async () => {
     const dir = tempDir();
@@ -266,5 +307,52 @@ describe('captureTerminalCommand --pane for herdr', () => {
     const out = join(tempDir(), 'out');
 
     expect(await captureTerminalCommand({ pane: 'w2FQ:p16', out })).toBe(1);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run for the raw pane stream', () => {
+  let savedPath: string | undefined;
+
+  beforeEach(() => {
+    savedPath = process.env.PATH;
+  });
+
+  afterEach(() => {
+    process.env.PATH = savedPath;
+    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+    tempDirs = [];
+  });
+
+  it('masks a secret that only the text between escape sequences shows, in terminal-raw.ansi as well', async () => {
+    const secret = 'sk-123456789012';
+    const dir = tempDir();
+    const stream = join(dir, 'stream.ans');
+    const pipeCommand = join(dir, 'pipe-command');
+    writeFileSync(stream, `\x1b[1;1HKey\x1b[1;10H${secret}\n`);
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    // A fake tmux: when the command is respawned, the pane's output is the stream, written through the pipe-pane command.
+    writeFileSync(
+      join(bin, 'tmux'),
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *display-message*) echo "80 24" ;;',
+        `  *"pipe-pane -o"*) for a do last="$a"; done; printf '%s' "$last" > '${pipeCommand}' ;;`,
+        `  *respawn-pane*) cat '${stream}' | sh -c "$(cat '${pipeCommand}')" ;;`,
+        `  *capture-pane*) echo "Key         ${secret}" ;;`,
+        'esac',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(join(bin, 'tmux'), 0o755);
+    process.env.PATH = `${bin}:${savedPath ?? ''}`;
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ run: 'unused', out, browser: false, dwellMs: 0 })).toBe(0);
+
+    for (const file of [...EVIDENCE_FILES, 'terminal-raw.ansi']) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+    }
   });
 });

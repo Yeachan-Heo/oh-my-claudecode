@@ -475,29 +475,30 @@ const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b
 type TextSanitizer = (text: string) => string;
 
 /**
- * Sanitizes ANSI text with `sanitizeText`, on the text between the escape sequences only: an escape is a word boundary for
- * the patterns, so sanitizing the whole text would turn `\x1b[31mWORD` into `\x1b[***`, and a secret that an escape splits
- * would pass. The sequences stay as they are. When the text, with the sequences removed, changes, the result is that text
- * with no colour (`preserved` is false): the colour cannot be kept without keeping the split.
+ * Sanitizes ANSI text in two passes: each text piece between the escape sequences, where an escape is a word boundary for the
+ * patterns (so sanitizing the whole text would turn `\x1b[31mWORD` into `\x1b[***`, and a secret that an escape splits would
+ * pass), and then the text with the sequences removed, where a secret split by an escape is joined. The sequences stay as they
+ * are. The result is never weaker than either pass: `text` is the sanitized plain text, and `ansi` is the input unchanged when
+ * neither pass changes anything (`preserved`), otherwise `text` with no colour, because the colour cannot be kept without the split.
  */
-function sanitizeAnsi(ansi: string, sanitizeText: TextSanitizer): { ansi: string; preserved: boolean } {
-  const text = stripAnsi(ansi);
-  const cleanText = sanitizeText(text);
-  if (cleanText !== text) return { ansi: cleanText, preserved: false };
-  const parts = ansi
+function sanitizeAnsi(ansi: string, sanitizeText: TextSanitizer): { ansi: string; text: string; preserved: boolean } {
+  const segmented = ansi
     .split(ESCAPE_SEQUENCE)
     .map((part, index) => (index % 2 === 0 ? sanitizeText(part) : part))
     .join('');
-  return parts === ansi ? { ansi, preserved: true } : { ansi: text, preserved: false };
+  const text = sanitizeText(stripAnsi(segmented));
+  const preserved = segmented === ansi && text === stripAnsi(ansi);
+  return { ansi: preserved ? ansi : text, text, preserved };
 }
 
 /**
  * Sanitizes the evidence. Colour is kept only when sanitizing leaves the plain text as it was; otherwise the ANSI file and
- * the HTML carry the sanitized plain text, with no colour.
+ * the HTML carry the sanitized plain text, with no colour. A capture whose ANSI text the escape-aware pass changes takes its
+ * plain text from that pass, because the plain text of a fixture is the ANSI text with the sequences removed.
  */
 function sanitizeCapture(capture: TerminalCapture, sanitizeText: TextSanitizer): TerminalCapture {
-  const plain = sanitizeText(capture.plain);
   const ansi = sanitizeAnsi(capture.ansi, sanitizeText);
+  const plain = ansi.preserved ? sanitizeText(capture.plain) : ansi.text;
   const colourSafe = plain === capture.plain && ansi.preserved;
   return {
     ...capture,

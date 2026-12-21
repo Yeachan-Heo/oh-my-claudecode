@@ -83,11 +83,11 @@ describe('workflow registry — risk classes and gate policy', () => {
 });
 
 describe('workflow registry — aliases and classification', () => {
-  it('classifies all 113 installed skills and 22 installed commands exactly once', () => {
+  it('classifies all 126 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 113 = 88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session + api-debug + attach-debugger + visual-qa.
-    expect(skills).toHaveLength(113);
+    // execute/review/research and graph ship as real skill directories; 126 = 88 + blocked-page-recovery, perf-diagnosis, integration-branch, browser, curate-skills, eval-integrity, moonshot, api-debug, attach-debugger, visual-qa, agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new, session-audit, aside, ui-design-qa and import-session.
+    expect(skills).toHaveLength(126);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
       expect(getEntry(name, 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });

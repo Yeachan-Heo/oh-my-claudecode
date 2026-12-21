@@ -91,6 +91,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `remember/SKILL.md` | remember | Review reusable project knowledge and decide what belongs in project memory, notepad, or durable docs |
 | `self-improve/SKILL.md` | self-improve | Autonomous evolutionary code improvement engine with tournament selection |
 | `wiki/SKILL.md` | wiki | LLM Wiki — persistent markdown knowledge base that compounds across sessions |
+| `standup/SKILL.md` | standup | Cross-branch standup: one explore agent per worktree or PR talks in a shared room file until the branches agree on one consolidation plan; read-only |
 
 ### Domain Skills
 
@@ -208,7 +209,7 @@ None - pure markdown files.
 | Planning | omc-plan, ralplan, deep-interview | "plan this", "interview me", "ouroboros" |
 | Exploration | deepinit, external-context, research | "deepinit", "research" |
 | Utility | skillify, cancel, hud, omc-doctor, omc-setup | "stop", "cancel" |
-| Domain | psm, release | psm context |
+| Domain | psm, release, doc-sync | psm context |
 
 ## Auto-Activation
 

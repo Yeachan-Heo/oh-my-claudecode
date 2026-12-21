@@ -33,7 +33,7 @@ let sgModule: typeof import("@ast-grep/napi") | null = null;
 let sgLoadFailed = false;
 let sgLoadError = "";
 const AST_GREP_INSTALL_COMMAND = "npm install -g @ast-grep/napi@0.31";
-const AST_GREP_RECOVERY_GUIDANCE =
+export const AST_GREP_RECOVERY_GUIDANCE =
   `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}\n` +
   "Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.";
 
@@ -235,7 +235,7 @@ export const EXT_TO_LANG: Record<string, string> = {
 /**
  * Get files matching the language in a directory
  */
-function getFilesForLanguage(
+export function getFilesForLanguage(
   dirPath: string,
   language: string,
   maxFiles = 1000,
