@@ -1,6 +1,7 @@
 /**
  * github_view host resolution, gh credential discovery and machine-readable JSON failure tests.
  */
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
@@ -495,6 +496,97 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(existsSync(lock)).toBe(true);
     const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
     expect(stored.text).toBe('live-owner record');
+  });
+
+  it('protects a stale lock held by a live foreign process', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    writeFileSync(
+      path,
+      JSON.stringify({ fetchedAt: T0, fetchStartedAt: T0, fetchOrder: '1', text: 'live-foreign record' }),
+    );
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      await vi.waitFor(() => expect(child.pid).toBeDefined());
+      vi.setSystemTime(T0 + 301_000);
+      writeFileSync(lock, `${child.pid}:foreign-live`, { mode: 0o600 });
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(lock, old, old);
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const started = performance.now();
+      const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+      const elapsed = performance.now() - started;
+      expect(firstLine(result)).toBe('Fetched live');
+      expect(elapsed).toBeGreaterThan(1_500);
+      expect(elapsed).toBeLessThan(4_000);
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('timed out waiting for the view cache lock'));
+      expect(existsSync(lock)).toBe(true);
+      expect(JSON.parse(readFileSync(path, 'utf8')).text).toBe('live-foreign record');
+    } finally {
+      child.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once('exit', () => resolve());
+      });
+    }
+  });
+
+  it('reclaims a stale lock whose foreign owner PID is gone', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    await vi.waitFor(() => expect(child.pid).toBeDefined());
+    const pid = child.pid as number;
+    const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    child.kill('SIGKILL');
+    await exited;
+    writeFileSync(
+      path,
+      JSON.stringify({ fetchedAt: T0, fetchStartedAt: T0, fetchOrder: '1', text: 'dead-foreign record' }),
+    );
+    vi.setSystemTime(T0 + 301_000);
+    writeFileSync(lock, `${pid}:foreign-dead`, { mode: 0o600 });
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(textOf(result)).toContain('issue body');
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(existsSync(lock)).toBe(false);
+    expect(JSON.parse(readFileSync(path, 'utf8')).text).toContain('issue body');
+  });
+
+  it('treats an EPERM owner probe as alive and preserves the record', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    writeFileSync(
+      path,
+      JSON.stringify({ fetchedAt: T0, fetchStartedAt: T0, fetchOrder: '1', text: 'eperm record' }),
+    );
+    vi.setSystemTime(T0 + 301_000);
+    writeFileSync(lock, '1:foreign-eperm', { mode: 0o600 });
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const started = performance.now();
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+    const elapsed = performance.now() - started;
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(elapsed).toBeGreaterThan(1_500);
+    expect(elapsed).toBeLessThan(4_000);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('timed out waiting for the view cache lock'));
+    expect(existsSync(lock)).toBe(true);
+    expect(JSON.parse(readFileSync(path, 'utf8')).text).toBe('eperm record');
   });
 
   it('refuses publication when lock ownership is lost at the replacement boundary', async () => {
