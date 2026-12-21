@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process';
-import { existsSync, readFileSync, rmSync, statSync } from 'fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import * as esbuild from 'esbuild';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -12,7 +13,8 @@ const WORKER_SCRIPT = join(PROJECT_ROOT, 'bridge', 'tool-worker.cjs');
 // beautiful-mermaid reads the header alone on its line: `graph LR; A --> B` is rejected as an invalid header.
 const FLOW = 'graph LR\nA --> B';
 
-const artifacts: string[] = [];
+let stateRoot = '';
+let previousStateDir: string | undefined;
 
 function renderTool(): ToolDef {
   const tool = buildOptInTools({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
@@ -24,17 +26,30 @@ function renderTool(): ToolDef {
 function artifactOf(text: string): string {
   const match = /^Saved artifact: (.+)$/.exec(text.split('\n').at(-1) ?? '');
   if (!match) throw new Error(`no artifact line in result: ${text}`);
-  artifacts.push(match[1]);
   return match[1];
+}
+
+function filesIn(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    return entry.isDirectory() ? filesIn(path) : [path];
+  });
 }
 
 beforeAll(() => {
   // Rebuild the worker bundle from the sources under test: a stale bridge/tool-worker.cjs would hide the change.
   execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 60_000 });
+  // Artifacts go to a temporary state root, so a run cannot overwrite or delete artifacts in the checkout.
+  stateRoot = mkdtempSync(join(tmpdir(), 'omc-mermaid-artifacts-'));
+  previousStateDir = process.env.OMC_STATE_DIR;
+  process.env.OMC_STATE_DIR = stateRoot;
 }, 60_000);
 
 afterAll(() => {
-  for (const path of artifacts) rmSync(path, { force: true });
+  if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = previousStateDir;
+  if (stateRoot) rmSync(stateRoot, { recursive: true, force: true });
 });
 
 describe('render_mermaid registration', () => {
@@ -43,7 +58,7 @@ describe('render_mermaid registration', () => {
     expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'mermaid' }).map((t) => t.name)).toEqual(['render_mermaid']);
   });
 
-  it('is read-only and tagged with the mermaid category', () => {
+  it('is not read-only and tagged with the mermaid category', () => {
     // Every successful render writes an artifact file, so the tool is not read-only.
     expect(renderTool().annotations?.readOnlyHint).toBe(false);
     expect(renderTool().category).toBe('mermaid');
@@ -66,7 +81,8 @@ describe('render_mermaid output', () => {
     expect(text).toContain('B');
     expect(text.includes('─') || text.includes('│')).toBe(true);
     const path = artifactOf(text);
-    expect(path).toMatch(/[\\/]\.omc[\\/]artifacts[\\/]mermaid[\\/][0-9a-f]{12}\.txt$/);
+    expect(path).toMatch(/[\\/]artifacts[\\/]mermaid[\\/][0-9a-f]{12}\.txt$/);
+    expect(path.startsWith(stateRoot)).toBe(true);
     expect(existsSync(path)).toBe(true);
   });
 
@@ -79,10 +95,62 @@ describe('render_mermaid output', () => {
     expect(artifactOf(ascii.content[0].text)).not.toBe(artifactOf(plain.content[0].text));
   });
 
+  it('caps a large multibyte result, keeps the artifact footer, and saves the full text', async () => {
+    const diagram = 'é'.repeat(20_000);
+    vi.resetModules();
+    const runInWorker = vi.fn(async () => diagram);
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      runInWorker,
+    }));
+    try {
+      const { buildOptInTools: buildWithLargeRender } = await import('../opt-in-tools.js');
+      const tool = buildWithLargeRender({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+      const result = await tool?.handler({ mermaid: FLOW });
+      const text = result?.content[0].text ?? '';
+      expect(result?.isError).toBeFalsy();
+      expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(16 * 1024);
+      expect(text).not.toContain('\uFFFD');
+      const lines = text.split('\n');
+      expect(lines.at(-2)).toMatch(/^\[\d+ bytes cut\]$/);
+      expect(lines.at(-1)).toMatch(/^Saved artifact: /);
+      const path = artifactOf(text);
+      expect(statSync(path).size).toBe(Buffer.byteLength(diagram, 'utf8'));
+      expect(readFileSync(path, 'utf8')).toBe(diagram);
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+
   it('reports a Mermaid syntax error as an error without a stack', async () => {
     const result = await renderTool().handler({ mermaid: 'to nie jest mermaid {{' });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).not.toMatch(/\n\s+at /);
+  });
+
+  it('keeps the rendered diagram when the artifact cannot be saved', async () => {
+    vi.resetModules();
+    vi.doMock('fs', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('fs')>()),
+      writeFileSync: () => {
+        throw new Error('disk full');
+      },
+    }));
+    try {
+      const { buildOptInTools: buildWithUnwritableState } = await import('../opt-in-tools.js');
+      const tool = buildWithUnwritableState({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+      const result = await tool?.handler({ mermaid: FLOW });
+      const text = result?.content[0].text ?? '';
+      expect(result?.isError).toBeFalsy();
+      expect(text).toContain('A');
+      expect(text).toContain('B');
+      expect(text.split('\n').at(-1)).toBe('Artifact not saved: disk full');
+      expect(text).not.toContain('Saved artifact:');
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
   });
 
   it('reports a render that passes the time limit, and the next render still works', async () => {
@@ -126,7 +194,7 @@ describe('render_mermaid handler checks its arguments', () => {
 });
 
 describe('render_mermaid without a built worker bundle', () => {
-  it('loads the package in this process', async () => {
+  it('runs the renderer in a fallback worker', async () => {
     vi.resetModules();
     vi.doMock('../run-in-worker.js', async (importOriginal) => ({
       ...(await importOriginal<typeof import('../run-in-worker.js')>()),
@@ -146,6 +214,116 @@ describe('render_mermaid without a built worker bundle', () => {
       vi.resetModules();
     }
   });
+
+  it('runs the renderer in a fallback worker when the worker bundle lacks the mermaid task', async () => {
+    vi.resetModules();
+    const runInWorker = vi.fn(async () => {
+      throw new Error('Unknown tool task: mermaid');
+    });
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      runInWorker,
+    }));
+    try {
+      const { buildOptInTools: buildWithStaleWorker } = await import('../opt-in-tools.js');
+      const tool = buildWithStaleWorker({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+      const result = await tool?.handler({ mermaid: FLOW });
+      expect(runInWorker).toHaveBeenCalledWith('mermaid', expect.anything(), expect.any(Number));
+      expect(result?.isError).toBeFalsy();
+      expect(result?.content[0].text).toContain('A');
+      artifactOf(result?.content[0].text ?? '');
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+
+  it('reports a missing module resolver without writing an artifact', async () => {
+    vi.resetModules();
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      toolWorkerScriptPath: () => {
+        throw new Error('Tool worker script not found');
+      },
+    }));
+    const before = filesIn(stateRoot);
+    try {
+      const { createRenderMermaidTool } = await import('../mermaid-tools.js');
+      const result = await createRenderMermaidTool(1000, null).handler({ mermaid: FLOW });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Mermaid renderer is not available; run `npm run build`');
+      expect(result.content[0].text).toContain('module resolution is unavailable');
+      expect(filesIn(stateRoot)).toEqual(before);
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+
+  it('reports a failed renderer resolution without writing an artifact', async () => {
+    vi.resetModules();
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      toolWorkerScriptPath: () => {
+        throw new Error('Tool worker script not found');
+      },
+    }));
+    const before = filesIn(stateRoot);
+    try {
+      const { createRenderMermaidTool } = await import('../mermaid-tools.js');
+      const result = await createRenderMermaidTool(1000, () => {
+        throw new Error('cannot resolve beautiful-mermaid');
+      }).handler({ mermaid: FLOW });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Mermaid renderer is not available; run `npm run build`');
+      expect(result.content[0].text).toContain('cannot resolve beautiful-mermaid');
+      expect(filesIn(stateRoot)).toEqual(before);
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+
+  it('reports a fallback renderer error without a stack or an artifact', async () => {
+    vi.resetModules();
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      toolWorkerScriptPath: () => {
+        throw new Error('Tool worker script not found');
+      },
+    }));
+    const before = filesIn(stateRoot);
+    try {
+      const { buildOptInTools: buildFallback } = await import('../opt-in-tools.js');
+      const tool = buildFallback({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+      const result = await tool?.handler({ mermaid: 'to nie jest mermaid {{' });
+      expect(result?.isError).toBe(true);
+      expect(result?.content[0].text).not.toMatch(/\n\s+at /);
+      expect(filesIn(stateRoot)).toEqual(before);
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+
+  it('enforces the time limit on the fallback worker', async () => {
+    vi.resetModules();
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      toolWorkerScriptPath: () => {
+        throw new Error('Tool worker script not found');
+      },
+    }));
+    try {
+      const { createRenderMermaidTool } = await import('../mermaid-tools.js');
+      const late = await createRenderMermaidTool(1).handler({ mermaid: FLOW });
+      expect(late.isError).toBe(true);
+      expect(late.content[0].text).toMatch(/timed out/);
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  }, 20_000);
 });
 
 describe('Mermaid renderer bundles', () => {

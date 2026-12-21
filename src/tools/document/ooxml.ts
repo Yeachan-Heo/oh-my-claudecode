@@ -41,6 +41,13 @@ interface Relationship {
 const NO_NAMES: ReadonlySet<string> = new Set<string>();
 const PHONETIC_RUNS: ReadonlySet<string> = new Set(['rPh']);
 const FIELDS: ReadonlySet<string> = new Set(['fld']);
+/**
+ * The elements of a tracked change that are not accepted text: a move keeps its source in w:moveFrom, and a deletion is w:del.
+ * Only the text that stays is read, so a moved text appears once and a deleted hyphen or tab adds nothing.
+ */
+const NOT_ACCEPTED: ReadonlySet<string> = new Set(['moveFrom', 'del']);
+/** The body-level wrappers whose paragraphs and tables are part of the body: content controls, custom XML and alternate content. */
+const DOCX_WRAPPERS: ReadonlySet<string> = new Set(['sdt', 'sdtContent', 'customXml', 'AlternateContent', 'Choice', 'Fallback']);
 
 /** The text of a package, as Markdown. The package must be a zip, opened by the caller. */
 export async function readOoxml(archive: OpenArchive, kind: OoxmlKind): Promise<string> {
@@ -81,17 +88,20 @@ async function readDocx(load: PartLoader): Promise<string> {
   return blocks.filter((block) => block !== '').join('\n\n');
 }
 
-/** The paragraphs and tables of a body, in order. Content controls wrap their content, so they are entered. */
+/**
+ * The paragraphs and tables of a body, in order. Content controls, custom XML and alternate content wrap their content, so they
+ * are entered; the Fallback of an alternate content block is left out when it has a Choice.
+ */
 function docxBlocks(container: XmlElement, headings: ReadonlyMap<string, number>, out: string[]): void {
   for (const child of elements(container)) {
     if (child.name === 'p') out.push(paragraphMarkdown(child, headings));
     else if (child.name === 'tbl') out.push(tableMarkdown(child));
-    else if (child.name === 'sdt' || child.name === 'sdtContent') docxBlocks(child, headings, out);
+    else if (DOCX_WRAPPERS.has(child.name) && !isFallbackOfChoice(container, child)) docxBlocks(child, headings, out);
   }
 }
 
 function paragraphMarkdown(p: XmlElement, headings: ReadonlyMap<string, number>): string {
-  const text = textOf(p, 't').trim();
+  const text = textOf(p, 't', NOT_ACCEPTED).trim();
   if (text === '') return '';
   const style = descendants(p, 'pStyle')[0]?.attrs.get('w:val') ?? '';
   const english = ENGLISH_HEADING_ID.exec(style);
@@ -131,7 +141,7 @@ function tableMarkdown(tbl: XmlElement): string {
       cells.set(
         column,
         descendants(tc, 'p')
-          .map((p) => textOf(p, 't').trim())
+          .map((p) => textOf(p, 't', NOT_ACCEPTED).trim())
           .filter((text) => text !== '')
           .join(' '),
       );
@@ -445,14 +455,15 @@ function plainText(el: XmlElement): string {
   return el.children.map((child) => (typeof child === 'string' ? child : plainText(child))).join('');
 }
 
-/** The run and paragraph children that stand for a space: a tab (w:tab) and a line break (w:br, a:br). */
-const SPACE_NAMES: ReadonlySet<string> = new Set(['tab', 'br']);
+/** The run and paragraph children that stand for a space: a tab (w:tab), a positional tab (w:ptab), a carriage return (w:cr) and a line break (w:br, a:br). */
+const SPACE_NAMES: ReadonlySet<string> = new Set(['tab', 'ptab', 'cr', 'br']);
 /** The parents of a tab or a break that are text: a run (w:r) and a paragraph (a:p). A tab stop in w:pPr is not text. */
 const SPACE_PARENTS: ReadonlySet<string> = new Set(['r', 'p']);
 
 /**
  * The character data of the elements named `textName` under `el`, in order. A tab or a break in a run is a space. The
- * elements named in `skip` are left out with everything under them, and so is an mc:Fallback next to an mc:Choice.
+ * elements named in `skip` are left out with everything under them, and so is an mc:Fallback next to an mc:Choice. A non-breaking
+ * hyphen in a run (w:noBreakHyphen) is a hyphen.
  */
 function textOf(el: XmlElement, textName: string, skip: ReadonlySet<string> = NO_NAMES): string {
   let text = '';
@@ -460,6 +471,7 @@ function textOf(el: XmlElement, textName: string, skip: ReadonlySet<string> = NO
     if (typeof child === 'string') continue;
     if (child.name === textName) text += plainText(child);
     else if (SPACE_NAMES.has(child.name) && SPACE_PARENTS.has(el.name)) text += ' ';
+    else if (child.name === 'noBreakHyphen' && SPACE_PARENTS.has(el.name)) text += '-';
     else if (!skip.has(child.name) && !isFallbackOfChoice(el, child)) text += textOf(child, textName, skip);
   }
   return text;
