@@ -16,10 +16,11 @@ import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 
 import { withStateFileLockAtPathSync } from './atomic-write.mjs';
+import { assertNoNestedQuantifier } from './regex-guard.mjs';
 import { readRegularFile, writeRegularFile } from './regular-file.mjs';
 import { safeSegment } from './tool-output-compress.mjs';
 
@@ -141,6 +142,7 @@ export const METHODS = [
     takesArgument: true,
     prepare: (argument) => {
       if (typeof argument !== 'string' || argument === '') throw new Error('errors-only takes a regex string');
+      assertNoNestedQuantifier(argument);
       return new RegExp(argument);
     },
     // Keeps the lines that match. When none matches, the lines stay, so a rule never empties a result.
@@ -310,6 +312,7 @@ function compileRule(raw, index, source, file) {
   let command = null;
   if (raw.match.command !== undefined) {
     if (typeof raw.match.command !== 'string') throw new Error(`${where}: match.command must be a regex string`);
+    assertNoNestedQuantifier(raw.match.command);
     try {
       command = new RegExp(raw.match.command);
     } catch {
@@ -354,6 +357,16 @@ export function readRulesFile(file, source) {
   return parseRulesText(readRegularFile(file), { source, file });
 }
 
+// The project directory of a call: the nearest directory upward from `start` that has an `.omc` or `.git` entry, or `start`
+// itself when none has one. The hook and `omc compress` both call it, so a call from a subdirectory finds the root's file.
+function projectRootOf(start) {
+  const from = resolve(start);
+  for (let dir = from; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.omc')) || existsSync(join(dir, '.git'))) return dir;
+    if (dirname(dir) === dir) return from;
+  }
+}
+
 /** The three files of a project: the user rules, the project rules and the trust file. */
 export function ruleFilePaths({ projectDir = process.cwd(), home = homedir() } = {}) {
   const configDir = process.platform === 'win32'
@@ -361,7 +374,7 @@ export function ruleFilePaths({ projectDir = process.cwd(), home = homedir() } =
     : process.env.XDG_CONFIG_HOME || join(home, '.config');
   return {
     user: join(configDir, 'claude-omc', 'compress-rules.json'),
-    project: join(projectDir, '.omc', 'compress-rules.json'),
+    project: join(projectRootOf(projectDir), '.omc', 'compress-rules.json'),
     trust: join(home, '.omc', 'state', 'compress-trust.json'),
   };
 }

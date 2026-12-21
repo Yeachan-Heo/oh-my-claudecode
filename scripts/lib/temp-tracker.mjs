@@ -230,8 +230,9 @@ function appendLog(stateDir, now, action, path, reason) {
   }
 }
 
-// Returns null when the entry may be deleted, or the reason it must only be dropped from tracking.
-function dropReason(entry) {
+// Returns null when the entry may be deleted, or the reason it must only be dropped from tracking. The state file is read back
+// without an integrity check, so the file must still be one the tracker would track now: the scope rule runs again here.
+function dropReason(entry, tmpRoot) {
   let stat;
   try {
     stat = lstatSync(entry.path);
@@ -241,6 +242,8 @@ function dropReason(entry) {
   if (!stat.isFile()) return 'not a regular file';
   if (stat.ino !== entry.inode) return 'inode changed';
   if (realpathOr(entry.path) !== entry.path) return 'path moved';
+  const hit = classifyTempFile(entry.path, { tmpRoot });
+  if (!hit || hit.path !== entry.path || hit.category !== entry.category) return 'out of scope';
   return null;
 }
 
@@ -251,7 +254,7 @@ function dropReason(entry) {
  *
  * @returns {{ deleted: string[], candidates: string[] }}
  */
-export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN }) {
+export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN, tmpRoot = tmpdir() }) {
   const result = { deleted: [], candidates: [] };
   let budget = max;
   for (const file of listSessionFiles(stateDir, endingSessionId)) {
@@ -266,7 +269,7 @@ export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), 
         continue;
       }
       budget -= 1;
-      const reason = dropReason(entry);
+      const reason = dropReason(entry, tmpRoot);
       if (dryRun) {
         if (reason === null) result.candidates.push(entry.path);
         keep.push(entry);
