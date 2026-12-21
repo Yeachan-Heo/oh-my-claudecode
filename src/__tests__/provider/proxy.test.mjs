@@ -851,14 +851,19 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await start(wide, fake, ['--retry-max-attempts', '2'])).code).toBe(0);
     expect((await call(wide)).status).toBe(502);
     expect(fake.requests).toEqual([]);
-    expect(readFileSync(join(wide.stateDir, 'proxy.log'), 'utf8')).toContain('attempts=1');
+    // The proxy writes the line of a request after it sends the answer, so wait for it.
+    const wideLog = () => readFileSync(join(wide.stateDir, 'proxy.log'), 'utf8');
+    await waitFor(() => wideLog().includes('attempts='), 3000);
+    expect(wideLog()).toContain('attempts=1');
 
     const refused = newCase('t-refused-retry');
     const gone = await makeFake();
     expect((await start(refused, gone, ['--retry-max-attempts', '2'])).code).toBe(0);
     await gone.close();
     expect((await call(refused)).status).toBe(502);
-    expect(readFileSync(join(refused.stateDir, 'proxy.log'), 'utf8')).toContain('attempts=3');
+    const refusedLog = () => readFileSync(join(refused.stateDir, 'proxy.log'), 'utf8');
+    await waitFor(() => refusedLog().includes('attempts='), 3000);
+    expect(refusedLog()).toContain('attempts=3');
   });
 
   it('(32b) extraHeaders and extraBody of the profile reach the upstream request; the client model and messages stay', async () => {
