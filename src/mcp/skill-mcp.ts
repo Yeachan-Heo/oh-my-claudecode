@@ -22,6 +22,7 @@ import { AuthorizationRequired, closeOAuthSessions, oauthSessionFor } from './sk
 import type { SkillMcpConfig, SkillMcpServerConfig } from '../features/builtin-skills/types.js';
 import { trustProjectSkills } from '../hooks/learner/constants.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { getProjectOmcDir } from '../lib/worktree-paths.js';
 import { parseFrontmatter } from '../utils/frontmatter.js';
 import { capToolText, frameUntrusted } from '../tools/tool-output.js';
 import type { ToolDef } from './tool-registry.js';
@@ -98,7 +99,7 @@ function userSkillsDir(): string {
 }
 
 function projectSkillsDirs(cwd: string): string[] {
-  return [join(cwd, '.omc', 'skills'), join(cwd, '.claude', 'skills')];
+  return [join(getProjectOmcDir(cwd), 'skills'), join(cwd, '.claude', 'skills')];
 }
 
 /**
