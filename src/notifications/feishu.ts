@@ -226,14 +226,14 @@ export async function listChatMemberOpenIds(options: {
 }
 
 /**
- * One message by id: the open IDs it mentions and the id of its sender (the app id for a bot message). Undefined when
- * the answer holds no message.
+ * One message by id: how many mentions it holds, the open IDs of those that have one and the id of its sender (the app id
+ * for a bot message). Undefined when the answer holds no message.
  */
 export async function readMessage(options: {
   domain: FeishuDomain;
   messageId: string;
   token: string;
-}): Promise<{ messageId: string; mentionOpenIds: string[]; senderId?: string } | undefined> {
+}): Promise<{ messageId: string; mentionCount: number; mentionOpenIds: string[]; senderId?: string } | undefined> {
   const { domain, messageId, token } = options;
   const body = await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
     method: "GET",
@@ -241,10 +241,12 @@ export async function readMessage(options: {
   });
   const item = ((body.data ?? {}) as { items?: Array<{ message_id?: unknown; mentions?: unknown; sender?: { id?: unknown } }> }).items?.[0];
   if (!item || typeof item.message_id !== "string") return undefined;
+  // Every mention counts, including one whose open ID is not readable: the caller compares the total.
   const mentions = Array.isArray(item.mentions) ? item.mentions : [];
   const senderId = typeof item.sender?.id === "string" ? item.sender.id : undefined;
   return {
     messageId: item.message_id,
+    mentionCount: mentions.length,
     mentionOpenIds: mentions.map(mentionOpenId).filter((id): id is string => id !== undefined),
     senderId,
   };

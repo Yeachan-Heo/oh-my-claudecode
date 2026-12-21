@@ -19,6 +19,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
+import { escalationStartContext } from './lib/escalation-start.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
@@ -33,6 +34,7 @@ import {
   STAR_REMINDER_MESSAGE,
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
+import { beadsDetectMessage } from './lib/beads-detect.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -599,6 +601,7 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
     const dir = sessionStateDir(omcRoot, sessionId);
     mkdirSync(dir, { recursive: true });
     const tmuxPane = process.env.TMUX_PANE ?? '';
+    const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
     writeFileSync(
       sessionStartedMarkerPath(omcRoot, sessionId),
       JSON.stringify({
@@ -613,7 +616,8 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
         boot_id: readLinuxBootId(),
         // Lets `omc operate` find the session behind a tmux pane and read its transcript.
         ...(typeof transcriptPath === 'string' && transcriptPath ? { transcript_path: transcriptPath } : {}),
-        ...(TMUX_PANE_PATTERN.test(tmuxPane) ? { tmux_pane: tmuxPane } : {}),
+        // A pane id repeats across tmux servers, so the pane is recorded with the server socket it lives on.
+        ...(TMUX_PANE_PATTERN.test(tmuxPane) && tmuxSocket ? { tmux_pane: tmuxPane, tmux_socket: tmuxSocket } : {}),
       }, null, 2),
       { encoding: 'utf-8', mode: 0o600 },
     );
@@ -917,6 +921,12 @@ function sessionStartOmissionNotice(budget) {
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const TMUX_PANE_PATTERN = /^%\d+$/;
+
+/** The tmux server socket from $TMUX (`<socket>,<server pid>,<session index>`), or null when it is not an absolute path. */
+function tmuxSocketFromEnv(value) {
+  const socket = String(value ?? '').split(',')[0] ?? '';
+  return socket.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(socket) ? socket : null;
+}
 const LINUX_BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
 const SESSION_END_MODE_STATE_FILES = [
   'autopilot-state.json',
@@ -1023,7 +1033,7 @@ function isAccountPoolGateway(baseUrl) {
   if (!(port >= 1 && port <= 65535)) return false;
   try {
     const url = new URL(String(baseUrl).trim());
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }
@@ -1103,6 +1113,7 @@ function buildSessionStartAdditionalContext(messages) {
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
     /\[PENDING TASKS DETECTED\]/,
+    /\[ESCALATIONS\]/,
     /<handoff-context/,
     /<session-restore kind="plan"/,
     /<model-overlay/,
@@ -1798,19 +1809,33 @@ const indivisibleMessages = new Set();
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 // The workspace layout block (opt-in, see workspaceTreeBlock) is returned apart: the main path fits it after the advisories.
+// The beads hint comes last and is opt-in (OMC_BEADS_DETECT=1), so under a tight budget it is the first advisory cut.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
+  // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
+  const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
-  const [wiki, summary, autoMemory, tree] = await Promise.all([
+  const [wiki, summary, autoMemory, tree, beads] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
+    settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
-  return { advisories: [wikiMessage, summary, autoMemory, ...(await runs)].filter(Boolean), tree };
+  if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
+  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads].filter(Boolean), tree };
+}
+
+// The [ESCALATIONS] block, or null. A failure of the escalation store never breaks session start.
+function openEscalationsMessage(omcRoot) {
+  try {
+    return escalationStartContext({ stateRoot: omcRoot });
+  } catch {
+    return null;
+  }
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.
@@ -1846,18 +1871,17 @@ function settledStep(step) {
 
 // Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
 // heuristic, so the block says so and asks for a check against the repository. The summary is model text distilled from
-// transcripts, which carry tool output and web text, so it is framed as untrusted transcript text unless the project memory
-// frame is on: that frame, written before both memory blocks, already says the memory is reference material.
+// transcripts, which carry tool output and web text: with the untrusted-data envelope on it is framed as transcript text, always
+// (the project memory frame covers only the project memory block). Its closing tag is escaped whatever the text cleaning switch
+// says, so the summary cannot end the block early.
 async function autoMemoryMessage(directory) {
   if (process.env.OMC_AUTO_MEMORY !== '1') return null;
   try {
     const memoryRoot = projectMemoryRootOf(directory);
     const summary = readSummary(autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot));
     if (!summary) return null;
-    const cleaned = cleanBlock(summary);
-    const body = envelopeText && !projectMemoryFrameEnabled()
-      ? envelopeText.untrustedEnvelopeAround(cleaned, 'transcript-text')
-      : cleaned;
+    const escaped = summary.replace(/<(?=\/auto-memory-context\b)/gi, '<\\');
+    const body = envelopeText ? envelopeText.untrustedEnvelope(escaped, 'transcript-text') : cleanBlock(escaped);
     return `<auto-memory-context>
 
 [AUTO MEMORY]
@@ -1872,6 +1896,20 @@ ${body}
   } catch {
     // Auto memory is additive only; never break session start.
     return null;
+  }
+}
+
+// Notice that switches wait for a decision. dist/notifications/index.js exports an async wrapper that checks
+// OMC_WHATS_NEW_NOTICE before loading the whats-new feature, so the optional dependency graph stays lazy while the notice
+// is off. The env check comes first here too, so the module is not loaded while the notice is off. Importing the barrel does
+// not read the ledger, which the whats-new test pins. A failure adds nothing.
+async function whatsNewNoticeMessage() {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
+  try {
+    const mod = await import(pathToFileURL(join(__dirname, '..', 'dist', 'notifications', 'index.js')).href);
+    return typeof mod.whatsNewNotice === 'function' ? await mod.whatsNewNotice() : '';
+  } catch {
+    return '';
   }
 }
 
@@ -1930,9 +1968,13 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
+      // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
+      const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
+        await whatsNewNoticeMessage(),
+        beads,
       ].filter(Boolean));
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
@@ -2132,6 +2174,7 @@ async function main() {
         startCrashRelayInBackground();
       } catch { /* best-effort */ }
     }
+
     // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
     // The state is read here; a due check runs in a detached child, so this path never waits on GitHub.
     let starReminderLine = null;
@@ -2537,7 +2580,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);

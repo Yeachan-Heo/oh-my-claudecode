@@ -17,6 +17,7 @@ export type NotificationEvent =
   | "ask-user-question"
   | "agent-call"
   | "approval-request"
+  | "escalation"
   | "compact-start"
   | "human-ask"
   | "cron-output";
@@ -189,6 +190,7 @@ export interface NotificationConfig {
     "ask-user-question"?: EventNotificationConfig;
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
+    escalation?: EventNotificationConfig;
     "compact-start"?: EventNotificationConfig;
     "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;

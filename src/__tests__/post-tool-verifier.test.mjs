@@ -198,9 +198,50 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
     });
   });
 
-  it('writes no project path into the statistics with OMC_TOOLPRUNE unset', () => {
+  it('keeps the project of a session whose later calls ran in a subdirectory after a cd (OMC_TOOLPRUNE=propose)', () => {
     withTempDir((tempDir) => {
-      const saved = recordCalls(tempDir, 'session-no-project', ['Read']);
+      const configDir = join(tempDir, '.claude');
+      mkdirSync(join(tempDir, 'src'), { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose', CLAUDE_PROJECT_DIR: '' };
+      const call = (cwd) => runPostToolVerifier({ session_id: 'session-moved', cwd, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' }, env);
+      call(tempDir);
+      call(join(tempDir, 'src'));
+      const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(saved.sessions['session-moved']).toMatchObject({ project: tempDir, total_calls: 2 });
+    });
+  });
+
+  it('takes the project from CLAUDE_PROJECT_DIR when the hook runs in a subdirectory (OMC_TOOLPRUNE=propose)', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      const sub = join(tempDir, 'src');
+      mkdirSync(sub, { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose', CLAUDE_PROJECT_DIR: tempDir };
+      runPostToolVerifier({ session_id: 'session-sub-first', cwd: sub, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' }, env);
+      const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(saved.sessions['session-sub-first']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it('records the project root with the statistics of each session with OMC_TOOLPRUNE=apply too', () => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, 'session-apply', ['Read'], { OMC_TOOLPRUNE: 'apply' });
+      expect(saved.sessions['session-apply']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it.each(['off', 'garbage'])('writes no project path into the statistics with OMC_TOOLPRUNE=%s', (mode) => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, `session-mode-${mode}`, ['Read'], { OMC_TOOLPRUNE: mode });
+      expect(saved.sessions[`session-mode-${mode}`]).toMatchObject({ total_calls: 1 });
+      expect(saved.sessions[`session-mode-${mode}`]).not.toHaveProperty('project');
+    });
+  });
+
+  it('writes no project path into the statistics with OMC_TOOLPRUNE unset, whatever the runner exports', () => {
+    withTempDir((tempDir) => {
+      // An empty value replaces an inherited OMC_TOOLPRUNE in the child process, so the case does not depend on the runner's environment.
+      const saved = recordCalls(tempDir, 'session-no-project', ['Read'], { OMC_TOOLPRUNE: '' });
       expect(saved.sessions['session-no-project']).toMatchObject({ total_calls: 1 });
       expect(saved.sessions['session-no-project']).not.toHaveProperty('project');
     });

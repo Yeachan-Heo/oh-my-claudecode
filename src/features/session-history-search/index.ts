@@ -670,16 +670,19 @@ export async function searchSessionHistory(
   const archiveTargets = rawOptions.includeArchived && !workspace
     ? buildArchiveTargets(scopeMode === 'current' ? transcriptProjectRoots : undefined)
     : [];
+  const liveTargets = workspace
+    ? buildWorkspaceTargets(workspace.root, workspace.transcriptRoots)
+    : scopeMode === 'all'
+      ? buildAllProjectTargets()
+      : [
+        ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
+        ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
+      ];
+  // An archive copy of a transcript that is still on disk is the same session: only the live file is searched.
+  const liveSessionIds = new Set(liveTargets.map((target) => basename(target.filePath).replace(/\.jsonl$/, '')));
   const candidates = [
-    ...(workspace
-      ? buildWorkspaceTargets(workspace.root, workspace.transcriptRoots)
-      : scopeMode === 'all'
-        ? buildAllProjectTargets()
-        : [
-          ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
-          ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
-        ]),
-    ...archiveTargets,
+    ...liveTargets,
+    ...archiveTargets.filter((target) => !liveSessionIds.has(basename(target.filePath).replace(/\.jsonl\.gz$/, ''))),
   ];
   const targets = uniqueSortedTargets(candidates);
 
