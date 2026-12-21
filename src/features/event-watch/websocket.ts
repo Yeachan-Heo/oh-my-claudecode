@@ -89,6 +89,7 @@ export function runAdapter(argv: readonly string[], input: unknown): Promise<Ada
     const child = spawn(program === 'node' ? process.execPath : program, args, {
       env: {},
       stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
     });
     const chunks: Buffer[] = [];
     let size = 0;

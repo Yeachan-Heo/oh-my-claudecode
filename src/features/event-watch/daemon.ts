@@ -50,7 +50,7 @@ export function runningDaemon(): DaemonRecord | null {
 }
 
 const defaultSpawn: SpawnFn = (argv) => {
-  const child = spawn(process.execPath, argv, { detached: true, stdio: 'ignore', env: process.env });
+  const child = spawn(process.execPath, argv, { detached: true, stdio: 'ignore', env: process.env, windowsHide: true });
   child.unref();
   if (child.pid === undefined) throw new Error('could not start the event-watch process');
   return child.pid;

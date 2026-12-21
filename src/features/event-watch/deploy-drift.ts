@@ -50,6 +50,7 @@ async function commitOf(dir: string): Promise<string | null> {
     const { stdout } = await execFileAsync('git', ['-C', dir, 'rev-parse', 'HEAD'], {
       encoding: 'utf8',
       timeout: GIT_TIMEOUT_MS,
+      windowsHide: true,
     });
     return stdout.trim() || null;
   } catch {

@@ -32,6 +32,7 @@ async function git(repo: string, args: string[]): Promise<string> {
     encoding: 'utf8',
     timeout: GIT_TIMEOUT_MS,
     maxBuffer: 1024 * 1024,
+    windowsHide: true,
   });
   return stdout.trim();
 }

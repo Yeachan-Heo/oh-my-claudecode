@@ -5,13 +5,16 @@
 
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const run = promisify(execFile);
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const STATUS_URL = 'https://www.githubstatus.com/api/v2/components.json';
 
 async function ghList(repo, args) {
-  const { stdout } = await run('gh', [...args, '--repo', repo], { encoding: 'utf8', timeout: 30_000 });
+  const { stdout } = await run('gh', [...args, '--repo', repo], { encoding: 'utf8', timeout: 30_000, windowsHide: true });
   return JSON.parse(stdout);
 }
 
