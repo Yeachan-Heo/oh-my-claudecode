@@ -133,7 +133,7 @@ export function canonicalGitRemote(value: string): string {
     try {
       const url = new URL(trimmed);
       if (url.protocol === 'file:') return '';
-      return canonicalFromParts(url.hostname, url.pathname);
+      return canonicalFromParts(url.hostname, decodeURIComponent(url.pathname));
     } catch {
       return '';
     }

@@ -541,6 +541,80 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('discovers gh config hosts from the default HOME path', () => {
+    const workspace = join(root, 'home-config-workspace');
+    const central = join(root, 'home-config-state');
+    const home = join(root, 'home-config');
+    const configDir = join(home, '.config', 'gh');
+    const repo = join(workspace, 'repo');
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(configDir, 'hosts.yml'), 'ghe.example.com:\n    user: tester\n');
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-home-config' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/example/origin.git']).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'upstream', 'https://ghe.example.com/example/upstream.git']).status).toBe(0);
+    const argsLog = join(root, 'home-config.log');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: home,
+        GH_CONFIG_DIR: '',
+        XDG_CONFIG_HOME: '',
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_REPO: '',
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines.every((line) => line.includes('--repo ghe.example.com/example/upstream'))).toBe(true);
+    const workspaceId = `ws-home-config-${createHash('sha256').update('ws-home-config').digest('hex').slice(0, 16)}`;
+    const series = join(central, workspaceId, 'repo-health', idFromCanonical('ghe.example.com/example/upstream'), 'metrics-timeseries.csv');
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('decodes percent-encoded remote paths before selection', () => {
+    const workspace = join(root, 'percent-remote-workspace');
+    const central = join(root, 'percent-remote-state');
+    const configDir = join(root, 'percent-remote-config');
+    const repo = join(workspace, 'repo');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-percent-remote' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/example/origin.git']).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'upstream', 'https://github.com/%65xample/beta.git']).status).toBe(0);
+    const argsLog = join(root, 'percent-remote.log');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_CONFIG_DIR: configDir,
+        GH_REPO: '',
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines.every((line) => line.includes('--repo github.com/example/beta'))).toBe(true);
+    const workspaceId = `ws-percent-remote-${createHash('sha256').update('ws-percent-remote').digest('hex').slice(0, 16)}`;
+    const series = join(central, workspaceId, 'repo-health', idFromCanonical('github.com/example/beta'), 'metrics-timeseries.csv');
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
   it('keeps sibling repositories separate in a shared workspace state root', () => {
     const workspace = join(root, 'workspace');
     const central = join(root, 'central-state');
