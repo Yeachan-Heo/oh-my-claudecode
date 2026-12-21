@@ -7,6 +7,7 @@ import {
   adaptersForProgram,
   findExecutable,
   loadAdapterConfig,
+  resolveAdapter,
   resolveAdapterForProgram,
   selectAttachAdapter,
   type AdapterConfig,
@@ -145,6 +146,7 @@ describe('dap.json of the project and of the user', () => {
             attachDefaults: { remote: true },
             acceptsDirectoryProgram: true,
             skipAttachRequest: true,
+            connectMode: 'tcp',
           },
           custom: {
             command: 'custom-debugger',
@@ -152,6 +154,7 @@ describe('dap.json of the project and of the user', () => {
             attachDefaults: { customAttach: 2 },
             acceptsDirectoryProgram: true,
             skipAttachRequest: true,
+            connectMode: 'socket',
           },
         },
       }),
@@ -162,10 +165,12 @@ describe('dap.json of the project and of the user', () => {
     expect(gdb.attachDefaults).toEqual({ remote: true });
     expect(gdb.acceptsDirectoryProgram).toBe(true);
     expect(gdb.skipAttachRequest).toBe(true);
+    expect(gdb.connectMode).toBe('tcp');
     expect(custom.launchDefaults).toEqual({ customLaunch: 1 });
     expect(custom.attachDefaults).toEqual({ customAttach: 2 });
     expect(custom.acceptsDirectoryProgram).toBe(true);
     expect(custom.skipAttachRequest).toBe(true);
+    expect(custom.connectMode).toBe('socket');
   });
 
   it('has no js-debug-adapter built-in', () => {
@@ -202,6 +207,21 @@ describe('rejecting an invalid user dap.json', () => {
       writeFileSync(join(userRoot, 'dap.json'), contents);
       expect(() => loadAdapterConfig(join(work, 'no-project'), userRoot), label).toThrow(error);
     }
+  });
+});
+
+describe('resolving a named adapter', () => {
+  it('rejects an unknown name and lists the configured adapters', () => {
+    const config = loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file'));
+
+    expect(() => resolveAdapter('no-such-adapter', work, config)).toThrow(/Unknown debug adapter: no-such-adapter/);
+    expect(() => resolveAdapter('no-such-adapter', work, config)).toThrow(/Known adapters: gdb, lldb-dap/);
+  });
+
+  it('rejects an unknown name when no adapters are configured', () => {
+    expect(() => resolveAdapter('no-such-adapter', work, { adapters: {}, warnings: [] })).toThrow(
+      'No adapters are configured. Define it in dap.json.',
+    );
   });
 });
 
