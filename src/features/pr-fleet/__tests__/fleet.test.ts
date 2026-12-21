@@ -339,6 +339,31 @@ describe('PR fleet record', () => {
     }
   });
 
+  it('resolves a single configured gh host for unqualified repos', () => {
+    const oldHost = process.env.GH_HOST;
+    const oldConfigDir = process.env.GH_CONFIG_DIR;
+    const cfgDir = join(root, 'gh-config');
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(join(cfgDir, 'hosts.yml'), 'git.corp.example:\n    git_protocol: https\n');
+    delete process.env.GH_HOST;
+    process.env.GH_CONFIG_DIR = cfgDir;
+    try {
+      const fake = fakeGh();
+      recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+      expect(Object.keys(readFleetState(stateDir).prs)).toEqual(['git.corp.example/o/r#12']);
+      const repos = fake.calls
+        .filter((c) => c.includes('--repo'))
+        .map((c) => c[c.indexOf('--repo') + 1]);
+      expect(repos.length).toBeGreaterThan(0);
+      expect(repos.every((repo) => repo === 'git.corp.example/o/r')).toBe(true);
+    } finally {
+      if (oldHost === undefined) delete process.env.GH_HOST;
+      else process.env.GH_HOST = oldHost;
+      if (oldConfigDir === undefined) delete process.env.GH_CONFIG_DIR;
+      else process.env.GH_CONFIG_DIR = oldConfigDir;
+    }
+  });
+
   it('marks escalation pending before its gh calls so a concurrent record cannot comment twice', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');

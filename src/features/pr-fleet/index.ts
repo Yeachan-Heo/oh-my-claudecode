@@ -38,6 +38,41 @@ const FAILURE_VERDICTS: ReadonlySet<FleetVerdict> = new Set<FleetVerdict>(['bloc
 
 export class FleetError extends Error {}
 
+function configuredGhHosts(env: NodeJS.ProcessEnv): string[] {
+  let configDir = env.GH_CONFIG_DIR?.trim();
+  if (!configDir) {
+    if (env.XDG_CONFIG_HOME?.trim()) configDir = join(env.XDG_CONFIG_HOME.trim(), 'gh');
+    else if (process.platform === 'win32' && (env.AppData || env.APPDATA)) configDir = join((env.AppData || env.APPDATA)!, 'GitHub CLI');
+    else {
+      const home = env.HOME || env.USERPROFILE;
+      if (!home) return [];
+      configDir = join(home, '.config', 'gh');
+    }
+  }
+  const hostsPath = join(configDir, 'hosts.yml');
+  let raw: string;
+  try {
+    raw = readFileSync(hostsPath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new FleetError(`cannot read gh config ${hostsPath}: ${(error as Error).message}`);
+  }
+  const hosts: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const match = /^([^\s:#][^:]*):\s*(?:#.*)?$/.exec(line);
+    if (match) hosts.push(match[1]!.trim().replace(/^['"]|['"]$/g, '').toLowerCase());
+  }
+  return hosts;
+}
+
+function resolveDefaultGhHost(env: NodeJS.ProcessEnv): string {
+  const explicit = env.GH_HOST?.trim().toLowerCase();
+  if (explicit) return explicit;
+  const hosts = configuredGhHosts(env);
+  // gh falls back to github.com unless exactly one configured host is present in hosts.yml.
+  return hosts.length === 1 ? hosts[0]! : 'github.com';
+}
+
 /** Canonicalize gh's `--repo [HOST/]OWNER/REPO` spelling with the resolved host always explicit. */
 export function canonicalRepo(repo: string, env: NodeJS.ProcessEnv = process.env): string {
   const parts = repo.trim().split('/');
@@ -45,7 +80,7 @@ export function canonicalRepo(repo: string, env: NodeJS.ProcessEnv = process.env
   let owner: string;
   let name: string;
   if (parts.length === 2) {
-    host = env.GH_HOST?.trim().toLowerCase() || 'github.com';
+    host = resolveDefaultGhHost(env);
     [owner, name] = parts;
   } else if (parts.length === 3) {
     [host, owner, name] = parts;
