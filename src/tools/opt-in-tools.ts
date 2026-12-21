@@ -16,11 +16,13 @@ import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
+import { memTools } from './mem-tools.js';
+import { sandboxTools } from './sandbox/sandbox-tools.js';
 import { sqliteTools } from './sqlite-tools.js';
 import { telegramTools } from './telegram-tools.js';
 import { sshTools } from './ssh-tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
-import { sandboxTools } from './sandbox-tools.js';
+import { sandboxTools as worktreeSandboxTools } from './sandbox-tools.js';
 import { effectTools } from './effect-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
@@ -35,7 +37,7 @@ export type OptInEnv = Record<string, string | undefined>;
  * kept short because all of them together must stay within the 1000-byte budget (mcp/__tests__/enable-tools.test.ts).
  */
 const GROUP_INSTRUCTIONS: Record<string, string> = {
-  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite databases, read-only.',
+  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite, read-only.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders Mermaid diagrams to text.',
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip, tar, tar.gz.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list and conflict_resolve for merges.',
@@ -46,13 +48,14 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external agent, returns reply.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends a prompt to an external coding agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary in Ghidra.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: sandbox_snapshot, _fork, _destroy, _release, _list.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: sandbox_run, _batch, _snapshot, _fork; store_add.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete publish to URLs.',
-  [TOOL_CATEGORIES.CHANNELS]: 'channels: room_events and room_send read and write a room.',
+  [TOOL_CATEGORIES.MEM]: 'mem: mem_search, _timeline, _get search past transcripts.',
+  [TOOL_CATEGORIES.CHANNELS]: 'channels: room_events, room_send read and write a room.',
 };
 
 /**
@@ -96,7 +99,7 @@ export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[]
       ? [{ ...(projectMemoryRemoveDirectiveTool as unknown as ToolDef), category: TOOL_CATEGORIES.MEMORY_DIRECTIVES }]
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
+      ? tagCategory(worktreeSandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? (tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) as ToolDef[]) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -105,6 +108,10 @@ export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[]
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
     ...(groupOn(TOOL_CATEGORIES.CHANNELS, env) ? tagCategory(roomTools, TOOL_CATEGORIES.CHANNELS) : []),
   ];
 }

@@ -350,6 +350,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_FOLLOW_THROUGH",
+      "class": "public"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },
@@ -754,6 +758,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_OUTPUT_INDEX",
+      "class": "public"
+    },
+    {
       "name": "OMC_PANEL_QUOTA_END_CODES",
       "class": "public"
     },
@@ -958,6 +966,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REVIEW_NOTIFY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ROOM_EVENTS",
       "class": "internal"
     },
@@ -974,11 +986,11 @@
       "class": "public"
     },
     {
-      "name": "OMC_RULES_NATIVE_DEDUPE",
+      "name": "OMC_RTK_CHECK",
       "class": "public"
     },
     {
-      "name": "OMC_RTK_CHECK",
+      "name": "OMC_RULES_NATIVE_DEDUPE",
       "class": "public"
     },
     {
@@ -1066,7 +1078,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_STANDING_CONSENTS",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STORED_SOURCE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STORED_SOURCE_MAX_BYTES",
       "class": "public"
     },
     {
@@ -1254,7 +1278,7 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
+      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {
@@ -1264,6 +1288,10 @@
     {
       "name": "OMC_TERM_SESSION",
       "class": "public"
+    },
+    {
+      "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
+      "class": "internal"
     },
     {
       "name": "OMC_TEST_BOOT_ID",
@@ -1343,10 +1371,6 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {

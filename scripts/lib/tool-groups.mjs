@@ -24,6 +24,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'agent-result': 'agent-result',
   'repo-map': 'repo-map',
   'agent': 'agent',
+  'output': 'output',
   'report-metric': 'report-metric',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
@@ -43,6 +44,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'sandbox': 'sandbox',
   'effect': 'effect',
   'artifact': 'artifact',
+  'mem': 'mem',
   'channels': 'channels',
 };
 
@@ -65,6 +67,7 @@ const OPT_IN_GROUPS = [
   'sandbox',
   'effect',
   'artifact',
+  'mem',
   'channels',
 ];
 
