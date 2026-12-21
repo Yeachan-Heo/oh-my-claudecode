@@ -13,7 +13,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -70,8 +70,16 @@ function gitText(args, cwd) {
   }
 }
 
-// Stable repository identity from the origin URL (or the primary repository root when there is no remote).
+// Stable repository identity from the effective GitHub repository: GH_REPO when set, else the origin URL
+// (or the primary repository root when there is no remote).
 function repositoryIdentity(cwd) {
+  const ghRepo = process.env.GH_REPO?.trim();
+  if (ghRepo) {
+    const name = ghRepo.split('/').filter(Boolean).pop() ?? ghRepo;
+    const dirName = name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const hash = createHash('sha256').update(`GH_REPO:${ghRepo}`).digest('hex').slice(0, 16);
+    return `${dirName}-${hash}`;
+  }
   const gitRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
   let primaryRoot = gitRoot;
   let source = gitRoot;
@@ -156,7 +164,15 @@ function appendRow(out, row) {
   }
   if (!replaced) rows.push(row);
   const header = hasHeader || lines.length === 0 ? `${HEADER}\n` : '';
-  writeFileSync(out, `${header}${rows.map((line) => `${line}\n`).join('')}`);
+  const next = `${header}${rows.map((line) => `${line}\n`).join('')}`;
+  const temp = `${out}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    writeFileSync(temp, next);
+    renameSync(temp, out);
+  } catch (error) {
+    try { unlinkSync(temp); } catch { /* no temp to remove */ }
+    throw error;
+  }
 }
 
 async function main(argv) {

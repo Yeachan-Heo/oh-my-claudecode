@@ -9,6 +9,7 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
 const COLLECTOR = join(SKILLS_DIR, 'repo-health', 'scripts', 'collect-metrics.mjs');
 const CSV_HEADER = 'date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues';
+const IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
 
 function readSkill(name: string): string {
   return readFileSync(join(SKILLS_DIR, name, 'SKILL.md'), 'utf8');
@@ -368,6 +369,50 @@ esac
         readFileSync(join(REPO_ROOT, 'scripts', 'lib', file), 'utf8'),
       );
     }
+  });
+
+  it('exits 2 and preserves the existing CSV when the replacement cannot be written', () => {
+    if (IS_ROOT) return;
+    const lockedDir = join(root, 'read-only-series');
+    mkdirSync(lockedDir, { recursive: true });
+    const out = join(lockedDir, 'metrics-timeseries.csv');
+    writeFileSync(out, `${CSV_HEADER}\n2026-12-15,1,1,0,,0\n`);
+    const before = readFileSync(out, 'utf8');
+    chmodSync(lockedDir, 0o555);
+    try {
+      const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+      expect(result.status).toBe(2);
+      expect(readFileSync(out, 'utf8')).toBe(before);
+      expect(readdirSync(lockedDir)).toEqual(['metrics-timeseries.csv']);
+    } finally {
+      chmodSync(lockedDir, 0o755);
+    }
+  });
+
+  it('namespaces snapshots by GH_REPO when it overrides the local repository', () => {
+    const repo = join(root, 'gh-repo-override');
+    mkdirSync(repo, { recursive: true });
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    const sharedState = join(root, 'gh-repo-state');
+    const ghLocal = join(root, 'gh-repo-local');
+    const ghOther = join(root, 'gh-repo-other');
+    writeFakeGh(ghLocal, { open: THREE_OPEN_PRS, merged: [] }, ISSUES);
+    writeFakeGh(ghOther, { open: THREE_OPEN_PRS, merged: [] }, [ISSUES[0]]);
+    const run = (ghDir: string, ghRepo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: { ...process.env, OMC_STATE_DIR: sharedState, GH_REPO: ghRepo, PATH: `${ghDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(run(ghLocal, '').status).toBe(0);
+    expect(run(ghOther, 'owner/other').status).toBe(0);
+    const files = listFilesNamed(sharedState, 'metrics-timeseries.csv');
+    expect(files).toHaveLength(2);
+    const localFile = files.find((file) => basename(dirname(file)).startsWith('gh-repo-override-'));
+    const otherFile = files.find((file) => basename(dirname(file)).startsWith('other-'));
+    expect(localFile).toBeDefined();
+    expect(otherFile).toBeDefined();
+    expect(readRows(localFile!)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(otherFile!)).toEqual([CSV_HEADER, '2026-12-16,1,3,0,,1']);
   });
 
   it('exits 2 and writes nothing for an impossible date', () => {

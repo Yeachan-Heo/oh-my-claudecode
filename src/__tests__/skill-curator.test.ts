@@ -419,6 +419,23 @@ describe('restore and archive (review fix)', () => {
     }
   });
 
+  it('rolls back the restore and keeps it retryable when usage state cannot be updated', () => {
+    const path = writeUserSkill('retryable', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    const { usageFile } = skillCuratorPaths();
+    writeFileSync(usageFile, '{not json');
+
+    expect(() => restoreSkill(archive, path, NOW)).toThrow();
+    expect(existsSync(archive)).toBe(true);
+    expect(existsSync(path)).toBe(false);
+
+    writeFileSync(usageFile, '{}');
+    restoreSkill(archive, path, NOW);
+    expect(existsSync(path)).toBe(true);
+    expect(existsSync(archive)).toBe(false);
+    expect(readLedger().some((row) => row.action === 'restore' && row.path === path)).toBe(true);
+  });
+
   it('finds the latest archive of a skill by its path when another nested skill has the same file name', () => {
     const a = join(userDir, 'a', 'SKILL.md');
     const b = join(userDir, 'b', 'SKILL.md');

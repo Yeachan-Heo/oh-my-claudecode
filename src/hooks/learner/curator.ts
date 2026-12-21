@@ -295,16 +295,39 @@ export function latestArchiveOf(path: string): { path: string; archive: string }
 /** Moves an archived skill back to the path it was archived from. Never overwrites. */
 export function restoreSkill(archive: string, path: string, now: number): void {
   if (existsSync(path)) throw new Error(`already exists: ${path}`);
+  // Parse the usage file before consuming the archive, so a corrupt file cannot strand the restore.
+  readSkillUsage();
   moveFile(archive, path);
-  updateUsage((usage) => {
-    const record = usage[path] ?? newUsageRecord(now);
-    record.state = 'active';
-    record.restoredAt = now;
-    usage[path] = record;
-  });
   const compatName = omcLearnedCompatName(path);
-  if (compatName !== null) ensureClaudeCodeUserSkillCompat(compatName, path);
-  appendLedger({ action: 'restore', path, archive, at: now });
+  let compatCreated = false;
+  let previousRecord: SkillUsageRecord | undefined;
+  let usageUpdated = false;
+  try {
+    updateUsage((usage) => {
+      previousRecord = usage[path] ? { ...usage[path] } : undefined;
+      const record = usage[path] ?? newUsageRecord(now);
+      record.state = 'active';
+      record.restoredAt = now;
+      usage[path] = record;
+    });
+    usageUpdated = true;
+    if (compatName !== null) compatCreated = ensureClaudeCodeUserSkillCompat(compatName, path);
+    appendLedger({ action: 'restore', path, archive, at: now });
+  } catch (error) {
+    if (compatCreated && compatName !== null) {
+      try { removeClaudeCodeUserSkillCompat(compatName, path, archive); } catch { /* best-effort rollback */ }
+    }
+    try { moveFile(path, archive); } catch { /* best-effort rollback */ }
+    if (usageUpdated) {
+      try {
+        updateUsage((usage) => {
+          if (previousRecord) usage[path] = previousRecord;
+          else delete usage[path];
+        });
+      } catch { /* best-effort rollback */ }
+    }
+    throw error;
+  }
 }
 
 /** Removes an archived file for good. The only operation that deletes learned skill content. */
