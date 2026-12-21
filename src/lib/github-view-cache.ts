@@ -570,7 +570,15 @@ function releaseReaperLock(lock: string, token: string): void {
 }
 
 async function releaseOwnedLock(lock: string, token: string): Promise<void> {
-  const reaperToken = await acquireReaperLock(lock, performance.now() + LOCK_TIMEOUT_MS);
+  let reaperToken: string | undefined;
+  let reaperError: unknown;
+  try {
+    reaperToken = await acquireReaperLock(lock, performance.now() + LOCK_TIMEOUT_MS);
+  } catch (error) {
+    // A failed reaper acquisition must not abandon the main lock: while this process is alive no other writer can
+    // reclaim a lock that carries its PID, so remove our own lock directly instead of disabling persistence.
+    reaperError = error;
+  }
   try {
     let current: string | undefined;
     try {
@@ -580,8 +588,9 @@ async function releaseOwnedLock(lock: string, token: string): Promise<void> {
     }
     if (current === token) rmSync(lock, { force: true });
   } finally {
-    releaseReaperLock(lock, reaperToken);
+    if (reaperToken !== undefined) releaseReaperLock(lock, reaperToken);
   }
+  if (reaperError !== undefined) throw reaperError;
 }
 
 async function reclaimStaleLock(lock: string, deadline: number): Promise<void> {

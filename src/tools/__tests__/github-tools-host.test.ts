@@ -372,9 +372,10 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
     const [file] = cachedFiles();
     expect(file).toBeDefined();
+    const path = join(cacheDir, file);
     const lock = join(cacheDir, `${file}.lock`);
     const reap = `${lock}.reap`;
-    rmSync(join(cacheDir, file));
+    rmSync(path);
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     writeFileSync(reap, 'held-reaper', { mode: 0o600 });
     const started = performance.now();
@@ -384,6 +385,16 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(elapsed).toBeGreaterThan(1_500);
     expect(elapsed).toBeLessThan(4_000);
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('timed out waiting for the view cache reaper lock'));
+    // The release timeout must not leave this live process's lock behind for future refreshes.
+    expect(existsSync(lock)).toBe(false);
+    rmSync(reap, { force: true });
+    vi.setSystemTime(T0 + 301_000);
+    process.env.FAKE_GH_ISSUE_BODY = 'recovered after reaper timeout';
+    const recovered = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+    expect(firstLine(recovered)).toBe('Fetched live');
+    expect(textOf(recovered)).toContain('recovered after reaper timeout');
+    expect(JSON.parse(readFileSync(path, 'utf8')).text).toContain('recovered after reaper timeout');
+    expect(existsSync(lock)).toBe(false);
   });
 
   it.each(['stale', 'symlink'])('rejects a %s reaper lock promptly without losing the live result', async (kind) => {
