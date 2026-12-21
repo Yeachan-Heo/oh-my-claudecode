@@ -1456,7 +1456,7 @@ describe('git-guardrails hook', () => {
       expect(result.code).toBe(0);
     });
 
-    it('does not let a ralph state superseded by a closeout record block git push', async () => {
+    it('does not let a closeout record bypass an active ralph state before verification', async () => {
       const dir = await dirWithActiveMode('ralph', true);
       const { readPath } = await resolveSessionStatePathsForHook(
         dir,
@@ -1479,8 +1479,8 @@ describe('git-guardrails hook', () => {
         dir,
         'guardrail-test',
       );
-      expect(result.code).toBe(0);
-      expect(result.stderr).toBe('');
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('unattended ralph run is active');
     });
 
     it('still blocks when the closeout record is older than the active ralph state', async () => {
@@ -1543,6 +1543,34 @@ describe('git-guardrails hook', () => {
       );
       expect(result.code).toBe(0);
       expect(result.stderr).toBe('');
+    });
+
+    it('ignores an untargeted cancel signal', async () => {
+      const dir = await dirWithActiveMode('autopilot', true, 'guardrail-test', true);
+      const { readPath } = await resolveSessionStatePathsForHook(
+        dir,
+        'autopilot',
+        'guardrail-test',
+      );
+      const now = Date.now();
+      writeFileSync(
+        join(dirname(readPath), 'cancel-signal-state.json'),
+        JSON.stringify({
+          active: true,
+          requested_at: new Date(now).toISOString(),
+          expires_at: new Date(now + 30_000).toISOString(),
+          mode: 'autopilot',
+          source: 'state_clear',
+        }),
+      );
+      const result = await runHook(
+        'git reset --hard',
+        {},
+        dir,
+        'guardrail-test',
+      );
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('unattended autopilot run is active');
     });
 
     it('ignores a cancel signal that targets a different state snapshot', async () => {
