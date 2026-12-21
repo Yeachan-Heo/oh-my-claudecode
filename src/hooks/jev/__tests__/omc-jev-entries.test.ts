@@ -12,6 +12,8 @@ import { describe, expect, it } from 'vitest';
 import { parseJevCore, pointState } from '../config.js';
 
 const STRICT = { OMC_JEV_SESSION_STRICT: '1' };
+/** The two readings: the released one (no switch) and the strict one. */
+const READINGS: Record<string, string>[] = [{}, STRICT];
 
 /** The state of one point under one OMC_JEV value; the key is set so that the master gate is the only switch. */
 function stateOf(point: string, omcJev: string, extra: Record<string, string> = {}): string {
@@ -48,7 +50,7 @@ describe('an OMC_JEV entry takes only the modifiers active, shadow and off with 
     expect(stateOf('task-size', 'all:false', STRICT)).toBe('off');
   });
 
-  it.each([{}, STRICT])('the active and shadow modifiers ignore case in both readings (%j)', (extra) => {
+  it.each(READINGS)('the active and shadow modifiers ignore case in both readings (%j)', (extra) => {
     expect(stateOf('task-size', 'task-size:Active', extra)).toBe('active');
     expect(stateOf('task-size', 'task-size:SHADOW', extra)).toBe('shadow');
   });
@@ -65,7 +67,7 @@ describe('a later OMC_JEV entry of a name replaces the activation an earlier one
     expect(stateOf('task-size', omcJev, STRICT)).toBe(strict);
   });
 
-  it.each([{}, STRICT])('an active entry that comes last still activates in both readings (%j)', (extra) => {
+  it.each(READINGS)('an active entry that comes last still activates in both readings (%j)', (extra) => {
     expect(stateOf('task-size', 'all:shadow,all:active', extra)).toBe('active');
     expect(stateOf('task-size', 'task-size:shadow,task-size:active', extra)).toBe('active');
   });
