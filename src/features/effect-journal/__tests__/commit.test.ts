@@ -122,6 +122,26 @@ describe('effect_commit', () => {
     expect(callCounts(c).accept).toBe(1);
   });
 
+  it('preserves an owner settlement that completes before accept returns', async () => {
+    const c = freshCase();
+    setMode(c, 'gated_accept');
+    const input = { effect_kind: 'release', effect_id: 'e43', args: { tag: 'v1' } };
+    const pending = effectCommit(input, c.options());
+    expect(readEffectRecord(c.stateDir, 'release', 'e43')?.state).toBe('dispatched');
+
+    const owner = resolveEffectByOwner({
+      stateDir: c.stateDir,
+      effectId: 'e43',
+      decision: 'rejected',
+      stdinIsTTY: true,
+    });
+    expect(owner).toMatchObject({ ok: true, record: { state: 'rejected' } });
+    writeFileSync(join(c.providerDir, 'accept-gate'), '');
+
+    expect(await pending).toMatchObject({ ok: true, decision: 'rejected', receipt_id: null, projection: null, replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
   it('ignores strict rules for other effect kinds during qualification', async () => {
     const c = freshCase();
     setMode(c, 'unqualified');

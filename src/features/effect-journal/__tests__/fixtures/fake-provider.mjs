@@ -13,7 +13,7 @@
 // describe_string_readback (describe declares readback as the string 'false'), invalid_utf8 (accept and query write
 // invalid UTF-8 inside the receipt_id string), truncated_utf8 (accept and query write an unfinished UTF-8 byte at EOF),
 // split_utf8 (accept writes a valid receipt with a multibyte character split across stdout chunks), describe_null
-// (describe answers JSON null).
+// (describe answers JSON null), gated_accept (accept answers once the accept-gate file exists).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -119,6 +119,16 @@ if (request.op === 'describe') {
     writeTruncatedUtf8Response(request.effect_id);
   } else if (mode === 'split_utf8') {
     writeSplitUtf8Response(request.effect_id);
+  } else if (mode === 'gated_accept') {
+    const gate = join(dir, 'accept-gate');
+    const respondWhenOpen = () => {
+      if (existsSync(gate)) {
+        respond({ decision: 'accepted', receipt_id: `r-${request.effect_id}`, projection: {} });
+      } else {
+        setTimeout(respondWhenOpen, 20);
+      }
+    };
+    respondWhenOpen();
   } else if (mode === 'hang') {
     // Never answers: the caller's timeout ends the call.
     setTimeout(() => undefined, 5_000);
