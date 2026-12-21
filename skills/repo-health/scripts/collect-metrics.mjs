@@ -151,11 +151,28 @@ function canonicalRepositorySelector(value, defaultHost) {
   return canonicalFromParts(host, parts.slice(-2).join('/'));
 }
 
+function hasUrlDotSegments(rawUrl) {
+  const afterScheme = rawUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
+  const pathStart = afterScheme.search(/[/?#]/);
+  if (pathStart < 0 || afterScheme[pathStart] !== '/') return false;
+  const rawPath = afterScheme.slice(pathStart).replace(/[?#].*$/, '');
+  return rawPath.split('/').some((segment) => {
+    if (!segment) return false;
+    try {
+      const decoded = decodeURIComponent(segment);
+      return decoded === '.' || decoded === '..';
+    } catch {
+      return true;
+    }
+  });
+}
+
 // Git remotes must use URL or scp-like syntax; filesystem paths are not repo slugs.
 function canonicalGitRemote(value) {
   const trimmed = value.trim();
   if (!trimmed || /^[./\\~]/.test(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) return '';
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    if (hasUrlDotSegments(trimmed)) return '';
     try {
       const url = new URL(trimmed);
       if (!SUPPORTED_REMOTE_PROTOCOLS.has(url.protocol)) return '';

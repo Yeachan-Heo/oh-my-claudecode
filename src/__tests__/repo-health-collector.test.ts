@@ -457,6 +457,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const cases = [
       { name: 'extra-url-path', value: 'https://github.com/example/beta/issues' },
       { name: 'malformed-scp', value: 'git@github.com:example/%ZZ.git' },
+      { name: 'dot-segment-url', value: 'https://github.com/ignored/../example/beta.git' },
     ];
     for (const entry of cases) {
       const out = join(root, `bad-gh-repo-${entry.name}.csv`);

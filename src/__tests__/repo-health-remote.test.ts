@@ -1,12 +1,13 @@
 import { spawnSync } from 'child_process';
 import { createHash } from 'crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   COLLECTOR,
   CSV_HEADER,
+  SKILLS_DIR,
   THREE_OPEN_PRS,
   idFromCanonical,
   readRows,
@@ -53,6 +54,8 @@ describe.skipIf(process.platform === 'win32')('repo-health remote protocol and c
       { name: 'unknown', upstream: 'ssh+git://github.com/example/beta.git', expected: 'github.com/example/alpha' },
       { name: 'empty-segment', upstream: 'https://github.com/example//beta.git', expected: 'github.com/example/alpha' },
       { name: 'empty-scp-segment', upstream: 'git@github.com:example//beta.git', expected: 'github.com/example/alpha' },
+      { name: 'dot-segment', upstream: 'https://github.com/ignored/../example/beta.git', expected: 'github.com/example/alpha' },
+      { name: 'encoded-dot-segment', upstream: 'https://github.com/ignored/%2e%2e/example/beta.git', expected: 'github.com/example/alpha' },
     ];
     for (const entry of cases) {
       const workspace = join(root, `scheme-workspace-${entry.name}`);
@@ -127,6 +130,31 @@ describe.skipIf(process.platform === 'win32')('repo-health remote protocol and c
       '2026-12-16,4,3,0,,2',
       '2026-12-17,4,3,0,,2',
     ]);
+  });
+
+  it('exits nonzero with a missing-helper diagnostic when helpers are absent', () => {
+    const standalone = join(root, 'missing-helper-layout');
+    cpSync(join(SKILLS_DIR, 'repo-health'), join(standalone, 'skills', 'repo-health'), { recursive: true });
+    const out = join(root, 'missing-helper.csv');
+    writeFileSync(out, 'OLD\n');
+    const argsLog = join(root, 'missing-helper.log');
+    const result = spawnSync(
+      process.execPath,
+      [join(standalone, 'skills', 'repo-health', 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'],
+      {
+        cwd: standalone,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GH_ARGS_LOG: argsLog,
+          PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+        },
+      },
+    );
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('missing helper: state-root.mjs');
+    expect(readFileSync(out, 'utf8')).toBe('OLD\n');
+    expect(existsSync(argsLog)).toBe(false);
   });
 
   it('falls back when hosts.yml cannot be read', () => {
