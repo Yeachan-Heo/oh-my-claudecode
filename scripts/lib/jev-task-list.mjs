@@ -11,11 +11,11 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { rotateJevLog } from '../jev-resolve.mjs';
 import { appendRegularFile, openRegularFile, readRegularFile } from './regular-file.mjs';
-import { resolveOmcStateRoot } from './state-root.mjs';
+import { resolveLegacyOmcStateRoot, resolveOmcStateRoot } from './state-root.mjs';
 import { maskSplitValues } from './jev-mask.mjs';
 
 export const LIST_TOOL_RE = /^mcp__(?:plugin_oh-my-claudecode_)?t__task_list$/; // also the bare server name without the plugin prefix
@@ -54,11 +54,78 @@ export function isListTool(name, key = MAIN) {
 export const taskListLogDir = (env = process.env) => env.OMC_TASK_LIST_LOG_DIR || join(homedir(), '.omc', 'state', 'task-list');
 // The environment the hooks hand to the storage: without OMC_TASK_LIST_LOG_DIR the log directory is task-list under the state root the
 // project of the call resolves to (worktree, OMC_STATE_DIR and workspace marker, the root every other state file of the session uses).
+async function migrateLegacyTaskListsForHook(data, env, root, targetLogDir) {
+  if (env.OMC_TASK_LIST !== '1' || env.OMC_STATE_DIR) return;
+  const cwd = typeof data?.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+  let legacyRoot;
+  try {
+    legacyRoot = await resolveLegacyOmcStateRoot(cwd);
+  } catch {
+    return;
+  }
+  if (!legacyRoot || resolve(legacyRoot) === resolve(root)) return;
+  const legacyLogDir = join(legacyRoot, 'state', 'task-list');
+  if (resolve(legacyLogDir) === resolve(targetLogDir)) return;
+  const legacyListsDir = join(legacyLogDir, 'lists');
+  let sessions;
+  try {
+    sessions = readdirSync(legacyListsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+  } catch {
+    return;
+  }
+  const targetEnv = { ...env, OMC_TASK_LIST_LOG_DIR: targetLogDir };
+  const legacyEnv = { ...env, OMC_TASK_LIST_LOG_DIR: legacyLogDir };
+  for (const session of sessions) {
+    const sessionDir = join(legacyListsDir, session.name);
+    let files;
+    try {
+      files = readdirSync(sessionDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const keys = new Set();
+    for (const file of files) {
+      if (file.isFile() && file.name.endsWith('.json')) keys.add(file.name.slice(0, -'.json'.length));
+      else if (file.isDirectory() && file.name.endsWith('.events')) keys.add(file.name.slice(0, -'.events'.length));
+    }
+    for (const key of keys) {
+      const targetPath = listPath(session.name, key, targetEnv);
+      if (!targetPath || existsSync(targetPath)) continue;
+      let record;
+      try {
+        record = readList(session.name, key, legacyEnv);
+      } catch {
+        continue;
+      }
+      if (!record) continue;
+      const snapshot = { ...record };
+      delete snapshot.base;
+      delete snapshot.base_name;
+      delete snapshot.folded;
+      delete snapshot.rev;
+      try {
+        mkdirSync(dirname(targetPath), { recursive: true });
+        writeJson(targetPath, snapshot, env);
+      } catch {
+        // Migration is best-effort; the legacy list remains readable.
+      }
+    }
+  }
+}
+
 export async function hookEnv(data, env = process.env) {
   if (env.OMC_TASK_LIST_LOG_DIR) return env;
   try {
-    const root = await resolveOmcStateRoot(typeof data?.cwd === 'string' && data.cwd ? data.cwd : process.cwd());
-    return root ? { ...env, OMC_TASK_LIST_LOG_DIR: join(root, 'state', 'task-list') } : env;
+    const cwd = typeof data?.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+    const root = await resolveOmcStateRoot(cwd);
+    if (!root) return env;
+    const logDir = join(root, 'state', 'task-list');
+    try {
+      await migrateLegacyTaskListsForHook(data, env, root, logDir);
+    } catch {
+      // A migration failure never blocks the hook from using the canonical root.
+    }
+    return { ...env, OMC_TASK_LIST_LOG_DIR: logDir };
   } catch {
     return env;
   }

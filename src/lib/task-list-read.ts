@@ -72,10 +72,10 @@ function copyLegacySnapshots(sourceDir: string, targetDir: string): void {
   let entries;
   try {
     entries = readdirSync(sourceDir, { withFileTypes: true });
+    mkdirSync(targetDir, { recursive: true });
   } catch {
     return;
   }
-  mkdirSync(targetDir, { recursive: true });
   for (const entry of entries) {
     if (entry.isDirectory()) {
       if (entry.name.endsWith('.events')) continue;
@@ -95,8 +95,13 @@ function copyLegacySnapshots(sourceDir: string, targetDir: string): void {
 }
 
 function migrateLegacyTaskListSnapshots(cwd: string, targetLogDir: string, env: NodeJS.ProcessEnv): void {
-  const legacyLogDir = legacyTaskListLogDir(cwd, env);
-  if (legacyLogDir) copyLegacySnapshots(legacyLogDir, targetLogDir);
+  if (env.OMC_TASK_LIST !== '1') return;
+  try {
+    const legacyLogDir = legacyTaskListLogDir(cwd, env);
+    if (legacyLogDir) copyLegacySnapshots(legacyLogDir, targetLogDir);
+  } catch {
+    // Migration is best-effort; disabled or unwritable storage must not break callers.
+  }
 }
 
 /**

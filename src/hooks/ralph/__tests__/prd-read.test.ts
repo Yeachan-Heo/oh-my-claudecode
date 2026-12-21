@@ -77,6 +77,33 @@ describe('legacy subdirectory PRD locations', () => {
     }
   });
 
+  it('does not adopt a cwd-local .omc PRD in a Git-less directory', () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-prd-legacy-nongit-'));
+    const savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    const savedState = process.env.OMC_STATE_DIR;
+    try {
+      process.env.HOME = base;
+      process.env.USERPROFILE = base;
+      const work = join(base, 'work');
+      mkdirSync(join(work, '.omc'), { recursive: true });
+      writeFileSync(join(work, '.omc', 'prd.json'), JSON.stringify(PRD));
+      expect(findPrdPath(work, 'sess')).toBeNull();
+      expect(readPrd(work, 'sess')).toBeNull();
+
+      process.env.OMC_STATE_DIR = join(base, 'central');
+      expect(findPrdPath(work, 'sess')).toBeNull();
+      expect(readPrd(work, 'sess')).toBeNull();
+    } finally {
+      if (savedHome.HOME === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome.HOME;
+      if (savedHome.USERPROFILE === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = savedHome.USERPROFILE;
+      if (savedState === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedState;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it('migrates legacy session PRD mutations to the normalized session path', () => {
     const repo = mkdtempSync(join(tmpdir(), 'omc-prd-legacy-mutate-'));
     try {

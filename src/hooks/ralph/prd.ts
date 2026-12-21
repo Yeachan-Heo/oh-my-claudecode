@@ -14,7 +14,7 @@
 
 import { createHash } from 'crypto';
 import { existsSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import { stripLeadingUtf8Bom } from '../../../scripts/lib/utf8-bom.mjs';
 import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getSessionStateDir, getWorktreeRoot, isSensitiveStateLocation, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { withStateFileMutationLock } from '../../lib/mode-state-io.js';
@@ -552,6 +552,15 @@ export function getLegacyStatePrdPath(directory: string): string {
  * With a session ID, active PRD state is read from the session-scoped path
  * first, then legacy project-level paths are treated as migration inputs.
  */
+function legacyRawPrdPaths(directory: string): string[] {
+  if (process.env.OMC_STATE_DIR || !getGitTopLevel(directory)) return [];
+  const workspaceRoot = findWorkspaceRoot(directory);
+  if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot)) return [];
+  const rawDirectory = resolve(directory);
+  if (rawDirectory === resolve(resolvePrdDirectory(directory))) return [];
+  return [join(rawDirectory, '.omc', PRD_FILENAME), join(rawDirectory, '.omc', 'state', PRD_FILENAME)];
+}
+
 export function findPrdPath(directory: string, sessionId?: string): string | null {
   const legacyRoot = directory;
   if (sessionId) {
@@ -585,14 +594,8 @@ export function findPrdPath(directory: string, sessionId?: string): string | nul
     return legacyStatePath;
   }
 
-  const legacyOmcPath = join(legacyRoot, '.omc', PRD_FILENAME);
-  if (existsSync(legacyOmcPath)) {
-    return legacyOmcPath;
-  }
-
-  const legacyRawStatePath = join(legacyRoot, '.omc', 'state', PRD_FILENAME);
-  if (existsSync(legacyRawStatePath)) {
-    return legacyRawStatePath;
+  for (const legacyPath of legacyRawPrdPaths(legacyRoot)) {
+    if (existsSync(legacyPath)) return legacyPath;
   }
 
   return null;

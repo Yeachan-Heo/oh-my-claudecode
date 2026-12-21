@@ -113,6 +113,22 @@ describe('readAgentList', () => {
     expect(await readAgentList(CWD, sid, 'main', { OMC_TASK_LIST: '0', OMC_TASK_LIST_LOG_DIR: LOGS })).toBeNull();
   });
 
+  it('does not migrate legacy lists while the switch is off and tolerates a file at the normalized root', async () => {
+    execFileSync('git', ['init', '-q', CWD]);
+    const subdir = join(CWD, 'packages', 'app');
+    const sid = session();
+    L.recordListCall(
+      { session_id: sid, tool_name: LIST_TOOL, tool_input: { items: [{ content: 'Legacy task', status: 'pending' }] } },
+      { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(subdir, '.omc', 'state', 'task-list') },
+    );
+    writeFileSync(join(CWD, '.omc'), 'not a directory');
+
+    const env = taskListEnv(subdir, {});
+    expect(env.OMC_TASK_LIST).toBeUndefined();
+    await expect(readAgentList(subdir, sid, 'main', env)).resolves.toBeNull();
+    await expect(hudTodos([], subdir, sid, null, {})).resolves.toEqual([]);
+  });
+
   it('finds the log directory and the switch in the env block of settings.json when the process sets neither', async () => {
     const sid = session();
     saveList(sid, [{ content: 'From settings', status: 'pending' }]);
