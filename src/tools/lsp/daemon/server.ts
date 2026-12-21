@@ -462,7 +462,11 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       const removeOwnedFiles = (): void => {
         // Only the files that this daemon wrote are removed: a daemon that replaced this one's pid file is left alone.
         if (ownsPidFile(options.pidPath)) {
-          if (process.platform !== 'win32') removeOwnedEntry(options.socketPath, listenerIdentity);
+          if (process.platform !== 'win32') {
+            // A failed unlink when the listener closed can leave the staging pathname behind, and only its inode proves it is ours.
+            removeOwnedEntry(stagedSocketPath, listenerIdentity);
+            removeOwnedEntry(options.socketPath, listenerIdentity);
+          }
           fs.rmSync(options.pidPath, { force: true });
         }
       };

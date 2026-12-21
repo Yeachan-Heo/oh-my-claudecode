@@ -371,4 +371,26 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
+
+  it('removes a retained staging entry when a retry completes cleanup', async () => {
+    const paths = pathsIn('retry-staging-cleanup');
+    cryptoControl.bytes = [0];
+    const server = await serve(paths, [hoverTool()], vi.fn());
+    const record = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as { staging?: { path?: string } };
+    const stagingPath = record.staging?.path as string;
+    expect(fs.lstatSync(stagingPath).ino).toBe(fs.lstatSync(paths.socketPath).ino);
+
+    lockControl.failShutdown = 1;
+    await expect(server.close()).rejects.toThrow('process_identity_lock_timeout');
+    expect(fs.existsSync(paths.pidPath)).toBe(true);
+
+    // A failed unlink while the listener closed leaves the staging pathname behind; recreate that state with the listener inode.
+    fs.linkSync(paths.socketPath, stagingPath);
+
+    await server.close();
+
+    expect(fs.existsSync(stagingPath)).toBe(false);
+    expect(fs.existsSync(paths.socketPath)).toBe(false);
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
+  });
 });
