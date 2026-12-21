@@ -254,20 +254,62 @@ function staleOwnerOf(lockPath) {
   return ownsPid(pid, start === '' ? null : start) ? null : owner;
 }
 
-/**
- * Removes a lock that `staleOwnerOf` judged stale; `judged` is the owner text it judged. The lock is renamed to a unique
- * name first, so the removal never reaches a lock that another waiter created after the judgement. The renamed directory
- * is removed only while it is still the judged lock: the same owner text and, for a lock without an owner, an mtime that
- * is still older than the stale limit. Any other directory was a fresh lock, and it goes back.
- */
-export function clearStaleLock(lockPath, judged) {
+function directoryIdentity(path) {
+  try {
+    const stats = statSync(path, { bigint: true });
+    return stats.isDirectory() ? { dev: stats.dev, ino: stats.ino } : null;
+  } catch {
+    return null;
+  }
+}
+
+function sameDirectoryIdentity(left, right) {
+  return left !== null && right !== null && left.dev === right.dev && left.ino === right.ino;
+}
+
+function tryCreateDirectoryLock(path) {
+  try {
+    mkdirSync(path);
+  } catch {
+    return false;
+  }
+  try {
+    writeFileSync(join(path, 'owner'), `${process.pid} ${startTimeOf(process.pid) ?? ''}`);
+  } catch {
+    try {
+      rmSync(path, { recursive: true, force: true });
+    } catch {
+      // The failed owner write cannot leave a lock this process claims.
+    }
+    return false;
+  }
+  return true;
+}
+
+/** Moves a stale directory aside after re-checking its exact identity and owner, then removes it. */
+function evictStaleDirectory(lockPath, judged) {
+  const before = directoryIdentity(lockPath);
+  const owner = readOwner(lockPath);
+  const after = directoryIdentity(lockPath);
+  if (
+    before === null ||
+    after === null ||
+    !sameDirectoryIdentity(before, after) ||
+    owner !== judged ||
+    staleOwnerOf(lockPath) !== judged
+  ) {
+    return false;
+  }
   const aside = `${lockPath}.stale-${process.pid}-${Date.now()}`;
   try {
     renameSync(lockPath, aside);
   } catch {
     return false;
   }
-  const stillJudged = readOwner(aside) === judged && (judged !== '' || isOlderThan(aside, STALE_LOCK_MS));
+  const stillJudged =
+    sameDirectoryIdentity(directoryIdentity(aside), before) &&
+    readOwner(aside) === judged &&
+    (judged !== '' || isOlderThan(aside, STALE_LOCK_MS));
   if (!stillJudged) {
     try {
       renameSync(aside, lockPath);
@@ -278,6 +320,29 @@ export function clearStaleLock(lockPath, judged) {
   }
   rmSync(aside, { recursive: true, force: true });
   return true;
+}
+
+/**
+ * Removes a lock that `staleOwnerOf` judged stale; `judged` is the owner text it judged. Stale eviction is serialized by
+ * an adjacent reaper lock, so another reaper cannot rename a replacement live lock away. While the reaper lock is held,
+ * the main lock path exists until it is removed; a waiter can create a new lock only after the removal, and the reaper
+ * never touches the path again. The renamed directory is removed only while it is still the judged lock: the same
+ * directory identity, owner text, and (for a lock without an owner) stale age. Any other directory goes back.
+ */
+export function clearStaleLock(lockPath, judged) {
+  const reapPath = `${lockPath}.reap`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (tryCreateDirectoryLock(reapPath)) {
+      try {
+        return evictStaleDirectory(lockPath, judged);
+      } finally {
+        rmSync(reapPath, { recursive: true, force: true });
+      }
+    }
+    const reapJudged = staleOwnerOf(reapPath);
+    if (reapJudged === null || !evictStaleDirectory(reapPath, reapJudged)) return false;
+  }
+  return false;
 }
 
 /** A child that exited by code or by signal. Node sets exactly one of exitCode and signalCode when it has exited. */

@@ -99,10 +99,11 @@ function locateContext(
   label: string,
   from: number,
   pickByHeader: boolean,
-  crlf: boolean,
   budget: MatchBudget,
 ): number {
-  for (const equals of [crlf ? exactlyIgnoringCr : exactly, foldedContext]) {
+  // Every line is matched with a trailing carriage return ignored, so a mixed-EOL file cannot move a hunk to
+  // another line just because LF is the dominant newline.
+  for (const equals of [exactlyIgnoringCr, foldedContext]) {
     const found: number[] = [];
     for (let at = from; at + old.length <= lines.length; at++) {
       if (occursAt(lines, old, at, equals, budget, number, label) && (!eof || at + old.length === lines.length)) {
@@ -178,9 +179,14 @@ export function applyHunks(lines: string[], hunks: PatchHunk[], label: string, c
     const old = hunk.lines.filter((line) => line.kind !== 'add').map((line) => line.text);
     let at: number;
     if (old.length > 0) {
-      at = locateContext(out, old, hunk.eof, number, label, from, anchor !== undefined, crlf, budget);
+      at = locateContext(out, old, hunk.eof, number, label, from, anchor !== undefined, budget);
+    } else if (anchor !== undefined) {
+      if (hunk.eof && anchor + 1 !== out.length) {
+        throw new PatchError(`Failed to find context for hunk ${number} in ${label}: @@ ${hunk.header} does not end the file`);
+      }
+      at = anchor + 1;
     } else {
-      at = anchor !== undefined ? anchor + 1 : out.length;
+      at = out.length;
     }
     const next = replacement(hunk, out.slice(at, at + old.length), origins.slice(at, at + old.length));
     out.splice(at, old.length, ...next.lines);

@@ -139,12 +139,38 @@ describe('applyHunks', () => {
     ).toEqual(['class A:', '    def greet():', '        return 2']);
   });
 
+  it('matches CR-terminated lines independently of the dominant LF newline', () => {
+    const lines = ['anchor', 'value\r', 'middle', 'value'];
+    expect(
+      applyHunks(lines, [hunk({ header: 'anchor', lines: [removed('value'), added('updated')] })], 'f.txt', false),
+    ).toEqual(['anchor', 'updated', 'middle', 'value']);
+  });
+
+  it('reports every CRLF and LF match in a mixed-EOL file without a header', () => {
+    expect(() =>
+      applyHunks(['value\r', 'value'], [hunk({ lines: [removed('value'), added('updated')] })], 'f.txt', false),
+    ).toThrow('Found 2 matches for hunk 1 in f.txt');
+  });
+
   it('inserts after the header line when the hunk has no lines to replace', () => {
     expect(applyHunks(['def a():', 'end'], [hunk({ header: 'def a():', lines: [added('  pass')] })], 'f.txt')).toEqual([
       'def a():',
       '  pass',
       'end',
     ]);
+  });
+
+  it('rejects an insertion-only EOF hunk whose header does not match the last line', () => {
+    const lines = ['function a() {', '}', 'function b() {', '}'];
+    expect(() =>
+      applyHunks(lines, [hunk({ header: '}', lines: [added('// end')], eof: true })], 'f.txt'),
+    ).toThrow(/Failed to find context for hunk 1 in f\.txt/);
+  });
+
+  it('inserts an insertion-only EOF hunk after a header on the last line', () => {
+    expect(
+      applyHunks(['a', '}'], [hunk({ header: '}', lines: [added('// end')], eof: true })], 'f.txt'),
+    ).toEqual(['a', '}', '// end']);
   });
 
   it('appends a hunk without context at the end of the file', () => {

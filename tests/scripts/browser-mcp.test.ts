@@ -1754,6 +1754,35 @@ setInterval(() => {}, 1000);
     writeFileSync(join(lockPath, 'owner'), '111 old');
     clearStaleLock(lockPath, '111 old');
     expect(existsSync(lockPath)).toBe(false);
+    expect(readdirSync(root)).toEqual([]);
+  });
+
+  it('clearStaleLock waits when another live reaper holds the eviction lock', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-browser-lock-'));
+    const lockPath = join(root, 'live-reap.lock');
+    const reapPath = `${lockPath}.reap`;
+    mkdirSync(lockPath);
+    writeFileSync(join(lockPath, 'owner'), '999999 dead');
+    mkdirSync(reapPath);
+    writeFileSync(join(reapPath, 'owner'), `${process.pid} ${startTimeOf(process.pid) ?? ''}`);
+    expect(clearStaleLock(lockPath, '999999 dead')).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+    expect(existsSync(join(lockPath, 'owner'))).toBe(true);
+    expect(existsSync(reapPath)).toBe(true);
+  });
+
+  it('clearStaleLock recovers a stale eviction lock left by a dead reaper', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-browser-lock-'));
+    const lockPath = join(root, 'dead-reap.lock');
+    const reapPath = `${lockPath}.reap`;
+    mkdirSync(lockPath);
+    writeFileSync(join(lockPath, 'owner'), '999999 dead');
+    mkdirSync(reapPath);
+    writeFileSync(join(reapPath, 'owner'), '999998 dead');
+    expect(clearStaleLock(lockPath, '999999 dead')).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(existsSync(reapPath)).toBe(false);
+    expect(readdirSync(root)).toEqual([]);
   });
 });
 
