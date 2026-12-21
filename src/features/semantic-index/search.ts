@@ -71,18 +71,23 @@ export async function searchSemantic(query: string, options: SearchOptions): Pro
     const scored = rows
       .filter((row) => prefix === undefined || row.path.startsWith(prefix))
       .map((row) => ({ row, score: dot(queryVector, row.vector) }))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, options.limit ?? DEFAULT_LIMIT);
-    return {
-      state: 'ok',
-      hits: scored.map(({ row, score }) => ({
+      .sort((a, b) => b.score - a.score);
+    // A build may have replaced a chunk while the query was being embedded: such a hit is left out.
+    const limit = options.limit ?? DEFAULT_LIMIT;
+    const hits: SemanticHit[] = [];
+    for (const { row, score } of scored) {
+      if (hits.length >= limit) break;
+      const text = chunkText(db, row);
+      if (text === null) continue;
+      hits.push({
         path: row.path,
         startLine: row.startLine,
         endLine: row.endLine,
         score,
-        snippet: chunkText(db, row.id).slice(0, SEARCH_SNIPPET_CHARS),
-      })),
-    };
+        snippet: text.slice(0, SEARCH_SNIPPET_CHARS),
+      });
+    }
+    return { state: 'ok', hits };
   } finally {
     db.close();
   }

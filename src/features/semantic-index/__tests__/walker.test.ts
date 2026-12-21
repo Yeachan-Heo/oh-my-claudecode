@@ -102,6 +102,19 @@ describe('listIndexableFiles', () => {
     expect(listed()).toEqual(['.gitignore', 'file-1.txt', 'src/keep.ts']);
   });
 
+  it('keeps the other rules of a file that holds an out-of-order range such as [a-Z]', () => {
+    write('.gitignore', 'private/\n[a-Z]\nconfig/local.json\nfile[a-Z].txt\n');
+    write('private/secret.txt', 'password=hunter2\n');
+    write('config/local.json', '{"password":"hunter2"}\n');
+    write('src/ok.ts', 'export const a = 1;\n');
+    write('a');
+    write('b');
+    write('Q');
+    write('fileb.txt');
+
+    expect(listed()).toEqual(['.gitignore', 'Q', 'a', 'b', 'fileb.txt', 'src/ok.ts']);
+  });
+
   it('skips credential files whose contents have no token shape', () => {
     for (const rel of [
       '.npmrc', '.netrc', '.pgpass', '.git-credentials', '.htpasswd', '.pypirc',

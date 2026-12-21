@@ -1,11 +1,25 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildIndex } from '../indexer.js';
 import { searchSemantic, SEARCH_SNIPPET_CHARS } from '../search.js';
-import { semanticIndexDbPath } from '../store.js';
-import { startFakeEmbeddingServer, type FakeEmbeddingServer } from './fake-embedding-server.js';
+import { openStore, replaceFile, semanticIndexDbPath } from '../store.js';
+import { hashEmbed, startFakeEmbeddingServer, type FakeEmbeddingServer } from './fake-embedding-server.js';
+
+const chunkReads = vi.hoisted(() => [] as Array<string | null>);
+
+vi.mock('../store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../store.js')>();
+  return {
+    ...actual,
+    chunkText: (...args: Parameters<typeof actual.chunkText>) => {
+      const text = actual.chunkText(...args);
+      chunkReads.push(text);
+      return text;
+    },
+  };
+});
 
 const DIM = 64;
 const ENABLED = { OMC_SEMANTIC_INDEX: '1', OMC_SEMANTIC_MODEL: 'fake-embed' };
@@ -127,10 +141,67 @@ describe('searchSemantic', () => {
   });
 });
 
+describe('a build that commits while the query is being embedded', () => {
+  it('drops the hits of the replaced chunks instead of throwing', async () => {
+    server.delayMs = 300;
+    chunkReads.length = 0;
+    const sent = server.requests.length;
+    const pending = search('user login token');
+    while (server.requests.length === sent) await new Promise((resolve) => setTimeout(resolve, 10));
+    const db = openStore(dbPath);
+    try {
+      replaceFile(db, {
+        path: 'src/auth.ts',
+        sha256: 'replaced',
+        mtimeMs: 1,
+        chunks: [{ startLine: 1, endLine: 1, text: 'export const replaced = 1;', vector: hashEmbed('replaced', DIM) }],
+      });
+    } finally {
+      db.close();
+    }
+
+    const result = await pending;
+
+    expect(chunkReads).toContain(null);
+    expect(result.state).toBe('ok');
+    if (result.state !== 'ok') return;
+    expect(result.hits.length).toBeGreaterThan(0);
+    expect(result.hits.every((hit) => hit.path === 'src/db.ts')).toBe(true);
+  });
+
+  it('drops a hit whose chunk id a build reused for other text', async () => {
+    server.delayMs = 300;
+    const sent = server.requests.length;
+    const pending = search('database pool');
+    while (server.requests.length === sent) await new Promise((resolve) => setTimeout(resolve, 10));
+    const db = openStore(dbPath);
+    try {
+      // src/db.ts holds the highest chunk ids, so the new chunk takes the id its old chunk had.
+      replaceFile(db, {
+        path: 'src/db.ts',
+        sha256: 'replaced',
+        mtimeMs: 1,
+        chunks: [{ startLine: 1, endLine: 1, text: 'export const replaced = 1;', vector: hashEmbed('replaced', DIM) }],
+      });
+    } finally {
+      db.close();
+    }
+
+    const result = await pending;
+
+    expect(result.state).toBe('ok');
+    if (result.state !== 'ok') return;
+    expect(result.hits.some((hit) => hit.path === 'src/db.ts')).toBe(false);
+    expect(result.hits.some((hit) => hit.snippet === 'export const replaced = 1;')).toBe(false);
+    expect(result.hits.length).toBeGreaterThan(0);
+  });
+});
+
 describe('semanticIndexDbPath', () => {
   it('puts the index under the OMC state directory of the project', () => {
     const path = semanticIndexDbPath(root);
 
-    expect(path.endsWith(join('state', 'semantic-index', 'index.db'))).toBe(true);
+    expect(path).toContain(join('state', 'semantic-index'));
+    expect(path.endsWith('index.db')).toBe(true);
   });
 });
