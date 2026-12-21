@@ -86,7 +86,7 @@ export function changeWindowVerify({ cwd, out = console.log }: ChangeWindowCommo
 /** Prints the window state: the schedule, whether it blocks now, and the number of pending changes. */
 export function changeWindowStatus({ cwd, out = console.log }: ChangeWindowCommonOptions): number {
   try {
-    const status = windowStatus(repoRoot(cwd), changeWindowNow()) as {
+    const status = windowStatus(repoRoot(cwd), changeWindowNow(repoRoot(cwd))) as {
       installed: boolean;
       config: ChangeWindowConfig | null;
       blocked: boolean;
@@ -135,7 +135,7 @@ export function changeWindowList({ cwd, state = "all", out = console.log }: Chan
 /** Records the current commit as a pending change, as a blocked commit does. */
 export function changeWindowRecord({ cwd, out = console.log }: ChangeWindowCommonOptions): number {
   try {
-    const entry = recordCurrentChange(repoRoot(cwd), changeWindowNow()) as ChangeWindowEntry;
+    const entry = recordCurrentChange(repoRoot(cwd), changeWindowNow(repoRoot(cwd))) as ChangeWindowEntry;
     out(`change ${entry.change_id} recorded (${entry.state})`);
     return 0;
   } catch (error) {
@@ -146,7 +146,7 @@ export function changeWindowRecord({ cwd, out = console.log }: ChangeWindowCommo
 /** Marks pending changes landed when a local branch holds their index tree. */
 export function changeWindowReconcile({ cwd, out = console.log }: ChangeWindowCommonOptions): number {
   try {
-    const result = reconcileLedger(repoRoot(cwd), changeWindowNow()) as { landed: number; pending: number };
+    const result = reconcileLedger(repoRoot(cwd), changeWindowNow(repoRoot(cwd))) as { landed: number; pending: number };
     out(`reconciled: ${result.landed} landed, ${result.pending} pending`);
     return 0;
   } catch (error) {
@@ -163,7 +163,7 @@ export interface ChangeWindowResolveOptions extends ChangeWindowCommonOptions {
 export function changeWindowResolve({ cwd, id, as, out = console.log }: ChangeWindowResolveOptions): number {
   try {
     if (as !== "landed" && as !== "dropped") throw new Error("--as must be landed or dropped");
-    const entry = resolveChange(repoRoot(cwd), id, as, changeWindowNow()) as ChangeWindowEntry;
+    const entry = resolveChange(repoRoot(cwd), id, as, changeWindowNow(repoRoot(cwd))) as ChangeWindowEntry;
     out(`change ${entry.change_id} is ${entry.state}`);
     return 0;
   } catch (error) {

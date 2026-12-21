@@ -1009,7 +1009,7 @@ Costs and limits, switch on or off: `hooks/hooks.json` registers the dispatcher 
 
 Off by default. `omc change-window install` writes git hook wrappers in `.omc/change-window/hooks` and points `core.hooksPath` at them: commits and pushes are refused inside the configured blocked periods, and the refused change is kept in `ledger.jsonl`. `OMC_CHANGE_WINDOW=1` only adds the SessionStart notice; the install command prints a line when the switch is unset. The window is local to the clone: the config and the ledger live in the worktree where install ran, so a commit in another worktree of the same repository is refused with a message until the window is installed there or uninstalled. A push refused in the window stays pending until the remote-tracking ref holds the pushed commit.
 
-Test bypass: `OMC_CHANGE_WINDOW_NOW` replaces the clock only under `NODE_ENV=test`. The git hooks inherit the environment of the git command, so under `NODE_ENV=test` the override reaches them too. It is kept for the integration tests and is a known bypass of the window, not a guard.
+Test clock: a file `.omc/change-window/clock` in the repository (or worktree) replaces the clock only under `NODE_ENV=test`. It is written by the integration tests. No environment variable sets the clock: the git hooks inherit the environment of the git command, so a variable would reach them and turn the window off. A stray `NODE_ENV=test` alone changes nothing.
 
 ### Context dedup
 

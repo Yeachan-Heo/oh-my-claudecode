@@ -179,14 +179,16 @@ export function formatInstant(ms) {
 }
 
 /**
- * Current time for the window. OMC_CHANGE_WINDOW_NOW replaces the clock only under NODE_ENV=test. The hooks inherit the
- * environment of the git command, so under NODE_ENV=test the override also reaches them: a documented test bypass.
+ * Current time for the window in `root`. A clock file (<root>/.omc/change-window/clock) replaces the clock only under
+ * NODE_ENV=test; the integration tests write it per repository. No environment variable is read: git hooks inherit the
+ * environment of the git command, so a variable would reach them and turn the window off.
  */
-export function changeWindowNow(env = process.env) {
-  const fixed = env.OMC_CHANGE_WINDOW_NOW;
-  if (env.NODE_ENV === 'test' && fixed) {
+export function changeWindowNow(root) {
+  const path = join(root, STATE_DIR, CLOCK_NAME);
+  if (process.env.NODE_ENV === 'test' && existsSync(path)) {
+    const fixed = readFileSync(path, 'utf8').trim();
     const ms = Date.parse(fixed);
-    if (Number.isNaN(ms)) throw new ChangeWindowError(`OMC_CHANGE_WINDOW_NOW "${fixed}" is not a date`);
+    if (Number.isNaN(ms)) throw new ChangeWindowError(`the test clock "${fixed}" is not a date`);
     return ms;
   }
   return Date.now();
@@ -201,6 +203,7 @@ export const CLIENT_HOOKS = [
 
 export const CONFIG_PATH = join('.omc', 'change-window.json');
 const STATE_DIR = join('.omc', 'change-window');
+const CLOCK_NAME = 'clock';
 const LOCATOR_NAME = 'locator.json';
 const HOOKS_NAME = 'hooks';
 const ENTRY_NAME = 'change-window-hook.mjs';
@@ -507,7 +510,7 @@ export function runSshRoute({ args }) {
   const root = repoRoot(process.cwd());
   const config = readConfig(root);
   if (config === null) return 0;
-  const now = changeWindowNow();
+  const now = changeWindowNow(root);
   if (!isBlocked(now, config)) return 0;
   return refuse(root, 'push', pushIdentity(root, args.join(' ')), nextEligibleAt(now, config), now);
 }
@@ -519,7 +522,8 @@ export function runSshRoute({ args }) {
 export function changeWindowAdvisory(cwd, env = process.env) {
   if (env.OMC_CHANGE_WINDOW !== '1') return null;
   try {
-    const status = windowStatus(repoRoot(cwd), changeWindowNow(env));
+    const root = repoRoot(cwd);
+    const status = windowStatus(root, changeWindowNow(root));
     if (!status.installed || (!status.blocked && status.pending === 0)) return null;
     const blocked = status.blocked
       ? `blocked until ${status.nextEligibleAt === null ? 'no end date' : formatInstant(status.nextEligibleAt)}`
@@ -619,7 +623,7 @@ export function runClientHook({ name, previousDir, args }) {
   }
   const kind = changeKind(name, config, args, input, root);
   if (kind === null) return 0;
-  const now = changeWindowNow();
+  const now = changeWindowNow(root);
   if (!isBlocked(now, config)) return 0;
   const identity = kind === 'push' ? pushIdentity(root, input) : commitIdentity(root);
   return refuse(root, kind, identity, nextEligibleAt(now, config), now);
