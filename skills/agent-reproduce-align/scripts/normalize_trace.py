@@ -22,17 +22,19 @@ def content_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
-def json_body(record: dict[str, Any]) -> Any:
+def json_body(record: dict[str, Any]) -> tuple[Any, dict[str, Any] | None]:
+    # The parsed body, or for a body cut short (not valid JSON) its hash and length. The cut text cannot be parsed, so
+    # only that digest says what was sent.
     body = record.get("body") or {}
     if body.get("json") is not None:
-        return body["json"]
+        return body["json"], None
     text = body.get("text")
     if not text:
-        return None
+        return None, None
     try:
-        return json.loads(text)
+        return json.loads(text), None
     except json.JSONDecodeError:
-        return {"text_hash": content_hash(text), "text_len": len(text)}
+        return None, {"text_hash": content_hash(text), "text_len": len(text)}
 
 
 SCHEMA_KEYS = (
@@ -60,6 +62,8 @@ SCHEMA_KEYS = (
     "maxItems",
     "uniqueItems",
     "nullable",
+    "$defs",
+    "definitions",
 )
 
 # Ids that change on every run: the item ids of Responses items, the tool call ids of Chat Completions messages and the
@@ -93,7 +97,7 @@ def normalize_schema(value: Any) -> Any:
             child = value[key]
             if key == "required" and isinstance(child, list):
                 normalized[key] = sorted(str(item) for item in child)
-            elif key == "properties" and isinstance(child, dict):
+            elif key in {"properties", "$defs", "definitions"} and isinstance(child, dict):
                 normalized[key] = {
                     str(name): normalize_schema(schema)
                     for name, schema in sorted(child.items())
@@ -178,6 +182,9 @@ def summarize_messages(value: Any) -> list[dict[str, Any]]:
             messages = value["messages"]
         elif isinstance(value.get("input"), list):
             messages = value["input"]
+        elif isinstance(value.get("input"), str):
+            # Responses API shorthand: a string input is one user message.
+            messages = [{"role": "user", "content": value["input"]}]
     if messages is None:
         messages = []
     summary = []
@@ -253,13 +260,14 @@ def normalize(path: Path) -> dict[str, Any]:
         url_path = parsed.path
         if parsed.query:
             url_path = f"{url_path}?{parsed.query}"
-        body = json_body(req)
+        body, body_text = json_body(req)
         requests.append(
             {
                 "method": req.get("method"),
                 "url_path": url_path,
                 "body_keys": sorted(body.keys()) if isinstance(body, dict) else [],
                 "body_values": summarize_body_values(body),
+                "body_text": body_text,
                 "model": body.get("model") if isinstance(body, dict) else None,
                 "stream": body.get("stream") if isinstance(body, dict) else None,
                 "messages": summarize_messages(body),

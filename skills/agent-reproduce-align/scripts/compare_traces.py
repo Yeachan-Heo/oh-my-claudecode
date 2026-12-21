@@ -119,6 +119,7 @@ def compare_request(idx: int, left: dict[str, Any], right: dict[str, Any]) -> li
         "url_path",
         "body_keys",
         "body_values",
+        "body_text",
         "model",
         "stream",
         "response_status",
