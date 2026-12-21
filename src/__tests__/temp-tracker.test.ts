@@ -85,9 +85,13 @@ describe('classifyTempFile', () => {
     const scratchpad = makeFile('test_s.py', join(root, 'claude-1000', 'session', 'scratchpad'));
     expect(classifyTempFile(scratchpad, { tmpRoot: root })).toBeNull();
 
-    // The alternative root exists, so the refusal comes from the containment check and not from a missing root.
-    mkdirSync(join(root, 'elsewhere'), { recursive: true });
-    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
+    // The alternative root exists, so the rejection is the path rule's doing and not a missing directory.
+    const other = join(root, 'elsewhere');
+    mkdirSync(other);
+    const file = makeFile('test_d.py');
+    expect(classifyTempFile(file, { tmpRoot: other })).toBeNull();
+    // Control: the same file under its own temp root is tracked.
+    expect(classifyTempFile(file, { tmpRoot: root })?.category).toBe('test');
   });
 
   it('refuses a test file that lies outside the temp root, and tracks the same file when the root is its parent', () => {

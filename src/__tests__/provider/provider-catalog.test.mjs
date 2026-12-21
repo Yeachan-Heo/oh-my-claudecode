@@ -212,12 +212,26 @@ describe.skipIf(process.platform === 'win32')('provider catalog', () => {
 
     it('a cache younger than 24 h is not fetched; an older one is', async () => {
       const dir = stateDir('fetch-interval', { now: T0 });
+      await catalog.refreshProviderCatalog({ stateDir: dir, url: HTTPS, fetchImpl: fakeFetch(ok(DOC)).fetchImpl, now: T0 });
       const young = fakeFetch(ok(DOC));
       expect(await catalog.refreshProviderCatalog({ stateDir: dir, url: HTTPS, fetchImpl: young.fetchImpl, now: T0 + 23 * HOUR })).toMatchObject({ status: 'fresh' });
       expect(young.calls).toHaveLength(0);
       const old = fakeFetch(ok(DOC, { etag: '"v2"' }));
       expect(await catalog.refreshProviderCatalog({ stateDir: dir, url: HTTPS, fetchImpl: old.fetchImpl, now: T0 + 25 * HOUR })).toMatchObject({ status: 'updated' });
       expect(old.calls).toHaveLength(1);
+    });
+
+    it('a catalog from a file install or another address is fetched at once, and no ETag of that source is sent', async () => {
+      const dir = stateDir('fetch-source', { now: T0 });
+      const first = fakeFetch(ok(DOC, { etag: '"s1"' }));
+      expect(await catalog.refreshProviderCatalog({ stateDir: dir, url: HTTPS, fetchImpl: first.fetchImpl, now: T0 + HOUR })).toMatchObject({ status: 'updated' });
+      expect(first.calls).toHaveLength(1);
+      expect(first.calls[0].headers['If-None-Match']).toBeUndefined();
+      const other = 'https://other.catalog.example/providers.json';
+      const second = fakeFetch(ok(DOC));
+      expect(await catalog.refreshProviderCatalog({ stateDir: dir, url: other, fetchImpl: second.fetchImpl, now: T0 + 2 * HOUR })).toMatchObject({ status: 'updated' });
+      expect(second.calls).toHaveLength(1);
+      expect(second.calls[0].headers['If-None-Match']).toBeUndefined();
     });
 
     it('force fetches a young cache (the update command)', async () => {
@@ -313,6 +327,9 @@ describe.skipIf(process.platform === 'win32')('provider catalog', () => {
       expect(runNode(CLI, ['update', 'embedded'], { env }).status).toBe(0);
       const embedded = JSON.parse(readFileSync(EXAMPLE, 'utf8'));
       expect(catalog.validateProviderCatalog(embedded)).toEqual(embedded);
+      const files = catalog.providerCatalogFiles(join(tmp.dir, 'cli-embedded', 'state'));
+      expect(JSON.parse(readFileSync(files.providers, 'utf8'))).toEqual(embedded);
+      expect(JSON.parse(readFileSync(files.meta, 'utf8')).source).toBe('embedded');
     });
   });
 
@@ -393,12 +410,14 @@ describe.skipIf(process.platform === 'win32')('provider catalog', () => {
       expect(existsSync(join(dir, 'state', 'catalog', 'pins.json'))).toBe(false);
     });
 
-    it('pins: false reads the profile without writing or checking a pin', () => {
-      const name = 'extends-nopins';
+    it('a first-use pin that cannot be written is a warning, and the profile still loads', () => {
+      const name = 'extends-unwritable-pin';
       stateDir(name);
       const { dir, env } = extendingProfile(name);
-      expect(profile.loadProfile(env, { pins: false }).profile.baseUrl).toBe(ENTRY.baseUrl);
-      expect(existsSync(join(dir, 'state', 'catalog', 'pins.json'))).toBe(false);
+      mkdirSync(join(dir, 'state', 'catalog', 'pins.json'), { recursive: true });
+      const warnings = [];
+      expect(profile.loadProfile(env, { onWarning: (text) => warnings.push(text) }).profile.baseUrl).toBe(ENTRY.baseUrl);
+      expect(warnings.join('\n')).toMatch(/was not pinned/);
     });
 
     it('an id the catalog does not have stops the start with exit 2', () => {
