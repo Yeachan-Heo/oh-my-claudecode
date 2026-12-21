@@ -81,13 +81,14 @@ function isInsideResolved(parent: string, path: string): boolean {
   return isInside(resolvedParent, realpathSync(path));
 }
 
-function git(cwd: string, args: readonly string[], timeoutMs: number = GIT_TIMEOUT_MS): string {
+function git(cwd: string, args: readonly string[], timeoutMs?: number, input?: Buffer): string {
   try {
     return execFileSync('git', args, {
       cwd,
       encoding: 'utf8',
       maxBuffer: GIT_MAX_BUFFER_BYTES,
       timeout: timeoutMs,
+      input,
       windowsHide: true,
     }).trim();
   } catch (error) {
@@ -160,6 +161,35 @@ function unpublishedSubmodules(root: string, timeoutMs?: number): string[] {
 /** Keeps the shadow commit reachable only through holders: deleting its ref is what lets it go. */
 function removeShadowRef(root: string, nativeRef: string, timeoutMs?: number): void {
   git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`], timeoutMs);
+}
+
+/** Puts a shadow ref back after a registry save failed, so the record still on disk keeps its object. */
+function restoreShadowRef(root: string, nativeRef: string, timeoutMs?: number): void {
+  git(root, ['update-ref', `${CHECKPOINT_REF_PREFIX}${nativeRef}`, nativeRef], timeoutMs);
+}
+
+/** True when the worktree is a sparse checkout: a new worktree would leave captured files outside its cone out. */
+function isSparseCheckout(root: string, timeoutMs?: number): boolean {
+  try {
+    return git(root, ['config', '--get', '--bool', 'core.sparseCheckout'], timeoutMs) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fills a fork with every path the snapshot holds. A sparse checkout would otherwise leave files outside its cone
+ * out of the branch, and their skip-worktree bits would hide later edits, so those bits are cleared too.
+ */
+function materializeWorktree(location: string, ref: string, timeoutMs?: number): void {
+  git(location, ['restore', '--ignore-skip-worktree-bits', '--source', ref, '--worktree', '--', '.'], timeoutMs);
+  const skipWorktree = git(location, ['ls-files', '-v', '-z'], timeoutMs)
+    .split('\0')
+    .filter((record) => record.startsWith('S '))
+    .map((record) => record.slice(2));
+  if (skipWorktree.length > 0) {
+    git(location, ['update-index', '--no-skip-worktree', '-z', '--stdin'], timeoutMs, Buffer.from(`${skipWorktree.join('\0')}\0`));
+  }
 }
 
 /**
@@ -274,6 +304,7 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         const location = join(sandboxesRoot, branchIsolationId);
         try {
           git(root, ['worktree', 'add', '--detach', location, found.ref], gitTimeoutMs);
+          if (isSparseCheckout(root, gitTimeoutMs)) materializeWorktree(location, found.ref, gitTimeoutMs);
         } catch (error) {
           // A checkout hook can fail or block after git has created and registered the worktree; nothing else would
           // remove it. Cleanup keeps the normal bound, not a shortened one, so a timeout can still be cleaned up.
@@ -334,7 +365,19 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
         // Deleting the ref before saving keeps a failed deletion retryable: the record is still on disk.
         if (gone) removeShadowRef(root, gone.native_ref, gitTimeoutMs);
-        save(registry);
+        try {
+          save(registry);
+        } catch (error) {
+          // The old record is still on disk; put its ref back so a retry can still use the snapshot.
+          if (gone) {
+            try {
+              restoreShadowRef(root, gone.native_ref, gitTimeoutMs);
+            } catch {
+              // The save error is the one to report.
+            }
+          }
+          throw error;
+        }
         return true;
       });
     },
@@ -346,7 +389,19 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
         // Deleting the ref before saving keeps a failed deletion retryable: the record is still on disk.
         if (gone) removeShadowRef(root, gone.native_ref, gitTimeoutMs);
-        save(registry);
+        try {
+          save(registry);
+        } catch (error) {
+          // The old record is still on disk; put its ref back so a retry can still use the snapshot.
+          if (gone) {
+            try {
+              restoreShadowRef(root, gone.native_ref, gitTimeoutMs);
+            } catch {
+              // The save error is the one to report.
+            }
+          }
+          throw error;
+        }
         return true;
       });
     },

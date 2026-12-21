@@ -176,6 +176,28 @@ describe('local_worktree sandbox provider', () => {
     expect(paths).toEqual(['a.txt', 'b.txt', 'omit/o.txt']);
   });
 
+  it('captures edits of a materialized skip-worktree file', () => {
+    git(repo, ['update-index', '--skip-worktree', 'a.txt']);
+    writeFileSync(join(repo, 'a.txt'), 'edited in a sparse bit\n');
+
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    expect(git(repo, ['show', `${snapshot.rootfs_digest}:a.txt`])).toBe('edited in a sparse bit');
+  });
+
+  it('forks every captured file of a sparse checkout', () => {
+    git(repo, ['sparse-checkout', 'set', '--no-cone', '/a.txt']);
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    const branch = provider.fork(snapshot.snapshot_id);
+
+    expect(readFileSync(join(branch.location, 'b.txt'), 'utf8')).toBe('untracked\n');
+    expect(git(branch.location, ['ls-files', '-v', 'b.txt'])).toBe('H b.txt');
+    provider.destroy(branch.branch_isolation_id);
+  });
+
   it('rejects a fork of an unknown snapshot', () => {
     const provider = createLocalWorktreeProvider(repo);
     expect(codeOf(() => provider.fork('ffffffffffff'))).toBe('snapshot_not_found');
@@ -424,6 +446,25 @@ describe('local_worktree sandbox provider', () => {
 
     expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
     expect(provider.list()).toEqual({ snapshots: [], branches: [] });
+  });
+
+  it('restores the shadow ref when the registry cannot be saved after release', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
+    mkdirSync(blocker, { recursive: true });
+    try {
+      expect(() => provider.release(snapshot.snapshot_id)).toThrow();
+    } finally {
+      rmSync(blocker, { recursive: true, force: true });
+    }
+
+    // The record is still on disk, so the ref must still exist for its next use.
+    expect(provider.list().snapshots.map((item) => item.snapshot_id)).toContain(snapshot.snapshot_id);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(snapshot.snapshot_id);
+
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
   });
 
   it('removes the new worktree when the registry cannot be saved after fork', () => {

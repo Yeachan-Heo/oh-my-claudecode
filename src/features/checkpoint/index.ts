@@ -18,7 +18,7 @@
  */
 
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync } from "fs";
+import { existsSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -106,14 +106,18 @@ function splitNul(buffer: Buffer): Buffer[] {
 }
 
 /**
- * Copies the skip-worktree bits of the real index into the temporary index. Without them, `git add --sparse`
- * treats the unmaterialized files of a sparse checkout as deletions.
+ * Copies the skip-worktree bits of unmaterialized entries into the temporary index. Without them, `git add --sparse`
+ * treats the files outside a sparse checkout's cone as deletions; a materialized file keeps the bit off so its
+ * on-disk edits are captured.
  */
 function copySkipWorktree(toplevel: string, env: NodeJS.ProcessEnv): void {
+  if (!isSparseCheckout(toplevel)) return;
   const paths: Buffer[] = [];
   for (const record of splitNul(gitBytes(["ls-files", "-v", "-z"], { cwd: toplevel }))) {
     // "S <path>" marks a skip-worktree entry; other tags carry no flag this checkpoint needs.
-    if (record[0] === 0x53 && record[1] === 0x20) paths.push(record.subarray(2));
+    if (record[0] !== 0x53 || record[1] !== 0x20) continue;
+    const path = record.subarray(2);
+    if (!existsSync(join(toplevel, path.toString("utf8")))) paths.push(path);
   }
   if (paths.length === 0) return;
   const input = Buffer.concat(paths.flatMap((path) => [path, Buffer.from([0])]));
