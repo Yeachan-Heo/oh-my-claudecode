@@ -13,6 +13,7 @@ vi.mock('../../lib/worktree-paths.js', async () => {
   return {
     validateWorkingDirectory: (dir?: string) => dir || testDir,
     getOmcRoot: (dir?: string) => join(dir || testDir, '.omc'),
+    resolveSessionStateAnchor: (dir?: string) => dir || testDir,
   };
 });
 

@@ -16,6 +16,7 @@ import {
 import {
   validateWorkingDirectory,
   getOmcRoot,
+  resolveSessionStateAnchor,
 } from '../lib/worktree-paths.js';
 import { ToolDefinition } from './types.js';
 import { sessionSearchTool } from './session-history-tools.js';
@@ -30,7 +31,7 @@ const REPLAY_PREFIX = 'agent-replay-';
  * Find the latest session ID from replay files
  */
 function findLatestSessionId(directory: string): string | null {
-  const stateDir = join(getOmcRoot(directory), 'state');
+  const stateDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state');
   try {
     const files = readdirSync(stateDir)
       .filter(f => f.startsWith(REPLAY_PREFIX) && f.endsWith('.jsonl'))

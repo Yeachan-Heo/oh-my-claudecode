@@ -1,4 +1,5 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -438,6 +439,44 @@ describe('mission board state tracking', () => {
     utimesSync(join(sessionsRoot, newer, 'mission-state.json'), new Date('2026-03-09T08:00:00Z'), new Date('2026-03-09T08:00:00Z'));
 
     expect(listMissionBoardSessionIds(cwd)).toEqual([newer, older]);
+  });
+
+  it('discovers session mission state and team missions from a git subdirectory', () => {
+    const home = makeTempDir();
+    const repo = join(home, 'repo');
+    const docs = join(repo, 'docs');
+    mkdirSync(docs, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+    const sessionId = 'subdir-mission-session';
+
+    const teamRoot = join(repo, '.omc', 'state', 'team', 'subdir-team');
+    mkdirSync(teamRoot, { recursive: true });
+    writeFileSync(join(teamRoot, 'config.json'), JSON.stringify({
+      name: 'subdir-team',
+      task: 'Mission from a subdirectory',
+      created_at: '2026-03-09T06:55:00.000Z',
+      worker_count: 1,
+      workers: [{ name: 'worker-1', role: 'executor', assigned_tasks: [] }],
+    }));
+
+    recordMissionAgentStart(docs, {
+      sessionId,
+      agentId: 'agent-sub',
+      agentType: 'oh-my-claudecode:executor',
+      parentMode: 'none',
+    }, sessionId);
+
+    expect(listMissionBoardSessionIds(docs)).toContain(sessionId);
+    expect(existsSync(join(repo, '.omc', 'state', 'sessions', sessionId, 'mission-state.json'))).toBe(true);
+    expect(existsSync(join(docs, '.omc'))).toBe(false);
+    const state = refreshMissionBoardState(docs, {
+      enabled: true,
+      maxMissions: 5,
+      maxAgentsPerMission: 5,
+      maxTimelineEvents: 5,
+      persistCompletedForMinutes: 60,
+    }, sessionId);
+    expect(state.missions.some((mission) => mission.source === 'team' && mission.id === 'team:subdir-team')).toBe(true);
   });
 
   it('merges per-session snapshots without dropping either session', () => {

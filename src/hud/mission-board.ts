@@ -7,6 +7,7 @@ import {
   getOmcRoot,
   getProcessSessionId,
   isLegacyStateMigrationEnabled,
+  resolveSessionStateAnchor,
   resolveSessionStatePaths,
   validateSessionId,
 } from '../lib/worktree-paths.js';
@@ -568,7 +569,7 @@ function mergeMissions(previous: MissionBoardState | null, teamMissions: Mission
 }
 
 function collectTeamMissions(directory: string, config: Required<MissionBoardConfig>): MissionBoardMission[] {
-  const teamsRoot = join(getOmcRoot(directory), 'state', 'team');
+  const teamsRoot = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'team');
   return existsSync(teamsRoot)
     ? readdirSync(teamsRoot, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
@@ -610,7 +611,7 @@ export function refreshMissionBoardState(directory: string, rawConfig: MissionBo
  * directories are per-process scratch files that never name a [CC] session.
  */
 export function listMissionBoardSessionIds(directory: string): string[] {
-  const sessionsRoot = join(getOmcRoot(directory), 'state', 'sessions');
+  const sessionsRoot = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'sessions');
   if (!existsSync(sessionsRoot)) return [];
 
   const sessions: Array<{ sessionId: string; updatedAt: number }> = [];
