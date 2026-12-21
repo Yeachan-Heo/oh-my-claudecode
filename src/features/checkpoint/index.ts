@@ -18,7 +18,7 @@
  */
 
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { lstatSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -133,14 +133,37 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
         if (start < out.length) entries.push(out.subarray(start));
         return entries;
       };
+      const tracked = splitNul(gitBytes(["ls-files", "-t", "-z"], { cwd: toplevel }))
+        // Skip-worktree entries stay as seeded from the real index; passing them to git add fails outside the cone.
+        .filter((entry) => entry.length >= 2 && entry[1] === 0x20 && entry[0] !== 0x53)
+        .map((entry) => entry.subarray(2));
+      const symlinkCache = new Map<string, boolean>();
+      const hasSymlinkAncestor = (path: Buffer): boolean => {
+        const segments = path.toString("utf8").split("/");
+        let current = toplevel;
+        for (let index = 0; index < segments.length - 1; index += 1) {
+          current = join(current, segments[index]);
+          let isLink = symlinkCache.get(current);
+          if (isLink === undefined) {
+            try {
+              isLink = lstatSync(current).isSymbolicLink();
+            } catch {
+              isLink = false;
+            }
+            symlinkCache.set(current, isLink);
+          }
+          if (isLink) return true;
+        }
+        return false;
+      };
       const paths = [
-        ...splitNul(gitBytes(["ls-files", "-z"], { cwd: toplevel })),
+        ...tracked,
         ...splitNul(gitBytes(["ls-files", "--others", "--exclude-standard", "-z"], { cwd: toplevel })),
-      ].filter((path) => !isExcluded(path));
+      ].filter((path) => !isExcluded(path) && !hasSymlinkAncestor(path));
       if (paths.length > 0) {
         const specs = join(tmpIndexDir, "pathspecs");
         writeFileSync(specs, Buffer.concat(paths.flatMap((path) => [path, Buffer.from([0])])));
-        git(["--literal-pathspecs", "add", "-A", `--pathspec-from-file=${specs}`, "--pathspec-file-nul"], {
+        git(["--literal-pathspecs", "add", "-A", "--sparse", `--pathspec-from-file=${specs}`, "--pathspec-file-nul"], {
           cwd: toplevel,
           env: tmpIndexEnv,
         });
