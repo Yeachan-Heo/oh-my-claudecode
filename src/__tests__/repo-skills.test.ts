@@ -313,6 +313,18 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(files).toContainEqual([CSV_HEADER, '2026-12-16,1,1,0,,1']);
   });
 
+  it('initializes the header when --out exists as an empty file', () => {
+    const out = join(root, 'empty-existing.csv');
+    writeFileSync(out, '');
+    const first = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(first.status, first.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(existsSync(`${out}.lock`)).toBe(false);
+    const second = runCollector(okDir, ['--out', out, '--date', '2026-12-17']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
+  });
+
   it('inserts a record separator when an existing CSV lacks a trailing newline', () => {
     const out = join(root, 'no-newline.csv');
     const initial = `${CSV_HEADER}\n2026-12-15,4,3,0,,2`;
