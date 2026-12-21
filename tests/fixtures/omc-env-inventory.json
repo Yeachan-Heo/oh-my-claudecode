@@ -118,6 +118,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANGE_WINDOW",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
     },
