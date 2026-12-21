@@ -298,6 +298,7 @@ export function collectContentRuleFiles(startDir: string): ContentRuleFile[] {
       realPath: candidate.realPath,
       relativePath: rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : candidate.path,
       projectRoot: candidate.isGlobal ? projectRoot : ownerDirOf(candidate.distance),
+      userLevel: candidate.isGlobal,
       // The host loads these directories itself and keeps every file in its context: a condition cannot hold back a file there.
       hostLoaded: /[\\/]\.claude[\\/]rules[\\/]/.test(candidate.path) || candidate.path.startsWith(hostRuleDir + sep),
     };
@@ -367,6 +368,7 @@ export function loadContentRule(
       contentHash: createContentHash(JSON.stringify(stateKey)),
       metadata,
       projectRoot: file.projectRoot,
+      userLevel: file.userLevel,
     },
   };
 }
