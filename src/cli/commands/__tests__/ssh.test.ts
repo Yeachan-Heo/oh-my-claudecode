@@ -791,4 +791,14 @@ describe('omc ssh scope and key options', () => {
     expect(errors.join('\n')).toContain('key must be an absolute path to an existing file');
     expect(readRegistry(userRegistryPath())).toHaveLength(1);
   });
+
+  it('lists a host with its user, port and absolute key path', async () => {
+    const key = join(repo, 'id_test');
+    writeFileSync(key, 'key');
+    await run(['add', 'prod', 'example.com', '--user', 'deploy', '--port', '2222', '--key', 'id_test']);
+    expect(process.exitCode).toBeUndefined();
+    logs.length = 0;
+    await run(['list']);
+    expect(logs).toEqual([`prod  deploy@example.com  port 2222  key ${key}  [user]`]);
+  });
 });
