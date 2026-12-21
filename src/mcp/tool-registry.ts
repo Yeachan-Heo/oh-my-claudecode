@@ -31,6 +31,7 @@ import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
+import { outputTools } from '../tools/output-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -111,6 +112,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     // Opt-in: the skill MCP tools are registered only when OMC_SKILL_MCP=1 is set when the server starts.
     ...(env.OMC_SKILL_MCP === '1' ? tagCategory(skillMcpTools, TOOL_CATEGORIES.SKILL_MCP) : []),
+    // Opt-in: the output tools are registered only when OMC_OUTPUT_INDEX=1 is set when the server starts.
+    ...(env.OMC_OUTPUT_INDEX === '1'
+      ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
+      : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
     // The custom group is standalone-only: omc-tools-server.ts leaves it out of the in-process server.

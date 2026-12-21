@@ -638,6 +638,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_OUTPUT_INDEX",
+      "class": "public"
+    },
+    {
       "name": "OMC_PANEL_QUOTA_END_CODES",
       "class": "public"
     },

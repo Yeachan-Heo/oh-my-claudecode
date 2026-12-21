@@ -856,6 +856,31 @@ agent_result(id="<agent_id>", structured=true)
 
 ---
 
+## Output Index
+
+Search and read the outputs kept from compressed tool results. Registered only when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts; the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) ends with a marker that names the `sha` to read with `output_fetch`.
+
+### Tools
+
+#### `output_search`
+
+Best hits for `query` (at most 8), each with its `sha` and kind. `source` keeps one kind (`tool:`, `run:`, `doc:`); `sort` is `rank` (default) or `recent`.
+
+```
+output_search(query="ECONNREFUSED 5432", source="tool:")
+```
+
+#### `output_fetch`
+
+A slice of the output of `sha` (`offset`, `limit` in characters), or the lines that match `pattern` with `context_lines` around them. The reply names `next_offset` (where the rest starts, `null` at the end) and `total_lines`. A reply is at most 3 000 bytes.
+
+```
+output_fetch(sha="78cfb852edf4", pattern="FAIL", context_lines=1)
+output_fetch(sha="78cfb852edf4", offset=100, limit=50)
+```
+
+---
+
 ## CodeGraph
 
 Questions about the project's code graph, answered by the local [CodeGraph](https://github.com/colbymchenry/codegraph) CLI. Registered only when `OMC_ENABLE_TOOLS` names the `codegraph` group. The tool is read-only: it never indexes, so run `codegraph init` in the project first. It runs the `codegraph` executable from `PATH`, or the one named by `OMC_CODEGRAPH_BIN`, which must be the absolute path of an existing executable file. Each run has a 60-second limit. On Windows the CLI must be a native `codegraph.exe`: an npm `.cmd` shim cannot be started without a shell. A `.cmd` or `.bat` named by `OMC_CODEGRAPH_BIN` is refused, and a `codegraph` on `PATH` that is only a shim is reported as not installed.
@@ -869,6 +894,39 @@ Operations: `explore` (context for a question), `search` (symbol search, `limit`
 ```
 codegraph(op="callers", target="parseConfig")
 codegraph(op="status")
+```
+
+---
+
+## Sandbox
+
+Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` names the `sandbox` group (see [Enabling Tool Groups](#enabling-tool-groups)). The tools run in a child process of the project directory with a 30 s limit; `OMC_DISABLE_TOOLS=sandbox` hides them. A large output is kept in the output index as a `run:` source (the same index as `output_search` and `output_fetch`, kept for 7 days); `OMC_OUTPUT_INDEX=1` also registers `output_fetch` to read it back.
+
+### Tools
+
+#### `sandbox_run`
+
+Runs `code` as `python`, `node` or `bash`. An output of up to 3 000 bytes, with its exit status, comes back whole. A larger output comes back as its best chunks for `intent` (or its head and tail when `intent` is not given), with the `sha` of the stored output: read the rest with `output_fetch(sha=...)`. A failing program adds its exit code; a timed-out one is an error. With `OMC_ROLE_BASH_GUARD=deny`, a calling agent with a role profile is refused a `python` or `node` run (the profile cannot read the program), and its `bash` run is read under the profile as the same command would be; see [Role Bash guard](HOOKS.md#role-bash-guard-pre-tool-enforcermjs).
+
+```
+sandbox_run(language="python", code="print('x'*100000+'NEEDLE')", intent="NEEDLE")
+```
+
+#### `sandbox_batch`
+
+Runs up to 10 `commands` as bash, in order (30 s each). Each output goes to the output index. The reply gives each command's exit code, its `sha` and the head of its output; `queries` (up to 5) then list their hits among these outputs.
+
+```
+sandbox_batch(commands=["npm test", "git status"], queries=["FAIL"])
+```
+
+#### `store_add`
+
+Indexes a project file, a project directory (up to 200 text files; hidden entries and `node_modules` are skipped) or an `http(s)` URL as `doc:<label>` sources of the output index. Give exactly one of `path` and `url`. A URL goes through the SSRF check, and each redirect is checked before it is followed; a reply that is not text is refused.
+
+```
+store_add(path="docs", label="docs")
+store_add(url="https://example.com/notes.md", label="notes")
 ```
 
 ---
@@ -1401,6 +1459,38 @@ omc_info(section="tools")
 
 ---
 
+## Memory Layers (`mem` group)
+
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the current project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters.
+
+#### `mem_search`
+
+Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Only `transcript` rows are searched unless `kind` names another kind.
+
+```
+mem_search(query="ECONNREFUSED", since="7d")
+```
+
+#### `mem_timeline`
+
+Step 2 of 3. Returns the rows around one id, in time order. `before` and `after` take 0 to 10 rows each.
+
+```
+mem_timeline(id="3f9c0a1b2d", before=1, after=1)
+```
+
+#### `mem_get`
+
+Step 3 of 3. Returns up to 10 whole rows by id, each cut at 8000 bytes.
+
+```
+mem_get(ids=["3f9c0a1b2d"])
+```
+
+The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
+
+---
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -1435,6 +1525,8 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
+| `mem` | `mem_search`, `mem_timeline`, `mem_get` |
+| `sandbox` | `sandbox_run`, `sandbox_batch`, `store_add` |
 
 ### Binary analysis (`binary`)
 
@@ -1512,12 +1604,15 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `custom` | the tools of the custom tool directories (standalone server only) |
 | `document` | `document_read` (opt-in group) |
+| `output` | `output_search`, `output_fetch` |
+| `sandbox` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
 | `ext` | the extension manager's tools and the tools of the servers it has enabled (registered with `OMC_EXT_MANAGER=1`) |
 | `info` | `omc_info` |
 | `skill-mcp` | `skill_mcp_list`, `skill_mcp_call` (registered with `OMC_SKILL_MCP=1`) |
+| `mem` | all `mem_*` tools |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

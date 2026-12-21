@@ -89,6 +89,7 @@
     "./skills/maintain-formal-verification-skill/",
     "./skills/maintain-verification-skill/",
     "./skills/map/",
+    "./skills/mem-search/",
     "./skills/minimal-code-discipline/",
     "./skills/minimal-prose-discipline/",
     "./skills/models/",

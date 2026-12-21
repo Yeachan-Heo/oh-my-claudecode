@@ -17,6 +17,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
+import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -902,11 +903,12 @@ const DEFAULT_SESSION_START_CONTEXT_BUDGET = 6000;
 // Aggregate character budget shared by everything SessionStart injects.
 // Override with OMC_SESSION_START_CONTEXT_BUDGET (positive integer). Any other
 // value falls back to the default so a bad setting can never blank the context.
+// With OMC_REPO_MAP_START on, the default grows by the repo map budget; an explicit budget is used as it is.
 function resolveSessionStartContextBudget() {
   const raw = (process.env.OMC_SESSION_START_CONTEXT_BUDGET || '').trim();
-  if (!raw) return DEFAULT_SESSION_START_CONTEXT_BUDGET;
   const parsed = Number(raw);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_SESSION_START_CONTEXT_BUDGET;
+  if (raw && Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  return DEFAULT_SESSION_START_CONTEXT_BUDGET + repoMapStartBudgetChars();
 }
 
 function sessionStartOmissionNotice(budget) {
@@ -1096,6 +1098,8 @@ function buildSessionStartAdditionalContext(messages) {
     /\[PROJECT MEMORY\]/,
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
+    /<repo-map>/,
+    /The repo map refresh is off/,
     /\[PENDING TASKS DETECTED\]/,
     /\[ESCALATIONS\]/,
     /<handoff-context/,
@@ -1789,7 +1793,8 @@ function batchCollectMessage(directory) {
 // summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
-// The workspace layout block (opt-in, see workspaceTreeBlock) is returned apart: the main path fits it after the advisories.
+// The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
+// returned apart: the main path fits them after the advisories.
 // The beads hint comes last and is opt-in (OMC_BEADS_DETECT=1), so under a tight budget it is the first advisory cut.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
@@ -1797,13 +1802,46 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
-  const [wiki, summary, tree, beads] = await Promise.all([
+  const repoMapEnabled = repoMapStartEnabled();
+  // The background refresh writes the cache the block reads, so the next session has the map. It starts on every session that
+  // finds no refresh of the folder running; the block module loads only with the switch on.
+  // A copy without the block modules skips only the refresh: the rest of the start context does not depend on them.
+  // When @ast-grep/napi does not resolve the refresh stays off, and the user is told about it (see repoMapRefreshOffNotice).
+  let refreshOffNotice = null;
+  if (repoMapEnabled) {
+    try {
+      const { astGrepResolves, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const runtimeBase = getRuntimeBaseDir();
+      refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot });
+      refreshOffNotice = repoMapRefreshOffNotice(runtimeBase, astGrepResolves(runtimeBase));
+    } catch { /* best-effort: the refresh never breaks SessionStart */ }
+  }
+  const [wiki, summary, tree, repoMap, beads] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
+    repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
     settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
-  return { advisories: [wiki, summary, escalation, ...(await runs), beads].filter(Boolean), tree };
+  return { advisories: [wiki, summary, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap, refreshOffNotice };
+}
+
+// The refresh stays off while @ast-grep/napi does not resolve. The user is told once per plugin location, in the system message
+// as the HUD reminder is; the marker clears as soon as the refresh can run. Returns the message to show, or null.
+function repoMapRefreshOffNotice(runtimeBase, resolved) {
+  const marker = join(configDir, '.omc', 'repo-map-refresh-reminded');
+  if (resolved) {
+    try { rmSync(marker, { force: true }); } catch { /* the next session clears it */ }
+    return null;
+  }
+  let remindedFor = null;
+  try { remindedFor = readFileSync(marker, 'utf-8'); } catch { /* no reminder shown yet */ }
+  if (remindedFor === runtimeBase) return null;
+  try {
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, runtimeBase);
+  } catch { /* the reminder repeats in the next session */ }
+  return `[OMC] The repo map refresh is off: @ast-grep/napi cannot be resolved for the plugin. To turn it on, run: cd "${runtimeBase}" && npm install`;
 }
 
 // The [ESCALATIONS] block, or null. A failure of the escalation store never breaks session start.
@@ -1936,6 +1974,15 @@ async function main() {
     }
     const sessionId = data.session_id || data.sessionId || '';
     const omcRoot = await resolveOmcStateRoot(directory);
+    // Retention of the full-text indexes (scripts/lib/fts-store.mjs): loaded only when an index exists; a failure leaves session start unchanged.
+    if (existsSync(join(omcRoot, 'state', 'fts'))) {
+      try {
+        const { pruneFtsStores } = await import(pathToFileURL(join(__dirname, 'lib', 'fts-store.mjs')).href);
+        pruneFtsStores(omcRoot);
+      } catch {
+        // Retention is advisory: session start goes on.
+      }
+    }
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     runSkillCuratorInBackground(data.source);
@@ -2504,7 +2551,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // context, restore included, still fits, so a slow or failing step drops only its own text.
     // The batch collect runs beside the advisories and reports to the user (systemMessage), not to the model context.
     const batchLine = batchCollectMessage(directory);
-    const { advisories: workspaceAdvisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     const batchMessage = await batchLine;
     if (batchMessage) userMessages.push(boundMessages(batchMessage));
@@ -2516,6 +2564,13 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         messages = withAdvisories;
         additionalContext = withAdvisoriesContext;
       }
+    }
+
+    // The repo map block is kept only whole and only when the final context, advisories included, still fits.
+    const repoMapDelivered = repoMap ? fitStartBlocks(messages, [repoMap], resolveSessionStartContextBudget()) : [];
+    if (repoMapDelivered.length > 0) {
+      messages = [...messages, ...repoMapDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
     // The workspace layout block is the lowest-priority start block: it is kept only whole (full or short form) and only when

@@ -36,9 +36,9 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The custom group, the extension
-// manager and the skill MCP tools are left out: only the standalone server loads custom tools, runs the extension manager, which announces
-// the list changes it makes, and closes the skill MCP servers on shutdown.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST and OMC_OUTPUT_INDEX opt-ins, come first. The custom
+// group, the extension manager and the skill MCP tools are left out: only the standalone server loads custom tools, runs the extension
+// manager, which announces the list changes it makes, and closes the skill MCP servers on shutdown.
 const allTools: ToolDef[] = [
   ...(registryTools as unknown as ToolDef[]).filter(
     (tool) =>
@@ -142,6 +142,7 @@ interface ToolNameFilterOptions {
   includeWiki?: boolean;
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
+  includeOutput?: boolean;
   includeDesktop?: boolean;
 }
 
@@ -161,6 +162,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeWiki = true,
     includeTaskList = true,
     includeAgentResult = true,
+    includeOutput = true,
     includeDesktop = true,
   } = options || {};
 
@@ -179,6 +181,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeWiki) excludedCategories.add(TOOL_CATEGORIES.WIKI);
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
+  if (!includeOutput) excludedCategories.add(TOOL_CATEGORIES.OUTPUT);
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   return excludedCategories;
 }

@@ -27,6 +27,9 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
       // The batch collect reads its own state root from the profile; it needs no state root of the advisory steps.
       const { batchAutocollectLine } = await import('./batch-autocollect.mjs');
       result = await batchAutocollectLine({ directory: options.directory, budgetMs });
+    } else if (step === 'repo-map') {
+      const { repoMapStartBlock } = await import('./repo-map-start.mjs');
+      result = repoMapStartBlock(options.directory, await resolveOmcStateRoot(options.directory), { budgetTokens: options.budgetTokens });
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {

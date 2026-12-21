@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -186,6 +187,81 @@ describe('sweepTempCleanup', () => {
 
     expect(existsSync(resumed)).toBe(true);
     expect(entriesOf('sA').map((entry) => entry.path)).toContain(realpathSync(resumed));
+  });
+
+  it('drops a row whose file is gone, without an error and without deleting anything', () => {
+    const file = makeFile('test_gone.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    rmSync(file);
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([]);
+    expect(entriesOf('sA')).toHaveLength(0);
+    expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toMatch(/DROPPED .*test_gone\.py missing/);
+  });
+
+  it('drops a row whose tracked file became a symlink or a directory, and leaves the target and the directory alone', () => {
+    // The row is dropped as 'not a regular file' (lstat), so nothing behind the path is removed; the log pins that reason.
+    const target = makeFile('test_target.py', join(root, 'user'));
+    const linked = makeFile('test_linked.py');
+    const replaced = makeFile('test_dir.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: linked });
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: replaced });
+    rmSync(linked);
+    symlinkSync(target, linked);
+    rmSync(replaced);
+    mkdirSync(replaced);
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([]);
+    expect(existsSync(target)).toBe(true);
+    expect(existsSync(replaced)).toBe(true);
+    expect(entriesOf('sA')).toHaveLength(0);
+    const log = readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8');
+    expect(log).toMatch(/DROPPED .*test_linked\.py not a regular file/);
+    expect(log).toMatch(/DROPPED .*test_dir\.py not a regular file/);
+  });
+
+  it('drops a row whose parent directory was swapped for a symlink, and keeps the file the symlink points to', () => {
+    const project = join(root, 'work', 'proj');
+    const file = makeFile('test_moved.py', project);
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    const moved = join(root, 'user-proj');
+    renameSync(project, moved);
+    symlinkSync(moved, project);
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([]);
+    expect(existsSync(join(moved, 'test_moved.py'))).toBe(true);
+    expect(entriesOf('sA')).toHaveLength(0);
+    expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toMatch(/DROPPED .*test_moved\.py path moved/);
+  });
+
+  it('drops a hand-written row whose file lies outside the temp root, and deletes nothing there', () => {
+    // The state file is read back without a check, so a row can name any file. Only the scope rule can refuse this one.
+    const tmpRoot = join(root, 'tmp-root');
+    mkdirSync(tmpRoot, { recursive: true });
+    const outside = makeFile('test_user.py', join(root, 'work'));
+    const inside = makeFile('test_inside.py', tmpRoot);
+    const row = (path: string): TempEntry => ({
+      path: realpathSync(path),
+      inode: lstatSync(path).ino,
+      size: 1,
+      category: 'test',
+      trackedAt: new Date().toISOString(),
+      sessionId: 'sA',
+    });
+    const insideReal = realpathSync(inside);
+    writeTempTracked(sessionFile('sA'), { endedAt: null, entries: [row(outside), row(inside)] });
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA', tmpRoot });
+
+    expect(existsSync(outside)).toBe(true);
+    expect(result.deleted).toEqual([insideReal]);
+    expect(entriesOf('sA')).toHaveLength(0);
   });
 
   it('keeps the test files of another session that is still running', () => {
