@@ -427,6 +427,9 @@ describe('errorSeriesKey', () => {
     const operatorTokenSubscriptPrefix = 'echo banner; declare -A a; a[x;;& y]=v a[foo  bar]=w; declare -p a; false';
     expect(exit(operatorTokenSubscriptPrefix)).not.toBe(exit(operatorTokenSubscriptPrefix.replace('foo  bar', 'foo bar')));
     expect(exit(operatorTokenSubscriptPrefix)).toBe(exit(operatorTokenSubscriptPrefix.replace('; declare -p', ';   declare -p')));
+    const singleQuotedBackslashSubscript = "echo banner; declare -A a=(['foo\\'  bar]=x); declare -p a; false";
+    expect(exit(singleQuotedBackslashSubscript)).not.toBe(exit(singleQuotedBackslashSubscript.replace("foo\\'  bar", "foo\\' bar")));
+    expect(exit(singleQuotedBackslashSubscript)).toBe(exit(singleQuotedBackslashSubscript.replace('; declare -p', ';   declare -p')));
     const manyUnmatchedBrackets = 'a=(x' + '['.repeat(64000) + '); false';
     expect(exit(manyUnmatchedBrackets)).toBe(exit(manyUnmatchedBrackets.replace('; false', ';   false')));
     const nonAssignmentSubscriptArgument = 'echo banner; >/dev/null echo a[foo  bar]=x';
@@ -849,6 +852,15 @@ describe('errorSeriesKey', () => {
     const arithCommandSubscript = "echo banner; declare -A a=(['foo  bar']=1 ['foo bar']=2); ((a[foo  bar]++)); declare -p a; false";
     expect(exit(arithCommandSubscript)).not.toBe(exit(arithCommandSubscript.replace('a[foo  bar]', 'a[foo bar]')));
     expect(exit(arithCommandSubscript)).toBe(exit(arithCommandSubscript.replace('; declare -p', ';   declare -p')));
+    const dollarBracketSubscript = "echo banner; declare -A a=(['foo  bar']=1 ['foo bar']=2); echo $[a[foo  bar]]; false";
+    expect(exit(dollarBracketSubscript)).not.toBe(exit(dollarBracketSubscript.replace('a[foo  bar]', 'a[foo bar]')));
+    expect(exit(dollarBracketSubscript)).toBe(exit(dollarBracketSubscript.replace('; false', ';   false')));
+    const nestedArithSubscript = "echo banner; declare -A a=(['foo[  bar']=1 ['foo[ bar']=2); echo $((a[foo[  bar]])); false";
+    expect(exit(nestedArithSubscript)).not.toBe(exit(nestedArithSubscript.replace('foo[  bar', 'foo[ bar')));
+    expect(exit(nestedArithSubscript)).toBe(exit(nestedArithSubscript.replace('; false', ';   false')));
+    const nestedArithCommand = "echo banner; declare -A a=(['foo[  bar']=1 ['foo[ bar']=2); ((a[foo[  bar]]++)); declare -p a; false";
+    expect(exit(nestedArithCommand)).not.toBe(exit(nestedArithCommand.replace('foo[  bar', 'foo[ bar')));
+    expect(exit(nestedArithCommand)).toBe(exit(nestedArithCommand.replace('; declare -p', ';   declare -p')));
     expect(exit('echo $((a[foo  bar')).toBe(exit('echo $((a[foo bar'));
   });
 
@@ -1301,6 +1313,8 @@ describe('errorSeriesKey', () => {
     expect(exit(multiHeredoc)).not.toBe(exit(multiHeredoc.replace('baz  bar', 'baz bar')));
     const quotedDelimiter = 'echo banner; cat <<\'E"\'\nbody\nE"\nprintf "%s\\n" "foo  bar"\nfalse';
     expect(exit(quotedDelimiter)).not.toBe(exit(quotedDelimiter.replace('foo  bar', 'foo bar')));
+    const emptyQuotedHeredoc = 'echo banner; cat <<\'E"\'\nE"\nprintf \'%s\\n\' "foo  bar"\nfalse';
+    expect(exit(emptyQuotedHeredoc)).not.toBe(exit(emptyQuotedHeredoc.replace('foo  bar', 'foo bar')));
     const zeroLengthHeredoc = 'echo banner; [[ x =~ $(cat <<EOF\nEO\\\nF\n) ]]; false';
     expect(exit(zeroLengthHeredoc)).toMatch(/^Bash\|809dc0fb4eff5fb8\|[0-9a-f]{16}$/);
   });

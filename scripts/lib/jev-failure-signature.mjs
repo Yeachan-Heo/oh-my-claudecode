@@ -293,12 +293,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         k = skipSubstitution(k, limit) - 1;
         continue;
       }
-      if (c === "'" || c === '`') {
+      if (c === "'") {
         k++;
-        while (k < limit && command[k] !== c) {
-          if (command[k] === '\\') k++;
-          k++;
-        }
+        while (k < limit && command[k] !== "'") k++;
         continue;
       }
       if (c === '"') {
@@ -412,19 +409,17 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       };
       let pendingHeredocStart = -1;
       for (const heredoc of parsed.heredocs) {
-        if (heredoc.end > heredoc.start) {
-          const hStart = pendingHeredocStart >= 0 && heredoc.start < pendingHeredocStart
-            ? pendingHeredocStart
-            : heredoc.start;
-          const hEnd = logicalHeredocEnd(heredoc, hStart);
-          if (hEnd > hStart) {
-            literalSpans.set(hStart, hEnd);
-            if (!heredoc.quoted) unquotedHeredocSpans.set(hStart, hEnd);
-          }
-          const nextStart = closingHeredocLineEnd(hEnd, heredoc.quoted);
-          if (hEnd < nextStart) heredocCloserSpans.set(hEnd, nextStart);
-          pendingHeredocStart = nextStart;
+        const hStart = pendingHeredocStart >= 0 && heredoc.start < pendingHeredocStart
+          ? pendingHeredocStart
+          : heredoc.start;
+        const hEnd = logicalHeredocEnd(heredoc, hStart);
+        if (hEnd > hStart) {
+          literalSpans.set(hStart, hEnd);
+          if (!heredoc.quoted) unquotedHeredocSpans.set(hStart, hEnd);
         }
+        const nextStart = closingHeredocLineEnd(hEnd, heredoc.quoted);
+        if (hEnd < nextStart) heredocCloserSpans.set(hEnd, nextStart);
+        pendingHeredocStart = nextStart;
       }
       const joinedLiteral = (token) => (token.type === 'word'
         && token.parts?.length > 0 && token.parts.every((p) => p.kind === 'lit')
@@ -715,8 +710,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
   }
   for (const [spanStart, spanEnd] of arithmeticSpans) {
+    const dollarBracket = command[spanStart] === '$' && command[spanStart + 1] === '[';
     const contentStart = spanStart + (command[spanStart] === '$' && command[spanStart + 1] === '(' ? 3 : 2);
-    const contentEnd = spanEnd - 2;
+    const contentEnd = spanEnd - (dollarBracket ? 1 : 2);
     let lastEnd = -1;
     for (const [open, close] of collectBracketMatches(contentStart, contentEnd, contentEnd)) {
       if (open <= lastEnd) continue;
