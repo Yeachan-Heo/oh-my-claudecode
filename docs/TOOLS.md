@@ -1473,7 +1473,7 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `effect` | `effect_commit` |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
-| `a2a` | `a2a_send` (also needs `OMC_A2A=1`) |
+| `a2a` | `a2a_send`, `a2a_status`, `a2a_cancel` (also needs `OMC_A2A=1`) |
 
 ### Review findings (`review`)
 
@@ -1535,6 +1535,8 @@ binary_script(code="print(currentProgram.getName())")
 
 `a2a_send` sends one message to a peer accepted with `omc a2a peers accept`, and returns its reply framed as untrusted text. Peers run `omc a2a serve` (loopback only, with `OMC_A2A=1` and `OMC_A2A_PEERS=1`).
 
+With an `idempotency_key`, `a2a_send` records the send in the effect journal and sends at most once per key: a replay returns the stored task without sending, and a key used with another text is refused. A send with no recorded task is not sent again; its outcome stays unknown. `a2a_status` and `a2a_cancel` take the `agent` (a peer or a registry agent) and the key. `a2a_status` reads the task and sends nothing. `a2a_cancel` reports a task canceled only after a read shows that state.
+
 Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner. The guard fails closed. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
 
 ## ACP provider keys
@@ -1587,7 +1589,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `mem` | all `mem_*` tools |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |
-| `a2a` | `a2a_send` |
+| `a2a` | `a2a_send`, `a2a_status`, `a2a_cancel` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

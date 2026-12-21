@@ -1,0 +1,330 @@
+/**
+ * Delivery of one message to a remote A2A agent, with an idempotency key.
+ *
+ * The send is recorded in the effect journal before the request leaves (scope `a2a.<agent>`, key = the caller's
+ * idempotency key). A replay with the same key never starts a second task: it reads the stored task with the get
+ * method, or resends the same messageId only when the card declares that the agent deduplicates by messageId. A
+ * timeout or a lost answer is outcome_unknown, and nothing is resent blindly. The journal keeps hashes only.
+ *
+ * Design source: qwen-code (Apache-2.0), agent service collaboration notes of 2026-09-09: accept record before the
+ * send, timeout as unknown outcome, no blind retry, remote completion kept apart from local completion.
+ */
+
+import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../features/effect-journal/journal.js';
+import { A2aRefusal, fetchAgentCard, fetchWithAuthRetry, isAllowedEndpoint } from './card.js';
+import type { A2aAgentEntry } from './registry.js';
+import { rpcMethods, type RpcMethods } from './rpc.js';
+
+export type DeliverStatus =
+  | 'accepted'
+  | 'queued'
+  | 'running'
+  | 'input_required'
+  | 'result_ready'
+  | 'unclosed'
+  | 'failed'
+  | 'canceled'
+  | 'outcome_unknown'
+  | 'idempotency_conflict'
+  | 'a2a_url_not_https'
+  | 'cross_origin_redirect';
+
+export interface DeliverInput {
+  agent: A2aAgentEntry;
+  message: string;
+  idempotencyKey: string;
+  contextId?: string;
+  stateDir: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface DeliverResult {
+  status: DeliverStatus;
+  taskId?: string;
+}
+
+/** Status of a key that was never recorded: nothing was sent under it. */
+export interface StoredDeliveryResult {
+  status: DeliverStatus | 'not_found';
+  taskId?: string;
+}
+
+export interface StoredDeliveryInput {
+  agent: A2aAgentEntry;
+  idempotencyKey: string;
+  stateDir: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+interface RpcEnvelope {
+  result?: unknown;
+  error?: unknown;
+}
+
+interface RemoteTask {
+  id: string;
+  state: string;
+  artifactCount: number;
+}
+
+interface Delivery {
+  agent: A2aAgentEntry;
+  endpoint: string;
+  methods: RpcMethods;
+  env: NodeJS.ProcessEnv;
+  stateDir: string;
+  scope: string;
+  key: string;
+  bindingSha256?: string;
+}
+
+/** Remote task states, both the pre-1.0 names and the 1.0 enum names. `completed` is decided by its artifacts. */
+const REMOTE_STATUS = new Map<string, DeliverStatus>([
+  ['submitted', 'accepted'],
+  ['TASK_STATE_SUBMITTED', 'accepted'],
+  ['queued', 'queued'],
+  ['working', 'running'],
+  ['TASK_STATE_WORKING', 'running'],
+  ['input-required', 'input_required'],
+  ['TASK_STATE_INPUT_REQUIRED', 'input_required'],
+  ['auth-required', 'input_required'],
+  ['TASK_STATE_AUTH_REQUIRED', 'input_required'],
+  ['failed', 'failed'],
+  ['TASK_STATE_FAILED', 'failed'],
+  ['rejected', 'failed'],
+  ['TASK_STATE_REJECTED', 'failed'],
+  ['canceled', 'canceled'],
+  ['cancelled', 'canceled'],
+  ['TASK_STATE_CANCELED', 'canceled'],
+]);
+
+const COMPLETED_STATES = new Set(['completed', 'TASK_STATE_COMPLETED']);
+
+export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
+  const env = input.env ?? process.env;
+  const target = await cardEndpoint(input.agent, env);
+  if (!target) return { status: 'a2a_url_not_https' };
+
+  const scope = scopeOf(input.agent);
+  const bindingSha256 = sha256Hex(JSON.stringify([input.agent.name, input.message, input.contextId ?? null]));
+  const begun = beginEffect({ stateDir: input.stateDir, scope, key: input.idempotencyKey, bindingSha256 });
+  if (begun.status === 'binding_conflict') return { status: 'idempotency_conflict' };
+  if (begun.record.state === 'rejected') return { status: 'failed' };
+
+  const delivery: Delivery = {
+    agent: input.agent,
+    endpoint: target.endpoint.href,
+    methods: rpcMethods(target.card),
+    env,
+    stateDir: input.stateDir,
+    scope,
+    key: input.idempotencyKey,
+    bindingSha256,
+  };
+  const storedTaskId = begun.record.receipt?.receipt_id;
+  if (storedTaskId) return readStoredTask(delivery, storedTaskId);
+  if (begun.status === 'existing' && !declaresMessageIdIdempotency(target.card)) return { status: 'outcome_unknown' };
+  return sendMessage(delivery, sha256Hex(input.idempotencyKey), input.message, input.contextId);
+}
+
+/** The status of the task stored under a key, read from the remote agent. Never sends the message. */
+export async function deliveryStatus(input: StoredDeliveryInput): Promise<StoredDeliveryResult> {
+  const stored = await storedTask(input);
+  if (stored.status !== 'stored') return stored;
+  return readStoredTask(stored.delivery, stored.taskId);
+}
+
+/**
+ * Ask the remote agent to cancel the stored task. The cancel answer is not the confirmation: the state reported is the
+ * one read after the cancel, so only a read that shows canceled is reported as canceled.
+ */
+export async function cancelDelivery(input: StoredDeliveryInput): Promise<StoredDeliveryResult> {
+  const stored = await storedTask(input);
+  if (stored.status !== 'stored') return stored;
+  try {
+    await rpcCall(stored.delivery, stored.delivery.methods.cancel, { id: stored.taskId });
+  } catch (error) {
+    if (error instanceof A2aRefusal) return { status: error.code, taskId: stored.taskId };
+    return { status: 'outcome_unknown', taskId: stored.taskId };
+  }
+  return readStoredTask(stored.delivery, stored.taskId);
+}
+
+type StoredTask = { status: 'stored'; delivery: Delivery; taskId: string } | StoredDeliveryResult;
+
+/** The task id recorded under a key, with the delivery to reach it. Nothing is sent and nothing is written here. */
+async function storedTask(input: StoredDeliveryInput): Promise<StoredTask> {
+  const scope = scopeOf(input.agent);
+  const record = readEffectRecord(input.stateDir, scope, input.idempotencyKey);
+  if (!record) return { status: 'not_found' };
+  if (record.state === 'rejected') return { status: 'failed' };
+  const taskId = record.receipt?.receipt_id;
+  if (!taskId) return { status: 'outcome_unknown' };
+  const env = input.env ?? process.env;
+  const target = await cardEndpoint(input.agent, env);
+  if (!target) return { status: 'a2a_url_not_https' };
+  const delivery: Delivery = {
+    agent: input.agent,
+    endpoint: target.endpoint.href,
+    methods: rpcMethods(target.card),
+    env,
+    stateDir: input.stateDir,
+    scope,
+    key: input.idempotencyKey,
+  };
+  return { status: 'stored', delivery, taskId };
+}
+
+function scopeOf(agent: A2aAgentEntry): string {
+  return `a2a.${agent.name}`;
+}
+
+/** The agent card and its endpoint; undefined when the card's url is not an allowed endpoint. */
+async function cardEndpoint(
+  agent: A2aAgentEntry,
+  env: NodeJS.ProcessEnv,
+): Promise<{ card: Record<string, unknown>; endpoint: URL } | undefined> {
+  const card = await fetchAgentCard(agent, env);
+  if (!isRecord(card)) throw new Error(`agent card for "${agent.name}" is not a JSON object`);
+  if (typeof card.url !== 'string') throw new Error(`agent card for "${agent.name}" has no url`);
+  const endpoint = new URL(card.url);
+  return isAllowedEndpoint(endpoint) ? { card, endpoint } : undefined;
+}
+
+async function sendMessage(
+  delivery: Delivery,
+  messageId: string,
+  text: string,
+  contextId: string | undefined,
+): Promise<DeliverResult> {
+  markDispatched(delivery);
+  let envelope: RpcEnvelope;
+  try {
+    envelope = await rpcCall(delivery, delivery.methods.send, messageParams(delivery.methods, text, messageId, contextId));
+  } catch (error) {
+    if (error instanceof A2aRefusal) return { status: error.code };
+    markOutcomeUnknown(delivery);
+    return { status: 'outcome_unknown' };
+  }
+  if (envelope.error !== undefined) {
+    transitionEffect({
+      stateDir: delivery.stateDir,
+      scope: delivery.scope,
+      key: delivery.key,
+      bindingSha256: delivery.bindingSha256,
+      to: 'rejected',
+      receipt: { decision: 'rejected', receipt_id: null, projection: null, source: 'provider' },
+    });
+    return { status: 'failed' };
+  }
+  const task = taskOf(envelope.result);
+  if (!task) {
+    markOutcomeUnknown(delivery);
+    return { status: 'outcome_unknown' };
+  }
+  return report(delivery, task);
+}
+
+async function readStoredTask(delivery: Delivery, taskId: string): Promise<DeliverResult> {
+  let envelope: RpcEnvelope;
+  try {
+    envelope = await rpcCall(delivery, delivery.methods.get, { id: taskId });
+  } catch (error) {
+    if (error instanceof A2aRefusal) return { status: error.code, taskId };
+    return { status: 'outcome_unknown', taskId };
+  }
+  const task = taskOf(envelope.result);
+  if (!task) return { status: 'outcome_unknown', taskId };
+  return report(delivery, task);
+}
+
+/** Store the remote task id and the local status, then return the status. The record stays open for later reads. */
+function report(delivery: Delivery, task: RemoteTask): DeliverResult {
+  const status = statusOf(task);
+  transitionEffect({
+    stateDir: delivery.stateDir,
+    scope: delivery.scope,
+    key: delivery.key,
+    bindingSha256: delivery.bindingSha256,
+    to: 'dispatched',
+    receipt: { decision: 'accepted', receipt_id: task.id, projection: { a2a_state: status }, source: 'provider' },
+  });
+  return { status, taskId: task.id };
+}
+
+function statusOf(task: RemoteTask): DeliverStatus {
+  if (COMPLETED_STATES.has(task.state)) return task.artifactCount > 0 ? 'result_ready' : 'unclosed';
+  return REMOTE_STATUS.get(task.state) ?? 'outcome_unknown';
+}
+
+function markDispatched(delivery: Delivery): void {
+  transitionEffect({
+    stateDir: delivery.stateDir,
+    scope: delivery.scope,
+    key: delivery.key,
+    bindingSha256: delivery.bindingSha256,
+    to: 'dispatched',
+  });
+}
+
+function markOutcomeUnknown(delivery: Delivery): void {
+  transitionEffect({
+    stateDir: delivery.stateDir,
+    scope: delivery.scope,
+    key: delivery.key,
+    bindingSha256: delivery.bindingSha256,
+    to: 'outcome_unknown',
+  });
+}
+
+/** One JSON-RPC call through the authenticated send. Throws on transport errors and non-2xx answers. */
+async function rpcCall(delivery: Delivery, method: string, params: Record<string, unknown>): Promise<RpcEnvelope> {
+  const response = await fetchWithAuthRetry(
+    delivery.agent,
+    delivery.endpoint,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    },
+    delivery.env,
+  );
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`remote agent "${delivery.agent.name}" returned HTTP ${response.status}`);
+  }
+  return (await response.json()) as RpcEnvelope;
+}
+
+/** Message parameters for the protocol version the card names (chosen by the send method). */
+function messageParams(
+  methods: RpcMethods,
+  text: string,
+  messageId: string,
+  contextId: string | undefined,
+): Record<string, unknown> {
+  const legacy = methods.send === 'message/send';
+  const message: Record<string, unknown> = {
+    messageId,
+    role: legacy ? 'user' : 'ROLE_USER',
+    parts: [legacy ? { kind: 'text', text } : { text }],
+  };
+  if (legacy) message.kind = 'message';
+  if (contextId !== undefined) message.contextId = contextId;
+  return { message };
+}
+
+function declaresMessageIdIdempotency(card: Record<string, unknown>): boolean {
+  return isRecord(card.capabilities) && card.capabilities.idempotentMessageId === true;
+}
+
+function taskOf(result: unknown): RemoteTask | undefined {
+  if (!isRecord(result) || typeof result.id !== 'string') return undefined;
+  if (!isRecord(result.status) || typeof result.status.state !== 'string') return undefined;
+  const artifactCount = Array.isArray(result.artifacts) ? result.artifacts.length : 0;
+  return { id: result.id, state: result.status.state, artifactCount };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}

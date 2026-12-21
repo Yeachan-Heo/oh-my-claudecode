@@ -100,7 +100,7 @@ const BUDGET_BYTES: Record<string, number> = {
   effect: 1300,
   review: 3000,
   secrets: 1100,
-  a2a: 1000,
+  a2a: 1700,
 };
 
 let savedHome: string | undefined;

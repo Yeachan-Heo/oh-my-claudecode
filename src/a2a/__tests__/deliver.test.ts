@@ -1,0 +1,284 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
+import { existsSync, mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { cancelDelivery, deliverOnce, deliveryStatus } from '../deliver.js';
+import type { A2aAgentEntry } from '../registry.js';
+
+interface FakeTask {
+  id: string;
+  state: string;
+  artifacts: unknown[];
+}
+
+/** A fake A2A service: records JSON-RPC calls, keeps one task per messageId, answers after `delayMs`. */
+interface Fake {
+  server: Server;
+  baseUrl: string;
+  sends: number;
+  gets: number;
+  tasks: Map<string, FakeTask>;
+  delayMs: number;
+  nextState: string;
+  artifacts: unknown[];
+  cancels: number;
+  cancelIgnored: boolean;
+  redirectTo?: string;
+}
+
+let root: string;
+let stateDir: string;
+const fakes: Fake[] = [];
+
+function startFake(): Promise<Fake> {
+  const fake: Fake = {
+    server: createServer(),
+    baseUrl: '',
+    sends: 0,
+    gets: 0,
+    tasks: new Map(),
+    delayMs: 0,
+    nextState: 'submitted',
+    artifacts: [],
+    cancels: 0,
+    cancelIgnored: false,
+  };
+  fake.server.on('request', (req: IncomingMessage, res: ServerResponse) => {
+    if (fake.redirectTo) {
+      res.writeHead(302, { location: fake.redirectTo });
+      res.end();
+      return;
+    }
+    let body = '';
+    req.on('data', (chunk: Buffer) => {
+      body += chunk.toString('utf8');
+    });
+    req.on('end', () => {
+      const rpc = JSON.parse(body) as { id: string; method: string; params: { id?: string; message?: { messageId: string } } };
+      let result: unknown;
+      if (rpc.method === 'message/send') {
+        fake.sends++;
+        const messageId = rpc.params.message?.messageId ?? '';
+        let task = fake.tasks.get(messageId);
+        if (!task) {
+          task = { id: `task-${fake.tasks.size + 1}`, state: fake.nextState, artifacts: fake.artifacts };
+          fake.tasks.set(messageId, task);
+        }
+        result = { kind: 'task', id: task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts };
+      } else if (rpc.method === 'tasks/get') {
+        fake.gets++;
+        const task = [...fake.tasks.values()].find((item) => item.id === rpc.params.id);
+        result = task ? { kind: 'task', id: task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts } : undefined;
+      } else if (rpc.method === 'tasks/cancel') {
+        fake.cancels++;
+        const task = [...fake.tasks.values()].find((item) => item.id === rpc.params.id);
+        if (task && !fake.cancelIgnored) task.state = 'canceled';
+        result = task ? { kind: 'task', id: task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts } : undefined;
+      }
+      setTimeout(() => {
+        if (res.destroyed) return;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }));
+      }, fake.delayMs);
+    });
+  });
+  return new Promise((resolve) => {
+    fake.server.listen(0, '127.0.0.1', () => {
+      const address = fake.server.address();
+      if (!address || typeof address === 'string') throw new Error('no port');
+      fake.baseUrl = `http://127.0.0.1:${address.port}`;
+      fakes.push(fake);
+      resolve(fake);
+    });
+  });
+}
+
+function agent(url: string, overrides: Partial<A2aAgentEntry> = {}): A2aAgentEntry {
+  return {
+    name: 'peer',
+    source: 'user',
+    file: join(root, 'a2a-agents.json'),
+    agentCardJson: { name: 'Peer', protocolVersion: '0.3.0', url },
+    capabilities: [],
+    enabled: true,
+    timeoutSeconds: 0.2,
+    ...overrides,
+  };
+}
+
+function deliver(entry: A2aAgentEntry, message: string, key: string, env: NodeJS.ProcessEnv = {}) {
+  return deliverOnce({ agent: entry, message, idempotencyKey: key, stateDir, env });
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'a2a-deliver-'));
+  stateDir = join(root, 'state');
+});
+
+afterEach(async () => {
+  await Promise.all(fakes.splice(0).map((fake) => new Promise<void>((resolve) => fake.server.close(() => resolve()))));
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('deliverOnce: delivery and idempotency key', () => {
+  it('reports outcome_unknown on timeout and does not resend the same key without a declared idempotency', async () => {
+    const fake = await startFake();
+    fake.delayMs = 600;
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect((await deliver(entry, 'hello', 'k1')).status).toBe('outcome_unknown');
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'outcome_unknown' });
+    expect(fake.sends).toBe(1);
+  });
+
+  it('resends the same messageId when the card declares idempotency, and gets the same task back', async () => {
+    const fake = await startFake();
+    fake.nextState = 'completed';
+    fake.artifacts = [{ artifactId: 'a1', parts: [{ kind: 'text', text: 'done' }] }];
+    fake.delayMs = 600;
+    const entry = agent(`${fake.baseUrl}/rpc`, {
+      agentCardJson: { name: 'Peer', protocolVersion: '0.3.0', url: `${fake.baseUrl}/rpc`, capabilities: { idempotentMessageId: true } },
+    });
+    expect((await deliver(entry, 'hello', 'k1')).status).toBe('outcome_unknown');
+    fake.delayMs = 0;
+    const retry = await deliver(entry, 'hello', 'k1');
+    expect(retry).toEqual({ status: 'result_ready', taskId: 'task-1' });
+    expect(fake.sends).toBe(2);
+    expect(fake.tasks.size).toBe(1);
+  });
+
+  it('refuses the same key with another message without sending', async () => {
+    const fake = await startFake();
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect((await deliver(entry, 'hello', 'k1')).status).toBe('accepted');
+    expect(await deliver(entry, 'other', 'k1')).toEqual({ status: 'idempotency_conflict' });
+    expect(fake.sends).toBe(1);
+  });
+
+  it('reads the stored task with tasks/get on a replay instead of sending again', async () => {
+    const fake = await startFake();
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    const task = fake.tasks.get([...fake.tasks.keys()][0]);
+    if (!task) throw new Error('no task');
+    task.state = 'completed';
+    task.artifacts = [{ artifactId: 'a1', parts: [{ kind: 'text', text: 'done' }] }];
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'result_ready', taskId: 'task-1' });
+    expect(fake.sends).toBe(1);
+    expect(fake.gets).toBe(1);
+  });
+
+  it('writes the journal record before the request is sent', async () => {
+    const fake = await startFake();
+    fake.delayMs = 600;
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    await deliver(entry, 'hello', 'k1');
+    expect(existsSync(join(stateDir, 'effects', 'a2a.peer'))).toBe(true);
+  });
+});
+
+describe('deliverOnce: address guard', () => {
+  it('refuses a plain http endpoint outside the loopback before any record or request', async () => {
+    const entry = agent('http://example.com/rpc');
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'a2a_url_not_https' });
+    expect(existsSync(join(stateDir, 'effects'))).toBe(false);
+  });
+
+  it('refuses a redirect to another origin when the request carries a credential', async () => {
+    const first = await startFake();
+    const second = await startFake();
+    first.redirectTo = `${second.baseUrl}/rpc`;
+    const entry = agent(`${first.baseUrl}/rpc`, {
+      auth: { type: 'http', scheme: 'Bearer', token: 'tok' },
+    });
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'cross_origin_redirect' });
+    expect(second.sends + second.gets).toBe(0);
+  });
+});
+
+describe('deliverOnce: remote states', () => {
+  it('reports unclosed when the remote task completed without an artifact', async () => {
+    const fake = await startFake();
+    fake.nextState = 'completed';
+    fake.artifacts = [];
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'unclosed', taskId: 'task-1' });
+  });
+});
+
+function status(entry: A2aAgentEntry, key: string) {
+  return deliveryStatus({ agent: entry, idempotencyKey: key, stateDir, env: {} });
+}
+
+function cancel(entry: A2aAgentEntry, key: string) {
+  return cancelDelivery({ agent: entry, idempotencyKey: key, stateDir, env: {} });
+}
+
+describe('deliveryStatus: read of the journal and the stored task', () => {
+  it('reports not_found for a key that was never sent, and writes nothing', async () => {
+    const fake = await startFake();
+    expect(await status(agent(`${fake.baseUrl}/rpc`), 'k9')).toEqual({ status: 'not_found' });
+    expect(fake.sends + fake.gets).toBe(0);
+    expect(existsSync(join(stateDir, 'effects'))).toBe(false);
+  });
+
+  it('reads the remote task with tasks/get and never sends the message again', async () => {
+    const fake = await startFake();
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    const task = fake.tasks.get([...fake.tasks.keys()][0]);
+    if (!task) throw new Error('no task');
+    task.state = 'completed';
+    task.artifacts = [{ artifactId: 'a1', parts: [{ kind: 'text', text: 'done' }] }];
+    expect(await status(entry, 'k1')).toEqual({ status: 'result_ready', taskId: 'task-1' });
+    expect(fake.sends).toBe(1);
+    expect(fake.gets).toBe(1);
+  });
+
+  it('reports outcome_unknown without a task id, and does not resend even when the card declares idempotency', async () => {
+    const fake = await startFake();
+    fake.delayMs = 600;
+    const entry = agent(`${fake.baseUrl}/rpc`, {
+      agentCardJson: { name: 'Peer', protocolVersion: '0.3.0', url: `${fake.baseUrl}/rpc`, capabilities: { idempotentMessageId: true } },
+    });
+    expect((await deliver(entry, 'hello', 'k1')).status).toBe('outcome_unknown');
+    expect(await status(entry, 'k1')).toEqual({ status: 'outcome_unknown' });
+    expect(fake.sends).toBe(1);
+  });
+});
+
+describe('cancelDelivery: cancel is confirmed only by a read of the canceled state', () => {
+  it('sends tasks/cancel for the stored task and reports canceled after the read', async () => {
+    const fake = await startFake();
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await cancel(entry, 'k1')).toEqual({ status: 'canceled', taskId: 'task-1' });
+    expect(fake.cancels).toBe(1);
+    expect(fake.sends).toBe(1);
+    expect(await status(entry, 'k1')).toEqual({ status: 'canceled', taskId: 'task-1' });
+  });
+
+  it('reports the remote state when the read after cancel does not show canceled', async () => {
+    const fake = await startFake();
+    fake.cancelIgnored = true;
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await cancel(entry, 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(fake.cancels).toBe(1);
+  });
+
+  it('sends nothing and reports outcome_unknown when no task id is stored', async () => {
+    const fake = await startFake();
+    fake.delayMs = 600;
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect((await deliver(entry, 'hello', 'k1')).status).toBe('outcome_unknown');
+    expect(await cancel(entry, 'k1')).toEqual({ status: 'outcome_unknown' });
+    expect(fake.cancels).toBe(0);
+  });
+
+  it('reports not_found for a key that was never sent', async () => {
+    const fake = await startFake();
+    expect(await cancel(agent(`${fake.baseUrl}/rpc`), 'k9')).toEqual({ status: 'not_found' });
+    expect(fake.cancels).toBe(0);
+  });
+});
