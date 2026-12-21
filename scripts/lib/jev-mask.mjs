@@ -28,7 +28,9 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
   return maskRules(maskPrivateKeys(maskSplitValues(text)), [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
     // URL credentials, headers, flags and the word rules that need a marker:
-    [/(\/\/[^/\s:@]*:)(?:[^\s@]|@(?=[^\s@]{0,1024}@)){1,1024}(?=@)/g],
+    // The password is read to the @ that ends it (an @ inside it counts when another @ follows). No length limit, and a
+    // "//" ends a run, so a line of URL starts is read in linear time.
+    [/(\/\/[^/\s:@]*:)(?:[^\s@/]|\/(?!\/)|@(?=[^\s@]*@))+(?=@)/g],
     [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
     [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi],
     [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi],
@@ -396,7 +398,7 @@ export { maskSplitValues };
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
 // across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
 const HIGH_CONFIDENCE_RULES = [
-  [/(\/\/[^/\s:@]*:)(?:[^\s@]|@(?=[^\s@]{0,1024}@)){1,1024}(?=@)/g],
+  [/(\/\/[^/\s:@]*:)(?:[^\s@/]|\/(?!\/)|@(?=[^\s@]*@))+(?=@)/g],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
   [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],
   [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],

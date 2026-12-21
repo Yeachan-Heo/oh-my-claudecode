@@ -87,13 +87,15 @@ function callKey(call) {
 
 function normalizePath(text) {
   // Dot segments, empty segments and repeated separators collapse, so "/p/./a.md"
-  // and "/p/a.md" name the same saved file. Both "/" and "\" separate segments.
-  // A Windows drive root ("C:\" or "C:/") is kept as the root. Relative paths stay relative.
+  // and "/p/a.md" name the same saved file. A Windows drive path ("C:\..." or "C:/...") takes
+  // "\" and "/" as separators and keeps its drive root ("C:/"). In any other name only "/" separates
+  // segments, so a backslash there is part of the name. Relative paths stay relative.
   const drive = /^[A-Za-z]:[\\/]/.test(text) ? text.slice(0, 2) : "";
+  const separator = drive ? /[\\/]/ : /\//;
   const rest = text.slice(drive.length);
-  const absolute = /^[\\/]/.test(rest);
+  const absolute = rest.length > 0 && separator.test(rest[0]);
   const out = [];
-  for (const seg of rest.split(/[\\/]/)) {
+  for (const seg of rest.split(separator)) {
     if (seg === "" || seg === ".") continue;
     if (seg === ".." && out.length > 0 && out[out.length - 1] !== "..") out.pop();
     else if (seg === ".." && absolute) continue;
@@ -132,17 +134,22 @@ function carriesDenialMarker(text) {
   }
   return false;
 }
+function testWord() {
+  // The word "tests" in a summary. With OMC_JEV_PROGRESS_SINGULAR_TESTS=1 the singular "test" counts too.
+  return process.env.OMC_JEV_PROGRESS_SINGULAR_TESTS === "1" ? "tests?" : "tests";
+}
 function isTestSummary(text) {
   // A summary is a number followed by "passed"/"passing" or "failed"/
-  // "failing", optionally with the word "test" or "tests" in between, case-insensitive.
-  return /\b\d+\s+(?:tests?\s+)?(?:passed|passing|failed|failing)\b/i.test(String(text ?? ""));
+  // "failing", optionally with the word "tests" in between, case-insensitive.
+  return new RegExp(String.raw`\b\d+\s+(?:${testWord()}\s+)?(?:passed|passing|failed|failing)\b`, "i").test(String(text ?? ""));
 }
 function testCounts(text) {
   // The first matching summary in the text yields the passing and failing
   // counts; both null when no summary is found.
   const s = String(text ?? "");
-  const pass = s.match(/\b(\d+)\s+(?:tests?\s+)?(?:passed|passing)\b/i);
-  const fail = s.match(/\b(\d+)\s+(?:tests?\s+)?(?:failed|failing)\b/i);
+  const word = testWord();
+  const pass = s.match(new RegExp(String.raw`\b(\d+)\s+(?:${word}\s+)?(?:passed|passing)\b`, "i"));
+  const fail = s.match(new RegExp(String.raw`\b(\d+)\s+(?:${word}\s+)?(?:failed|failing)\b`, "i"));
   return {
     passing: pass ? Number(pass[1]) : null,
     failing: fail ? Number(fail[1]) : null,

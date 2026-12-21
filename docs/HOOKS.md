@@ -150,6 +150,8 @@ The exact canonical shipped script runs in the trusted Worker path; untrusted pa
 With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
 With `OMC_ROOT_SEARCH_GUARD=1` it refuses `Grep`, `Glob` and `Bash` searches that read the filesystem root, the home directory or a directory above it (`scripts/lib/root-search.mjs`; the rule for broad directories is in `scripts/lib/broad-directory.mjs`). A refused Bash command can run once with the prefix `OMC_ALLOW_ROOT_SEARCH=1`. Limits: a search that `find -exec`, `xargs` or `env -S` runs, a script run by file name, and a search after a `cd` to a directory the guard cannot name are not read.
 
+With `OMC_CLI_REDIRECTION_GUARD=1` the `omc` CLI bypass of the goal guard (`omc cancel`, `omc state ...`, `omc ultragoal status|checkpoint`, see `scripts/lib/omc-cli-match.mjs`) refuses a command with a `<` or `>` outside quotes, such as `omc cancel 2>/dev/null`. Without the switch such a command passes, as before. Text inside quotes is argument text and passes either way.
+
 The agent-spawn preflight context gate (`evaluateAgentHeavyPreflight` in `scripts/lib/pre-tool-enforcer-preflight.mjs`) was removed. `Agent` calls were never blocked by it, and a `Task` call is no longer blocked from the transcript context percentage. `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` is retired and has no effect; a SessionStart with it set prints a notice. To guard context near the end of a session, set `OMC_CONTEXT_GUARD_THRESHOLD` for `context-guard-stop.mjs` (see [Stop](#stop)).
 
 ### Denial counter
@@ -415,6 +417,14 @@ The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry f
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+#### Test summaries in progress detection (`scripts/lib/jev-progress.mjs`)
+
+The Stop guard of an ultragoal counts a test run as progress when its output has a summary such as `5 tests passed` or `1 failing`. The singular form `1 test passed` counts only with the switch below.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_JEV_PROGRESS_SINGULAR_TESTS` | (unset) | `1` reads the singular `test` in a summary (`1 test passed`) like `tests`. Any other value leaves it off. |
 
 ### SessionEnd
 
