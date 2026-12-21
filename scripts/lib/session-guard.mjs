@@ -141,21 +141,29 @@ function decodedValue(token, source) {
 // the source (an expansion stays as written, so an argument such as the SQL text of psql keeps it), value is the word with its $'...'
 // escapes decoded (null when they do not decode, see decodedValue), opaque marks a word whose value is not known (see isOpaque) and
 // dynamic marks expansions whose value can supply options, a subcommand, or SQL text at run time (see isDynamic).
-function collectSegments(tokens, source, segments) {
+function collectSegments(tokens, source, segments, stdinTexts) {
   let current = [];
   let redirectionTarget = false;
+  let hereString = false;
   const flush = () => {
     if (current.length > 0) segments.push(current);
     current = [];
     redirectionTarget = false;
+    hereString = false;
   };
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token.type === 'word') {
       if (redirectionTarget) {
         // The word after a redirection is its target, not an argument or the command; a here-document carries
-        // its delimiter in token.target instead and leaves the following words to the command.
+        // its delimiter in token.target instead and leaves the following words to the command. A here-string's
+        // payload is the command's standard input (SQL text for a client, or a script for a shell reader).
         redirectionTarget = false;
+        if (hereString) {
+          hereString = false;
+          const value = decodedValue(token, source);
+          stdinTexts.push(value === null || isDynamic(token) ? UNDECODED : value);
+        }
         continue;
       }
       const next = tokens[index + 1];
@@ -163,7 +171,15 @@ function collectSegments(tokens, source, segments) {
       if (descriptor) continue;
       current.push({ text: wordValue(token, source), value: decodedValue(token, source), opaque: isOpaque(token), dynamic: isDynamic(token) });
     } else if (token.type === 'redir') {
-      if (!token.target) redirectionTarget = true;
+      if (token.value === '<<<') {
+        redirectionTarget = true;
+        hereString = true;
+      } else if (!token.target) {
+        redirectionTarget = true;
+        hereString = false;
+      } else {
+        hereString = false;
+      }
     } else if (token.type === 'op') {
       flush();
     }
@@ -236,6 +252,10 @@ function unwrap(words) {
     const word = words[index].text;
     if (LEADING_RESERVED.has(word) || ASSIGNMENT.test(word)) {
       index += 1;
+      continue;
+    }
+    if (word === 'function') {
+      index += 2;
       continue;
     }
     const name = word.split('/').pop();
@@ -330,7 +350,7 @@ function gitLabel(words) {
 // comment or a literal is not read as statement syntax. Handles -- line comments, # line comments for MySQL/MariaDB, /* */ block
 // comments, '...' strings (a doubled '' is a quote, and client escape-string/backslash rules when given), and "..." / `...` / [...]
 // quoted identifiers.
-function sqlCode(text, { nestedComments, hashComments, singleBackslash, doubleBackslash, eStringBackslash }) {
+function sqlCode(text, { nestedComments, hashComments, bracketIdentifiers, singleBackslash, doubleBackslash, eStringBackslash }) {
   let code = '';
   let index = 0;
   while (index < text.length) {
@@ -358,7 +378,7 @@ function sqlCode(text, { nestedComments, hashComments, singleBackslash, doubleBa
       }
       continue;
     }
-    if (char === '[') {
+    if (bracketIdentifiers && char === '[') {
       code += '[]';
       index += 1;
       while (index < text.length && text[index] !== ']') index += 1;
@@ -447,16 +467,16 @@ function deleteWithoutWhere(statement) {
 
 function sqlVariants(text, dialect) {
   if (dialect === 'psql') {
-    const standard = sqlCode(text, { nestedComments: true, hashComments: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: true });
-    const escape = sqlCode(text, { nestedComments: true, hashComments: false, singleBackslash: true, doubleBackslash: false, eStringBackslash: true });
+    const standard = sqlCode(text, { nestedComments: true, hashComments: false, bracketIdentifiers: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: true });
+    const escape = sqlCode(text, { nestedComments: true, hashComments: false, bracketIdentifiers: false, singleBackslash: true, doubleBackslash: false, eStringBackslash: true });
     return standard === escape ? [standard] : [standard, escape];
   }
   if (dialect === 'mysql' || dialect === 'mariadb') {
-    const escape = sqlCode(text, { nestedComments: false, hashComments: true, singleBackslash: true, doubleBackslash: true, eStringBackslash: false });
-    const noEscape = sqlCode(text, { nestedComments: false, hashComments: true, singleBackslash: false, doubleBackslash: false, eStringBackslash: false });
+    const escape = sqlCode(text, { nestedComments: false, hashComments: true, bracketIdentifiers: false, singleBackslash: true, doubleBackslash: true, eStringBackslash: false });
+    const noEscape = sqlCode(text, { nestedComments: false, hashComments: true, bracketIdentifiers: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false });
     return escape === noEscape ? [escape] : [escape, noEscape];
   }
-  return [sqlCode(text, { nestedComments: false, hashComments: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false })];
+  return [sqlCode(text, { nestedComments: false, hashComments: false, bracketIdentifiers: dialect === 'sqlite3', singleBackslash: false, doubleBackslash: false, eStringBackslash: false })];
 }
 
 // True when one SQL text (an argument, or a here-document body) holds a DROP, a TRUNCATE, or a DELETE FROM whose own query block has no
@@ -569,8 +589,8 @@ function normalizeHeredoc(doc) {
 function classifyText(command, inheritedHeredocs) {
   const parsed = tokenizeBash(command);
   if (parsed.errors.length > 0) return UNREADABLE_LABEL;
-  const segments = collectSegments(parsed.tokens, command, []);
   const heredocs = [...inheritedHeredocs];
+  const segments = collectSegments(parsed.tokens, command, [], heredocs);
   const addHeredoc = (doc) => {
     heredocs.push(normalizeHeredoc(doc));
     // A quoted here-document is inert; an unquoted one runs its substitutions while it is expanded.
@@ -581,7 +601,7 @@ function classifyText(command, inheritedHeredocs) {
     if (part.heredocs) for (const doc of part.heredocs) addHeredoc(doc);
     if (!part.tokens) return;
     const text = part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : command;
-    collectSegments(part.tokens, text, segments);
+    collectSegments(part.tokens, text, segments, heredocs);
   };
   walkBashParts(parsed.tokens, collectPart);
   for (const doc of parsed.heredocs) addHeredoc(doc);
