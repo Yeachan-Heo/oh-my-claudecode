@@ -18,7 +18,7 @@ hardenWindowsExeSearch();
 
 // `path:line` or `path:from-to`. Extensionless paths are accepted when they look like repository paths
 // (contain `/`) or resolve to an existing root-level file; prose such as `e.g.:3` is filtered out.
-const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_.@+][\w./()\[\]@+-]*):(\d+)(?:-(\d+))?/g;
+const CITATION = /(?<![\w./$-])(\/?[A-Za-z0-9_.@+$][\w./()\[\]@+$-]*):(\d+)(?:-(\d+))?/g;
 const MERMAID_OPEN = /^\s*```mermaid\s*$/;
 const FENCE = /^\s*```/;
 const HEADING = /^ {0,3}#{1,3}\s/;
@@ -207,16 +207,18 @@ function stripEdgeLabels(text) {
   }
   const masked = maskInlineContexts(out);
   const spans = [];
-  for (const { pattern, replacement } of [
-    { pattern: /(?<!-)--\s+[\s\S]+?\s+-->/g, replacement: ' --> ' },
-    { pattern: /(?<!-)--\s+[\s\S]+?\s+---(?![->])/g, replacement: ' --- ' },
-    { pattern: /(?<!=)==\s+[\s\S]+?\s+==>/g, replacement: ' ==> ' },
-    { pattern: /(?<!=)==\s+[\s\S]+?\s+===(?![=>])/g, replacement: ' === ' },
-    { pattern: /(?<![-.])-[.]\s+[\s\S]+?\s+[.]->/g, replacement: ' -.-> ' },
-    { pattern: /(?<![-.])-[.]\s+[\s\S]+?\s+[.]-(?!>)/g, replacement: ' -.- ' },
-  ]) {
+  const patterns = [
+    /(?<!-)--\s+[\s\S]+?\s+(--+>|---+(?![->]))/g,
+    /(?<!=)==\s+[\s\S]+?\s+(={2,}>|={3,}(?![=>]))/g,
+    /(?<![-.])-[.]\s+[\s\S]+?\s+([.]->|[.]-(?!>))/g,
+  ];
+  for (const pattern of patterns) {
     for (const match of masked.matchAll(pattern)) {
-      spans.push({ start: match.index, end: match.index + match[0].length, replacement });
+      spans.push({
+        start: match.index,
+        end: match.index + match[0].length,
+        replacement: ` ${match[1]} `,
+      });
     }
   }
   spans.sort((left, right) => right.start - left.start);

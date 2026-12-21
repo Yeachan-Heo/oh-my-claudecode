@@ -286,7 +286,7 @@ function markdownLinkTargets(text) {
     }
     if (target !== '') targets.push(target);
   }
-  for (const match of text.matchAll(/^ {0,3}\[[^\]]+\]:[ \t]*(?:<([^>]+)>|(\S+))(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm)) {
+  for (const match of text.matchAll(/^ {0,3}\[[^\]]+\]:[ \t]*(?:\r?\n[ \t]*)?(?:<([^>]+)>|(\S+))(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm)) {
     targets.push(match[1] ?? match[2]);
   }
   return targets;

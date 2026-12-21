@@ -658,6 +658,29 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(out.done).toBe(false);
   });
 
+  it.skipIf(!POSIX)('a custom probe terminated by a signal is a failure and continues with later probes', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    const marker = join(work, 'after-signal-probe.txt');
+    writeState({
+      started_at: hoursAgo(25),
+      last_delay_seconds: 7200,
+      probes: [
+        [process.execPath, '-e', "process.kill(process.pid, 'SIGTERM')"],
+        [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`],
+      ],
+    });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status).toBe(1);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'fail', evidence: 'signal:SIGTERM' });
+    expect(surfaceOf(out, 'probe-2')).toMatchObject({ status: 'ok', evidence: 'exit:0' });
+    expect(existsSync(marker)).toBe(true);
+    expect(out.next_delay_seconds).toBe(45);
+    expect(out.done).toBe(false);
+    expect(existsSync(`${statePathOf(TAG)}.lock`)).toBe(false);
+  });
+
   it.skipIf(!POSIX)('recovers an aged ownerless watch lock, persists triage, and cleans up', () => {
     writeState({});
     const lockDir = `${statePathOf(TAG)}.lock`;

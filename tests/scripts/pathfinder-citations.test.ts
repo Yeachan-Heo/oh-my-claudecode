@@ -249,6 +249,30 @@ describe('pathfinder check-citations.mjs', () => {
     },
   );
 
+  it.each([
+    ['-- calls --->', '-->'],
+    ['== calls ===>', '==>'],
+    ['-- calls ---', '-->'],
+    ['== calls ===', '==>'],
+  ])('does not let inline-label stripping cross a lengthened arrow %s', (firstEdge, secondEdge) => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '  C["Done<br/>src/a.ts:3"]',
+        `  A ${firstEdge} B ${secondEdge} C`,
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+  });
+
   it('accepts Mermaid YAML frontmatter before the flowchart', () => {
     writeArtifacts({
       flowchart: [
@@ -438,7 +462,7 @@ describe('pathfinder check-citations.mjs', () => {
     );
   });
 
-  it.each(['src/app/[slug]/page.tsx', 'src/app/@modal/page.tsx', 'src/routes/+page.svelte', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts'])(
+  it.each(['src/app/[slug]/page.tsx', 'src/app/@modal/page.tsx', 'src/routes/+page.svelte', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts', 'src/routes/$postId.tsx', '$postId.tsx'])(
     'accepts a citation containing route or leading-dot path segments: %s',
     (routePath) => {
       const fullPath = join(repo, routePath);
