@@ -27,18 +27,28 @@ function maskValues(values: Record<string, string>): Record<string, string> {
 // An option whose name says it carries a secret: its value is masked in a preview.
 const SECRET_OPTION = /(token|secret|password|passwd|api[-_]?key|access[-_]?key|auth|credential|bearer)/i;
 
-// The value of a secret option, both as `--flag value` and as `--flag=value`, is masked. Other arguments are kept.
+// A header passed to a server (mcp-remote style) usually carries a credential: the value after --header or -H is masked.
+const HEADER_FLAG = /^(--header|-H)$/i;
+const HEADER_FLAG_WITH_VALUE = /^(--header|-H)=/i;
+
+// The value of a secret option, both as `--flag value` and as `--flag=value`, is masked. A `KEY=value` argument is masked
+// when its key names a secret, and a url argument loses its userinfo and query. Other arguments are kept.
 function maskArgs(args: string[]): string[] {
   const masked: string[] = [];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
+    if (/^https?:\/\//i.test(arg)) {
+      masked.push(maskUrl(arg));
+      continue;
+    }
     const equals = arg.indexOf('=');
-    if (arg.startsWith('-') && equals > 0 && SECRET_OPTION.test(arg.slice(0, equals))) {
+    if (HEADER_FLAG_WITH_VALUE.test(arg) || (equals > 0 && SECRET_OPTION.test(arg.slice(0, equals)))) {
       masked.push(`${arg.slice(0, equals)}=${MASKED_VALUE}`);
       continue;
     }
     masked.push(arg);
-    if (arg.startsWith('-') && SECRET_OPTION.test(arg) && index + 1 < args.length) {
+    const takesSecret = HEADER_FLAG.test(arg) || (arg.startsWith('-') && SECRET_OPTION.test(arg));
+    if (takesSecret && index + 1 < args.length) {
       masked.push(MASKED_VALUE);
       index++;
     }
@@ -104,11 +114,16 @@ export function buildMigrationPlan(options: MigrationPlanOptions): MigrationPlan
   const sideEffects: string[] = [];
   if (options.scope === 'project') {
     // Project servers are written to .mcp.json, which is usually committed: the values of env and headers go there as they are.
-    const plaintext = items
-      .filter(item => item.kind === 'mcp' && item.action === 'add' && item.entry !== undefined && carriesValues(item.entry))
-      .map(item => item.name);
-    if (plaintext.length > 0) {
-      sideEffects.push(`plaintext env or header values of ${plaintext.join(', ')} will be written to ${join(options.projectRoot, '.mcp.json')} (usually committed)`);
+    // An add is written by every apply; a conflict that carries an entry is written only with --overwrite.
+    const withValues = items.filter(item => item.kind === 'mcp' && item.entry !== undefined && carriesValues(item.entry));
+    const plaintextAdds = withValues.filter(item => item.action === 'add').map(item => item.name);
+    const plaintextOverwrites = withValues.filter(item => item.action === 'conflict').map(item => item.name);
+    const mcpFile = join(options.projectRoot, '.mcp.json');
+    if (plaintextAdds.length > 0) {
+      sideEffects.push(`plaintext env or header values of ${plaintextAdds.join(', ')} will be written to ${mcpFile} (usually committed)`);
+    }
+    if (plaintextOverwrites.length > 0) {
+      sideEffects.push(`with --overwrite, plaintext env or header values of ${plaintextOverwrites.join(', ')} will also be written to ${mcpFile} (usually committed)`);
     }
   }
   if (options.scope === 'user') {

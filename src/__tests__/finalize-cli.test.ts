@@ -126,3 +126,73 @@ describe('omc finalize run', () => {
     expect(lines.join('\n')).toContain('omc finalize init');
   });
 });
+
+describe('the finalize section of a repository is read at its top-level', () => {
+  it('finalize run runs the configured commands at the repository top-level when started in a subdirectory', async () => {
+    const dir = makeProject('run-subdir', {});
+    writeProjectFinalize(dir, [{ name: 'unit', run: 'test -f package.json', lane: 'unit' }]);
+    const sub = join(dir, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    const lines: string[] = [];
+    expect(await finalizeRun({ cwd: sub, out: (line) => lines.push(line) })).toBe(0);
+    expect(lines).toEqual(['unit: passed']);
+  });
+
+  it('finalize check in a subdirectory gives the verdict of the repository, not NOT_CONFIGURED', () => {
+    const dir = makeProject('check-subdir', {});
+    writeProjectFinalize(dir, [{ name: 'unit', run: 'true', lane: 'unit' }]);
+    const sub = join(dir, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    const lines: string[] = [];
+    expect(finalizeCheck({ cwd: sub, out: (line) => lines.push(line) })).toBe(1);
+    expect(lines[0]).toBe('verdict: BLOCKED');
+  });
+
+  it('finalize init --yes in a subdirectory proposes from the repository package.json and writes its section there', () => {
+    const dir = makeProject('init-subdir', { test: 'vitest' });
+    const sub = join(dir, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    expect(finalizeInit({ cwd: sub, yes: true, out: () => undefined })).toBe(0);
+    expect(existsSync(join(dir, '.claude', 'omc.jsonc'))).toBe(true);
+    expect(existsSync(join(sub, '.claude'))).toBe(false);
+  });
+});
+
+describe('an unreadable project config is reported, not read as no section', () => {
+  it('finalize check and finalize run say that the file cannot be read', async () => {
+    const dir = makeProject('config-broken', {});
+    mkdirSync(join(dir, '.claude'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'omc.jsonc'), '{ "finalize": ');
+    const checkLines: string[] = [];
+    expect(finalizeCheck({ cwd: dir, out: (line) => checkLines.push(line) })).toBe(1);
+    expect(checkLines.join('\n')).toContain('cannot be read');
+    const runLines: string[] = [];
+    expect(await finalizeRun({ cwd: dir, out: (line) => runLines.push(line) })).toBe(1);
+    expect(runLines.join('\n')).toContain('cannot be read');
+  });
+});
+
+describe('finalize run refuses a command entry it cannot run, and runs the command as written', () => {
+  it.each([
+    ['a name with a slash', { name: 'ci/unit', run: 'true' }, 'plain identifier'],
+    ['a name that climbs out of receipts/', { name: '../review', run: 'true' }, 'plain identifier'],
+    ['no run', { name: 'unit' }, 'non-empty run'],
+  ])('%s: exit 1 with a message that names the problem', async (label, command, message) => {
+    const dir = makeProject(`refuse-${label.replace(/\W+/g, '-')}`, {});
+    writeProjectFinalize(dir, [command as { name: string; run: string }]);
+    const lines: string[] = [];
+    expect(await finalizeRun({ cwd: dir, out: (line) => lines.push(line) })).toBe(1);
+    expect(lines.join('\n')).toContain(message);
+  });
+
+  it('a brace quantifier inside a string of the run is kept as written', async () => {
+    const dir = makeProject('run-exact', {});
+    writeFileSync(join(dir, 'expected.txt'), 'a{1,}\n');
+    execFileSync('git', ['add', 'expected.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-q', '-m', 'expected output'], { cwd: dir, env: { ...process.env, ...GIT_ENV } });
+    writeProjectFinalize(dir, [{ name: 'unit', run: "printf 'a{1,}\\n' | cmp -s - expected.txt", lane: 'unit' }]);
+    const lines: string[] = [];
+    expect(await finalizeRun({ cwd: dir, out: (line) => lines.push(line) })).toBe(0);
+    expect(lines).toEqual(['unit: passed']);
+  });
+});
