@@ -8,6 +8,7 @@ const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
+const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -109,6 +110,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     sharedDir: null,
     fallbackProfile: null,
   }),
+  moa: Object.freeze({ presets: Object.freeze({}) }),
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -344,6 +346,7 @@ const SCHEMA = {
     sharedDir: rule.nullableStr,
     fallbackProfile: rule.nullableStr,
   },
+  moa: (v, p) => normalizeMoa(v, p, fail),
 };
 
 function applyShape(shape, input, base, path, warnings) {
@@ -521,6 +524,13 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
   // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
   profile.contextWindowExplicit = input.contextWindow !== undefined;
+  for (const preset of Object.values(profile.moa.presets)) {
+    for (const slot of preset.reference_models) {
+      if (slot.profile && !names.includes(slot.profile)) {
+        throw new ProfileError('bad_field', `provider profile "${chosen}" moa reference names profile "${slot.profile}", which is not defined`);
+      }
+    }
+  }
   // The old single key source becomes a pool of 1 account; from here on the code reads only `accounts`.
   if (profile.apiKey !== undefined) {
     profile.accounts = [singleAccount(profile.apiKey)];

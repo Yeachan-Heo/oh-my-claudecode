@@ -19,7 +19,7 @@ const { isIP } = require('node:net');
 const dns = require('node:dns');
 const readline = require('node:readline');
 const { pathToFileURL } = require('node:url');
-const { loadProfile, profilesFilePath } = require('./lib/profile.cjs');
+const { expandHome, loadProfile, profilesFilePath } = require('./lib/profile.cjs');
 
 const PROTOCOLS = Object.freeze({
   anthropic_messages: null,
@@ -140,15 +140,30 @@ function refuseKeys(fields, origin) {
   }
 }
 
+// The eight 16-bit groups of an IPv6 address, with the "::" run expanded.
+function ipv6Words(address) {
+  const [head, tail = ''] = address.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const fill = Array(8 - left.length - right.length).fill('0');
+  return [...left, ...fill, ...right].map((group) => parseInt(group, 16));
+}
+
 function isPrivateAddress(address) {
   if (isIP(address) === 4) {
-    const [a, b] = address.split('.').map(Number);
+    const [a, b, c] = address.split('.').map(Number);
     return a === 0 || a === 10 || a === 127 || a >= 224
       || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+      || (a === 192 && b === 168) || (a === 192 && b === 0 && c === 0)
+      || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19));
   }
   const lower = address.toLowerCase();
   if (lower.startsWith('::ffff:')) return isIP(lower.slice(7)) !== 4 || isPrivateAddress(lower.slice(7));
+  const words = ipv6Words(lower);
+  const embedded = (high, low) => [high >> 8, high & 255, low >> 8, low & 255].join('.');
+  // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) carry an IPv4 address: private when that address is.
+  if (words[0] === 0x64 && words[1] === 0xff9b && words.slice(2, 6).every((word) => word === 0)) return isPrivateAddress(embedded(words[6], words[7]));
+  if (words[0] === 0x2002) return isPrivateAddress(embedded(words[1], words[2]));
   return lower === '::' || lower === '::1' || /^f[cd]/.test(lower) || /^fe[89ab]/.test(lower) || lower.startsWith('ff');
 }
 
@@ -187,7 +202,14 @@ async function fetchManifest(text, io) {
     throw new ImportError('the manifest could not be fetched');
   }
   if (!response.ok) throw new ImportError(`the manifest answered HTTP ${response.status}`);
-  return providerOf(await readCapped(response.body, MAX_MANIFEST_BYTES));
+  let body;
+  try {
+    body = await readCapped(response.body, MAX_MANIFEST_BYTES);
+  } catch (error) {
+    if (error instanceof ImportError) throw error;
+    throw new ImportError('the manifest could not be fetched');
+  }
+  return providerOf(body);
 }
 
 function readLocal(file) {
@@ -284,7 +306,11 @@ function keySourceOf(opts) {
     if (!ENV_NAME.test(opts.keyEnv)) throw new ImportError('--key-env needs a variable name');
     return { env: opts.keyEnv };
   }
-  if (opts.keyFile !== undefined) return { file: opts.keyFile };
+  if (opts.keyFile !== undefined) {
+    const file = resolve(expandHome(opts.keyFile));
+    if (!existsSync(file)) throw new ImportError('the key file does not exist');
+    return { file };
+  }
   throw new ImportError('give the key source: --key-env NAME or --key-file PATH');
 }
 

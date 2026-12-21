@@ -67,6 +67,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | `OMC_PROVIDER_IMPORT` | unset (off) | `provider-import` only: `1` turns the import command on. See "Importing a provider". |
 | `OMC_COPILOT_GATEWAY` | unset (off) | `provider-copilot.mjs` only: `1` turns the GitHub Copilot gateway on. See "GitHub Copilot account". |
 | `OMC_COPILOT_PYTHON` | `python3` | `provider-copilot.mjs` only: the interpreter that has `microsoft-copilot-sdk`. |
+| `OMC_MOA` | unset (off) | Provider proxy and `omc moa list`: `1` serves the `claude-moa-<preset>` models (see "Mixture of agents"). Read when the proxy starts. |
 | `OMC_PROVIDER` | unset | Set by the session settings: marker that holds the profile name. It enables the guard and the refusals inside a provider process. |
 | `OMC_PROVIDER_SETTINGS_FILE` | unset | Set by the session settings: the `--settings` copy of the session. |
 | `OMC_PROVIDER_STATE_DIR` | `stateDir` of the profile | All tools: state directory. Copied into the settings env block for the hooks. |
@@ -225,7 +226,7 @@ A task file that exists but is not valid JSON (an empty file included) or is val
 - Protocols: `anthropic_messages` (no `wireApi`), `openai_chat_completions` (`wireApi: chat-completions`), `openai_responses` (`wireApi: responses`). Gemini protocols are refused.
 - Models: `opus:ID,sonnet:ID,haiku:ID`, or one model for every tier, or several models with `--opus`, `--sonnet` and optionally `--haiku`.
 - `--target endpoints` writes an `openai-chat` profile to `endpoints.jsonc` (the endpoint registry); it takes only `openai_chat_completions` and `--key-slot`.
-- Addresses must be https and must resolve only to public addresses. The preview lists the fields it does not import (icon, source, account usage).
+- Addresses must be https. The import checks that the name resolves only to public addresses before it fetches; this is a best-effort pre-check, because the fetch resolves the name again and a DNS answer that changes between the two lookups is not caught. The preview lists the fields it does not import (icon, source, account usage).
 - Without a terminal and without `--yes` the command prints the preview and exits 3. On a terminal it asks first. Writing keeps the comments of the file and a `.bak` copy; a profile that does not load is rolled back.
 
 ## GitHub Copilot account
@@ -315,6 +316,8 @@ Copies of settings files are named `provider-*.json`, `worker-*.json`, `doctor-*
 ## Worker shim and team wrapper
 
 `provider-worker.cjs` is the `claude` of a worker pane. `provider-team.cjs` starts `omc team` with a directory first on `PATH` whose `claude` shim runs `provider-worker.cjs`, and with `OMC_TRUSTED_CLI_DIRS` naming that directory. Plain `omc team` is unchanged.
+
+Set `OMC_WORKER_BINARY_ATTEST=1` to record the identity of each worker CLI binary (real path, dev:ino, owner, mode, and every directory and symlink the launch path passes through, the filesystem root included) at preflight and, before a worker pane is allocated, to refuse a spawn when that identity changed, when the binary is writable by its group or others, or when a directory above it is world-writable, or group-writable while its group is not the user's private group (the group whose gid is the user's uid; root has none). A sticky directory is never refused. A symlink of the path must be owned by root or the user, because its owner can replace it even in a sticky directory, and a chain of more than 40 links is refused. The rule keys on the group's gid, so it refuses a group-writable directory on any system whose users have a primary group that is not named after their uid. On macOS the primary group is `staff`, so a directory above the binary that `staff` or `admin` can write is refused even when only the owner is a member. On Linux the same happens for a user whose primary group is shared, such as `users`. Root has no private group, so for root every group-writable directory above the binary is refused. Recovery relaunches of a dead worker are not checked by this change; with the switch on, a recovery relaunch keeps its previous behaviour until the recovery change lands. On Windows nothing is attested: every check returns `skipped_platform`, so the switch records and enforces no binary identity there. The default is off.
 
 Modes of `provider-worker.cjs`, chosen from the environment:
 
@@ -406,7 +409,24 @@ With `accountPool.enabled` on, a profile with a subscription account (`type: "oa
 
 Account notices (`scripts/accounts-notice.mjs`, hooks `Stop`, `UserPromptSubmit` and `StopFailure`). They run only when `OMC_ACCOUNTS_STATE_DIR` is set, and end with no output otherwise. `Stop` and `UserPromptSubmit` return a `systemMessage` with each account change of the session once (a cursor per session in `accounts/cursors/`), in ids only, for example `account changed from a to b, reason: limit, reset: <time>`. `UserPromptSubmit` restarts the gateway when it is down (`provider-proxy.mjs start --profile <OMC_ACCOUNTS_PROFILE>`; the port is fixed, so the session address stays valid) and says so. `StopFailure` appends one row to `accounts/failures.jsonl` under the pool lock and returns only a `terminalSequence` (OSC 777, OSC 9 and BEL) with a fixed text, because Claude Code drops any other output of that event. The status line shows the account of the session, its mode (`auto`, `pinned (soft)`, `pinned (hard)`), its bench, the last change and `account gateway down` when `proxy.pid` names no running process. In an account session the status line does not call the usage API, does not read or write the credential file, does not use the `rate_limits` of stdin and does not show the login account label.
 
-The Bash guard applies to an account session when `OMC_ACCOUNT_POOL` is set and `OMC_PROVIDER` is not. It applies only the credential rules: reading the key and profile files, the accounts directory (`OMC_ACCOUNTS_STATE_DIR`, also written as `~` or `$HOME`), and the environment of processes. A command that prints the environment is refused where it is run: `env` with no command after it, `printenv`, `export` or `declare` with `-p` or no name, `set` with no argument, `/proc/*/environ`, `ps` with an option that shows the environment (the BSD `e`, `ps auxe`, `ps eww`; `ps -ef` and `ps -eo ...` list the processes and are allowed), and an interpreter that reads the environment inline (`node -e 'console.log(process.env)'`, `python3 -c 'import os; os.environ'`). The token variables (`ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`) are refused where they are referenced as `$NAME`, `${NAME}` or `%NAME%`. Words that only appear in a message or an argument are not refused (`git commit -m "set up CI"`, `kubectl set image`, `export PATH=...`, `set -e`, `grep -r anthropic src`, `cat .env`). The executor rules (launching `claude`, stopping processes, `git push`, the task directory and the supervision files) do not apply to the session the user runs. `env -u NAME` (an option with an argument) with no command after it counts as printing the environment. The file tools (Read, Grep, Glob, Edit, Write) refuse a path that is a parent of a credential file, of the accounts directory or of the proxy directory, and a path under the accounts or proxy directory; a relative path is resolved against the directory of the session. A command longer than 16384 characters is refused in an account session too: the cap guards the executor text scan and has not been measured for the credential scan alone, so lifting or raising it is the owner's decision.
+The file tools (Read, Grep, Glob, Edit, Write) of an account session refuse a path that is a parent of a credential file or of the accounts and proxy directories (a search over `~/.claude` or over the accounts directory would return their contents); a path under the accounts or proxy directory is refused too, and so is a process environment (`/proc/<pid>/environ` and `/proc/<pid>/task/<tid>/environ`). A relative path is resolved against the directory of the session. The Bash guard applies to an account session when `OMC_ACCOUNT_POOL` is set and `OMC_PROVIDER` is not. It applies only the credential rules: reading the key and profile files, the accounts directory (`OMC_ACCOUNTS_STATE_DIR`, also written as `~` or `$HOME`), and the environment of processes. A command that prints the environment is refused where it is run: `env` with no command after it or with a command that prints (`env printenv`, `env -i printenv`, `/usr/bin/env printenv`), `printenv`, `export` or `declare` with `-p` or no name, `set` with no argument, `/proc/*/environ`; `env -u NAME` (an option with an argument) with no command after it counts as printing. The token variables (`ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`) are refused where they are referenced as `$NAME`, `${NAME}` or `%NAME%`. A command longer than 16384 characters is refused before the text is read (the cap also applies in an account session; it guards the executor text scan and has not been measured for the credential scan alone, so lifting or raising it is the owner's decision). The account backstop also refuses by words: a plain word that names a printer is refused even in a message or an argument (see the accepted false positives below).
+
+**Bash guard in an account session (best effort).** The guard is transcript hygiene, not a security boundary. It keeps the gateway client token and the key files out of ordinary command output. It is not a sandbox: the provider key never reaches the session (it stays in the proxy), and the client token is accepted only by the local proxy (loopback address, Host check), so a command it misses gives no more than the session already has.
+
+Refused, by the precise reader and by the account backstop (`accountBackstop`, which reads the words of the whole command): `env`, `printenv`, `export`, `declare`, `typeset`, `set`, `compgen`, `eval`, `environ` and the token names as words, in quotes, substitutions, here-documents, `env -S` strings and the command strings of `sh -c`, `bash -c`, `watch` and `flock -c`; a glob, a brace or an expansion that can spell one of those words or a process environ file; a command word built by a glob, a brace or an expansion; `ps` with an option word that holds `e`.
+
+Accepted false positives (refused on purpose, because the guard matches words): `cat .env`, `cat src/env.ts`, `git commit -m "set up CI"`, `git commit -m "Env: add staging"`, `kubectl set image`, `export PATH=$PATH:./bin`, `set -e`, `grep -c printenv file.txt`, `echo "done (set)"`, a heredoc that holds `#!/usr/bin/env node`, `grep -r environ src`, `ps -ef`. Allowed: `ls -la`, `git status`, `npm test`, `ps aux`, `grep -r anthropic src`, `npm i @anthropic-ai/sdk`, `timeout 1.5 make`, `echo "$(date +%F)"`.
+
+Residuals the guard does not catch (named here, not read by the code):
+
+- a name built at run time (a variable or a concatenation that spells `printenv`, `env` or `ANTHROPIC_CUSTOM_HEADERS` from pieces), and a command text piped into a shell (`printf 'pr%s' intenv | sh`);
+- an interpreter that reads its own environment through a computed name (`python3 -c`, `node -e`, `perl -e`, `ruby -e`, `awk` with `ENVIRON`); a literal `process.env`, `os.environ`, `%ENV` or `ENVIRON` is refused as a word;
+- a program that prints the environment without a listed word (a tool that is not on the printer list);
+- a wrapper value option that the reader does not list (the reader carries a short list of value options), followed by a program name built at run time;
+- other members of `/proc`: a path reached through `..`, a symlink or a run-time name, and any member that is not an `environ` file;
+- a script file that prints the environment (scripts are not read).
+
+The provider worker scope (`OMC_PROVIDER`) uses the same parser with its own rule set and has at least these residuals; its rules are in `docs/HOOKS.md`. The executor rules (launching `claude`, stopping processes, `git push`, the task directory and the supervision files) do not apply to the session the user runs.
 
 A loopback gateway counts as Anthropic (no non-Claude provider, no forced inherit, no stderr line) only when the session carries `OMC_ACCOUNT_POOL=anthropic`, the port in `OMC_ALLOW_LOOPBACK_PROXY_PORT`, and `ANTHROPIC_BASE_URL` equal to `http://127.0.0.1:<that port>`. The same rule is in `src/config/models.ts`, `scripts/pre-tool-enforcer.mjs`, `scripts/session-start.mjs`, `templates/hooks/session-start.mjs` and `scripts/provider/lib/env.cjs`.
 
@@ -454,7 +474,7 @@ provider-accounts.cjs disable --settings <file>
 - The output of `list` and `status` has the id, type, state, reset time and last reason of each account. It has no labels, key paths or tokens. `--labels` adds the labels; a session cannot use it (exit 2).
 - The session selector is `CLAUDE_CODE_SESSION_ID` inside a session and `--session <id>` in a terminal. A session takes no `--session`. `pin`, `auto`, `reset` and `next` run from a session; their journal rows carry the source `session`. `pin --global` and `auto --global` need a terminal: the global pin reaches every session without a pin of its own.
 - `add` and `remove` need a terminal. Inside a session they exit with code 2 and print the command to run in a separate terminal. `add` in a terminal prints one command: it reads the token without echo into a 0600 file in a 0700 directory (`keys/<profile>/<id>/token` next to the profiles file), and then adds the account to the profile. The profile file must not contain comments (a rewrite would lose them) and must have an accounts list, not a single `apiKey`. `remove` deletes the account from the profile and leaves its key file. Adding an account whose key file another account already reads prints a warning.
-- `enable --settings <file>` names the settings copy of a running session; the file must lie in `<stateDir>/accounts/settings/`. `enable` writes nothing: it prints the command that resumes the session through `provider-accounts-launch.cjs`. `disable --settings <file>` removes the account keys and the guard hook from that copy, writes the user's `ANTHROPIC_BASE_URL` back when the enable replaced one, and changes nothing else. Whether a running session re-reads the copy is not verified.
+- `enable --settings <file>` names the settings copy of a running session; the file must lie in `<stateDir>/accounts/settings/`. In this version enable writes nothing: it prints the command that resumes the session through `provider-accounts-launch.cjs` (the writing branch is dormant, see `ENABLE_IN_RUNNING_SESSION` in the script). `disable --settings <file>` removes the account keys and the guard hook from that copy, writes the user's `ANTHROPIC_BASE_URL` back when the enable replaced one, and changes nothing else. Whether a running session re-reads the copy is not verified.
 - Changes reach a running gateway on its next request: `pin`, `auto`, `reset` and `next` through `accounts/state.json`, `add` and `remove` through the profile file mtime. No restart is needed.
 
 ## Security notes
@@ -574,3 +594,63 @@ With `accountPool.enabled` set to `true` and the proxy started with `--profile`,
 - It cannot make the provider faster or raise a plan allowance; it only keeps the number of concurrent requests at the configured limit and hides throttling that passes.
 - A provider error that means "no access" or "quota exhausted" is retried forever unless a non-retryable pattern recognizes it. Match the provider error code and not only its wording; a pattern that also matches an unrelated message just returns that answer immediately. An example set of patterns is in the example profile under `examples/provider/`.
 - The quota endpoint of a provider is not proxied specially.
+
+## Mixture of agents
+
+A mixture-of-agents preset answers one request with several models. The proxy asks the reference models for advice, then lets the aggregator model answer with that advice. The feature is off by default. It is on only when the proxy process runs with `OMC_MOA=1`; without it a `claude-moa-*` request gets a 400 that names the switch and nothing reaches the provider.
+
+The switch is read when the proxy starts, and `start` leaves a running proxy alone. After setting `OMC_MOA=1` for the proxy, run `provider-proxy.mjs stop` and then `start`. `omc moa list` reads the same switch from its own environment, so set it there too when you want the listing to show `enabled`.
+
+### Schema
+
+The presets are the `moa` object of a profile in the profile file:
+
+```jsonc
+"moa": {
+  "presets": {
+    "duo": {
+      "reference_models": [
+        { "model": "reference-model-a" },
+        { "model": "reference-model-b", "profile": "other" }
+      ],
+      "aggregator": { "model": "aggregator-model" },
+      "fanout": "user_turn",
+      "reference_temperature": 0.3,
+      "aggregator_temperature": 0.7,
+      "enabled": true
+    }
+  }
+}
+```
+
+- `presets`: object of presets. A preset name is lower case letters, digits and `-`; the request model id is `claude-moa-<name>`.
+- `default_preset` is not a field of this section: a profile that names it is refused as an unknown field, exit code 2.
+- `reference_models`: non-empty array of `{ model, profile? }`. `profile` names another defined profile; that reference is called with the base URL and key of that profile. The name is checked when the profile file's selected profile is loaded: a reference naming a profile the file does not define refuses that selected profile, and only that one. A disabled preset's reference profiles are not read, so they need no key; a missing key of an enabled reference profile stops the proxy at start with exit code 2, and the message names the profile.
+- `aggregator`: `{ model }`, the model that writes the answer.
+- `fanout`: `user_turn` (default), `per_iteration` or `every_n:N` with `N` a whole number of 1 or more. Any other value is read as `user_turn`.
+- `reference_temperature`, `aggregator_temperature`: numbers from 0 to 2, optional.
+- `reference_max_tokens`: whole number of 1 or more, optional. The output limit of the reference calls. Without it a reference call gets the client request's `max_tokens`, which Claude Code sets high; set it for a reference whose provider has a lower limit or when short advice is wanted.
+- `enabled`: `true` (default) or `false`. A disabled preset is listed as disabled and is not offered in the model list.
+- An unknown field inside `moa` is an error that names the field, exit code 2. The warning rule for other profile fields does not apply to it.
+
+### What a request does
+
+- The reference models get the user and assistant messages as text, with no tools, no system prompt and no streaming. A tool call is sent as its name and input, and a tool result as its text; each is cut at 2000 characters. Consecutive messages of one role are joined, and a trailing assistant message is dropped, so every reference call ends on a user message. Their answers are joined into one `<moa-advice>` block.
+- The aggregator gets the client's request with its model replaced, its tools and system prompt unchanged, and the advice block appended to the last user message. A request whose messages are not a list of objects, or whose last user message has content that is neither a string nor a list of blocks, gets 400 before any reference call; the aggregator would refuse such a request too.
+- `user_turn` runs the references on the first request of a user turn, not on the tool-result requests that follow it in that turn. `per_iteration` runs them on every request. `every_n:N` runs them on requests 1, N+1, 2N+1 and so on within a turn.
+- The advice is kept per session (header `x-claude-code-session-id`), per agent (`x-claude-code-agent-id`), per preset and per turn. Two sessions that open with the same text never share advice. A request without a session header shares nothing with other requests, so with `user_turn` its tool-result requests reach the aggregator without advice.
+- A reference that fails is left out and counted in `moa_degraded`. With every reference failing, the aggregator answers without advice.
+- `GET /v1/models` adds one `claude-moa-<name>` entry per enabled preset to the upstream list.
+- The reference calls run inside the gate slot of the request that asked for them. They take no slot of their own: with `accountPool.enabled` they are not counted against the account's `maxConcurrencyPerAccount`, and with a global `maxConcurrency` a request with N references makes N calls while it holds one slot. A reference answered with 401 or 429 is left out, the pool does not bench the account for it, and no retry is made. Each reference call has its own deadline: `responseHeaderTimeoutMs` (300 s by default), counted from the start of the call, so it covers the connect, the upload, the answer and its body. A reference that reaches the deadline is left out with the reason `timeout`, the same timeout a worker attempt gets (a worker client sees 504 upstream timed out); the aggregator waits for the slowest reference, and at most that long.
+
+### Account pool
+
+Without the account pool, the references and the aggregator use the one key of the proxy. With `accountPool.enabled`, the references use the account picked for the session, and the aggregator request goes through the pool like any other request: a quota answer from it moves the request to the next account. The references are not pool traffic: they are not counted against the account's concurrency limit, and their 401 and 429 answers do not bench the account (see "What a request does").
+
+### Billing
+
+Each request to a mixture-of-agents preset is billed by the provider of each model it calls: the aggregator's provider for the aggregator call, and, for each reference, the provider of that reference's profile (the selected profile when the reference names none). A reference with `profile` is sent to that profile's base URL with its key, so its provider bills it and receives the conversation text. Each reference receives the user and assistant text of the conversation, so a reference profile on another provider is a second recipient of that text. A `per_iteration` preset with several references multiplies that cost by the number of requests of the turn.
+
+### Listing
+
+`omc moa list [--json]` prints every preset of the selected profile with its enabled flag, the reference models, the aggregator, the fanout and the billing warning. The same data is in the proxy's model list.

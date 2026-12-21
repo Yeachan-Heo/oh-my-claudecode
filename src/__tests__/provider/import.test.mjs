@@ -4,8 +4,9 @@
 // with a backup and a rollback when the written profile does not load.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { createRequire } from 'node:module';
+import { ReadableStream } from 'node:stream/web';
 import { makeTmp } from './_helpers.mjs';
 import { loadEndpointRegistry } from '../../../scripts/lib/endpoint-profiles.mjs';
 
@@ -134,6 +135,51 @@ describe.skipIf(process.platform === 'win32')('provider import', () => {
       const result = await run([link, '--key-env', 'K', '--yes'], { env: s.env });
       expect(result.code, link).toBe(2);
     }
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('refuses an https base_url in every private, loopback, link-local, shared and reserved range, and the IPv6 forms that carry a private IPv4', async () => {
+    const s = setup('ranges', EXISTING);
+    const bases = [
+      'https://0.0.0.0/v1', 'https://10.0.0.5/v1', 'https://127.0.0.1/v1', 'https://172.16.0.1/v1', 'https://192.168.1.1/v1',
+      'https://169.254.169.254/v1', 'https://100.64.0.1/v1', 'https://192.0.0.8/v1', 'https://198.18.0.1/v1', 'https://198.19.255.1/v1',
+      'https://224.0.0.1/v1', 'https://[::]/v1', 'https://[::1]/v1', 'https://[fd00::1]/v1', 'https://[fe80::1]/v1', 'https://[ff02::1]/v1',
+      'https://[::ffff:10.0.0.5]/v1', 'https://[64:ff9b::a00:5]/v1', 'https://[2002:a00:5::1]/v1',
+    ];
+    for (const base of bases) {
+      const link = `omc://provider?name=P&base_url=${encodeURIComponent(base)}&protocol=openai_chat_completions&models=m1`;
+      const result = await run([link, '--key-env', 'K', '--yes'], { env: s.env });
+      expect(result.code, base).toBe(2);
+    }
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('stores the key file as an absolute path, so the profile loads from any directory', async () => {
+    const s = setup('keyfile');
+    const keyPath = join(s.dir, 'key.txt');
+    writeFileSync(keyPath, 'k', { mode: 0o600 });
+    const result = await run([LINK_EXAMPLE, '--key-file', relative(process.cwd(), keyPath), '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    expect(result.out).toContain(`file ${keyPath}`);
+    expect(parsed(s.file).profiles['example-ai'].apiKey).toEqual({ file: keyPath });
+  });
+
+  it('refuses a --key-file that does not exist: exit 2 and nothing written', async () => {
+    const s = setup('missingkeyfile', EXISTING);
+    const result = await run([LINK_EXAMPLE, '--key-file', join(s.dir, 'missing.txt'), '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('a manifest body that fails while it is read is refused as "could not be fetched" with exit 2, not a raw error', async () => {
+    const s = setup('stalled', EXISTING);
+    const stalled = new ReadableStream({ start(controller) { controller.error(new Error('the body stalled')); } });
+    const result = await run(['--manifest', 'https://example.com/stalled.json', '--key-env', 'M_KEY', '--yes'], {
+      env: s.env,
+      fetchImpl: async () => new Response(stalled, { status: 200 }),
+    });
+    expect(result.code).toBe(2);
+    expect(result.all).toContain('the manifest could not be fetched');
     expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
   });
 
