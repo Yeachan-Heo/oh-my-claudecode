@@ -295,6 +295,43 @@ describe('LSP daemon ensure', () => {
       else process.env.PATH = originalPath;
     }
   });
+
+  it.runIf(process.platform !== 'win32')('resolves relative and empty PATH entries against the caller working directory', () => {
+    const originalPath = process.env.PATH;
+    const originalCwd = process.cwd();
+    const dirA = path.join(scratch, 'path-cwd-a');
+    const dirB = path.join(scratch, 'path-cwd-b');
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+
+    try {
+      process.env.PATH = 'bin:/usr/bin:/bin';
+      process.chdir(dirA);
+      const relativeA = resolveLspDaemonPaths().socketPath;
+      expect(resolveLspDaemonPaths().socketPath).toBe(relativeA);
+      process.chdir(dirB);
+      const relativeB = resolveLspDaemonPaths().socketPath;
+      expect(relativeB).not.toBe(relativeA);
+
+      process.env.PATH = ':/usr/bin';
+      process.chdir(dirA);
+      const emptyA = resolveLspDaemonPaths().socketPath;
+      process.chdir(dirB);
+      const emptyB = resolveLspDaemonPaths().socketPath;
+      expect(emptyB).not.toBe(emptyA);
+
+      process.env.PATH = '/opt/tools/bin:/usr/bin:/bin';
+      process.chdir(dirA);
+      const absoluteA = resolveLspDaemonPaths().socketPath;
+      process.chdir(dirB);
+      const absoluteB = resolveLspDaemonPaths().socketPath;
+      expect(absoluteB).toBe(absoluteA);
+    } finally {
+      process.chdir(originalCwd);
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
+  });
 });
 
 describe('LSP daemon shared connection', () => {

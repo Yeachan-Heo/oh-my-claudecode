@@ -67,6 +67,23 @@ function ownerOf(): string {
 }
 
 /**
+ * POSIX resolves relative and empty PATH entries against the process working directory. Resolve them before hashing the
+ * daemon identity or launching the daemon so clients started in different directories cannot share a daemon whose
+ * executable search path differs from theirs.
+ */
+function normalizeLspDaemonPathEnv(pathEnv: string): string {
+  if (process.platform === 'win32') return pathEnv;
+  const cwd = process.cwd();
+  return pathEnv
+    .split(path.delimiter)
+    .map((entry) => {
+      if (entry === '') return cwd;
+      return path.isAbsolute(entry) ? entry : path.resolve(cwd, entry);
+    })
+    .join(path.delimiter);
+}
+
+/**
  * Socket and pid paths for this user. The daemon directory and the file name carry the user, the protocol version and a hash of
  * the OMC_LSP_*, OMC_PYTHON_LSP and OMC_DEVCONTAINER* settings, plus the executable search path (PATH and PATHEXT) that the
  * daemon uses to resolve and launch language servers. Users on one host do not share a daemon directory, and clients with
@@ -78,7 +95,7 @@ export function resolveLspDaemonPaths(): LspDaemonPaths {
     .sort()
     .map((key) => `${key}=${process.env[key] ?? ''}`);
   const owner = ownerOf();
-  const serverPath = [process.env.PATH ?? '', process.env.PATHEXT ?? ''];
+  const serverPath = [normalizeLspDaemonPathEnv(process.env.PATH ?? ''), process.env.PATHEXT ?? ''];
   const hash = createHash('sha256').update(JSON.stringify([owner, settings, serverPath])).digest('hex').slice(0, 8);
   const dir = path.join(getRuntimeDir(), `lsp-daemon-${owner.replace(/[^A-Za-z0-9_.-]/g, '_')}`, `v${LSP_DAEMON_PROTOCOL_VERSION}`);
   const pidPath = path.join(dir, `${hash}.pid`);
@@ -159,10 +176,11 @@ async function removeStaleDaemon(paths: LspDaemonPaths, pipe: boolean): Promise<
 }
 
 function spawnDetachedDaemon(entryPath: string, endpoint: string, pidPath: string): void {
+  const env = { ...process.env, PATH: normalizeLspDaemonPathEnv(process.env.PATH ?? '') };
   const child = childProcess.spawn(
     process.execPath,
     [entryPath, '--socket', endpoint, '--pid', pidPath],
-    { detached: true, stdio: 'ignore', windowsHide: true },
+    { detached: true, stdio: 'ignore', windowsHide: true, env },
   );
   // A failed spawn shows up as the start timeout in waitForDaemon; the listener keeps the error from crashing this process.
   child.on('error', () => undefined);
