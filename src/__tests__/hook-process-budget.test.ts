@@ -173,7 +173,7 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
   });
 
-  it('starts no memory recall or capture child unless its switch is on', () => {
+  it('starts no memory recall, capture or utility child unless its switch is on', () => {
     const recall = join(REPO_ROOT, 'scripts', 'memory-recall.mjs');
     const capture = join(REPO_ROOT, 'scripts', 'memory-capture.mjs');
     expect(runner.memoryHookPreCheck(recall, {})).toBe(0);
@@ -182,6 +182,9 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.memoryHookPreCheck(recall, { OMC_MEMORY_RECALL: 'shadow' })).toBeNull();
     expect(runner.memoryHookPreCheck(capture, {})).toBe(0);
     expect(runner.memoryHookPreCheck(capture, { OMC_MEMORY_CAPTURE: '1' })).toBeNull();
+    const utility = join(REPO_ROOT, 'scripts', 'memory-utility-posttool.mjs');
+    expect(runner.memoryHookPreCheck(utility, {})).toBe(0);
+    expect(runner.memoryHookPreCheck(utility, { OMC_MEMORY_UTILITY: '1' })).toBeNull();
     expect(runner.memoryHookPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
   });
 
