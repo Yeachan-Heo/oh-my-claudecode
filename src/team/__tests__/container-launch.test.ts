@@ -1,0 +1,283 @@
+import { execFileSync } from 'child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { homedir } from 'os';
+import { delimiter, join } from 'path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  buildContainerRemoveArgv,
+  buildContainerRunArgv,
+  containerForwardedEnv,
+  containerNameFor,
+  containerRuntimeOfDescriptor,
+  readContainerTeamConfig,
+  resolveExecutionBackend,
+} from '../container-launch.js';
+import {
+  buildLaunchArgs,
+  buildValidatedWorkerLaunchDescriptor,
+  buildWorkerArgv,
+  clearResolvedPathCache,
+  removeWorkerContainer,
+} from '../model-contract.js';
+
+// Fake `docker` on PATH. It is not placed under the system temp dir, which the CLI path check refuses.
+const ROOT = mkdtempSync(join(process.cwd(), '.container-launch-test-'));
+const FAKE_BIN = join(ROOT, 'bin');
+const LOG = join(ROOT, 'docker.log');
+const SKIP_ON_WINDOWS = process.platform === 'win32';
+
+const FAKE_DOCKER = `#!/bin/sh
+{ printf '%s\\n' "$@"; echo '---'; } >> "$FAKE_DOCKER_LOG"
+if [ "$1" = "image" ] && [ "$FAKE_IMAGE_MISSING" = "1" ]; then exit 1; fi
+if [ "$1" = "rm" ] && [ "$FAKE_RM_MISSING" = "1" ]; then echo "Error: No such container: x" >&2; exit 1; fi
+if [ "$1" = "rm" ] && [ "$FAKE_RM_FAIL" = "1" ]; then echo "boom" >&2; exit 2; fi
+exit 0
+`;
+
+function dockerCalls(): string[][] {
+  if (!existsSync(LOG)) return [];
+  return readFileSync(LOG, 'utf8')
+    .split('---\n')
+    .map((chunk) => chunk.split('\n').filter((line) => line !== ''))
+    .filter((call) => call.length > 0);
+}
+
+const CONFIG = {
+  teamName: 't1',
+  workerName: 'worker-1',
+  cwd: '/w/t1',
+  resolvedBinaryPath: '/usr/bin/claude',
+};
+
+const CONTAINER_ENV = {
+  OMC_TEAM_EXECUTION_BACKEND: 'docker',
+  OMC_TEAM_CONTAINER_IMAGE: 'img:1',
+  OMC_TEAM_CONTAINER_ENV: 'ANTHROPIC_API_KEY',
+};
+
+describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
+  let savedEnv: NodeJS.ProcessEnv;
+
+  beforeAll(() => {
+    mkdirSync(FAKE_BIN, { recursive: true });
+    writeFileSync(join(FAKE_BIN, 'docker'), FAKE_DOCKER);
+    chmodSync(join(FAKE_BIN, 'docker'), 0o755);
+  });
+
+  afterAll(() => {
+    rmSync(ROOT, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    savedEnv = { ...process.env };
+    process.env.PATH = [FAKE_BIN, process.env.PATH ?? ''].join(delimiter);
+    process.env.FAKE_DOCKER_LOG = LOG;
+    rmSync(LOG, { force: true });
+    clearResolvedPathCache();
+  });
+
+  afterEach(() => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in savedEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, savedEnv);
+    clearResolvedPathCache();
+  });
+
+  describe('backend selection and config', () => {
+    it('selects the host backend when unset and rejects unknown values', () => {
+      expect(resolveExecutionBackend({})).toBe('host');
+      expect(resolveExecutionBackend({ OMC_TEAM_EXECUTION_BACKEND: 'podman' })).toBe('podman');
+      expect(() => resolveExecutionBackend({ OMC_TEAM_EXECUTION_BACKEND: 'kubernetes' })).toThrow(
+        'Invalid OMC_TEAM_EXECUTION_BACKEND',
+      );
+    });
+
+    it('fails closed without an image or with an invalid variable name', () => {
+      expect(() => readContainerTeamConfig({})).toThrow('team_container_unavailable');
+      expect(() => readContainerTeamConfig({ OMC_TEAM_CONTAINER_IMAGE: 'img:1', OMC_TEAM_CONTAINER_ENV: 'A-B' }))
+        .toThrow('team_container_unavailable');
+      expect(() => readContainerTeamConfig({ OMC_TEAM_CONTAINER_IMAGE: 'img:1', OMC_TEAM_CONTAINER_MOUNTS: 'relative/dir' }))
+        .toThrow('team_container_unavailable');
+    });
+
+    it('forwards only the names listed in OMC_TEAM_CONTAINER_ENV and only with a container backend', () => {
+      const env = { ...CONTAINER_ENV, ANTHROPIC_API_KEY: 'sekret123', OTHER: 'x' };
+      expect(containerForwardedEnv(env)).toEqual({ ANTHROPIC_API_KEY: 'sekret123' });
+      expect(containerForwardedEnv({ ...env, OMC_TEAM_EXECUTION_BACKEND: 'host' })).toEqual({});
+    });
+  });
+
+  describe('run argv', () => {
+    it('builds a read-write worktree, a tmpfs /tmp and the provider name first', () => {
+      const argv = buildContainerRunArgv({
+        name: containerNameFor('t1', 'worker-1'),
+        image: 'img:1',
+        workspace: '/w/t1',
+        envNames: ['ANTHROPIC_API_KEY'],
+        mounts: [],
+        maskGit: false,
+        uid: 1000,
+        gid: 1000,
+        providerArgv: ['claude', '--model', 'x'],
+      });
+      expect(argv.slice(0, 2)).toEqual(['run', '--rm']);
+      expect(argv).toEqual(expect.arrayContaining([
+        '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--init',
+        '--name', 'omc-team-t1-worker-1', '--user', '1000:1000', '--tmpfs', '/tmp',
+        '-v', '/w/t1:/w/t1:rw', '-w', '/w/t1', '-e', 'ANTHROPIC_API_KEY',
+      ]));
+      expect(argv.slice(-4)).toEqual(['img:1', 'claude', '--model', 'x']);
+    });
+
+    it('refuses a workspace or git directory with a colon or comma, which would break the mount spec', () => {
+      const options = {
+        name: 'n', image: 'img:1', workspace: '/w/t1', envNames: [], mounts: [],
+        maskGit: false, uid: 1, gid: 1, providerArgv: ['claude'],
+      };
+      expect(() => buildContainerRunArgv({ ...options, workspace: '/w/a:b' })).toThrow('team_container_unavailable');
+      expect(() => buildContainerRunArgv({ ...options, workspace: '/w/a,b' })).toThrow('team_container_unavailable');
+      expect(() => buildContainerRunArgv({ ...options, gitCommonDir: '/w/t1/.git:x' })).toThrow('team_container_unavailable');
+      expect(() => buildContainerRunArgv({ ...options, gitCommonDir: '/w/t1/.git,x', maskGit: true }))
+        .toThrow('team_container_unavailable');
+    });
+
+    it('masks git with an empty read-only tmpfs and adds read-only mounts and a network', () => {
+      const argv = buildContainerRunArgv({
+        name: 'n', image: 'img:1', workspace: '/w/t1', gitCommonDir: '/w/t1/.git',
+        envNames: [], mounts: ['/opt/models'], maskGit: true, network: 'omc-net',
+        uid: 1, gid: 1, providerArgv: ['claude'],
+      });
+      expect(argv).toEqual(expect.arrayContaining([
+        '--tmpfs', '/w/t1/.git:ro,noexec,nosuid,size=1m',
+        '-v', '/opt/models:/opt/models:ro',
+        '--network', 'omc-net',
+      ]));
+      expect(argv).not.toContain('/w/t1/.git:/w/t1/.git:rw');
+    });
+
+    it('builds the removal argv from the deterministic name', () => {
+      expect(buildContainerRemoveArgv(containerNameFor('t1', 'worker-2'))).toEqual(['rm', '-f', 'omc-team-t1-worker-2']);
+    });
+  });
+
+  describe('launch descriptor', () => {
+    it('runs the provider through docker run with the contract name, not a host path', () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      expect(descriptor.binary).toBe(join(FAKE_BIN, 'docker'));
+      expect(descriptor.args.slice(0, 2)).toEqual(['run', '--rm']);
+      expect(descriptor.args).toEqual(expect.arrayContaining([
+        '--cap-drop', 'ALL', '-v', '/w/t1:/w/t1:rw', '-e', 'ANTHROPIC_API_KEY',
+      ]));
+      const imageAt = descriptor.args.indexOf('img:1');
+      expect(descriptor.args.slice(imageAt)).toEqual(['img:1', 'claude', ...buildLaunchArgs('claude', CONFIG)]);
+      expect(descriptor.args.some((arg) => arg.includes(homedir()))).toBe(false);
+      expect(containerRuntimeOfDescriptor(descriptor, containerNameFor('t1', 'worker-1'))).toBe('docker');
+    });
+
+    it('keeps the secret value out of the launch descriptor and argv', () => {
+      const env = { ...process.env, ...CONTAINER_ENV, ANTHROPIC_API_KEY: 'sekret123' };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      expect(JSON.stringify(descriptor)).not.toContain('sekret123');
+      expect(descriptor.args).not.toContain('sekret123');
+    });
+
+    it('forwards the worker identity by name, never with a value in argv', () => {
+      const env = { ...process.env, ...CONTAINER_ENV, OMC_TEAM_WORKER: 't1/worker-1' };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      const flag = descriptor.args.indexOf('OMC_TEAM_WORKER');
+      expect(flag).toBeGreaterThan(0);
+      expect(descriptor.args[flag - 1]).toBe('-e');
+      expect(flag).toBeLessThan(descriptor.args.indexOf('img:1'));
+      expect(descriptor.args.join('\n')).not.toContain('t1/worker-1');
+    });
+
+    it('forwards each identity name once, deduplicated against OMC_TEAM_CONTAINER_ENV, and no team path', () => {
+      const env = {
+        ...process.env,
+        ...CONTAINER_ENV,
+        OMC_TEAM_CONTAINER_ENV: 'OMC_TEAM_WORKER,ANTHROPIC_API_KEY',
+        OMC_TEAM_WORKER: 't1/worker-1',
+        OMC_TEAM_NAME: 't1',
+        OMC_TEAM_ROLE: 'executor',
+        OMC_TEAM_STATE_ROOT: '/w/t1/.omc/state/team/t1',
+      };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      const runArgs = descriptor.args.slice(0, descriptor.args.indexOf('img:1'));
+      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE', 'ANTHROPIC_API_KEY']) {
+        expect(runArgs.filter((arg, index) => arg === name && runArgs[index - 1] === '-e'), name).toHaveLength(1);
+      }
+      expect(runArgs).not.toContain('OMC_TEAM_STATE_ROOT');
+    });
+
+    it('writes the git directory read-write at the same path so workers can commit', () => {
+      const repo = join(ROOT, 'repo');
+      mkdirSync(repo, { recursive: true });
+      execFileSync('git', ['init', '-q', repo]);
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, cwd: repo }, [], env);
+      expect(descriptor.args).toEqual(expect.arrayContaining(['-v', `${repo}/.git:${repo}/.git:rw`]));
+    });
+
+    it('fails closed when the image is missing, without starting a container', () => {
+      process.env.FAKE_IMAGE_MISSING = '1';
+      const env = { ...process.env, ...CONTAINER_ENV };
+      expect(() => buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env))
+        .toThrow('team_container_unavailable');
+      expect(dockerCalls()).toEqual([['image', 'inspect', 'img:1']]);
+    });
+
+    it('fails closed without an image variable and without calling the runtime', () => {
+      const env: NodeJS.ProcessEnv = { ...process.env, OMC_TEAM_EXECUTION_BACKEND: 'docker' };
+      delete env.OMC_TEAM_CONTAINER_IMAGE;
+      expect(() => buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env))
+        .toThrow('team_container_unavailable');
+      expect(dockerCalls()).toEqual([]);
+    });
+
+    it('fails closed when the runtime binary is not on PATH', () => {
+      process.env.PATH = join(ROOT, 'no-such-dir');
+      const env = { ...process.env, ...CONTAINER_ENV };
+      expect(() => buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env))
+        .toThrow('team_container_unavailable');
+    });
+
+    it('keeps the host descriptor unchanged when no backend is selected', () => {
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], {});
+      expect(descriptor.binary).toBe('/usr/bin/claude');
+      expect(descriptor.args).toEqual(buildWorkerArgv('claude', CONFIG).slice(1));
+      expect(dockerCalls()).toEqual([]);
+    });
+  });
+
+  describe('cleanup', () => {
+    it('removes each worker container by name on scale-down and shutdown', () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const first = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      const second = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, workerName: 'worker-2' }, [], env);
+      removeWorkerContainer(first, 't1', 'worker-1');
+      removeWorkerContainer(second, 't1', 'worker-2');
+      expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([
+        ['rm', '-f', 'omc-team-t1-worker-1'],
+        ['rm', '-f', 'omc-team-t1-worker-2'],
+      ]);
+    });
+
+    it('treats an already absent container as removed and reports any other failure', () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      process.env.FAKE_RM_MISSING = '1';
+      expect(() => removeWorkerContainer(descriptor, 't1', 'worker-1')).not.toThrow();
+      delete process.env.FAKE_RM_MISSING;
+      process.env.FAKE_RM_FAIL = '1';
+      expect(() => removeWorkerContainer(descriptor, 't1', 'worker-1')).toThrow('team_container_remove_failed');
+    });
+
+    it('does not call the runtime for a host launch', () => {
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], {});
+      removeWorkerContainer(descriptor, 't1', 'worker-1');
+      expect(dockerCalls()).toEqual([]);
+    });
+  });
+});

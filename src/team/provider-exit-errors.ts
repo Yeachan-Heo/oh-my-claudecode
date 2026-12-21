@@ -1,4 +1,5 @@
 import type { CliAgentType } from './model-contract.js';
+import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
 
 const PANE_CAPTURE_MAX = 16_384;
 const PANE_READ_TIMEOUT_MS = 2_000;
@@ -9,7 +10,7 @@ const MAX_ID_ROWS = 8;
 // Known errors a provider prints as its final `Error:` line when it exits at startup. Only the fixed code
 // is reported, never the pane text, so a credential or path in the provider's message cannot reach the
 // leader output.
-const PROVIDER_EXIT_ERRORS: Partial<Record<CliAgentType, ReadonlyArray<readonly [RegExp, string]>>> = {
+const PROVIDER_EXIT_ERRORS: Partial<Record<BuiltinAgentType, ReadonlyArray<readonly [RegExp, string]>>> = {
   grok: [
     [/^Error: Not signed in\b/, 'grok_not_signed_in'],
     [/^Error: Couldn't create session:.*\bCannot use this model\b/, 'grok_model_unavailable'],
@@ -29,7 +30,7 @@ export function providerExitErrorFromPane(
   attemptId: string,
   captured: string,
 ): string | undefined {
-  const patterns = PROVIDER_EXIT_ERRORS[agentType];
+  const patterns = isBuiltinAgentType(agentType) ? PROVIDER_EXIT_ERRORS[agentType] : undefined;
   if (!patterns || !attemptId) return undefined;
   const lines = captured.slice(-PANE_CAPTURE_MAX).split(/\r?\n/);
   // A pane read that does not join wrapped rows (cmux) can split the id across several rows of a narrow
@@ -76,7 +77,7 @@ export async function readProviderExitError(
   capture: () => Promise<string>,
   timeoutMs = PANE_READ_TIMEOUT_MS,
 ): Promise<string | undefined> {
-  if (!PROVIDER_EXIT_ERRORS[agentType]) return undefined;
+  if (!isBuiltinAgentType(agentType) || !PROVIDER_EXIT_ERRORS[agentType]) return undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<string>(resolve => {
     timer = setTimeout(() => resolve(''), timeoutMs);

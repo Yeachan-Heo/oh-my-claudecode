@@ -23,6 +23,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
+- [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
@@ -31,6 +32,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
+- [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -955,16 +957,6 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
-## Telegram
-
-Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). The tool is registered when the group is enabled; a call then fails with an error if Telegram is not configured.
-
-### Tool
-
-#### `telegram_send_file`
-
-Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
-
 ## Hindsight
 
 Memory tools over a Hindsight memory server. They are registered only when the `hindsight` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). They need `OMC_HINDSIGHT_URL`: without it, each call returns an error that names the variable.
@@ -1038,8 +1030,6 @@ omc ssh remove prod
 
 `add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
 
----
-
 ### Tool
 
 #### `ssh_exec`
@@ -1053,6 +1043,46 @@ ssh_exec(host="prod", command="uptime", cwd="/srv/app", timeout=60)
 The first call to a host runs a short probe that records its system and shell. The description lists the recorded result, and a `cwd` is quoted for that shell. The remote command gets end of file on stdin. The output is capped at 32 KB and returned as untrusted data; output above 8 MB stops the command, and the part read so far is returned with a note. A non-zero exit code is a normal result that ends with `exit code: N`. `isError` is set for an unknown host, a timeout, or a failed connection; a timeout returns the output printed before it. The ssh process is stopped at the timeout.
 
 This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
+
+---
+
+## Provider Effects
+
+`effect_commit` sends one protected external effect (for example a release or a merge) to a provider command. The provider checks its current policy, then performs the effect or refuses it, and returns a receipt. The journal in `.omc/state/effects/` keeps one record per effect id. It holds the provider's receipt and hashes only, never the arguments.
+
+Set `OMC_ENABLE_TOOLS=effect`, `OMC_EFFECT_ACCEPT=1` and `OMC_EFFECT_PROVIDER_CMD` to the provider command. The command reads one JSON request on stdin: `{"op":"describe"}`, `{"op":"accept","effect_id","binding"}` or `{"op":"query","effect_id","binding"}`. It writes one JSON answer on stdout. Its standard error is not read.
+
+#### `effect_commit`
+
+Arguments: `effect_kind` (lowercase, for example `release`), `effect_id` (unique per effect) and `args` (the effect's arguments, bound to the id and the session). A repeated call with the same id and arguments returns the stored decision without calling the provider. The same id with other arguments is refused as `binding_conflict`. The binding includes the session id only when the MCP server was started with `OMC_SESSION_ID` in its environment; then a retry from another session is refused as `binding_conflict` without asking the provider. Without it the session is `null` in the binding, and a retry from any session is the same call. When the provider does not confirm a call, the record stays `outcome_unknown`: a retry asks the provider with `query` and never sends `accept` again.
+
+The owner settles an unconfirmed effect from a terminal with `omc effect resolve <effect_id> --accepted` or `--rejected`. The command refuses to run without a terminal.
+
+With `OMC_EFFECT_ACCEPT=1`, the PreToolUse hook refuses a direct call that performs a protected effect. The rules are in `.omc/effect-accept.json`, a JSON array of `{"tool", "match", "effect_kind", "require"}` objects. A call is covered when its tool name equals `tool` and `match` occurs in one of its string values; `*` covers every input of the tool. `require` is `strict` (the provider must declare `strict_provider_acceptance_v0`) or `explicit_no_blind_retry` (the rule also needs `owner_authorization_ref`, and the provider must declare `explicit_no_blind_retry_v0`). Without the declared guarantee the effect is refused before it is sent. Write, Edit and Bash calls that name the rules file by its base name are refused. This is a best-effort tripwire for ordinary tool calls, not a security boundary. It does not stop a shell command that builds the file name at run time (a glob, a variable, or a script run by an interpreter), a write through another MCP tool, a rule `match` that the command spells differently (`gh  release create` with two spaces, or `gh -R owner/repo release create` for a rule matching `gh release create`), or a pseudo-terminal wrapper such as `script` around `omc effect resolve`. An invalid rules file refuses shell and MCP calls until it is fixed.
+
+## Sandbox
+
+The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them.
+
+#### `sandbox_snapshot`
+
+Takes an OMC checkpoint of the working tree (tracked, modified and untracked files) and returns its snapshot id. A snapshot stays in the repository's checkpoint refs until `sandbox_release` drops the parent's hold.
+
+#### `sandbox_fork`
+
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Adds a detached worktree with the snapshot files and returns the branch id and its location.
+
+#### `sandbox_destroy`
+
+Arguments: `branch_id` (from `sandbox_fork`). Removes the branch worktree and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/` is refused as `unsafe_branch_location` and nothing is removed.
+
+#### `sandbox_release`
+
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Drops the parent's hold on the snapshot. The snapshot and its `refs/omc/checkpoints/` ref are removed once no branch holds it; a repeated call is a no-op.
+
+#### `sandbox_list`
+
+Lists the snapshots and branches of this repository.
 
 ---
 
@@ -1102,6 +1132,8 @@ sqlite_read(path="data/app.db", query="SELECT name FROM users")
 
 The file must start with the SQLite header. The engine is `node:sqlite` when the Node version has it (22.13 and later), otherwise `better-sqlite3`; if neither loads, the result says to run `npm rebuild better-sqlite3`. The query runs in a child process with a 10-second limit: a query past the limit returns a timed-out error and the process is killed, so a query that never ends stops. The result is capped at 16 KB and framed as untrusted data. With `security.restrictToolPaths` on, the path must lie inside the project.
 
+---
+
 ## Mermaid
 
 Renders a Mermaid diagram to plain text for the terminal. Opt-in: registered only when `mermaid` is named in `OMC_ENABLE_TOOLS`.
@@ -1139,6 +1171,28 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 |----------|---------|-------------|
 | `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
 | `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
+
+---
+
+## Telegram
+
+Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). The tool is registered when the group is enabled; a call then fails with an error if Telegram is not configured.
+
+### Tool
+
+#### `telegram_send_file`
+
+Sends a project file to the Telegram chat, without compression. By default it goes as a document. The optional `kind` sends it as a photo, a video or a voice note instead:
+
+| `kind` | Sent with | Bytes it accepts |
+|--------|-----------|------------------|
+| `file` (default) | `sendDocument` | any |
+| `auto` | `sendPhoto` for a PNG or JPEG, else `sendDocument` | any |
+| `image` | `sendPhoto` | PNG or JPEG |
+| `video` | `sendVideo` | MP4 |
+| `voice` | `sendVoice` | Ogg |
+
+The bytes are checked against the kind before anything is sent; a mismatch is refused without a request. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
 
 ---
 
@@ -1247,9 +1301,12 @@ While a group is enabled, the server sends one instructions line for it.
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `memory-directives` | `project_memory_remove_directive` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (also switched on by `OMC_HOMEASSISTANT=1`; needs `HASS_TOKEN`, and `HASS_URL` if not the default) |
 | `voice` | `voice_call` (also needs `OMC_VOICE_CALL=1`) |
+| `channels` | `room_events`, `room_send` (rooms need `OMC_ROOM_EVENTS=1`) |
 
 ### Binary analysis (`binary`)
 
@@ -1337,6 +1394,18 @@ Mode `classic` on Twilio uses speech turns (Twilio does speech recognition and s
 
 The result of every action is untrusted data.
 
+## Rooms
+
+Opt-in group `channels`, with `OMC_ROOM_EVENTS=1` and the chat routes switched on by `OMC_REPLY_ROUTES=1`. A room is a chat listed in `notifications.reply.rooms` as `platform:chat` (for example `telegram:-100`), with the chat routes of `notifications.reply.routes` that cover it. The daemon records the messages of an allowed sender in a room without waking a session and without any automatic reply or confirmation message. The newest `historyLimit` messages (default 50) are kept in the state folder, one file per room, with a cursor per message. A room cannot also be a route with `activation: "always"`.
+
+#### `room_events`
+
+Returns the messages recorded for a room after `sinceCursor` (default 0), as JSON with the newest cursor and the events, framed as untrusted data. The oldest events go first when the result would exceed 16 KiB, and `dropped` counts them. A room outside `rooms` is refused with `room-not-allowed`.
+
+#### `room_send`
+
+Sends `text` to a room through the notification chat of its platform. The room must be the chat the notification config names for that platform. A room outside `rooms` is refused with `room-not-allowed`, and nothing is sent.
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -1370,6 +1439,9 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
 | `voice` | `voice_call` |
+| `effect` | `effect_commit` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `channels` | `room_events`, `room_send` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

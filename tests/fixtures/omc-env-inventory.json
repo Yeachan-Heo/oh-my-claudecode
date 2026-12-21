@@ -162,6 +162,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL_MEDIA",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL_GITHUB",
       "class": "internal"
     },
@@ -180,6 +184,10 @@
     {
       "name": "OMC_CHANNEL_TYPING_INTERVAL_S",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
+      "class": "public"
     },
     {
       "name": "OMC_CLICKCLACK_BOT_USER_ID",
@@ -314,6 +322,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EGRESS_TUNNEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EFFECT_ACCEPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EFFECT_PROVIDER_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_EMAIL",
       "class": "public"
     },
@@ -340,6 +360,10 @@
     {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
+    },
+    {
+      "name": "OMC_ENABLE_VERIFY_PR",
+      "class": "internal"
     },
     {
       "name": "OMC_HA_COOLDOWN_SECONDS",
@@ -427,6 +451,18 @@
     },
     {
       "name": "OMC_FINALIZE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_AUTO_RELEASE_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_MAX_ROUNDS",
       "class": "public"
     },
     {
@@ -560,6 +596,14 @@
     {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS_BOT",
+      "class": "public"
     },
     {
       "name": "OMC_INTEROP_TOOLS_ENABLED",
@@ -779,6 +823,10 @@
     },
     {
       "name": "OMC_MAX_SIBLING_SESSIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MCP_CALL",
       "class": "public"
     },
     {
@@ -1214,6 +1262,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ROOM_EVENTS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -1239,6 +1291,10 @@
     },
     {
       "name": "OMC_RUNTIME_V2",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SANDBOX",
       "class": "public"
     },
     {
@@ -1478,11 +1534,39 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_CUSTOM_PROVIDERS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_IMAGE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_MASK_GIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_MOUNTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_NETWORK",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS",
       "class": "internal"
     },
     {
       "name": "OMC_TEAM_ENGAGED_PANE_RECHECK_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_EXECUTION_BACKEND",
       "class": "public"
     },
     {
@@ -1810,7 +1894,27 @@
       "class": "public"
     },
     {
+      "name": "OMC_VOICE_TELEGRAM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM_REPLY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VERIFY_ASSETS_BRANCH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VERIFY_ASSETS_REPO",
+      "class": "internal"
+    },
+    {
       "name": "OMC_VOICE_TTS_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_WAV_CMD",
       "class": "public"
     },
     {
@@ -1928,6 +2032,14 @@
     {
       "name": "OMC_WORKSPACE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_ACCOUNTS_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_PROFILE",
+      "class": "public"
     },
     {
       "name": "OMC_ZALO_BOT_HOME_CHANNEL",

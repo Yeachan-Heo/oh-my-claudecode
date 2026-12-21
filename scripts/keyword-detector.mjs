@@ -2747,7 +2747,6 @@ async function main() {
         taskSizeNoteCommits.push(workContextNotes.commit);
       }
     }
-
     if (process.env.OMC_VOICE === '1') {
       const spokenRequestNote = await consumeSpokenRequestNote(Date.now());
       if (spokenRequestNote) taskSizeNotes.push(spokenRequestNote);

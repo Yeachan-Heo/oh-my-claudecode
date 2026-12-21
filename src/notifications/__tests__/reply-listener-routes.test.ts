@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, rmSync } from "fs";
+import { join } from "path";
 import type { EventEmitter } from "events";
 import { parseReplyRoutes } from "../inbound-router.js";
 import { ingressQueuePath } from "../channel-state.js";
@@ -12,6 +13,7 @@ import {
 } from "../reply-listener.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
+import { readRoomEvents } from "../room-events.js";
 
 // One fake Telegram endpoint: getUpdates returns the queued updates once, sendMessage is accepted.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[] }));
@@ -242,5 +244,37 @@ describe("the Telegram offset with the ingress queue on", () => {
     } finally {
       rmSync(ingressQueuePath(), { recursive: true, force: true });
     }
+  });
+});
+
+describe("rooms in the reply listener", () => {
+  const roomRoutes = (chat: string) =>
+    parseReplyRoutes([{ platform: "telegram", chat, target: { pane: "%7" }, allowFrom: ["42"], activation: "always" }]).map(
+      (route) => ({ ...route, visibleReplies: "message_tool" as const }),
+    );
+  const roomConfig = (chat: string): ReplyListenerDaemonConfig => ({ ...daemonConfig(), routes: roomRoutes(chat) });
+  const roomEvents = (chat: string) => readRoomEvents(join(sandbox.root, "rooms"), `telegram:${chat}`, 0).events;
+
+  it("records messages of an allowed sender in the room file and injects nothing", async () => {
+    telegram.updates.push(update(10, 600, "one", 42, -100), update(11, 601, "two", 42, -100), update(12, 602, "three", 42, -100));
+    const state = daemonState();
+
+    await pollTelegram(roomConfig("-100"), state, rateLimiter);
+    await deliverRoutedMessages(roomConfig("-100"), state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+    expect(roomEvents("-100").map((e) => e.text)).toEqual(["one", "two", "three"]);
+    expect(state.telegramLastUpdateId).toBe(12);
+  });
+
+  it("records nothing from a sender outside allowFrom", async () => {
+    telegram.updates.push(update(13, 603, "not allowed", 99, -200));
+    const state = daemonState();
+
+    await pollTelegram(roomConfig("-200"), state, rateLimiter);
+    await deliverRoutedMessages(roomConfig("-200"), state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+    expect(roomEvents("-200")).toEqual([]);
   });
 });

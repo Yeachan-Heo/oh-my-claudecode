@@ -25,6 +25,13 @@ import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import {
+  EFFECT_ACCEPT_RULES_FILE,
+  findProtectedRule,
+  isEffectRulesWrite,
+  isGuardedToolName,
+  loadEffectAcceptRules,
+} from './lib/effect-accept.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
@@ -3614,6 +3621,28 @@ function evaluateConsentLogGuard(toolName, data, directory) {
   } catch { return null; }
 }
 
+// Opt-in effect acceptance (OMC_EFFECT_ACCEPT=1). A call that performs a protected effect is refused with a pointer to
+// effect_commit, which sends the effect to the provider. The model cannot edit the rules file. With an invalid rules file,
+// shell and MCP calls are refused, because their effects cannot be checked.
+function evaluateEffectAccept(toolName, data, omcRoot) {
+  const toolInput = data?.tool_input ?? data?.toolInput ?? {};
+  const refuse = (reason) => ({
+    continue: true,
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+  });
+  if (isEffectRulesWrite(toolName, toolInput)) {
+    return refuse('[EFFECT ACCEPT] The effect rules file is not writable by the model; the owner edits it.');
+  }
+  const loaded = loadEffectAcceptRules(join(omcRoot, EFFECT_ACCEPT_RULES_FILE));
+  if (loaded.error) {
+    if (!isGuardedToolName(toolName)) return null;
+    return refuse(`[EFFECT ACCEPT] The effect rules file is invalid (${loaded.error}); shell and MCP calls are refused until the owner fixes it.`);
+  }
+  const rule = findProtectedRule(loaded.rules, toolName, toolInput);
+  if (!rule) return null;
+  return refuse(`[EFFECT ACCEPT] ${toolName} performs the protected effect "${rule.effect_kind}" directly. Call effect_commit with effect_kind "${rule.effect_kind}", a unique effect_id and the arguments of the effect instead.`);
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3732,6 +3761,15 @@ async function main() {
       }
     }
 
+    if (process.env.OMC_EFFECT_ACCEPT === '1') {
+      const effectDeny = evaluateEffectAccept(toolName, data, omcRoot);
+      if (effectDeny) {
+        effectDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('effect-accept', effectDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(effectDeny, data);
+        return;
+      }
+    }
+
     // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
     const roleBashDeny = evaluateRoleBashGuard(toolName, data, stateDir);
     if (roleBashDeny) {
@@ -3765,6 +3803,15 @@ async function main() {
     }
     // The remind text is attached to the output of this call, unless the output denies or blocks (withContentRuleContext).
     contentRuleContext = contentDecision?.remind ?? null;
+
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
+      return;
+    }
 
     // Opt-in structured result (OMC_AGENT_YIELD=1): the agent_yield call is checked against its declaration and recorded.
     const yieldVerdict = await evaluateAgentYield(toolName, data, omcRoot);
@@ -3824,13 +3871,6 @@ async function main() {
       }
     }
 
-    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
-    const tddDeny = await evaluateTddGuard(toolName, data, directory);
-    if (tddDeny) {
-      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-      emitPreToolUseOutput(tddDeny, data);
-      return;
-    }
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -3849,6 +3889,29 @@ async function main() {
           return;
         }
         if (verdict?.context) shellCheckContext = verdict.context;
+      } catch { /* fail-open */ }
+    }
+
+    // Opt-in PR authority gate (OMC_PR_AUTHORITY_GATE=1): gh pr create is refused while the branch adds an allow rule or a hook to the
+    // settings files. Fail-open on an error in the gate itself, as the shell checks above.
+    if (process.env.OMC_PR_AUTHORITY_GATE === '1' && toolName === 'Bash') {
+      try {
+        const { evaluatePrAuthorityGate } = await import('./lib/pr-authority-gate.mjs');
+        const bashInput = data.toolInput || data.tool_input || {};
+        const gate = typeof bashInput.command === 'string'
+          ? evaluatePrAuthorityGate(bashInput.command, typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory)
+          : null;
+        if (gate) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('pr-authority-gate', gate.reason, data, stateDir),
+            },
+          }, data);
+          return;
+        }
       } catch { /* fail-open */ }
     }
 

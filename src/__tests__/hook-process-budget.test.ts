@@ -48,7 +48,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreToolUse: 2,
   PermissionRequest: 3,
   Notification: 2,
-  PostToolUse: 5,
+  PostToolUse: 4,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -69,7 +69,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreToolUse: 2,
   PermissionRequest: 4,
   Notification: 3,
-  PostToolUse: 6,
+  PostToolUse: 4,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
@@ -92,6 +92,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
+  // With OMC_GREP_CONTEXT unset the grep-context hook exits in run.cjs before its own process starts.
+  if (runner.grepContextPreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;

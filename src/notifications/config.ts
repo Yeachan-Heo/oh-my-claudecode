@@ -9,6 +9,7 @@ import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
 import { parseReplyRoutes } from "./inbound-router.js";
+import { markRoomRoutes, parseRooms } from "./room-events.js";
 import { parseXReplyConfig } from "./x-poll.js";
 import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import type {
@@ -1023,6 +1024,8 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
 
   // Routes are validated here, so a route without allowFrom fails when the config is read, not on first message.
   const routes = parseReplyRoutes(replyRaw?.routes);
+  // Rooms are read only while OMC_ROOM_EVENTS=1; without the switch every route keeps its own visible replies.
+  const rooms = process.env.OMC_ROOM_EVENTS === "1" ? parseRooms(replyRaw?.rooms, routes) : [];
 
   return {
     enabled: true,
@@ -1038,7 +1041,9 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     includePrefix: process.env.OMC_REPLY_INCLUDE_PREFIX !== "false" && (replyRaw?.includePrefix !== false),
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
-    routes,
+    mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),
+    routes: markRoomRoutes(routes, rooms),
+    rooms,
     x: parseXReplyConfig(replyRaw?.x),
   };
 }

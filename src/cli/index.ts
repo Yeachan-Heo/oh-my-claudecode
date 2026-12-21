@@ -60,6 +60,7 @@ import { crashListCommand, crashReportCommand, crashShowCommand, printCrashRepor
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
 import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
@@ -71,7 +72,8 @@ import {
   jevOnnxServeCommand,
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
-import { runTmpCommand, type TmpAction } from './commands/tmp.js';
+import { prPrecheckCommand } from './commands/pr-precheck.js';
+import { verifyPrCommand } from './commands/verify-pr.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { publicCheckCommand } from './commands/public-check.js';
 import { secretsCheckCommand } from './commands/secrets.js';
@@ -79,6 +81,7 @@ import { buildPolicyCommand } from './commands/policy.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
+import { instructionsCommand } from './commands/instructions.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
@@ -102,6 +105,8 @@ import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
+import { effectResolveCommand } from './commands/effect.js';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { skillCuratorCommand } from './commands/skill-curator.js';
@@ -123,6 +128,7 @@ import { askCommand, ASK_USAGE } from './ask.js';
 import { asideCommand } from './aside.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
+import { sandboxCommand } from './sandbox.js';
 import { undoCommand } from './undo.js';
 import { lookoutCommand } from './lookout.js';
 import { mcpFilterCommand } from './mcp-filter.js';
@@ -130,9 +136,11 @@ import { intakeCommand } from './commands/intake.js';
 import { rtkCheckCommand } from './commands/rtk-check.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
+import { fleetCommand } from './commands/fleet.js';
 import { factoryCommand } from './commands/factory.js';
 import { observeCommand } from './commands/observe.js';
 import { sshCommand } from './commands/ssh.js';
+import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { registerTermCommand } from './commands/term.js';
 import { webchatCommand } from './commands/webchat.js';
@@ -1897,13 +1905,18 @@ const tmpCmd = program
   .command('tmp')
   .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
 
+function printTmpResult(result: TmpResult): void {
+  console.log(result.output);
+  process.exitCode = result.exitCode;
+}
+
 const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
 for (const action of tmpActions) {
   tmpCmd
     .command(action)
     .description(`${action} tracked temp files`)
     .action(() => {
-      console.log(runTmpCommand(action, { cwd: process.cwd() }));
+      printTmpResult(runTmpCommand(action, { cwd: process.cwd() }));
     });
 }
 
@@ -1911,7 +1924,22 @@ tmpCmd
   .command('forget <path>')
   .description('Stop tracking a file without deleting it')
   .action((filePath: string) => {
-    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+    printTmpResult(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
+tmpCmd
+  .command('track <path> <category>')
+  .description('Track a file under the OS temp dir as test or temp (refused outside it, exit 1); clean never collects a test row, only forget or deep does')
+  .action((filePath: string, category: string) => {
+    printTmpResult(runTmpCommand('track', { cwd: process.cwd(), filePath, category }));
+  });
+
+tmpCmd
+  .command('deep')
+  .description('Delete stale OMC temp dirs and tracked files over 500 MB; lists them only (exit 1) without --yes')
+  .option('--yes', 'delete the listed items')
+  .action((options: { yes?: boolean }) => {
+    printTmpResult(runTmpCommand('deep', { cwd: process.cwd(), yes: options.yes }));
   });
 
 program
@@ -2188,6 +2216,25 @@ planCmd
   .action((file: string, options: { checkboxOnly?: boolean }) => {
     planAttestCommand(file, options);
   });
+
+// Authority-surface precheck of a pull request, read through gh (exit 3: a maintainer decides before review).
+program
+  .command('pr-precheck <pr>')
+  .description('Assess a pull request for changes to the authority surface before it is reviewed (reads through gh)')
+  .option('--repo <owner/repo>', 'Repository of the pull request (default: the one in its URL)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Exit codes: 0 allow_triage, 3 manual_required, 2 the precheck could not run.
+
+Examples:
+  $ omc pr-precheck 7 --repo owner/repo        Assess PR #7 of owner/repo
+  $ omc pr-precheck 7 --json                   Output the assessment as JSON`)
+  .action(async (pr: string, options: { repo?: string; json?: boolean }) => {
+    process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
+  });
+
+// Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
+verifyPrCommand(program);
 
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
 const kmCmd = program
@@ -2621,6 +2668,28 @@ program
   });
 
 /**
+ * Provider effects: the owner settles an effect that the provider did not confirm (outcome_unknown).
+ */
+const effectCmd = program
+  .command('effect')
+  .description('Settle provider effects that the provider did not confirm');
+
+effectCmd
+  .command('resolve <effect_id>')
+  .description('Record the owner decision for an unconfirmed effect; run from a terminal')
+  .option('--accepted', 'The effect was performed')
+  .option('--rejected', 'The effect was not performed')
+  .action((effectId: string, options: { accepted?: boolean; rejected?: boolean }) => {
+    const flags = [options.accepted ? '--accepted' : '', options.rejected ? '--rejected' : ''].filter(Boolean);
+    const result = effectResolveCommand([effectId, ...flags], {
+      stateDir: join(getOmcRoot(process.cwd()), 'state'),
+      stdinIsTTY: process.stdin.isTTY === true,
+    });
+    console.log(result.message);
+    process.exitCode = result.exitCode;
+  });
+
+/**
  * Alias retirement verifier — Issue #3711
  * Read-only eligibility check + generated closure inventory. Never deletes files.
  */
@@ -2668,6 +2737,7 @@ program
  */
 program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
+program.addCommand(sandboxCommand());
 program.addCommand(undoCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(mcpFilterCommand());
@@ -2675,11 +2745,14 @@ program.addCommand(intakeCommand());
 program.addCommand(rtkCheckCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
+program.addCommand(fleetCommand());
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
+program.addCommand(egressTunnelCommand());
+program.addCommand(mcpCommand());
+program.addCommand(instructionsCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
-program.addCommand(mcpCommand());
 program.addCommand(webchatCommand());
 program.addCommand(notifyCommand());
 program.addCommand(watchCommand());

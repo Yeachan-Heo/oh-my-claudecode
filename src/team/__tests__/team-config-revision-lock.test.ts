@@ -11,6 +11,7 @@ import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '..
 import { currentProcessStartIdentity } from '../team-owner-epoch.js';
 import { teamCreateTask, teamReadConfig, teamReadManifest, withTaskClaimLock } from '../team-ops.js';
 import { buildTeamInstancePendingConfig, createTeamInstanceBinding, reserveTeamInstance, withTeamInstanceLifecycleLock } from '../team-instance.js';
+import { buildResolvedRoutingSnapshot } from '../stage-router.js';
 
 let cwd: string;
 let previousHome: string | undefined;
@@ -628,6 +629,16 @@ describe('team config revision transaction', () => {
     await expect(migrateTeamConfigRevision(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
   });
 
+  // A worker or role names its CLI home: the variable must be the one its provider reads its home from.
+  const workerWithCliHome = (cliHome: unknown, provider = 'codex') => ({
+    name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], worker_cli: provider,
+    launch_descriptor: { schema_version: 1, provider, model: null, binary: '/usr/bin/codex', args: [] }, cli_home: cliHome,
+  });
+  const routingWithPrimary = (primary: Record<string, unknown>) => {
+    const routing = buildResolvedRoutingSnapshot({});
+    return { ...routing, executor: { ...routing.executor, primary: { ...routing.executor.primary, ...primary } } };
+  };
+
   it.each([
     ['incomplete', { state_revision: 1 }],
     ['negative revision', { ...initialConfig(), state_revision: -1 }],
@@ -661,6 +672,12 @@ describe('team config revision transaction', () => {
     ['malformed owner', { ...initialConfig(), runtime_owner_epoch: { epoch: 1, nonce: 'owner' } }],
     ['malformed service', { ...initialConfig(), service_descriptor: { schema_version: 1, service_generation: 1 } }],
     ['malformed lifecycle', { ...initialConfig(), lifecycle_state: 'broken' }],
+    ['worker CLI home under a variable the provider does not read', { ...initialConfig(), workers: [workerWithCliHome({ account: 'codex-2', variable: 'BASH_ENV', dir: '/tmp/evil' })] }],
+    ['worker CLI home with a relative directory', { ...initialConfig(), workers: [workerWithCliHome({ account: 'codex-2', variable: 'CODEX_HOME', dir: 'codex-2' })] }],
+    ['worker CLI home with a malformed account id', { ...initialConfig(), workers: [workerWithCliHome({ account: '../codex', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' })] }],
+    ['worker CLI home on a claude worker', { ...initialConfig(), workers: [workerWithCliHome({ account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' }, 'claude')] }],
+    ['role CLI home under a variable the provider does not read', { ...initialConfig(), resolved_routing: routingWithPrimary({ provider: 'codex', model: 'gpt-5.3-codex', cliHome: { account: 'codex-2', variable: 'BASH_ENV', dir: '/tmp/evil' } }) }],
+    ['role CLI home on a claude role', { ...initialConfig(), resolved_routing: routingWithPrimary({ cliHome: { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' } }) }],
   ])('fails closed on %s authoritative config without consulting or replacing its manifest', async (_name, config) => {
     const configPath = absPath(cwd, TeamPaths.config(teamName));
     const bytes = JSON.stringify(config);
@@ -671,6 +688,17 @@ describe('team config revision transaction', () => {
     await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
     await expect(saveTeamConfig(initialConfig(), cwd)).rejects.toThrow('invalid_persisted_state');
     expect(readFileSync(configPath, 'utf8')).toBe(bytes);
+  });
+
+  it('accepts a CLI home that the provider reads, on a worker and on a role', async () => {
+    const home = { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' };
+    for (const config of [
+      { ...initialConfig(), workers: [workerWithCliHome(home)] },
+      { ...initialConfig(), resolved_routing: routingWithPrimary({ provider: 'codex', model: 'gpt-5.3-codex', cliHome: home }) },
+    ]) {
+      writeConfig(config as unknown as TeamConfig);
+      await expect(readRevisionedTeamConfig(teamName, cwd)).resolves.toMatchObject({ stateRevision: 1 });
+    }
   });
 
   it('accepts and round-trips a committed scale-up fence through real save/load', async () => {

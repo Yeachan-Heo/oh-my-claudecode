@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# PSM review execution boundary (OMC_PSM_REVIEW_SANDBOX): trust class of a pull request, the policy decision,
+# the sandboxed Claude launch arguments and the executionBoundary record.
+# The review model stays on the host; only the execution of PR code is isolated, and a refused boundary never
+# falls back to the host.
+
+# Trust class of a pull request from its fork flag and its author association.
+# Usage: psm_review_trust_class <isCrossRepository> <author_association>
+# Prints collaborator | external | unknown.
+psm_review_trust_class() {
+    local cross="$1"
+    local assoc="$2"
+    case "$cross" in
+        true)
+            echo external
+            ;;
+        false)
+            case "$assoc" in
+                "") echo unknown ;;
+                OWNER|MEMBER|COLLABORATOR) echo collaborator ;;
+                *) echo external ;;
+            esac
+            ;;
+        *)
+            echo unknown
+            ;;
+    esac
+}
+
+# Trust class of a pull request: isCrossRepository from the fetch_pr JSON, author_association from the REST pull.
+# Usage: psm_review_trust <repo> <pr_number> <pr_info_json>
+psm_review_trust() {
+    local repo="$1"
+    local pr_number="$2"
+    local pr_info="$3"
+    local cross assoc
+    cross=$(printf '%s' "$pr_info" | jq -r '.isCrossRepository | tostring' 2>/dev/null || true)
+    assoc=$(gh api "repos/${repo}/pulls/${pr_number}" --jq '.author_association // ""' 2>/dev/null || true)
+    psm_review_trust_class "$cross" "$assoc"
+}
+
+# Mandatory escalation rule of one changed path. Prints the rule name; returns 1 when no rule applies.
+# The path list follows the review design of qwen-code (Apache-2.0, docs/design/2026-11-24-review-tiered-sandbox.md).
+# Usage: psm_review_path_rule <path>
+psm_review_path_rule() {
+    local path="$1"
+    local base="${path##*/}"
+    case "$path" in
+        .github/*|.claude/*|.omc/*|hooks/*|agents/*|skills/*|templates/*|*/.github/*|*/.claude/*|.husky/*|.gitmodules|.gitattributes)
+            echo ci_or_agent_config
+            return 0
+            ;;
+        patches/*|.mvn/*)
+            echo dependency_manifest
+            return 0
+            ;;
+        scripts/*|*/scripts/*)
+            echo build_or_tooling_script
+            return 0
+            ;;
+    esac
+    case "$base" in
+        CLAUDE.md|AGENTS.md|.mcp.json|settings.json|settings.local.json)
+            echo ci_or_agent_config
+            return 0
+            ;;
+        package.json|package-lock.json|pnpm-lock.yaml|yarn.lock|bun.lock|bun.lockb|.npmrc|.yarnrc|.yarnrc.yml|.pnpmfile.cjs|.pnpmfile.mjs|pom.xml|Cargo.toml|Cargo.lock|go.mod|go.sum|pyproject.toml|setup.py|requirements*.txt|Gemfile|Gemfile.lock|build.gradle*|settings.gradle*|gradlew|gradlew.bat|mvnw|mvnw.cmd)
+            echo dependency_manifest
+            return 0
+            ;;
+        Dockerfile*|docker-compose*|Makefile|*.mk|justfile|Taskfile.yml|Taskfile.yaml|turbo.json|build.js|build.mjs|build.cjs|build.ts|tsconfig*.json|vite.config.*|vitest.config.*|eslint.config.*|.eslintrc*|.prettierrc*|webpack.config.*|rollup.config.*|jest.config.*|babel.config.*|playwright.config.*)
+            echo build_or_tooling_script
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Escalation reasons of a review: manual_required from the authority precheck (exit 3), the path rules
+# of the changed files, and files_truncated when gh listed fewer files than the PR changed.
+# Usage: psm_review_escalations <pr_info_json> <precheck_rc>
+# Prints one reason per line; prints nothing when there is none.
+psm_review_escalations() {
+    local pr_info="$1"
+    local precheck_rc="$2"
+    local path rule listed changed
+    if [[ "$precheck_rc" == "3" ]]; then
+        echo manual_required
+    fi
+    while IFS= read -r path; do
+        if rule=$(psm_review_path_rule "$path"); then
+            echo "path:${rule}"
+        fi
+    done < <(printf '%s' "$pr_info" | jq -r '.files[]?.path // empty' 2>/dev/null)
+    # gh pr view --json files returns at most 100 files (GraphQL files(first: 100)); the rest of a longer PR is unchecked.
+    listed=$(printf '%s' "$pr_info" | jq -r '(.files // []) | length' 2>/dev/null || true)
+    changed=$(printf '%s' "$pr_info" | jq -r '.changedFiles // 0' 2>/dev/null || true)
+    if (( ${changed:-0} > ${listed:-0} )); then
+        echo files_truncated
+    fi
+    return 0
+}
+
+# Whether omc ships a verify-pr mode: exec runs PR code in a container (needs Docker or Podman), vm in a microVM.
+# Usage: psm_verify_pr_available <exec|vm>
+psm_verify_pr_available() {
+    local mode="$1"
+    command -v omc >/dev/null 2>&1 || return 1
+    omc verify-pr "$mode" --help >/dev/null 2>&1 || return 1
+    if [[ "$mode" == "exec" ]]; then
+        command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+# Execution boundary of a review, decided before anything is cloned or created.
+# Usage: psm_review_decide <mode> <trust> <escalations, one per line or empty>
+# Prints one line: ok|<backend>|<note> or refuse||<message>. Backend: host | cc-sandbox | container | vm.
+# The probe gate OMC_PSM_REVIEW_SANDBOX_PROBE=1 is set by the owner after tests/probe-review-sandbox.sh passed on the host.
+psm_review_decide() {
+    local mode="$1"
+    local trust="$2"
+    local escalations="$3"
+    local risky=0
+    local subject=external
+
+    case "$mode" in
+        off)
+            echo "ok|host|"
+            return 0
+            ;;
+        auto|required|tiered)
+            ;;
+        *)
+            echo "refuse||unknown OMC_PSM_REVIEW_SANDBOX value: ${mode}"
+            return 0
+            ;;
+    esac
+
+    if [[ "$trust" != "collaborator" || -n "$escalations" ]]; then
+        risky=1
+    fi
+    if [[ "$trust" == "collaborator" ]]; then
+        subject=escalated
+    fi
+
+    if [[ "${OMC_PSM_REVIEW_SANDBOX_PROBE:-}" != "1" ]]; then
+        if [[ "$mode" == "auto" ]]; then
+            echo "ok|host|sandbox probe not confirmed; review runs on the host without the sandbox"
+        else
+            echo "refuse||sandbox probe not confirmed: run tests/probe-review-sandbox.sh, then set OMC_PSM_REVIEW_SANDBOX_PROBE=1"
+        fi
+        return 0
+    fi
+
+    # Same condition as dontAsk in psm.sh: a bypass flag would override the dontAsk mode of an escalated review.
+    if [[ "$risky" -eq 1 && "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]]; then
+        echo "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator or has escalations"
+        return 0
+    fi
+
+    case "$mode" in
+        auto)
+            if [[ "$risky" -eq 0 ]]; then
+                echo "ok|cc-sandbox|"
+            elif psm_verify_pr_available exec; then
+                echo "ok|container|"
+            else
+                echo "ok|cc-sandbox|omc verify-pr exec unavailable; PR code runs under the Claude Code sandbox"
+            fi
+            ;;
+        required)
+            if [[ "$risky" -eq 0 ]]; then
+                echo "ok|cc-sandbox|"
+            elif psm_verify_pr_available exec; then
+                echo "ok|container|"
+            else
+                echo "refuse||${subject} PR needs omc verify-pr exec (Docker or Podman)"
+            fi
+            ;;
+        tiered)
+            if [[ "$risky" -eq 0 && "${OMC_PSM_REVIEW_FORCE_HARDWARE:-}" != "1" ]]; then
+                echo "ok|cc-sandbox|"
+            elif psm_verify_pr_available vm; then
+                echo "ok|vm|"
+            else
+                echo "refuse||hardware-isolated review needs omc verify-pr vm"
+            fi
+            ;;
+    esac
+    return 0
+}
+
+# Extra claude arguments of a review session: the sandbox settings file lives outside the worktree.
+# For a PR that is not from a collaborator or has escalations (dont_ask 1) claude runs in permission mode dontAsk
+# with a fixed tool list (Read, Grep, Glob, git and gh inspection, omc verify-pr exec). The list is not limited to
+# the worktree, and user-level allow rules still apply (--setting-sources user); the sandbox settings are the barrier.
+# PR code runs only through omc verify-pr exec.
+# Usage: psm_review_claude_args <backend> <dont_ask 0|1> <alias> <pr_number>
+# Prints the argument string; prints nothing for host and vm, which start no sandboxed session.
+psm_review_claude_args() {
+    local backend="$1"
+    local dont_ask="$2"
+    local alias="$3"
+    local pr_number="$4"
+    local dir settings args
+
+    case "$backend" in
+        cc-sandbox|container) ;;
+        *) return 0 ;;
+    esac
+
+    dir="${HOME}/.psm/review-sandbox"
+    settings="${dir}/${alias}-pr-${pr_number}.json"
+    mkdir -p "$dir"
+    printf '%s\n' '{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false}}' > "$settings"
+
+    args="--settings $(printf '%q' "$settings") --setting-sources user"
+    if [[ "$dont_ask" == "1" ]]; then
+        args+=" --permission-mode dontAsk --allowedTools \"Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(omc verify-pr exec:*)\""
+    fi
+    printf '%s' "$args"
+}
+
+# executionBoundary record of a review session.
+# Usage: psm_review_boundary_json <policy> <trust> <backend> <note> <escalations, one per line or empty>
+psm_review_boundary_json() {
+    jq -n -c \
+        --arg policy "$1" \
+        --arg trust "$2" \
+        --arg backend "$3" \
+        --arg note "$4" \
+        --arg escalations "$5" \
+        '{policy: $policy, trust: $trust, backend: $backend, escalationReasons: ($escalations | split("\n") | map(select(. != ""))), note: $note}'
+}

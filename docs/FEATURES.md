@@ -296,6 +296,20 @@ All state is persisted to `.omc/state/autopilot-state.json` and includes:
 
 ---
 
+## Egress Tunnel over SSH
+
+An opt-in way for a remote host to reach HTTPS through this machine when its own route is unreliable. `omc egress-tunnel` runs a proxy that listens on `127.0.0.1` only, and keeps an SSH reverse forward from the remote host to that proxy. Off unless `OMC_EGRESS_TUNNEL=1` is set.
+
+```bash
+OMC_EGRESS_TUNNEL=1 omc egress-tunnel --ssh-host runtime-host --local-port 18080 --remote-port 18080
+```
+
+The command prints `export HTTPS_PROXY=http://127.0.0.1:18080` for the remote host, which then sends its HTTPS requests to its own loopback port. The ssh alias is a config alias; an alias that starts with a dash is refused before ssh runs.
+
+The proxy accepts only `CONNECT host:443`. It resolves the host and dials only globally routable addresses, IPv4 first. Plain requests are refused, except a `GET` for `reverse-proxy-health.invalid`, which gets `204` from the proxy itself with no network access.
+
+ssh is started with fixed options (`ExitOnForwardFailure=yes`, `BatchMode=yes`, server keep-alives). When it exits, the supervisor waits `--retry-delay` seconds and starts it again; the proxy keeps running. `--cleanup-stale-listener` ends, after an exit, an `sshd` or `sshd-session` process of the same user that still holds the remote port. It never ends another user's process and needs no sudo.
+
 ## See Also
 
 - [CHANGELOG.md](../CHANGELOG.md) - Version history
@@ -456,13 +470,16 @@ Read assistant replies aloud, speak requests into a tmux pane, and start a turn 
 | `OMC_VOICE` | off | `1` turns the voice feature on. It reads the reply of a Stop aloud, except the Stops that the guards before the speech step end (context limit, critical context, user abort, auth error, scheduled wakeup, pending background work); those replies are not spoken. Read in `scripts/lib/voice-speak.mjs`. Only the plugin hook speaks: the standalone `persistent-mode.mjs` copy that the installer puts in `templates/hooks` has no voice code and stays silent. `omc voice status` also prints the switch. It also adds a spoken-request note to prompts within 60 seconds of a spoken request, read by `scripts/keyword-detector.mjs`. The marker and the speech record are shared by all sessions of the state directory: the first prompt, in any session, that reaches the hook within 60 seconds takes the note and stops the speech, so with several Claude sessions open the note can land in another session than the one that heard the request. |
 | `OMC_VOICE_LANG` | `en` | Language for the speech text (`en` or `pl`). |
 | `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
-| `OMC_VOICE_TTS_CMD` | platform engine | Argv template that speaks a reply, with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
+| `OMC_VOICE_TTS_CMD` | platform engine | Argv template that speaks a reply, with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. A template with `{audio_path}` is refused with a message that names `OMC_VOICE_TTS_WAV_CMD`. |
+| `OMC_VOICE_TTS_WAV_CMD` | off; unset, the platform file form (`say -o` on macOS, `espeak-ng -w` on Linux) | Argv template that writes a WAV file, for Telegram voice notes only, with `{text_path}`, `{audio_path}` (the file to write) and `{voice}`; run without a shell. It must contain `{audio_path}`. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
 | `OMC_VOICE_REC_CMD` | SoX `rec`, else ffmpeg | Argv template with `{audio_path}`; runs until it exits. |
 | `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
 | `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
 | `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
 | `OMC_VOICE_WAKE_CMD` | none | Your detector process. It gets `OMC_VOICE_WAKE_TRIGGERS` (JSON) and prints one line per detection. The line must contain a trigger as a substring (after lower-casing and space normalization): a line with `hey_omc` or with no trigger does not start a turn, and a banner that repeats a trigger starts one. Print the matched trigger text. |
+| `OMC_VOICE_TELEGRAM` | off | `1` transcribes Telegram voice messages that reply to a registered session message and injects the text as `[voice] <text>`. Needs reply listening (`OMC_REPLY_ENABLED`), `ffmpeg` and a speech recognizer (`OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL`). Messages over 120 seconds or 20 MB are dropped; a recognizer that takes over 60 seconds is abandoned. |
+| `OMC_VOICE_TELEGRAM_REPLY` | off | `1` sends a `session-idle` reply as a Telegram voice note (OGG/Opus, replying to the text message) when the last voice message was delivered to this session within the previous 10 minutes. The voice note goes to the chat and bot of the `session-idle` Telegram config, only when that config is enabled. Needs `ffmpeg` and a file engine (`OMC_VOICE_TTS_WAV_CMD` or the platform default); without `ffmpeg` nothing is sent by voice, and the reason is written to `reply-listener.log` in the state directory. The voice note reads the same reply text as the text message, so it also needs `OMC_NOTIFY_LAST_REPLY=1`. |
 
 The speech engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
 Speech stops when a spoken request arrives, or on the stop phrase.

@@ -229,7 +229,7 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       const secret = 'A'.repeat(48);
       const r = f.run(
         { hook_event_name: 'StopFailure', session_id: 's1', error: 'rate_limit', error_details: `quota ${secret}` },
-        { OMC_TEAM_WORKER: 'team/worker-1' },
+        { OMC_ACCOUNTS_WORKER_ID: 'worker-1' },
       );
       expect(r.status).toBe(0);
       const out = JSON.parse(r.out);
@@ -240,7 +240,7 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(out.terminalSequence).not.toContain('s1');
       const text = readFileSync(join(f.accounts, 'failures.jsonl'), 'utf8');
       expect(text.trim().split('\n')).toHaveLength(1);
-      expect(JSON.parse(text)).toMatchObject({ session_id: 's1', error: 'rate_limit', worker_id: 'team/worker-1' });
+      expect(JSON.parse(text)).toMatchObject({ session_id: 's1', error: 'rate_limit', worker_id: 'worker-1' });
       expect(text).not.toContain(secret);
     });
 
@@ -268,6 +268,87 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       const f = fixture();
       f.run({ hook_event_name: 'StopFailure', session_id: 's1', error: 'Rate Limit!' });
       expect(JSON.parse(readFileSync(join(f.accounts, 'failures.jsonl'), 'utf8').trim()).error).toBe('unknown');
+    });
+  });
+
+  describe('rate limit in a session without the gateway', () => {
+    const ACCOUNTS = require('../../../scripts/provider/lib/accounts.cjs');
+    // A profile of two accounts with a state directory of the case; the hook reads the profile named by OMC_ACCOUNTS_PROFILE.
+    function pool(f) {
+      const keyFile = join(f.dir, 'main.token');
+      writeFileSync(keyFile, 'FAKE-KEY-NOTICE-0001\n', { mode: 0o600 });
+      const providers = join(f.dir, 'providers.jsonc');
+      const account = (id) => ({ id, label: id, type: 'oauth-token', key: { file: keyFile } });
+      const profile = {
+        baseUrl: 'https://llm.acme.example/anthropic',
+        accounts: [account('main'), account('spare')],
+        accountPool: { enabled: true },
+        stateDir: join(f.dir, 'state'),
+        shimNames: [],
+        models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' },
+        modelIdPrefixes: ['acme-'],
+        roles: ['executor'],
+        limits: { maxSessions: 6 },
+      };
+      writeFileSync(providers, json({ defaultProfile: 'acme', profiles: { acme: profile } }), { mode: 0o600 });
+      const hookEnv = { OMC_PROVIDER_PROFILES_FILE: providers, OMC_ACCOUNTS_PROFILE: 'acme' };
+      const { profile: loaded } = loadProfile({ ...f.env, ...hookEnv });
+      return { ...f, loaded, hookEnv, env: { ...f.env, ...hookEnv } };
+    }
+    const rateLimit = (session) => ({ hook_event_name: 'StopFailure', session_id: session, error: 'rate_limit' });
+
+    it('writes one notice row with the next account and a terminal sequence that carries the resume command', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      const r = p.run(rateLimit('s1'), p.hookEnv);
+      expect(r.status).toBe(0);
+      const file = join(p.accounts, 'notices', 's1.json');
+      const text = readFileSync(file, 'utf8');
+      expect(text.trim().split('\n')).toHaveLength(1);
+      const notice = JSON.parse(text);
+      expect(notice).toMatchObject({ session_id: 's1', error: 'rate_limit', account: 'main', next: 'spare' });
+      expect(notice.command).toContain('--resume-on spare --session s1');
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      const sequence = JSON.parse(r.out).terminalSequence;
+      expect(sequence).toContain(`\x1b]2;${notice.command}\x07`);
+      expect(sequence).toContain('OMC: account limit reached, continue with the command in the status line');
+      expect(text).not.toContain('FAKE-KEY');
+      expect(sequence).not.toContain('FAKE-KEY');
+      expect(JSON.parse(readFileSync(join(p.accounts, 'failures.jsonl'), 'utf8')).error).toBe('rate_limit');
+    });
+
+    it('writes no notice in a gateway session, where the gateway moves the requests', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      const r = p.run(rateLimit('s1'), { ...p.hookEnv, OMC_ACCOUNT_POOL: 'anthropic' });
+      expect(existsSync(join(p.accounts, 'notices'))).toBe(false);
+      expect(JSON.parse(r.out).terminalSequence).not.toContain('\x1b]2;');
+    });
+
+    it('names no next account when every account is benched, and keeps the plain terminal sequence', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      for (const account of ['main', 'spare']) ACCOUNTS.markFailure(p.loaded, p.env, { account, reason: 'retry_after', resetAt: Date.now() + 3_600_000 });
+      const r = p.run(rateLimit('s1'), p.hookEnv);
+      const notice = JSON.parse(readFileSync(join(p.accounts, 'notices', 's1.json'), 'utf8'));
+      expect(notice).toMatchObject({ account: 'main', next: null, command: null });
+      expect(JSON.parse(r.out).terminalSequence).not.toContain('\x1b]2;');
+    });
+
+    it('removes the notice when the session ends a turn', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      p.run(rateLimit('s1'), p.hookEnv);
+      expect(existsSync(join(p.accounts, 'notices', 's1.json'))).toBe(true);
+      p.run({ hook_event_name: 'Stop', session_id: 's1' }, p.hookEnv);
+      expect(existsSync(join(p.accounts, 'notices', 's1.json'))).toBe(false);
+    });
+
+    it('writes no notice for an error other than rate_limit', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      p.run({ hook_event_name: 'StopFailure', session_id: 's1', error: 'billing_error' }, p.hookEnv);
+      expect(existsSync(join(p.accounts, 'notices'))).toBe(false);
     });
   });
 });
@@ -402,6 +483,7 @@ describe('accounts-view', () => {
       'account changed from b to a (back to the pinned account)',
     );
     expect(view.causeWord('auth_rejected')).toBe('auth rejected');
+    expect(view.causeWord('rate_limit')).toBe('limit');
     expect(view.causeWord('something_new')).toBe('something_new');
   });
 

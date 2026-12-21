@@ -39,9 +39,12 @@ export const TOOL_CATEGORIES = {
   REPORT_METRIC: 'report-metric',
   BINARY: 'binary',
   MEMORY_DIRECTIVES: 'memory-directives',
+  SANDBOX: 'sandbox',
+  EFFECT: 'effect',
   ARTIFACT: 'artifact',
   HOMEASSISTANT: 'homeassistant',
   VOICE: 'voice',
+  CHANNELS: 'channels',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

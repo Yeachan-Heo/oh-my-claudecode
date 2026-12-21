@@ -40,9 +40,12 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'acp': 'acp',
   'binary': 'binary',
   'memory-directives': 'memory-directives',
+  'sandbox': 'sandbox',
+  'effect': 'effect',
   'artifact': 'artifact',
   'homeassistant': 'homeassistant',
   'voice': 'voice',
+  'channels': 'channels',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -61,9 +64,12 @@ const OPT_IN_GROUPS = [
   'acp',
   'binary',
   'memory-directives',
+  'sandbox',
+  'effect',
   'artifact',
   'homeassistant',
   'voice',
+  'channels',
 ];
 
 function parseGroupList(value) {

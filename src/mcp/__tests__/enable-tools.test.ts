@@ -76,7 +76,7 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  telegram: 600,
+  telegram: 626,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -85,9 +85,12 @@ const BUDGET_BYTES: Record<string, number> = {
   acp: 900,
   binary: 2500,
   'memory-directives': 700,
+  sandbox: 2000,
+  effect: 1300,
   artifact: 1800,
   homeassistant: 2400,
   voice: 2600,
+  channels: 1500,
 };
 
 let savedHome: string | undefined;

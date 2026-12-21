@@ -1,0 +1,184 @@
+/* global process */
+// Claude workers of the account pool resume after the StopFailure hook reports a limit or a rejected login: the wrapper ends the child
+// (when it still runs), leases another account and starts the session again with --resume <session id>. Rows of the start go to
+// workers.jsonl (resumed_on, pool_exhausted, resume_limit). The fake `claude` runs the real hook script (scripts/accounts-notice.mjs)
+// with the environment it was given, so the worker id and the state directory are checked end to end. Keys are fixtures.
+import { describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
+import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
+
+const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
+const NOTICE_SCRIPT = fileURLToPath(new URL('../../../scripts/accounts-notice.mjs', import.meta.url));
+
+const GATEWAY_PORT = 41008;
+// The gateway keys the lead of an account session carries (see worker-accounts.test.mjs).
+const LEAD_GATEWAY = {
+  OMC_ACCOUNT_POOL: 'anthropic',
+  OMC_ALLOW_LOOPBACK_PROXY_PORT: String(GATEWAY_PORT),
+  ANTHROPIC_BASE_URL: `http://127.0.0.1:${GATEWAY_PORT}`,
+  ANTHROPIC_CUSTOM_HEADERS: 'x-omc-accounts-token: client-token-0123',
+  OMC_ACCOUNTS_PROFILE: 'acme',
+  OMC_ACCOUNTS_GUARD: '{}',
+};
+
+// Fake `claude`. It records each run (argv, token, worker id, state directory) in <home>/runs/<n>.json. The first FAKE_FAIL_RUNS runs
+// report FAKE_ERROR through the real hook. A failing run then stays alive (FAKE_ALIVE=1, until killed; it ends by itself after 15 s so
+// that a failing test cannot leave it behind) or exits with code 1. Later runs succeed.
+const FAKE_CLAUDE = [
+  `#!${process.execPath}`,
+  "const fs = require('node:fs');",
+  "const { spawnSync } = require('node:child_process');",
+  'const home = process.env.HOME;',
+  "fs.mkdirSync(home + '/runs', { recursive: true });",
+  "const n = fs.readdirSync(home + '/runs').length + 1;",
+  'const argv = process.argv.slice(2);',
+  "const at = (name) => { const k = argv.indexOf(name); return k < 0 ? null : argv[k + 1]; };",
+  "const sessionId = at('--session-id') || at('--resume');",
+  "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null }));",
+  "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
+  'if (n <= Number(process.env.FAKE_FAIL_RUNS || 0)) {',
+  "  spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' });",
+  "  if (process.env.FAKE_ALIVE === '1') setTimeout(() => process.exit(1), 15000);",
+  '  else process.exit(1);',
+  '} else {',
+  '  process.exit(0);',
+  '}',
+  '',
+].join('\n');
+
+const account = (id, key) => ({ id, label: `label of ${id}`, type: 'oauth-token', key });
+const tokenOf = (id) => `oauth-fixture-${id}-TOKEN-0123456789`;
+
+describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude pool worker after a failure row', () => {
+  const tmp = makeTmp('provider-worker-resume-');
+  const fake = join(tmp.dir, 'fake-claude');
+  writeFileSync(fake, FAKE_CLAUDE, { mode: 0o755 });
+  chmodSync(fake, 0o755);
+  let counter = 0;
+
+  // A fresh profile with process transport (or gateway), keys outside the directories the tests read.
+  const fixture = (accountList, transport) => {
+    const n = ++counter;
+    const dir = join(tmp.dir, `f${n}`);
+    const { env } = writeProfile(join(dir, 'cfg'), { apiKey: undefined, accounts: accountList, accountPool: { enabled: true, transport } }, { tuned: false });
+    mkdirSync(join(dir, 'work'), { recursive: true });
+    const home = env.HOME;
+    mkdirSync(home, { recursive: true });
+    const state = join(dir, 'cfg', 'state', 'accounts');
+    const stateFile = (name) => join(dir, 'cfg', 'state', name);
+    const rowsOf = (name) => (existsSync(stateFile(name)) ? readFileSync(stateFile(name), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
+    const runs = () => {
+      const dir = join(home, 'runs');
+      return existsSync(dir) ? readdirSync(dir).map((_, i) => JSON.parse(readFileSync(join(dir, `${i + 1}.json`), 'utf8'))) : [];
+    };
+    const run = (extraEnv = {}) => {
+      rmSync(join(home, 'runs'), { recursive: true, force: true });
+      return spawnSync(process.execPath, [WORKER_SCRIPT, '--model', 'opus'], {
+        encoding: 'utf8',
+        cwd: join(dir, 'work'),
+        timeout: 60_000,
+        env: {
+          ...env,
+          OMC_PROVIDER_CLAUDE_BIN: fake,
+          FAKE_NOTICE: NOTICE_SCRIPT,
+          OMC_TEAM_WORKER: 'team-a/executor-1',
+          OMC_TEAM_NAME: 'team-a',
+          OMC_TEAM_ROLE: 'critic',
+          ...extraEnv,
+        },
+      });
+    };
+    return { dir, home, env, state, rowsOf, runs, run };
+  };
+  const keyFile = (value) => fakeKeyFile(join(tmp.dir, `keys-${++counter}`), value);
+  const pool = (ids) => ids.map((id) => account(id, { file: keyFile(tokenOf(id)) }));
+
+  it('rate_limit on account a stops the live child, starts the session again with --resume on account b, and writes resumed_on', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1' });
+    expect(r.status, r.stderr).toBe(0);
+    const runs = f.runs();
+    expect(runs).toHaveLength(2);
+    const sessionId = runs[0].argv[runs[0].argv.indexOf('--session-id') + 1];
+    expect(sessionId).toBeTruthy();
+    expect(runs[0].token).toBe(tokenOf('a'));
+    expect(runs[1].token).toBe(tokenOf('b'));
+    expect(runs[1].argv).toEqual(expect.arrayContaining(['--resume', sessionId]));
+    expect(runs[1].argv).not.toContain('--session-id');
+    // The hook row carries the worker id of this start and the child gets the pool's state directory.
+    expect(runs[0].workerId).toBeTruthy();
+    expect(runs[1].workerId).toBe(runs[0].workerId);
+    expect(runs[0].stateDir).toBe(f.state);
+    const resumed = f.rowsOf('workers.jsonl').filter((row) => row.result === 'resumed_on');
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0]).toMatchObject({ session_id: sessionId, error: 'rate_limit', account: 'b' });
+    // The account of the failed run is benched for the first rung of the ladder (5 minutes).
+    const bench = f.rowsOf(join('accounts', 'journal.jsonl')).find((row) => row.reason === 'rate_limit' && row.from === 'a');
+    expect(bench).toBeDefined();
+    const left = bench.reset - Date.now();
+    expect(left).toBeGreaterThan(4 * 60_000);
+    expect(left).toBeLessThanOrEqual(5 * 60_000);
+    expect(r.stderr).toContain('resumed');
+  }, 60_000);
+
+  it('a child that exits by itself after a failure row is resumed the same way', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'billing_error' });
+    expect(r.status, r.stderr).toBe(0);
+    const runs = f.runs();
+    expect(runs).toHaveLength(2);
+    expect(runs[1].token).toBe(tokenOf('b'));
+    expect(f.rowsOf('workers.jsonl').filter((row) => row.result === 'resumed_on')).toHaveLength(1);
+    expect(f.rowsOf(join('accounts', 'journal.jsonl')).some((row) => row.reason === 'billing' && row.from === 'a')).toBe(true);
+  }, 60_000);
+
+  it('authentication_failed benches the account with reason auth_rejected and never resumes', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'authentication_failed' });
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.runs()).toHaveLength(1);
+    expect(f.rowsOf('workers.jsonl').some((row) => row.result === 'resumed_on')).toBe(false);
+    expect(f.rowsOf(join('accounts', 'journal.jsonl')).some((row) => row.reason === 'auth_rejected' && row.from === 'a')).toBe(true);
+  }, 60_000);
+
+  it('a third limit in one task writes resume_limit and starts no fourth run (two resumes per task)', () => {
+    const f = fixture(pool(['a', 'b', 'c']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '3', FAKE_ERROR: 'rate_limit' });
+    expect(r.status, r.stderr).toBe(1);
+    const runs = f.runs();
+    expect(runs.map((run) => run.token)).toEqual([tokenOf('a'), tokenOf('b'), tokenOf('c')]);
+    const rows = f.rowsOf('workers.jsonl');
+    expect(rows.filter((row) => row.result === 'resumed_on')).toHaveLength(2);
+    expect(rows.filter((row) => row.result === 'resume_limit')).toHaveLength(1);
+    expect(rows.find((row) => row.result === 'resume_limit')).toMatchObject({ error: 'rate_limit' });
+  }, 60_000);
+
+  it('gateway transport: a limit row writes pool_exhausted and does not resume (the gateway already rotated every account)', () => {
+    const f = fixture(pool(['a', 'b']), 'gateway');
+    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state, FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit' });
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.runs()).toHaveLength(1);
+    const rows = f.rowsOf('workers.jsonl');
+    expect(rows.some((row) => row.result === 'pool_exhausted' && row.error === 'rate_limit')).toBe(true);
+    expect(rows.some((row) => row.result === 'resumed_on')).toBe(false);
+  }, 60_000);
+
+  it('a child that ends without a failure row is not resumed', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '0' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(f.runs()).toHaveLength(1);
+    expect(f.rowsOf('workers.jsonl').some((row) => row.result === 'resumed_on')).toBe(false);
+  }, 60_000);
+
+  it('a failure row of another start (another worker id) does not resume this child', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ALIEN: '1' });
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.runs()).toHaveLength(1);
+    expect(f.rowsOf('workers.jsonl').some((row) => row.result === 'resumed_on')).toBe(false);
+  }, 60_000);
+});

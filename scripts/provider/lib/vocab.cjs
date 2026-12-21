@@ -70,6 +70,7 @@ const ACCOUNT_REASONS = Object.freeze({
   BILLING: 'billing',
   FORBIDDEN: 'forbidden',
   THROTTLE_LIMIT: 'throttle_limit',
+  RATE_LIMIT: 'rate_limit',
   AUTH_REJECTED: 'auth_rejected',
   FALLBACK_PROFILE: 'fallback_profile',
 });
@@ -104,6 +105,10 @@ const WORKER_EVENT_RESULTS = Object.freeze({
   ABORTED_BAD_CONFIG: 'aborted-bad-config',
   ABORTED_NO_ROLE: 'aborted-no-role',
   ABORTED_NO_SLOT: 'aborted-no-slot',
+  ABORTED_NO_ACCOUNT: 'aborted-no-account',
+  RESUMED_ON: 'resumed_on',
+  POOL_EXHAUSTED: 'pool_exhausted',
+  RESUME_LIMIT: 'resume_limit',
   END: 'end',
   INTEGRITY: 'integrity',
 });

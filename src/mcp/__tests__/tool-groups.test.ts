@@ -46,12 +46,18 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has seventeen opt-in groups, each a category of the registry', () => {
-    // The earlier opt-in groups, plus acp, binary, memory-directives, artifact, homeassistant and voice (voice last).
-    expect(OPT_IN_GROUPS).toHaveLength(17);
+  it('has twenty opt-in groups, each a category of the registry', () => {
+    // The eleven earlier opt-in groups, plus acp, binary, memory-directives, sandbox, effect, artifact, homeassistant,
+    // voice and channels (channels last).
+    expect(OPT_IN_GROUPS).toHaveLength(20);
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
+    expect(OPT_IN_GROUPS).toContain('memory-directives');
+    expect(OPT_IN_GROUPS).toContain('sandbox');
+    expect(OPT_IN_GROUPS).toContain('effect');
     expect(OPT_IN_GROUPS).toContain('homeassistant');
+    expect(OPT_IN_GROUPS).toContain('voice');
+    expect(OPT_IN_GROUPS).toContain('channels');
     for (const group of OPT_IN_GROUPS) {
       expect(Object.values(TOOL_CATEGORIES)).toContain(group);
       expect(SHARED_GROUP_MAP[group], group).toBe(group);
