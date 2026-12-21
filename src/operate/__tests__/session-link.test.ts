@@ -18,6 +18,11 @@ const SESSION_START = join(REPO_ROOT, 'scripts', 'session-start.mjs');
 
 const tmuxExecMock = vi.mocked(tmuxExec);
 
+/** The arguments of a tmux call without its `-S <socket>` prefix. */
+function withoutSocket(args: string[]): string[] {
+  return args[0] === '-S' ? args.slice(2) : args;
+}
+
 describe('SessionStart marker carries the tmux pane', () => {
   let repo: string;
   let home: string;
@@ -102,7 +107,8 @@ describe('session link', () => {
     repo = makeRepo('session-link');
     omcRoot = getOmcRoot(repo);
     tmuxExecMock.mockReset();
-    tmuxExecMock.mockImplementation((args: string[]) => {
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
       const body = args[0] === '-S' ? args.slice(2) : args;
       if (body[0] === 'display-message') return '4242\n';
       throw new Error(`unexpected tmux call: ${args.join(' ')}`);
@@ -164,7 +170,8 @@ describe('session link', () => {
   });
 
   it('starts a session in a new pane with --session-id when claude supports the flag (drogi B)', async () => {
-    tmuxExecMock.mockImplementation((args: string[]) => {
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
       if (args[0] === 'display-message') return '4242\n';
       if (args[0] === 'new-window') {
         const command = args[args.length - 1];
@@ -193,7 +200,8 @@ describe('session link', () => {
   });
 
   it('starts plain claude without the flag and takes the session id from the marker when the flag is missing', async () => {
-    tmuxExecMock.mockImplementation((args: string[]) => {
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
       if (args[0] === 'display-message') return '4242\n';
       if (args[0] === 'new-window') {
         expect(args[args.length - 1]).toBe('claude');
@@ -215,7 +223,8 @@ describe('session link', () => {
   });
 
   it('blocks when no start marker for the new pane appears within 30 s', async () => {
-    tmuxExecMock.mockImplementation((args: string[]) => {
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
       if (args[0] === 'display-message') return '4242\n';
       if (args[0] === 'new-window') return '%9\n';
       if (args[0] === 'set-option') return '';
@@ -236,7 +245,8 @@ describe('session link', () => {
 
   it('keeps the pane of a session it starts after claude exits, so a restart can respawn it', async () => {
     const calls: string[][] = [];
-    tmuxExecMock.mockImplementation((args: string[]) => {
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
       calls.push(args);
       if (args[0] === 'display-message') return '4242\n';
       if (args[0] === 'new-window') {
@@ -285,7 +295,8 @@ describe('session link', () => {
   });
 
   it('does not take a marker written before the new pane was launched (path B)', async () => {
-    tmuxExecMock.mockImplementation((args: string[]) => {
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
       const body = args[0] === '-S' ? args.slice(2) : args;
       if (body[0] === 'display-message') return '4242\n';
       if (body[0] === 'new-window') {
