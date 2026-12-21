@@ -367,6 +367,29 @@ describe('doc-sync scan', () => {
     expect(usage?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
+  it('ignores parentheses inside a quoted link title when extracting the destination', () => {
+    for (const title of ['"parse("', "'parse('"] ) {
+      const cwd = makeRepo();
+      write(cwd, 'README.md', `# Demo\n\nSee [source](./src/old.ts ${title}).\n`);
+      git(cwd, ['add', '-A']);
+      git(cwd, ['commit', '-q', '-m', 'quoted link title']);
+
+      const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+      expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+    }
+  });
+
+  it('ends a fenced code block inside a blockquote when the blockquote ends', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\n> ```\n> example\n\n## Security\n\nSee `src/old.ts`.\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'quoted fence']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
   it('resolves reference-style link destinations placed on the following line', () => {
     const cwd = makeRepo();
     write(cwd, 'README.md', '# Demo\n\nSee [source][impl].\n\n[impl]:\n  ./src/old.ts\n');

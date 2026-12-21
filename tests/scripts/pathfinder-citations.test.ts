@@ -254,6 +254,8 @@ describe('pathfinder check-citations.mjs', () => {
     ['== calls ===>', '==>'],
     ['-- calls ---', '-->'],
     ['== calls ===', '==>'],
+    ['-- calls --x', '-->'],
+    ['-- calls --o', '-->'],
   ])('does not let inline-label stripping cross a lengthened arrow %s', (firstEdge, secondEdge) => {
     writeArtifacts({
       flowchart: [

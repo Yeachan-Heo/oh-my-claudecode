@@ -208,7 +208,7 @@ function stripEdgeLabels(text) {
   const masked = maskInlineContexts(out);
   const spans = [];
   const patterns = [
-    /(?<!-)--\s+[\s\S]+?\s+(--+>|---+(?![->]))/g,
+    /(?<!-)--\s+[\s\S]+?\s+(--+>|---+(?![->])|--+[ox](?![\w-]))/g,
     /(?<!=)==\s+[\s\S]+?\s+(={2,}>|={3,}(?![=>]))/g,
     /(?<![-.])-[.]\s+[\s\S]+?\s+([.]->|[.]-(?!>))/g,
   ];

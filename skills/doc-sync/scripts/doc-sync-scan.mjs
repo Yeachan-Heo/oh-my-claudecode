@@ -174,18 +174,31 @@ function dirtyDocs() {
   return dirty;
 }
 
-function stripBlockquotePrefix(line) {
+function parseBlockquoteLine(line) {
   let rest = line;
+  let depth = 0;
   for (;;) {
     const match = rest.match(/^ {0,3}>[ \t]?(.*)$/);
-    if (match === null) return rest;
+    if (match === null) return { raw: line, content: rest, depth };
+    depth += 1;
     rest = match[1];
   }
 }
 
+function stripBlockquotePrefixes(line, count) {
+  let rest = line;
+  for (let i = 0; i < count; i += 1) {
+    const match = rest.match(/^ {0,3}>[ \t]?(.*)$/);
+    if (match === null) return rest;
+    rest = match[1];
+  }
+  return rest;
+}
+
 function riskyHeadings(text) {
   const risky = [];
-  const lines = text.split(/\r?\n/).map(stripBlockquotePrefix);
+  const nodes = text.split(/\r?\n/).map(parseBlockquoteLine);
+  const lines = nodes.map((node) => node.content);
   const setextUnderline = /^ {0,3}(?:=+|-+)[ \t]*$/;
   const riskyTitle = (title) => {
     if (RISKY_HEADINGS.some((word) => new RegExp(`\\b${escapeRegExp(word)}\\b`, 'i').test(title))) {
@@ -194,19 +207,29 @@ function riskyHeadings(text) {
   };
   let fenceChar = null;
   let fenceLength = 0;
+  let fenceDepth = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fence = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceChar !== null && fenceDepth > 0 && nodes[i].depth < fenceDepth) {
+      fenceChar = null;
+      fenceLength = 0;
+      fenceDepth = 0;
+    }
     if (fenceChar === null) {
+      const fence = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
       if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
         fenceChar = fence[1][0];
         fenceLength = fence[1].length;
+        fenceDepth = nodes[i].depth;
         continue;
       }
     } else {
+      const candidate = fenceDepth > 0 ? stripBlockquotePrefixes(nodes[i].raw, fenceDepth) : nodes[i].raw;
+      const fence = candidate.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
       if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
         fenceChar = null;
         fenceLength = 0;
+        fenceDepth = 0;
       }
       continue;
     }
@@ -247,10 +270,21 @@ function markdownLinkTargets(text) {
     while (j < text.length && /\s/.test(text[j])) j++;
     const innerStart = j;
     let depth = 1;
+    let titleQuote = null;
     while (j < text.length) {
       const char = text[j];
       if (char === '\\' && j + 1 < text.length) {
         j += 2;
+        continue;
+      }
+      if (titleQuote !== null) {
+        if (char === titleQuote) titleQuote = null;
+        j++;
+        continue;
+      }
+      if ((char === '"' || char === "'") && (j === innerStart || /\s/.test(text[j - 1]))) {
+        titleQuote = char;
+        j++;
         continue;
       }
       if (char === '(') depth += 1;
