@@ -679,7 +679,7 @@ function lexShell(text) {
         const open = opens.pop();
         if (!record && bracketAfter && open !== undefined) bracketAfter[open] = k + 1;
         k++;
-      } else if (ch === ';' || ch === '\n' || ch === '\r') break;
+      } else if (ch === ';') break;
       else k++;
     }
     if (opens.length > 0 && !record && bracketAfter) {
@@ -833,6 +833,7 @@ function lexShell(text) {
         const next = skipContinuations(k + 1, limit);
         if (next < limit && text[next] === '(') {
           k = skipRawParen(next + 1, limit, record);
+          expansionEnds.add(k);
           continue;
         }
       }
@@ -1683,6 +1684,7 @@ function lexShell(text) {
         shut(i);
         if (shellStates.length > 1) shellStates.pop();
         if (isFunction) {
+          wordJoinAt[i + 1] = 0;
           shellState().commandStart = true;
           shellState().atWordStart = true;
         } else consumeWord(shellState());
