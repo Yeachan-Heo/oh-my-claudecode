@@ -303,4 +303,72 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
     expect(onExit).toHaveBeenCalledTimes(1);
     errorLog.mockRestore();
   });
+
+  it('keeps the automatic retry when an explicit close also fails', async () => {
+    const paths = pathsIn('retry-after-explicit-close');
+    const onExit = vi.fn();
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const server = await serve(paths, [hoverTool()], onExit);
+    const connection = await connect(paths);
+    await until(() => server.leaseCount() === 1);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    connection.close();
+    await until(() => server.leaseCount() === 0);
+
+    lockControl.failShutdown = 2;
+    vi.advanceTimersByTime(LSP_DAEMON_IDLE_MS);
+    await until(() => errorLog.mock.calls.length > 0);
+    await expect(server.close()).rejects.toThrow('process_identity_lock_timeout');
+
+    expect(onExit).not.toHaveBeenCalled();
+    expect(fs.existsSync(paths.pidPath)).toBe(true);
+
+    vi.advanceTimersByTime(LSP_DAEMON_STOP_RETRY_MS);
+    await until(() => onExit.mock.calls.length === 1);
+
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
+    expect(fs.existsSync(paths.socketPath)).toBe(false);
+    expect(onExit).toHaveBeenCalledTimes(1);
+    errorLog.mockRestore();
+  });
+
+  it('leaves a replacement daemon alone when a retry follows an onExit rejection', async () => {
+    const paths = pathsIn('retry-after-exit-rejection');
+    const first = await serve(paths, [hoverTool()], async () => {
+      throw new Error('exit failed');
+    });
+    await expect(first.close()).rejects.toThrow('exit failed');
+
+    const second = await serve(paths, [hoverTool()], vi.fn());
+    await expect(first.close()).resolves.toBeUndefined();
+
+    expect(fs.existsSync(paths.pidPath)).toBe(true);
+    expect(fs.existsSync(paths.socketPath)).toBe(true);
+    const connection = await connect(paths);
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+    await second.close();
+  });
+
+  it('records an absolute staging path when the socket path is relative', async () => {
+    const paths = pathsIn('relative-socket');
+    const socketPath = path.relative(process.cwd(), path.join(paths.dir, 'ss'));
+    cryptoControl.bytes = [0];
+
+    await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()]);
+
+    const record = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as {
+      staging?: { path?: unknown };
+    };
+    expect(typeof record.staging?.path).toBe('string');
+    expect(path.isAbsolute(record.staging?.path as string)).toBe(true);
+    expect(record.staging?.path).toBe(path.join(paths.dir, '.0'));
+
+    const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
 });

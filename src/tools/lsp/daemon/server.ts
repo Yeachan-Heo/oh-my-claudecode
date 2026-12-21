@@ -280,6 +280,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   let stopped = false;
   let closePromise: Promise<void> | undefined;
   let exitNotified = false;
+  let filesRemoved = false;
 
   const clearIdle = (): void => {
     if (idleTimer !== undefined) {
@@ -399,7 +400,8 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     fs.rmSync(options.socketPath, { force: true });
     // Node unlinks the pathname passed to listen() when the server closes. Bind a private staging name and publish it
     // only after setup, so closing this listener can never remove a replacement socket that another daemon published.
-    const stagingPath = stagingSocketPath(options.socketPath);
+    // Record the absolute path: recovery may run from another cwd and must resolve the retained socket in this directory.
+    const stagingPath = path.resolve(stagingSocketPath(options.socketPath));
     stagedSocketPath = stagingPath;
     pidRecord.staging = { path: stagingPath };
     writePidRecord(options.pidPath, pidRecord);
@@ -436,28 +438,45 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     throw error;
   }
 
-  const teardown = async (): Promise<void> => {
+  const clearStopRetry = (): void => {
     if (stopRetryTimer !== undefined) {
       clearTimeout(stopRetryTimer);
       stopRetryTimer = undefined;
     }
+  };
+
+  const scheduleStopRetry = (): void => {
+    if (stopRetryTimer === undefined) {
+      stopRetryTimer = setTimeout(() => {
+        stopRetryTimer = undefined;
+        stop();
+      }, LSP_DAEMON_STOP_RETRY_MS);
+    }
+  };
+
+  const teardown = async (): Promise<void> => {
     clearIdle();
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    const removeOwnedFiles = (): void => {
-      // Only the files that this daemon wrote are removed: a daemon that replaced this one's pid file is left alone.
-      if (ownsPidFile(options.pidPath)) {
-        if (process.platform !== 'win32') removeOwnedEntry(options.socketPath, listenerIdentity);
-        fs.rmSync(options.pidPath, { force: true });
+    if (!filesRemoved) {
+      const removeOwnedFiles = (): void => {
+        // Only the files that this daemon wrote are removed: a daemon that replaced this one's pid file is left alone.
+        if (ownsPidFile(options.pidPath)) {
+          if (process.platform !== 'win32') removeOwnedEntry(options.socketPath, listenerIdentity);
+          fs.rmSync(options.pidPath, { force: true });
+        }
+      };
+      if (process.platform === 'win32') {
+        removeOwnedFiles();
+      } else {
+        const lockPath = startupLockPath(options.socketPath);
+        if (lockPath) await withProcessIdentityFileLock(lockPath, removeOwnedFiles);
+        else removeOwnedFiles();
       }
-    };
-    if (process.platform === 'win32') {
-      removeOwnedFiles();
-    } else {
-      const lockPath = startupLockPath(options.socketPath);
-      if (lockPath) await withProcessIdentityFileLock(lockPath, removeOwnedFiles);
-      else removeOwnedFiles();
+      // Cleanup is final before onExit runs, so a later retry cannot remove a replacement daemon's files.
+      filesRemoved = true;
     }
+    clearStopRetry();
     if (!exitNotified) {
       exitNotified = true;
       await options.onExit?.();
@@ -468,25 +487,19 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     if (!closePromise) {
       stopped = true;
       closePromise = teardown().catch((error: unknown) => {
-        // A stop that could not clean up, such as a directory-lock timeout, stays retryable instead of failing forever.
+        // A stop that could not clean up, such as a directory-lock timeout, stays retryable instead of failing forever, and
+        // every failed close keeps the automatic retry, including one that a caller started while a retry was pending.
         closePromise = undefined;
+        scheduleStopRetry();
         throw error;
       });
     }
     return closePromise;
   };
 
-  /** Stops the daemon, and keeps retrying a teardown that failed so its files cannot outlive an idle shutdown. */
+  /** Stops the daemon from the idle timer, reporting a failed teardown while the scheduled retry keeps trying. */
   const stop = (): void => {
-    close().catch((error: unknown) => {
-      console.error(`LSP daemon stop failed: ${errorMessage(error)}`);
-      if (stopRetryTimer === undefined) {
-        stopRetryTimer = setTimeout(() => {
-          stopRetryTimer = undefined;
-          stop();
-        }, LSP_DAEMON_STOP_RETRY_MS);
-      }
-    });
+    close().catch((error: unknown) => console.error(`LSP daemon stop failed: ${errorMessage(error)}`));
   };
 
   scheduleIdle();
