@@ -230,17 +230,18 @@ function readOption(wrapper, textOptions, words, index) {
   const option = readValue(words[index]);
   if (option === null) return { next: index + 1, unreadable: true };
   const wordDynamic = Boolean(words[index].dynamic);
+  const unsafeValue = (word) => Boolean(word.unquotedDynamic || word.expanded);
   const following = words[index + 1] === undefined ? undefined : readValue(words[index + 1]);
   if (option.startsWith('--')) {
     const equals = option.indexOf('=');
     const name = equals === -1 ? option : option.slice(0, equals);
     if (longOption(textOptions, name)) {
       if (equals !== -1) return { next: index + 1, text: option.slice(equals + 1), dynamic: wordDynamic };
-      if (following === null) return { next: index + 2, unreadable: true };
+      if (following === null || unsafeValue(words[index + 1])) return { next: index + 2, unreadable: true };
       return { next: index + 2, text: following, dynamic: Boolean(words[index + 1].dynamic) };
     }
     if (wrapperTakesValue(wrapper.val, option)) {
-      if (following === null) return { next: index + 2, unreadable: true };
+      if (following === null || unsafeValue(words[index + 1])) return { next: index + 2, unreadable: true };
       return { next: index + 2 };
     }
     return { next: index + 1 };
@@ -250,12 +251,12 @@ function readOption(wrapper, textOptions, words, index) {
     const attached = option.length > at + 1;
     if (textOptions.includes(letter)) {
       if (attached) return { next: index + 1, text: option.slice(at + 1), dynamic: wordDynamic };
-      if (following === null) return { next: index + 2, unreadable: true };
+      if (following === null || unsafeValue(words[index + 1])) return { next: index + 2, unreadable: true };
       return { next: index + 2, text: following, dynamic: Boolean(words[index + 1].dynamic) };
     }
     if (wrapper.opt?.includes(option[at])) return { next: index + 1 };
     if (wrapper.val.includes(letter)) {
-      if (!attached && following === null) return { next: index + 2, unreadable: true };
+      if (!attached && (following === null || unsafeValue(words[index + 1]))) return { next: index + 2, unreadable: true };
       return { next: index + (attached ? 1 : 2) };
     }
   }

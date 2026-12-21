@@ -35,8 +35,13 @@ export function envSplitWords(text) {
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index];
     if (quote === "'") {
-      if (char === "'") quote = null;
-      else {
+      if (char === "'") {
+        quote = null;
+      } else if (char === '\\' && index + 1 < text.length && (text[index + 1] === '\\' || text[index + 1] === "'")) {
+        current += text[index + 1];
+        index += 1;
+        inWord = true;
+      } else {
         current += char;
         inWord = true;
       }
@@ -87,10 +92,7 @@ export function envSplitWords(text) {
       pushWord();
       continue;
     }
-    if (char === '#' && !inWord) {
-      while (index + 1 < text.length && text[index + 1] !== '\n') index += 1;
-      continue;
-    }
+    if (char === '#' && !inWord) return words;
     current += char;
     inWord = true;
   }
