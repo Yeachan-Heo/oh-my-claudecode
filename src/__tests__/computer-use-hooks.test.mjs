@@ -250,6 +250,53 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
     const cut = trimTree(tree, TREE_BUDGET_BYTES);
     expect(cut.split('\n').some(line => line.startsWith(`  - [${focusedLate}] `) && line.endsWith(' focused'))).toBe(true);
   });
+
+  // The marker and a focused row that is nearly the whole budget do not fit together: the quoted value gives way, not the flag.
+  it.each([11900, 13000])('keeps the word focused of a row with a %i-byte value when the marker and the row are over the budget', (size) => {
+    const row = (i) => (i === 20
+      ? `  [20] TextArea "Note" value="${'A'.repeat(size)}" focused`
+      : `  [${i}] Button "Save ${i}"`);
+    const lines = ['window_id=7 pid=42 elements=21', ''];
+    for (let i = 0; i < 21; i++) lines.push(row(i));
+    const tree = lines.join('\n');
+
+    const cut = trimTree(tree, TREE_BUDGET_BYTES);
+    expect(bytes(cut)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(cut.startsWith('[tree trimmed:')).toBe(true);
+    expect(cut.split('\n').some(line => line.startsWith('  [20] TextArea "Note" value="') && line.endsWith('" focused'))).toBe(true);
+
+    const result = observeComputerResult(CUA_TREE, { content: [{ type: 'text', text: tree }] }, TREE_BUDGET_BYTES);
+    expect(result.changed).toBe(true);
+    expect(result.value.content[0].text.endsWith('" focused')).toBe(true);
+  });
+
+  it('shares the room between the focused rows: a short row keeps its size and the long row gets the rest', () => {
+    const short = '  [1] Button "ok" focused';
+    const long = `  [2] TextArea "Note" value="${'A'.repeat(30000)}" focused`;
+    const tree = ['window_id=7 pid=42 elements=2', '', short, long].join('\n');
+
+    const cut = trimTree(tree, TREE_BUDGET_BYTES);
+    expect(bytes(cut)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(cut.split('\n')).toContain(short);
+    const kept = cut.split('\n').find(line => line.startsWith('  [2] TextArea "Note" value="'));
+    expect(kept.endsWith('" focused')).toBe(true);
+    // An even share of the room would cut the long row to about 5900 bytes.
+    expect(bytes(kept)).toBeGreaterThan(11000);
+  });
+
+  it('keeps the budget when the focused rows have no quoted text to shorten, and when the marker alone is over the room', () => {
+    const lines = ['window_id=7 pid=42 elements=60', ''];
+    // Every row is focused, so the focused rows alone are over the room and the head of the tree is not kept.
+    for (let i = 0; i < 60; i++) lines.push(`  [${i}] group ${'g'.repeat(250)} focused`);
+    const tree = lines.join('\n');
+
+    const cut = trimTree(tree, TREE_BUDGET_BYTES);
+    expect(bytes(cut)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(cut.startsWith('[tree trimmed:')).toBe(true);
+
+    const small = trimTree(tree, 100);
+    expect(bytes(small)).toBeLessThanOrEqual(100);
+  });
 });
 
 describe('computer failure note (PostToolUseFailure, opt-in OMC_COMPUTER=1)', () => {

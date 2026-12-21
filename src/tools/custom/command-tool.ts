@@ -93,7 +93,10 @@ export function commandTool(
       handler: async (args) => {
         const parsed = object.safeParse(args);
         if (!parsed.success) {
-          return errorResult(parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '));
+          return errorResult(
+            parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '),
+            name,
+          );
         }
         if (process.platform === 'win32') {
           return errorResult('Error: command tools need a POSIX shell and are not available on Windows');

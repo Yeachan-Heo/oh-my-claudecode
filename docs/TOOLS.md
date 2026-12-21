@@ -1196,6 +1196,20 @@ Sends a project file to the Telegram chat as a document, without compression. Im
 
 ---
 
+---
+
+## Telegram
+
+Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). The tool is registered when the group is enabled; a call then fails with an error if Telegram is not configured.
+
+### Tool
+
+#### `telegram_send_file`
+
+Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
+
+---
+
 ## Document
 
 Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
@@ -1204,7 +1218,7 @@ Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
 
 #### `document_read`
 
-Reads the text of a docx, xlsx, pptx, odt, ods, odp, epub or rtf file without unpacking it to disk. A doc, xls or ppt file needs LibreOffice: `soffice` on PATH converts it to docx, xlsx or pptx first, in a temporary directory that is then removed. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. Headings `Heading1` to `Heading6` become `#` to `######`, and tables become Markdown tables. Each sheet of a workbook or spreadsheet is a table under its name, and each slide is a section with its text and its notes. Ruby annotations of an odt are left out. An epub is read chapter by chapter in spine order. An rtf file is decoded with the code page named by `\ansicpg`, Windows-1250 when it names none. The text is read in pages: `offset` is the first unit and `limit` the most units, where a unit is a paragraph, a table row, a slide or a chapter. A page holds at most 40 KB, and when more units follow, the output names `next_offset`. A file over 50 MB is refused before it is opened, and a read that runs longer than three minutes is stopped.
+Reads the text of a docx, xlsx, pptx, odt, ods, odp, epub or rtf file without unpacking it to disk. A doc, xls or ppt file needs LibreOffice: `soffice` on PATH converts it to docx, xlsx or pptx first, in a temporary directory that is then removed. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. A paragraph whose style is a built-in heading (`heading 1` to `heading 6`, under its style id in `word/styles.xml`, so `berschrift1` or `Nagwek1` work too) becomes `#` to `######`; a style with an outline level is read from its level. Tables become Markdown tables. A tab, a positional tab, a carriage return or a line break becomes a space, a non-breaking hyphen becomes a hyphen, and the Choice of an `AlternateContent` block is read without its Fallback (the same holds for one at the top level of the body, and a `customXml` block is read like its content). The source of a tracked move (`moveFrom`) and a deleted run (`del`) are not read, so a moved text appears once and a deletion adds no hyphen, tab or break. Each sheet of a workbook or spreadsheet is a table under its name, and each slide is a section with its text and its notes. In a workbook a styled cell with no value takes no column; a value far to the right widens its table, and a table whose header is over 64 KB is not shown. Ruby annotations of an odt are left out. An epub is read chapter by chapter in spine order. An rtf file is decoded with the code page named by `\ansicpg`, Windows-1250 when it names none. The text is read in pages: `offset` is the first unit and `limit` the most units, where a unit is a paragraph, a table row, a slide or a chapter. A page holds at most 40 KB, and when more units follow, the output names `next_offset`. A file over 50 MB is refused before it is opened, and a read that runs longer than three minutes is stopped.
 
 ```
 document_read(path="reports/q4.docx")
@@ -1538,7 +1552,7 @@ The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.
 
 A user adds tools by putting files into the custom tool directories. They are registered on the standalone MCP server only while `OMC_ENABLE_TOOLS` names the `custom` group. They are read after the host has initialized the session, and the server then sends `notifications/tools/list_changed`, so a slow or broken file does not delay the built-in tools. The directories are:
 
-- the global tools directory, `tools/` under the OMC config root (`~/.omc/tools`, or `OMC_HOME/tools`);
+- the global tools directory, `tools/` under the OMC config root: `OMC_HOME/tools` when `OMC_HOME` is set, otherwise `${XDG_CONFIG_HOME:-~/.config}/omc/tools` on Linux and `~/.omc/tools` on macOS and Windows;
 - each directory in `OMC_CUSTOM_TOOLS_PATHS`, separated like `PATH`;
 - `tools/` in the project's OMC state directory (`.omc/tools/` of the git worktree, or under `OMC_STATE_DIR`), only when `OMC_TRUST_PROJECT_TOOLS=1`.
 

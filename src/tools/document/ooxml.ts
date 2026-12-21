@@ -8,7 +8,7 @@
 import type { OpenArchive } from '../archive-reader.js';
 import { partLoader, relationshipsOf, requirePart, type PartLoader } from './package.js';
 import { addSheet, addTable, addText, newDocument, type Document } from './units.js';
-import { descendants, elements, plainText, textOf, type XmlElement } from './xml.js';
+import { descendants, elements, isFallbackOfChoice, plainText, textOf, type XmlElement } from './xml.js';
 
 /** The most columns of a worksheet (column XFD). */
 const MAX_COLUMNS = 16384;
@@ -17,6 +17,13 @@ export type OoxmlKind = 'docx' | 'xlsx' | 'pptx';
 
 const PHONETIC_RUNS: ReadonlySet<string> = new Set(['rPh']);
 const FIELDS: ReadonlySet<string> = new Set(['fld']);
+/**
+ * The elements of a tracked change that are not accepted text: a move keeps its source in w:moveFrom, and a deletion is w:del.
+ * Only the text that stays is read, so a moved text appears once and a deleted hyphen or tab adds nothing.
+ */
+const NOT_ACCEPTED: ReadonlySet<string> = new Set(['moveFrom', 'del']);
+/** The body-level wrappers whose paragraphs and tables are part of the body: content controls, custom XML and alternate content. */
+const DOCX_WRAPPERS: ReadonlySet<string> = new Set(['sdt', 'sdtContent', 'customXml', 'AlternateContent', 'Choice', 'Fallback']);
 /** The English id that Word and LibreOffice give the built-in heading styles, used when styles.xml is not there. */
 const ENGLISH_HEADING_ID = /^Heading([1-6])$/;
 
@@ -45,17 +52,20 @@ async function readDocx(load: PartLoader): Promise<Document> {
   return out;
 }
 
-/** The paragraphs and tables of a body, in order. Content controls wrap their content, so they are entered. */
+/**
+ * The paragraphs and tables of a body, in order. Content controls, custom XML and alternate content wrap their content, so they
+ * are entered; the Fallback of an alternate content block is left out when it has a Choice.
+ */
 function docxBlocks(container: XmlElement, headings: ReadonlyMap<string, number>, out: Document): void {
   for (const child of elements(container)) {
     if (child.name === 'p') addText(out, paragraphMarkdown(child, headings));
     else if (child.name === 'tbl') addTable(out, tableRows(child));
-    else if (child.name === 'sdt' || child.name === 'sdtContent') docxBlocks(child, headings, out);
+    else if (DOCX_WRAPPERS.has(child.name) && !isFallbackOfChoice(container, child)) docxBlocks(child, headings, out);
   }
 }
 
 function paragraphMarkdown(p: XmlElement, headings: ReadonlyMap<string, number>): string {
-  const text = textOf(p, 't').trim();
+  const text = textOf(p, 't', NOT_ACCEPTED).trim();
   if (text === '') return '';
   const style = descendants(p, 'pStyle')[0]?.attrs.get('w:val') ?? '';
   const english = ENGLISH_HEADING_ID.exec(style);
@@ -93,7 +103,7 @@ function tableRows(tbl: XmlElement): string[][] {
   return elements(tbl, 'tr').map((tr) =>
     elements(tr, 'tc').map((tc) =>
       descendants(tc, 'p')
-        .map((p) => textOf(p, 't').trim())
+        .map((p) => textOf(p, 't', NOT_ACCEPTED).trim())
         .filter((text) => text !== '')
         .join(' '),
     ),

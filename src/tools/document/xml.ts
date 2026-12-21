@@ -101,7 +101,7 @@ export function elements(el: XmlElement, name?: string): XmlElement[] {
  * An mc:Fallback whose parent also holds an mc:Choice. The Choice has the same content in a newer form, so the content is
  * read from the Choice only.
  */
-function isFallbackOfChoice(parent: XmlElement, child: XmlElement): boolean {
+export function isFallbackOfChoice(parent: XmlElement, child: XmlElement): boolean {
   return child.name === 'Fallback' && elements(parent, 'Choice').length > 0;
 }
 
@@ -124,14 +124,15 @@ export function plainText(el: XmlElement): string {
   return el.children.map((child) => (typeof child === 'string' ? child : plainText(child))).join('');
 }
 
-/** The run and paragraph children that stand for a space: a tab (w:tab) and a line break (w:br, a:br). */
-const SPACE_NAMES: ReadonlySet<string> = new Set(['tab', 'br']);
+/** The run and paragraph children that stand for a space: a tab (w:tab), a positional tab (w:ptab), a carriage return (w:cr) and a line break (w:br, a:br). */
+const SPACE_NAMES: ReadonlySet<string> = new Set(['tab', 'ptab', 'cr', 'br']);
 /** The parents of a tab or a break that are text: a run (w:r) and a paragraph (a:p). A tab stop in w:pPr is not text. */
 const SPACE_PARENTS: ReadonlySet<string> = new Set(['r', 'p']);
 
 /**
  * The character data of the elements named `textName` under `el`, in order. A tab or a break in a run is a space. The
- * elements named in `skip` are left out with everything under them, and so is an mc:Fallback next to an mc:Choice.
+ * elements named in `skip` are left out with everything under them, and so is an mc:Fallback next to an mc:Choice. A non-breaking
+ * hyphen in a run (w:noBreakHyphen) is a hyphen.
  */
 export function textOf(el: XmlElement, textName: string, skip: ReadonlySet<string> = NO_NAMES): string {
   let text = '';
@@ -139,6 +140,7 @@ export function textOf(el: XmlElement, textName: string, skip: ReadonlySet<strin
     if (typeof child === 'string') continue;
     if (child.name === textName) text += plainText(child);
     else if (SPACE_NAMES.has(child.name) && SPACE_PARENTS.has(el.name)) text += ' ';
+    else if (child.name === 'noBreakHyphen' && SPACE_PARENTS.has(el.name)) text += '-';
     else if (!skip.has(child.name) && !isFallbackOfChoice(el, child)) text += textOf(child, textName, skip);
   }
   return text;

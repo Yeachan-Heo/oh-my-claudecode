@@ -118,12 +118,20 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
 export const allTools: ToolDef[] = buildAllTools();
 
 /**
- * Names of the built-in tools: every opt-in group, the task list and the agent-result tool included, the loaded custom tools
+ * Names of the built-in tools: every opt-in group and every tool behind its own switch included, the loaded custom tools
  * left out. A custom tool may not take one of these names. The shared-memory tools are reserved whatever the config says:
  * agents.sharedMemory.enabled leaves them out of the list, not their names out of the reserved set.
  */
 export function builtinToolNames(): Set<string> {
-  const env = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','), OMC_TASK_LIST: '1', OMC_AGENT_RESULT: '1' };
+  const env = {
+    OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','),
+    OMC_TASK_LIST: '1',
+    OMC_AGENT_RESULT: '1',
+    OMC_ACP: '1',
+    OMC_DESKTOP: '1',
+    OMC_REPO_MAP: '1',
+    OMC_AGENT_YIELD: '1',
+  };
   const custom = new Set(getCustomTools().map((tool) => tool.name));
   const names = [...buildAllTools(env), ...(sharedMemoryTools as unknown as ToolDef[])].map((tool) => tool.name);
   return new Set(names.filter((name) => !custom.has(name)));

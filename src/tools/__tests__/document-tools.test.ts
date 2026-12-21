@@ -334,6 +334,59 @@ describe('document_read on docx files: styles, tabs, breaks and alternate conten
     const result = await readTool(path);
     expect(result.text.split('Boxed text').length - 1).toBe(1);
   });
+
+  const MC_NS = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"';
+
+  it('reads the paragraphs under a body-level customXml block, in order', async () => {
+    const body = '<w:customXml w:uri="http://www.contoso.com/2006/invoice" w:element="invoice">'
+      + '<w:p><w:r><w:t>This is an invoice.</w:t></w:r></w:p><w:p><w:r><w:t>Tristan Davis</w:t></w:r></w:p></w:customXml>'
+      + '<w:p><w:r><w:t>After</w:t></w:r></w:p>';
+    const path = writeFile('custom-xml.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(body) }]));
+    const result = await readTool(path);
+    expect(result.text).toContain('This is an invoice.\n\nTristan Davis\n\nAfter');
+  });
+
+  it('reads a body-level AlternateContent block once, from its Choice', async () => {
+    const control = (text: string): string => `<w:sdt><w:sdtContent><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:sdtContent></w:sdt>`;
+    const body = `<mc:AlternateContent><mc:Choice Requires="w14">${control('Controlled')}</mc:Choice>`
+      + `<mc:Fallback>${control('Controlled')}</mc:Fallback></mc:AlternateContent>`;
+    const document = `${XML_HEAD}<w:document ${W_NS} ${MC_NS}><w:body>${body}</w:body></w:document>`;
+    const path = writeFile('body-alt.docx', buildZip([{ name: 'word/document.xml', data: document }]));
+    const result = await readTool(path);
+    expect(result.text.split('Controlled').length - 1).toBe(1);
+  });
+
+  it('reads the text of a tracked move once, from its destination', async () => {
+    const paragraph = '<w:p><w:moveToRangeStart w:id="0" w:name="move1"/>'
+      + '<w:moveTo w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"><w:r><w:t>New place</w:t></w:r></w:moveTo>'
+      + '<w:moveToRangeEnd w:id="0"/><w:r><w:t xml:space="preserve"> Some text.</w:t></w:r><w:moveFromRangeStart w:id="2" w:name="move1"/>'
+      + '<w:moveFrom w:id="3" w:author="A" w:date="2024-01-01T00:00:00Z"><w:r><w:t>Old place</w:t></w:r></w:moveFrom>'
+      + '<w:moveFromRangeEnd w:id="2"/></w:p>';
+    const path = writeFile('moved.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(paragraph) }]));
+    const result = await readTool(path);
+    expect(result.text.split('New place').length - 1).toBe(1);
+    expect(result.text).not.toContain('Old place');
+  });
+
+  it('does not read the non-breaking hyphen, tab or break of a deleted run', async () => {
+    const body = '<w:p><w:r><w:t>foo</w:t></w:r>'
+      + '<w:del w:id="4" w:author="A" w:date="2024-01-01T00:00:00Z"><w:r><w:noBreakHyphen/><w:tab/><w:delText>gone</w:delText></w:r></w:del>'
+      + '<w:r><w:t>bar</w:t></w:r></w:p>';
+    const path = writeFile('deleted.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(body) }]));
+    const result = await readTool(path);
+    expect(result.text).toContain('foobar');
+  });
+
+  it('does not glue the text around a positional tab, a non-breaking hyphen or a carriage return', async () => {
+    const body = '<w:p><w:r><w:t>Chapter 1</w:t></w:r><w:r><w:ptab w:alignment="right" w:relativeTo="margin" w:leader="dot"/></w:r><w:r><w:t>3</w:t></w:r></w:p>'
+      + '<w:p><w:r><w:t>well</w:t><w:noBreakHyphen/><w:t>known</w:t></w:r></w:p>'
+      + '<w:p><w:r><w:t>A</w:t><w:cr/><w:t>B</w:t></w:r></w:p>';
+    const path = writeFile('glue.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(body) }]));
+    const result = await readTool(path);
+    expect(result.text).toContain('Chapter 1 3');
+    expect(result.text).toContain('well-known');
+    expect(result.text).toContain('A B');
+  });
 });
 
 describe('document_read on pptx files: breaks and alternate content', () => {
