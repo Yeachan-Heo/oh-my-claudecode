@@ -1,6 +1,6 @@
 ---
 name: one-three-one
-description: Write a 1-3-1 decision brief when a decision has several viable approaches: one problem, three options, one recommendation, a definition of done and an implementation plan. Manual only.
+description: Write a 1-3-1 decision brief when a decision has several viable approaches, with one problem, three options, one recommendation, a definition of done and an implementation plan. Manual only.
 argument-hint: "<decision topic>"
 disable-model-invocation: true
 ---

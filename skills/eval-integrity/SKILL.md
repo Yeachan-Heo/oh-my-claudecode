@@ -1,14 +1,14 @@
 ---
 name: eval-integrity
-description: Audit someone else's evaluation (A/B test, LLM judge, holdout, benchmark) for integrity. Returns PASS, FAIL, or INCONCLUSIVE with evidence and does not edit files: Write, Edit, and NotebookEdit are disallowed, Bash is not restricted. Invoke manually with the evaluation to audit.
+description: Audit someone else's evaluation (A/B test, LLM judge, holdout, benchmark) for integrity. Returns PASS, FAIL, or INCONCLUSIVE with evidence and does not edit files (Write and Edit are disallowed, Bash is not restricted). Invoke manually with the evaluation to audit.
 argument-hint: "[path, run, or description of the evaluation]"
-disallowed-tools: Write Edit NotebookEdit
+disallowed-tools: Write Edit
 disable-model-invocation: true
 ---
 
 # Eval Integrity
 
-Audit an evaluation you did not design. The question is whether its result can be trusted, not whether the system is good. This skill reads and reports. It does not edit files: a request to fix something runs in a separate turn.
+Audit an evaluation you did not design. The question is whether its result can be trusted, not whether the system is good. This skill reads and reports. It does not edit files, notebooks included: a request to fix something runs in a separate turn.
 
 The first line of the report is exactly one verdict. Write it once and do not repeat it later.
 
