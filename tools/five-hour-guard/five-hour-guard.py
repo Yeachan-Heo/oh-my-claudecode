@@ -466,6 +466,43 @@ def may_be_path(name, literal=False):
     return name is not None and (name == 'PATH' or (not literal and PARAMETER.search(name) is not None))
 
 
+def env_removed(words):
+    """The variable names that env options in words remove from the environment (`-u NAME`, `--unset NAME`, `--unset=NAME`, `-uNAME`; a name
+    with a parameter is unknown), and whether the whole environment is cleared (`-i`, `--ignore-environment`, `-`)."""
+    names = set()
+    clear_all = False
+    operands = operand_indices(words)
+    redirected = redirect_words(words)
+    for i, word in enumerate(words):
+        if i in operands or i in redirected:
+            continue
+        if clears_environment(word):
+            clear_all = True
+            continue
+        if word.startswith('--'):
+            option, equals, value = word[2:].partition('=')
+            if option and 'unset'.startswith(option):
+                name = value if equals else (words[i + 1] if i + 1 < len(words) else None)
+                if not name or PARAMETER.search(name) or '`' in name:
+                    clear_all = True
+                else:
+                    names.add(name)
+            continue
+        if word.startswith('-') and len(word) > 1:
+            for k, c in enumerate(word[1:], 1):
+                if c in 'CSa':
+                    break
+                if c == 'u':
+                    rest = word[k + 1:]
+                    name = rest if rest else (words[i + 1] if i + 1 < len(words) else None)
+                    if not name or PARAMETER.search(name) or '`' in name:
+                        clear_all = True
+                    else:
+                        names.add(name)
+                    break
+    return names, clear_all
+
+
 def clear_index(words):
     """The index of the last word of `words` that clears the PATH that the program is looked up on, or -1: the options of env that clear the
     environment (clears_environment) and the ones that unset the literal name PATH (unsets_path, literal). A name with a parameter (`env -u "$V"`) may be PATH, so it clears nothing here: the PATH before it stays a candidate, and the default path is searched too (clears_any). `env -u NAME` for another NAME and `exec -c` clear nothing the
@@ -825,12 +862,28 @@ def sets_by_name(words, run, assigned, functions=(), bash=True):
         names = program_names(words[index], assigned)
     except ScanIncomplete:
         return False
+    printf = names_one_of(names, {'printf'})
     options = []
     for word in words[index + 1:]:
-        if word in ('-', '--') or not (word.startswith('-') or word.startswith('+')):
+        if word in ('-', '--'):
             break
-        options.append(word)
-    return names_one_of(names, NAME_SETTERS) or (names_one_of(names, {'printf'}) and any(o.startswith('-v') for o in options)) or (
+        if word.startswith('-') or word.startswith('+'):
+            options.append(word)
+            continue
+        if printf:
+            try:
+                variants = parameter_variants(word, assigned)
+            except ScanIncomplete:
+                return True
+            if any(v.startswith('-v') for v in variants):
+                return True
+            if any(PARAMETER.search(v) or '`' in v or any(c in v for c in '{*?[') for v in variants):
+                return True
+            if all(v.startswith(('-', '+')) for v in variants):
+                options.extend(variants)
+                continue
+        break
+    return names_one_of(names, NAME_SETTERS) or (printf and any(o.startswith('-v') for o in options)) or (
         names_one_of(names, {'declare', 'typeset', 'local'}) and any(re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', o) for o in options))
 
 
@@ -859,10 +912,12 @@ def unsafe_declaration(words, assigned, functions=(), bash=True):
     valid = DECLARATION_OPTIONS[builtin]
     transform = frozenset('luiIn') if builtin in ('declare', 'typeset', 'local') else frozenset()
     compound = frozenset('aA') if builtin in ('declare', 'typeset', 'local', 'readonly') else frozenset()
+    operand_seen = False
     for word in words[index + 1:]:
-        if word == '--' or word == '-':
-            break
-        if word.startswith('-') or word.startswith('+'):
+        if not operand_seen and (word == '--' or word == '-'):
+            operand_seen = True
+            continue
+        if not operand_seen and (word.startswith('-') or word.startswith('+')):
             flags = word[1:]
             if not flags or not flags.isascii() or not flags.isalpha() or PARAMETER.search(word):
                 return True
@@ -873,9 +928,9 @@ def unsafe_declaration(words, assigned, functions=(), bash=True):
             if any(c in compound for c in flags):
                 return True
             continue
+        operand_seen = True
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL) and (PARAMETER.search(word) or any(c in word for c in '$`{}*?[')):
             return True
-        break
     return False
 
 
@@ -2479,7 +2534,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 call_names = program_names(words[run], assigned)
             except ScanIncomplete:
                 call_names = [words[run]]
-            if any(name in exported_functions for name in call_names):   # an inherited function runs in this shell's context and may change readonly/builtin state and any settled variable
+            if any(name in functions for name in call_names):   # a locally defined or inherited function runs in this shell's context and may change readonly/builtin state and any settled variable
                 builtins_disabled = True
                 unmodeled_effects = True
                 settled.clear()
@@ -2724,6 +2779,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             prog = None if command_word(words[prog + 1:]) is None else prog + 1 + command_word(words[prog + 1:])
         head = words[:prog] if prog is not None else words   # the words in front of the operand of the program: after it `PATH=x` is an argument
         clear_at = clear_index(head)   # env -i, env -, env --ignore-environment, env -u PATH: the environment and the PATH of the settings are cleared, and a PATH= word in front of that option is cleared with them
+        removed_names, env_cleared = env_removed(head)   # env -u NAME and env -i take names and the whole environment out of a child shell
         head_path = [w[5:] for w in head[clear_at + 1:] if w.startswith('PATH=')]
         path_values = head_path if clear_at >= 0 else (assigned.get('PATH', []) if 'PATH' in settled_at[k][0] else []) + head_path   # the PATH of this simple command: the one that holds for the whole command, and its own PATH= words as written (a PATH= in front of another command is not its PATH; a `$PATH` in one is the PATH before the assignment, which the session has, so session_dependent reads it as a parameter that may have no value here)
         raw_dirs = [d for v in path_values for variant in parameter_variants(v, assigned) for d in path_entries(variant)]   # the entries of that PATH, filled in with the values of its parameters
@@ -2783,7 +2839,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                             if any('$' in flag_name or '`' in flag_name or flag_name.split('=', 1)[0] in ('--login', '--interactive', '--rcfile', '--init-file') or re.fullmatch(r'-[A-Za-z]*[il][A-Za-z]*', flag_name) for flag_name in flag_names):
                                 bash_startup = True
                                 break
-                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and (n not in unexported_at[k] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises, child_bash, exported_here if child_bash else (), (startup_unmodeled or bash_startup) if child_bash else False) if t not in found]
+                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and (n not in unexported_at[k] or n in here_names) and not (n == 'PATH' and clear_at >= 0) and (n in here_names or (not env_cleared and n not in removed_names))}, here, defines, locale_raises, child_bash, exported_here if child_bash else (), (startup_unmodeled or bash_startup) if child_bash else False) if t not in found]
                 except ScanIncomplete as e:
                     if type(e) in (ScanIncomplete, UnknownProgram):
                         e.cwd = list(dict.fromkeys([*e.cwd, *named]))
