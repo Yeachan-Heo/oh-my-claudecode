@@ -233,13 +233,15 @@ export class DapClient {
       if (this.buffer.length < end) return;
       const json = this.buffer.subarray(start, end).toString('utf8');
       this.buffer = this.buffer.subarray(end);
-      let message: DapMessage;
+      let parsed: unknown;
       try {
-        message = JSON.parse(json) as DapMessage;
+        parsed = JSON.parse(json);
       } catch {
         continue;
       }
-      this.handleMessage(message);
+      // A framed `null` or a primitive parses fine, but dispatching it would dereference `type` on a non-object.
+      if (typeof parsed !== 'object' || parsed === null) continue;
+      this.handleMessage(parsed as DapMessage);
     }
   }
 

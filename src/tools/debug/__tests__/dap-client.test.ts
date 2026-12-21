@@ -56,6 +56,14 @@ for (let i = 0; i < 60; i++) process.stdout.write(chunk);
 setInterval(() => {}, 1000);
 `;
 
+// A framed null body followed by a valid event: the null body must not crash the client.
+const NULL_THEN_EVENT = String.raw`
+process.stdout.write('Content-Length: 4\r\n\r\nnull');
+const text = JSON.stringify({ seq: 0, type: 'event', event: 'after-null', body: { ok: true } });
+process.stdout.write('Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' + text);
+setInterval(() => {}, 1000);
+`;
+
 let work: string;
 let fakePath: string;
 const clients: DapClient[] = [];
@@ -68,6 +76,7 @@ beforeAll(() => {
   writeFileSync(join(work, 'split-output.mjs'), SPLIT_OUTPUT);
   writeFileSync(join(work, 'many-events.mjs'), MANY_EVENTS);
   writeFileSync(join(work, 'huge-output.mjs'), HUGE_OUTPUT);
+  writeFileSync(join(work, 'null-then-event.mjs'), NULL_THEN_EVENT);
 });
 
 afterEach(() => {
@@ -198,6 +207,15 @@ describe('DAP client over stdio', () => {
 
     await expect(client.waitForEvent(['ev'], 50)).rejects.toBeInstanceOf(DapTimeoutError);
     await expect(client.waitForEvent(['done'], 1_000)).resolves.toMatchObject({ event: 'done' });
+  });
+
+  it('ignores a framed null message and keeps reading the stream', async () => {
+    const client = await start(spec('null-message', [join(work, 'null-then-event.mjs')]));
+
+    const event = await client.waitForEvent(['after-null'], 2_000);
+
+    expect(event.body).toEqual({ ok: true });
+    expect(client.isClosed).toBe(false);
   });
 
   it('closes the client when the adapter sends more than the buffer cap', async () => {

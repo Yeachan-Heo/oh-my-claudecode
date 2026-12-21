@@ -142,15 +142,21 @@ export class DebugSession {
   private appendOutput(text: string): void {
     this.outputChunks.push(text);
     this.outputBytes += Buffer.byteLength(text);
-    while (this.outputBytes > MAX_OUTPUT_BYTES && this.outputChunks.length > 1) {
-      const dropped = this.outputChunks.shift() ?? '';
-      this.outputBytes -= Buffer.byteLength(dropped);
-    }
-    if (this.outputBytes > MAX_OUTPUT_BYTES && this.outputChunks.length === 1) {
-      const bytes = Buffer.from(this.outputChunks[0], 'utf8');
-      const kept = bytes.subarray(bytes.length - MAX_OUTPUT_BYTES).toString('utf8');
-      this.outputChunks = [kept];
-      this.outputBytes = Buffer.byteLength(kept);
+    while (this.outputBytes > MAX_OUTPUT_BYTES) {
+      const excess = this.outputBytes - MAX_OUTPUT_BYTES;
+      const oldest = this.outputChunks[0];
+      const oldestBytes = Buffer.byteLength(oldest);
+      if (oldestBytes <= excess) {
+        this.outputChunks.shift();
+        this.outputBytes -= oldestBytes;
+        continue;
+      }
+      // Drop only the excess prefix of the oldest chunk, and start the kept text on a character boundary.
+      const bytes = Buffer.from(oldest, 'utf8');
+      let cut = excess;
+      while (cut < bytes.length && (bytes[cut] & 0xc0) === 0x80) cut++;
+      this.outputChunks[0] = bytes.subarray(cut).toString('utf8');
+      this.outputBytes -= cut;
     }
   }
 }

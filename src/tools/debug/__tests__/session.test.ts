@@ -75,6 +75,20 @@ describe('debug session', () => {
     expect(session.outputText().endsWith('a'.repeat(1024))).toBe(true);
   });
 
+  it('trims only the excess bytes from older chunks when a new event pushes past the cap', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    const older = 'a'.repeat(100 * 1024);
+    const newer = 'b'.repeat(50 * 1024);
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: older } });
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: newer } });
+
+    // 150 KiB total: the newest 128 KiB are the last 78 KiB of the older event plus all of the newer one.
+    expect(session.outputText()).toBe('a'.repeat(78 * 1024) + newer);
+    expect(Buffer.byteLength(session.outputText())).toBe(128 * 1024);
+  });
+
   it('trims one output event larger than the cap to its newest bytes', async () => {
     const session = await DebugSession.open(spec);
     setActiveSession(session);
