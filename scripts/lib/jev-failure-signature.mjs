@@ -56,6 +56,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const conditionalCloseEnds = new Map();
   const arithmeticSpans = new Map();
   const arithmeticBaseDepths = new Map();
+  const functionHeaderPadding = new Set();
   const skipSubstitution = (start, limit) => {
     if (command[start] === '`') {
       let j = start + 1;
@@ -75,17 +76,21 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     let j = start + 2;
     let depth = 1;
     let wordStart = true;
+    let commandStart = true;
+    const caseStates = [];
     while (j < limit) {
       const c = command[j];
       if (executable && c === '#' && wordStart) {
         const newline = command.indexOf('\n', j);
         j = newline === -1 || newline >= limit ? limit : newline + 1;
         wordStart = true;
+        commandStart = true;
         continue;
       }
       if (c === '\\') {
         j += 2;
         wordStart = false;
+        commandStart = false;
         continue;
       }
       if (c === "'") {
@@ -93,6 +98,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         while (j < limit && command[j] !== "'") j++;
         j++;
         wordStart = false;
+        commandStart = false;
         continue;
       }
       if (c === '"') {
@@ -109,6 +115,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           j++;
         }
         wordStart = false;
+        commandStart = false;
         continue;
       }
       if (c === '$' && command[j + 1] === "'") {
@@ -125,27 +132,69 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           j++;
         }
         wordStart = false;
+        commandStart = false;
         continue;
       }
       if (c === '`' || (c === '$' && (command[j + 1] === '(' || command[j + 1] === '{'))) {
         j = skipSubstitution(j, limit);
         wordStart = false;
+        commandStart = false;
+        continue;
+      }
+      if (executable && /[A-Za-z_]/.test(c)) {
+        let end = j;
+        while (end < limit && /[A-Za-z0-9_]/.test(command[end])) end++;
+        const word = command.slice(j, end);
+        const topCase = caseStates[caseStates.length - 1];
+        if (commandStart && word === 'case') {
+          caseStates.push({ phase: 'subject' });
+        } else if (topCase?.phase === 'subject' && word === 'in') {
+          topCase.phase = 'pattern';
+        } else if (topCase && word === 'esac') {
+          caseStates.pop();
+        }
+        j = end;
+        wordStart = false;
+        commandStart = false;
+        continue;
+      }
+      if (executable && c === ';' && /^[;&]/.test(command[j + 1] ?? '')) {
+        const topCase = caseStates[caseStates.length - 1];
+        if (topCase) topCase.phase = 'pattern';
+        let end = j + 1;
+        while (end < limit && (command[end] === ';' || command[end] === '&')) end++;
+        j = end;
+        wordStart = true;
+        commandStart = true;
         continue;
       }
       if (c === opener) {
         depth++;
         j++;
         wordStart = true;
+        commandStart = true;
         continue;
       }
       if (c === closer) {
+        const topCase = caseStates[caseStates.length - 1];
+        if (executable && topCase?.phase === 'pattern') {
+          topCase.phase = 'body';
+          j++;
+          wordStart = true;
+          commandStart = true;
+          continue;
+        }
         depth--;
         j++;
         if (depth === 0) return j;
         wordStart = true;
+        if (executable) commandStart = true;
         continue;
       }
-      if (executable) wordStart = /[\s;|&<>()]/.test(c);
+      if (executable) {
+        wordStart = /[\s;|&<>()]/.test(c);
+        commandStart = c === '\n' || c === ';' || c === '|' || c === '&';
+      }
       j++;
     }
     return limit;
@@ -313,6 +362,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         let coprocPrefix = false;
         let atCommandStart = true;
         let afterRedirection = false;
+        let directAssignmentClose = -1;
+        let functionBodyStart = -1;
         let prevEnd = -1;
         for (let ti = 0; ti < list.length; ti++) {
           const token = list[ti];
@@ -324,8 +375,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           prevEnd = endAbs;
           const open = cases[cases.length - 1];
           if (token.type === 'word') {
+            const directAssignmentTail = startAbs <= directAssignmentClose;
             let assignmentPrefix = false;
-            if (atCommandStart && !redirectionTarget) {
+            if (atCommandStart && !redirectionTarget && !directAssignmentTail) {
               let nameEnd = startAbs;
               while (nameEnd < command.length) {
                 if (command[nameEnd] === '\\' && command[nameEnd + 1] === '\n') {
@@ -346,6 +398,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
                     if (command[after] === '=') {
                       assignmentSubscripts.set(headerEnd, close);
                       assignmentPrefix = true;
+                      directAssignmentClose = close;
                     }
                   }
                 } else {
@@ -356,8 +409,17 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
               }
             }
             const lit = joinedLiteral(token);
-            if (redirectionTarget) {
-              // Redirection targets do not end an assignment/command prefix.
+            if (functionBodyStart >= 0) {
+              if (lit === '{') {
+                for (let k = functionBodyStart; k < startAbs; k++) {
+                  if (command[k] === '\n') functionHeaderPadding.add(k);
+                }
+              }
+              functionBodyStart = -1;
+            }
+            if (functionHeader && lit !== '{') functionBodyStart = endAbs;
+            if (redirectionTarget || directAssignmentTail) {
+              // Redirection targets and split assignment tails keep command-prefix context.
             } else if (lit === ']]' && conditionalDepth > 0 && conditionalRegexDepth === 0) {
               conditionalClosePositions.add(startAbs);
               conditionalCloseEnds.set(startAbs, endAbs);
@@ -457,6 +519,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             }
           } else if (token.type === 'op') {
             const opIndex = toCommand(token.start);
+            if (token.value === ')' && list[ti - 1]?.type === 'op' && list[ti - 1].value === '(') {
+              functionBodyStart = endAbs;
+            } else if (!(token.value === '\n' && functionBodyStart >= 0)) {
+              functionBodyStart = -1;
+            }
             if (functionHeader && token.value === '(') functionHeader = false;
             if (conditionalDepth > 0) {
               if (conditionalRegexActive) {
@@ -1363,6 +1430,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           }
         }
         top.buf += ch;
+      } else if (shell === 'Bash' && (ch === '<' || ch === '>') && command[i + 1] === '(' && !top.regexBracket) {
+        consumeRegexBracketFirst(top);
+        top.buf += ch + '(';
+        top.regexSubShells = top.regexSubShells ?? [];
+        top.regexSubShells.push({ kind: 'paren', quote: null, parenDepth: 0, childStart: top.buf.length, wordStart: true });
+        i++;
       } else if (ch === '(' && !top.regexBracket) {
         top.regexParenDepth = (top.regexParenDepth ?? 0) + 1;
         top.buf += ch;
@@ -1817,7 +1890,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         wordStart = true;
       } else {
         pendingSpace = false;
-        if (top.conditional) {
+        if (shell === 'Bash' && ch === '\n' && functionHeaderPadding.has(i)) {
+          pendingSpace = pendingSpace || out.length > top.start; // function header/body padding
+        } else if (top.conditional) {
           pendingSpace = pendingSpace || out.length > top.start; // conditional padding, not a command break
         } else if (top.arrayGroup && top.depth === 0) {
           pendingSpace = out.length > top.start; // an array-element separator, not a command break

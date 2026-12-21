@@ -411,12 +411,19 @@ describe('errorSeriesKey', () => {
       'echo banner; declare -A a; v=1 >/dev/null a[foo  bar]=x; declare -p a; false',
       'echo banner; declare -A a; >/dev/null a[foo  bar]=x; declare -p a; false',
       'echo banner; declare -A a; v=1 a[foo  bar]+=x; declare -p a; false',
+      'echo banner; declare -A a; v+=1 a[foo  bar]=x; declare -p a; false',
+      'echo banner; declare -A a; v+\\\n=1 a[foo  bar]=x; declare -p a; false',
       'echo banner; declare -A a; a\\\n[foo  bar]=x; declare -p a; false',
     ];
     for (const command of prefixedDirectArrayAssignments) {
       expect(exit(command)).not.toBe(exit(command.replace('foo  bar', 'foo bar')));
       expect(exit(command)).toBe(exit(command.replace('; declare -p', ';   declare -p')));
     }
+    expect(exit('echo banner; declare -A a; v+=1 a[foo  bar]=x; declare -p a; false'))
+      .toBe(exit('echo banner; declare -A a; v+\\\n=1 a[foo  bar]=x; declare -p a; false'));
+    const spacedPrefixAssignment = 'echo banner; declare -A a; a[first key]=x a[foo  bar]=y; declare -p a; false';
+    expect(exit(spacedPrefixAssignment)).not.toBe(exit(spacedPrefixAssignment.replace('foo  bar', 'foo bar')));
+    expect(exit(spacedPrefixAssignment)).toBe(exit(spacedPrefixAssignment.replace('; declare -p', ';   declare -p')));
     const nonAssignmentSubscriptArgument = 'echo banner; >/dev/null echo a[foo  bar]=x';
     expect(exit(nonAssignmentSubscriptArgument)).toBe(exit(nonAssignmentSubscriptArgument.replace('foo  bar', 'foo bar')));
     expect(exit('echo banner; a[foo  bar')).toBe(exit('echo banner; a[foo bar'));
@@ -803,6 +810,11 @@ describe('errorSeriesKey', () => {
     expect(exit(arrayProcessSub)).not.toBe(exit(arrayProcessSub.replace('\n', ' ')));
     const conditionalProcessSub = 'echo banner; [[ x == <(echo first\necho second) ]] && echo matched; false';
     expect(exit(conditionalProcessSub)).not.toBe(exit(conditionalProcessSub.replace('\n', ' ')));
+    const regexProcessSub = 'echo banner; [[ x =~ <(printf x) ]]; false';
+    expect(exit(regexProcessSub)).toBe(exit('echo banner; [[ x =~ <(printf  x) ]]; false'));
+    expect(exit(regexProcessSub)).not.toBe(exit('echo banner; [[ y =~ <(printf  x) ]]; false'));
+    const regexProcessSubOut = 'echo banner; [[ x =~ >(printf x) ]]; false';
+    expect(exit(regexProcessSubOut)).toBe(exit('echo banner; [[ x =~ >(printf  x) ]]; false'));
     const joinedProcessSub = 'echo banner; [[ x == <' + bs + '\n' + '(echo first >&2\necho second >&2) ]]; wait; false';
     expect(exit(joinedProcessSub)).not.toBe(exit(joinedProcessSub.replace('>&2\necho second', '>&2 echo second')));
     const regexChildNestedBacktick = 'echo banner; [[ ")  abc" =~ "' + '$(printf "%s" "' + commentTick + 'printf ")  abc"' + commentTick + '"' + ')' + '"' + ' ]]; test -f /__omc_review_missing__';
@@ -909,6 +921,12 @@ describe('errorSeriesKey', () => {
     expect(exit(rootArm)).toBe(exit('echo banner; case x in x)\nfalse ;; esac'));
     expect(exit(rootArm)).toBe(exit('echo banner; case x in x)   false ;; esac'));
     expect(exit(rootArm)).not.toBe(exit('echo banner; case x in x) true ;; esac'));
+    const functionHeader = 'echo banner; f () { false; }; f';
+    expect(exit(functionHeader)).toBe(exit('echo banner; f ()\n{ false; }; f'));
+    const functionKeywordHeader = 'echo banner; function f () { false; }; f';
+    expect(exit(functionKeywordHeader)).toBe(exit('echo banner; function f ()\n{ false; }; f'));
+    expect(exit(functionKeywordHeader)).not.toBe(exit(functionHeader));
+    expect(exit(functionHeader)).not.toBe(exit('echo banner; f () { false; }\nf'));
   });
 
   it('normalizes continuation newlines after list operators', () => {
@@ -1026,6 +1044,9 @@ describe('errorSeriesKey', () => {
     const commentInSubscriptChild = "echo banner; declare -A a=([$(printf x # ) ]\n)  key]=x); declare -p a; false";
     expect(exit(commentInSubscriptChild)).not.toBe(exit(commentInSubscriptChild.replace(')  key]=', ') key]=')));
     expect(exit(commentInSubscriptChild)).toBe(exit(commentInSubscriptChild.replace('; declare -p', ';   declare -p')));
+    const caseArmInSubscriptChild = 'echo banner; declare -A a=(["$(case x in x) printf "%s" "]" ;; esac)"  key]=x); declare -p a; false';
+    expect(exit(caseArmInSubscriptChild)).not.toBe(exit(caseArmInSubscriptChild.replace('"  key]=', '" key]=')));
+    expect(exit(caseArmInSubscriptChild)).toBe(exit(caseArmInSubscriptChild.replace('; declare -p', ';   declare -p')));
     const truncatedLookupSubstitutions = [
       ['echo ${a[$(printf foo', 'echo ${a[$(printf baz'],
       ['echo ${a[${x:-foo', 'echo ${a[${x:-baz'],
