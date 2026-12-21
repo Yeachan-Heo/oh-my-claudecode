@@ -18,6 +18,8 @@ export type SqliteEngine = (typeof SQLITE_ENGINES)[number];
 const INSTALL_ADVICE = 'Run `npm rebuild better-sqlite3` or use Node 22.16 or later.';
 /** Longest text of one value in a result; the caller cuts the table cells further. */
 const VALUE_CHARS = 200;
+/** Raw result bytes a query holds before it stops reading rows; the caller cuts the framed text far below this. */
+const QUERY_RESULT_BYTES = 1024 * 1024;
 const USER_TABLE_FILTER = "type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'";
 
 export type SqliteOperation =
@@ -141,6 +143,13 @@ function displayValue(value: unknown): string {
   return JSON.stringify(value) ?? String(value);
 }
 
+/** The size of one value before its display text is cut. */
+function rawValueBytes(value: unknown): number {
+  if (typeof value === 'string') return value.length;
+  if (value instanceof Uint8Array) return value.byteLength;
+  return 0;
+}
+
 function coerceIntegerKey(key: string, label: string): number | bigint {
   const trimmed = key.trim();
   if (!/^-?\d+$/.test(trimmed)) throw new Error(`${label} must be an integer; got '${key}'`);
@@ -151,7 +160,11 @@ function coerceIntegerKey(key: string, label: string): number | bigint {
 /** The key as the primary key column type expects it, so an integer key compares as an integer. */
 function coerceLookupValue(key: string, type: string): Binding {
   const normalized = type.trim().toUpperCase();
-  if (normalized.includes('INT')) return coerceIntegerKey(key, `Primary key '${key}'`);
+  // A non-STRICT table stores text in an INT column as text: only INTEGER PRIMARY KEY is a rowid alias. An integer key
+  // compares as an integer, and any other key is the text to look up.
+  if (normalized.includes('INT')) {
+    return /^-?\d+$/.test(key.trim()) ? coerceIntegerKey(key, `Primary key '${key}'`) : key;
+  }
   if (normalized.includes('REAL') || normalized.includes('FLOA') || normalized.includes('DOUB')) {
     const parsed = Number(key);
     if (Number.isFinite(parsed)) return parsed;
@@ -301,22 +314,26 @@ function runQuery(db: SqliteConnection, sql: string, maxRows: number): SqliteOpe
   const statement = prepareExact(db, validateSqliteReadQuery(sql));
   const columns = statement.columns().map((column) => column.name);
   assertUniqueColumns(columns);
-  const rows: Row[] = [];
+  const rows: string[][] = [];
   let truncated = false;
-  // Streams the rows and stops one past the cap, so a huge result is never built in full.
+  let bytes = 0;
+  // Streams the rows, turns each into display text at once so its raw values are not retained, and stops at the row cap
+  // or the byte budget, so a result with huge BLOBs is never built in full.
   for (const row of statement.iterate()) {
     if (rows.length >= maxRows) {
       truncated = true;
       break;
     }
-    rows.push(row);
+    const rowBytes = columns.reduce((sum, column) => sum + rawValueBytes(row[column]), 0);
+    // The first row is shown even when it alone is over the budget: the caller still sees its BLOB size.
+    if (rows.length > 0 && bytes + rowBytes > QUERY_RESULT_BYTES) {
+      truncated = true;
+      break;
+    }
+    bytes += rowBytes;
+    rows.push(columns.map((column) => displayValue(row[column])));
   }
-  return {
-    kind: 'query',
-    columns,
-    rows: rows.map((row) => columns.map((column) => displayValue(row[column]))),
-    truncated,
-  };
+  return { kind: 'query', columns, rows, truncated };
 }
 
 /** Runs one operation on a fresh read-only connection, and closes it. */
