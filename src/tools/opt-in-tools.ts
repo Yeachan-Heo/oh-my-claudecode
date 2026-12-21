@@ -31,7 +31,7 @@ export type OptInEnv = Record<string, string | undefined>;
 const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite databases, read-only.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders Mermaid diagrams to text.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip files.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip, tar and tar.gz files.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list and conflict_resolve handle merge conflicts.',
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',

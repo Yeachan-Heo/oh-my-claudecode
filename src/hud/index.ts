@@ -65,6 +65,7 @@ import { join, basename, dirname } from "path";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { offRecordMarkedSync } from "../../scripts/lib/off-record-gate.mjs";
 import { getClaudeConfigDir, getUpdateCheckCachePath } from "../utils/config-dir.js";
 
 hardenWindowsExeSearch();
@@ -193,6 +194,21 @@ export function _resetSummarySpawnTimestamp(): void {
 /** @internal Get the tracked summary process PID — used by tests only. */
 export function _getSummaryProcessPid(): number | null {
   return summaryProcessPid;
+}
+
+/**
+ * Whether the HUD spawns the session summary now. Debounced: the cache must be absent or older than 60 seconds, so the
+ * HUD does not spawn a child on every poll (every ~1s); the child script still checks turn-count freshness itself.
+ * An off-record session sends nothing, so its summary is not generated (OMC_OFF_RECORD=1 and the session is switched off).
+ * @internal Exported for tests.
+ */
+export function sessionSummarySpawnDue(
+  sessionId: string,
+  sessionSummary: SessionSummaryState | null,
+  now: number,
+): boolean {
+  const stale = !sessionSummary?.generatedAt || now - new Date(sessionSummary.generatedAt).getTime() > 60_000;
+  return stale && !offRecordMarkedSync(sessionId);
 }
 
 /**
@@ -516,14 +532,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       const omcStateDir = join(getOmcRoot(cwd), "state");
       sessionSummary = readSessionSummary(omcStateDir, currentSessionId);
 
-      // Debounce: only spawn script if cache is absent or older than 60 seconds.
-      // This prevents spawning a child process on every HUD poll (every ~1s).
-      // The child script still checks turn-count freshness internally.
-      const shouldSpawn =
-        !sessionSummary?.generatedAt ||
-        Date.now() - new Date(sessionSummary.generatedAt).getTime() > 60_000;
-
-      if (shouldSpawn) {
+      if (sessionSummarySpawnDue(currentSessionId, sessionSummary, Date.now())) {
         spawnSessionSummaryScript(
           resolvedTranscriptPath,
           omcStateDir,

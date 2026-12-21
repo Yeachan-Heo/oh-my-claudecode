@@ -45,11 +45,13 @@ import {
 import {
   captureHerdrWorkerPane,
   HerdrError,
+  herdrSendKey,
   herdrSendPrompt,
   isHerdrWorkerAlive,
 } from "../team/herdr-session.js";
 import { isHerdrPaneId, resolveTeamMultiplexer } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
+import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
 import {
   lookupByMessageId,
   lookupBySessionId,
@@ -125,6 +127,8 @@ const DAEMON_ENV_ALLOWLIST = [
   "TMUX_PANE",
   "HERDR_PANE_ID",
   "HERDR_BIN_PATH",
+  "OMC_CHANNEL_STREAM",
+  "OMC_CHANNEL_TYPING_INTERVAL_S",
   "TMPDIR",
   "TMP",
   "TEMP",
@@ -1003,16 +1007,80 @@ export async function injectReplyIntoHerdrPane(
   }
 }
 
-async function injectReply(
+/**
+ * Whether the /stop reply command is enabled. Off unless OMC_REPLY_STOP is "1".
+ */
+function replyStopEnabled(): boolean {
+  return process.env.OMC_REPLY_STOP === "1";
+}
+
+/**
+ * True when a reply is exactly the /stop command, ignoring surrounding whitespace and letter case.
+ * @internal Exported for testing only.
+ */
+export function isStopCommand(text: string): boolean {
+  return text.trim().toLowerCase() === "/stop";
+}
+
+/**
+ * The confirmation sent back to the chat once a reply was delivered. A /stop that
+ * interrupted the session is confirmed as such; every other reply keeps the injection text.
+ * @internal Exported for testing only.
+ */
+export function replyConfirmationText(text: string): string {
+  return replyStopEnabled() && isStopCommand(text)
+    ? "Interrupt sent to the session."
+    : "Injected into Claude Code session.";
+}
+
+/**
+ * Send Escape to the session in a pane, which interrupts the current response or tool call.
+ * Herdr panes go through the agent surface; tmux panes through send-keys.
+ */
+export async function sendInterruptToPane(paneId: string): Promise<boolean> {
+  if (isHerdrPaneId(paneId)) {
+    try {
+      await herdrSendKey(paneId, "esc");
+      log(`Sent interrupt to herdr pane ${paneId}`);
+      return true;
+    } catch (error) {
+      log(`ERROR: Failed to send interrupt to herdr pane ${paneId}: ${herdrErrorText(error)}`);
+      return false;
+    }
+  }
+
+  try {
+    tmuxExec(["send-keys", "-t", paneId, "Escape"], {
+      stripTmux: true,
+      timeout: 2000,
+    });
+    log(`Sent interrupt to pane ${paneId}`);
+    return true;
+  } catch (error) {
+    log(
+      `ERROR: Failed to send interrupt to pane ${paneId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+}
+
+/**
+ * Deliver one reply to the pane of its session.
+ * @internal Exported for testing only.
+ */
+export async function injectReply(
   paneId: string,
   text: string,
   platform: string,
   config: ReplyListenerDaemonConfig,
   mapping?: SessionMapping,
 ): Promise<boolean> {
+  const interrupt = replyStopEnabled() && isStopCommand(text);
+
   // Herdr pane ids (wN:pM) route to the Herdr agent surface; tmux panes
   // keep the send-keys path below.
   if (isHerdrPaneId(paneId)) {
+    if (interrupt) return sendInterruptToPane(paneId);
     return injectReplyIntoHerdrPane(paneId, text, platform, config, mapping);
   }
 
@@ -1026,6 +1094,8 @@ async function injectReply(
     removeMessagesByPane(paneId);
     return false;
   }
+
+  if (interrupt) return sendInterruptToPane(paneId);
 
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
@@ -1255,7 +1325,7 @@ async function pollDiscord(
                 "Content-Type": "application/json",
               },
               body: JSON.stringify({
-                content: `${mentionPrefix}Injected into Claude Code session.`,
+                content: `${mentionPrefix}${replyConfirmationText(msg.content)}`,
                 message_reference: { message_id: msg.id },
                 allowed_mentions: feedbackAllowedMentions,
               }),
@@ -1477,7 +1547,7 @@ export async function pollTelegram(
         try {
           const replyBody = JSON.stringify({
             chat_id: config.telegramChatId,
-            text: "Injected into Claude Code session.",
+            text: replyConfirmationText(text),
             reply_to_message_id: msg.message_id,
           });
 
@@ -1944,6 +2014,7 @@ async function pollLoop(): Promise<void> {
       slackSocket.stop();
       slackSocket = null;
     }
+    if (channelStreamTimer) clearInterval(channelStreamTimer);
     writeDaemonState(state);
     removePidFile();
     process.exit(0);
@@ -1951,6 +2022,15 @@ async function pollLoop(): Promise<void> {
 
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+
+  // Channel stream (OMC_CHANNEL_STREAM): progress drafts for the turns the hooks record. Its own timer, so the
+  // draft timings do not wait for the reply poll.
+  const channelStream = createDaemonChannelStream(config, process.env, log);
+  const channelStreamTimer = channelStream
+    ? setInterval(() => {
+        void channelStream.tick(Date.now());
+      }, CHANNEL_TICK_MS)
+    : null;
 
   // Prune stale registry entries on startup
   try {

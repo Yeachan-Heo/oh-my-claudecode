@@ -906,6 +906,7 @@ export async function readConfig($) {
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
+    OMC_OFF_RECORD: await $.env.get('OMC_OFF_RECORD'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -1044,6 +1045,8 @@ export async function readConfig($) {
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     bindingDir: stateDir ? `${stateDir}/compaction-binding` : undefined,
+    // The off-record markers (scripts/lib/off-record-gate.mjs writes them): read only with OMC_OFF_RECORD=1.
+    offRecordDir: String(env.OMC_OFF_RECORD ?? '').trim() === '1' && stateDir ? `${stateDir}/off-record` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -1634,6 +1637,15 @@ const refusedKey = (sessionId, agentId) => `${sessionId ?? ''}|${agentId ?? 'mai
 async function sessionIdOf($) {
   const read = await withDeadline($, Promise.resolve().then(() => $.session.id()), HOST_MS);
   return typeof read.value === 'string' ? read.value : undefined;
+}
+
+// Whether the session is off-record (OMC_OFF_RECORD=1 and its marker exists): then nothing of it is sent. Fails closed: a session
+// that cannot be named or a marker that cannot be read counts as off-record.
+async function offRecordSession($, cfg) {
+  if (!cfg.offRecordDir) return false;
+  const sessionId = await sessionIdOf($);
+  if (!sessionId) return true;
+  try { return await $.fs.exists(`${cfg.offRecordDir}/${safeName(sessionId)}`); } catch { return true; }
 }
 
 // No request goes out: paused after a failure, breaker open, OMC_JEV_MAX_REQUESTS used up, the
@@ -6390,6 +6402,7 @@ async function fillBeforeCompaction($, cfg, messages) {
 async function backgroundBlockVerdicts($, cfg) {
   const state = session.blockBackground;
   if (state.busy || Date.now() - state.at < BLOCK_BACKGROUND_GAP_MS) return;
+  if (await offRecordSession($, cfg)) return;
   state.busy = true;
   state.stop = false;
   state.at = Date.now();
@@ -8731,6 +8744,8 @@ async function compact($, e, next) {
   let cfg;
   try { cfg = await readConfig($); } catch { return passThrough(); }
   if (cfg.mode === 'off') return passThrough();
+  // An off-record session sends nothing and leaves no record: the event passes on as with the point off.
+  if (await offRecordSession($, cfg)) return passThrough();
   // An active point replaces the summary, so a summary computed ahead of time would be wasted; while
   // the breaker is open the summary will run, so the host may compute it ahead.
   if (e.trigger === 'precompute') return cfg.mode === 'active' && !(await blockedReason($, cfg, Date.now(), e.agentId)) ? { skip: 'jev-compaction replaces the summary' } : next(e);
@@ -8857,6 +8872,8 @@ async function ownThreshold($, e, next) {
     }
     const cfg = session.cachedConfig;
     if (cfg.mode !== 'active' || cfg.atPercent === undefined || (await blockedReason($, cfg, Date.now(), undefined))) return result;
+    // An off-record session sends nothing: no verdicts, no checkpoint and no request of this threshold (offRecordSession).
+    if (await offRecordSession($, cfg)) return result;
     const usage = await $.session.usage();
     const tokens = usage?.context?.tokens;
     if (!Number.isFinite(tokens) || tokens <= 0) return result;
