@@ -1,0 +1,132 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  NTFY_MAX_MESSAGE_CHARS,
+  ntfyAuthorization,
+  runNtfyInbound,
+  sendNtfy,
+  splitForNtfy,
+  type NtfySettings,
+} from "../../platforms/ntfy.js";
+import type { NotificationPayload } from "../../types.js";
+
+const payload: NotificationPayload = {
+  event: "session-idle",
+  sessionId: "s1",
+  message: "x".repeat(5000),
+  timestamp: "2026-12-18T00:00:00.000Z",
+};
+
+const env = {
+  OMC_NTFY_TOPIC: "omc-topic",
+  OMC_NTFY_SERVER_URL: "https://ntfy.example",
+  OMC_NTFY_TOKEN: "tk_x",
+};
+
+function jsonResponse(status: number): Response {
+  return new Response("", { status });
+}
+
+function streamResponse(lines: string[]): Response {
+  const encoder = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const line of lines) controller.enqueue(encoder.encode(line));
+      controller.close();
+    },
+  });
+  return new Response(body, { status: 200 });
+}
+
+describe("ntfy publish", () => {
+  it("splits text longer than 4096 characters into two publications", () => {
+    expect(NTFY_MAX_MESSAGE_CHARS).toBe(4096);
+    expect(splitForNtfy("x".repeat(5000))).toHaveLength(2);
+    expect(splitForNtfy("short")).toEqual(["short"]);
+  });
+
+  it("uses Bearer for a token and Basic for user:password", () => {
+    expect(ntfyAuthorization("tk_x")).toBe("Bearer tk_x");
+    expect(ntfyAuthorization("user:pass")).toBe(`Basic ${Buffer.from("user:pass").toString("base64")}`);
+    expect(ntfyAuthorization(undefined)).toBeUndefined();
+  });
+
+  it("publishes 5000 characters as two messages with the bearer token and the event as title", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse(200));
+    const result = await sendNtfy(payload, env, fetchImpl as unknown as typeof fetch);
+    expect(result).toEqual({ platform: "ntfy", success: true });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://ntfy.example/omc-topic");
+    expect(init.method).toBe("POST");
+    const headers = init.headers as Record<string, string>;
+    expect(headers.Authorization).toBe("Bearer tk_x");
+    expect(headers.Title).toBe("session-idle");
+    expect(headers["X-Markdown"]).toBeUndefined();
+  });
+
+  it("reports a failed publication without publishing the rest", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse(500));
+    const result = await sendNtfy(payload, env, fetchImpl as unknown as typeof fetch);
+    expect(result.success).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a missing topic", async () => {
+    const result = await sendNtfy(payload, {}, vi.fn() as unknown as typeof fetch);
+    expect(result).toEqual({ platform: "ntfy", success: false, error: "OMC_NTFY_TOPIC is not set" });
+  });
+});
+
+describe("ntfy inbound", () => {
+  const settings: NtfySettings = {
+    serverUrl: "https://ntfy.example",
+    topic: "omc-topic",
+    publishTopic: "omc-topic",
+    token: "tk_x",
+    markdown: false,
+  };
+
+  it("hands the message of the topic to onMessage", async () => {
+    const controller = new AbortController();
+    const received: { text: string; senderId: string }[] = [];
+    const fetchImpl = vi.fn(async () =>
+      streamResponse([
+        `{"id":"m1","time":1,"event":"open","topic":"omc-topic"}\n`,
+        `{"id":"m2","time":2,"event":"message","topic":"omc-topic","message":"continue"}\n`,
+      ]),
+    );
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onMessage: (message) => {
+        received.push({ text: message.text, senderId: message.senderId });
+        controller.abort();
+      },
+    });
+    expect(received).toEqual([{ text: "continue", senderId: "omc-topic" }]);
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://ntfy.example/omc-topic/json");
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer tk_x");
+  });
+
+  it("stops at 401 after one log line and never delivers", async () => {
+    const controller = new AbortController();
+    const log = vi.fn();
+    const onMessage = vi.fn();
+    const fetchImpl = vi.fn(async () => jsonResponse(401));
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onMessage,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(onMessage).not.toHaveBeenCalled();
+  });
+});

@@ -151,6 +151,8 @@ const ADVISOR_VERDICTS = Object.freeze({
   plan: Object.freeze(['LGTM', 'CONCERNS']),
   rescue: Object.freeze(['proceed', 'proceed-with-changes', 'reconsider']),
   final: Object.freeze(['GO', 'STOP']),
+  // The premise audit of a session (session-audit-verdict.mjs): the critic's verdict word.
+  audit: Object.freeze(['OKAY', 'ITERATE', 'REJECT', 'INSUFFICIENT_EVIDENCE']),
 });
 
 // Token the advisor answer starts with, followed by the chosen action.

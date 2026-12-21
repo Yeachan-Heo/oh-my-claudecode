@@ -1,0 +1,157 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { type ServeHandle, startServe } from '../http.js';
+import {
+  assistantText,
+  makeQuery,
+  type Message,
+  type QueryControl,
+  queryControls,
+  type Responder,
+  resultMessage,
+} from './helpers/agent-harness.js';
+
+vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>()),
+  query: vi.fn(),
+}));
+
+const TOKEN = 'tk-test';
+const ENV = { OMC_ACP_AGENT: '1', OMC_SERVE_TOKEN: TOKEN };
+const AUTH = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
+
+/** "slow" runs until interrupted, "ask" asks for a permission, anything else answers "Hello". */
+const respond: Responder = async function* (text: string, control: QueryControl) {
+  if (text === 'slow') {
+    yield assistantText('s', 'working');
+    await control.interrupted;
+    yield resultMessage('s', 'error_during_execution');
+    return;
+  }
+  if (text === 'ask') {
+    const verdict = await control.canUseTool('Bash', { command: 'ls' }, 'tu1');
+    yield assistantText('s', String(verdict.behavior));
+    yield resultMessage('s');
+    return;
+  }
+  yield assistantText('s', 'Hello');
+  yield resultMessage('s');
+};
+
+let server: ServeHandle;
+let base: string;
+
+beforeEach(async () => {
+  queryControls.length = 0;
+  vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) =>
+    makeQuery(params as never, respond)) as typeof query);
+  server = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')) });
+  base = `http://127.0.0.1:${server.port}`;
+});
+
+afterEach(async () => {
+  await server.close();
+});
+
+async function post(path: string, body: unknown): Promise<Response> {
+  return fetch(`${base}${path}`, { method: 'POST', headers: AUTH, body: JSON.stringify(body) });
+}
+
+/** Reads the run's SSE stream until `until` matches the text received so far. */
+async function readEvents(runId: string, until: (text: string) => boolean): Promise<string> {
+  const response = await fetch(`${base}/v1/runs/${runId}/events`, { headers: AUTH });
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  while (!until(text)) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+  }
+  await reader.cancel();
+  return text;
+}
+
+async function startRun(prompt: string): Promise<string> {
+  const response = await post('/v1/runs', { prompt });
+  expect(response.status).toBe(202);
+  const body = (await response.json()) as Message;
+  return body.run_id as string;
+}
+
+describe('omc serve (06.6)', () => {
+  it('answers 401 without the bearer token', async () => {
+    const anonymous = await fetch(`${base}/v1/capabilities`);
+    expect(anonymous.status).toBe(401);
+
+    const wrong = await fetch(`${base}/v1/capabilities`, { headers: { Authorization: 'Bearer nope' } });
+    expect(wrong.status).toBe(401);
+
+    const allowed = await fetch(`${base}/v1/capabilities`, { headers: AUTH });
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toMatchObject({ kind: 'serve' });
+  });
+
+  it('a run answers 202 and its SSE stream carries the delta and run.completed', async () => {
+    const runId = await startRun('Hello');
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+
+    expect(events).toContain('event: message.delta');
+    expect(events).toContain('"text":"Hello"');
+    expect(events).toContain('event: run.completed');
+  });
+
+  it('POST /stop on a running run ends it with run.cancelled', async () => {
+    const runId = await startRun('slow');
+    await readEvents(runId, (text) => text.includes('working'));
+
+    const stopped = await post(`/v1/runs/${runId}/stop`, {});
+    expect(stopped.status).toBe(200);
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.cancelled'));
+    expect(events).toContain('event: run.cancelled');
+    expect(queryControls[0].interruptCalls).toBe(1);
+  });
+
+  it('POST /steer after the run finished answers 409 run_not_accepting_steer', async () => {
+    const runId = await startRun('Hello');
+    await readEvents(runId, (text) => text.includes('event: run.completed'));
+
+    const steered = await post(`/v1/runs/${runId}/steer`, { text: 'more' });
+    expect(steered.status).toBe(409);
+    expect(await steered.json()).toMatchObject({ error: { code: 'run_not_accepting_steer' } });
+  });
+
+  it('a permission request waits for POST /approval and the decision reaches the tool', async () => {
+    const runId = await startRun('ask');
+    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
+    const approvalId = /"approval_id":"([^"]+)"/.exec(requested)?.[1];
+    expect(approvalId).toBeTruthy();
+
+    const decided = await post(`/v1/runs/${runId}/approval`, { approval_id: approvalId, decision: 'allow' });
+    expect(decided.status).toBe(200);
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+    expect(events).toContain('"text":"allow"');
+  });
+
+  it('POST /v1/chat/completions returns the reply as choices[0].message.content', async () => {
+    const response = await post('/v1/chat/completions', { messages: [{ role: 'user', content: 'Hello' }] });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Message;
+    expect(body.choices[0].message.content).toBe('Hello');
+  });
+});
+
+describe('omc serve start-up gates (06.6)', () => {
+  it('refuses to start without OMC_SERVE_TOKEN', async () => {
+    await expect(startServe({ port: 0, env: { OMC_ACP_AGENT: '1' } })).rejects.toMatchObject({ code: 'ACP_SERVE_TOKEN_MISSING' });
+  });
+
+  it('refuses to start while OMC_ACP_AGENT is not 1', async () => {
+    await expect(startServe({ port: 0, env: { OMC_SERVE_TOKEN: TOKEN } })).rejects.toMatchObject({ code: 'ACP_AGENT_DISABLED' });
+  });
+});

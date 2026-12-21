@@ -1,0 +1,123 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChannelEvent } from '../../channel-sources.js';
+import { replyMessage } from '../email-message.js';
+import { type EmailConfig, emailSourceEnabled, type HimalayaRunner, pollMailbox } from '../email.js';
+
+const AGENT = 'agent@example.org';
+const SENDER = 'sender@example.org';
+let omcRoot: string;
+
+beforeEach(() => {
+  omcRoot = mkdtempSync(join(tmpdir(), 'omc-email-hardening-'));
+});
+
+afterEach(() => {
+  rmSync(omcRoot, { recursive: true, force: true });
+});
+
+function config(overrides: Partial<EmailConfig> = {}): EmailConfig {
+  return { address: AGENT, pollMs: 1000, authservId: undefined, trustFrom: false, skipAttachments: true, ...overrides };
+}
+
+function setCursor(lastId: number): void {
+  mkdirSync(join(omcRoot, 'email'), { recursive: true });
+  writeFileSync(join(omcRoot, 'email', 'state.json'), JSON.stringify({ lastId }));
+}
+
+function cursor(): number {
+  return (JSON.parse(readFileSync(join(omcRoot, 'email', 'state.json'), 'utf8')) as { lastId: number }).lastId;
+}
+
+function mail(extraHeaders: string): string {
+  return `From: ${SENDER}\r\nSubject: hi\r\nMessage-ID: <m@example.org>\r\n${extraHeaders}\r\nhello\r\n`;
+}
+
+/** A himalaya stand-in: one envelope with the given id, and the raw message for the export. */
+function mailboxRunner(id: number, raw: string, exportFails = false): HimalayaRunner {
+  return vi.fn(async (args: readonly string[]) => {
+    if (args[0] === 'envelope') return JSON.stringify([{ id, from: SENDER, subject: 'hi', has_attachment: false }]);
+    if (args[0] === 'message') {
+      if (exportFails) throw new Error('himalaya message export failed');
+      return raw;
+    }
+    throw new Error(`unexpected call: ${args.join(' ')}`);
+  });
+}
+
+function poll(cfg: EmailConfig, run: HimalayaRunner, emitted: ChannelEvent[]) {
+  return pollMailbox({
+    config: cfg,
+    omcRoot,
+    run,
+    emit: async (event) => {
+      emitted.push(event);
+      return true;
+    },
+    log: () => undefined,
+  });
+}
+
+describe('email sender gate fails closed', () => {
+  it('drops a mail with a passing dmarc header while no authserv-id is pinned', async () => {
+    setCursor(1);
+    const emitted: ChannelEvent[] = [];
+    await poll(config(), mailboxRunner(2, mail('Authentication-Results: mx.example; dmarc=pass header.from=example.org\r\n')), emitted);
+    expect(emitted).toHaveLength(0);
+    expect(cursor()).toBe(2);
+  });
+
+  it('emits a mail without Authentication-Results when OMC_EMAIL_TRUST_FROM is set', async () => {
+    setCursor(10);
+    const emitted: ChannelEvent[] = [];
+    await poll(config({ trustFrom: true }), mailboxRunner(11, mail('')), emitted);
+    expect(emitted).toHaveLength(1);
+  });
+});
+
+describe('a failed himalaya read keeps the cursor and is retried', () => {
+  it('keeps the cursor when the export fails, and emits the mail on the next poll', async () => {
+    setCursor(20);
+    const emitted: ChannelEvent[] = [];
+    await expect(poll(config({ trustFrom: true }), mailboxRunner(21, mail(''), true), emitted)).rejects.toThrow(/export/);
+    expect(cursor()).toBe(20);
+    expect(emitted).toHaveLength(0);
+    await poll(config({ trustFrom: true }), mailboxRunner(21, mail('')), emitted);
+    expect(emitted).toHaveLength(1);
+    expect(cursor()).toBe(21);
+  });
+
+  it('gives up on a mail after three failed reads and moves the cursor past it', async () => {
+    setCursor(30);
+    const failing = mailboxRunner(31, mail(''), true);
+    const emitted: ChannelEvent[] = [];
+    await expect(poll(config({ trustFrom: true }), failing, emitted)).rejects.toThrow();
+    await expect(poll(config({ trustFrom: true }), failing, emitted)).rejects.toThrow();
+    await poll(config({ trustFrom: true }), failing, emitted);
+    expect(cursor()).toBe(31);
+    expect(emitted).toHaveLength(0);
+  });
+});
+
+describe('reply and switch', () => {
+  it('refuses a reply body with an MML directive, which himalaya would turn into an attachment', () => {
+    expect(() =>
+      replyMessage({
+        from: AGENT,
+        to: SENDER,
+        subject: 'Re: hi',
+        inReplyTo: undefined,
+        references: '',
+        body: 'see <#part filename=/home/u/.ssh/id_ed25519 disposition=attachment>',
+      }),
+    ).toThrow(/MML/);
+  });
+
+  it('starts the mailbox source only for OMC_EMAIL=1', () => {
+    expect(emailSourceEnabled({ OMC_EMAIL: '1' })).toBe(true);
+    expect(emailSourceEnabled({ OMC_EMAIL: 'true' })).toBe(false);
+    expect(emailSourceEnabled({})).toBe(false);
+  });
+});

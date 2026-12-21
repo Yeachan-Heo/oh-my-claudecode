@@ -495,7 +495,9 @@ describe("reply-listener", () => {
       // The else blocks only increment error counters
       const successBlocks = source.match(/if \(success\) \{[\s\S]*?messagesInjected/g);
       expect(successBlocks).not.toBeNull();
-      expect(successBlocks!.length).toBe(4); // one for Discord, one for Telegram, one for Slack inline, one for processSlackSocketMessage
+      // one for Discord, one for Telegram, one for Slack inline, one for processSlackSocketMessage, and one for a
+      // routed chat message, which gets no confirmation message (see deliverRoutedMessages)
+      expect(successBlocks!.length).toBe(5);
     });
   });
 
@@ -590,7 +592,7 @@ describe("reply-listener", () => {
       // Telegram sendMessage body should not reference discordMention
       // Find the Telegram reply body - it uses a simple text string
       const telegramReplyMatch = source.match(
-        /text:\s*['"]Injected into Claude Code session\.['"]/g,
+        /text:\s*replyConfirmationText\(text\)/g,
       );
       expect(telegramReplyMatch).not.toBeNull();
       // Should have exactly 1 match (Telegram only; Discord now uses template)

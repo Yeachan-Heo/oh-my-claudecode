@@ -1,0 +1,199 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import type { NotificationConfig } from "../../notifications/types.js";
+
+// One fake Telegram endpoint: every https.request is recorded with its path and the text written to it.
+const telegram = vi.hoisted(() => ({
+  requests: [] as Array<{ path: unknown; body: string }>,
+  status: 200,
+  responseBody: JSON.stringify({ ok: true, result: { message_id: 7 } }),
+}));
+
+vi.mock("https", async () => {
+  const { EventEmitter } = await import("events");
+  return {
+    request: vi.fn((options: Record<string, unknown>, callback: (res: unknown) => void) => {
+      const record = { path: options.path, body: "" };
+      telegram.requests.push(record);
+      const req = new EventEmitter() as import("events").EventEmitter & {
+        write(chunk: string): boolean;
+        destroy(): void;
+        end(): void;
+      };
+      req.write = (chunk: string) => {
+        record.body += chunk;
+        return true;
+      };
+      req.destroy = () => {};
+      req.end = () => {
+        setImmediate(() => {
+          const res = new EventEmitter() as import("events").EventEmitter & Record<string, unknown>;
+          res.statusCode = telegram.status;
+          callback(res);
+          res.emit("data", Buffer.from(telegram.responseBody));
+          res.emit("end");
+        });
+      };
+      return req;
+    }),
+  };
+});
+
+import { runNotifySend, type NotifySendDeps } from "../commands/notify.js";
+
+const config: NotificationConfig = {
+  enabled: true,
+  telegram: { enabled: true, botToken: "123456:ABC", chatId: "-1001" },
+};
+
+function deps(overrides: Partial<NotifySendDeps> = {}): NotifySendDeps {
+  return {
+    config,
+    readFile: () => {
+      throw new Error("readFile should not be called");
+    },
+    readStdin: async () => {
+      throw new Error("readStdin should not be called");
+    },
+    stdinIsTTY: true,
+    ...overrides,
+  };
+}
+
+const ENV_KEYS = ["OMC_NOTIFY_SEND", "OMC_TELEGRAM", "OMC_SLACK"] as const;
+let saved: Record<string, string | undefined>;
+
+beforeEach(() => {
+  saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+  process.env.OMC_NOTIFY_SEND = "1";
+  process.env.OMC_TELEGRAM = "1";
+  delete process.env.OMC_SLACK;
+  telegram.requests.length = 0;
+  telegram.status = 200;
+  telegram.responseBody = JSON.stringify({ ok: true, result: { message_id: 7 } });
+});
+
+afterEach(() => {
+  for (const key of ENV_KEYS) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
+});
+
+function sentText(index = 0): string {
+  return JSON.parse(telegram.requests[index].body).text as string;
+}
+
+describe("runNotifySend", () => {
+  it("sends the subject and the piped text as one message and exits 0", async () => {
+    const outcome = await runNotifySend(
+      { to: "telegram", subject: "CI" },
+      deps({ stdinIsTTY: false, readStdin: async () => "build ok" }),
+    );
+
+    expect(outcome.code).toBe(0);
+    expect(telegram.requests).toHaveLength(1);
+    expect(telegram.requests[0].path).toBe("/bot123456:ABC/sendMessage");
+    expect(sentText()).toBe("CI\nbuild ok");
+  });
+
+  it("exits 1 when Telegram rejects the message", async () => {
+    telegram.status = 401;
+    telegram.responseBody = JSON.stringify({ ok: false, description: "Unauthorized" });
+
+    const outcome = await runNotifySend(
+      { to: "telegram", message: "hello" },
+      deps(),
+    );
+
+    expect(outcome.code).toBe(1);
+    expect(outcome.stderr.join("\n")).toContain("HTTP 401");
+  });
+
+  it("exits 2 and names the switch when the platform switch is not set", async () => {
+    delete process.env.OMC_TELEGRAM;
+
+    const outcome = await runNotifySend({ to: "telegram", message: "hello" }, deps());
+
+    expect(outcome.code).toBe(2);
+    expect(outcome.stderr.join("\n")).toContain("OMC_TELEGRAM");
+    expect(telegram.requests).toHaveLength(0);
+  });
+
+  it("exits 2 without sending when OMC_NOTIFY_SEND is not set", async () => {
+    delete process.env.OMC_NOTIFY_SEND;
+
+    const outcome = await runNotifySend({ to: "telegram", message: "hello" }, deps());
+
+    expect(outcome.code).toBe(2);
+    expect(outcome.stderr.join("\n")).toContain("OMC_NOTIFY_SEND=1");
+    expect(telegram.requests).toHaveLength(0);
+  });
+
+  it("exits 2 at once when there is no message and stdin is a terminal", async () => {
+    let read = false;
+    const outcome = await runNotifySend(
+      { to: "telegram" },
+      deps({
+        stdinIsTTY: true,
+        readStdin: async () => {
+          read = true;
+          return "";
+        },
+      }),
+    );
+
+    expect(outcome.code).toBe(2);
+    expect(read).toBe(false);
+    expect(telegram.requests).toHaveLength(0);
+  });
+
+  it("reads the text from --file", async () => {
+    const outcome = await runNotifySend(
+      { to: "telegram", file: "notes.txt" },
+      deps({ readFile: (path) => (path === "notes.txt" ? "from file\n" : "") }),
+    );
+
+    expect(outcome.code).toBe(0);
+    expect(sentText()).toBe("from file");
+  });
+
+  it("prefers the message argument over stdin", async () => {
+    const outcome = await runNotifySend(
+      { to: "telegram", message: "argument" },
+      deps({ stdinIsTTY: false, readStdin: async () => "stdin" }),
+    );
+
+    expect(outcome.code).toBe(0);
+    expect(sentText()).toBe("argument");
+  });
+
+  it("exits 2 for an empty message", async () => {
+    const outcome = await runNotifySend({ to: "telegram", message: "\n" }, deps());
+
+    expect(outcome.code).toBe(2);
+    expect(telegram.requests).toHaveLength(0);
+  });
+
+  it("exits 2 for a platform that is not enabled, and sends nothing", async () => {
+    const outcome = await runNotifySend({ to: "slack", message: "hello" }, deps());
+
+    expect(outcome.code).toBe(2);
+    expect(outcome.stderr.join("\n")).toContain("OMC_SLACK");
+    expect(telegram.requests).toHaveLength(0);
+  });
+
+  it("exits 2 when no notification config exists", async () => {
+    const outcome = await runNotifySend({ to: "telegram", message: "hello" }, deps({ config: null }));
+
+    expect(outcome.code).toBe(2);
+    expect(telegram.requests).toHaveLength(0);
+  });
+
+  it("lists the enabled platforms, as text or as JSON", async () => {
+    const text = await runNotifySend({ list: true }, deps());
+    expect(text).toEqual({ code: 0, stdout: ["telegram"], stderr: [] });
+
+    const json = await runNotifySend({ list: true, json: true }, deps());
+    expect(json.stdout).toEqual(['["telegram"]']);
+  });
+});
