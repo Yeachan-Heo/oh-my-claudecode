@@ -723,7 +723,7 @@ describe('workflow-drift-guard Stop hook', () => {
   it.each([undefined, '0'])('blocks an English completion claim inside a question clause when OMC_DRIFT_GUARD_QUESTION_EXEMPT is %s (dev behavior)', (value) => {
     const cwd = makeRepo();
     writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
-    const env = value === undefined ? {} : { OMC_DRIFT_GUARD_QUESTION_EXEMPT: value };
+    const env: Record<string, string> = value === undefined ? {} : { OMC_DRIFT_GUARD_QUESTION_EXEMPT: value };
 
     for (const message of [
       "Should I say it's fixed, can you retry?",
