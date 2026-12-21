@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
-import { delimiter, join } from 'path';
+import { delimiter, dirname, join } from 'path';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
+import { projectSshHostsPath } from '../../../lib/ssh-hosts.js';
 import { sshCommand } from '../ssh.js';
 
 let root: string;
@@ -82,6 +84,45 @@ describe('omc ssh scope and key options', () => {
     expect(process.exitCode).toBe(1);
     expect(errors.filter((line) => line === 'scope must be user or project')).toHaveLength(3);
     expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('rejects a remove when the project registry path changes while the lock is pending', async () => {
+    const stateA = join(root, 'state-a');
+    const stateB = join(root, 'state-b');
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateA;
+    const initialPath = projectSshHostsPath();
+    mkdirSync(dirname(initialPath), { recursive: true });
+    writeFileSync(initialPath, JSON.stringify([{ name: 'prod', host: 'example.com' }]));
+    mkdirSync(join(root, 'home', '.ssh'), { recursive: true });
+    writeFileSync(join(root, 'home', '.ssh', 'known_hosts'), 'other.example ssh-ed25519 OLDKEY\n');
+    const lock = acquireFileLockSync(lockPathFor(initialPath));
+    expect(lock).not.toBeNull();
+    let released = false;
+    const releaseLock = (): void => {
+      if (lock && !released) {
+        released = true;
+        releaseFileLockSync(lock);
+      }
+    };
+    let changedPath = '';
+    try {
+      const pending = run(['remove', 'prod', '--scope', 'project']);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      process.env.OMC_STATE_DIR = stateB;
+      changedPath = projectSshHostsPath();
+      releaseLock();
+      await pending;
+    } finally {
+      releaseLock();
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('registry path changed');
+    expect(readRegistry(initialPath)).toEqual([{ name: 'prod', host: 'example.com' }]);
+    expect(existsSync(changedPath)).toBe(false);
+    expect(readFileSync(join(root, 'home', '.ssh', 'known_hosts'), 'utf8')).toBe('other.example ssh-ed25519 OLDKEY\n');
   });
 
   it('lists only the registry that --scope names', async () => {

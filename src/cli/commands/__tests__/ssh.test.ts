@@ -6,8 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { delimiter, join } from 'path';
+import { delimiter, dirname, join } from 'path';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
+import { projectSshHostsPath } from '../../../lib/ssh-hosts.js';
 import { sshCommand } from '../ssh.js';
 
 const readlineMock = vi.hoisted(() => ({
@@ -584,6 +585,52 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(readRegistry(userRegistryPath())).toEqual([{ name: 'existing', host: 'existing.example.com' }]);
     expect(existsSync(knownHostsPath())).toBe(false);
+  });
+
+  it('rejects an add when the project registry path changes while the lock is pending', async () => {
+    const stateA = join(root, 'state-a');
+    const stateB = join(root, 'state-b');
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateA;
+    const initialPath = projectSshHostsPath();
+    mkdirSync(dirname(initialPath), { recursive: true });
+    writeFileSync(initialPath, JSON.stringify([{ name: 'existing', host: 'existing.example.com' }]));
+    mkdirSync(join(root, 'home', '.ssh'), { recursive: true });
+    writeFileSync(knownHostsPath(), 'other.example ssh-ed25519 OLDKEY\n');
+    const lock = acquireFileLockSync(lockPathFor(initialPath));
+    expect(lock).not.toBeNull();
+    let released = false;
+    const releaseLock = (): void => {
+      if (lock && !released) {
+        released = true;
+        releaseFileLockSync(lock);
+      }
+    };
+    let approved = false;
+    const confirm = vi.fn(async () => {
+      approved = true;
+      return true;
+    });
+    let changedPath = '';
+    try {
+      const pending = run(['add', 'prod', 'example.com', '--scope', 'project', '--trust-host'], confirm);
+      while (!approved) await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      process.env.OMC_STATE_DIR = stateB;
+      changedPath = projectSshHostsPath();
+      releaseLock();
+      await pending;
+    } finally {
+      releaseLock();
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('registry path changed');
+    expect(readRegistry(initialPath)).toEqual([{ name: 'existing', host: 'existing.example.com' }]);
+    expect(existsSync(changedPath)).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+    expect(readFileSync(knownHostsPath(), 'utf8')).toBe('other.example ssh-ed25519 OLDKEY\n');
   });
 
   it('revalidates project scope after approval so a symlink swap inside confirm cannot write the user registry', async () => {
