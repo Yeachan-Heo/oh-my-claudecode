@@ -1,4 +1,5 @@
 import { spawnSync } from 'child_process';
+import { realpathSync } from 'fs';
 import { isAbsolute, normalize, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
@@ -66,8 +67,21 @@ function windowsPathExtensions(): Set<string> {
 const UNTRUSTED_PATH_PATTERNS: RegExp[] = [
   /^\/tmp(\/|$)/,
   /^\/var\/tmp(\/|$)/,
+  /^\/private\/tmp(\/|$)/,
+  /^\/private\/var\/tmp(\/|$)/,
   /^\/dev\/shm(\/|$)/,
 ];
+
+/** True when the binary, or the file it links to, sits in an untrusted directory. */
+function isUntrustedBinaryLocation(binaryPath: string): boolean {
+  let realPath = binaryPath;
+  try {
+    realPath = realpathSync(binaryPath);
+  } catch {
+    // Not on disk (fixture or Windows path): judge the given path alone.
+  }
+  return [binaryPath, realPath].some(candidate => UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(candidate)));
+}
 
 function getTrustedPrefixes(): string[] {
   const trusted = [
@@ -155,7 +169,7 @@ export function resolveCliBinaryPath(binary: string): string {
     throw new Error(`Resolved CLI binary '${binary}' to relative path`);
   }
 
-  if (UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(resolvedPath))) {
+  if (isUntrustedBinaryLocation(resolvedPath)) {
     throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
   }
 
@@ -378,6 +392,7 @@ function resolveBinaryPath(binary: string): string {
   validateBinaryRef(binary);
   if (isAbsolute(binary)) return binary;
 
+  let resolvedPath: string | undefined;
   try {
     const resolver = process.platform === 'win32' ? 'where' : 'which';
     // On Windows, use $PATH: prefix to exclude cwd from search (security: #4728)
@@ -390,12 +405,21 @@ function resolveBinaryPath(binary: string): string {
       .map((line) => line.trim())
       .filter(Boolean) ?? [];
 
-    const firstPath = lines[0];
+    // Same selection as resolveCliBinaryPath: on win32 `where` lists the extensionless npm shim first.
+    const firstPath = process.platform === 'win32'
+      ? lines.find(line => windowsPathExtensions().has(win32Path.extname(line).toLowerCase())) ?? lines[0]
+      : lines[0];
     const isResolvedAbsolute = !!firstPath && (isAbsolute(firstPath) || win32Path.isAbsolute(firstPath));
-    return isResolvedAbsolute ? firstPath : binary;
+    resolvedPath = isResolvedAbsolute ? firstPath : undefined;
   } catch {
     return binary;
   }
+
+  if (!resolvedPath) return binary;
+  if (isUntrustedBinaryLocation(resolvedPath)) {
+    throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
+  }
+  return resolvedPath;
 }
 
 export function isCliAvailable(agentType: CliAgentType): boolean {
@@ -446,6 +470,9 @@ export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchCon
   const binary = config.resolvedBinaryPath
     ? (() => {
         validateBinaryRef(config.resolvedBinaryPath);
+        if (isUntrustedBinaryLocation(config.resolvedBinaryPath)) {
+          throw new Error(`Resolved CLI binary '${contract.binary}' to untrusted location: ${config.resolvedBinaryPath}`);
+        }
         return config.resolvedBinaryPath;
       })()
     : resolveBinaryPath(contract.binary);
@@ -464,6 +491,9 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || !Array.isArray(descriptor.args) || descriptor.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))
     || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))) {
     throw new Error('Invalid worker launch descriptor');
+  }
+  if (isUntrustedBinaryLocation(descriptor.binary)) {
+    throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
   getContract(descriptor.provider as CliAgentType);
   const args = descriptor.provider === 'cursor'
@@ -611,7 +641,7 @@ export function resolveClaudeWorkerModel(
   }
 
   // Only needed for non-standard providers
-  if (!isBedrock() && !isVertexAI()) {
+  if (!isBedrock(env) && !isVertexAI(env)) {
     return undefined;
   }
 
