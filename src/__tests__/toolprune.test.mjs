@@ -1,13 +1,16 @@
+/* global process */
 /**
  * Tests for scripts/lib/toolprune.mjs: the proposal of tools a project never uses, the deny rules written to
  * .claude/settings.local.json, the quiet window before SessionStart writes them, and the refusals.
  */
 
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { execFileSync, spawn } from 'child_process';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, URL } from 'url';
+import { once } from 'events';
 
 import {
   TOOLPRUNE_CANDIDATES,
@@ -19,12 +22,98 @@ import {
   applyToolPruneAtSessionStart,
   restoreTools,
   toolPruneMode,
+  toolPruneProjectKey,
   toolPruneThresholds,
 } from '../../scripts/lib/toolprune.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
 const LSP_RENAME = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
 const NOW = 1_800_000_000;
+const POST_TOOL_VERIFIER = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
+
+// A git repository with a subdirectory, both under a real path (the tmp directory may be a link).
+function repoWithSubdirectory() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'toolprune-root-')));
+  const repo = join(root, 'repo');
+  mkdirSync(join(repo, 'sub'), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  return { root, repo: realpathSync(repo), sub: join(realpathSync(repo), 'sub') };
+}
+
+describe('tool pruning: one project key and the state under the git root', () => {
+  const APPLY = { OMC_TOOLPRUNE: 'apply' };
+
+  it('SessionStart in a subdirectory reads the sessions of the repository and writes the state under its root', () => {
+    const { root, repo, sub } = repoWithSubdirectory();
+    try {
+      const statsFile = join(root, 'stats.json');
+      // Six quiet sessions of the repository (updated more than the quiet window ago), none of which used NotebookEdit.
+      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_RENAME]), 7200 + n));
+      writeFileSync(statsFile, JSON.stringify(statsOf(sessions)));
+
+      const notice = applyToolPruneAtSessionStart(sub, { env: APPLY, statsFile, nowSec: NOW });
+
+      expect(notice).not.toBeNull();
+      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(true);
+      expect(existsSync(join(sub, '.omc'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toContain('NotebookEdit');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('the PostToolUse verifier records the repository root as the project of a session run from a subdirectory', () => {
+    const { root, repo, sub } = repoWithSubdirectory();
+    try {
+      const configDir = join(root, 'claude');
+      mkdirSync(configDir, { recursive: true });
+      execFileSync(process.execPath, [POST_TOOL_VERIFIER], {
+        input: JSON.stringify({
+          hook_event_name: 'PostToolUse',
+          cwd: sub,
+          session_id: 'project-key-session',
+          tool_name: 'Read',
+          tool_input: { file_path: join(sub, 'notes.txt') },
+          tool_response: {},
+        }),
+        env: {
+          ...process.env,
+          HOME: root,
+          CLAUDE_CONFIG_DIR: configDir,
+          OMC_TOOLPRUNE: 'propose',
+          OMC_QUIET: '1',
+          OMC_STATE_DIR: '',
+          CLAUDE_PLUGIN_ROOT: '',
+          CLAUDE_PROJECT_DIR: '',
+          CLAUDE_PID: '',
+          DISABLE_OMC: '',
+          OMC_SKIP_HOOKS: '',
+        },
+        encoding: 'utf8',
+      });
+      const stats = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(stats.sessions['project-key-session'].project).toBe(repo);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('outside a git repository the state stays in the project directory', () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'toolprune-plain-')));
+    try {
+      const statsFile = join(dir, 'stats.json');
+      const project = join(dir, 'project');
+      mkdirSync(project, { recursive: true });
+      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(project, usageExcept(['NotebookEdit', LSP_RENAME]), 7200 + n));
+      writeFileSync(statsFile, JSON.stringify(statsOf(sessions)));
+
+      expect(applyToolPruneAtSessionStart(project, { env: APPLY, statsFile, nowSec: NOW })).not.toBeNull();
+      expect(existsSync(join(project, '.omc', 'state', 'toolprune.json'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'toolprune-test-'));
@@ -113,6 +202,15 @@ describe('proposeTools', () => {
       [1, 2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
     );
     expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_RENAME]);
+  });
+
+  it('counts a tool used in a newer session with too few calls to qualify, so that use is not proposed for pruning', () => {
+    const project = '/work/p';
+    const stats = statsOf([
+      session(project, { NotebookEdit: 1 }, 100),
+      ...[1, 2, 3, 4, 5].map((n) => session(project, usageExcept(['NotebookEdit']), (n + 1) * 1000)),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).not.toContain('NotebookEdit');
   });
 
   it('proposes nothing with four qualifying sessions', () => {
@@ -238,6 +336,42 @@ describe('applyToolPruneAtSessionStart', () => {
       expect(existsSync(join(repo, '.claude'))).toBe(false);
     });
   });
+
+  it('keys the quiet check by CLAUDE_PROJECT_DIR when the call comes from a subdirectory: a live session of the project blocks the write', () => {
+    withTempDir((repo) => {
+      const sub = join(repo, 'src');
+      const statsFile = join(repo, 'stats.json');
+      // The quiet sessions were recorded under the subdirectory; the live one under the project root.
+      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+      stats.sessions.live = session(repo, { Read: 1 }, 600);
+      writeFileSync(statsFile, JSON.stringify(stats));
+      expect(applyToolPruneAtSessionStart(sub, { env: { ...APPLY, CLAUDE_PROJECT_DIR: repo }, statsFile, nowSec: NOW })).toBeNull();
+      expect(existsSync(join(sub, '.claude'))).toBe(false);
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
+    });
+  });
+});
+
+describe('toolPruneProjectKey', () => {
+  it('names the project by CLAUDE_PROJECT_DIR, not by the directory of a call', () => {
+    expect(toolPruneProjectKey('/p/src', { CLAUDE_PROJECT_DIR: '/p' })).toBe('/p');
+    expect(toolPruneProjectKey('/p/src', {})).toBe('/p/src');
+  });
+
+  it.skipIf(process.platform !== 'linux')('names the project by the working directory of CLAUDE_PID when CLAUDE_PROJECT_DIR is unset', async () => {
+    // Claude Code exports CLAUDE_PID to the Bash tool but not CLAUDE_PROJECT_DIR; a `cd` moves the shell, not the session process.
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), 'toolprune-pid-')));
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { cwd: repo, stdio: 'ignore' });
+    try {
+      await once(child, 'spawn');
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: String(child.pid) })).toBe(repo);
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: String(child.pid), CLAUDE_PROJECT_DIR: '/p' })).toBe('/p');
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: 'abc' })).toBe(join(repo, 'src'));
+    } finally {
+      child.kill();
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('applyTools and restoreTools', () => {
@@ -288,9 +422,30 @@ describe('applyTools and restoreTools', () => {
     });
   });
 
+  it('writes no deny rule when the ownership file cannot be written', () => {
+    withTempDir((repo) => {
+      // .omc/state is a file, so the ownership file has no directory to be written into.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
+
   it('applies nothing when there is nothing new to add', () => {
     withTempDir((repo) => {
       expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
+
+  it('changes no settings when the ownership record cannot be written', () => {
+    withTempDir((repo) => {
+      // A file where the state directory should be: the record cannot be written, so the settings must not change either.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      const result = applyTools(repo, ['NotebookEdit']);
+      expect(result.ok).toBe(false);
       expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
     });
   });

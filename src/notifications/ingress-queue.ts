@@ -1,9 +1,9 @@
 /**
  * Durable queue of inbound replies waiting for injection into a session pane.
  *
- * A reply is enqueued once its platform offset is persisted, so it is fetched once.
- * Only the injection is retried: a failed row waits a growing delay and goes `dead`
- * after INGRESS_MAX_ATTEMPTS failures. `resubmit` puts a dead row back in line.
+ * A reply is enqueued before its platform offset is saved; when the enqueue throws, the offset stays and the
+ * reply is fetched again. A delivered row keeps no text. Only the injection is retried: a failed row waits a
+ * growing delay and goes `dead` after INGRESS_MAX_ATTEMPTS failures. `resubmit` puts a dead row back in line.
  */
 
 import { chmodSync, mkdirSync } from "fs";
@@ -79,12 +79,21 @@ export function retryDelayMs(attempts: number): number {
   return Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** (attempts - 1));
 }
 
+/** The stored payload, or undefined when its text is not JSON (a damaged row). */
+function parsePayload(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 function toRow(record: IngressRecord): IngressRow {
   return {
     id: record.id,
     platform: record.platform,
     ts: record.ts,
-    payload: JSON.parse(record.payload) as unknown,
+    payload: parsePayload(record.payload),
     state: record.state,
     attempts: record.attempts,
     lastError: record.last_error,
@@ -112,7 +121,11 @@ export function openIngressQueue(file: string): IngressQueue {
     "SELECT * FROM ingress WHERE state = 'pending' AND next_at <= ? ORDER BY id LIMIT ?",
   );
   const selectById = db.prepare<[number], IngressRecord>("SELECT * FROM ingress WHERE id = ?");
-  const markDone = db.prepare("UPDATE ingress SET state = 'done' WHERE id = ?");
+  // A delivered reply keeps no text: the payload is blanked with the state change
+  const markDone = db.prepare("UPDATE ingress SET state = 'done', payload = 'null' WHERE id = ?");
+  const markUnreadable = db.prepare(
+    "UPDATE ingress SET state = 'dead', last_error = 'unreadable payload' WHERE id = ?",
+  );
   const updateFailure = db.prepare(
     "UPDATE ingress SET attempts = ?, last_error = ?, state = ?, next_at = ? WHERE id = ?",
   );
@@ -140,7 +153,12 @@ export function openIngressQueue(file: string): IngressQueue {
       return Number(result.lastInsertRowid);
     },
     due(now, limit = DUE_BATCH_SIZE) {
-      return selectDue.all(now, limit).map(toRow);
+      const rows: IngressRow[] = [];
+      for (const record of selectDue.all(now, limit)) {
+        if (parsePayload(record.payload) === undefined) markUnreadable.run(record.id);
+        else rows.push(toRow(record));
+      }
+      return rows;
     },
     markDone(id) {
       markDone.run(id);

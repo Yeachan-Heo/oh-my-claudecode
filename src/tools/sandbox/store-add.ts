@@ -76,6 +76,25 @@ function readProjectPath(path: string): Gathered {
   return gathered;
 }
 
+// The body of a reply, read to its end; the read stops as soon as the body is over the bound, so memory stays bounded.
+async function readBounded(response: Response): Promise<Buffer> {
+  const reader = response.body?.getReader();
+  if (reader === undefined) return Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > URL_MAX_BYTES) {
+      await reader.cancel();
+      throw new Error(`store_add: the URL reply is over ${URL_MAX_BYTES} bytes`);
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
+
 // Fetches a URL. Each hop is checked before it is requested, redirects included; a non-text reply or one over the bound is refused.
 async function readUrl(url: string): Promise<Gathered> {
   let current = url;
@@ -93,8 +112,9 @@ async function readUrl(url: string): Promise<Gathered> {
     if (!response.ok) throw new Error(`store_add: HTTP ${response.status}`);
     const type = response.headers.get('content-type') ?? '';
     if (!TEXT_TYPE.test(type)) throw new Error(`store_add: content type ${type || 'missing'} is not text`);
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > URL_MAX_BYTES) throw new Error(`store_add: the URL reply is over ${URL_MAX_BYTES} bytes`);
+    const declared = Number(response.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > URL_MAX_BYTES) throw new Error(`store_add: the URL reply is over ${URL_MAX_BYTES} bytes`);
+    const buffer = await readBounded(response);
     return { docs: [{ rel: current, text: buffer.toString('utf8') }], skipped: 0, notRead: 0 };
   }
   throw new Error(`store_add: more than ${REDIRECTS_MAX} redirects`);

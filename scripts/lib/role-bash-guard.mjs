@@ -310,9 +310,10 @@ export function evaluateRoleToolCall(profile, toolName, toolInput) {
     return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
   }
   if (SANDBOX_TOOL_PATTERN.test(toolName)) {
-    // The bash runs of a sandbox call are read under the profile; python and node runs are judged by the sandbox guard.
+    // The bash runs of a sandbox call are read under the profile. A python or node run is refused: the profile cannot read a program
+    // in those languages, and the sandbox guard checks only its imports.
     for (const run of sandboxRuns(toolName, toolInput)) {
-      if (run.language !== 'bash') continue;
+      if (run.language !== 'bash') return refuse(`${toolName} runs ${run.language || 'code'}, which the role guard does not read`);
       const verdict = evaluateRoleBash(run.code, profile);
       if (!verdict.ok) return verdict;
     }

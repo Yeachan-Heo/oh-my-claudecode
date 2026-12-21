@@ -8,13 +8,14 @@
  * repository. Off unless OMC_REVIEW_NOTIFY=1.
  *
  * The local files are <state>/review-notify.json (mode 0600, read only) and <state>/review-notify/ledger.jsonl (one
- * record per decision; the latest record of a key is its status).
+ * record per decision; the latest record of a key is its status). A send or drain holds <state>/review-notify/delivery.lock
+ * from the duplicate check to the record of its message, so two runs cannot post the same request.
  */
 
 import { spawnSync } from "child_process";
 import { appendFileSync, mkdirSync, readFileSync, statSync } from "fs";
 import { dirname, join } from "path";
-import { lockPathFor, withFileLockSync } from "../../lib/file-lock.js";
+import { acquireFileLock, lockPathFor, releaseFileLock, withFileLockSync } from "../../lib/file-lock.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 import {
   FeishuApiError,
@@ -28,11 +29,20 @@ import {
 
 export const REVIEW_NOTIFY_SCHEMA = "omc.review_notify.v0";
 
-export type ReviewNotifyStatus = "sent_verified" | "duplicate" | "queued_until_window" | "skipped" | "failed";
+/** sent_unverified: the message is in the chat (it has a message_id) but the readback did not confirm the reviewer. */
+export type ReviewNotifyStatus =
+  | "sent_verified"
+  | "sent_unverified"
+  | "duplicate"
+  | "queued_until_window"
+  | "skipped"
+  | "failed";
 
 const OK_STATUSES: ReadonlySet<string> = new Set(["sent_verified", "duplicate", "queued_until_window"]);
 const BEFORE_SEND_TIMEOUT_MS = 5_000;
 const LEDGER_LOCK_TIMEOUT_MS = 1_000;
+/** How long a send or drain waits for another run that delivers at the same time. */
+const DELIVERY_LOCK_TIMEOUT_MS = 120_000;
 
 export class ReviewNotifyError extends Error {}
 
@@ -40,7 +50,7 @@ export interface ReviewNotifySink {
   sink_kind: "lark_chat";
   sink_instance_key: string;
   destination_id: string;
-  /** GitHub login to Feishu open_id (ou_...) of the same person. */
+  /** Lower-cased GitHub login to Feishu open_id (ou_...) of the same person; loadReviewNotifyConfig lower-cases the keys. */
   reviewer_identities: Record<string, string>;
 }
 
@@ -77,12 +87,16 @@ export interface ReviewNotifyEnv {
   readPullRequest: (url: string) => PullRequestHead;
   /** Runs the beforeSend argv with the input on stdin and returns its stdout. Throws when it fails. */
   runBeforeSend: (argv: string[], input: string) => string;
+  /** Wait limit for the delivery lock; default 120 s. */
+  deliveryLockTimeoutMs?: number;
 }
 
 export interface SinkResult {
   sink: string;
   status: ReviewNotifyStatus;
   reason?: string;
+  /** Set only when the message went out but its ledger record could not be written. */
+  message_id?: string;
 }
 
 export interface ReviewNotifyOutcome {
@@ -133,7 +147,8 @@ type HeadCheck =
 function parsePullRequest(url: string): ParsedPullRequest | null {
   const match = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)$/.exec(url);
   if (!match) return null;
-  return { url, key: `${match[1]}/${match[2]}#${match[3]}` };
+  // GitHub owner and repository names are case-insensitive: the key is the same whatever the casing of the URL.
+  return { url, key: `${match[1].toLowerCase()}/${match[2].toLowerCase()}#${match[3]}` };
 }
 
 function ledgerPath(stateDir: string): string {
@@ -141,7 +156,7 @@ function ledgerPath(stateDir: string): string {
 }
 
 function ledgerKey(job: Job): string {
-  return `${job.pr.key}:${job.reviewer}:${job.headSha}:${job.sink.sink_instance_key}`;
+  return `${job.pr.key}:${job.reviewer.toLowerCase()}:${job.headSha}:${job.sink.sink_instance_key}`;
 }
 
 function appendLedger(stateDir: string, record: LedgerRecord): void {
@@ -216,64 +231,81 @@ function checkPullRequest(env: ReviewNotifyEnv, url: string): HeadCheck {
   return { ok: true, pr, headSha: head.headRefOid };
 }
 
-function beforeSendDecision(env: ReviewNotifyEnv, job: Job): "allow" | "defer" | "deny" {
+/** The beforeSend answer. A command that cannot run, prints no JSON or answers with an unknown decision defers the message. */
+function beforeSendDecision(env: ReviewNotifyEnv, job: Job): { decision: "allow" | "defer" | "deny"; reason?: string } {
   const argv = env.config.before_send;
-  if (!argv || argv.length === 0) return "allow";
+  if (!argv || argv.length === 0) return { decision: "allow" };
+  let answer: unknown;
   try {
     const input = JSON.stringify({ pr: job.pr.url, reviewer: job.reviewer, head_sha: job.headSha, sink: job.sink.sink_instance_key });
-    const decision = (JSON.parse(env.runBeforeSend(argv, input)) as { decision?: unknown }).decision;
-    return decision === "deny" || decision === "defer" ? decision : "allow";
+    answer = (JSON.parse(env.runBeforeSend(argv, input)) as { decision?: unknown }).decision;
   } catch {
-    // A broken policy command does not block the notification; GitHub already holds the request.
-    return "allow";
+    return { decision: "defer", reason: "policy_failed" };
   }
+  if (answer === "allow" || answer === "deny") return { decision: answer };
+  if (answer === "defer") return { decision: "defer", reason: "policy_deferred" };
+  return { decision: "defer", reason: "policy_invalid_decision" };
 }
 
 function finish(env: ReviewNotifyEnv, job: Job, status: ReviewNotifyStatus, reason?: string, messageId?: string): SinkResult {
   const sink = job.sink.sink_instance_key;
-  if (!(job.retry && status === "queued_until_window")) {
-    appendLedger(env.stateDir, {
-      key: ledgerKey(job),
-      status,
-      ...(reason ? { reason } : {}),
-      pr: job.pr.url,
-      reviewer: job.reviewer,
-      head_sha: job.headSha,
-      sink,
-      ...(status === "queued_until_window" ? { summary: job.summary } : {}),
-      ...(messageId ? { message_id: messageId } : {}),
-      ts: env.now.toISOString(),
-    });
+  // A queued job being drained keeps its queued record when it is deferred again or fails before any message went out.
+  const keepQueued = job.retry && (status === "queued_until_window" || (status === "failed" && messageId === undefined));
+  if (!keepQueued) {
+    try {
+      appendLedger(env.stateDir, {
+        key: ledgerKey(job),
+        status,
+        ...(reason ? { reason } : {}),
+        pr: job.pr.url,
+        reviewer: job.reviewer,
+        head_sha: job.headSha,
+        sink,
+        ...(status === "queued_until_window" ? { summary: job.summary } : {}),
+        ...(messageId ? { message_id: messageId } : {}),
+        ts: env.now.toISOString(),
+      });
+    } catch {
+      // The message may already be in the chat, so the result carries its id for the operator instead of throwing.
+      return { sink, status: "failed", reason: "ledger_write_failed", ...(messageId ? { message_id: messageId } : {}) };
+    }
   }
   return { sink, status, ...(reason ? { reason } : {}) };
+}
+
+/** Free text must not open an <at> tag: Feishu turns it into a mention of any user, or of the whole chat. */
+function withoutMentionTags(text: string): string {
+  return text.replace(/<(?=\/?at\b)/gi, "\u2039");
 }
 
 async function sendAndVerify(env: ReviewNotifyEnv, job: Job, openId: string): Promise<SinkResult> {
   const { appId, appSecret, domain } = env.feishu;
   const chatId = job.sink.destination_id;
+  let messageId: string | undefined;
   try {
     const token = await getTenantToken({ fetch: globalThis.fetch, appId, appSecret, domain, now: env.now.getTime() });
     const members = await listChatMemberOpenIds({ domain, chatId, token });
     if (!members.includes(openId)) return finish(env, job, "skipped", "reviewer_not_in_chat");
 
-    const messageId = await sendTextWithMentions({
+    messageId = await sendTextWithMentions({
       domain,
       chatId,
-      text: `Review requested for ${job.pr.key}: ${job.summary}\n${job.pr.url}`,
+      text: `Review requested for ${job.pr.key}: ${withoutMentionTags(job.summary)}\n${job.pr.url}`,
       mentions: [{ openId, name: job.reviewer }],
       token,
     });
     if (!messageId) return finish(env, job, "failed", "send_no_message_id");
 
-    // The readback must name exactly the requested reviewer: none, another person or a second one is a failure.
+    // The readback must name exactly the requested reviewer: none, another person or a second mention is a mismatch.
     const readback = await readMessage({ domain, messageId, token });
-    const mentioned = readback?.mentionOpenIds ?? [];
-    if (mentioned.length !== 1 || mentioned[0] !== openId) {
-      return finish(env, job, "failed", "mention_readback_mismatch", messageId);
+    if (readback?.mentionCount !== 1 || readback.mentionOpenIds[0] !== openId) {
+      return finish(env, job, "sent_unverified", "mention_readback_mismatch", messageId);
     }
     return finish(env, job, "sent_verified", undefined, messageId);
   } catch (error) {
     if (error instanceof FeishuApiError && error.invalidToken) invalidateTenantToken(appId, domain);
+    // Once a message id exists the message is in the chat: it is never sent again on its own.
+    if (messageId !== undefined) return finish(env, job, "sent_unverified", "readback_failed", messageId);
     return finish(env, job, "failed", "feishu_error");
   }
 }
@@ -285,18 +317,39 @@ async function deliverToSink(env: ReviewNotifyEnv, job: Job): Promise<SinkResult
     if (previous && (previous.status === "sent_verified" || previous.status === "queued_until_window")) {
       return { sink, status: "duplicate" };
     }
+    if (previous?.status === "sent_unverified") return { sink, status: "sent_unverified", reason: "already_sent_unverified" };
   }
-  const openId = job.sink.reviewer_identities[job.reviewer];
+  const openId = job.sink.reviewer_identities[job.reviewer.toLowerCase()];
   if (openId === undefined) return finish(env, job, "skipped", "reviewer_identity_missing");
   if (!inDeliveryWindow(env.now, env.config.delivery_policy)) return finish(env, job, "queued_until_window", "outside_window");
-  const decision = beforeSendDecision(env, job);
-  if (decision === "deny") return finish(env, job, "skipped", "policy_denied");
-  if (decision === "defer") return finish(env, job, "queued_until_window", "policy_deferred");
+  const policy = beforeSendDecision(env, job);
+  if (policy.decision === "deny") return finish(env, job, "skipped", "policy_denied");
+  if (policy.decision === "defer") return finish(env, job, "queued_until_window", policy.reason);
   return sendAndVerify(env, job, openId);
 }
 
+/**
+ * Runs one send or drain at a time. The duplicate check, the send and the record of a key happen under this lock, so two
+ * runs cannot both post the same request.
+ */
+async function withDeliveryLock<T>(env: ReviewNotifyEnv, fn: () => Promise<T>): Promise<T> {
+  const handle = await acquireFileLock(join(env.stateDir, "review-notify", "delivery.lock"), {
+    timeoutMs: env.deliveryLockTimeoutMs ?? DELIVERY_LOCK_TIMEOUT_MS,
+  });
+  if (!handle) throw new ReviewNotifyError("another review-notify run is still delivering; try again later");
+  try {
+    return await fn();
+  } finally {
+    releaseFileLock(handle);
+  }
+}
+
 /** Sends the verified reviewer request to every configured sink. Nothing is sent unless GitHub verified the request. */
-export async function sendReviewRequest(
+export function sendReviewRequest(env: ReviewNotifyEnv, request: ReviewRequest, summary: string): Promise<ReviewNotifyOutcome> {
+  return withDeliveryLock(env, () => sendUnderLock(env, request, summary));
+}
+
+async function sendUnderLock(
   env: ReviewNotifyEnv,
   request: ReviewRequest,
   summary: string,
@@ -336,7 +389,11 @@ export async function sendReviewRequest(
 }
 
 /** Sends the queued messages whose delivery window is open now. A queued request whose head moved is cancelled. */
-export async function drainReviewNotifications(env: ReviewNotifyEnv): Promise<{ schema: string; results: DrainResult[] }> {
+export function drainReviewNotifications(env: ReviewNotifyEnv): Promise<{ schema: string; results: DrainResult[] }> {
+  return withDeliveryLock(env, () => drainUnderLock(env));
+}
+
+async function drainUnderLock(env: ReviewNotifyEnv): Promise<{ schema: string; results: DrainResult[] }> {
   const results: DrainResult[] = [];
   if (!inDeliveryWindow(env.now, env.config.delivery_policy)) return { schema: REVIEW_NOTIFY_SCHEMA, results };
 
@@ -405,6 +462,8 @@ function requireTimeZone(timeZone: string): string {
 
 /** Reads and checks review-notify.json. It must not be readable by other users: it names Feishu destinations. */
 export function loadReviewNotifyConfig(path: string): ReviewNotifyConfig {
+  // Windows has no owner-only mode bits, so the check below cannot tell a private file there: the command refuses to run.
+  if (process.platform === "win32") throw new ReviewNotifyError("review-notify does not run on Windows: it cannot check that review-notify.json is private");
   if ((statSync(path).mode & 0o077) !== 0) throw new ReviewNotifyError(`${path} must be readable by its owner only (mode 0600)`);
   let raw: Record<string, unknown>;
   try {
@@ -437,7 +496,11 @@ export function loadReviewNotifyConfig(path: string): ReviewNotifyConfig {
     const identities = sink.reviewer_identities as Record<string, unknown> | undefined;
     if (!identities || typeof identities !== "object") throw new ReviewNotifyError(`sinks[${index}].reviewer_identities is required`);
     const map: Record<string, string> = {};
-    for (const [login, openId] of Object.entries(identities)) map[login] = requireString(openId, `reviewer_identities.${login}`);
+    for (const [login, openId] of Object.entries(identities)) {
+      const key = login.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(map, key)) throw new ReviewNotifyError(`reviewer_identities lists "${key}" twice; logins are case-insensitive`);
+      map[key] = requireString(openId, `reviewer_identities.${login}`);
+    }
     return {
       sink_kind: "lark_chat",
       sink_instance_key: key,

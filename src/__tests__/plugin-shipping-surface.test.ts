@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -146,6 +146,33 @@ describe('plugin shipping surface transaction', () => {
     );
   });
 
+  it('fails closed when a declared session coordinator bundle is absent from a clean plugin checkout', () => {
+    const fixture = createFixture();
+    writeJson(join(fixture.root, 'package.json'), {
+      name: 'fixture-plugin',
+      version: '1.0.0',
+      type: 'module',
+      main: './dist/index.js',
+      bin: { fixture: './bridge/cli.cjs' },
+      files: ['dist/index.js', 'bridge/claude-md-coordinator.cjs', 'bridge/session-coordinator-mcp.cjs'],
+    });
+    git(fixture.root, ['add', 'package.json']);
+    git(fixture.root, ['commit', '--quiet', '-m', 'declare session coordinator bundle']);
+
+    const result = run(fixture.root, 'verify');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      'required generated runtime file is missing: bridge/session-coordinator-mcp.cjs',
+    );
+  });
+
+  it('ships the session coordinator bundle as a required package payload', () => {
+    const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { files: string[] };
+
+    expect(packageJson.files).toContain('bridge/session-coordinator-mcp.cjs');
+  });
+
   it('fails closed when a reachable generated module is missing', () => {
     const fixture = createFixture({ includeMcpHelper: false });
 
@@ -155,6 +182,25 @@ describe('plugin shipping surface transaction', () => {
     expect(result.stderr).toContain(
       'reachable generated runtime module is missing: bridge/mcp-server.cjs -> ./mcp-helper.cjs',
     );
+  });
+
+  it('fails closed when a reachable module names the repo map refresh bundle and it is absent', async () => {
+    const fixture = createFixture();
+    writeFileSync(
+      join(fixture.root, 'bridge', 'mcp-server.cjs'),
+      "require('./mcp-helper.cjs');\nconst { join } = require('node:path');\njoin(__dirname, 'bridge', 'repo-map-refresh.cjs');\n",
+    );
+    const module = await shippingSurface;
+
+    const result = run(fixture.root, 'verify');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      'required generated runtime file is missing: bridge/repo-map-refresh.cjs',
+    );
+
+    writeFileSync(join(fixture.root, 'bridge', 'repo-map-refresh.cjs'), 'module.exports = true;\n');
+    expect(module.inspectPluginShippingSurface(fixture.root).requiredPaths).toContain('bridge/repo-map-refresh.cjs');
   });
 
   it('discovers an ignored and untracked generated entrypoint after a build', async () => {

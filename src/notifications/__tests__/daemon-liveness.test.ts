@@ -74,4 +74,20 @@ describe('probeLiveness', () => {
     const { deps } = fakeDaemon({ lastPollAt: 100_000 - 10 * INTERVAL_MS, cpuStep: 0, alive: false });
     await expect(probeLiveness(deps, INTERVAL_MS)).resolves.toEqual({ verdict: 'stopped' });
   });
+
+  it('keeps waiting through one flat interval, since a slow network request leaves the CPU flat', async () => {
+    const { deps } = fakeDaemon({
+      lastPollAt: 100_000 - 10 * INTERVAL_MS,
+      cpuStep: 0,
+      pollResumesAt: 100_000 + 2 * INTERVAL_MS,
+    });
+    await expect(probeLiveness(deps, INTERVAL_MS)).resolves.toEqual({ verdict: 'ok', extensions: 0 });
+  });
+
+  it('reports unavailable without judging the daemon when no process sampler exists', async () => {
+    const { deps } = fakeDaemon({ lastPollAt: 100_000 - 10 * INTERVAL_MS, cpuStep: 0 });
+    await expect(probeLiveness({ ...deps, available: () => false }, INTERVAL_MS)).resolves.toEqual({
+      verdict: 'unavailable',
+    });
+  });
 });

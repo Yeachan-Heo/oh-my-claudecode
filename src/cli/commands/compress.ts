@@ -42,6 +42,7 @@ interface Totals {
   after: number;
   saved: number;
   pct: number;
+  shadow: number;
 }
 
 interface GroupTotals extends Totals {
@@ -73,15 +74,23 @@ function percent(saved: number, before: number): number {
 
 const tokens = (bytes: number): number => Math.round(bytes / 4);
 
+// A shadow row is a result that was not replaced (OMC_COMPRESS_OUTPUT=shadow): it is counted apart and not as saved.
 function totalsOf(rows: SavingsRow[]): Totals {
   let before = 0;
   let after = 0;
+  let applied = 0;
+  let shadow = 0;
   for (const row of rows) {
+    if (row.shadow) {
+      shadow++;
+      continue;
+    }
+    applied++;
     before += row.before;
     after += row.after;
   }
   const saved = before - after;
-  return { rows: rows.length, before, after, saved, pct: percent(saved, before) };
+  return { rows: applied, before, after, saved, pct: percent(saved, before), shadow };
 }
 
 function groupsOf(rows: SavingsRow[], field: GroupField): GroupTotals[] {
@@ -132,6 +141,7 @@ export function compressStatsCommand(
     totalsLine(total),
     `tokens, approximate (bytes / 4): before ${tokens(total.before)}, after ${tokens(total.after)}, saved ${tokens(total.saved)}`,
   ];
+  if (total.shadow > 0) lines.push(`shadow calls (not replaced, left out of the totals): ${total.shadow}`);
   if (groups !== undefined) {
     lines.push(`by ${by}:`);
     for (const group of groups) lines.push(`  ${group.key}: ${group.rows} calls, ${totalsLine(group)}`);
@@ -143,7 +153,8 @@ export function compressStatsCommand(
 
 /**
  * `omc compress simulate <file>`: runs the cut on the file as a result of `--tool` (Bash by default) and prints the kind and the
- * sizes. The cut runs without a store, so nothing is written. Exit code 1 when the file cannot be read.
+ * sizes. The cut runs as a dry run, as in shadow mode: a JSON cut can name its original, and nothing is written. Exit code 1 when
+ * the file cannot be read.
  */
 export function compressSimulateCommand(file: string, options: CompressSimulateOptions): number {
   const tool = options.tool ?? DEFAULT_TOOL;
@@ -152,7 +163,7 @@ export function compressSimulateCommand(file: string, options: CompressSimulateO
   try {
     const text = readRegularFile(file);
     before = Buffer.byteLength(text, 'utf8');
-    cut = compressToolOutput({ toolName: tool, text });
+    cut = compressToolOutput({ toolName: tool, text, store: { stateRoot: getOmcRoot(), session: 'simulate', dryRun: true } });
   } catch (error) {
     console.error(`omc compress simulate: cannot cut ${file}: ${(error as Error).message}`);
     return 1;
@@ -177,6 +188,7 @@ export function compressSimulateCommand(file: string, options: CompressSimulateO
         `under ${COMPRESS_MIN_SAVED_BYTES} B and ${COMPRESS_MIN_SAVED_RATIO * 100}%, is left as it is`,
     );
   }
+  if (tool === DEFAULT_TOOL) lines.push('command filters (git, cargo, ...) are not simulated: only the generic cut is shown');
   lines.push('nothing was written: this is a dry run', NOTE);
   console.log(lines.join('\n'));
   return 0;

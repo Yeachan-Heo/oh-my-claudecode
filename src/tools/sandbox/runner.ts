@@ -10,6 +10,8 @@ import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 export type SandboxLanguage = 'python' | 'node' | 'bash';
 
 export const RUN_TIMEOUT_MS = 30_000;
+// After a timeout, the run is answered this long later even when a process that left the group still holds the pipes open.
+const KILL_GRACE_MS = 2_000;
 // Each output stream keeps at most this many bytes in memory; a longer one is cut and marked.
 const STREAM_MAX_BYTES = 4 * 1024 * 1024;
 
@@ -44,10 +46,27 @@ export function runProgram(language: SandboxLanguage, code: string, extraEnv: Re
     let outSize = 0;
     let errSize = 0;
     let timedOut = false;
+    let settled = false;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+
+    const answer = (exitCode: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(grace);
+      resolve({
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: Buffer.concat(err).toString('utf8'),
+        exitCode,
+        timedOut,
+        cut: outSize > STREAM_MAX_BYTES || errSize > STREAM_MAX_BYTES,
+      });
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
       if (child.pid !== undefined) void killProcessTree(child.pid, 'SIGKILL');
+      grace = setTimeout(() => answer(null), KILL_GRACE_MS);
     }, RUN_TIMEOUT_MS);
 
     // Keeps the bytes that fit under the cap; the size counts every byte, so a cut is known.
@@ -66,16 +85,7 @@ export function runProgram(language: SandboxLanguage, code: string, extraEnv: Re
       clearTimeout(timer);
       reject(error);
     });
-    child.on('close', (exitCode) => {
-      clearTimeout(timer);
-      resolve({
-        stdout: Buffer.concat(out).toString('utf8'),
-        stderr: Buffer.concat(err).toString('utf8'),
-        exitCode,
-        timedOut,
-        cut: outSize > STREAM_MAX_BYTES || errSize > STREAM_MAX_BYTES,
-      });
-    });
+    child.on('close', (exitCode) => answer(exitCode));
     // The program may exit before it reads its stdin; that write error is not a failure of the run.
     child.stdin.on('error', () => {});
     child.stdin.end(code);

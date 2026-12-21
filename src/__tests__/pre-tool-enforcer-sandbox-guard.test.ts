@@ -104,6 +104,26 @@ describe('sandbox guard (pre-tool-enforcer.mjs)', () => {
     expect(reasonOf(callTool(SANDBOX_RUN, { language: 'node', code: "console.log(require('path').sep)" }))).toBeNull();
   });
 
+  it('refuses python that starts a process through os, or imports it indirectly, and allows os.sep', () => {
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: "import os\nos.system('ls')" }))).not.toBeNull();
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: "import os\nos.popen('ls')" }))).not.toBeNull();
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: 'from os import system\nsystem("ls")' }))).not.toBeNull();
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: 'import os\nprint(os.sep)' }))).toBeNull();
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: 'from subprocess import run\nrun(["ls"])' }))).toContain('subprocess');
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: "__import__('subprocess').run(['ls'])" }))).toContain('subprocess');
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: "importlib.import_module('socket')" }))).toContain('socket');
+  });
+
+  it('refuses a python import that shares its line with another statement, or ends a CRLF line', () => {
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: 'import sys; import subprocess' }))).toContain('subprocess');
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: 'import sys\r\nimport subprocess\r\n' }))).toContain('subprocess');
+  });
+
+  it('refuses a sandbox_batch command that the role guard refuses, and allows a read-only one', () => {
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['ls', 'rm -rf src'] }, EXPLORE))).toContain('ROLE BASH');
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['ls'] }, EXPLORE))).toBeNull();
+  });
+
   it('refuses a bash run that the Bash intercept refuses, only with OMC_BASH_INTERCEPT on', () => {
     expect(reasonOf(callTool(SANDBOX_RUN, { language: 'bash', code: 'cat notes.txt' }, null, { OMC_BASH_INTERCEPT: 'cat' }))).toContain('BASH INTERCEPT');
     expect(reasonOf(callTool(SANDBOX_RUN, { language: 'bash', code: 'cat notes.txt' }))).toBeNull();
