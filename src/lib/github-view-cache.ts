@@ -438,11 +438,15 @@ function readStoredView(dir: string, file: string): StoredView | undefined {
 }
 
 /** Best effort: a view that cannot be stored is still returned, and the reason goes to stderr. */
-function writeStoredView(dir: string, file: string, view: StoredView): void {
+function writeStoredView(dir: string, file: string, view: StoredView, fence: LockFence): void {
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
-    atomicWriteJsonSync(join(dir, file), view);
+    atomicWriteJsonSync(join(dir, file), view, {
+      beforeRename: () => {
+        if (!fence.owned()) throw new Error('view cache lock ownership was lost before publication');
+      },
+    });
   } catch (error) {
     console.error(`github_view: the view was not stored: ${message(error)}`);
   }
@@ -506,10 +510,33 @@ const LOCK_TIMEOUT_MS = 2_000;
 const LOCK_STALE_MS = 30_000;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+function newLockToken(): string {
+  return `${process.pid}:${randomBytes(16).toString('hex')}`;
+}
+
+/** A lock whose token names a live process is never reclaimed, even if its mtime is stale. */
+function lockOwnerIsAlive(lock: string): boolean {
+  let content: string;
+  try {
+    content = readFileSync(lock, 'utf8');
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+  const pid = Number.parseInt(content.split(':', 1)[0], 10);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 async function acquireReaperLock(lock: string, deadline: number): Promise<string> {
   const reaper = `${lock}.reap`;
   for (;;) {
-    const token = randomBytes(16).toString('hex');
+    const token = newLockToken();
     try {
       const fd = openSync(reaper, 'wx', 0o600);
       try {
@@ -563,7 +590,7 @@ async function reclaimStaleLock(lock: string, deadline: number): Promise<void> {
     try {
       const info = lstatSync(lock);
       if (info.isSymbolicLink()) throw new Error('view cache lock is a symlink');
-      if (Date.now() - info.mtimeMs > LOCK_STALE_MS) rmSync(lock, { force: true });
+      if (Date.now() - info.mtimeMs > LOCK_STALE_MS && !lockOwnerIsAlive(lock)) rmSync(lock, { force: true });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
@@ -583,7 +610,7 @@ async function withFileLock<T>(dir: string, file: string, fn: (fence: LockFence)
   const start = performance.now();
   const deadline = start + LOCK_TIMEOUT_MS;
   for (;;) {
-    const token = randomBytes(16).toString('hex');
+    const token = newLockToken();
     let locked = false;
     try {
       const fd = openSync(lock, 'wx', 0o600);
@@ -615,7 +642,7 @@ async function withFileLock<T>(dir: string, file: string, fn: (fence: LockFence)
     try {
       const info = lstatSync(lock);
       if (info.isSymbolicLink()) throw new Error('view cache lock is a symlink');
-      if (Date.now() - info.mtimeMs > LOCK_STALE_MS) await reclaimStaleLock(lock, deadline);
+      if (Date.now() - info.mtimeMs > LOCK_STALE_MS && !lockOwnerIsAlive(lock)) await reclaimStaleLock(lock, deadline);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
@@ -643,7 +670,12 @@ async function publishIfLatest(dir: string, file: string, claim: FetchClaim, tex
       }
       // A paused owner may have lost its expired lock to a reclaimer; do not write through a stale fence.
       if (!fence.owned()) return false;
-      writeStoredView(dir, file, { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, fetchOrder: claim.order, text });
+      writeStoredView(
+        dir,
+        file,
+        { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, fetchOrder: claim.order, text },
+        fence,
+      );
       return true;
     });
   } catch (error) {

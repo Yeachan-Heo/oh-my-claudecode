@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AtomicWriteHooks, AtomicWriteOperations } from '../../lib/atomic-write.js';
 import {
   FAKE_GH,
   IS_WINDOWS,
@@ -466,6 +467,72 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
     expect(stored.text).toContain('newer while locked');
     expect(stored.text).not.toContain('background locked');
+  });
+
+  it('does not reclaim a stale lock while its owner process is alive', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    writeFileSync(
+      path,
+      JSON.stringify({ fetchedAt: T0, fetchStartedAt: T0, fetchOrder: '1', text: 'live-owner record' }),
+    );
+    vi.setSystemTime(T0 + 301_000);
+    writeFileSync(lock, `${process.pid}:live-owner`, { mode: 0o600 });
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const started = performance.now();
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+    const elapsed = performance.now() - started;
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(result.isError).toBeFalsy();
+    expect(elapsed).toBeGreaterThan(1_500);
+    expect(elapsed).toBeLessThan(4_000);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('timed out waiting for the view cache lock'));
+    expect(existsSync(lock)).toBe(true);
+    const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
+    expect(stored.text).toBe('live-owner record');
+  });
+
+  it('refuses publication when lock ownership is lost at the replacement boundary', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const before = readFileSync(path, 'utf8');
+    process.env.FAKE_GH_ISSUE_BODY = 'fenced live result';
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.resetModules();
+    const actualAtomic = await vi.importActual<typeof import('../../lib/atomic-write.js')>('../../lib/atomic-write.js');
+    vi.doMock('../../lib/atomic-write.js', () => ({
+      ...actualAtomic,
+      atomicWriteJsonSync: (
+        filePath: string,
+        data: unknown,
+        hooks?: AtomicWriteHooks,
+        operations?: AtomicWriteOperations,
+      ): void => {
+        writeFileSync(`${filePath}.lock`, `${process.pid}:replacement-owner`, 'utf8');
+        actualAtomic.atomicWriteJsonSync(filePath, data, hooks, operations);
+      },
+    }));
+    try {
+      const { buildOptInTools } = await import('../opt-in-tools.js');
+      const loaded = buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view') as unknown as GithubTool;
+      const result = await loaded.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+      expect(firstLine(result)).toBe('Fetched live');
+      expect(result.isError).toBeFalsy();
+      expect(textOf(result)).toContain('fenced live result');
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining('view cache lock ownership was lost before publication'),
+      );
+      expect(readFileSync(path, 'utf8')).toBe(before);
+    } finally {
+      vi.doUnmock('../../lib/atomic-write.js');
+    }
   });
 
   it('reclaims a stale lock and completes the background publication', async () => {
