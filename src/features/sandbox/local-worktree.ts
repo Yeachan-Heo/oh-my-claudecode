@@ -145,13 +145,19 @@ function assertNoNestedWorktrees(root: string, location: string): void {
   }
 }
 
-/** Nested sandbox registries inside a checkout, found under any .omc/state/sandbox directory below it. */
+/** Nested sandbox registries inside a checkout, under any state/sandbox directory (default or OMC_STATE_DIR). */
 function nestedSandboxRegistries(location: string): string[] {
   if (!existsSync(location)) return [];
   const registries: string[] = [];
   const pending = [location];
   while (pending.length > 0) {
     const dir = pending.pop() as string;
+    if (basename(dir) === 'sandbox' && basename(dirname(dir)) === 'state') {
+      for (const file of readdirSync(dir)) {
+        if (/^registry-.+\.json$/.test(file)) registries.push(join(dir, file));
+      }
+      continue;
+    }
     let entries: Dirent[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -161,16 +167,7 @@ function nestedSandboxRegistries(location: string): string[] {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       if (entry.name === '.git' || entry.name === 'node_modules') continue;
-      const child = join(dir, entry.name);
-      if (entry.name === '.omc') {
-        const sandboxDir = join(child, 'state', 'sandbox');
-        if (!existsSync(sandboxDir)) continue;
-        for (const file of readdirSync(sandboxDir)) {
-          if (/^registry-.+\.json$/.test(file)) registries.push(join(sandboxDir, file));
-        }
-        continue;
-      }
-      pending.push(child);
+      pending.push(join(dir, entry.name));
     }
   }
   return registries;

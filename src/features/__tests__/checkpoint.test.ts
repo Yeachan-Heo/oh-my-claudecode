@@ -235,6 +235,18 @@ describe("snapshots seeded from the real index", () => {
     expect(git(dir, ["status", "--porcelain"])).toBe("");
   });
 
+  it("skips an excluded checkout without a checked-out commit", () => {
+    const dir = makeRepo();
+    const unborn = join(dir, ".omc", "sandboxes", "dead");
+    mkdirSync(unborn, { recursive: true });
+    git(unborn, ["init", "-q"]);
+
+    const id = createCheckpoint(dir, "skip unborn", { exclude: [".omc/sandboxes"] });
+    const tree = git(dir, ["ls-tree", "-r", "--name-only", id]);
+    expect(tree).toContain("base.txt");
+    expect(tree).not.toContain(".omc");
+  });
+
   it.skipIf(process.platform === 'win32')("treats exclude paths as literal pathspecs", () => {
     const dir = makeRepo();
     const literal = ":(exclude)state";

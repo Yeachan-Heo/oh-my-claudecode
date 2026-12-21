@@ -446,6 +446,25 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.release(snapshot.snapshot_id)).toBe(true);
   });
 
+  it('refuses to destroy a branch holding a nested registry under OMC_STATE_DIR', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(outer.location, 'custom-state');
+    try {
+      const nestedProvider = createLocalWorktreeProvider(outer.location);
+      const nestedSnapshot = nestedProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_sandboxes');
+      expect(nestedProvider.release(nestedSnapshot.snapshot_id)).toBe(true);
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+    }
+    expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+  });
+
   it('refuses to destroy a branch that contains a nested sandbox worktree', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });

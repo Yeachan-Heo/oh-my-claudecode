@@ -18,7 +18,7 @@
  */
 
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -111,14 +111,50 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
       env: tmpIndexEnv,
       input: trackedEntries,
     });
-    git(["add", "-A", "--"], { cwd: toplevel, env: tmpIndexEnv });
+    if (options.exclude && options.exclude.length > 0) {
+      // Stage an explicit path list without the excluded paths, so a nested checkout without a checked-out commit
+      // cannot make git add fail, while ignored files stay ignored and literal names stay literal.
+      const excluded = options.exclude.map((path) => Buffer.from(path.replace(/\/+$/, "")));
+      const isExcluded = (path: Buffer): boolean =>
+        excluded.some((prefix) =>
+          path.length === prefix.length
+            ? path.equals(prefix)
+            : path.length > prefix.length && path.subarray(0, prefix.length).equals(prefix) && path[prefix.length] === 0x2f,
+        );
+      const splitNul = (out: Buffer): Buffer[] => {
+        const entries: Buffer[] = [];
+        let start = 0;
+        for (let index = 0; index < out.length; index += 1) {
+          if (out[index] === 0) {
+            if (index > start) entries.push(out.subarray(start, index));
+            start = index + 1;
+          }
+        }
+        if (start < out.length) entries.push(out.subarray(start));
+        return entries;
+      };
+      const paths = [
+        ...splitNul(gitBytes(["ls-files", "-z"], { cwd: toplevel })),
+        ...splitNul(gitBytes(["ls-files", "--others", "--exclude-standard", "-z"], { cwd: toplevel })),
+      ].filter((path) => !isExcluded(path));
+      if (paths.length > 0) {
+        const specs = join(tmpIndexDir, "pathspecs");
+        writeFileSync(specs, Buffer.concat(paths.flatMap((path) => [path, Buffer.from([0])])));
+        git(["--literal-pathspecs", "add", "-A", `--pathspec-from-file=${specs}`, "--pathspec-file-nul"], {
+          cwd: toplevel,
+          env: tmpIndexEnv,
+        });
+      }
+    } else {
+      git(["add", "-A", "--"], { cwd: toplevel, env: tmpIndexEnv });
+    }
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, so removal from the index is the form that works whatever the ignore rules say.
     if (options.exclude && options.exclude.length > 0) {
       // Literal pathspecs keep configured names from being read as Git pathspec magic, and -f overrides the
       // up-to-date check so a concurrent change in an excluded checkout (such as a fork worktree) cannot fail it.
-      const exclusions = options.exclude.map((path) => `:(literal)${path}`);
-      git(["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "-f", "--", ...exclusions], { cwd: toplevel, env: tmpIndexEnv });
+      const literalExclusions = options.exclude.map((path) => `:(literal)${path}`);
+      git(["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "-f", "--", ...literalExclusions], { cwd: toplevel, env: tmpIndexEnv });
     }
     const tree = git(["write-tree"], { cwd: toplevel, env: tmpIndexEnv });
 
