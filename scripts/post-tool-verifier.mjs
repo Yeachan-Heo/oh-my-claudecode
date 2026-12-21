@@ -1226,7 +1226,7 @@ function foregroundNeed(toolName, toolInput, rawResponse) {
 // also recorded when the agent stops; this result reports it unless a hand-over of the main conversation already did. The questions of background
 // agents that ended since the last PostToolUse of the main conversation are handed over here; a PostToolUse inside an
 // agent leaves them for the parent.
-async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory) {
+async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, maxChars = Infinity) {
   // Best-effort, like the other opt-in steps: a failure here (for example an unresolvable state root) must not drop the
   // rest of the hook's output, the masked tool output above all.
   try {
@@ -1243,12 +1243,27 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
       }
     }
     const reminders = [];
+    let used = 0;
+    const pushReminder = (reminder) => {
+      const cost = reminder.length + (reminders.length > 0 ? 3 : 0);
+      if (used + cost > maxChars) return false;
+      reminders.push(reminder);
+      used += cost;
+      return true;
+    };
     const foreground = foregroundNeed(toolName, toolInput, rawResponse);
-    if (!inSubagent && foreground && (!sessionDir || claimForegroundNeed(sessionDir, foreground.agentId))) {
-      reminders.push(needReminder(foreground));
+    if (!inSubagent && foreground) {
+      const reminder = needReminder(foreground);
+      // Claim only what fits: an overflow question stays pending for a later PostToolUse instead of being lost.
+      if (reminder.length <= maxChars && (!sessionDir || claimForegroundNeed(sessionDir, foreground.agentId))) {
+        pushReminder(reminder);
+      }
     }
     if (!inSubagent && sessionDir) {
-      for (const need of takeSubagentNeeds(sessionDir)) reminders.push(needReminder(need));
+      const remaining = maxChars === Infinity
+        ? Infinity
+        : Math.max(0, maxChars - used - (reminders.length > 0 ? 3 : 0));
+      for (const need of takeSubagentNeeds(sessionDir, remaining)) reminders.push(needReminder(need));
     }
     return reminders.join(' | ');
   } catch {
@@ -1513,24 +1528,43 @@ async function main() {
     }
 
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
+    const baseMessage = combineMessages(
+      generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
+        wasTruncated,
+        rawLength: toolOutput.length,
+        structuredWriteSuccess,
+        structuredWriteFailure,
+        toolInput,
+      }),
+      await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+    );
+    // Build response - use hookSpecificOutput.additionalContext for PostToolUse
+    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);
+    // cleanHookOutput bounds additionalContext to HOOK_OUTPUT_MAX_CHARS. Pending questions are claimed only up to the
+    // room left beside the rest of this answer, so a question that a bound would cut was never marked as handed over.
+    const needMessageBudget = contextText
+      ? Math.max(
+          0,
+          contextText.HOOK_OUTPUT_MAX_CHARS
+            - baseMessage.length
+            - (contentRules?.text?.length ?? 0)
+            - (listOutput?.additionalContext?.length ?? 0)
+            - (yieldMessage?.length ?? 0)
+            - 11
+            - 1024,
+        )
+      : Infinity;
     const composed = composeToolOutput(
       data,
       combineMessages(
-        generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
-          wasTruncated,
-          rawLength: toolOutput.length,
-          structuredWriteSuccess,
-          structuredWriteFailure,
-          toolInput,
-        }),
-        await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
-        process.env.OMC_SUBAGENT_QUESTIONS === '1' ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory) : '',
+        baseMessage,
+        process.env.OMC_SUBAGENT_QUESTIONS === '1'
+          ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
+          : '',
       ),
       { contentRules },
     );
 
-    // Build response - use hookSpecificOutput.additionalContext for PostToolUse
-    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);
     const response = { continue: true };
     const hookOutput = {};
     const additionalContext = [combineMessages(composed.message, listOutput?.additionalContext), yieldMessage].filter(Boolean).join('\n\n');

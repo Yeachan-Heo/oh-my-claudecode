@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
 import { fileURLToPath } from "url";
@@ -26,6 +26,7 @@ import {
   recordSubagentNeed,
   takeSubagentNeeds,
 } from "../../scripts/lib/subagent-need.mjs";
+import { HOOK_OUTPUT_MAX_CHARS } from "../../scripts/lib/context-text-sanitize.mjs";
 
 const SESSION = "sess-subagent-need";
 const POST_TOOL_VERIFIER = fileURLToPath(new URL("../../scripts/post-tool-verifier.mjs", import.meta.url));
@@ -181,7 +182,7 @@ describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
   }
 
   // Runs the PostToolUse hook as a subprocess, as Claude Code does, and returns its additionalContext.
-  function postToolUse(payload: Record<string, unknown>, questions = "1"): string {
+  function postToolUse(payload: Record<string, unknown>, questions = "1", extraEnv: Record<string, string> = {}): string {
     const stdout = execFileSync(process.execPath, [POST_TOOL_VERIFIER], {
       cwd: testDir,
       input: JSON.stringify({ hook_event_name: "PostToolUse", session_id: SESSION, cwd: testDir, ...payload }),
@@ -198,6 +199,7 @@ describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
         OMC_STATE_DIR: "",
         OMC_QUIET: "0",
         OMC_SUBAGENT_QUESTIONS: questions,
+        ...extraEnv,
       },
     });
     return JSON.parse(stdout.trim()).hookSpecificOutput?.additionalContext ?? "";
@@ -409,4 +411,33 @@ describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
     stop("a4", { last_assistant_message: "NEED: Deploy now? | yes | no" });
     expect(existsSync(pendingFile("a4"))).toBe(false);
   });
+
+  it("delivers pending questions in batches that fit the cleaned output and leaves the overflow pending", () => {
+    const sessionDir = join(testDir, ".omc", "state", "sessions", SESSION);
+    const pendingDir = join(sessionDir, "subagent-need");
+    for (let index = 0; index < 100; index += 1) {
+      recordSubagentNeed(sessionDir, `q${index}`, { question: `Question ${index}?`, options: ["yes", "no"] });
+    }
+    const seen = new Set<number>();
+    let calls = 0;
+    const hasPending = () => existsSync(pendingDir) && readdirSync(pendingDir).some((name) => name.endsWith(".json"));
+    while (hasPending()) {
+      const context = postToolUse(
+        { tool_name: "Read", tool_input: { file_path: "README.md" } },
+        "1",
+        { OMC_CONTEXT_TEXT_SANITIZE: "1" },
+      );
+      expect(context.length).toBeLessThanOrEqual(HOOK_OUTPUT_MAX_CHARS);
+      const found = [...context.matchAll(/Question (\d+)\?/g)].map((match) => Number(match[1]));
+      expect(found.length).toBeGreaterThan(0);
+      for (const index of found) {
+        expect(seen.has(index)).toBe(false);
+        seen.add(index);
+      }
+      calls += 1;
+      expect(calls).toBeLessThan(50);
+    }
+    expect(seen.size).toBe(100);
+    expect(calls).toBeGreaterThan(1);
+  }, 60000);
 });

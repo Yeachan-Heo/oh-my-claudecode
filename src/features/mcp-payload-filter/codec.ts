@@ -77,22 +77,41 @@ export function createTermMatcher(terms: Term[]): TermMatcher | null {
   };
 }
 
-export function encodeString(text: string, matcher: TermMatcher): string {
+function encodeMatch(match: string, matcher: TermMatcher, regex: boolean): string {
+  const token = /^\[\[x:([0-9a-fA-F]*)\]\]$/.exec(match);
+  if (token !== null) {
+    // A literal token in a regex keeps its regexp meaning and is not decoded: only the delimiters made here are escaped.
+    if (regex) return match;
+    const hex = token[1];
+    if (hex.length > 0 && hex.length % 2 === 0 && matcher.whole.test(Buffer.from(hex, 'hex').toString('utf8'))) {
+      return `${ESCAPED_TOKEN_PREFIX}${match.slice(TOKEN_PREFIX.length)}`;
+    }
+    return match;
+  }
+  if (match.length > TOKEN_PREFIX.length && match.endsWith(']]')) return match;
+  if (match.length === TOKEN_PREFIX.length && match.toLowerCase() === TOKEN_PREFIX) {
+    if (regex) return match;
+    return match === TOKEN_PREFIX ? ESCAPED_TOKEN_PREFIX : match;
+  }
+  const opens = regex ? '\\[\\[x:' : TOKEN_PREFIX;
+  const closes = regex ? '\\]\\]' : ']]';
+  return `${opens}${Buffer.from(match, 'utf8').toString('hex')}${closes}`;
+}
+
+function encodeText(text: string, matcher: TermMatcher, regex: boolean): string {
   // Protect literal tokens that would decode under this matcher, and literal token prefixes, before introducing tokens.
   const pattern = new RegExp(`\\[\\[x:[0-9a-fA-F]*\\]\\]|\\[\\[x:|${matcher.occurrence.source}`, matcher.occurrence.flags);
-  return text.replace(pattern, (match) => {
-    const token = /^\[\[x:([0-9a-fA-F]*)\]\]$/.exec(match);
-    if (token !== null) {
-      const hex = token[1];
-      if (hex.length > 0 && hex.length % 2 === 0 && matcher.whole.test(Buffer.from(hex, 'hex').toString('utf8'))) {
-        return `${ESCAPED_TOKEN_PREFIX}${match.slice(TOKEN_PREFIX.length)}`;
-      }
-      return match;
-    }
-    if (match.length > TOKEN_PREFIX.length && match.endsWith(']]')) return match;
-    if (match.length === TOKEN_PREFIX.length && match.toLowerCase() === TOKEN_PREFIX) return match === TOKEN_PREFIX ? ESCAPED_TOKEN_PREFIX : match;
-    return `[[x:${Buffer.from(match, 'utf8').toString('hex')}]]`;
-  });
+  return text.replace(pattern, (match) => encodeMatch(match, matcher, regex));
+}
+
+/** Encodes the terms of an ordinary text. */
+export function encodeString(text: string, matcher: TermMatcher): string {
+  return encodeText(text, matcher, false);
+}
+
+/** Encodes the terms of a regular expression, escaping the delimiters of each token it generates so the regex still matches. */
+export function encodeRegexString(text: string, matcher: TermMatcher): string {
+  return encodeText(text, matcher, true);
 }
 
 export function decodeString(text: string, matcher: TermMatcher): string {
@@ -102,6 +121,17 @@ export function decodeString(text: string, matcher: TermMatcher): string {
     return matcher.whole.test(content) ? content : token;
   });
   return decoded.split(ESCAPED_TOKEN_PREFIX).join(TOKEN_PREFIX);
+}
+
+const ESCAPED_TOKEN = /\\\[\\\[x:([0-9a-fA-F]*)\\\]\\\]/g;
+
+/** Decodes the tokens of a regular expression written by encodeRegexString, with their escaped delimiters. */
+export function decodeRegexString(text: string, matcher: TermMatcher): string {
+  return text.replace(ESCAPED_TOKEN, (token, hex: string) => {
+    if (hex.length === 0 || hex.length % 2 !== 0) return token;
+    const content = Buffer.from(hex, 'hex').toString('utf8');
+    return matcher.whole.test(content) ? content : token;
+  });
 }
 
 function isBinaryBlock(record: Record<string, unknown>): boolean {
@@ -116,7 +146,9 @@ type MapContext =
   | 'resourceContents'
   | 'schema'
   | 'schemaMap'
-  | 'schemaArray';
+  | 'schemaArray'
+  | 'schemaRegex'
+  | 'patternProperties';
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -146,12 +178,15 @@ const SCHEMA_ROOT_KEYS = new Set(['inputSchema', 'outputSchema', 'requestedSchem
 
 function childContextOf(record: Record<string, unknown>, key: string, item: unknown, context: MapContext): MapContext {
   if (context === 'schema') {
+    if (key === 'patternProperties') return isObject(item) ? 'patternProperties' : 'plain';
+    if (key === 'pattern' && typeof item === 'string') return 'schemaRegex';
     if (SCHEMA_MAP_KEYS.has(key)) return isObject(item) ? 'schemaMap' : 'plain';
     if (SCHEMA_ARRAY_KEYS.has(key) || (key === 'items' && Array.isArray(item))) return 'schemaArray';
     if (SCHEMA_KEYS.has(key)) return isObject(item) ? 'schema' : 'plain';
     return 'plain';
   }
   if (context === 'schemaMap') return isObject(item) ? 'schema' : 'plain';
+  if (context === 'patternProperties') return isObject(item) ? 'schema' : 'plain';
   if (context === 'schemaArray') return 'plain';
   if (SCHEMA_ROOT_KEYS.has(key)) return isObject(item) ? 'schema' : 'plain';
   if (context === 'root') {
@@ -186,8 +221,8 @@ function adjustSchemaConstraints(record: Record<string, unknown>, out: Record<st
   Object.defineProperty(out, 'maxLength', { value: needed, enumerable: true, writable: true, configurable: true });
 }
 
-function mapValue(value: unknown, transform: (text: string) => string, context: MapContext = 'root'): unknown {
-  if (typeof value === 'string') return transform(value);
+function mapValue(value: unknown, transform: (text: string, regex: boolean) => string, context: MapContext = 'root'): unknown {
+  if (typeof value === 'string') return transform(value, context === 'schemaRegex');
   if (Array.isArray(value)) {
     const itemContext: MapContext = context === 'schemaArray' ? 'schema' : context;
     return value.map((item) => mapValue(item, transform, itemContext));
@@ -196,7 +231,8 @@ function mapValue(value: unknown, transform: (text: string) => string, context: 
     const record = value;
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(record)) {
-      const outKey = PROTOCOL_KEYS.has(key) ? key : transform(key);
+      const isRegexKey = context === 'patternProperties';
+      const outKey = PROTOCOL_KEYS.has(key) ? key : transform(key, isRegexKey);
       const childContext = childContextOf(record, key, item, context);
       const keepWhole = typeof item === 'string' && (isOpaqueField(key, context) || isBinaryField(record, key, context));
       const outValue = keepWhole ? item : mapValue(item, transform, childContext);
@@ -214,10 +250,10 @@ function mapValue(value: unknown, transform: (text: string) => string, context: 
  * content, or under `data` of an image or audio block, is kept whole; an object there is filtered like any other value.
  */
 export function encodeValue(value: unknown, matcher: TermMatcher): unknown {
-  return mapValue(value, (text) => encodeString(text, matcher));
+  return mapValue(value, (text, regex) => (regex ? encodeRegexString(text, matcher) : encodeString(text, matcher)));
 }
 
 /** Decodes every string in a payload, including object keys, except a protocol key (see encodeValue). */
 export function decodeValue(value: unknown, matcher: TermMatcher): unknown {
-  return mapValue(value, (text) => decodeString(text, matcher));
+  return mapValue(value, (text, regex) => (regex ? decodeRegexString(text, matcher) : decodeString(text, matcher)));
 }

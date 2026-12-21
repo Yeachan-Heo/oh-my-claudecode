@@ -123,7 +123,7 @@ def _actions(acc):
     action = acc.get_action_iface()
     if action is None:
         return []
-    return [action.get_name(index) for index in range(action.get_n_actions())]
+    return [action.get_action_name(index) for index in range(action.get_n_actions())]
 
 
 def _digest(value):

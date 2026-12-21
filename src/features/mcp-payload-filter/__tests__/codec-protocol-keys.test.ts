@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createTermMatcher, encodeValue } from '../codec.js';
+import { createTermMatcher, decodeValue, encodeValue } from '../codec.js';
 
 // The codec never rewrites a protocol key (a word of the MCP messages, see MCP_PROTOCOL_WORDS). It filters the values and
 // the other keys. A term inside a protocol word is reported when the config loads; a value that equals one is still filtered.
@@ -30,5 +30,26 @@ describe('payload codec and protocol words', () => {
     expect(encodeValue({ inputSchema: { allOf: [{ type: 'object' }], additionalProperties: false } }, schemaMatcher)).toEqual({
       inputSchema: { allOf: [{ type: 'object' }], additionalProperties: false },
     });
+  });
+
+  it('escapes generated token delimiters in patternProperties regex keys and pattern values, so the regex still matches', () => {
+    const matcher = createTermMatcher(['Acme'])!;
+    const schema = {
+      inputSchema: {
+        type: 'object',
+        patternProperties: { '^Acme_': { type: 'string', pattern: '^Acme-' } },
+        additionalProperties: false,
+      },
+    };
+    const encoded = encodeValue(schema, matcher) as {
+      inputSchema: { patternProperties: Record<string, { pattern: string }> };
+    };
+    const patternKey = Object.keys(encoded.inputSchema.patternProperties)[0]!;
+    expect(patternKey).toBe('^\\[\\[x:41636d65\\]\\]_');
+    expect(new RegExp(patternKey).test('[[x:41636d65]]_id')).toBe(true);
+    const valuePattern = encoded.inputSchema.patternProperties[patternKey]!.pattern;
+    expect(valuePattern).toBe('^\\[\\[x:41636d65\\]\\]-');
+    expect(new RegExp(valuePattern).test('[[x:41636d65]]-id')).toBe(true);
+    expect(decodeValue(encoded, matcher)).toEqual(schema);
   });
 });

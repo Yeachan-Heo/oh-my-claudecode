@@ -133,9 +133,11 @@ export function claimForegroundNeed(sessionDir, agentId) {
 
 /**
  * The pending questions of a session, `[{ agentId, question, options }]`. Each question is claimed by a rename before it is
- * read, so two callers never both hand it over; an unreadable question is dropped.
+ * read, so two callers never both hand it over; an unreadable question is dropped. At most `maxChars` characters of the
+ * joined needReminder texts are claimed, in file name order; a question that does not fit stays pending and its claim is
+ * undone, so a later call can deliver it.
  */
-export function takeSubagentNeeds(sessionDir) {
+export function takeSubagentNeeds(sessionDir, maxChars = Infinity) {
   if (typeof sessionDir !== 'string' || sessionDir === '') return [];
   const dir = pendingDir(sessionDir);
   let names;
@@ -144,8 +146,10 @@ export function takeSubagentNeeds(sessionDir) {
   } catch {
     return [];
   }
+  const limit = typeof maxChars === 'number' && Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : Infinity;
   const needs = [];
-  for (const name of names) {
+  let used = 0;
+  for (const name of names.sort()) {
     const agentId = name.endsWith('.json') ? name.slice(0, -'.json'.length) : '';
     if (!isSafeAgentId(agentId)) continue;
     const file = join(dir, name);
@@ -157,15 +161,28 @@ export function takeSubagentNeeds(sessionDir) {
       // Another caller claimed it, or it was removed since the listing.
       continue;
     }
+    let need;
     try {
       const parsed = JSON.parse(readFileSync(handed, 'utf8'));
-      if (typeof parsed?.question === 'string') {
-        const options = Array.isArray(parsed.options) ? parsed.options.filter((option) => typeof option === 'string') : [];
-        needs.push({ agentId, question: parsed.question, options });
-      }
+      if (typeof parsed?.question !== 'string') continue;
+      const options = Array.isArray(parsed.options) ? parsed.options.filter((option) => typeof option === 'string') : [];
+      need = { agentId, question: parsed.question, options };
     } catch {
       // An unreadable pending question is dropped.
+      continue;
     }
+    const size = needReminder(need).length + (needs.length > 0 ? 3 : 0);
+    if (used + size > limit) {
+      // Leave it pending for a later call. A question recorded meanwhile for the same agent keeps its place.
+      try {
+        if (!existsSync(file)) renameSync(handed, file);
+      } catch {
+        // The question could not be put back; it was not delivered.
+      }
+      continue;
+    }
+    needs.push(need);
+    used += size;
   }
   return needs;
 }

@@ -94,7 +94,7 @@ class _Component:
 class _Action:
     def __init__(self, acc):
         self._acc = acc
-    def get_name(self, index):
+    def get_action_name(self, index):
         return 'click'
     def get_n_actions(self):
         return 1
@@ -464,6 +464,13 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     rmSync(log, { force: true });
     runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'focus' }, foreground: false }, '', { OMC_FAKE_FOCUS_LOG: log });
     expect(readFileSync(log, 'utf8')).toBe('Log\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('dump() lists the action names of a node through get_action_name', () => {
+    const { status, body } = runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_ACTION: 'true' });
+    expect(status).toBe(0);
+    expect(body.complete).toBe(true);
+    expect((body.nodes as Array<{ role: string; actions: string[] }>).find((node) => node.role === 'push button')?.actions).toEqual(['click']);
   });
 
   it.skipIf(process.platform === 'win32')('snapshot() returns the stand-in tree as a WindowSnapshot', async () => {
