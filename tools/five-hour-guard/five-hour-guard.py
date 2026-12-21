@@ -2119,12 +2119,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if not quoted:
                 if token == 'case' and at_command_start:
                     case_stack.append('word')
-                elif case_stack and case_stack[-1] == 'word':
-                    case_stack[-1] = 'subject'   # the subject word is not the `esac` terminator
-                elif token == 'in' and case_stack and case_stack[-1] == 'subject':
-                    case_stack[-1] = 'pattern'
-                elif token == 'esac' and case_stack and case_stack[-1] in ('subject', 'pattern'):
-                    case_stack.pop()
+            if not quoted and token == 'case' and at_command_start:
+                pass
+            elif case_stack and case_stack[-1] == 'word':
+                case_stack[-1] = 'subject'   # the subject word (quoted or unquoted) is not the `esac` terminator
+            elif not quoted and token == 'in' and case_stack and case_stack[-1] == 'subject':
+                case_stack[-1] = 'pattern'
+            elif not quoted and token == 'esac' and case_stack and case_stack[-1] in ('subject', 'pattern'):
+                case_stack.pop()
             if quoted:
                 at_command_start = False
                 prefix_mode = None
@@ -2275,7 +2277,32 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             except ScanIncomplete:
                 unset_names = [words[effective_run]]
             if names_one_of(unset_names, {'unset'}):
-                settled.difference_update(w for w in words[effective_run + 1:] if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', w))   # (`unset -v NAME`: the option is no name)
+                redirected_unset = redirect_words(words)
+                operand_names = []
+                unresolved_unset = False
+                for pos in range(effective_run + 1, len(words)):
+                    word = words[pos]
+                    if pos in redirected_unset or is_operator(word) or (word.startswith('-') and word != '-'):
+                        continue
+                    if not isinstance(word, QuotedWord) and 'IFS' in assigned and '$' in word:
+                        unresolved_unset = True
+                        break
+                    try:
+                        for variant in parameter_variants(word, assigned):
+                            pieces = [variant] if isinstance(word, QuotedWord) else variant.split()
+                            for piece in pieces:
+                                for expanded in brace_variants(piece):
+                                    if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', expanded):
+                                        operand_names.append(expanded)
+                                    elif '$' in expanded or '`' in expanded or any(c in expanded for c in '*?['):
+                                        unresolved_unset = True
+                    except ScanIncomplete:
+                        unresolved_unset = True
+                        break
+                if unresolved_unset:
+                    settled.clear()   # an operand name that cannot be resolved may unset any settled variable
+                else:
+                    settled.difference_update(operand_names)
         if (run is not None and words[run] in PATH_SETTERS) or unknown_run(words) or 'PATH' in words or any('=' in w and '$' in w.partition('=')[0] for w in words):   # (a name that a parameter gives, `declare "$R=bin"`, is set too)
             settled.discard('PATH')   # what they run may give PATH a value that no word here shows, and a bare PATH word is a name that a loop or a builtin may set: after them no PATH is known
         row.append(frozenset(settled))
@@ -2348,7 +2375,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             run = command_word(words)
             redirected = redirect_words(words)
             before = run if run is not None else 0
-            if run is not None and words[run] in ('cd', 'pushd'):
+            if run is not None and words[run] in ('cd', 'pushd') and (words[run] == 'cd' or settle_bash):
                 after = run + 1
                 if words[run] == 'pushd':
                     if after < len(words) and after not in redirected and words[after] == '--':
@@ -2440,7 +2467,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         run = command_word(words)   # only the word that the simple command runs is a cd, and only an option in front of it is the option of a wrapper (`env -C DIR prog`): after it, `--chdir` is an argument of the program
         if run is not None and words[run] in SHELL_RESETS:
             chain = False
-        if run is not None and words[run] in ('cd', 'pushd'):
+        if run is not None and words[run] in ('cd', 'pushd') and (words[run] == 'cd' or settle_bash):
             counted = plain and not any(w in ('env', 'nohup', 'exec') for w in words[:run]) and not ('command' in words[:run] and any(re.fullmatch(r'-[A-Za-z]*[vV][A-Za-z]*', w) for w in words[:run]))   # the cd counts where the shell surely runs it: at the start of the command or after `;`, a new line or a `&&` that follows a known cd, and only while every word before it is a plain simple command (`plain`, which also refuses a keyword, a branch, a group or a redirection in any of them); not in front of env, nohup or exec (they run cd as a program), not after command -v
             # bash and POSIX sh take the options -L and -P before the operand, and `--`; any other option fails the cd, and a word after the operand is an extra argument (`too many arguments`): either way the shell does not move, so such a cd is no known move
             after = run + 1
@@ -2592,8 +2619,15 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     bash_startup = False
                     if prog is not None:
                         for option_word in words[prog + 1:index]:
+                            if not isinstance(option_word, QuotedWord) and 'IFS' in assigned and '$' in option_word:
+                                bash_startup = True
+                                break
                             try:
-                                flag_names = [name for variant in parameter_variants(option_word, assigned) for name in brace_variants(variant)]
+                                flag_names = []
+                                for variant in parameter_variants(option_word, assigned):
+                                    pieces = [variant] if isinstance(option_word, QuotedWord) else variant.split()
+                                    for piece in pieces:
+                                        flag_names.extend(brace_variants(piece))
                             except ScanIncomplete:
                                 bash_startup = True
                                 break
