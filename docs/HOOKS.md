@@ -1197,9 +1197,9 @@ A PostToolUse hook on Bash and Grep results. For each search hit it adds the fun
 
 ## Private tags (`OMC_PRIVATE_TAGS`)
 
-Set `OMC_PRIVATE_TAGS=1` to remove text wrapped in `<private>...</private>` before OMC stores or sends text it captured automatically. Tags are case-insensitive, may span lines and may nest. An opening tag without a closing one removes the rest of the text; a closing tag without an opening one stays. Without the variable nothing changes.
+Set `OMC_PRIVATE_TAGS=1` to remove text wrapped in `<private>...</private>` before OMC stores or sends text it captured automatically. Tags are case-insensitive, may span lines and may nest. An opening tag without a closing one removes the rest of the text; a closing tag without an opening one stays. Without the variable these captures keep the text, with one exception: the project memory learner skips environment hints from any Bash result that contains an opening private tag, with or without the variable.
 
-The filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle and the autonomous memory extraction. Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes.
+With the variable, the filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle and the autonomous memory extraction. Without it, the session audit bundle and the autonomous memory extraction keep the text, so the screen text that `skills/screenpipe/scripts/screenpipe.mjs` prints reaches them. The project memory learner (`src/hooks/project-memory/learner.ts`) skips a whole Bash result that holds a private block, with or without the variable; it does not cut the block out. Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes.
 
 ## Observations (`OMC_OBSERVATIONS`)
 

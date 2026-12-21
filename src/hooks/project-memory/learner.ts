@@ -100,8 +100,10 @@ export async function learnFromToolOutput(
       }
 
       try {
-        // Extract environment hints from output
-        const hints = extractEnvironmentHints(privateTags ? stripPrivate(toolOutput) : toolOutput);
+        // A result that holds a private block is not learned from, with or without OMC_PRIVATE_TAGS: the block marks text
+        // that must stay out of the memory, so the whole result is skipped rather than cut.
+        const text = toolOutputText(toolOutput);
+        const hints = hasPrivate(text) ? [] : extractEnvironmentHints(text);
         if (hints.length > 0) {
           memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
           for (const hint of hints) {
@@ -135,14 +137,21 @@ export async function learnFromToolOutput(
 
 
 /**
+ * The text of a tool result: a string as it is, a Bash result object ({ stdout, stderr }) as its two text fields joined by a
+ * line break. Any other shape has no text.
+ */
+function toolOutputText(output: unknown): string {
+  if (typeof output === 'string') return output;
+  if (output === null || typeof output !== 'object') return '';
+  const { stdout, stderr } = output as { stdout?: unknown; stderr?: unknown };
+  return [stdout, stderr].filter((part): part is string => typeof part === 'string').join('\n');
+}
+
+/**
  * Extract environment hints from tool output
  * Returns custom notes to add to project memory
  */
-function extractEnvironmentHints(output: unknown): CustomNote[] {
-  if (typeof output !== 'string') {
-    return [];
-  }
-
+function extractEnvironmentHints(output: string): CustomNote[] {
   const hints: CustomNote[] = [];
   const timestamp = Date.now();
 
