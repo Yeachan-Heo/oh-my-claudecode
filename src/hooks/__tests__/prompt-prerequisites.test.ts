@@ -58,6 +58,96 @@ describe('prompt prerequisite parser', () => {
     expect(parsed.requiredToolCalls).toEqual(['notepad_read']);
   });
 
+  it('does not end a section at a comment heading inside a fenced code block', () => {
+    const config = getPromptPrerequisiteConfig();
+    const parsed = parsePromptPrerequisiteSections(
+      `ralph fix issue\n\n# VERIFY-FIRST\nCheck script:\n\`\`\`bash\n# run tests\necho ok\n\`\`\`\nRead src/hooks/bridge.ts and call notepad_read before editing.`,
+      config,
+    );
+
+    expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
+    expect(parsed.requiredToolCalls).toEqual(['notepad_read']);
+    expect(parsed.requiredFilePaths).toEqual(['src/hooks/bridge.ts']);
+  });
+
+  it('does not start a section from a heading inside a fenced code block', () => {
+    const config = getPromptPrerequisiteConfig();
+    const parsed = parsePromptPrerequisiteSections(
+      `ralph fix issue\n\nExample doc:\n\`\`\`markdown\n# MEMORY\nCall notepad_read and open src/a.ts\n\`\`\``,
+      config,
+    );
+
+    expect(parsed.sections).toEqual([]);
+    expect(parsed.requiredToolCalls).toEqual([]);
+    expect(parsed.requiredFilePaths).toEqual([]);
+  });
+
+  it('treats a one-line backtick span as text, not as a fence opener', () => {
+    const config = getPromptPrerequisiteConfig();
+    const parsed = parsePromptPrerequisiteSections(
+      'ralph fix issue\n```npm test``` is the check\n# VERIFY-FIRST\nRead ./a.ts',
+      config,
+    );
+
+    expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
+    expect(parsed.requiredFilePaths).toEqual(['./a.ts']);
+  });
+
+  it('closes a backtick fence only with a line that holds just the fence characters', () => {
+    const config = getPromptPrerequisiteConfig();
+    const parsed = parsePromptPrerequisiteSections(
+      'ralph fix issue\n```\n# MEMORY\n```bash\n# VERIFY-FIRST\nRead ./a.ts\n```',
+      config,
+    );
+
+    expect(parsed.sections).toEqual([]);
+    expect(parsed.requiredFilePaths).toEqual([]);
+  });
+
+  it('keeps a tilde fence open until a tilde fence at least as long closes it', () => {
+    const config = getPromptPrerequisiteConfig();
+    const parsed = parsePromptPrerequisiteSections(
+      'ralph fix issue\n~~~~\n# MEMORY\n~~~\n# VERIFY-FIRST\nRead ./a.ts\n~~~~\n# CONTEXT\nRead ./b.ts',
+      config,
+    );
+
+    expect(parsed.sections.map((section) => section.kind)).toEqual(['context']);
+    expect(parsed.requiredFilePaths).toEqual(['./b.ts']);
+  });
+
+  it('keeps a fence unclosed to the end of the prompt, as CommonMark does', () => {
+    const config = getPromptPrerequisiteConfig();
+    const parsed = parsePromptPrerequisiteSections(
+      'ralph fix issue\n```\n# VERIFY-FIRST\nRead ./a.ts',
+      config,
+    );
+
+    expect(parsed.sections).toEqual([]);
+    expect(parsed.requiredFilePaths).toEqual([]);
+  });
+
+  it('masks CRLF fences and still finds the section after them', () => {
+    const config = getPromptPrerequisiteConfig();
+    const parsed = parsePromptPrerequisiteSections(
+      'ralph fix issue\r\n```bash\r\n# MEMORY\r\n```\r\n# VERIFY-FIRST\r\nRead ./a.ts\r\n',
+      config,
+    );
+
+    expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
+    expect(parsed.requiredFilePaths).toEqual(['./a.ts']);
+  });
+
+  it('closes a four-backtick fence only with a fence at least four backticks long', () => {
+    const config = getPromptPrerequisiteConfig();
+    const parsed = parsePromptPrerequisiteSections(
+      'ralph fix issue\n````\n```\n# MEMORY\n```\n````\n# CONTEXT\nRead ./a.ts',
+      config,
+    );
+
+    expect(parsed.sections.map((section) => section.kind)).toEqual(['context']);
+    expect(parsed.requiredFilePaths).toEqual(['./a.ts']);
+  });
+
   it('extracts supported tool names and ignores non-path text', () => {
     expect(extractRequiredToolCalls('Use mcp__supermemory__search, project_memory_read, then notepad_read.')).toEqual([
       'notepad_read',
@@ -68,6 +158,21 @@ describe('prompt prerequisite parser', () => {
       'src/index.ts',
       '../notes/todo.md',
     ]);
+  });
+
+  it('does not treat a bare slash command as a file path', () => {
+    expect(extractFilePaths('Use /ralph and /verify skills')).toEqual([]);
+    expect(extractFilePaths('Open /repo/src/a.ts and /ralph')).toEqual(['/repo/src/a.ts']);
+  });
+
+  it('drops trailing sentence punctuation from file paths', () => {
+    expect(extractFilePaths('Read ./docs/plan.md.')).toEqual(['./docs/plan.md']);
+    expect(extractFilePaths('Read src/hooks/bridge.ts.')).toEqual(['src/hooks/bridge.ts']);
+  });
+
+  it('drops an extensionless single-segment absolute name but keeps the ./ form', () => {
+    expect(extractFilePaths('Run /Makefile first')).toEqual([]);
+    expect(extractFilePaths('Run ./Makefile first')).toEqual(['./Makefile']);
   });
 
   it('builds reminder and deny text', () => {
@@ -117,6 +222,81 @@ describe('prompt prerequisite progress tracking', () => {
       const afterMemory = recordPromptPrerequisiteProgress(tempDir, 'sess', 'project_memory_read', {});
       expect(afterMemory?.toolSatisfied).toBe('project_memory_read');
       expect(afterMemory?.isComplete).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('matches a ./ prefixed file requirement against absolute and relative Read paths', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'prompt-prereq-'));
+    try {
+      for (const readPath of [join(tempDir, 'docs', 'plan.md'), 'docs/plan.md']) {
+        writeModeState('prompt-prerequisites', {
+          active: true,
+          session_id: 'sess',
+          execution_keywords: ['ralph'],
+          required_tool_calls: [],
+          required_file_paths: ['./docs/plan.md'],
+          completed_tool_calls: [],
+          completed_file_paths: [],
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        }, tempDir, 'sess');
+
+        const afterRead = recordPromptPrerequisiteProgress(tempDir, 'sess', 'Read', { file_path: readPath });
+        expect(afterRead?.fileSatisfied, readPath).toBe('./docs/plan.md');
+        expect(afterRead?.isComplete, readPath).toBe(true);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('matches an absolute file requirement against a relative Read path', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'prompt-prereq-'));
+    try {
+      writeModeState('prompt-prerequisites', {
+        active: true,
+        session_id: 'sess',
+        execution_keywords: ['ralph'],
+        required_tool_calls: [],
+        required_file_paths: [join(tempDir, 'docs', 'plan.md')],
+        completed_tool_calls: [],
+        completed_file_paths: [],
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }, tempDir, 'sess');
+
+      const afterRead = recordPromptPrerequisiteProgress(tempDir, 'sess', 'Read', { file_path: 'docs/plan.md' });
+      expect(afterRead?.fileSatisfied).toBe(join(tempDir, 'docs', 'plan.md'));
+      expect(afterRead?.isComplete).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not satisfy a requirement with a Read path that keeps trailing punctuation', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'prompt-prereq-'));
+    try {
+      writeModeState('prompt-prerequisites', {
+        active: true,
+        session_id: 'sess',
+        execution_keywords: ['ralph'],
+        required_tool_calls: [],
+        required_file_paths: ['docs/plan.md'],
+        completed_tool_calls: [],
+        completed_file_paths: [],
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }, tempDir, 'sess');
+
+      const afterPunctuated = recordPromptPrerequisiteProgress(tempDir, 'sess', 'Read', { file_path: 'docs/plan.md.' });
+      expect(afterPunctuated?.fileSatisfied).toBeNull();
+      expect(afterPunctuated?.isComplete).toBe(false);
+
+      const afterExact = recordPromptPrerequisiteProgress(tempDir, 'sess', 'Read', { file_path: 'docs/plan.md' });
+      expect(afterExact?.fileSatisfied).toBe('docs/plan.md');
+      expect(afterExact?.isComplete).toBe(true);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

@@ -1,4 +1,4 @@
-import { isAbsolute, relative } from "node:path";
+import { isAbsolute, normalize, relative } from "node:path";
 import { clearModeStateFile, readModeState, writeModeState } from "../../lib/mode-state-io.js";
 import type { PluginConfig } from "../../shared/types.js";
 
@@ -76,8 +76,42 @@ function dedupe(values: string[]): string[] {
   return [...new Set(values)];
 }
 
+// CommonMark: a backtick fence's info string holds no backtick, and a closing
+// fence holds only fence characters.
+const FENCE_OPEN_PATTERN = /^\s*(?:(`{3,})[^`]*$|(~{3,}))/;
+const FENCE_CLOSE_PATTERN = /^\s*(`{3,}|~{3,})\s*$/;
+
+// Blanks out fenced code blocks, keeping every line length so match offsets
+// still point into the original prompt text.
+function maskFencedCodeBlocks(text: string): string {
+  let openFence: string | null = null;
+  return text
+    .split("\n")
+    .map((line) => {
+      if (openFence === null) {
+        const opening = FENCE_OPEN_PATTERN.exec(line);
+        if (opening === null) {
+          return line;
+        }
+        openFence = opening[1] ?? opening[2] ?? null;
+      } else {
+        const closing = FENCE_CLOSE_PATTERN.exec(line)?.[1];
+        if (closing !== undefined && closing[0] === openFence[0] && closing.length >= openFence.length) {
+          openFence = null;
+        }
+      }
+      return " ".repeat(line.length);
+    })
+    .join("\n");
+}
+
 function normalizePath(value: string): string {
-  return value.trim().replace(/^[("'`]+|[)"'`]+$/g, "");
+  return value.trim().replace(/^[("'`]+/, "").replace(/[)"'`.,;:!?]+$/, "");
+}
+
+function canonicalizeFilePath(directory: string, value: string): string {
+  const normalized = normalize(value);
+  return isAbsolute(normalized) ? relative(directory, normalized) : normalized;
 }
 
 function isLikelyPath(value: string): boolean {
@@ -87,7 +121,12 @@ function isLikelyPath(value: string): boolean {
   if (value.includes("://")) return false;
   // Require an explicit path prefix to avoid false positives on
   // slash-separated English words like "read/write", "input/output".
-  if (value.startsWith("./") || value.startsWith("../") || value.startsWith("/")) return true;
+  if (value.startsWith("./") || value.startsWith("../")) return true;
+  // A single-segment slash token such as "/ralph" is a slash command, not a file,
+  // unless it carries a file extension.
+  if (value.startsWith("/")) {
+    return value.slice(1).includes("/") || /\.[a-z0-9]{1,10}$/i.test(value);
+  }
   // For bare relative paths (e.g. "src/foo.ts"), require a recognisable
   // file extension in the last segment to distinguish from natural language.
   const lastSegment = value.split("/").pop() || "";
@@ -137,7 +176,7 @@ export function parsePromptPrerequisiteSections(
   config: PromptPrerequisiteConfig,
 ): PromptPrerequisiteParseResult {
   const sections: PromptPrerequisiteSection[] = [];
-  const matches = [...promptText.matchAll(HEADING_PATTERN)];
+  const matches = [...maskFencedCodeBlocks(promptText).matchAll(HEADING_PATTERN)];
 
   for (let index = 0; index < matches.length; index += 1) {
     const match = matches[index];
@@ -341,10 +380,9 @@ export function recordPromptPrerequisiteProgress(
 
   const readPath = extractReadFilePath(toolName, toolInput);
   if (readPath) {
+    const canonicalRead = canonicalizeFilePath(directory, readPath);
     for (const requiredPath of state.required_file_paths) {
-      const normalizedRead = normalizePath(readPath);
-      const relativeRead = isAbsolute(normalizedRead) ? relative(directory, normalizedRead) : normalizedRead;
-      if (!state.completed_file_paths.includes(requiredPath) && (relativeRead === requiredPath || normalizedRead === requiredPath)) {
+      if (!state.completed_file_paths.includes(requiredPath) && canonicalRead === canonicalizeFilePath(directory, requiredPath)) {
         state.completed_file_paths = dedupe([...state.completed_file_paths, requiredPath]);
         fileSatisfied = requiredPath;
       }
