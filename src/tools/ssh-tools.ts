@@ -114,10 +114,10 @@ function remoteCommand(entry: SshHostEntry, command: string, cwd: string | undef
       return `Set-Location -Path ${quotePowerShell(cwd)} -ErrorAction Stop; if (-not $?) { exit 1 }; ${command}`;
     }
     if (info.shell !== 'bash' && info.shell !== 'zsh' && info.shell !== 'sh') {
-      return `cd /d ${quoteCmd(cwd)} && ${command}`;
+      return `cd /d ${quoteCmd(cwd)} || exit 1 & ${command}`;
     }
   }
-  return `cd -- ${quotePosix(cwd)} && ${command}`;
+  return `cd -- ${quotePosix(cwd)} || exit; ${command}`;
 }
 
 interface SshRun {
@@ -174,11 +174,16 @@ export function terminateActiveSshProcesses(): void {
 
 function runSsh(args: string[], timeoutMs: number): Promise<SshRun> {
   return new Promise((resolve) => {
+    let timedOut = false;
     const child = execFile(
       resolveSshExecutable(),
       args,
-      { timeout: timeoutMs, maxBuffer: MAX_BUFFER_BYTES, encoding: 'utf8', windowsHide: true },
+      { maxBuffer: MAX_BUFFER_BYTES, encoding: 'utf8', windowsHide: true },
       (error, stdout, stderr) => {
+        if (timedOut) {
+          resolve({ stdout, stderr, timedOut: true, outputCut: false });
+          return;
+        }
         if (error === null) {
           resolve({ exitCode: 0, stdout, stderr, timedOut: false, outputCut: false });
           return;
@@ -196,8 +201,17 @@ function runSsh(args: string[], timeoutMs: number): Promise<SshRun> {
       },
     );
     activeSshChildren.add(child);
-    child.once('close', () => activeSshChildren.delete(child));
-    child.once('error', () => activeSshChildren.delete(child));
+    const timer = setTimeout(() => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      timedOut = true;
+      child.kill();
+    }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      activeSshChildren.delete(child);
+    };
+    child.once('close', cleanup);
+    child.once('error', cleanup);
     // The remote command gets end of file on stdin. An open pipe would make a command that reads stdin wait until the timeout.
     child.stdin?.end();
   });

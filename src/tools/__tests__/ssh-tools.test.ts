@@ -136,7 +136,7 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
   it('quotes the remote working directory for a POSIX shell', async () => {
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'uptime', cwd: "a'b" });
-    expect(argv().at(-1)).toBe("cd -- 'a'\\''b' && uptime");
+    expect(argv().at(-1)).toBe("cd -- 'a'\\''b' || exit; uptime");
   });
 
   it('kills the process at the timeout and returns isError', async () => {
@@ -146,6 +146,28 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('timed out');
     expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  it('reports a timeout when the killed ssh exits with a numeric code', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh("trap 'exit 255' TERM; while :; do sleep 1; done");
+    const started = Date.now();
+    const result = await sshExec.handler({ host: 'prod', command: 'slow', timeout: 1 });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('timed out');
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  it('aborts a POSIX remote command when the cwd change fails', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    const workdir = join(root, 'work');
+    mkdirSync(workdir);
+    installFakeSsh(`for last in "$@"; do :; done\ncd ${JSON.stringify(workdir)} || exit 1\nsh -c "$last"`);
+    const result = await sshExec.handler({ host: 'prod', command: 'touch first; touch second', cwd: join(root, 'missing') });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('exit code:');
+    expect(existsSync(join(workdir, 'first'))).toBe(false);
+    expect(existsSync(join(workdir, 'second'))).toBe(false);
   });
 
   it('returns the remote exit code as a normal result, with the exit code line', async () => {
@@ -460,7 +482,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/bash']);
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'ls', cwd: '/c/work dir' });
-    expect(argv().at(-1)).toBe("cd -- '/c/work dir' && ls");
+    expect(argv().at(-1)).toBe("cd -- '/c/work dir' || exit; ls");
   });
 
   it('sets the working directory with Set-Location for a PowerShell host', async () => {
@@ -476,7 +498,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/cmd']);
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\my dir' });
-    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" && dir');
+    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" || exit 1 & dir');
   });
 
   it('reads a cmd probe whose echo output keeps its quotes', async () => {
@@ -485,7 +507,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/cmd']);
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\my dir' });
-    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" && dir');
+    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" || exit 1 & dir');
   });
 
   it('doubles the double quote in a cmd working directory', async () => {
@@ -493,6 +515,6 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     await sshExec.handler({ host: 'prod', command: 'dir' });
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'a"b' });
-    expect(argv().at(-1)).toBe('cd /d "a""b" && dir');
+    expect(argv().at(-1)).toBe('cd /d "a""b" || exit 1 & dir');
   });
 });
