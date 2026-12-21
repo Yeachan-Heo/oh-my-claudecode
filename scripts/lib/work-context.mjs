@@ -5,8 +5,8 @@
 // The term lists are written here. detectWorkContext reads and writes nothing; it only decides from its arguments.
 //
 // Exports: detectWorkContext (pure); the stored mode (workContextStatePath, readWorkContextMode, writeWorkContextMode);
-// the project file scan (scanProjectFiles); the hook note (KNOWLEDGE_WORK_NOTE, workContextNoteFor). Types are in
-// work-context.d.mts.
+// the project file scan (scanProjectFiles); the hook note (KNOWLEDGE_WORK_NOTE, workContextNoteFor,
+// recordWorkContextSeen). Types are in work-context.d.mts.
 
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,7 +14,6 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { readRegularFile } from './regular-file.mjs';
 
 const MODES = new Set(['dev', 'knowledge', 'auto']);
-const SESSION_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const EXPLICIT_MODES = new Set(['dev', 'knowledge']);
 const SCAN_FILE_LIMIT = 500;
 const SCAN_DIRECTORY_LIMIT = 200;
@@ -129,10 +128,6 @@ export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
   return files;
 }
 
-function seenPath(omcRoot, sessionId) {
-  return join(omcRoot, 'state', 'sessions', sessionId, 'work-context-seen.json');
-}
-
 function readSeen(path) {
   try {
     const context = JSON.parse(readRegularFile(path)).context;
@@ -142,31 +137,41 @@ function readSeen(path) {
   }
 }
 
+/** Remember that this session has seen the knowledge note. Call only after the note has been emitted. */
+export function recordWorkContextSeen(paths) {
+  if (!paths) return;
+  try {
+    atomicWriteFileSync(paths.writePath, `${JSON.stringify({ context: 'knowledge' })}\n`);
+  } catch {
+    // The hook fails open: without a record the note can repeat, which is bounded by the block size.
+  }
+}
+
 /**
  * The hook note for this prompt, with its trailing blank line, or '' when none is due.
+ * `paths` are the session state paths from resolveSessionStatePathsForHook() with { fileName: 'work-context-seen.json' },
+ * or null without a valid session id: nothing is read or written then, and the note is given on every due prompt.
  * The note is due when the result is knowledge with high or medium confidence and the session has not had it since the
- * context last changed. The session file records the last confident result: knowledge, or other for a dev reading with
- * high or medium confidence. A dev reading in between therefore gives the note again. A low-confidence reading leaves
- * the record as it is, so an unclear prompt between two knowledge prompts does not repeat the note.
- * Without a valid session id nothing is recorded, and the note is given on every due prompt.
+ * context last changed. A confident dev reading resets the record to other, so a dev reading in between gives the note
+ * again. A low-confidence reading leaves the record as it is, so an unclear prompt between two knowledge prompts does
+ * not repeat the note. The knowledge record is written only by recordWorkContextSeen(), after the hook emits the note,
+ * so a prompt whose output is dropped (such as cancel) does not suppress the next note.
  */
-export function workContextNoteFor(omcRoot, sessionId, result) {
+export function workContextNoteFor(paths, result) {
   const due = result.context === 'knowledge' && result.confidence !== 'low';
   const note = `${KNOWLEDGE_WORK_NOTE}\n\n`;
-  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return due ? note : '';
-  const path = seenPath(omcRoot, sessionId);
-  const previous = readSeen(path);
-  let recorded = previous;
-  if (due) recorded = 'knowledge';
-  else if (result.context === 'dev' && result.confidence !== 'low') recorded = 'other';
-  if (recorded !== previous) {
-    try {
-      atomicWriteFileSync(path, `${JSON.stringify({ context: recorded })}\n`);
-    } catch {
-      // The hook fails open: without a record the note can repeat, which is bounded by the block size.
+  const previous = paths ? readSeen(paths.readPath) : null;
+  if (!due) {
+    if (paths && result.context === 'dev' && result.confidence !== 'low' && previous !== 'other') {
+      try {
+        atomicWriteFileSync(paths.writePath, `${JSON.stringify({ context: 'other' })}\n`);
+      } catch {
+        // The hook fails open: without a record the note can repeat, which is bounded by the block size.
+      }
     }
+    return '';
   }
-  return due && previous !== 'knowledge' ? note : '';
+  return previous === 'knowledge' ? '' : note;
 }
 
 function confidenceFor(lead) {

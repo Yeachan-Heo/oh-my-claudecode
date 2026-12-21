@@ -38,7 +38,7 @@ const { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencySta
 const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, 'lib', 'config-dir.mjs')).href);
 const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
 const { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, 'lib', 'workflow-profile-runtime.mjs')).href);
-const { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } = await import(pathToFileURL(join(__dirname, 'lib', 'work-context.mjs')).href);
+const { detectWorkContext, readWorkContextMode, recordWorkContextSeen, scanProjectFiles, workContextNoteFor } = await import(pathToFileURL(join(__dirname, 'lib', 'work-context.mjs')).href);
 
 
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT || join(__dirname, '..');
@@ -1979,6 +1979,7 @@ async function main() {
     const sessionId = data.sessionId || data.session_id || data.sessionid || '';
 
     // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    let workContextSeenPaths = null;
     let workContextNote = '';
     if (process.env.OMC_KNOWLEDGE_MODE === '1') {
       const omcRoot = await resolveOmcStateRoot(directory);
@@ -1987,14 +1988,26 @@ async function main() {
         files: () => scanProjectFiles(directory),
         state: readWorkContextMode(omcRoot),
       });
-      workContextNote = workContextNoteFor(omcRoot, sessionId, workContext);
+      if (sessionId && SESSION_ID_ALLOWLIST.test(sessionId)) {
+        workContextSeenPaths = await resolveSessionStatePathsForHook(
+          directory,
+          'work-context-seen',
+          sessionId,
+          { fileName: 'work-context-seen.json' },
+        );
+      }
+      workContextNote = workContextNoteFor(workContextSeenPaths, workContext);
     }
+    const recordEmittedWorkContext = () => {
+      if (workContextNote) recordWorkContextSeen(workContextSeenPaths);
+    };
 
     // No matches - pass through, keeping a due work context note
     if (enabledMatches.length === 0) {
       console.log(JSON.stringify(workContextNote
         ? createHookOutput(workContextNote)
         : { continue: true, suppressOutput: true }));
+      recordEmittedWorkContext();
       return;
     }
 
@@ -2031,6 +2044,7 @@ async function main() {
         console.log(JSON.stringify(createHookOutput(
           workContextNote + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
+        recordEmittedWorkContext();
         return;
       }
     }
@@ -2052,6 +2066,7 @@ async function main() {
 
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      recordEmittedWorkContext();
       return;
     }
 
@@ -2061,6 +2076,7 @@ async function main() {
 
     if (additionalContextParts.length > 0) {
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      recordEmittedWorkContext();
       return;
     }
   } catch (error) {

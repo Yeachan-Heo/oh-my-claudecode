@@ -86,6 +86,7 @@ export function docsExportCommand(input: string, options: DocsExportOptions): nu
   if (!existsSync(input) || !statSync(input).isFile()) {
     return fail(`input file not found: ${input}`, 1);
   }
+  const inputStat = statSync(input);
 
   if (options.referenceDoc !== undefined) {
     if (!REFERENCE_FORMATS.includes(format)) {
@@ -116,6 +117,12 @@ export function docsExportCommand(input: string, options: DocsExportOptions): nu
   }
   if (target.path === realpathSync(input)) {
     return fail(`the output would overwrite the input file: ${input}`, 1);
+  }
+  if (target.exists) {
+    const targetStat = statSync(target.path);
+    if (targetStat.dev === inputStat.dev && targetStat.ino === inputStat.ino) {
+      return fail(`the output would overwrite the input file: ${input}`, 1);
+    }
   }
   if (target.exists && !options.force) {
     return fail(`output exists; pass --force to replace it: ${outArg}`, 1);

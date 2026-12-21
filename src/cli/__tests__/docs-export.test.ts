@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -157,6 +157,16 @@ describe('omc docs export', () => {
 
     expect(code).toBe(1);
     expect(readFileSync(join(cwd, 'a.md'), 'utf8')).toBe('# Title\n\nBody.\n');
+  });
+
+  it('refuses an output path that is a hard link to the input file', async () => {
+    linkSync(join(cwd, 'a.md'), join(cwd, 'alias.md'));
+
+    const code = await docsExportCommand('a.md', { to: 'md', out: 'alias.md', force: true });
+
+    expect(code).toBe(1);
+    expect(readFileSync(join(cwd, 'a.md'), 'utf8')).toBe('# Title\n\nBody.\n');
+    expect(existsSync(join(bin, 'args.txt'))).toBe(false);
   });
 
   it.skipIf(!hasRealPandoc)('writes a real DOCX that starts with the zip signature', async () => {

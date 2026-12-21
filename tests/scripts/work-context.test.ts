@@ -6,10 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   detectWorkContext,
+  recordWorkContextSeen,
   scanProjectFiles,
   workContextNoteFor,
   writeWorkContextMode,
 } from '../../scripts/lib/work-context.mjs';
+import { resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
 
 const REPORT_PROMPT = 'Napisz raport badawczy z podsumowaniem literatury';
 
@@ -149,8 +151,9 @@ describe('scanProjectFiles', () => {
 
 describe('workContextNoteFor', () => {
   const noteRoots: string[] = [];
-  const omcRoot = (): string => {
+  const gitRoot = (): string => {
     const root = mkdtempSync(join(tmpdir(), 'work-context-note-'));
+    execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'pipe' });
     noteRoots.push(root);
     return root;
   };
@@ -158,31 +161,62 @@ describe('workContextNoteFor', () => {
     for (const root of noteRoots) rmSync(root, { recursive: true, force: true });
   });
 
+  const pathsFor = (directory: string, sessionId: string) =>
+    resolveSessionStatePathsForHook(directory, 'work-context-seen', sessionId, {
+      fileName: 'work-context-seen.json',
+    });
   const knowledge = (): ReturnType<typeof detectWorkContext> =>
     detectWorkContext({ prompt: 'summarize the interviews', files: [], state: 'auto' });
   const devHigh = (): ReturnType<typeof detectWorkContext> =>
     detectWorkContext({ prompt: 'fix the failing test in the api endpoint', files: [], state: 'auto' });
   const lowConfidence = (): ReturnType<typeof detectWorkContext> => detectWorkContext({ files: [], state: 'auto' });
 
-  it('does not repeat the note after a low-confidence prompt between two knowledge prompts', () => {
-    const root = omcRoot();
-    expect(workContextNoteFor(root, 'session-a', knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(root, 'session-a', lowConfidence())).toBe('');
-    expect(workContextNoteFor(root, 'session-a', knowledge())).toBe('');
+  it('does not repeat the note after a low-confidence prompt between two knowledge prompts', async () => {
+    const root = gitRoot();
+    const first = await pathsFor(root, 'session-a');
+    expect(workContextNoteFor(first, knowledge())).toContain(NOTE_START);
+    recordWorkContextSeen(first);
+    const paths = await pathsFor(root, 'session-a');
+    expect(workContextNoteFor(paths, lowConfidence())).toBe('');
+    expect(workContextNoteFor(paths, knowledge())).toBe('');
   });
 
-  it('gives the note again after a confident dev reading in the same session', () => {
-    const root = omcRoot();
-    expect(workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(root, 'session-b', devHigh())).toBe('');
-    expect(workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
+  it('gives the note again after a confident dev reading in the same session', async () => {
+    const root = gitRoot();
+    const first = await pathsFor(root, 'session-b');
+    expect(workContextNoteFor(first, knowledge())).toContain(NOTE_START);
+    recordWorkContextSeen(first);
+    const paths = await pathsFor(root, 'session-b');
+    expect(workContextNoteFor(paths, devHigh())).toBe('');
+    expect(workContextNoteFor(paths, knowledge())).toContain(NOTE_START);
   });
 
-  it('gives the note on every due prompt without a valid session id, and records nothing', () => {
-    const root = omcRoot();
-    expect(workContextNoteFor(root, '', knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(root, '../escape', knowledge())).toContain(NOTE_START);
-    expect(existsSync(join(root, 'state'))).toBe(false);
+  it('keeps the note due until recordWorkContextSeen is called after emission', async () => {
+    const root = gitRoot();
+    const paths = await pathsFor(root, 'session-deferred');
+    expect(workContextNoteFor(paths, knowledge())).toContain(NOTE_START);
+    expect(existsSync(paths.writePath)).toBe(false);
+    expect(workContextNoteFor(paths, knowledge())).toContain(NOTE_START);
+    recordWorkContextSeen(paths);
+    expect(existsSync(paths.writePath)).toBe(true);
+    const recorded = await pathsFor(root, 'session-deferred');
+    expect(workContextNoteFor(recorded, knowledge())).toBe('');
+  });
+
+  it('reads a legacy seen marker through the canonical session paths', async () => {
+    const root = gitRoot();
+    const paths = await pathsFor(root, 'session-legacy');
+    mkdirSync(dirname(paths.legacyPath), { recursive: true });
+    writeFileSync(paths.legacyPath, `${JSON.stringify({ context: 'knowledge' })}\n`);
+    const readPaths = await pathsFor(root, 'session-legacy');
+    expect(workContextNoteFor(readPaths, knowledge())).toBe('');
+  });
+
+  it('gives the note on every due prompt without session paths, and records nothing', () => {
+    const root = gitRoot();
+    expect(workContextNoteFor(null, knowledge())).toContain(NOTE_START);
+    expect(workContextNoteFor(undefined, knowledge())).toContain(NOTE_START);
+    expect(existsSync(join(root, '.omc'))).toBe(false);
   });
 });
 
@@ -257,6 +291,20 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     expect(runKeywordHook(cwd, 'summarize the interviews', 'session-flip', ON)).toContain(NOTE_START);
     expect(runKeywordHook(cwd, 'fix the failing test in the api endpoint', 'session-flip', ON)).not.toContain(NOTE_START);
     expect(runKeywordHook(cwd, 'summarize the interviews', 'session-flip', ON)).toContain(NOTE_START);
+  });
+
+  it('does not mark the note seen when an early return drops it', () => {
+    const cwd = fixtureProject();
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+    expect(runKeywordHook(cwd, 'cancelomc', 'session-cancel', ON)).not.toContain(NOTE_START);
+    expect(runKeywordHook(cwd, 'hello there', 'session-cancel', ON)).toContain(NOTE_START);
+  });
+
+  it('gives the note on every due prompt without a valid session id, and records nothing', () => {
+    const cwd = fixtureProject();
+    expect(runKeywordHook(cwd, 'summarize the interviews', '', ON)).toContain(NOTE_START);
+    expect(runKeywordHook(cwd, 'summarize the interviews', '../escape', ON)).toContain(NOTE_START);
+    expect(existsSync(join(cwd, '.omc', 'state'))).toBe(false);
   });
 
   it('takes a knowledge mode stored in the state file over the prompt', () => {

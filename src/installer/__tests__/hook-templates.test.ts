@@ -212,6 +212,11 @@ describe('keyword-detector packaged artifacts', () => {
     };
     try {
       execFileSync('git', ['init', '--quiet'], { cwd: projectDir, stdio: 'pipe' });
+      mkdirSync(join(projectDir, '.omc', 'state'), { recursive: true });
+      writeFileSync(
+        join(projectDir, '.omc', 'state', 'work-context.json'),
+        JSON.stringify({ mode: 'knowledge' }),
+      );
       const first = run('summarize the interviews', 'standalone-session');
       expect(first).toContain('[OMC WORK CONTEXT: knowledge]');
       expect(run('summarize the interviews', 'standalone-session')).not.toContain('[OMC WORK CONTEXT: knowledge]');
@@ -219,6 +224,10 @@ describe('keyword-detector packaged artifacts', () => {
       const withKeyword = run('summarize the interviews and run tdd', 'standalone-keyword-session');
       expect(withKeyword).toContain('[OMC WORK CONTEXT: knowledge]');
       expect(withKeyword).toContain('[TDD MODE ACTIVATED]');
+
+      const cancelled = run('cancelomc', 'standalone-cancel-session');
+      expect(cancelled).not.toContain('[OMC WORK CONTEXT: knowledge]');
+      expect(run('hello there', 'standalone-cancel-session')).toContain('[OMC WORK CONTEXT: knowledge]');
     } finally {
       rmSync(projectDir, { recursive: true, force: true });
       rmSync(fakeHome, { recursive: true, force: true });

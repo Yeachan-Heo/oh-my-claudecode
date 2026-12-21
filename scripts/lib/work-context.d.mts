@@ -71,10 +71,21 @@ export const KNOWLEDGE_WORK_NOTE: string;
  */
 export function scanProjectFiles(directory: string, limit?: number): string[];
 
+/** The session state paths of the seen marker from resolveSessionStatePathsForHook(). */
+export interface WorkContextSeenPaths {
+  readPath: string;
+  writePath: string;
+}
+
+/** Record that the session has seen the knowledge note. Call only after the note was emitted. */
+export function recordWorkContextSeen(paths: WorkContextSeenPaths | null | undefined): void;
+
 /**
  * The hook note with its trailing blank line, or '' when none is due: the result is knowledge with high or medium
- * confidence, and the session has not had the note since the context last changed. Records the last confident result
- * (knowledge, or other for a dev reading) in <omcRoot>/state/sessions/<sessionId>/work-context-seen.json when the session
- * id is valid. A low-confidence result leaves the record unchanged.
+ * confidence, and the session has not had the note since the context last changed. `paths` are the resolved session
+ * state paths of work-context-seen.json (resolveSessionStatePathsForHook with that fileName option), or null without a
+ * valid session id: nothing is read or recorded then. A confident dev reading resets the marker to other; a low-confidence
+ * result leaves it unchanged. The knowledge marker is written only by recordWorkContextSeen(), after the note is
+ * emitted.
  */
-export function workContextNoteFor(omcRoot: string, sessionId: string | undefined, result: WorkContextResult): string;
+export function workContextNoteFor(paths: WorkContextSeenPaths | null | undefined, result: WorkContextResult): string;

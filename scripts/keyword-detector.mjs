@@ -32,7 +32,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
-import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
+import { detectWorkContext, readWorkContextMode, recordWorkContextSeen, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
@@ -2506,15 +2506,28 @@ async function main() {
     const taskSizeNotes = [];
 
     // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    let workContextSeenPaths = null;
+    let workContextNote = '';
     if (process.env.OMC_KNOWLEDGE_MODE === '1') {
       const workContext = detectWorkContext({
         prompt: cleanPrompt,
         files: () => scanProjectFiles(directory),
         state: readWorkContextMode(omcRoot),
       });
-      const workContextNote = workContextNoteFor(omcRoot, sessionId, workContext);
+      if (sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
+        workContextSeenPaths = await resolveSessionStatePathsForHook(
+          directory,
+          'work-context-seen',
+          sessionId,
+          { fileName: 'work-context-seen.json' },
+        );
+      }
+      workContextNote = workContextNoteFor(workContextSeenPaths, workContext);
       if (workContextNote) taskSizeNotes.push(workContextNote);
     }
+    const recordEmittedWorkContext = () => {
+      if (workContextNote) recordWorkContextSeen(workContextSeenPaths);
+    };
 
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
@@ -2779,6 +2792,7 @@ async function main() {
       console.log(JSON.stringify(notes.length > 0
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
+      recordEmittedWorkContext();
       return;
     }
 
@@ -2821,6 +2835,7 @@ async function main() {
         console.log(JSON.stringify(createHookOutput(
           taskSizeNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
+        recordEmittedWorkContext();
         return;
       }
     }
@@ -2844,6 +2859,7 @@ async function main() {
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      recordEmittedWorkContext();
       return;
     }
 
@@ -2854,6 +2870,7 @@ async function main() {
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      recordEmittedWorkContext();
       return;
     }
   } catch (error) {
