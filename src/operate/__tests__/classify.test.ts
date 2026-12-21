@@ -140,6 +140,21 @@ describe('pane classifier rules', () => {
     expect(classify(observationFor(content, finished))).toBe('completed');
   });
 
+  it('keeps a quiet pane working while its transcript still changes, as in a long tool run', () => {
+    const observation = observationFor(idle, {
+      paneAlive: true,
+      paneUnchangedMs: QUIET_AFTER_MS,
+      transcriptUnchangedMs: 0,
+      lastEntry: 'other',
+    });
+    expect(classify(observation)).toBe('working');
+  });
+
+  it('waits on a quiet trust dialog', () => {
+    const content = 'Do you trust the files in this folder?\n❯ No, exit\n  Yes, proceed\n';
+    expect(classify(observationFor(content, quiet))).toBe('awaiting_input');
+  });
+
   it('keeps a changing pane working when a question is in its last lines, and waits on a quiet one', () => {
     const content = 'Claude Code\nDo you want to make this edit to parser.ts?\n❯ 1. Yes\n  2. No\n';
     expect(classify(observationFor(content, changing))).toBe('working');

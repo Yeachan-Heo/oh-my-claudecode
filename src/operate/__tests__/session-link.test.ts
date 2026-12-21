@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { findSessionForPane, panePid, respawnPane, startClaudeSession, verifySessionLink } from '../session-link.js';
-import { fakeClock, makeRepo, writeMarker } from './helpers.js';
+import { fakeClock, makeRepo, TEST_TMUX_SOCKET, writeMarker } from './helpers.js';
 
 vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../cli/tmux-utils.js')>();
@@ -84,6 +84,14 @@ describe('SessionStart marker carries the tmux pane', () => {
     const marker = JSON.parse(readFileSync(markerPath, 'utf-8')) as Record<string, unknown>;
     expect(marker).not.toHaveProperty('tmux_pane');
   });
+
+  it('omits tmux_pane when TMUX names no tmux server, since a pane id alone does not say which server it is on', () => {
+    runSessionStart('sess-no-socket', join(repo, 'transcript-nosock.jsonl'), '%7');
+    const markerPath = join(getOmcRoot(repo), 'state', 'sessions', 'sess-no-socket', 'session-started.json');
+    const marker = JSON.parse(readFileSync(markerPath, 'utf-8')) as Record<string, unknown>;
+    expect(marker).not.toHaveProperty('tmux_pane');
+    expect(marker).not.toHaveProperty('tmux_socket');
+  });
 });
 
 describe('session link', () => {
@@ -107,8 +115,21 @@ describe('session link', () => {
     const found = findSessionForPane(omcRoot, '%7');
     expect(found).toEqual({
       ok: true,
-      link: { paneId: '%7', panePid: '4242', tmuxSocket: null, sessionId: 'sess-b', transcriptPath: '/t/b.jsonl' },
+      link: { paneId: '%7', panePid: '4242', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-b', transcriptPath: '/t/b.jsonl' },
     });
+  });
+
+  it('does not link a marker that names a pane but no tmux socket, since it predates the socket and the pane id alone names no server', () => {
+    const dir = join(omcRoot, 'state', 'sessions', 'sess-legacy');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'session-started.json'),
+      JSON.stringify({ session_id: 'sess-legacy', started_at: new Date().toISOString(), tmux_pane: '%7', transcript_path: '/t/l.jsonl' }),
+    );
+    const found = findSessionForPane(omcRoot, '%7');
+    expect(found.ok).toBe(false);
+    expect(found.ok ? '' : found.reason).toContain('no session start marker');
+    expect(tmuxExecMock).not.toHaveBeenCalledWith(expect.arrayContaining(['display-message']), expect.anything());
   });
 
   it('blocks with a reason when no start marker names the pane', () => {

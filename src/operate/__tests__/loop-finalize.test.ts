@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPaneAlive, providerRunningInPane, sendToPaneOutcome, capturePaneContent, sendResumeSequence } from '../../features/rate-limit-wait/tmux-detector.js';
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { runCheck } from '../../../scripts/lib/finalize-receipts.mjs';
 import { runOperate } from '../loop.js';
 import { createOperateState, readOperateState, saveOperateState, type OperateState } from '../state.js';
 import { ASSISTANT_TEXT_LINE, TOOL_RESULT_LINE, fakeClock, makeRepo, writeMarker, writeTranscript } from './helpers.js';
@@ -103,6 +106,49 @@ describe('finalize gate with the real verdict', () => {
     const texts = vi.mocked(sendToPaneOutcome).mock.calls.map((call) => call[1]);
     expect(texts).toHaveLength(3);
     for (const text of texts) expect(text).toContain('unit');
+  });
+});
+
+describe('finalize gate with the real verdict: outcomes', () => {
+  it('a completion whose check passed on the clean commit ends complete, with nothing sent', async () => {
+    // The transcript must sit outside the repository: an untracked file there would make the tree dirty.
+    rmSync(transcript, { force: true });
+    const outside = mkdtempSync(join(tmpdir(), 'loop-complete-'));
+    try {
+      const outsideTranscript = join(outside, 'transcript.jsonl');
+      writeTranscript(outsideTranscript, [ASSISTANT_TEXT_LINE]);
+      writeMarker(omcRoot, 'sess-finalize', { tmux_pane: '%7', transcript_path: outsideTranscript });
+      await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
+      const state = newState('44dd55ee', 10);
+      state.transcriptPath = outsideTranscript;
+      saveOperateState(omcRoot, state);
+      const done = await runOperate(state, {
+        cwd: repo,
+        omcRoot,
+        finalizeConfig: UNIT_ONLY,
+        clock: fakeClock(),
+        pollMs: 130_000,
+      });
+      expect(done.status).toBe('complete');
+      expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('with --no-finalize a completed pane ends completed_unverified, and nothing is sent to the pane', async () => {
+    const state = newState('55ee66ff');
+    state.noFinalize = true;
+    saveOperateState(omcRoot, state);
+    const done = await runOperate(state, {
+      cwd: repo,
+      omcRoot,
+      finalizeConfig: UNIT_ONLY,
+      clock: fakeClock(),
+      pollMs: 130_000,
+    });
+    expect(done.status).toBe('completed_unverified');
+    expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
   });
 });
 
