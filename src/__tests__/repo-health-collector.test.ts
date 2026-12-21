@@ -445,18 +445,24 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
-  it('exits 2 for URL-form GH_REPO overrides with extra path components', () => {
-    const out = join(root, 'bad-gh-repo.csv');
-    const argsLog = join(root, 'bad-gh-repo.log');
-    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16'], {
-      GH_REPO: 'https://github.com/example/beta/issues',
-      GH_HOST: '',
-      GH_ARGS_LOG: argsLog,
-    });
-    expect(result.status).toBe(2);
-    expect(result.stderr).toMatch(/invalid GH_REPO/);
-    expect(existsSync(out)).toBe(false);
-    expect(existsSync(argsLog)).toBe(false);
+  it('exits 2 for invalid GH_REPO overrides without writing', () => {
+    const cases = [
+      { name: 'extra-url-path', value: 'https://github.com/example/beta/issues' },
+      { name: 'malformed-scp', value: 'git@github.com:example/%ZZ.git' },
+    ];
+    for (const entry of cases) {
+      const out = join(root, `bad-gh-repo-${entry.name}.csv`);
+      const argsLog = join(root, `bad-gh-repo-${entry.name}.log`);
+      const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16'], {
+        GH_REPO: entry.value,
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+      });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toMatch(/invalid GH_REPO/);
+      expect(existsSync(out)).toBe(false);
+      expect(existsSync(argsLog)).toBe(false);
+    }
   });
 
   it('discovers gh config hosts from Windows AppData when platform is win32', () => {

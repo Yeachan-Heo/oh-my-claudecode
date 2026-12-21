@@ -706,6 +706,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collector identity', 
       { name: 'invalid-segment', remote: 'https://github.com/example/bad:name.git', host: '' },
       { name: 'malformed-url', remote: 'https://[invalid/example/alpha.git', host: '' },
       { name: 'extra-url-path', remote: 'https://github.com/example/too/many', host: '' },
+      { name: 'malformed-scp', remote: 'git@github.com:example/%ZZ.git', host: '' },
     ];
     for (const entry of cases) {
       const repo = join(workspace, entry.name);
