@@ -13,17 +13,18 @@
 //
 // Exit codes: 2 bad configuration or usage, 3 no gateway or cannot prepare the copy, 127 `claude` cannot be started, otherwise the exit code of
 // `claude` (128 + signal number after a signal).
-const { chmodSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { homedir } = require('node:os');
-const { basename, join, resolve } = require('node:path');
+const { basename, dirname, join, resolve } = require('node:path');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { ProfileError, loadProfile, statePath } = require('./lib/profile.cjs');
 const { configDirOf, isAnthropicUrl } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
+const { withAccountsLock } = require('./lib/accounts.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
@@ -96,6 +97,10 @@ if (!client) fail(3, 'the account gateway is not running; start aborted');
 
 const accountsDir = statePath(profile, process.env, 'accounts');
 const settingsDir = join(accountsDir, 'settings');
+// A path lies in the settings directory when its directory is the same by real path (a symlinked state directory or a link to the copy name the same place).
+const inSettingsDir = (path) => { try { return realpathSync(dirname(path)) === realpathSync(settingsDir); } catch { return false; } };
+// A session copy belongs to the start that wrote it and is removed when that start ends; a resume gets its own copy, so it is never given one.
+if (source && settingsLib.SESSION_COPY_NAME.test(basename(source)) && inSettingsDir(resolve(source))) fail(2, 'a session copy (session-<pid>.json) is not resumed through --settings; start the session with --resume <id> and no --settings; start aborted');
 // Copies of sessions started without --settings are removed when the child ends, except for a background start (--bg): the starter returns at once and the
 // session lives on, so its copy stays (background-<pid>.json) until the sweep below removes it by age. A copy left by a starter that was killed is removed by the
 // next start, but only when its process (the number in the name) is gone: a session that runs for days keeps its copy.
@@ -109,7 +114,7 @@ function sweepSessionCopies() {
       try { if (Date.now() - statSync(file).mtimeMs > BACKGROUND_COPY_MAX_AGE_MS) unlinkSync(file); } catch { /* raced with another start */ }
       continue;
     }
-    const match = /^session-(\d+)\.json$/.exec(name);
+    const match = settingsLib.SESSION_COPY_NAME.exec(name);
     if (!match || processAlive(Number(match[1]))) continue;
     try { unlinkSync(file); } catch { /* raced with another start */ }
   }
@@ -120,12 +125,17 @@ if (!claude) fail(127, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or 
 
 mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
 sweepSessionCopies();
-// The copy: a name for --settings built from the file name and a hash of its full path (two files with one name in different directories get two copies),
-// a per-process name without --settings.
+// The copy: a named copy that already sits in the settings directory (the resume command of enable names it) is rewritten in place; a --settings file elsewhere gets a
+// name from its file name and a hash of its full path (two files with one name in different directories get two copies); without --settings the copy is
+// per process: session-<pid>.json, or background-<pid>.json for a background start.
+const sourcePath = source ? resolve(source) : null;
 const background = argv.includes('--bg');
-const copy = source
-  ? join(settingsDir, `${basename(source).replace(/\.json$/, '')}-${createHash('sha256').update(resolve(source)).digest('hex').slice(0, 12)}-accounts.json`)
-  : join(settingsDir, `${background ? 'background' : 'session'}-${process.pid}.json`);
+const copy = sourcePath !== null && inSettingsDir(sourcePath)
+  ? sourcePath
+  : source
+    ? join(settingsDir, `${basename(source).replace(/\.json$/, '')}-${createHash('sha256').update(sourcePath).digest('hex').slice(0, 12)}-accounts.json`)
+    : join(settingsDir, `${background ? 'background' : 'session'}-${process.pid}.json`);
+const replacesBaseUrl = settingsLib.replacesUserBaseUrl(settings, client.baseUrl);
 try {
   const full = settingsLib.addAccountsSession(settings, {
     profile,
@@ -136,15 +146,21 @@ try {
     proxyDir: proxyDir(profile, process.env),
     guardPath: join(__dirname, 'provider-bash-guard.cjs'),
   });
-  writeFileSync(copy, `${JSON.stringify(full, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  chmodSync(copy, 0o600);
+  withAccountsLock(accountsDir, () => settingsLib.writeSettingsCopy(copy, full));
 } catch (e) {
   fail(3, `cannot prepare the account settings (${e.message}); start aborted`);
 }
 
+// The user's ANTHROPIC_BASE_URL is replaced by the gateway address for this session; the copy keeps the value, and disable writes it back.
+if (replacesBaseUrl) console.error('provider-accounts-launch: ANTHROPIC_BASE_URL of the --settings file is replaced by the account gateway; the value is kept in the copy and restored by disable');
+// The name of the copy of a start without --settings: enable needs it to name the session (the copy is removed when the start ends).
+if (!source) console.error(`provider-accounts-launch: settings copy of this session: ${copy}`);
+
 const args = [...argv];
+// Without --settings the copy flag goes before a `--` terminator: after it, claude reads --settings as prompt text and the session loses the gateway.
+const terminator = argv.indexOf('--');
 if (at >= 0) args[at + 1] = copy;
-else args.push('--settings', copy);
+else args.splice(terminator < 0 ? args.length : terminator, 0, '--settings', copy);
 
 // The copy of a session without --settings goes when the child ends; a background start keeps it (the session may read it later). A child that never
 // started leaves no session behind, so its copy goes in every case.
