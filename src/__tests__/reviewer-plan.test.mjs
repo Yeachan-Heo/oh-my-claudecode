@@ -34,6 +34,7 @@ writeFileSync(identityPath, JSON.stringify({ [BOB_EMAIL]: 'bob' }));
 function runScript(args, { enabled = true, env = {} } = {}) {
   const childEnv = { ...process.env, ...env };
   delete childEnv.OMC_PR_REVIEWERS;
+  delete childEnv.OMC_PR_REVIEWERS_DEEP_HISTORY;
   if (enabled) childEnv.OMC_PR_REVIEWERS = '1';
   const result = spawnSync(NODE, [SCRIPT, ...args], { encoding: 'utf8', env: childEnv });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
@@ -340,12 +341,23 @@ describe('reviewer-plan domain evidence stays below the CODEOWNERS weight', () =
     expect(heavy.score).toBeLessThan(json.candidates[0].score);
   });
 
-  it('a domain author with 90 commits outweighs one with 10 on the same file', () => {
+  it('by default the domain cap is 10 commits, so 90 commits tie 10 commits on the same file', () => {
     const identityPath = join(tmp, 'cap-identity.json');
     writeFileSync(identityPath, JSON.stringify({ [HEAVY_EMAIL]: 'heavy', [LIGHT_EMAIL]: 'light' }));
     const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', '--domain-files', heavyDomainFilesPath, '--identity-map-json', identityPath]);
     expect(result.status).toBe(0);
     const scoreOf = (login) => JSON.parse(result.stdout).candidates.find((candidate) => candidate.login === login).score;
+    expect(scoreOf('heavy')).toBe(12 * 10);
+    expect(scoreOf('heavy')).toBe(scoreOf('light'));
+  });
+
+  it('with OMC_PR_REVIEWERS_DEEP_HISTORY=1 the cap is 50 commits, so 90 commits outweigh 10 on the same file', () => {
+    const identityPath = join(tmp, 'deep-cap-identity.json');
+    writeFileSync(identityPath, JSON.stringify({ [HEAVY_EMAIL]: 'heavy', [LIGHT_EMAIL]: 'light' }));
+    const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', '--domain-files', heavyDomainFilesPath, '--identity-map-json', identityPath], { env: { OMC_PR_REVIEWERS_DEEP_HISTORY: '1' } });
+    expect(result.status).toBe(0);
+    const scoreOf = (login) => JSON.parse(result.stdout).candidates.find((candidate) => candidate.login === login).score;
+    expect(scoreOf('heavy')).toBe(12 * 50);
     expect(scoreOf('heavy')).toBeGreaterThan(scoreOf('light'));
   });
 });
