@@ -4,8 +4,9 @@
 // recreates a path under /dev: a deleted or replaced /dev/null breaks the whole machine. Redirects to /dev/null, /dev/zero, /dev/full,
 // /dev/random, /dev/urandom, /dev/stdout, /dev/stderr, /dev/tty, /dev/fd/N, /dev/tcp/... and /dev/udp/..., reads from /dev and /dev as
 // the source of cp, install and ln stay allowed (/dev/stdin, other terminals and serial ports are refused: a write can reach something real).
-// It reads the tokens of tokenizeBash. A text the tokenizer cannot read to its end (a nest past MAX_NESTING, an ambiguous arithmetic end, or an
-// ambiguous here-document delimiter), and a nested shell text that it cannot read to its end, is refused whole, as the git guard refuses it. An unquoted ${...} with a '<(' or '>(' in it is one of these ambiguous ends, labelled as the arithmetic one. A redirection operator that a backslash-newline splits is refused with the delimiter label. Every function is fail-open at the call site: the hook catches anything thrown.
+// It reads the tokens of tokenizeBash. A text the tokenizer cannot read to its end (a nest past MAX_NESTING, an ambiguous arithmetic end,
+// an ambiguous here-document delimiter, or a nested here-document whose body was not read), and a nested shell text that it cannot read to
+// its end, is refused whole, as the git guard refuses it. An unquoted ${...} with a '<(' or '>(' in it is one of these ambiguous ends, labelled as the arithmetic one. A redirection operator that a backslash-newline splits is refused with the delimiter label. Every function is fail-open at the call site: the hook catches anything thrown.
 //
 // Recognized: every simple command of a list (; && || | |& & newline), ( ) { } $( ) ` ` <( ), bash -c and sh -c (any shell, -lc too),
 // eval with literal arguments, a script given to a shell as here-document or here-string, ssh with a remote command, and the
@@ -861,13 +862,17 @@ export function findDevPathChange(tokenized) {
 }
 
 // The label of a text the tokenizer cannot read to its end, the labels of the git guard: a nest past MAX_NESTING, or an arithmetic end that bash
-// may read two ways or cannot end, or a here-document delimiter whose ANSI-C escapes do not decode (what: '<<'). Such a text is refused
-// whole: the part the tokenizer did not read may hold a write under /dev. A redirection operator that a backslash-newline splits is refused with the delimiter label.
+// may read two ways or cannot end, or a here-document delimiter whose ANSI-C escapes do not decode (what: '<<'), or a nested here-document
+// body the tokenizer did not read. Such a text is refused whole: the part the tokenizer did not read may hold a write under /dev. A redirection
+// operator that a backslash-newline splits is refused with the delimiter label.
 function unreadLabel(parsed) {
   const e = parsed.errors.find((x) => x.kind === 'too-deep' || x.kind === 'ambiguous');
-  if (!e) return null;
-  if (e.kind === 'too-deep') return 'nest too deep to inspect';
-  return e.what === '<<' ? 'ambiguous here-document delimiter to inspect' : 'ambiguous arithmetic end to inspect';
+  if (e) {
+    if (e.kind === 'too-deep') return 'nest too deep to inspect';
+    return e.what === '<<' ? 'ambiguous here-document delimiter to inspect' : 'ambiguous arithmetic end to inspect';
+  }
+  if (parsed.heredocs.some((h) => h.unread)) return 'unread nested here-document body to inspect';
+  return null;
 }
 
 function unreadReason(label) {
