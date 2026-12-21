@@ -142,6 +142,9 @@
     "typescript-eslint": "^8.53.0",
     "vitest": "^4.1.11"
   },
+  "optionalDependencies": {
+    "mailauth": "^8.2.1"
+  },
   "engines": {
     "node": "20.x || 22.x || 23.x || 24.x || 25.x || 26.x"
   },

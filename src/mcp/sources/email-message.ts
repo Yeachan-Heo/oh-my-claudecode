@@ -22,6 +22,8 @@ export interface EmailEnvelope {
   from: string | undefined;
   subject: string;
   hasAttachment: boolean;
+  /** UIDVALIDITY of the mailbox when the list shows it. Absent otherwise. */
+  uidValidity?: number;
 }
 
 const AUTOMATED_LOCAL_PARTS: ReadonlySet<string> = new Set(['noreply', 'no-reply', 'mailer-daemon', 'bounce']);
@@ -89,6 +91,7 @@ export function parseEnvelopeList(text: string): EmailEnvelope[] {
       from: typeof from === 'string' ? addressOf(from) : undefined,
       subject: typeof record.subject === 'string' ? record.subject : '',
       hasAttachment: record.has_attachment === true || record.hasAttachment === true,
+      uidValidity: typeof record.uid_validity === 'number' ? record.uid_validity : undefined,
     };
   });
 }

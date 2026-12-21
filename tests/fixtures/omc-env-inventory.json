@@ -658,6 +658,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MAIL_TRIGGER",
+      "class": "public"
+    },
+    {
       "name": "OMC_MAX_BACKGROUND_TASKS",
       "class": "internal"
     },

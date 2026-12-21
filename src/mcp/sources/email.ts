@@ -8,8 +8,10 @@
 import { execFile } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { startIngress } from '../../ingress/http.js';
 import { redactTokens } from '../../notifications/redact.js';
 import { registerSourceReply } from '../../notifications/channel-actions.js';
+import { mailStateDir, mailWebhookRoute, notifyOwner, readTriggerConfig, runTriggerPoll, type MailTrigger } from '../../mail/trigger.js';
 import { type ChannelEvent, type ChannelSourceContext, registerChannelSource } from '../channel-sources.js';
 import {
   authenticationResult,
@@ -102,7 +104,7 @@ export function runHimalaya(args: readonly string[], stdin?: string): Promise<st
         resolve(stdout);
       },
     );
-    // A helper that exits before it reads stdin must not raise an uncaught EPIPE; its exit status reaches the callback.
+    // A CLI that exits before it reads its stdin gives EPIPE here. Its exit status reaches the callback above.
     child.stdin?.on('error', () => undefined);
     child.stdin?.end(stdin ?? '');
   });
@@ -116,6 +118,8 @@ export interface MailboxPoll {
   run: HimalayaRunner;
   emit: ChannelSourceContext['emit'];
   log: (line: string) => void;
+  /** The mail trigger, on when OMC_MAIL_TRIGGER=1 and trigger.json exists. It reads the same envelope list. */
+  trigger?: MailTrigger;
 }
 
 interface EmailState {
@@ -133,6 +137,13 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
   const envelopes = parseEnvelopeList(
     await poll.run(['envelope', 'list', '--output', 'json', '--page-size', String(ENVELOPE_PAGE_SIZE)]),
   );
+  if (poll.trigger !== undefined) {
+    try {
+      await runTriggerPoll(poll.trigger, envelopes, poll.run);
+    } catch (error) {
+      poll.log(`mail trigger failed: ${errorMessage(error)}`);
+    }
+  }
   const state = readState(statePath);
   if (state === undefined) {
     writeState(statePath, { lastId: Math.max(0, ...envelopes.map((envelope) => envelope.id)) });
@@ -253,6 +264,7 @@ async function saveAttachments(envelope: EmailEnvelope, poll: MailboxPoll): Prom
 function emailSource(ctx: ChannelSourceContext): void {
   const config = readEmailConfig(process.env);
   ownAddress = config.address;
+  const trigger = process.env.OMC_MAIL_TRIGGER === '1' ? startMailTrigger(ctx, config) : undefined;
   let running = false;
   const tick = (): void => {
     if (running) return;
@@ -263,6 +275,7 @@ function emailSource(ctx: ChannelSourceContext): void {
       run: runHimalaya,
       emit: ctx.emit,
       log: (line) => console.error(`[omc-channel] ${line}`),
+      trigger,
     })
       .catch((error: unknown) => {
         console.error(`[omc-channel] email: ${errorMessage(error)}`);
@@ -279,6 +292,44 @@ function emailSource(ctx: ChannelSourceContext): void {
 /** True when OMC_EMAIL=1 asks for the mailbox source. The server registers it only then. */
 export function emailSourceEnabled(env: NodeJS.ProcessEnv): boolean {
   return env.OMC_EMAIL === '1';
+}
+
+/**
+ * The mail trigger of this session, built from trigger.json in the mail state directory. It is off when that file is absent.
+ * Its push receiver starts only when the file names an ingress port. The token is never logged.
+ */
+function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig): MailTrigger | undefined {
+  const log = (line: string) => console.error(`[omc-channel] ${line}`);
+  const stateDir = mailStateDir();
+  let triggerConfig: ReturnType<typeof readTriggerConfig>;
+  try {
+    triggerConfig = readTriggerConfig(stateDir, config.authservId);
+  } catch (error) {
+    log(`mail trigger off: ${errorMessage(error)}`);
+    return undefined;
+  }
+  if (triggerConfig === undefined) {
+    log('OMC_MAIL_TRIGGER=1 but no trigger.json in the mail state directory: the mail trigger stays off');
+    return undefined;
+  }
+  const trigger: MailTrigger = {
+    account: config.address,
+    stateDir,
+    config: triggerConfig,
+    emit: ctx.emit,
+    notify: notifyOwner,
+    log,
+  };
+  const ingress = triggerConfig.ingress;
+  if (ingress !== undefined) {
+    startIngress({ port: ingress.port, token: ingress.token, routes: [mailWebhookRoute(trigger)] })
+      .then((server) => {
+        ctx.signal.addEventListener('abort', () => void server.close().catch(() => undefined), { once: true });
+        log(`mail hook listening on 127.0.0.1:${server.port}`);
+      })
+      .catch((error: unknown) => log(`mail hook not started: ${errorMessage(error)}`));
+  }
+  return trigger;
 }
 
 /** Registers the source. Called by the server only when OMC_EMAIL=1. */
