@@ -285,6 +285,35 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('codegraph sync');
   });
 
+  it('normalizes filePath, file, null and fallback changedOnDisk entries in stale-index warnings', async () => {
+    const ref = { name: 'a', kind: 'function', filePath: 'a.ts', startLine: 12 };
+    const changedOnDisk = [
+      { filePath: 'path-entry.ts' },
+      { file: 'file-entry.ts' },
+      null,
+      { unexpected: 'shape' },
+      'plain.ts',
+    ];
+    const payloads: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [{ op: 'callers', target: 'helper' }, { symbol: 'helper', callers: [ref], changedOnDisk }],
+      [{ op: 'callees', target: 'helper' }, { symbol: 'helper', callees: [ref], changedOnDisk }],
+      [
+        { op: 'impact', target: 'helper' },
+        { symbol: 'helper', depth: 1, nodeCount: 1, edgeCount: 1, affected: [ref], changedOnDisk },
+      ],
+    ];
+    for (const [input, payload] of payloads) {
+      fakeCli({ stdout: JSON.stringify(payload) });
+      const result = await run(input);
+      const text = result.content[0].text;
+      expect(result.isError).toBeUndefined();
+      expect(text).toContain('These files changed after the last index');
+      for (const expected of ['path-entry.ts', 'file-entry.ts', 'null', '{"unexpected":"shape"}', 'plain.ts']) {
+        expect(text).toContain(expected);
+      }
+    }
+  });
+
   it('suggests a larger limit only while the limit is below 100', async () => {
     const callers = Array.from({ length: 20 }, (_, i) => ({ name: `c${i}`, kind: 'function', filePath: 'a.ts', startLine: i + 1 }));
     const stdout = JSON.stringify({ symbol: 'helper', total: 150, truncated: true, callers });
