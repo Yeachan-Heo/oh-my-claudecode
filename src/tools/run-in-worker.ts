@@ -68,6 +68,7 @@ export async function runInWorker(task: string, payload: unknown, timeoutMs: num
  */
 export async function runInEvalWorker(source: string, workerData: unknown, label: string, timeoutMs: number): Promise<unknown> {
   return waitForWorker(new Worker(source, { eval: true, workerData }), label, timeoutMs);
+}
 
 /**
  * Runs `task` with `payload` in a child process of the tool worker bundle and resolves with its result. The payload and
