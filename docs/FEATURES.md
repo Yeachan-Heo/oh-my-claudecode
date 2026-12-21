@@ -473,6 +473,33 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 
 ---
 
+## Knowledge Work Context
+
+`omc km on|off|auto|status` stores the work context of a project (`<omc root>/state/work-context.json`): dev, knowledge or auto. The keyword hook adds a short note for document work (research, writing, analysis) only when the switch is on. The switch is off by default and is set in the `env` block of `settings.json`:
+
+```json
+{ "env": { "OMC_KNOWLEDGE_MODE": "1" } }
+```
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_KNOWLEDGE_MODE` | unset | Set to `1`; only this value turns the switch on, `true` does not. While it is unset, the hook reads neither the stored mode nor the project files and adds no note. While it is set, the hook reads the stored mode and, when the prompt terms do not decide, lists the project's files (at most 500, two directory levels, dot directories and `node_modules` skipped) to choose between code and document work. |
+
+The note is a fixed block of at most 520 bytes. It names the agent roles to use for document work and asks for sources. It is given once per session, and again after a confident dev reading in that session. `omc km status` prints the stored mode and whether the switch is on.
+
+## Whats-New Decision Ledger
+
+`omc whats-new` lists switches that wait for a decision and records the answer for each one. The public API lives in `src/features/whats-new/index.ts` (types in `types.ts`, the manifest constant in `constants.ts`). The session-start notice is opt-in through `OMC_WHATS_NEW_NOTICE=1` and goes through the shipped notifications module (`src/notifications/index.ts` exports an async `whatsNewNotice` wrapper that checks the switch before lazily loading this feature, so notifications stay importable without node_modules).
+
+### API
+
+- `WHATS_NEW_MANIFEST` (`src/features/whats-new/constants.ts`): required switches, each with `id`, the `env` name and `value` written to settings, `since`, `summary`, `decision` and optional `requires`.
+- `ledgerPath()`, `readLedger(path)`, `writeLedger(path, ledger)` (`ledger.ts`): the ledger at `<global OMC state root>/features-ledger.json` holds `seenVersion` and `answered` per switch id (`on`, `off`, `later`). A missing ledger reads as version `0.0.0` with no answers; a malformed ledger throws instead of reading as empty. The persisted shape is checked with a Zod schema.
+- `buildWhatsNewReport({ manifest, ledger, currentVersion, requirementMet })` (`report.ts`): returns `offer` (required switches not answered `on`/`off`, with `new` when `since` is newer than `seenVersion`) and `blocked` (a `requires` check is missing). `defaultRequirementMet(requirement)` resolves `telegram-token` from the effective reply credentials (`getReplyListenerPlatformConfig`, top-level or event-level Telegram config).
+- `writeSwitchToUserSettings(entry, { force })` (`record.ts`): writes `env[entry.env] = entry.value` to the user's `settings.json` through `scripts/settings-merge.mjs`, keeping the first pre-change copy as `settings.json.bak`. A different existing value throws `SwitchConflictError` unless `force` is true.
+- `whatsNewNotice()` (`notice.ts`): returns `''` while `OMC_WHATS_NEW_NOTICE` is not `1` (reading no ledger), otherwise returns a one-line count of offered switches or `''` when none wait; a malformed ledger throws to the caller.
+- `whatsNewList({ json })` and `whatsNewRecord({ id, decision, force })` (`src/cli/commands/whats-new.ts`): CLI handlers for `omc whats-new [--json]` and `omc whats-new record <id> on|off|later [--force]`. Recording takes the ledger file lock across the ledger read, settings write and ledger write so concurrent sessions cannot lose an answer.
+
 ## Task List
 
 Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `PostToolUse` verifier that saves the list of every agent. Off unless `OMC_TASK_LIST=1`; without it the tool does not exist and the hook writes nothing.

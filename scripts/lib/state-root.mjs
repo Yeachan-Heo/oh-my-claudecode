@@ -131,13 +131,24 @@ function isSafeWorkspaceRoot(workspaceRoot) {
  * @param {string} directory - Worktree root directory
  * @returns {Promise<string>} Absolute path to the .omc root
  */
+function resolveDistStateRoot(directory, mod) {
+  const resolveRoot = process.env.OMC_STATE_DIR ? mod.getGitTopLevel : mod.getWorktreeRoot;
+  return (typeof resolveRoot === 'function' ? resolveRoot(directory) : null) ?? directory;
+}
+
+/**
+ * Resolve the .omc root directory, respecting OMC_STATE_DIR.
+ *
+ * @param {string} directory - Worktree root directory
+ * @returns {Promise<string>} Absolute path to the .omc root
+ */
 export async function resolveOmcStateRoot(directory) {
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (pluginRoot) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
-      const { getOmcRoot } = await import(pathToFileURL(distPath).href);
-      return getOmcRoot(directory);
+      const mod = await import(pathToFileURL(distPath).href);
+      return mod.getOmcRoot(resolveDistStateRoot(directory, mod));
     }
   }
 
@@ -188,10 +199,15 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (pluginRoot) {
     try {
-      const { resolveSessionStatePaths } = await import(
+      const mod = await import(
         pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
       );
-      const result = resolveSessionStatePaths(stateName, sessionId, directory, options);
+      const result = mod.resolveSessionStatePaths(
+        stateName,
+        sessionId,
+        resolveDistStateRoot(directory, mod),
+        options,
+      );
       return {
         readPath: result.effectiveRead,
         writePath: result.effectiveWrite,
