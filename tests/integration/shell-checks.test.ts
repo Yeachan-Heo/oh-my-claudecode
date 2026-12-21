@@ -441,6 +441,16 @@ describe('shell checks: a text the tokenizer cannot read to its end is refused',
     expect(result.reason).toContain('ambiguous here-document delimiter to inspect');
   });
 
+  it('refuses an unread nested here-document body, so an apostrophe in it cannot hide a /dev/null removal', () => {
+    // bash -n exits 0 on Linux without a here-document warning; the body of the substitution's here-document was never read, so the
+    // tokenizer flags it unread and the /dev guard refuses the text before bash -n runs.
+    const text = "x=$(cat <<EOF)\ndon't\n$(rm -f /dev/null)\nEOF\n";
+    const result = lib.checkBashCommand(text, { platform: 'linux', syntax: true, env: {}, devNullProbe: () => 'healthy' });
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.syntax).toEqual({ ran: false, reason: 'not-needed' });
+    expect(result.reason).toContain('unread nested here-document body to inspect');
+  });
+
   it('allows the ordinary commands of the same shapes', () => {
     expect(check('echo $((1+2)); ls')).toMatchObject({ decision: 'allow', checks: [] });
     expect(check(`${arrayNest(63)} ; ls`).decision).toBe('allow');

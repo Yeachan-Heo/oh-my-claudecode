@@ -18,9 +18,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { projectSkillsDir, resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { backgroundBatchSize, backgroundRefusal, completeInBackground } from './lib/background-model.mjs';
+import { backgroundBackendOf, backgroundBatchSize, backgroundRefusal, completeInBackground } from './lib/background-model.mjs';
 import {
   MAX_IDLE_MS,
   MAX_SESSIONS_PER_RUN,
@@ -225,16 +225,24 @@ async function extractAnswers(env, batch, holdFile, answers) {
     answers.set(batch[0].session.sid, { text, costUsd });
     return;
   }
-  const shared = await ask(env, EXTRACT_ROLE, batchExtractPrompt(batch), holdFile);
-  const parts = splitBatchAnswer(shared.text, batch.map((item) => item.session.sid));
-  let cost = shared.costUsd;
-  for (const { session, condensed } of batch) {
+  // A batch the endpoint refuses as a whole (a fatal answer, such as a request too large for its context) is asked session by session.
+  let shared = null;
+  try {
+    shared = await ask(env, EXTRACT_ROLE, batchExtractPrompt(batch), holdFile);
+  } catch (error) {
+    if (error?.kind !== 'fatal') throw error;
+  }
+  const parts = shared ? splitBatchAnswer(shared.text, batch.map((item) => item.session.sid)) : new Map();
+  let cost = shared?.costUsd ?? 0;
+  for (const { session } of batch) {
     const text = parts.get(session.sid);
-    if (text) {
-      answers.set(session.sid, { text, costUsd: cost });
-      cost = 0;
-      continue;
-    }
+    if (!text) continue;
+    answers.set(session.sid, { text, costUsd: cost });
+    cost = 0;
+  }
+  // The answers copied above stay even when a single request below fails; a session still without an answer is asked alone.
+  for (const { session, condensed } of batch) {
+    if (answers.has(session.sid)) continue;
     const single = await ask(env, EXTRACT_ROLE, extractPrompt(condensed), holdFile);
     answers.set(session.sid, { text: single.text, costUsd: single.costUsd });
   }
@@ -278,6 +286,11 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
 
 // A session is read again when its file changed since its registry entry, or when its last attempt is pending (retriable).
 const isDone = (job, session) => job?.mtimeMs === session.mtimeMs && job.state !== 'pending';
+// The failed attempts of a session whose last attempt is pending for the same transcript time. A session pending after this many
+// attempts is marked failed, so it cannot hold the queue for the sessions behind it.
+const MAX_PENDING_ATTEMPTS = 3;
+const RETRY_KINDS = ['retriable', 'exhausted', 'refused'];
+const attemptsOf = (jobs, session) => (jobs[session.sid]?.mtimeMs === session.mtimeMs ? jobs[session.sid].attempts ?? 0 : 0);
 
 // Phase 1 reads at most `limit` sessions that are not in the registry yet, in batches of the backend's batch size. Phase 2 runs
 // when phase 1 wrote an extract, or when the summary is missing or older than the newest extract (a failed summary call is then
@@ -317,6 +330,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     queue.push({ session, condensed: condense(entries) });
   }
   const batchSize = backgroundBatchSize(env);
+  const endpointBackend = backgroundBackendOf(env) === 'endpoint';
   for (let start = 0; start < queue.length; start += batchSize) {
     const batch = queue.slice(start, start + batchSize);
     const answers = new Map();
@@ -329,17 +343,23 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     }
     recordAnswers(batch, answers, { dir, jobs, now, report });
     const rest = batch.filter(({ session }) => !answers.get(session.sid)?.text);
+    // A fatal error of the endpoint backend (a broken profile, a refused request) is not a verdict on the sessions: they wait and
+    // the pass stops, so a configuration fault costs one request per rebuild and burns no session.
+    const stops = failure !== null && (RETRY_KINDS.includes(failure.kind) || (endpointBackend && failure.kind === 'fatal'));
     if (failure) {
-      const retry = ['retriable', 'exhausted', 'refused'].includes(failure.kind);
-      for (const { session } of rest) jobs[session.sid] = { mtimeMs: session.mtimeMs, state: retry ? 'pending' : 'failed', at: now };
-      report[retry ? 'pending' : 'failed'] += rest.length;
+      for (const { session } of rest) {
+        const attempts = attemptsOf(jobs, session) + 1;
+        const pending = stops && attempts < MAX_PENDING_ATTEMPTS;
+        jobs[session.sid] = { mtimeMs: session.mtimeMs, state: pending ? 'pending' : 'failed', attempts, at: now };
+        report[pending ? 'pending' : 'failed'] += 1;
+      }
     } else {
       // A failed session is not retried for the same transcript time: the model call is paid for once.
       for (const { session } of rest) jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'failed', at: now };
       report.failed += rest.length;
     }
     writeJobs(dir, jobs);
-    if (failure && ['retriable', 'exhausted', 'refused'].includes(failure.kind)) break;
+    if (stops) break;
   }
   if (report.extracted > 0 || summaryIsStale(dir)) {
     renewLease(dir, owner);
@@ -411,7 +431,7 @@ async function skills(words, project, force) {
       process.stderr.write(`no draft named ${name}\n`);
       return 1;
     }
-    const target = join(projectMemoryRootOf(project), '.omc', 'skills', `${name}.md`);
+    const target = join(projectSkillsDir(projectMemoryRootOf(project)), `${name}.md`);
     if (existsSync(target) && !force) {
       process.stderr.write(`${target} exists; use --force to replace it\n`);
       return 1;

@@ -5,8 +5,8 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
-import { afterAll, describe, expect, it } from 'vitest';
-import { backgroundBatchSize, completeInBackground } from '../../scripts/lib/background-model.mjs';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { backgroundBatchSize, backgroundRefusal, completeInBackground } from '../../scripts/lib/background-model.mjs';
 
 const boxes = [];
 afterAll(() => {
@@ -67,6 +67,11 @@ describe('background model: backend choice', () => {
     }
   });
 
+  it('an unknown backend is a refusal that carries its message, not a throw', () => {
+    const b = box();
+    expect(backgroundRefusal(env(b, { OMC_BACKGROUND_BACKEND: 'carrier-pigeon' }))).toMatch(/OMC_BACKGROUND_BACKEND must be claude or endpoint/);
+  });
+
   it('an unknown backend is fatal', async () => {
     const b = box();
     await expect(completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'carrier-pigeon' }), holdFile: b.hold })).rejects.toMatchObject({ kind: 'fatal' });
@@ -97,6 +102,28 @@ describe('background model: endpoint backend', () => {
       await expect(completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold })).rejects.toMatchObject({ kind: 'refused' });
       expect(srv.hits).toHaveLength(0);
     } finally {
+      await srv.close();
+    }
+  });
+
+  it('the first call names every remote profile of the pool, a fallback that is not reached included', async () => {
+    const b = box();
+    const srv = await server();
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const file = join(b.root, 'endpoints.jsonc');
+      writeFileSync(file, JSON.stringify({
+        primary: 'main',
+        fallback: 'remote',
+        profiles: {
+          main: { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm', keySlots: [1] },
+          remote: { baseUrl: 'https://example.test/v1', model: 'm2', keySlots: [2], remoteOk: true },
+        },
+      }));
+      await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold });
+      expect(write.mock.calls.map(([text]) => String(text)).join('')).toContain('endpoint profile "remote"');
+    } finally {
+      write.mockRestore();
       await srv.close();
     }
   });
