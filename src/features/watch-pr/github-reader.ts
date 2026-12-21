@@ -16,6 +16,7 @@
  * derive from pstack's watch-pr `GhGitHubReader` (see docs/CREDITS.md).
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { WatchQueryError } from './runner.js';
 import {
   parseWatchObservation,
@@ -80,29 +81,41 @@ function prefixBytes(text: string, limit: number): string {
   return kept;
 }
 
-function terminateTree(child: ChildProcess, signal: NodeJS.Signals): void {
+function terminateTree(child: ChildProcess, signal: NodeJS.Signals): Promise<void> {
   if (process.platform === 'win32') {
-    if (child.pid === undefined) return;
-    try {
-      // taskkill /T walks the live tree; killing the root first would orphan descendants.
-      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-      killer.on('error', () => {});
-      killer.unref();
-    } catch {
-      try { child.kill(signal); } catch { /* already exited */ }
-    }
-    return;
+    if (child.pid === undefined) return Promise.resolve();
+    return new Promise((resolve) => {
+      let killer: ChildProcess;
+      try {
+        // taskkill /T walks the live tree; killing the root first would orphan descendants.
+        // It runs from outside the caller's cwd and is awaited: an unawaited taskkill
+        // inherits (and pins) the caller's working directory, so a caller-owned temp dir
+        // cannot be removed until the killer exits, and settlement could outrun the kill.
+        killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+          stdio: 'ignore', windowsHide: true, cwd: process.env.SystemRoot ?? tmpdir(), timeout: 5_000,
+        });
+      } catch {
+        try { child.kill(signal); } catch { /* already exited */ }
+        return resolve();
+      }
+      killer.once('error', () => {
+        try { child.kill(signal); } catch { /* already exited */ }
+        resolve();
+      });
+      killer.once('close', () => resolve());
+    });
   }
   if (child.pid !== undefined) {
     try {
       // POSIX children are spawned detached, so a negative PID reaches descendants.
       process.kill(-child.pid, signal);
-      return;
+      return Promise.resolve();
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return Promise.resolve();
     }
   }
   try { child.kill(signal); } catch { /* already exited */ }
+  return Promise.resolve();
 }
 
 /** The real transport: `gh` as a child process, no shell, bounded time and output. */
@@ -127,6 +140,7 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     let retained = 0;
     let stop: GhCommandResult['stop'];
     let settled = false;
+    let graceTimer: NodeJS.Timeout | undefined;
     function settle(code: number, error?: unknown): void {
       if (settled) return;
       settled = true;
@@ -140,14 +154,16 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     // One stop path for timeout, cancellation, and output overflow. It requests
     // tree-aware termination, then force-kills and settles after a grace period
     // even when descendants keep the inherited pipes open or the leader closes
-    // first while remaining descendants ignore SIGTERM.
+    // first while remaining descendants ignore SIGTERM. Settlement waits for the
+    // forced kill itself to finish so no killed descendant outlives the result.
     function finish(reason: NonNullable<GhCommandResult['stop']>): void {
       if (stop !== undefined || settled) return;
       stop = reason;
-      terminateTree(child, 'SIGTERM');
-      setTimeout(() => {
-        terminateTree(child, 'SIGKILL');
-        if (!settled) settle(EXIT_STOP[reason]);
+      void terminateTree(child, 'SIGTERM');
+      graceTimer = setTimeout(() => {
+        void terminateTree(child, 'SIGKILL').then(() => {
+          if (!settled) settle(EXIT_STOP[reason]);
+        });
       }, killGraceMs);
     }
     function append(chunk: string, stream: 'stdout' | 'stderr'): void {
@@ -164,6 +180,7 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     signal?.addEventListener('abort', onAbort, { once: true });
     const cleanup = () => {
       clearTimeout(timer);
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
       signal?.removeEventListener('abort', onAbort);
     };
     child.stdout.setEncoding('utf8');
@@ -171,7 +188,12 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     child.stdout.on('data', (chunk: string) => append(chunk, 'stdout'));
     child.stderr.on('data', (chunk: string) => append(chunk, 'stderr'));
     child.on('error', (error) => settle(-1, error));
-    child.on('close', (code) => settle(stop ? EXIT_STOP[stop] : code ?? -1));
+    // A closing leader does not end a stopped command: descendants may still be
+    // alive and ignoring SIGTERM, so settlement waits for the forced tree kill.
+    child.on('close', (code) => {
+      if (stop !== undefined) return;
+      settle(code ?? -1);
+    });
   });
 }
 

@@ -26,7 +26,8 @@ interface Scenario {
 // no shell and no shebang (which Windows cannot spawn).
 function writeGh(dir: string): void {
   for (const entry of ["pr", "api"]) writeFileSync(path.join(dir, entry), 'import "./gh-fixture.mjs";\n');
-  writeFileSync(path.join(dir, "gh-fixture.mjs"), `import { appendFileSync, readFileSync } from "node:fs";
+  writeFileSync(path.join(dir, "gh-fixture.mjs"), `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(path.join(dir, "fixture.pid"))}, String(process.pid));
 const log = process.env.GH_FIXTURE_LOG;
 const argv = [process.argv[1].split(/[\\\\/]/).pop(), ...process.argv.slice(2)];
 appendFileSync(log, JSON.stringify(argv) + "\\n");
@@ -232,6 +233,16 @@ test("capture CLI bounds a slow gh with its timeout and reports a typed failure"
     assert.equal(failure.reason, "read-failure");
     assert.equal(failure.failure.kind, "command-exit");
     assert.equal(failure.failure.code, 124);
+    // Settlement must not outlive the killed gh fixture or leave a killer pinned
+    // to this directory: its pid is already gone and the temp dir is removable.
+    const pid = Number(readFileSync(path.join(dir, "fixture.pid"), "utf8"));
+    assert.ok(pid > 0);
+    let alive = true;
+    try { process.kill(pid, 0); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") alive = false;
+    }
+    assert.equal(alive, false, `timed-out gh fixture ${pid} outlived capture settlement`);
+    assert.doesNotThrow(() => rmSync(dir, { recursive: true, force: true }));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
