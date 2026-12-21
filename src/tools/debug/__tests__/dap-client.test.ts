@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -334,5 +334,56 @@ describe('DAP client over a socket', () => {
     client.dispose();
 
     expect(existsSync(join(tmpdir(), created[0]))).toBe(false);
+  });
+
+  it('rejects an adapter that cannot start and removes its temporary directory', async () => {
+    const before = socketDirs();
+
+    await expect(
+      spawnDapClient({
+        name: 'fake-socket-missing-cwd',
+        command: process.execPath,
+        args: [fakePath, '--socket', SOCKET_PLACEHOLDER],
+        cwd: join(work, 'no-such-directory'),
+        connectMode: 'socket',
+      }),
+    ).rejects.toThrow('is not running');
+
+    expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
+  });
+
+  it('rejects an adapter that exits before listening and removes its temporary directory', async () => {
+    const before = socketDirs();
+
+    await expect(
+      spawnDapClient({
+        name: 'fake-socket-exit',
+        command: process.execPath,
+        args: [fakePath, '--socket', SOCKET_PLACEHOLDER, '--exit-before-listen-ms', '100'],
+        cwd: work,
+        connectMode: 'socket',
+      }),
+    ).rejects.toThrow('is not running');
+
+    expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
+  });
+
+  it('kills an adapter that never listens and removes its temporary directory', async () => {
+    const before = socketDirs();
+    const pidFile = join(work, 'never-listening.pid');
+
+    await expect(
+      spawnDapClient({
+        name: 'fake-socket-stuck',
+        command: process.execPath,
+        args: [fakePath, '--socket', SOCKET_PLACEHOLDER, '--hang-before-listen', '--pid-file', pidFile],
+        cwd: work,
+        connectMode: 'socket',
+      }),
+    ).rejects.toThrow('did not accept a connection within');
+
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
   });
 });

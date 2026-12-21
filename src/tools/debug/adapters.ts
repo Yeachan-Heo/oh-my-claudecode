@@ -82,7 +82,13 @@ function dlvAttachArguments(target: AttachTarget): Record<string, unknown> {
 /** lldb-dap does not read a host/port pair; a remote target is the connect:// command of LLDB. */
 function lldbAttachArguments(target: AttachTarget): Record<string, unknown> {
   if (target.pid !== undefined) return { pid: target.pid };
-  return { attachCommands: [`process connect connect://${target.host ?? '127.0.0.1'}:${target.port}`] };
+  return { attachCommands: [`process connect ${lldbRemoteUrl(target.host ?? '127.0.0.1', target.port)}`] };
+}
+
+/** An IPv6 literal needs brackets inside a URL; LLDB would read the extra colons as part of the address. */
+function lldbRemoteUrl(host: string, port: number | undefined): string {
+  const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `connect://${bracketed}:${port}`;
 }
 
 /** Built-in adapters. The user file may change or replace them; the project file cannot. */

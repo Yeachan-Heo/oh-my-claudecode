@@ -7,11 +7,13 @@
  * ${port}), and socket (the adapter listens on a unix socket path that replaces ${socket}).
  */
 import { spawn, type ChildProcess } from 'child_process';
+import { once } from 'events';
 import { mkdtempSync, rmSync } from 'fs';
 import { connect, createServer, type Socket } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { Readable, Writable } from 'stream';
+import { signalAdapter } from '../../acp/client.js';
 import { quoteForCmd } from '../../cli/tmux-utils.js';
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -201,10 +203,10 @@ export class DapClient {
     }
   }
 
-  /** Stop the adapter: the connection and the process. Safe to call more than once. */
+  /** Stop the adapter: the connection and the process tree. Safe to call more than once. */
   dispose(): void {
     this.close(`DAP adapter ${this.name} was disposed`);
-    if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill();
+    if (this.child.exitCode === null && this.child.signalCode === null) signalAdapter(this.child, 'SIGKILL');
     this.writer.destroy();
     this.reader.destroy();
     if (this.socketDir) rmSync(this.socketDir, { recursive: true, force: true });
@@ -376,6 +378,8 @@ function startChild(command: string, args: string[], cwd: string): ChildProcess 
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+    // On POSIX the adapter owns a process group, so signalAdapter can kill a launcher's whole tree.
+    detached: process.platform !== 'win32',
   });
   // A spawn that fails emits 'error' on the next tick. Until a DapClient takes the child over, nothing else listens, and an
   // unlistened 'error' event is thrown out of the process. connectWithRetry reports the failure from the missing pid.
@@ -394,6 +398,14 @@ function drainBeforeConnect(child: ChildProcess): void {
   child.stderr?.resume();
 }
 
+/** Kill the adapter's process tree and wait for the launcher to exit, so a failed start leaves no live adapter. */
+async function stopChild(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit');
+  signalAdapter(child, 'SIGKILL');
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1_000))]);
+}
+
 async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<DapClient> {
   const port = await reservePort();
   const args = spec.args.map((arg) => arg.split(PORT_PLACEHOLDER).join(String(port)));
@@ -403,7 +415,7 @@ async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<
     const socket = await connectWithRetry(() => connect({ host: '127.0.0.1', port }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, null, options);
   } catch (error) {
-    child.kill();
+    await stopChild(child);
     throw error;
   }
 }
@@ -418,7 +430,7 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
     const socket = await connectWithRetry(() => connect({ path: socketPath }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, dir, options);
   } catch (error) {
-    child.kill();
+    await stopChild(child);
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
@@ -447,9 +459,16 @@ async function connectWithRetry(open: () => Socket, child: ChildProcess, name: s
     const socket = open();
     try {
       await new Promise<void>((resolve, reject) => {
-        socket.once('error', reject);
+        const remaining = Math.max(1, deadline - Date.now());
+        const timer = setTimeout(() => reject(new Error(`no connection after ${remaining}ms`)), remaining);
+        const onError = (error: Error) => {
+          clearTimeout(timer);
+          reject(error);
+        };
+        socket.once('error', onError);
         socket.once('connect', () => {
-          socket.off('error', reject);
+          clearTimeout(timer);
+          socket.off('error', onError);
           resolve();
         });
       });

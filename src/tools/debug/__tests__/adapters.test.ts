@@ -175,6 +175,7 @@ describe('built-in attach arguments', () => {
       ['gdb', { port: 5678, host: '127.0.0.1' }, { host: '127.0.0.1', port: 5678 }],
       ['lldb-dap', { pid: 42 }, { pid: 42 }],
       ['lldb-dap', { port: 5678, host: '127.0.0.1' }, { attachCommands: ['process connect connect://127.0.0.1:5678'] }],
+      ['lldb-dap', { port: 5678, host: '::1' }, { attachCommands: ['process connect connect://[::1]:5678'] }],
       ['codelldb', { pid: 42 }, { pid: 42 }],
       ['codelldb', { port: 5678, host: '127.0.0.1' }, { host: '127.0.0.1', port: 5678 }],
     ];
