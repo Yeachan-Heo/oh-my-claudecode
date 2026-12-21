@@ -14,6 +14,9 @@ import type { InlineImage } from './types.js';
 
 const URL_PATTERN = /^[a-z][a-z0-9+.-]*:\/\//i;
 
+/** Most source images of one call. OpenAI takes 16 reference images; the cap refuses more before any is read. */
+const MAX_INPUT_IMAGES = 16;
+
 /**
  * A project file as an inline image. A relative path is taken from the project root; `resolveToolFile` refuses a path
  * that lies outside the root.
@@ -29,6 +32,9 @@ function loadProjectImage(path: string): InlineImage {
 
 /** The input images in the order they were given. Any value that is not a URL is a project file path. */
 export async function resolveInputImages(values: string[], signal: AbortSignal): Promise<InlineImage[]> {
+  if (values.length > MAX_INPUT_IMAGES) {
+    throw new Error(`input_images takes at most ${MAX_INPUT_IMAGES} images, got ${values.length}.`);
+  }
   const images: InlineImage[] = [];
   for (const value of values) {
     images.push(URL_PATTERN.test(value) ? await downloadImage(value, { signal }) : loadProjectImage(value));
