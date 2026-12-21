@@ -130,4 +130,42 @@ describe('graphCommand validate subcommand', () => {
     expect(result.code).toBe(1);
     expect(result.err).toContain('cannot read descriptor file');
   });
+
+  it('words route_required by OMC_GRAPH_OUTPUT_ROUTE: conditional when unset, names the route source when on', async () => {
+    const path = writeDescriptor('loop-switch.json', loopDescriptor());
+    const saved = process.env.OMC_GRAPH_OUTPUT_ROUTE;
+    try {
+      delete process.env.OMC_GRAPH_OUTPUT_ROUTE;
+      const off = await validate(path);
+      expect(off.out).toContain('unless OMC_GRAPH_OUTPUT_ROUTE=on');
+
+      process.env.OMC_GRAPH_OUTPUT_ROUTE = 'on';
+      const on = await validate(path);
+      expect(on.out).toContain('a ROUTE: or SCORE: line of the node result (OMC_GRAPH_OUTPUT_ROUTE=on)');
+      expect(on.out).not.toContain('never emit');
+    } finally {
+      if (saved === undefined) delete process.env.OMC_GRAPH_OUTPUT_ROUTE;
+      else process.env.OMC_GRAPH_OUTPUT_ROUTE = saved;
+    }
+  });
+
+  it('asks the user to run graph-design instead of telling the model to invoke it', () => {
+    const source = readFileSync(SKILL_PATH, 'utf8');
+
+    expect(source).not.toMatch(/run the `graph-design`\s+skill/);
+    expect(source).toContain('/oh-my-claudecode:graph-design');
+  });
+
+  it('credits the zeroshot graph-design source in the skill and in docs/CREDITS.md', () => {
+    const skillsDir = join(dirname(SKILL_PATH), '..');
+    const design = readFileSync(join(skillsDir, 'graph-design', 'SKILL.md'), 'utf8');
+    const credits = readFileSync(join(skillsDir, '..', 'docs', 'CREDITS.md'), 'utf8');
+
+    expect(design).toMatch(/^metadata:$/m);
+    expect(design).toContain('zeroshot-graph-design/SKILL.md');
+    expect(credits).toContain('zeroshot-graph-design/SKILL.md');
+    expect(credits).toContain('triage.md');
+    expect(credits).toContain('agent-briefs.ts');
+    expect(credits).toContain('diff-plan.ts');
+  });
 });
