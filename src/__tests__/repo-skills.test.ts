@@ -109,7 +109,7 @@ function writeFakeGh(
   pulls: { open: unknown[]; merged: unknown[] } | null,
   issues: unknown[] = ISSUES,
   logArgs = true,
-  defaultRepo: string | null = null,
+  defaultUrl: string | null = null,
 ): void {
   mkdirSync(dir, { recursive: true });
   const prBody = (rows: unknown[]) => `cat <<'EOF'\n${JSON.stringify(rows)}\nEOF`;
@@ -133,8 +133,8 @@ EOF
   "pr list")
     ${prOutput}
     ;;
-  "repo set-default")
-    ${defaultRepo ? `printf '%s\\n' ${JSON.stringify(defaultRepo)}` : 'exit 1'}
+  "repo view")
+    ${defaultUrl ? `cat <<'EOF'\n${JSON.stringify({ url: defaultUrl })}\nEOF` : 'exit 1'}
     ;;
   *) exit 1 ;;
 esac
@@ -227,7 +227,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     });
     writeFakeGh(failDir, null);
     writeFakeGh(noLogDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, false);
-    writeFakeGh(defaultDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'alpha/one');
+    writeFakeGh(defaultDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'https://ghe.one/alpha/one');
   });
 
   afterAll(() => {
@@ -318,6 +318,19 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(existsSync(out)).toBe(false);
   });
 
+  it('exits 2 and writes nothing when the merged pull request list reaches the 1000-row limit', () => {
+    const limitDir = join(root, 'gh-merged-limit');
+    writeFakeGh(limitDir, {
+      open: THREE_OPEN_PRS,
+      merged: rows(1000, (number) => ({ number, state: 'MERGED', createdAt: '2026-12-10T00:00:00Z', mergedAt: '2026-12-10T10:00:00Z' })),
+    });
+    const out = join(root, 'merged-limit.csv');
+    const result = runCollector(limitDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/truncated at 1000/);
+    expect(existsSync(out)).toBe(false);
+  });
+
   it('writes the default output under the repo OMC state root when run from a subdirectory', () => {
     const repo = join(root, 'nested-repo');
     const sub = join(repo, 'pkg', 'deep');
@@ -351,7 +364,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
-  it('keys the default output by the gh repo set-default target', () => {
+  it('keys the default output by the repository gh repo view reports', () => {
     const plain = join(root, 'plain-default');
     const stateDir = join(root, 'default-state');
     mkdirSync(plain, { recursive: true });
@@ -361,7 +374,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       env: { ...process.env, GH_HOST: '', GH_REPO: '', OMC_STATE_DIR: stateDir, PATH: `${defaultDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain('alpha_one-');
+    expect(result.stdout).toContain('ghe_one_alpha_one-');
     expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
