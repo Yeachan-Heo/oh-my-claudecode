@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import { loadSshHosts, projectSshHostsPath, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
 
@@ -17,6 +17,8 @@ let keyFile: string;
 let savedOmcHome: string | undefined;
 let savedCwd: string;
 let warnings: string[];
+
+const realHome = homedir();
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-ssh-hosts-'));
@@ -242,14 +244,12 @@ describe('projectSshHostsPath', () => {
   });
 
   it('resolves a marked non-git workspace as the project anchor', () => {
-    const workspace = join(root, 'workspace');
+    const workspace = mkdtempSync(join(realHome, 'omc-ssh-workspace-'));
     const child = join(workspace, 'child');
     mkdirSync(child, { recursive: true });
     writeFileSync(join(workspace, '.omc-workspace'), '{}');
     const savedStateDir = process.env.OMC_STATE_DIR;
-    const savedTmp = process.env.TMPDIR;
     delete process.env.OMC_STATE_DIR;
-    process.env.TMPDIR = join(root, 'os-tmp');
     process.chdir(child);
     try {
       expect(projectSshHostsPath()).toBe(join(workspace, '.omc', 'ssh-hosts.json'));
@@ -257,8 +257,7 @@ describe('projectSshHostsPath', () => {
       process.chdir(repo);
       if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedStateDir;
-      if (savedTmp === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = savedTmp;
+      rmSync(workspace, { recursive: true, force: true });
     }
   });
 

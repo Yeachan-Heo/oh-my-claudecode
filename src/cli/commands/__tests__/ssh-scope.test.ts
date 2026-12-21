@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { sshCommand } from '../ssh.js';
 
@@ -16,6 +16,8 @@ let savedEnv: Record<string, string | undefined>;
 let savedCwd: string;
 let logs: string[];
 let errors: string[];
+
+const realHome = homedir();
 
 function userRegistryPath(): string {
   return join(root, 'omc-home', 'ssh-hosts.json');
@@ -92,14 +94,12 @@ describe('omc ssh scope and key options', () => {
   });
 
   it('uses a marked non-git workspace for project scope without touching the user registry', async () => {
-    const workspace = join(root, 'workspace');
+    const workspace = mkdtempSync(join(realHome, 'omc-ssh-workspace-'));
     const child = join(workspace, 'child');
     mkdirSync(child, { recursive: true });
     writeFileSync(join(workspace, '.omc-workspace'), '{}');
     const savedStateDir = process.env.OMC_STATE_DIR;
-    const savedTmp = process.env.TMPDIR;
     delete process.env.OMC_STATE_DIR;
-    process.env.TMPDIR = join(root, 'os-tmp');
     process.chdir(child);
     try {
       await run(['add', 'home', 'home.example.com']);
@@ -116,8 +116,7 @@ describe('omc ssh scope and key options', () => {
       process.chdir(repo);
       if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedStateDir;
-      if (savedTmp === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = savedTmp;
+      rmSync(workspace, { recursive: true, force: true });
     }
   });
 
