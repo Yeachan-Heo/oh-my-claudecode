@@ -1,0 +1,403 @@
+/* global process */
+// Account session launcher (scripts/provider/provider-accounts-launch.cjs) and the refusal of a subscription account without the gateway.
+// The gateway is a stub process with the marker tokens and state files (the real server is covered by proxy-accounts.test.mjs).
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
+import { createRequire } from 'node:module';
+import { makeTmp, stubProxyProcess } from './_helpers.mjs';
+
+const require = createRequire(import.meta.url);
+const ACCOUNTS_LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-accounts-launch.cjs', import.meta.url));
+const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
+const { loadProfile, statePath } = require('../../../scripts/provider/lib/profile.cjs');
+const settingsLib = require('../../../scripts/provider/lib/settings.cjs');
+const GUARD = fileURLToPath(new URL('../../../scripts/provider/provider-bash-guard.cjs', import.meta.url));
+const TOKEN = 'client-token-0123456789';
+const KEY = 'FAKE-TOKEN-abcdefghijklmnop';
+const PORT = 41777;
+const ANTHROPIC_TARGET = 'https://api.anthropic.com';
+const FOREIGN_TARGET = 'https://llm.acme.example/anthropic';
+const json = JSON.stringify;
+
+describe.skipIf(process.platform === 'win32')('account session launcher', () => {
+  let tmp;
+  let counter = 0;
+  let fakeClaude;
+  beforeAll(() => {
+    tmp = makeTmp('accounts-launch-');
+    // Fake claude: writes argv and the whole environment to $HOME/fake.json, exits 0.
+    fakeClaude = join(tmp.dir, 'fake-claude');
+    writeFileSync(fakeClaude, [
+      `#!${process.execPath}`,
+      "const fs = require('node:fs');",
+      'fs.writeFileSync(process.env.HOME + "/fake.json", JSON.stringify({ argv: process.argv.slice(2), env: process.env }));',
+      'process.exit(0);',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    chmodSync(fakeClaude, 0o755);
+  });
+  afterAll(() => tmp.cleanup());
+
+  // A fresh case: profile file with one oauth-token account (key file holds KEY), the pool switch as given, the settings file of the launcher.
+  function fixture({ pool = true, accounts, baseUrl = ANTHROPIC_TARGET } = {}) {
+    counter += 1;
+    const dir = join(tmp.dir, `c${counter}`);
+    const home = join(dir, 'home');
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const keyFile = join(dir, 'main.token');
+    writeFileSync(keyFile, `${KEY}\n`, { mode: 0o600 });
+    const providers = join(dir, 'providers.jsonc');
+    const profile = {
+      baseUrl,
+      accounts: accounts ?? [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: keyFile } }],
+      accountPool: { enabled: pool },
+      stateDir: join(dir, 'state'),
+      shimNames: [],
+      models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' },
+      modelIdPrefixes: ['acme-'],
+      roles: ['executor'],
+      limits: { maxSessions: 6 },
+    };
+    writeFileSync(providers, json({ defaultProfile: 'acme', profiles: { acme: profile } }), { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: home, OMC_PROVIDER_PROFILES_FILE: providers, OMC_PROVIDER_CLAUDE_BIN: fakeClaude };
+    const original = join(dir, 'lane.json');
+    writeFileSync(original, json({ env: { SESSION_ROLE: 'lane' } }), { mode: 0o600 });
+    const { profile: loaded } = loadProfile(env);
+    const accountsDir = statePath(loaded, env, 'accounts');
+    const proxyDir = statePath(loaded, env, 'proxy');
+    const run = (args, extra = {}) => {
+      rmSync(join(home, 'fake.json'), { force: true });
+      const merged = { ...env, ...extra };
+      for (const key of Object.keys(merged)) if (merged[key] === undefined) delete merged[key];
+      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, ...args], { env: merged, encoding: 'utf8', timeout: 30000 });
+      let seen = null;
+      try { seen = JSON.parse(readFileSync(join(home, 'fake.json'), 'utf8')); } catch { /* claude not called */ }
+      return { status: r.status, stdout: r.stdout, stderr: r.stderr, called: seen !== null, argv: seen?.argv ?? null, env: seen?.env ?? null };
+    };
+    return { dir, home, keyFile, original, providers, env, accountsDir, proxyDir, baseUrl, run, profile: loaded };
+  }
+
+  // A stub gateway: the live marker process and the state files the client reads (pid, port, target, client token).
+  function gateway(f) {
+    const stub = stubProxyProcess(join(f.dir, 'stub'));
+    mkdirSync(f.proxyDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(f.proxyDir, 'proxy.pid'), `${stub.pid}\n`);
+    writeFileSync(join(f.proxyDir, 'proxy.port'), `${PORT}\n`);
+    writeFileSync(join(f.proxyDir, 'proxy.target'), `${f.baseUrl}\n`);
+    writeFileSync(join(f.proxyDir, 'client-token'), `${TOKEN}\n`, { mode: 0o600 });
+    return stub;
+  }
+
+  it('(1) a profile with the pool switched off: exit 2, claude not called, no settings copy', () => {
+    const f = fixture({ pool: false });
+    const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(existsSync(join(f.accountsDir, 'settings'))).toBe(false);
+  });
+
+  it('(2) an unknown profile: exit 2 with the profile message, claude not called', () => {
+    const f = fixture();
+    const r = f.run(['--bg', '--settings', f.original, 'prompt'], { OMC_PROVIDER_PROFILE: 'nope' });
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/not defined/);
+  });
+
+  it('(3) an apiKeyHelper in the settings file of the user: exit 2, claude not called (the helper turns the subscription login off)', () => {
+    const f = fixture();
+    writeFileSync(f.original, json({ apiKeyHelper: '/usr/bin/true', env: {} }));
+    const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/apiKeyHelper/);
+  });
+
+  it('(3b) an env block of the user settings that sets a credential variable: exit 2, claude not called (Claude Code applies that block over the process environment)', () => {
+    const f = fixture();
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), json({ env: { ANTHROPIC_AUTH_TOKEN: 'x-auth' } }));
+    const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/ANTHROPIC_AUTH_TOKEN/);
+  });
+
+  it('(3c) an env block of the --settings file that sets a credential variable: exit 2, claude not called', () => {
+    const f = fixture();
+    writeFileSync(f.original, json({ env: { SESSION_ROLE: 'lane', CLAUDE_CODE_OAUTH_TOKEN: 'x-oauth' } }));
+    const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/CLAUDE_CODE_OAUTH_TOKEN/);
+  });
+
+  it('(4) no running gateway and none that starts (a key file is missing): exit 3, claude not called, no settings copy', () => {
+    const broken = fixture({ accounts: [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: '/nonexistent/main.token' } }] });
+    const refused = broken.run(['--bg', '--settings', broken.original, 'prompt']);
+    expect(refused.status).toBe(3);
+    expect(refused.called).toBe(false);
+    expect(refused.stderr).not.toContain('/nonexistent');
+    expect(existsSync(join(broken.accountsDir, 'settings'))).toBe(false);
+  });
+
+  it('(5) a running gateway: the copy holds exactly the six account keys, is 0600 under the state directory, the child gets no credential and the scrub flag', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', '--settings', f.original, 'prompt'], { OMC_PROVIDER_CLAUDE_BIN: fakeClaude, ANTHROPIC_API_KEY: 'x-api', ANTHROPIC_AUTH_TOKEN: 'x-auth', CLAUDE_CODE_OAUTH_TOKEN: 'x-oauth' });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+      // the copy: next to nothing of the user's, under the state directory
+      const copy = r.argv[r.argv.indexOf('--settings') + 1];
+      expect(copy).toMatch(/\/settings\/lane-[^/]*-accounts\.json$/);
+      expect(statSync(copy).mode & 0o777).toBe(0o600);
+      const settings = JSON.parse(readFileSync(copy, 'utf8'));
+      const added = Object.keys(settings.env).filter((name) => name !== 'SESSION_ROLE').sort();
+      expect(added).toEqual(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNTS_GUARD', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
+      expect(settings.env).toMatchObject({
+        SESSION_ROLE: 'lane',
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`,
+        ANTHROPIC_CUSTOM_HEADERS: `x-omc-accounts-token: ${TOKEN}`,
+        OMC_ACCOUNT_POOL: 'anthropic',
+        OMC_ALLOW_LOOPBACK_PROXY_PORT: String(PORT),
+        OMC_ACCOUNTS_STATE_DIR: f.accountsDir,
+      });
+      expect(JSON.parse(settings.env.OMC_ACCOUNTS_GUARD).blockedCommands).toContain('claude');
+      expect(settings.apiKeyHelper).toBeUndefined();
+      expect(settings.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+      expect(settings.env.PATH).toBeUndefined();
+      expect(settings.env.OMC_PROVIDER).toBeUndefined();
+      expect(settings.hooks.PreToolUse.some((h) => h.hooks[0].command.includes('provider-bash-guard'))).toBe(true);
+      // the child: the three credential variables removed, the scrub flag set
+      expect(r.env.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(r.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+      expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+      expect(r.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe('1');
+      // the key of the account never reaches a command line or the output of the launcher
+      const everything = `${r.argv.join(' ')}\n${r.stdout}\n${r.stderr}`;
+      expect(everything).not.toContain(KEY);
+      expect(everything).not.toContain(TOKEN);
+      // the source file is untouched
+      expect(JSON.parse(readFileSync(f.original, 'utf8'))).toEqual({ env: { SESSION_ROLE: 'lane' } });
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(6) without --settings and without --bg: the copy starts from an empty object, is removed when the child ends', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      const copy = r.argv[r.argv.indexOf('--settings') + 1];
+      expect(copy.startsWith(join(f.accountsDir, 'settings', 'session-'))).toBe(true);
+      expect(existsSync(copy)).toBe(false);
+      expect(readdirSync(join(f.accountsDir, 'settings'))).toEqual([]);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(12) a background start (--bg) without --settings keeps its copy after the starter returns, and a later start does not sweep it', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      const copy = r.argv[r.argv.indexOf('--settings') + 1];
+      expect(copy.startsWith(join(f.accountsDir, 'settings', 'background-'))).toBe(true);
+      expect(existsSync(copy)).toBe(true);
+      const later = f.run(['--bg', 'prompt']);
+      expect(later.status, later.stderr).toBe(0);
+      expect(existsSync(copy)).toBe(true);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(12b) a background copy older than seven days is swept by a later start; a fresh background copy stays', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const dir = join(f.accountsDir, 'settings');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const old = join(dir, 'background-111.json');
+      const fresh = join(dir, 'background-222.json');
+      writeFileSync(old, '{}\n', { mode: 0o600 });
+      writeFileSync(fresh, '{}\n', { mode: 0o600 });
+      const eightDays = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+      utimesSync(old, eightDays, eightDays);
+      const r = f.run(['--bg', 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(existsSync(old)).toBe(false);
+      expect(existsSync(fresh)).toBe(true);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(8) a profile whose upstream is not Anthropic: exit 2, claude not called (the gateway would send Claude model names to a foreign provider)', async () => {
+    const f = fixture({ baseUrl: FOREIGN_TARGET });
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/Anthropic/);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(9) --settings=<file> is refused: exit 2, claude not called (the apiKeyHelper check reads only the separate form)', async () => {
+    const f = fixture();
+    writeFileSync(f.original, json({ apiKeyHelper: '/usr/bin/true', env: {} }));
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', `--settings=${f.original}`, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/--settings=/);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(10) a start sweeps the session copies of dead processes only: a copy of a live process stays whatever its age', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const settingsDir = join(f.accountsDir, 'settings');
+      mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+      const dead = join(settingsDir, 'session-999999999.json');
+      const live = join(settingsDir, `session-${process.pid}.json`);
+      writeFileSync(dead, '{}', { mode: 0o600 });
+      writeFileSync(live, '{}', { mode: 0o600 });
+      const old = (Date.now() - 2 * 86400_000) / 1000;
+      utimesSync(live, old, old);
+      const r = f.run(['--bg', 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(existsSync(dead)).toBe(false);
+      expect(existsSync(live)).toBe(true);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(11) two --settings files with the same name in different directories get different copies', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      mkdirSync(join(f.dir, 'a'), { recursive: true });
+      mkdirSync(join(f.dir, 'b'), { recursive: true });
+      const first = join(f.dir, 'a', 'lane.json');
+      const second = join(f.dir, 'b', 'lane.json');
+      writeFileSync(first, json({ env: { SESSION_ROLE: 'a' } }));
+      writeFileSync(second, json({ env: { SESSION_ROLE: 'b' } }));
+      const copyOf = (source) => {
+        const r = f.run(['--bg', '--settings', source, 'prompt']);
+        expect(r.status, r.stderr).toBe(0);
+        return r.argv[r.argv.indexOf('--settings') + 1];
+      };
+      const copyA = copyOf(first);
+      const copyB = copyOf(second);
+      expect(copyA).not.toBe(copyB);
+      expect(JSON.parse(readFileSync(copyA, 'utf8')).env.SESSION_ROLE).toBe('a');
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(12) a --settings copy under the accounts settings directory (what the printed resume command names) is rewritten in place: one guard hook, the user keys stay', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const settingsDir = join(f.accountsDir, 'settings');
+      mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+      const copy = join(settingsDir, 'lane-copy.json');
+      const seeded = settingsLib.addAccountsSession({ env: { SESSION_ROLE: 'lane' } }, { profile: f.profile, baseUrl: f.baseUrl, port: PORT, token: TOKEN, accountsDir: f.accountsDir, proxyDir: f.proxyDir, guardPath: GUARD });
+      writeFileSync(copy, json(seeded), { mode: 0o600 });
+      const r = f.run(['--bg', '--settings', copy, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.argv[r.argv.indexOf('--settings') + 1]).toBe(copy);
+      const settings = JSON.parse(readFileSync(copy, 'utf8'));
+      expect(settings.env.SESSION_ROLE).toBe('lane');
+      expect(settings.hooks.PreToolUse).toHaveLength(1);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(13) a session copy (session-<pid>.json) is not adopted through --settings: exit 2, claude not called, the copy is left alone', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const settingsDir = join(f.accountsDir, 'settings');
+      mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+      const copy = join(settingsDir, 'session-4242.json');
+      writeFileSync(copy, json({ env: { SESSION_ROLE: 'x' } }), { mode: 0o600 });
+      const r = f.run(['--bg', '--settings', copy, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/session copy/);
+      expect(existsSync(copy)).toBe(true);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(14) a --settings copy named through a symlink of the settings directory is rewritten in place: no second copy', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const settingsDir = join(f.accountsDir, 'settings');
+      mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+      const link = join(f.dir, 'settings-link');
+      symlinkSync(settingsDir, link);
+      writeFileSync(join(settingsDir, 'lane-copy.json'), json({ env: { SESSION_ROLE: 'lane' } }), { mode: 0o600 });
+      const r = f.run(['--bg', '--settings', join(link, 'lane-copy.json'), 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(readdirSync(settingsDir).sort()).toEqual(['lane-copy.json']);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(15) a start without --settings names its settings copy on stderr, so enable can be given the copy', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toMatch(/settings copy .*background-\d+\.json/);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(7) a profile with a subscription account and no gateway: provider-launch refuses before it reads a key (exit 3, claude not called)', () => {
+    const f = fixture();
+    const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
+      env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: fakeClaude }, encoding: 'utf8', timeout: 30000,
+    });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toMatch(/subscription account/);
+    expect(r.stderr).not.toContain(KEY);
+    expect(existsSync(join(f.dir, 'lane-provider.json'))).toBe(false);
+    expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
+  });
+
+  it('(7b) the same profile with the account pool off: provider-launch does not refuse it for the subscription account (the start is unchanged)', () => {
+    const f = fixture({ pool: false });
+    const r = spawnSync(process.execPath, [LAUNCH, '--bg', '--settings', f.original, 'prompt'], {
+      env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: fakeClaude }, encoding: 'utf8', timeout: 30000,
+    });
+    expect(r.stderr).not.toMatch(/subscription account/);
+  });
+});
+
