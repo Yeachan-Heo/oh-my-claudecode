@@ -275,6 +275,62 @@ describe('applyPatch', () => {
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
   });
 
+  it('refuses to overwrite an existing file after an ancestor above its parent is symlinked outside', () => {
+    const outside = join(stateBase, 'outside');
+    mkdirSync(join(outside, 'outer'), { recursive: true });
+    mkdirSync(join(root, 'outer'), { recursive: true });
+    writeFileSync(join(root, 'a.txt'), 'alpha\n');
+    writeFileSync(join(root, 'outer', 'target.txt'), 'old\n');
+    const swapAncestor: PatchWriter = (path, content, mode, planned) => {
+      if (basename(path) === 'target.txt') {
+        renameSync(join(root, 'outer'), join(outside, 'outer'));
+        symlinkSync(join(outside, 'outer'), join(root, 'outer'));
+      }
+      writeChange(path, content, mode, planned);
+    };
+    let caught: unknown;
+    try {
+      applyPatch(
+        patch(['*** Update File: a.txt', '@@', '-alpha', '+ALPHA', '*** Update File: outer/target.txt', '@@', '-old', '+new']),
+        options(swapAncestor),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PatchError);
+    expect((caught as Error).message).toMatch(/parent directory changed/);
+    expect(readFileSync(join(outside, 'outer', 'target.txt'), 'utf8')).toBe('old\n');
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
+  });
+
+  it('refuses to delete an existing file after its parent is symlinked outside', () => {
+    const outside = join(stateBase, 'outside');
+    mkdirSync(join(outside, 'outer'), { recursive: true });
+    mkdirSync(join(root, 'outer'), { recursive: true });
+    writeFileSync(join(root, 'a.txt'), 'alpha\n');
+    writeFileSync(join(root, 'outer', 'target.txt'), 'keep\n');
+    const swapAncestor: PatchWriter = (path, content, mode, planned) => {
+      if (basename(path) === 'target.txt') {
+        renameSync(join(root, 'outer'), join(outside, 'outer'));
+        symlinkSync(join(outside, 'outer'), join(root, 'outer'));
+      }
+      writeChange(path, content, mode, planned);
+    };
+    let caught: unknown;
+    try {
+      applyPatch(
+        patch(['*** Update File: a.txt', '@@', '-alpha', '+ALPHA', '*** Delete File: outer/target.txt']),
+        options(swapAncestor),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PatchError);
+    expect((caught as Error).message).toMatch(/parent directory changed/);
+    expect(readFileSync(join(outside, 'outer', 'target.txt'), 'utf8')).toBe('keep\n');
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
+  });
+
   it('refuses to create a file after its planned parent directory is replaced with another directory', () => {
     mkdirSync(join(root, 'dir'));
     writeFileSync(join(root, 'a.txt'), 'alpha\n');

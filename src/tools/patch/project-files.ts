@@ -32,8 +32,13 @@ export interface PlannedAbsentFile {
   readonly parentPath: string;
 }
 
+/** A file the plan found present, anchored to the directory that held it. */
+export interface PlannedExistingFile extends UserFileSnapshot {
+  readonly parent?: PlannedDirectorySnapshot;
+}
+
 /** What a plan saw of a file: its identity and mtime, or its absent state anchored to a parent directory. */
-export type PlannedFile = UserFileSnapshot | PlannedAbsentFile | null;
+export type PlannedFile = PlannedExistingFile | PlannedAbsentFile | null;
 
 /** A file changed after the plan read it. Nothing was written or removed for it. */
 export class PlannedFileChangedError extends Error {}
@@ -47,6 +52,7 @@ export function writeProjectFile(path: string, content: string | Uint8Array, mod
   }
   const snapshot = snapshotProjectFile(path);
   if (snapshot === null || isPlannedAbsentFile(snapshot)) throw new Error(`target is not a regular file: ${path}`);
+  if (snapshot.parent) assertDirectorySnapshotUnchanged(path, snapshot.parent);
   atomicReplaceUserFileSync(path, content, snapshot);
 }
 
@@ -96,22 +102,38 @@ export function snapshotAbsentProjectFile(path: string): PlannedAbsentFile {
   return { absent: true, anchor: { path: anchorPath, realPath, dev: stats.dev, ino: stats.ino }, parentPath };
 }
 
+/** The validated parent directory snapshot for an existing file path. */
+export function snapshotParentDirectory(path: string): PlannedDirectorySnapshot {
+  const parentPath = dirname(path);
+  const stats = lstatOrNull(parentPath);
+  if (stats === null || stats.isSymbolicLink() || !stats.isDirectory()) {
+    throw new Error(`Parent of ${path} is not a directory: ${parentPath}`);
+  }
+  let realPath: string;
+  try {
+    realPath = realpathSync(parentPath);
+  } catch {
+    throw new Error(`Parent of ${path} cannot be resolved: ${parentPath}`);
+  }
+  return { path: parentPath, realPath, dev: stats.dev, ino: stats.ino };
+}
+
 /** The identity and mtime of the file at `path` now, or its anchored absent state when there is no file. */
 export function snapshotProjectFile(path: string): PlannedFile {
   if (!existsSync(path)) return snapshotAbsentProjectFile(path);
   const stats = statSync(path, { bigint: true });
-  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, parent: snapshotParentDirectory(path) };
 }
 
 function parentChanged(path: string): PlannedFileChangedError {
   return new PlannedFileChangedError(`parent directory changed after the patch was planned: ${path}`);
 }
 
-function assertAnchorUnchanged(path: string, planned: PlannedAbsentFile): void {
-  const stats = lstatOrNull(planned.anchor.path);
+function assertDirectorySnapshotUnchanged(path: string, snapshot: PlannedDirectorySnapshot): void {
+  const stats = lstatOrNull(snapshot.path);
   let realPath: string;
   try {
-    realPath = realpathSync(planned.anchor.path);
+    realPath = realpathSync(snapshot.path);
   } catch {
     throw parentChanged(path);
   }
@@ -119,12 +141,16 @@ function assertAnchorUnchanged(path: string, planned: PlannedAbsentFile): void {
     stats === null ||
     stats.isSymbolicLink() ||
     !stats.isDirectory() ||
-    stats.dev !== planned.anchor.dev ||
-    stats.ino !== planned.anchor.ino ||
-    realPath !== planned.anchor.realPath
+    stats.dev !== snapshot.dev ||
+    stats.ino !== snapshot.ino ||
+    realPath !== snapshot.realPath
   ) {
     throw parentChanged(path);
   }
+}
+
+function assertAnchorUnchanged(path: string, planned: PlannedAbsentFile): void {
+  assertDirectorySnapshotUnchanged(path, planned.anchor);
 }
 
 function parentComponents(planned: PlannedAbsentFile, path: string): string[] {
@@ -199,6 +225,7 @@ export function writePlannedFile(
     return;
   }
   assertUnchangedSince(path, planned, 'file was changed after the patch was planned');
+  if (planned.parent) assertDirectorySnapshotUnchanged(path, planned.parent);
   atomicReplaceUserFileSync(path, content, planned);
 }
 
@@ -206,18 +233,26 @@ export function writePlannedFile(
 export function removePlannedFile(path: string, planned: PlannedFile): void {
   if (!existsSync(path)) return;
   assertUnchangedSince(path, planned, 'file was changed after the patch was planned');
+  if (planned !== null && !isPlannedAbsentFile(planned) && planned.parent) {
+    assertDirectorySnapshotUnchanged(path, planned.parent);
+  }
   removeProjectFile(path);
 }
 
 /** Throws PlannedFileChangedError unless `path` is still the file `planned` describes: same identity and mtime. */
 function assertUnchangedSince(path: string, planned: PlannedFile, message: string): void {
-  const now = snapshotProjectFile(path);
+  if (planned === null || isPlannedAbsentFile(planned)) {
+    throw new PlannedFileChangedError(`${message}: ${path}`);
+  }
+  if (planned.parent) assertDirectorySnapshotUnchanged(path, planned.parent);
+  let now: BigIntStats;
+  try {
+    now = statSync(path, { bigint: true });
+  } catch {
+    throw new PlannedFileChangedError(`${message}: ${path}`);
+  }
   const same =
-    now !== null &&
-    !isPlannedAbsentFile(now) &&
-    planned !== null &&
-    !isPlannedAbsentFile(planned) &&
-    sameFileIdentity(fileIdentityOf(now), fileIdentityOf(planned)) &&
-    now.mtimeMs === planned.mtimeMs;
+    sameFileIdentity(fileIdentityOf(now), fileIdentityOf(planned)) && now.mtimeMs === planned.mtimeMs;
   if (!same) throw new PlannedFileChangedError(`${message}: ${path}`);
+  if (planned.parent) assertDirectorySnapshotUnchanged(path, planned.parent);
 }

@@ -18,6 +18,31 @@ function defaultSchedule(fn, ms) {
   return () => clearTimeout(timer);
 }
 
+/** Release the transport behind a socket that ignored the close deadline. */
+function forceReleaseSocket(socket) {
+  if (typeof socket.terminate === 'function') {
+    try {
+      socket.terminate();
+    } catch {
+      // Fall through to the transport handles below.
+    }
+  }
+  for (const symbol of Object.getOwnPropertySymbols(socket)) {
+    const description = symbol.description;
+    if (description !== 'response' && description !== 'controller') continue;
+    const value = socket[symbol];
+    for (const candidate of [value?.socket, value?.connection, value?.connection?.socket]) {
+      if (candidate === null || candidate === undefined || typeof candidate.destroy !== 'function') continue;
+      try {
+        if (typeof candidate.unref === 'function') candidate.unref();
+        candidate.destroy();
+      } catch {
+        // Best effort: the caller may also terminate the launcher after cleanup.
+      }
+    }
+  }
+}
+
 /**
  * The global WebSocket of Node.js 22 and later. The launcher refuses older runtimes before a guard starts (browser-mcp.mjs),
  * so this error is only reachable when the guard is used on its own.
@@ -101,7 +126,7 @@ export async function startDialogGuard({
           resolveClose();
         };
         cancelCloseTimer = schedule(() => {
-          if (typeof socket.terminate === 'function') socket.terminate();
+          forceReleaseSocket(socket);
           finish();
         }, closeTimeoutMs);
         onClosed = finish;

@@ -14,6 +14,7 @@ import {
   PlannedFileChangedError,
   removePlannedFile,
   snapshotAbsentProjectFile,
+  snapshotParentDirectory,
   writePlannedFile,
   type PlannedFile,
 } from './project-files.js';
@@ -72,7 +73,7 @@ function readUndoTarget(
   try {
     const stats = fstatSync(fd, { bigint: true });
     return {
-      snapshot: { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs },
+      snapshot: { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, parent: snapshotParentDirectory(path) },
       bytes: readFileSync(fd),
     };
   } finally {

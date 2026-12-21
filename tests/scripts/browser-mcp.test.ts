@@ -1350,6 +1350,51 @@ describe('browser launcher repo and install rules', () => {
     }
   }, 60_000);
 
+  it.runIf(typeof globalThis.WebSocket === 'function')('the dialog guard releases an unresponsive native WebSocket at its close deadline', async () => {
+    const server = createHttpServer();
+    const wss = new WebSocketServer({ server, path: '/devtools/browser/unresponsive' });
+    const peers: WebSocket[] = [];
+    wss.on('connection', (socket) => {
+      peers.push(socket);
+      socket.on('message', (raw) => {
+        const message = JSON.parse(raw.toString());
+        if (message.method === 'Target.setAutoAttach') {
+          socket.send(JSON.stringify({ id: message.id, result: {} }));
+          (socket as unknown as { _socket?: { pause(): void } })._socket?.pause();
+        }
+      });
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()));
+    const wsUrl = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/devtools/browser/unresponsive`;
+    const url = pathToFileURL(join(REPO, 'scripts', 'lib', 'browser-dialog-guard.mjs')).href;
+    const code = `const m = await import(${JSON.stringify(url)});\nconst guard = await m.startDialogGuard({ wsUrl: ${JSON.stringify(wsUrl)}, closeTimeoutMs: 50 });\nconsole.log('attached');\nawait guard.close();\nconsole.log('closed');`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { cwd: REPO, env: { PATH: process.env.PATH ?? '' }, stdio: 'pipe' });
+    let output = '';
+    child.stdout.on('data', (chunk) => (output += chunk));
+    child.stderr.on('data', (chunk) => (output += chunk));
+    const killTimer = setTimeout(() => child.kill('SIGKILL'), 5_000);
+    try {
+      const status = await new Promise<number | null>((resolveExit) => child.on('exit', (code) => resolveExit(code)));
+      clearTimeout(killTimer);
+      expect(status, output).toBe(0);
+      expect(output).toContain('attached');
+      expect(output).toContain('closed');
+    } finally {
+      clearTimeout(killTimer);
+      if (child.exitCode === null) child.kill('SIGKILL');
+      for (const peer of peers) {
+        (peer as unknown as { _socket?: { destroy(): void } })._socket?.destroy();
+        try {
+          peer.terminate();
+        } catch {
+          // Already closed.
+        }
+      }
+      wss.close();
+      await closeServer(server);
+    }
+  }, 30_000);
+
   it('reads an OMC config that does not mention browser without jsonc-parser', () => {
     const result = runWithoutPackages('browser-profiles.mjs', 'await m.loadBrowserProfiles("{ \\"tools\\": {} }");');
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);

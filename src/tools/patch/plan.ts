@@ -8,7 +8,7 @@ import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { dominantNewline } from '../encoding/detect.js';
 import { applyHunks } from './match.js';
 import { PatchError, type PatchOperation } from './parser.js';
-import { snapshotAbsentProjectFile, type PlannedFile } from './project-files.js';
+import { snapshotAbsentProjectFile, snapshotParentDirectory, type PlannedFile } from './project-files.js';
 
 /**
  * A path of the patch resolved to the file it names: `path` is where the file is read and written. `symlink` is set when
@@ -120,7 +120,12 @@ function readTarget(
   }
   try {
     const stats = fstatSync(fd, { bigint: true });
-    const planned: PlannedFile = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+    const planned: PlannedFile = {
+      dev: stats.dev,
+      ino: stats.ino,
+      mtimeMs: stats.mtimeMs,
+      parent: snapshotParentDirectory(path),
+    };
     return { planned, before: readFileSync(fd), mode: Number(stats.mode) & 0o7777 };
   } finally {
     closeSync(fd);

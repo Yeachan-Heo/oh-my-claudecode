@@ -290,14 +290,40 @@ function isCliEntry() {
   }
 }
 
+function exitAfterCleanup(code) {
+  process.exitCode = code;
+  let pending = 2;
+  let finished = false;
+  let fallback;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (fallback !== undefined) clearTimeout(fallback);
+    process.exit(code);
+  };
+  const markFlushed = () => {
+    pending -= 1;
+    if (pending === 0) finish();
+  };
+  fallback = setTimeout(finish, 500);
+  try {
+    process.stdout.write('', markFlushed);
+  } catch {
+    markFlushed();
+  }
+  try {
+    process.stderr.write('', markFlushed);
+  } catch {
+    markFlushed();
+  }
+}
+
 if (isCliEntry()) {
   main(process.argv.slice(2)).then(
-    (code) => {
-      process.exitCode = code;
-    },
+    (code) => exitAfterCleanup(code),
     (error) => {
       console.error(`omc-browser: ${error.message}`);
-      process.exitCode = 1;
+      exitAfterCleanup(1);
     },
   );
 }

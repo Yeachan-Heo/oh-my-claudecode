@@ -246,6 +246,32 @@ describe('status', () => {
     expect(git(bare, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(bareBefore);
   });
 
+  it('resolves and refreshes an upstream stored under a custom fetch destination', () => {
+    const repo = scenarioRepo();
+    const bare = join(root, 'custom-origin.git');
+    git(root, 'init', '-q', '--bare', '-b', 'main', bare);
+    git(repo, 'remote', 'add', 'origin', bare);
+    git(repo, 'config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/custom/*');
+    configure(repo);
+    const local = syncIntegrationBranch({ repoPath: repo, execute: true }).candidate_sha;
+    const tree = git(repo, 'rev-parse', `${local}^{tree}`);
+    const remoteOnly = git(repo, 'commit-tree', tree, '-p', String(local), '-m', 'upstream only');
+    git(repo, 'push', '-q', 'origin', `${remoteOnly}:refs/heads/integration`);
+    git(repo, 'config', 'branch.integration.remote', 'origin');
+    git(repo, 'config', 'branch.integration.merge', 'refs/heads/integration');
+
+    const status = integrationBranchStatus({ repoPath: repo, refreshRemotes: true });
+    expect(status.resolved.integration.upstream).toMatchObject({
+      ref: 'refs/remotes/custom/integration',
+      sha: remoteOnly,
+    });
+    expect(status.drift_reasons.map((reason) => reason.kind)).toContain('integration_remote_head_moved');
+    const synced = syncIntegrationBranch({ repoPath: repo, execute: true });
+    expect(synced.status).toBe('synced');
+    expect(synced.candidate_source).toBe('remote_reconciled');
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(remoteOnly);
+  });
+
   it('reports a moved integration upstream as remote_ahead', () => {
     const repo = scenarioRepo();
     const bare = join(root, 'origin.git');
