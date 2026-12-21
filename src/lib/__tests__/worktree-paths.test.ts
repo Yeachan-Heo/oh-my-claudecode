@@ -1086,6 +1086,26 @@ describe('worktree-paths', () => {
       }
     });
 
+    it('keeps a workspace marker below the git top-level as the session state anchor', () => {
+      const repo = mkdtempSync(join(homedir(), 'omc-ssp-marker-'));
+      const previousStateDir = process.env.OMC_STATE_DIR;
+      try {
+        delete process.env.OMC_STATE_DIR;
+        execSync('git init -q', { cwd: repo, stdio: 'ignore' });
+        const project = join(repo, 'projects');
+        const subdir = join(project, 'docs');
+        mkdirSync(subdir, { recursive: true });
+        writeFileSync(join(project, '.omc-workspace'), '{}');
+        clearWorktreeCache();
+        const paths = resolveSessionStatePaths('ralph', 'marker-session', subdir);
+        expect(paths.effectiveWrite).toBe(join(project, '.omc', 'state', 'sessions', 'marker-session', 'ralph-state.json'));
+      } finally {
+        if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+        else process.env.OMC_STATE_DIR = previousStateDir;
+        rmSync(repo, { recursive: true, force: true });
+      }
+    });
+
     it('resolves a validated custom filename for transient state files', () => {
       const sessionId = 'hud-cache-session';
       const fileName = 'hud-stdin-cache.json';

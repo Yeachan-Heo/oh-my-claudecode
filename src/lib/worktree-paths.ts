@@ -982,6 +982,8 @@ export function resolveSessionStateAnchor(
   directory: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
+  const workspaceRoot = findWorkspaceRoot(directory, env);
+  if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot)) return workspaceRoot;
   return env.OMC_STATE_DIR
     ? getGitTopLevel(directory) ?? directory
     : getWorktreeRoot(directory) ?? directory;

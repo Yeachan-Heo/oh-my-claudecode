@@ -118,6 +118,53 @@ describe('state-root resolver git probe', () => {
     }
   });
 
+  it('keeps a workspace marker below the git top-level when a packaged hook runs from a subdirectory', async () => {
+    const repo = freshGitRepo();
+    const project = join(repo, 'projects');
+    const subdir = join(project, 'docs');
+    mkdirSync(subdir, { recursive: true });
+    writeFileSync(join(project, '.omc-workspace'), '{}');
+    const pluginRoot = mkdtempSync(join(longTmp, 'omc-plugin-marker-'));
+    fixtures.push(pluginRoot);
+    mkdirSync(join(pluginRoot, 'dist', 'lib'), { recursive: true });
+    writeFileSync(
+      join(pluginRoot, 'dist', 'lib', 'worktree-paths.js'),
+      [
+        `export function resolveSessionStateAnchor(directory) { return directory === ${JSON.stringify(subdir)} ? ${JSON.stringify(project)} : ${JSON.stringify(repo)}; }`,
+        'export function getOmcRoot(root) { return `${root}/.omc`; }',
+        'export function resolveSessionStatePaths(stateName, sessionId, directory, options) {',
+        '  const anchor = resolveSessionStateAnchor(directory);',
+        '  const file = options?.fileName ?? `${stateName}-state.json`;',
+        '  const legacy = `${anchor}/.omc/state/${file}`;',
+        '  const sessionScoped = `${anchor}/.omc/state/sessions/${sessionId}/${file}`;',
+        '  return { effectiveRead: sessionScoped, effectiveWrite: sessionScoped, sessionScoped, legacy };',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    const savedPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+    delete process.env.OMC_STATE_DIR;
+    try {
+      const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(
+        '../../scripts/lib/state-root.mjs'
+      );
+      expect(await (resolveOmcStateRoot as (d: string) => Promise<string>)(subdir)).toBe(join(project, '.omc'));
+      const paths = await (resolveSessionStatePathsForHook as (
+        d: string,
+        stateName: string,
+        sessionId: string,
+      ) => Promise<{ readPath: string; writePath: string }>)(subdir, 'ralph', 'marker-session');
+      expect(paths.writePath).toBe(join(project, '.omc', 'state', 'sessions', 'marker-session', 'ralph-state.json'));
+    } finally {
+      if (savedPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = savedPluginRoot;
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+
   it('keeps both mirrors behaviorally identical on a git repo', async () => {
     const script = await import('../../scripts/lib/state-root.mjs');
     const mirror = await import('../../scripts/lib/state-root.mjs');
