@@ -6,13 +6,14 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { memoryFlushForTests, register } from '../../hooks/jev-compaction.mjs';
-import { memoryFlushBlock, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, MEMORY_FLUSH_HEADER } from '../../scripts/lib/omc-compaction-extras.mjs';
+import { memoryFlushForTests, promptSectionForTests, register } from '../../hooks/jev-compaction.mjs';
+import { compactMemorySection, memoryFlushBlock, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, MEMORY_FLUSH_HEADER, PROMPT_SECTION_PINS, promptSectionModeOf } from '../../scripts/lib/omc-compaction-extras.mjs';
 import { memoryFlushRestoreBlock } from '../../scripts/lib/memory-flush-restore.mjs';
 import { ACTIVE_ENV, STATE, fakeDollar, withRows } from './jev-compaction-tail-harness.mjs';
 
@@ -294,5 +295,91 @@ describe('the own threshold saves the facts before a compaction (OMC_MEMORY_FLUS
     await turn(handlers, fake);
     await memoryFlushForTests.settled();
     expect([fake.calls.fork, fake.files.has(FILE)]).toMatchObject([[{ prompt: expect.stringMatching(/At most 8 points/) }], true]);
+  });
+});
+
+describe('promptSectionModeOf', () => {
+  it('reads probe and 1 in any case and with surrounding spaces; anything else is off', () => {
+    expect([' Probe ', ' 1 ', 'PROBE', '0', 'on', 'active', '', undefined].map(promptSectionModeOf)).toEqual(['probe', 'on', 'probe', 'off', 'off', 'off', 'off', 'off']);
+  });
+});
+
+describe('the memory section of the system prompt (OMC_COMPACT_MEMORY_PROMPT)', () => {
+  // A synthetic host text of exactly 3 200 characters and a pin for it: the short text keeps every clause the pin lists.
+  const SECTION = 'memory';
+  const CLAUSES = ['routing of the roots', 'frontmatter contract', 'deduplication', 'team and credential rules'];
+  const HEAD = `Memory. Keep ${CLAUSES.join(', ')}. `;
+  const FILLER = 'An example that repeats the rule at length. ';
+  const HOST_TEXT = (HEAD + FILLER.repeat(Math.floor((3200 - HEAD.length) / FILLER.length))).padEnd(3200, 'x');
+  const SHA = createHash('sha256').update(HOST_TEXT).digest('hex');
+  const SHORT = `Memory. Keep ${CLAUSES.join(', ')}.`;
+  const PINS = [{ name: SECTION, sha256: SHA, markers: CLAUSES, text: SHORT }];
+  const ROWS = `${STATE}/prompt-sections/sess-1.jsonl`;
+  const HOME = { HOME: '/home/u' };
+  const hostAnswer = (e) => ({ text: `host: ${e.text}` });
+  const sha = (text) => createHash('sha256').update(text).digest('hex');
+  let hooks;
+
+  beforeEach(() => { hooks = hooksWith(); promptSectionForTests.pins(PINS); });
+  afterEach(() => { promptSectionForTests.pins(PROMPT_SECTION_PINS); });
+  const ask = (fake, name, text) => hooks['prompt.section'](fake.$, { name, text }, hostAnswer);
+  const rowsOf = (fake) => (fake.files.get(ROWS) ?? '').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+
+  it('the host text of the fixture is 3 200 characters, and compactMemorySection gives the short text only for the pinned name and SHA-256 that keeps every clause', () => {
+    expect(HOST_TEXT).toHaveLength(3200);
+    expect([
+      compactMemorySection(SECTION, SHA, PINS),
+      compactMemorySection(SECTION, sha('other'), PINS),
+      compactMemorySection('env_info', SHA, PINS),
+      compactMemorySection(SECTION, SHA, [{ ...PINS[0], text: 'Memory.' }]),
+      compactMemorySection(SECTION, SHA, []),
+    ]).toEqual([SHORT, null, null, null, null]);
+  });
+
+  it('with 1, a pinned section gets its short text, shorter than the host text and keeping every clause', async () => {
+    const fake = fakeDollar({ env: { ...HOME, OMC_COMPACT_MEMORY_PROMPT: '1' } });
+    const out = await ask(fake, SECTION, HOST_TEXT);
+    expect(out).toEqual({ text: SHORT });
+    expect(out.text.length).toBeLessThan(HOST_TEXT.length);
+    for (const clause of CLAUSES) expect(out.text).toContain(clause);
+  });
+
+  it('with 1 and an empty pin table, every section is left as the host sent it and nothing is written', async () => {
+    promptSectionForTests.pins(PROMPT_SECTION_PINS);
+    const fake = fakeDollar({ env: { ...HOME, OMC_COMPACT_MEMORY_PROMPT: '1' } });
+    expect(await ask(fake, SECTION, HOST_TEXT)).toEqual(hostAnswer({ text: HOST_TEXT }));
+    expect(fake.files.size).toBe(0);
+  });
+
+  it('a changed text of the pinned section is left as the host sent it, and one section_changed row is written per session', async () => {
+    const fake = fakeDollar({ env: { ...HOME, OMC_COMPACT_MEMORY_PROMPT: '1' } });
+    const changed = `X${HOST_TEXT.slice(1)}`;
+    expect(await ask(fake, SECTION, changed)).toEqual(hostAnswer({ text: changed }));
+    expect(await ask(fake, SECTION, changed)).toEqual(hostAnswer({ text: changed }));
+    expect(rowsOf(fake)).toEqual([{ event: 'section_changed', id: SECTION, bytes: 3200, sha256: sha(changed) }]);
+  });
+
+  it('another section leaves the host text and writes nothing', async () => {
+    const fake = fakeDollar({ env: { ...HOME, OMC_COMPACT_MEMORY_PROMPT: '1' } });
+    expect(await ask(fake, 'env_info', HOST_TEXT)).toEqual(hostAnswer({ text: HOST_TEXT }));
+    expect(fake.files.size).toBe(0);
+  });
+
+  it('with the switch off, the pinned section is left as the host sent it and nothing is written', async () => {
+    const fake = fakeDollar({ env: HOME });
+    expect(await ask(fake, SECTION, HOST_TEXT)).toEqual(hostAnswer({ text: HOST_TEXT }));
+    expect(fake.files.size).toBe(0);
+  });
+
+  it('probe writes one row per section with its name, size and SHA-256, never its text, and leaves every section as the host sent it', async () => {
+    const fake = fakeDollar({ env: { ...HOME, OMC_COMPACT_MEMORY_PROMPT: 'probe' } });
+    expect(await ask(fake, SECTION, HOST_TEXT)).toEqual(hostAnswer({ text: HOST_TEXT }));
+    expect(await ask(fake, 'env_info', 'Environment: linux.')).toEqual(hostAnswer({ text: 'Environment: linux.' }));
+    await ask(fake, SECTION, HOST_TEXT);
+    expect(rowsOf(fake)).toEqual([
+      { event: 'probe', id: SECTION, keys: ['name', 'text'], bytes: 3200, sha256: SHA },
+      { event: 'probe', id: 'env_info', keys: ['name', 'text'], bytes: 19, sha256: sha('Environment: linux.') },
+    ]);
+    expect(fake.files.get(ROWS)).not.toContain('Keep routing');
   });
 });
