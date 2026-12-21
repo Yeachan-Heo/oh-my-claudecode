@@ -32,6 +32,7 @@ import {
   appendSnapshotUnsafe,
   historyEnabled,
   readHistoryRows,
+  recordedSince,
   removeHistoryUnsafe,
 } from './history.js';
 
@@ -161,6 +162,12 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
     if (relations === null) claimed.delete('relations');
+    // A value this version cannot read stays a raw line, so the next write keeps it.
+    if (lifecycle === undefined) claimed.delete('lifecycle');
+    if (!(Number.isInteger(revision) && revision > 0)) claimed.delete('revision');
+    for (const key of ['superseded_by', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const) {
+      if (!fm[key]) claimed.delete(key);
+    }
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
@@ -309,7 +316,7 @@ function parseYamlArray(value: string | undefined): string[] {
  */
 export function serializePage(page: WikiPage): string {
   const fm = page.frontmatter;
-  const yaml = [
+  const known = [
     `title: "${escapeYamlString(fm.title)}"`,
     `tags: [${fm.tags.map(t => `"${escapeYamlString(t)}"`).join(', ')}]`,
     `created: ${fm.created}`,
@@ -332,8 +339,15 @@ export function serializePage(page: WikiPage): string {
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
-    ...(fm.extra ?? []),
-  ].join('\n');
+  ];
+  // A raw line of a key written above from the frontmatter is dropped, so no key is written twice.
+  const written = new Set(known.map(line => line.split(':')[0]));
+  let dropping = false;
+  const kept = (fm.extra ?? []).filter(line => {
+    if (!/^\s/.test(line)) dropping = written.has(line.split(':')[0]);
+    return !dropping;
+  });
+  const yaml = [...known, ...kept].join('\n');
 
   return `---\n${yaml}\n---\n${page.content}`;
 }
@@ -446,8 +460,10 @@ export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMet
 
 /** Keep the bytes of the version being replaced and set the revision of the new one. */
 function recordRevisionUnsafe(wikiDir: string, page: WikiPage, filePath: string, meta: WikiWriteMeta): void {
+  // A name reused after its page was archived continues the numbering of the stored versions.
+  const rows = readHistoryRows(wikiDir, page.filename);
   if (!existsSync(filePath)) {
-    page.frontmatter.revision = 1;
+    page.frontmatter.revision = (rows[rows.length - 1]?.revision ?? 0) + 1;
     return;
   }
   const now = new Date().toISOString();
@@ -456,8 +472,7 @@ function recordRevisionUnsafe(wikiDir: string, page: WikiPage, filePath: string,
   const revision = previous?.frontmatter.revision ?? 1;
   // The replaced version was recorded when the write before it replaced its predecessor,
   // or when the page was created if no version was replaced yet.
-  const rows = readHistoryRows(wikiDir, page.filename);
-  const recordedAt = rows.length > 0 ? rows[rows.length - 1].supersededAt : (previous?.frontmatter.created ?? now);
+  const recordedAt = recordedSince(rows, previous?.frontmatter.created ?? now);
   appendSnapshotUnsafe(wikiDir, page.filename, {
     revision,
     recordedAt,
@@ -497,6 +512,8 @@ export function updateIndexUnsafe(root: string): void {
 
 /** True for a page that is served by default: not superseded and not withdrawn. */
 export function isActivePage(page: WikiPage): boolean {
+  // Without the history switch a page is always served; lifecycle values only count with it on.
+  if (!historyEnabled()) return true;
   return page.frontmatter.lifecycle === undefined || page.frontmatter.lifecycle === 'active';
 }
 

@@ -9,7 +9,7 @@ import { historyEnabled } from '../../hooks/wiki/history.js';
 import { claimsEnabled } from '../../hooks/wiki/claims.js';
 import { lintWiki } from '../../hooks/wiki/lint.js';
 import { writeLintReport } from '../../hooks/wiki/lint-report.js';
-import { formatPageHistory, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
+import { formatPageHistory, isTimeText, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
 import {
   collectMemoryDocs,
   memoryIndexEnabled,
@@ -38,9 +38,10 @@ export async function memoryStatusCommand(root: string, logger: LoggerLike = con
   logger.log(`searched root: ${root}`);
   logger.log(`scope: ${process.env.OMC_MEMORY_SCOPE?.trim() || 'project'}`);
   logger.log(`vectors: ${vectors.state === 'off' ? 'off'
-    : vectors.state === 'paused' ? `paused (stored ${vectors.model}, configured ${vectors.configuredModel})`
-      : vectors.state === 'empty' ? `empty (configured ${vectors.configuredModel})`
-        : vectors.model ?? 'off'}`);
+    : vectors.state === 'unavailable' ? 'unavailable (better-sqlite3 or FTS5 is missing; run omc memory diagnose)'
+      : vectors.state === 'paused' ? `paused (stored ${vectors.model}, configured ${vectors.configuredModel})`
+        : vectors.state === 'empty' ? `empty (configured ${vectors.configuredModel})`
+          : vectors.model ?? 'off'}`);
   return 0;
 }
 
@@ -184,7 +185,7 @@ export async function memoryHistoryCommand(
     return 0;
   }
   for (const value of [options.asOf, options.knownAsOf]) {
-    if (value !== undefined && Number.isNaN(Date.parse(value))) {
+    if (value !== undefined && !isTimeText(value)) {
       logger.error(`Not a date: ${value}`);
       return 1;
     }

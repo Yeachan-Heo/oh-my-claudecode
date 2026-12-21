@@ -3,6 +3,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { z } from 'zod';
 import fsp from 'fs/promises';
 import { existsSync, readFileSync } from 'fs';
 import path from 'path';
@@ -17,8 +18,10 @@ import { runWikiGraph } from '../graph.js';
 import { deletePage, readLog } from '../storage.js';
 import { runWikiRelationAudit } from '../audit.js';
 import { runWikiMerge } from '../merge.js';
+import { runWikiLifecycle } from '../lifecycle.js';
 import { getBuiltinSkill } from '../../../features/builtin-skills/skills.js';
 import { wikiMergeTool } from '../../../tools/wiki-graph-tools.js';
+import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 
 const FRONTMATTER_BASE = {
   title: 'Alice',
@@ -1436,13 +1439,102 @@ describe('wiki_merge propose (sub-step g)', () => {
   });
 
   it('refuses apply of an approved pair without OMC_WIKI_HISTORY', () => {
+    delete process.env.OMC_WIKI_HISTORY;
     expect(() => runWikiMerge(tempDir, {
       op: 'apply',
       approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
     })).toThrow(/requires OMC_WIKI_HISTORY/);
   });
 
+  it('runs propose when op is left out, and the schema accepts a call without it', async () => {
+    expect(z.object(wikiMergeTool.schema).safeParse({ workingDirectory: tempDir }).success).toBe(true);
+
+    const previousCwd = process.cwd();
+    process.chdir(tempDir);
+    clearWorktreeCache();
+    try {
+      const result = await wikiMergeTool.handler({ workingDirectory: tempDir });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('seu.md');
+    } finally {
+      process.chdir(previousCwd);
+      clearWorktreeCache();
+    }
+  });
+
+  it('refuses an approved list with a bad pair before the first merge, and merges nothing', () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    try {
+      expect(() => runWikiMerge(tempDir, {
+        op: 'apply',
+        approved: [
+          { a: 'seu.md', b: 'southeast-university.md' },
+          { a: 'acme-a.md', b: 'missing.md' },
+        ],
+      })).toThrow(/missing\.md/);
+      expect(readPage(tempDir, 'southeast-university.md')).not.toBeNull();
+      expect(existsSync(path.join(tempDir, '.omc', 'wiki', 'archive', 'southeast-university.md'))).toBe(false);
+    } finally {
+      delete process.env.OMC_WIKI_HISTORY;
+    }
+  });
+
+  it('reports the receipt of an approved merge, and an undo with that id restores the archived page', () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    try {
+      const text = runWikiMerge(tempDir, { op: 'apply', approved: [{ a: 'seu.md', b: 'southeast-university.md' }] });
+      const receipt = /receipt (merge-[0-9a-f-]+)\)/.exec(text)?.[1];
+      expect(receipt).toBeDefined();
+
+      runWikiLifecycle(tempDir, { action: 'undo', target: receipt!, requestId: 'undo-approved-merge', reason: 'by mistake' });
+
+      expect(readPage(tempDir, 'southeast-university.md')).not.toBeNull();
+    } finally {
+      delete process.env.OMC_WIKI_HISTORY;
+    }
+  });
+
+  it('refuses a repeated apply of a merged pair and changes nothing', () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    try {
+      runWikiMerge(tempDir, { op: 'apply', approved: [{ a: 'seu.md', b: 'southeast-university.md' }] });
+      const before = JSON.stringify(readPage(tempDir, 'seu.md'));
+
+      expect(() => runWikiMerge(tempDir, { op: 'apply', approved: [{ a: 'seu.md', b: 'southeast-university.md' }] }))
+        .toThrow(/southeast-university\.md/);
+
+      expect(JSON.stringify(readPage(tempDir, 'seu.md'))).toBe(before);
+    } finally {
+      delete process.env.OMC_WIKI_HISTORY;
+    }
+  });
+
+  it('wiki_merge apply with the switch off returns an error and changes no page', async () => {
+    delete process.env.OMC_WIKI_HISTORY;
+
+    const previousCwd = process.cwd();
+    process.chdir(tempDir);
+    clearWorktreeCache();
+    try {
+      const result = await wikiMergeTool.handler({
+        op: 'apply',
+        approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
+        workingDirectory: tempDir,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('OMC_WIKI_HISTORY=1');
+      expect(readPage(tempDir, 'southeast-university.md')).not.toBeNull();
+      expect(existsSync(path.join(tempDir, '.omc', 'wiki', 'archive'))).toBe(false);
+    } finally {
+      process.chdir(previousCwd);
+      clearWorktreeCache();
+    }
+  });
+
   it('merges an approved pair when OMC_WIKI_HISTORY is set, archiving the second page into the first', () => {
+    const previousHistory = process.env.OMC_WIKI_HISTORY;
     process.env.OMC_WIKI_HISTORY = '1';
     try {
       const text = runWikiMerge(tempDir, {
@@ -1455,7 +1547,8 @@ describe('wiki_merge propose (sub-step g)', () => {
       expect(existsSync(path.join(tempDir, '.omc', 'wiki', 'archive', 'southeast-university.md'))).toBe(true);
       expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['southeast-university.md']);
     } finally {
-      delete process.env.OMC_WIKI_HISTORY;
+      if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+      else process.env.OMC_WIKI_HISTORY = previousHistory;
     }
   });
 });

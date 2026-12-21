@@ -18,7 +18,13 @@ export type SqliteEngine = (typeof SQLITE_ENGINES)[number];
 const INSTALL_ADVICE = 'Run `npm rebuild better-sqlite3` or use Node 22.16 or later.';
 /** Longest text of one value in a result; the caller cuts the table cells further. */
 const VALUE_CHARS = 200;
+/** Raw result bytes one read holds before it stops reading rows; the caller cuts the framed text far below this. */
+const RAW_RESULT_BYTES = 1024 * 1024;
 const USER_TABLE_FILTER = "type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'";
+/** The names that SQLite resolves to the hidden row identifier when no column shadows them. */
+/** The range SQLite can bind as an integer. */
+const SQLITE_INT_MIN = -(2n ** 63n);
+const SQLITE_INT_MAX = 2n ** 63n - 1n;
 
 export type SqliteOperation =
   | { op: 'list'; path: string }
@@ -141,35 +147,77 @@ function displayValue(value: unknown): string {
   return JSON.stringify(value) ?? String(value);
 }
 
+/** The size of one value before its display text is cut. */
+function rawValueBytes(value: unknown): number {
+  if (typeof value === 'string') return value.length;
+  if (value instanceof Uint8Array) return value.byteLength;
+  return 0;
+}
+
+/**
+ * Reads rows into display text, one raw row at a time, and stops at the row cap or the raw-byte budget. The first row is
+ * shown even when it alone is over the budget: the caller still sees its BLOB size or cut text.
+ */
+function collectRows(
+  statement: SqliteStatement,
+  columns: readonly string[],
+  maxRows: number,
+): { rows: string[][]; truncated: boolean } {
+  const rows: string[][] = [];
+  let bytes = 0;
+  let truncated = false;
+  for (const row of statement.iterate()) {
+    if (rows.length >= maxRows) {
+      truncated = true;
+      break;
+    }
+    const rowBytes = columns.reduce((sum, column) => sum + rawValueBytes(row[column]), 0);
+    if (rows.length > 0 && bytes + rowBytes > RAW_RESULT_BYTES) {
+      truncated = true;
+      break;
+    }
+    bytes += rowBytes;
+    rows.push(columns.map((column) => displayValue(row[column])));
+  }
+  return { rows, truncated };
+}
+
+
 function coerceIntegerKey(key: string, label: string): number | bigint {
   const trimmed = key.trim();
   if (!/^-?\d+$/.test(trimmed)) throw new Error(`${label} must be an integer; got '${key}'`);
   const asNumber = Number.parseInt(trimmed, 10);
-  return Number.isSafeInteger(asNumber) ? asNumber : BigInt(trimmed);
+  if (Number.isSafeInteger(asNumber)) return asNumber;
+  const asBigInt = BigInt(trimmed);
+  if (asBigInt < SQLITE_INT_MIN || asBigInt > SQLITE_INT_MAX) {
+    throw new Error(`${label} must fit a signed 64-bit integer; got '${key}'`);
+  }
+  return asBigInt;
 }
 
-/** The key as the primary key column type expects it, so an integer key compares as an integer. */
-function coerceLookupValue(key: string, type: string): Binding {
-  const normalized = type.trim().toUpperCase();
-  if (normalized.includes('INT')) return coerceIntegerKey(key, `Primary key '${key}'`);
-  if (normalized.includes('REAL') || normalized.includes('FLOA') || normalized.includes('DOUB')) {
-    const parsed = Number(key);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return key;
+/** SQLite integer values are signed 64-bit; a larger key can be bound only as text. */
+const INT64_MIN = -(2n ** 63n);
+const INT64_MAX = 2n ** 63n - 1n;
+
+function isInt64Key(key: string): boolean {
+  const trimmed = key.trim();
+  if (!/^-?\d+$/.test(trimmed)) return false;
+  const value = BigInt(trimmed);
+  return value >= INT64_MIN && value <= INT64_MAX;
 }
 
 /**
- * The values to try, in order, for a primary key lookup. A column with no declared type or a BLOB type has no type
- * affinity: an integer stored there does not match the text '2'. So an integer-looking key is tried as an integer first,
- * then as text.
+ * The values to try, in order, for a primary key lookup. A column with a declared type (INTEGER, REAL, NUMERIC…) applies
+ * its affinity to a bound key, so the original string is bound and SQLite converts it; a JavaScript conversion would
+ * disagree with SQLite (Number('0x10') is 16, but SQLite keeps '0x10' as text) and would reject a legal text key such as
+ * 'abc' in an INT column. Only a column with no affinity (no declared type, a BLOB type, or `ANY` in a STRICT table) needs
+ * the integer candidate, because it does not convert the text '2' to the stored integer 2.
  */
 function lookupCandidates(key: string, type: string): Binding[] {
   const normalized = type.trim().toUpperCase();
-  if ((normalized === '' || normalized.includes('BLOB')) && /^-?\d+$/.test(key.trim())) {
-    return [coerceIntegerKey(key, `Primary key '${key}'`), key];
-  }
-  return [coerceLookupValue(key, type)];
+  const noAffinity = normalized === '' || normalized === 'ANY' || normalized.includes('BLOB');
+  if (!noAffinity) return [key];
+  return isInt64Key(key) ? [coerceIntegerKey(key, `Primary key '${key}'`), key] : [key];
 }
 
 /**
@@ -217,6 +265,18 @@ function tableColumns(db: SqliteConnection, table: string): ColumnInfo[] {
     .map((row) => ({ name: String(row.name), type: String(row.type ?? ''), pk: Number(row.pk) }));
 }
 
+const HIDDEN_ROWID_NAMES = ['_rowid_', 'oid', 'rowid'] as const;
+
+/** The hidden rowid, under a name that no declared column shadows; a declared `rowid` column would hide it. */
+function hiddenRowidName(columns: readonly ColumnInfo[]): string {
+  const declared = new Set(columns.map((column) => column.name.toLowerCase()));
+  const name = HIDDEN_ROWID_NAMES.find((candidate) => !declared.has(candidate));
+  if (name === undefined) {
+    throw new Error("SQLite table declares columns named 'rowid', '_rowid_' and 'oid'; use 'where' to read one row");
+  }
+  return name;
+}
+
 function listTables(db: SqliteConnection): SqliteOperationResult {
   const names = db.prepare(`SELECT name FROM sqlite_master WHERE ${USER_TABLE_FILTER} ORDER BY name COLLATE NOCASE`).all();
   const tables = names.map((row) => {
@@ -241,15 +301,18 @@ function readTable(db: SqliteConnection, operation: Extract<SqliteOperation, { o
   const orderSql = resolveOrderClause(operation.order, columns);
   const from = quoteSqliteIdentifier(operation.table);
   const count = db.prepare(`SELECT COUNT(*) AS count FROM ${from}${whereSql}`).get();
-  const rows = prepareExact(
+  const limit = assertCount(operation.limit, 'limit');
+  const offset = assertCount(operation.offset, 'offset');
+  const statement = prepareExact(
     db,
-    `SELECT * FROM ${from}${whereSql}${orderSql} LIMIT ${assertCount(operation.limit, 'limit')} OFFSET ${assertCount(operation.offset, 'offset')}`,
-  ).all();
+    `SELECT * FROM ${from}${whereSql}${orderSql} LIMIT ${limit} OFFSET ${offset}`,
+  );
+  const { rows } = collectRows(statement, columns, limit);
   return {
     kind: 'table',
     schema: master.sql,
     columns,
-    rows: rows.map((row) => columns.map((column) => displayValue(row[column]))),
+    rows,
     totalCount: assertCount(Number(count?.count ?? 0), 'row count'),
   };
 }
@@ -267,7 +330,7 @@ function readRow(db: SqliteConnection, table: string, key: string): SqliteOperat
     clause = `${quoteSqliteIdentifier(primary[0].name)} = ?`;
     bindings = lookupCandidates(key, primary[0].type);
   } else {
-    clause = 'rowid = ?';
+    clause = `${hiddenRowidName(columns)} = ?`;
     bindings = [coerceIntegerKey(key, 'SQLite ROWID')];
   }
   const names = columns.map((column) => column.name);
@@ -301,22 +364,8 @@ function runQuery(db: SqliteConnection, sql: string, maxRows: number): SqliteOpe
   const statement = prepareExact(db, validateSqliteReadQuery(sql));
   const columns = statement.columns().map((column) => column.name);
   assertUniqueColumns(columns);
-  const rows: Row[] = [];
-  let truncated = false;
-  // Streams the rows and stops one past the cap, so a huge result is never built in full.
-  for (const row of statement.iterate()) {
-    if (rows.length >= maxRows) {
-      truncated = true;
-      break;
-    }
-    rows.push(row);
-  }
-  return {
-    kind: 'query',
-    columns,
-    rows: rows.map((row) => columns.map((column) => displayValue(row[column]))),
-    truncated,
-  };
+  const { rows, truncated } = collectRows(statement, columns, maxRows);
+  return { kind: 'query', columns, rows, truncated };
 }
 
 /** Runs one operation on a fresh read-only connection, and closes it. */

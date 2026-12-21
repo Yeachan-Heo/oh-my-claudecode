@@ -124,6 +124,23 @@ describe('omc memory subcommands', () => {
     expect(out.errors.join('\n')).toContain('omc memory diagnose');
   });
 
+  it('status and diagnose report the index as unavailable, and do not throw, when memory.db exists and FTS5 is missing', async () => {
+    page('a-page.md', []);
+    await memoryIndexCommand(root, {}, capture().logger);
+    expect(existsSync(indexPath())).toBe(true);
+    process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+    process.env.OMC_EMBED_URL = 'http://127.0.0.1:9';
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    const status = capture();
+    const diagnose = capture();
+
+    expect(await memoryStatusCommand(root, status.logger)).toBe(0);
+    expect(status.lines.join('\n')).toContain('vectors: unavailable');
+    expect(await memoryDiagnoseCommand(root, diagnose.logger)).toBe(1);
+    expect(diagnose.lines.join('\n')).toContain('better-sqlite3 or FTS5: no');
+    expect(diagnose.lines.join('\n')).toContain('vectors: unavailable (model model-one)');
+  });
+
   it('search rejects an unknown kind with exit code 2, naming the valid kinds', async () => {
     const out = capture();
 
