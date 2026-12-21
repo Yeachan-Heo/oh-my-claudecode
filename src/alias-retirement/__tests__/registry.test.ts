@@ -109,13 +109,12 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 95 -> 97 canonical when agent-quality and actions-audit (manual
     // skills) shipped as real skill directories; additions, not alias retirements.
-    // Raised 97 -> 98 canonical when guard shipped as a real skill directory;
-    // an addition, not an alias retirement.
+    // Raised 97 -> 98 canonical when guard shipped as a real skill directory, then 98 -> 99 when repo-health (manual skill) shipped; additions, not alias retirements.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(100);
+    expect(all).toHaveLength(101);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(98);
+    expect(canonical).toHaveLength(99);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
