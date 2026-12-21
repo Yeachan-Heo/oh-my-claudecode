@@ -84,7 +84,6 @@ describe('classifyTempFile', () => {
     // The session scratchpad lives under a claude-* tree of the temp root, so the segment rule is what excludes it.
     const scratchpad = makeFile('test_s.py', join(root, 'claude-1000', 'session', 'scratchpad'));
     expect(classifyTempFile(scratchpad, { tmpRoot: root })).toBeNull();
-  });
 
     // The alternative root exists, so the refusal comes from the containment check and not from a missing root.
     mkdirSync(join(root, 'elsewhere'), { recursive: true });
