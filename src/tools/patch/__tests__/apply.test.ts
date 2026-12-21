@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, join, resolve } from 'path';
@@ -246,6 +247,12 @@ describe('applyPatch', () => {
     expect(existsSync(join(undoDir, id, 'manifest.json'))).toBe(true);
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('edited during apply\n');
     expect(readFileSync(join(root, 'b.txt'), 'utf8')).toBe('beta\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a FIFO target without blocking', () => {
+    const fifo = join(root, 'pipe.txt');
+    expect(spawnSync('mkfifo', [fifo]).status).toBe(0);
+    expect(() => applyPatch(patch(['*** Delete File: pipe.txt']), options())).toThrow(/not a regular file/);
   });
 
   it('removes the undo record of a patch that was rolled back', () => {

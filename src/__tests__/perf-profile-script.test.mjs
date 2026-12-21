@@ -187,6 +187,27 @@ describe('summarizeProfile: V8 CPU profile', () => {
     ]);
   });
 
+  it('keeps V8 call frames at different columns separate when interning', () => {
+    const profile = {
+      nodes: [
+        { id: 1, callFrame: { functionName: '(root)', url: '', lineNumber: -1 }, children: [2, 4, 6] },
+        { id: 2, callFrame: { functionName: 'callerA', url: 'file:///app.js', lineNumber: 1 }, children: [3] },
+        { id: 3, callFrame: { functionName: 'run', url: 'file:///app.js', lineNumber: 9, columnNumber: 11 }, children: [] },
+        { id: 4, callFrame: { functionName: 'callerB', url: 'file:///app.js', lineNumber: 2 }, children: [5] },
+        { id: 5, callFrame: { functionName: 'run', url: 'file:///app.js', lineNumber: 9, columnNumber: 131 }, children: [] },
+        { id: 6, callFrame: { functionName: 'otherHot', url: 'file:///app.js', lineNumber: 3 }, children: [] },
+      ],
+      startTime: 0,
+      endTime: 36000,
+      samples: [6, 3, 5, 1, 1],
+      timeDeltas: [1000, 15000, 10000, 9000, 1000],
+    };
+    const [observed] = summarizeProfile(profile, { top: 3 }).profiles;
+    expect(observed.self_hotspots.map((row) => row.name)).toEqual(['otherHot', 'run', 'run']);
+    expect(observed.self_hotspots[1]).toMatchObject({ name: 'run', line: 10, column: 12, self_ms: 10 });
+    expect(observed.self_hotspots[2]).toMatchObject({ name: 'run', line: 10, column: 132, self_ms: 9 });
+  });
+
   it('charges a long gap to the sample before it, as Chrome DevTools does', () => {
     const profile = {
       nodes: [

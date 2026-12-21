@@ -148,6 +148,7 @@ function frameOf(value) {
   const frame = { name: requireText(raw.name, 'frame.name') };
   if (raw.file != null && raw.file !== '') frame.file = requireText(raw.file, 'frame.file');
   if (raw.line != null) frame.line = requireNumber(raw.line, 'frame.line');
+  if (raw.column != null) frame.column = requireNumber(raw.column, 'frame.column');
   return frame;
 }
 
@@ -311,8 +312,9 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
         name: call.functionName || '(anonymous)',
         file: call.url || undefined,
         line: typeof call.lineNumber === 'number' && call.lineNumber >= 0 ? call.lineNumber + 1 : undefined,
+        column: typeof call.columnNumber === 'number' && call.columnNumber >= 0 ? call.columnNumber + 1 : undefined,
       });
-      const key = JSON.stringify([frame.name, frame.file ?? null, frame.line ?? null]);
+      const key = JSON.stringify([frame.name, frame.file ?? null, frame.line ?? null, frame.column ?? null]);
       let id = frameIds.get(key);
       if (id === undefined) {
         id = frames.length;

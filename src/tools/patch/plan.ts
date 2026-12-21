@@ -3,11 +3,12 @@
  * fails on any hunk or operation has written nothing. The plan is the list of files whose bytes change.
  */
 
-import { readFileSync, statSync } from 'fs';
+import { closeSync, fstatSync, readFileSync } from 'fs';
+import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { dominantNewline } from '../encoding/detect.js';
 import { applyHunks } from './match.js';
 import { PatchError, type PatchOperation } from './parser.js';
-import { snapshotProjectFile, type PlannedFile } from './project-files.js';
+import type { PlannedFile } from './project-files.js';
 
 /**
  * A path of the patch resolved to the file it names: `path` is where the file is read and written. `symlink` is set when
@@ -49,10 +50,9 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
   const stateOf = (target: PatchTarget, file: string): FileState => {
     let state = files.get(target.path);
     if (state === undefined) {
-      // The identity is taken before the bytes are read, so a change between the two makes the later write refuse.
-      const planned = snapshotProjectFile(target.path);
-      const before = planned === null ? null : readFileSync(target.path);
-      const mode = planned === null ? undefined : statSync(target.path).mode & 0o7777;
+      // The descriptor is opened non-blocking and must be a regular file; its identity is taken before the bytes are
+      // read, so a change between the two makes the later write refuse and a FIFO or device never blocks the planner.
+      const { planned, before, mode } = readTarget(target.path, file);
       state = { before, current: before === null ? null : decodeText(before, file), mode, planned };
       files.set(target.path, state);
     }
@@ -103,6 +103,28 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
     changes.push({ path, before: state.before, after: state.current, mode: state.mode, planned: state.planned });
   }
   return changes;
+}
+
+function readTarget(
+  path: string,
+  file: string,
+): { planned: PlannedFile; before: Buffer | null; mode: number | undefined } {
+  let fd: number;
+  try {
+    fd = openRegularFile(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') return { planned: null, before: null, mode: undefined };
+    if (code === 'ENOTREG') throw new PatchError(`${file} is not a regular file`);
+    throw error;
+  }
+  try {
+    const stats = fstatSync(fd, { bigint: true });
+    const planned: PlannedFile = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+    return { planned, before: readFileSync(fd), mode: Number(stats.mode) & 0o7777 };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** The text of a file. A file that is not UTF-8 text is refused: a patch edits text only. */

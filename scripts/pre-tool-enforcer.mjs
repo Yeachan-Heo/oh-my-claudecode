@@ -3324,9 +3324,33 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 // so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
+// Built-in writers resolve relative paths against the hook cwd. The patch and text tools resolve them against the writer's
+// project root (the Git top-level), which can differ when Claude runs from a subdirectory.
+const writeGuardProjectRoots = new Map();
+function writeGuardCwd(toolName, data, directory) {
+  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  if (!PATCH_WRITE_TOOL.test(toolName)) return cwd;
+  if (writeGuardProjectRoots.has(cwd)) return writeGuardProjectRoots.get(cwd);
+  let root = cwd;
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd,
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: BOUNDED_GIT_TIMEOUT_MS,
+      windowsHide: true,
+    }).trim();
+    if (top !== '') root = top;
+  } catch {
+    // Not a Git checkout: resolve as the hook cwd does, as the writer falls back to its working directory.
+  }
+  writeGuardProjectRoots.set(cwd, root);
+  return root;
+}
+
 function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
   if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !isWriteTool(toolName)) return null;
-  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  const cwd = writeGuardCwd(toolName, data, directory);
   const recordsPath = writeToolTargets(data).find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
   if (recordsPath === undefined) return null;
   appendGuardLogRow(data, toolName, stateDir, 'review-records-guard', { decision: 'deny', path: recordsPath.slice(0, 300) });
@@ -3343,7 +3367,7 @@ function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
 // The absolute targets of a write tool call (writeToolTargets), resolved against the call's cwd. Empty for any other tool.
 function writeTargetPaths(toolName, data, directory) {
   if (!isWriteTool(toolName)) return [];
-  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  const cwd = writeGuardCwd(toolName, data, directory);
   return writeToolTargets(data).map((target) => resolve(cwd, target));
 }
 
@@ -3433,7 +3457,7 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
     // A patch whose text names no file cannot be checked, so it is refused rather than read as a call with no target.
     const unnamedPatch = filePaths.length === 0 && patchInputs(data).length > 0;
     if (filePaths.length === 0 && !unnamedPatch) return null;
-    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const cwd = writeGuardCwd(toolName, data, directory);
     const deniedPath = filePaths.find((candidate) => !planWritePathAllowed(candidate, cwd));
     const allowed = deniedPath === undefined && !unnamedPatch;
     const filePath = deniedPath ?? filePaths[0] ?? '';
@@ -3598,7 +3622,7 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
     }
     const filePaths = writeToolTargets(data);
     if (filePaths.length === 0) return null;
-    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const cwd = writeGuardCwd(toolName, data, directory);
     const roots = planPhaseWriteRoots(stateDir, cwd);
     const deniedPath = filePaths.find((candidate) => !omcWritePathAllowed(candidate, roots, cwd));
     if (deniedPath === undefined) return null;

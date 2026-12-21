@@ -140,6 +140,26 @@ describe('generated-file guard through the production hook entry', () => {
     }
   });
 
+  it('resolves MCP patch targets against the Git top-level when Claude runs from a subdirectory', () => {
+    const init = spawnSync('git', ['init', '-q', ws], { encoding: 'utf8' });
+    expect(init.status, init.stderr).toBe(0);
+    const sub = join(ws, 'sub');
+    mkdirSync(sub);
+    writeFileSync(join(sub, 'a.ts'), 'export const local = 1;\n');
+    const builtin = runHook({ ...WRITE('a.ts'), cwd: sub }, ON);
+    expect(builtin.denied, `built-in Write stays cwd-relative: ${builtin.reason}`).toBe(false);
+    const patch = runHook(
+      {
+        cwd: sub,
+        tool_name: 'mcp__t__apply_patch',
+        tool_input: { input: '*** Begin Patch\n*** Update File: a.ts\n@@\n-a\n+b\n*** End Patch' },
+      },
+      ON,
+    );
+    expect(patch.denied, `apply_patch resolves against the Git top-level: ${patch.detail}`).toBe(true);
+    expect(patch.reason).toContain('Cannot modify auto-generated file');
+  });
+
   it('allows a Write to a path that does not exist', () => {
     const run = runHook(WRITE('fresh.ts'), ON);
     expect(run.status, `the hook ends: ${run.detail}`).toBe(0);
