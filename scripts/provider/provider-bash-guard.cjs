@@ -105,7 +105,7 @@ function guardConfig(env = process.env) {
   };
 }
 
-const WRAPPERS = new Set(['env', 'exec', 'sudo', 'nohup', 'command', 'time', 'nice', 'stdbuf', 'setsid', 'xargs', 'timeout', 'builtin', 'ionice', 'chrt', 'taskset', 'script', 'eval', 'doas', 'su', 'unshare', 'watch', 'flock', 'strace', 'ltrace']);
+const WRAPPERS = new Set(['env', 'exec', 'sudo', 'nohup', 'command', 'time', 'nice', 'stdbuf', 'setsid', 'xargs', 'timeout', 'builtin', 'ionice', 'chrt', 'taskset', 'script', 'eval', 'doas', 'su', 'runuser', 'unshare', 'watch', 'flock', 'strace', 'ltrace']);
 const SHELL_WORDS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'coproc', 'time']);
 const OPTIONS_WITH_ARGUMENT = new Set(['-u', '-g', '-C', '-D', '-s', '-k', '-n', '-p', '-t', '-h', '-U', '-r', '-R', '-T', '-S', '-c']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
@@ -440,6 +440,7 @@ function parameterExpansionEnd(source, openBrace) {
   return source.length;
 }
 function commandSubEnd(source, open) {
+  if (source[open + 1] === '(') return arithmeticEnd(source, open); // $((...)) is an arithmetic expansion, not a command list
   let level = 0;
   let quote = null;
   let word = '';
@@ -484,6 +485,15 @@ function commandSubEnd(source, open) {
         continue;
       }
       if (d === quote) quote = null;
+      continue;
+    }
+    if (d === '(' && source[j + 1] === '(') { // ((...)) is an arithmetic command: its << and >> are shifts, not heredocs
+      flushWord();
+      const end = arithmeticEnd(source, j);
+      if (end >= source.length) return source.length;
+      j = end;
+      inWord = false;
+      cmdPos = true;
       continue;
     }
     if (d === '\n') {
@@ -546,6 +556,27 @@ function commandSubEnd(source, open) {
     if (/[;&|]/.test(d)) cmdPos = true;
     if (d === '<' || d === '>') { cmdPos = true; redirectTarget = true; }
     inWord = !/[;&|()<>]/.test(d);
+  }
+  return source.length;
+}
+// The end of a (( )) arithmetic command or $(( )) arithmetic expansion at its first '(': nested parentheses, substitutions and backticks are skipped, so
+// the << and >> shifts of the expression are no here-document redirection.
+function arithmeticEnd(source, start) {
+  let depth = 0;
+  let quote = null;
+  for (let j = start; j < source.length; j++) {
+    const d = source[j];
+    if (quote) {
+      if (quote === '"' && d === '\\') { j++; continue; }
+      if (d === quote) quote = null;
+      continue;
+    }
+    if (d === '\\') { j++; continue; }
+    if (d === "'" || d === '"') { quote = d; continue; }
+    if (d === '$' && source[j + 1] === '(') { const close = commandSubEnd(source, j + 1); if (close >= source.length) return source.length; j = close; continue; }
+    if (d === '`') { let k = j + 1; while (k < source.length) { if (source[k] === '\\') { k += 2; continue; } if (source[k] === '`') break; k++; } if (k >= source.length) return source.length; j = k; continue; }
+    if (d === '(') depth++;
+    else if (d === ')') { depth--; if (depth === 0) return j; }
   }
   return source.length;
 }
@@ -1199,23 +1230,52 @@ const WRAPPER_SPECS = {
   flock: { skip: 1, val: new Set(['-E', '--conflict-exit-code', '-w', '--timeout']) },
   script: { skip: 1, val: new Set(['-E', '--echo', '-I', '--log-in', '-O', '--log-out', '-B', '--log-io', '-T', '--log-timing']) },
 };
+// The options of a wrapper whose value is a command text (GIT_WRAPPERS in scripts/lib/shell-wrappers.mjs): script -c runs the text through a shell, and the
+// command string is judged as a command, not hidden as an option value.
+const WRAPPER_TEXT_OPTIONS = {
+  env: { short: 'S', long: ['--split-string'] },
+  flock: { short: 'c', long: ['--command'] },
+  script: { short: 'c', long: ['--command'] },
+  su: { short: 'c', long: ['--command'] },
+  runuser: { short: 'c', long: ['--command'] },
+};
+const WRAPPER_JOINED = new Set(['watch']); // the words after the options are one shell text (GIT_WRAPPERS.watch.joined)
 // The program word of a statement, after its assignments, shell words, wrappers and their options (the same skip as the scans below: a wrapper option may take its
 // operand, so `timeout 5 bash -c ...`, `flock lock bash -c ...` and `sudo -u root bash -c ...` name the shell, not the duration, the lock file or the user).
-const programWord = (words) => {
+const programWordInfo = (words) => {
+  const texts = [];
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || SHELL_WORDS.has(w)) continue;
     if (WRAPPERS.has(base(w))) {
       const wrapper = base(w);
       const spec = WRAPPER_SPECS[wrapper];
+      const textSpec = WRAPPER_TEXT_OPTIONS[wrapper];
       let positional = spec ? spec.skip : 0;
       i++;
       while (i < words.length) {
         const option = words[i];
+        const eq = option.indexOf('=');
+        const optName = eq > 0 ? option.slice(0, eq) : option;
+        if (textSpec) {
+          if (eq > 0 && textSpec.long.includes(optName)) { texts.push(option.slice(eq + 1)); i++; continue; }
+          if (textSpec.long.includes(option)) { if (i + 1 < words.length) texts.push(words[i + 1]); i += 2; continue; }
+          if (textSpec.short && option.startsWith('-') && !option.startsWith('--')) {
+            const cluster = option.slice(1);
+            const at = cluster.indexOf(textSpec.short);
+            if (at >= 0 && !(wrapper === 'script' && cluster.slice(0, at).includes('t'))) {
+              const attached = cluster.slice(at + 1);
+              if (attached) texts.push(attached);
+              else if (i + 1 < words.length) { texts.push(words[i + 1]); i++; }
+              i++;
+              continue;
+            }
+          }
+        }
         if (/^-/.test(option)) {
           i++;
           // the options of command, builtin and time are flags, whatever the same letter means to another wrapper (command -p bash -c 'script')
-          const takesValue = OPTIONS_WITH_ARGUMENT.has(option) || (spec && spec.val.has(option));
+          const takesValue = eq <= 0 && (OPTIONS_WITH_ARGUMENT.has(option) || (spec && spec.val.has(option)));
           if (takesValue && i < words.length && wrapper !== 'command' && wrapper !== 'builtin' && wrapper !== 'time') i++;
           continue;
         }
@@ -1227,12 +1287,30 @@ const programWord = (words) => {
         if (/^\d+[smhd]?$/.test(option)) { i++; continue; }
         break;
       }
+      if (WRAPPER_JOINED.has(wrapper)) {
+        if (i < words.length) texts.push(words.slice(i).join(' '));
+        return { name: '', index: -1, texts };
+      }
       i--;
       continue;
     }
-    return base(w);
+    return { name: base(w), index: i, texts };
   }
-  return '';
+  return { name: '', index: -1, texts };
+};
+const programWord = (words) => programWordInfo(words).name;
+// A shell option before the -- terminator asks for a command string (-c); after -- the words are positional parameters (`bash -s -- -c` reads stdin).
+const shellHasCommandOption = (words) => {
+  const info = programWordInfo(words);
+  if (!SHELLS.has(info.name) || info.index < 0) return false;
+  for (let i = info.index + 1; i < words.length; i++) {
+    const w = words[i];
+    if (w === '--') return false;
+    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(w)) return true;
+    if (w === '-' || w === '+') continue;
+    if (/^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(w) || /^--(?:rcfile|init-file)$/.test(w)) i++;
+  }
+  return false;
 };
 // The segments of the scan text: the operators that start a new command (a substitution, a pipe, a case arm) end one.
 const SCAN_SEGMENTS = /&&|\|\||\$\(|<<<|[;|&\n(){}`]/;
@@ -1248,20 +1326,30 @@ const shellScriptOperands = (command) => {
       const m = /^(-[A-Za-z]+)(\d*(?:<<<|<<|<>|<|>>|>).*)$/.exec(w);
       return m ? [m[1], m[2]] : [w];
     }));
-    if (!SHELLS.has(programWord(words.map(restoreQuoted)))) continue;
-    const k = words.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(restoreQuoted(w)));
+    const plain = words.map(restoreQuoted);
+    const info = programWordInfo(plain);
+    out.push(...info.texts);
+    if (!SHELLS.has(info.name) || info.index < 0) continue;
+    let k = -1;
+    for (let at = info.index + 1; at < plain.length; at++) {
+      const w = plain[at];
+      if (w === '--') break; // the words after -- are positional parameters, not shell options (`bash -s -- -c`)
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(w)) { k = at; break; }
+      if (w === '-' || w === '+') continue;
+      if (/^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(w) || /^--(?:rcfile|init-file)$/.test(w)) at++; // an option takes its own operand; the operand is no -c option
+    }
     if (k < 0) continue;
     // each -o or -O flag of the option word takes its own operand before the script (bash -co pipefail 'script')
     let index = k + 1;
-    for (const ch of restoreQuoted(words[k]).slice(1)) if (ch === 'o' || ch === 'O') index++;
-    while (index < words.length) {
-      const word = restoreQuoted(words[index]);
+    for (const ch of plain[k].slice(1)) if (ch === 'o' || ch === 'O') index++;
+    while (index < plain.length) {
+      const word = plain[index];
       if (word === '--') { index++; break; } // end of the shell options: the next word is the script also when it starts with - or +
       if (!/^[+-]/.test(word)) break; // a + option turns a shell flag off (bash -c +e 'script')
       index++;
       if (/^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(word) || /^--(?:rcfile|init-file)$/.test(word)) index++; // an option of the shell that follows -c takes its own operand (bash -c -o pipefail 'script', -eo too)
     }
-    if (index < words.length) out.push(restoreQuoted(words[index]));
+    if (index < plain.length) out.push(plain[index]);
   }
   return out;
 };
@@ -1311,7 +1399,17 @@ function shellHeredocBodies(command, depth = 0) {
       const c = text[p];
       if (c === '\\') { p++; continue; }
       if (c === '`') { const span = backtickSpan(text, p); collect(span.body); p = span.end; continue; }
-      if (c === '$') { const span = commandSubSpan(text, p); if (span) { collect(span.body); p = span.end; continue; } }
+      if (c === '$') {
+        let open = p + 1;
+        while (text[open] === '\\' && text[open + 1] === '\n') open += 2;
+        if (text[open] === '(' && text[open + 1] === '(') {
+          const end = arithmeticEnd(text, open);
+          scanExpansion(text.slice(open + 2, end < text.length ? end - 1 : text.length), 0, null);
+          p = end < text.length ? end : text.length;
+          continue;
+        }
+        const span = commandSubSpan(text, p); if (span) { collect(span.body); p = span.end; continue; }
+      }
       if (quote && c === quote) return p;
     }
     return text.length;
@@ -1344,7 +1442,7 @@ function shellHeredocBodies(command, depth = 0) {
   const commandsReadScript = (inner) => {
     for (const segment of inner.split(/[\n;&|{}()]+/)) {
       const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean)).map((w) => w.replace(/["'\\]/g, ''));
-      if (SHELLS.has(programWord(words)) && !words.some((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w))) return true;
+      if (SHELLS.has(programWord(words)) && !shellHasCommandOption(words)) return true;
     }
     return false;
   };
@@ -1366,7 +1464,7 @@ function shellHeredocBodies(command, depth = 0) {
     }
     if (/(?:^|\s)(?:fi|done|esac)$/.test(receiver)) return { words: [receiver], shell: commandsReadScript(receiver) };
     const words = withoutRedirects(trimmed.split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean)).map((w) => w.replace(/["'\\]/g, ''));
-    return { words, shell: SHELLS.has(programWord(words)) && !words.some((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w)) };
+    return { words, shell: SHELLS.has(programWord(words)) && !shellHasCommandOption(words) };
   };
   // the receiver is the command of the statement, before the operator or, when the redirect leads the statement (<<'EOF' bash), behind its delimiter word
   const receives = (before, after) => {
@@ -1415,7 +1513,23 @@ function shellHeredocBodies(command, depth = 0) {
       continue;
     }
     if (ch === '`') { const span = backtickSpan(source, i); collect(span.body); i = span.end; continue; }
-    if (ch === '$') { const span = commandSubSpan(source, i); if (span) { collect(span.body); i = span.end; continue; } }
+    if (ch === '$') {
+      let open = i + 1;
+      while (source[open] === '\\' && source[open + 1] === '\n') open += 2;
+      if (source[open] === '(' && source[open + 1] === '(') {
+        const end = arithmeticEnd(source, open);
+        scanExpansion(source.slice(open + 2, end < source.length ? end - 1 : source.length), 0, null);
+        i = end < source.length ? end : source.length;
+        continue;
+      }
+      const span = commandSubSpan(source, i); if (span) { collect(span.body); i = span.end; continue; }
+    }
+    if (ch === '(' && source[i + 1] === '(') { // an arithmetic command: its << and >> are shifts, not heredocs
+      const end = arithmeticEnd(source, i);
+      scanExpansion(source.slice(i + 2, end < source.length ? end - 1 : source.length), 0, null);
+      i = end < source.length ? end : source.length;
+      continue;
+    }
     if ((ch === '<' || ch === '>') && source[i + 1] === '(') { // a process substitution runs its command list
       const close = commandSubEnd(source, i + 1);
       collect(source.slice(i + 2, close < source.length ? close : source.length));
@@ -1708,6 +1822,13 @@ function doubleQuotedText(content, depth) {
       // the dollar and the parenthesis of a substitution may be separated by line continuations, which Bash removes ($\<newline>( runs the substitution)
       let open = k + 1;
       while (content[open] === '\\' && content[open + 1] === '\n') open += 2;
+      if (content[open] === '(' && content[open + 1] === '(') {
+        const end = arithmeticEnd(content, open);
+        const inner = content.slice(open + 2, end < content.length ? end - 1 : content.length);
+        out += doubleQuotedText(inner, depth + 1);
+        k = end < content.length ? end : content.length - 1;
+        continue;
+      }
       if (content[open] === '(') {
         const j = commandSubEnd(content, open);
         const body = content.slice(open + 1, j < content.length ? j : content.length);
@@ -1763,6 +1884,14 @@ function writeCheckText(command, depth = 0) {
       const end = q < 0 ? source.length : q;
       out += protectQuoted(source.slice(i, end));
       i = end - 1;
+      continue;
+    }
+    if (ch === '(' && source[i + 1] === '(') { // arithmetic command: << and >> are shifts
+      const end = arithmeticEnd(source, i);
+      const inner = source.slice(i + 2, end < source.length ? end - 1 : source.length);
+      out += ` ${doubleQuotedText(inner, depth)} `;
+      i = end < source.length ? end : source.length - 1;
+      inWord = false;
       continue;
     }
     if (ch === '<' && source[i + 1] === '<' && source[i + 2] === '<') {

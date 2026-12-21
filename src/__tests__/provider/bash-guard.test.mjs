@@ -1056,6 +1056,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "bash -c +e 'echo changed > .git/config'", "bash -c +o errexit 'echo changed > .git/config'", "bash -c -- 'echo changed > .git/config'",
       "{ bash; } <<'EOF'\ncp src .git/config\nEOF", "( bash ) <<'EOF'\ncp src .git/config\nEOF", "echo hi; { bash; } <<'EOF'\ncp src .git/config\nEOF", "<<'EOF' { bash; }\ncp src .git/config\nEOF",
       `bash <<<$'bash -c "echo changed > .git/config"'`, `echo \\ #; bash <<'EOF'\ncp src .git/config\nEOF`, `cat <<$'E\\xc3\\xa9F'\nEéF\ncp src .git/config`,
+      "((1 << 2))\ncp src .git/config", "echo $((1 << 2)); cp src .git/config", "for ((i = 0; i < 2; i++)); do :; done\ncp src .git/config",
+      "bash -s -- -c <<'EOF'\ncp src .git/config\nEOF", "script -q -c 'echo changed > .git/config' /dev/null",
+      "script --command='echo changed > .git/config' /dev/null", "flock lock -c 'echo changed > .git/config'", "env -S 'bash -c \"echo changed > .git/config\"'",
+      "watch -n 1 'echo changed > .git/config'", "su -c 'echo changed > .git/config' root", "runuser -u root -c 'echo changed > .git/config'",
     ])).toEqual([]);
     expect(passedOf([
       'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
@@ -1072,6 +1076,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       'echo "$(bash <<<\'echo hi\')"', 'echo "$(case x in y) for esac in a; do :; done;; x) ls;; esac)"', "flock lock bash -c 'ls'", "flock -w 5 lock bash -c 'ls'",
       "bash -c +e 'ls'", "bash -c +o errexit 'ls'", "bash -c -- 'ls'", "cat <<'EOF'\n$(bash <<<'cp src .git/config')\nEOF",
       "{ echo hi; } <<'EOF'\ncp src .git/config\nEOF", `bash <<<$'echo hi'`, `echo \\ #; bash <<'EOF'\nls\nEOF`, `cat <<$'E\\xc3\\xa9F'\nEéF\nls`,
+      '((1 << 2))', '(( a < b ))', 'echo $((2*3))', 'echo $((1 << 2))', 'echo "$((1 << 2))"', 'for ((i = 0; i < 2; i++)); do echo $i; done',
+      "bash -s -- -c <<'EOF'\necho hi\nEOF", "script -q -c 'ls' /dev/null", "flock lock -c 'ls'",
+      "watch -n 1 'ls'", "su -c 'ls' root", "runuser -u root -c 'ls'",
     ])).toEqual([]);
   });
 });
