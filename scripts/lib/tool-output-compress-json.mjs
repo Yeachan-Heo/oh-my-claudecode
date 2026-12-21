@@ -14,7 +14,7 @@
  * description; see NOTICE.
  */
 
-import { Buffer } from 'node:buffer';
+/* global TextEncoder */
 
 const TABLE_MIN_SAVED_RATIO = 0.3;
 const TABLE_MIN_KEY_SET_RATIO = 0.9;
@@ -27,7 +27,8 @@ const ERROR_KEY = /error|fail|status/i;
 const ERROR_VALUE = /error|fail|panic/i;
 const ERROR_KEY_ONLY = /^(error|err)$/i;
 
-const bytes = (text) => Buffer.byteLength(text, 'utf8');
+const encoder = new TextEncoder();
+const bytes = (text) => encoder.encode(text).length;
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 /** True when the saving is at least `minBytes` and at least `ratio` of the input. */

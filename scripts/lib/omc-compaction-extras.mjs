@@ -125,3 +125,53 @@ export function cacheWarmMiss(usage) {
 export function cacheWarmDue({ count, turnEnd }, now, max) {
   return count < max && now - turnEnd <= CACHE_WARM_WINDOW_MS;
 }
+
+/** The body of an engine request as an object, or null when the text is not JSON or has no messages array. */
+export function requestBodyOf(text) {
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return body && typeof body === 'object' && Array.isArray(body.messages) ? body : null;
+}
+
+const contentOf = (message) => (Array.isArray(message?.content) ? message.content : []);
+
+// The text of a tool result: a string as it is, the text parts of an array joined with a newline; null for any other content (images among them).
+function textOfResult(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content) || content.length === 0) return null;
+  return content.every((part) => part?.type === 'text' && typeof part.text === 'string') ? content.map((part) => part.text).join('\n') : null;
+}
+
+/**
+ * The tool results of a request body that can be cut: each with its tool use id, the name of its tool (from the tool_use blocks of
+ * the same body; '' when the body does not name it), its text and its block. A result without text (images among them) is left out.
+ */
+export function toolResultsOf(body) {
+  const names = new Map();
+  for (const message of body.messages) {
+    for (const block of contentOf(message)) {
+      if (block?.type === 'tool_use' && typeof block.id === 'string') names.set(block.id, typeof block.name === 'string' ? block.name : '');
+    }
+  }
+  const results = [];
+  for (const message of body.messages) {
+    for (const block of contentOf(message)) {
+      if (block?.type !== 'tool_result' || typeof block.tool_use_id !== 'string' || block.tool_use_id === '') continue;
+      const text = textOfResult(block.content);
+      if (text === null) continue;
+      results.push({ id: block.tool_use_id, name: names.get(block.tool_use_id) ?? '', text, block });
+    }
+  }
+  return results;
+}
+
+const safeNamePart = (value) => String(value ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
+
+/** The file of the original of a request's tool result, under the compression directory: the session, then the tool use id; characters outside A-Za-z0-9_- are replaced. */
+export function requestCompressFile(sessionId, toolUseId) {
+  return `${safeNamePart(sessionId)}/${safeNamePart(toolUseId)}.txt`;
+}

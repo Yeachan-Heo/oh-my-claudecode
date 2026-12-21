@@ -289,9 +289,10 @@ import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
-import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, cacheWarmDue, cacheWarmIntervalMs, cacheWarmMiss, cacheWriteFiveMinutes, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, stepBatchOf, stepLabelOf, stepLabelPrompt } from '../scripts/lib/omc-compaction-extras.mjs';
+import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, cacheWarmDue, cacheWarmIntervalMs, cacheWarmMiss, cacheWriteFiveMinutes, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, requestBodyOf, requestCompressFile, stepBatchOf, stepLabelOf, stepLabelPrompt, toolResultsOf } from '../scripts/lib/omc-compaction-extras.mjs';
 import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
+import { compressedMarker, cutToolOutput } from '../scripts/lib/tool-output-cut.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -916,6 +917,7 @@ function freshState() {
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
     blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
+    requestCompressed: new Map(), // per tool use id: the text that the engine's requests carry in its place (null when it is not cut), so every later request carries the same bytes
     blockAsk: new Map(), // per session and per block: the failed attempts of the question and when the block may be asked about again (the host process keeps the module for the whole session, so no file is needed)
     // /cut: the list of the conversation (its digest and groups), the selected group ids, and the plan that the next plugin compaction takes once.
     cut: undefined, cutSelection: undefined, cutPlan: undefined,
@@ -954,6 +956,8 @@ export async function readConfig($) {
     OMC_CACHE_WARM: await $.env.get('OMC_CACHE_WARM'),
     OMC_CACHE_WARM_TTL_S: await $.env.get('OMC_CACHE_WARM_TTL_S'),
     OMC_CACHE_WARM_MAX: await $.env.get('OMC_CACHE_WARM_MAX'),
+    OMC_REQUEST_COMPRESS: await $.env.get('OMC_REQUEST_COMPRESS'),
+    OMC_HEADROOM: await $.env.get('OMC_HEADROOM'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -1106,6 +1110,9 @@ export async function readConfig($) {
     cacheWarm: env.OMC_CACHE_WARM === '1',
     cacheWarmTtl: positiveInt(env.OMC_CACHE_WARM_TTL_S, CACHE_WARM_TTL_S),
     cacheWarmMax: positiveInt(env.OMC_CACHE_WARM_MAX, CACHE_WARM_MAX),
+    // OMC_REQUEST_COMPRESS=1 (off otherwise, and off while the point is off or OMC_HEADROOM=1, which compresses the requests itself): the tool results of the engine's requests are cut (requestCompress), the originals go to compressDir.
+    requestCompress: mode !== 'off' && Boolean(homeForState) && ['1'].includes(String(env.OMC_REQUEST_COMPRESS ?? '').trim()) && String(env.OMC_HEADROOM ?? '').trim() !== '1',
+    compressDir: homeForState ? `${slash(homeForState)}/.omc/state/compress` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -9361,6 +9368,66 @@ async function ownThreshold($, e, next) {
   return result;
 }
 
+// Tool results of the engine's requests (OMC_REQUEST_COMPRESS=1): a result that the cut (tool-output-cut.mjs) shortens is replaced in the body by
+// its cut, and its original goes to compressDir/<session>/<tool use id>.txt. A block gets its replacement once per session (session.requestCompressed),
+// so every later request carries the same bytes for it and the prefix of the body holds. Fail-open: a body that is not JSON, a store that fails
+// and any error send the request as it was. Only requests of the engine to the messages endpoint are read.
+const REQUEST_MESSAGES_PATH = '/v1/messages';
+
+async function requestCompress($, e, next) {
+  let body = null;
+  try {
+    if (next?.origin?.plugin === 'engine' && String(e?.url ?? '').includes(REQUEST_MESSAGES_PATH) && typeof e?.init?.body === 'string') body = await compressedRequestBody($, e.init.body);
+  } catch {
+    body = null;
+  }
+  return body === null ? next(e) : next({ ...e, init: { ...e.init, body } });
+}
+
+// The body with its tool results replaced, or null when none is replaced (the request then goes on as it was).
+async function compressedRequestBody($, text) {
+  if (!session.cachedConfig || Date.now() - session.cachedAt > CONFIG_TTL_MS) { session.cachedConfig = await readConfig($); session.cachedAt = Date.now(); }
+  const cfg = session.cachedConfig;
+  if (!cfg.requestCompress) return null;
+  const body = requestBodyOf(text);
+  if (!body) return null;
+  let sessionId;
+  try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+  if (typeof sessionId !== 'string' || sessionId === '') return null;
+  let changed = false;
+  for (const result of toolResultsOf(body)) {
+    if (!result.name) continue; // the tool of the result is not named in the body: it is left as it is
+    const replaced = await requestReplacement($, cfg, sessionId, result);
+    if (replaced === null) continue;
+    result.block.content = replaced;
+    changed = true;
+  }
+  return changed ? JSON.stringify(body) : null;
+}
+
+async function requestReplacement($, cfg, sessionId, result) {
+  if (!session.requestCompressed.has(result.id)) {
+    let replaced = null;
+    try { replaced = await compressRequestResult($, cfg, sessionId, result); } catch { replaced = null; }
+    session.requestCompressed.set(result.id, replaced);
+  }
+  return session.requestCompressed.get(result.id);
+}
+
+// The text that replaces one tool result: its cut with the marker, or null when it is not cut or its original cannot be stored.
+async function compressRequestResult($, cfg, sessionId, result) {
+  const masked = maskSecrets(result.text);
+  const path = `${cfg.compressDir}/${requestCompressFile(sessionId, result.id)}`;
+  let stored = false;
+  const cut = cutToolOutput({ toolName: result.name, text: masked, storeText: () => { stored = true; return path; } });
+  if (!cut) return null;
+  // A JSON document that is only minified needs no original: a cut that drops items names one in its own marker.
+  if (cut.kind === 'json' && !stored) return cut.text;
+  await $.fs.write(path, masked);
+  if (cut.kind === 'json') return cut.text;
+  return `${cut.text}\n${compressedMarker({ originalBytes: utf8Bytes(masked), compressedBytes: utf8Bytes(cut.text), kind: cut.kind, path })}`;
+}
+
 /** Registers the handlers; the session state starts fresh. */
 export function register(on) {
   session = freshState();
@@ -9374,4 +9441,6 @@ export function register(on) {
   try { on('ui.render', { component: 'Placed' }, stepLabelRow); } catch { /* no ui.render */ }
   // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
   try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
+  // The requests of the engine reach the request compression; without the switch it passes them on, and a host without http.fetch only loses it.
+  try { on('http.fetch', requestCompress); } catch { /* no http.fetch */ }
 }

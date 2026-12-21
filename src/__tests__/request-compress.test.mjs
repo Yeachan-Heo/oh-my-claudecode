@@ -1,0 +1,143 @@
+/**
+ * Request compression (OMC_REQUEST_COMPRESS): the tool results of the engine's requests to the messages endpoint are cut in the
+ * body, the original is stored, and a block carries the same bytes in every later request, so the prefix of the body holds.
+ * A fake `$` keeps the files in memory; no network.
+ */
+import { describe, expect, it } from 'vitest';
+
+import { register } from '../../hooks/jev-compaction.mjs';
+import { requestBodyOf, requestCompressFile, toolResultsOf } from '../../scripts/lib/omc-compaction-extras.mjs';
+import { ACTIVE_ENV, fakeDollar } from './jev-compaction-tail-harness.mjs';
+
+const ON = { ...ACTIVE_ENV, OMC_REQUEST_COMPRESS: '1' };
+const ENGINE = { plugin: 'engine', tier: 'core' };
+const MESSAGES = 'https://api.anthropic.com/v1/messages';
+const STORE = '/home/u/.omc/state/compress/sess-1';
+// About 70 KB of distinct lines: the cut keeps the head and the tail of it.
+const LOG = Array.from({ length: 2000 }, (_, i) => `step ${i} ${'.'.repeat(20)} done`).join('\n');
+const TASK = { role: 'user', content: 'task' };
+const toolUse = (id, name) => ({ role: 'assistant', content: [{ type: 'tool_use', id, name, input: {} }] });
+const toolResult = (id, text) => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text }] });
+
+function hooksWith() {
+  const handlers = {};
+  register((event, hook) => { handlers[event] = hook; });
+  return handlers;
+}
+
+/** One request of the host: the body of `messages` goes through the http.fetch hook; `sent` is what `next` was given. */
+async function request(handlers, fake, messages, { origin = ENGINE, body = undefined } = {}) {
+  const sent = [];
+  const next = async (e) => { sent.push(e); return 'RESPONSE'; };
+  next.origin = origin;
+  const e = { url: MESSAGES, init: { method: 'POST', body: body ?? JSON.stringify({ model: 'm', messages }) } };
+  const answer = await handlers['http.fetch'](fake.$, e, next);
+  return { e, sent: sent[0], answer };
+}
+
+describe('request compression', () => {
+  it('replaces a cut tool result in the body, stores its original and names the file in the marker', async () => {
+    const fake = fakeDollar({ env: ON });
+    const { sent, answer } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    expect(answer).toBe('RESPONSE');
+    const text = JSON.parse(sent.init.body).messages[2].content[0].content;
+    expect(text).toContain('[omc-compressed: ');
+    expect(text).toContain(`original: ${STORE}/t1.txt`);
+    expect(fake.files.get(`${STORE}/t1.txt`)).toBe(LOG);
+  });
+
+  it('gives a block the same bytes in every later request, so the body up to the end of that block is the same', async () => {
+    const fake = fakeDollar({ env: ON });
+    const handlers = hooksWith();
+    const first = await request(handlers, fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    const second = await request(handlers, fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG), toolUse('t2', 'Bash'), toolResult('t2', 'short new result')]);
+    const body1 = first.sent.init.body;
+    const body2 = second.sent.init.body;
+    expect(body1).toContain('[omc-compressed: ');
+    // The first body without its closing `]}` is a prefix of the second: the messages 1 to 3 are the same bytes.
+    expect(body2.startsWith(body1.slice(0, -2))).toBe(true);
+  });
+
+  it('never cuts a Read result', async () => {
+    const fake = fakeDollar({ env: ON });
+    const { e, sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Read'), toolResult('t1', LOG)]);
+    expect(sent).toBe(e);
+    expect(fake.files.size).toBe(0);
+  });
+
+  it('leaves a result alone when its tool is not known from the body', async () => {
+    const fake = fakeDollar({ env: ON });
+    const { e, sent } = await request(hooksWith(), fake, [TASK, toolResult('t9', LOG)]);
+    expect(sent).toBe(e);
+    expect(fake.files.size).toBe(0);
+  });
+
+  it('passes a body that is not JSON on unchanged', async () => {
+    const fake = fakeDollar({ env: ON });
+    const { e, sent } = await request(hooksWith(), fake, [], { body: 'not json' });
+    expect(sent).toBe(e);
+    expect(fake.files.size).toBe(0);
+  });
+
+  it('passes a call that does not come from the engine on unchanged', async () => {
+    const fake = fakeDollar({ env: ON });
+    const { e, sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)], { origin: { plugin: 'other', tier: 'core' } });
+    expect(sent).toBe(e);
+  });
+
+  it('is off without OMC_REQUEST_COMPRESS=1', async () => {
+    const fake = fakeDollar({ env: ACTIVE_ENV });
+    const { e, sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    expect(sent).toBe(e);
+  });
+
+  it('is off while the compaction point is off', async () => {
+    const fake = fakeDollar({ env: { OMC_REQUEST_COMPRESS: '1', HOME: '/home/u' } });
+    const { e, sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    expect(sent).toBe(e);
+  });
+
+  it('is off with OMC_HEADROOM=1, which compresses the requests by itself', async () => {
+    const fake = fakeDollar({ env: { ...ON, OMC_HEADROOM: '1' } });
+    const { e, sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    expect(sent).toBe(e);
+    expect(fake.files.size).toBe(0);
+  });
+
+  it('leaves the block as it was when its original cannot be stored', async () => {
+    const fake = fakeDollar({ env: ON, failWrite: () => true });
+    const { e, sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
+    expect(sent.init.body).toBe(e.init.body);
+  });
+});
+
+describe('the helpers of the request compression', () => {
+  it('reads a body only when it is JSON with a messages array', () => {
+    expect(requestBodyOf('{"messages":[]}')).toEqual({ messages: [] });
+    expect([requestBodyOf('not json'), requestBodyOf('{"model":"m"}'), requestBodyOf('[]'), requestBodyOf('null')]).toEqual([null, null, null, null]);
+  });
+
+  it('lists the tool results that carry text, with the name of their tool from the body', () => {
+    const body = {
+      messages: [
+        toolUse('a', 'Bash'),
+        { role: 'user', content: [
+          { type: 'tool_result', tool_use_id: 'a', content: 'plain' },
+          { type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }] },
+          { type: 'tool_result', tool_use_id: 'a', content: [{ type: 'image', source: {} }] },
+          { type: 'tool_result', tool_use_id: 'z', content: 'no tool named' },
+        ] },
+      ],
+    };
+    expect(toolResultsOf(body).map((r) => [r.id, r.name, r.text])).toEqual([
+      ['a', 'Bash', 'plain'],
+      ['a', 'Bash', 'one\ntwo'],
+      ['z', '', 'no tool named'],
+    ]);
+  });
+
+  it('names the original of a tool result by the session and the tool use id, with unsafe characters replaced', () => {
+    expect(requestCompressFile('sess-1', 'toolu_01A')).toBe('sess-1/toolu_01A.txt');
+    expect(requestCompressFile('a/b c', 'x.y')).toBe('a_b_c/x_y.txt');
+  });
+});
