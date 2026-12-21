@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (105 Total)](#skills-105-total)
+- [Skills (106 Total)](#skills-106-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1032,7 +1032,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (105 Total)
+## Skills (106 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1122,6 +1122,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `release-watch`           | Manual 24-hour watch of a published release: CI, npm, new issues, probes; reports each surface with evidence | `/oh-my-claudecode:release-watch`           |
 | `refit`                   | Cross-session retrospective; instrument evidence to user-approved environment fixes | `/oh-my-claudecode:refit` |
 | `remember`                | Save and retrieve durable session memory                                        | `/oh-my-claudecode:remember`                |
+| `repo-health`             | Manual report-only review of a repository metrics series: trend, competing hypotheses with gh evidence, maintainer workload, blocking actor | `/oh-my-claudecode:repo-health`             |
 | `research`                | Investigate an open question and return grounded findings                       | `/oh-my-claudecode:research`               |
 | `screenpipe`              | Search screen (OCR) and audio history recorded by a local Screenpipe service    | `/oh-my-claudecode:screenpipe`              |
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
@@ -1506,6 +1507,14 @@ stopomc
 | `agent_result` | ✅ Implemented (off by default) | Saved final report of a subagent by its `id`: 4000 characters from `offset` (the footer gives the next offset), `query` for one field of the JSON in it, or without `id` a list of the saved results. The results are saved by the `SubagentStop` hook only with `OMC_AGENT_RESULT=1`. |
 
 > **Note**: `task_list` is registered only when `OMC_TASK_LIST=1` is set when the MCP server starts, in the standalone server, in the in-process server (`omcToolsServer`, `getOmcToolNames()` and so `createOmcSession()`) and in the exported `allCustomTools` aggregate (the tool surface `omc capabilities` reports; the aggregate reads the variable when its module loads, and a capabilities lockfile made with the variable set differs from one made without it); without it the tool does not exist and the servers and the aggregate expose the same tools as before. With the variable set, `OMC_DISABLE_TOOLS=task-list` hides the tool again in the two MCP servers; the aggregate, like the LSP, AST and Python tools in it, is not filtered by `OMC_DISABLE_TOOLS`. The list itself is saved per agent by the `PostToolUse` hook `scripts/post-tool-verifier.mjs`, which is registered for every tool and saves a list call only while `OMC_TASK_LIST=1` is set (also turned off by `OMC_SKIP_HOOKS=task-list` or `DISABLE_OMC=1`). Details, storage layout and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs).
+
+### Research Ledger Tool (opt-in)
+
+| Tool              | Status                           | Description |
+| ----------------- | -------------------------------- | ----------- |
+| `research_ledger` | ✅ Implemented (off by default) | Claim and evidence ledger of a research run: `claim`, `evidence`, `evaluate` and `status` give each claim a verdict (`accepted`, `rejected` or `uncertain`). |
+
+> **Note**: `research_ledger` is registered only when the opt-in `research` group is enabled with `OMC_ENABLE_TOOLS=research` when the MCP server starts. See [MCP Tools](./TOOLS.md#research-ledger) for the operations, verdict rules, limits and ledger path; `OMC_DISABLE_TOOLS=research` hides the tool again.
 
 ### Mermaid Tool (opt-in)
 

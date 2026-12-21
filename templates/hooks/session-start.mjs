@@ -826,7 +826,7 @@ function isAccountPoolGateway(baseUrl) {
   if (!(port >= 1 && port <= 65535)) return false;
   try {
     const url = new URL(String(baseUrl).trim());
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }

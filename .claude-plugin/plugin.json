@@ -94,6 +94,7 @@
     "./skills/release/",
     "./skills/release-watch/",
     "./skills/remember/",
+    "./skills/repo-health/",
     "./skills/research/",
     "./skills/review/",
     "./skills/sdd/",

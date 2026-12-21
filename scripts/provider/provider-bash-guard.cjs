@@ -348,11 +348,18 @@ const groupPathDenial = (plain) => {
 // a masked character may be a bracket with a dot, so it may start the name. A brace group that spells the dot of a name is not read here (residue in docs).
 const CREDENTIAL_FILE_NAMES = ['.credentials.json', '.claude.json'];
 const CREDENTIAL_GLOB_MESSAGE = 'a glob builds the name of a credential file (.credentials.json, .claude.json) in a member of a path (~/.claude/.cr*.json, ~/.c*.json), and the glob can read the login of the host, so the guard refuses it; instead name the file literally, or ask the lead for the value you need';
+// A listing (ls, stat) names the files a glob matches and prints no contents, so a glob that spells a credential name is ordinary work in such a statement.
+// Not when the text pipes or substitutes into another command (ls .c* | xargs cat reads the names), which is then judged as a whole.
+const LISTING_PROGRAMS = new Set(['ls', 'stat']);
 const credentialGlobDenial = (plain) => {
-  for (const word of maskGlobs(plain).split(/[\s;&|()<>{}`=]+/)) {
-    if (!/[\uE000\uE001]/.test(word)) continue;
-    for (const member of word.split(/[/\\]/)) {
-      if (CREDENTIAL_FILE_NAMES.some((name) => (!name.startsWith('.') || member.startsWith('.') || member.startsWith('\uE001')) && builtGlobMatch(member, name))) return CREDENTIAL_GLOB_MESSAGE;
+  const listing = !/[|`]|\$\(|\bxargs\b/.test(plain);
+  for (const statement of plain.split(/&&|\|\||[;&\n()]/)) {
+    if (listing && LISTING_PROGRAMS.has(base(statement.trim().split(/\s+/)[0] ?? ''))) continue;
+    for (const word of maskGlobs(statement).split(/[\s;&|()<>{}`=]+/)) {
+      if (!/[\uE000\uE001]/.test(word)) continue;
+      for (const member of word.split(/[/\\]/)) {
+        if (CREDENTIAL_FILE_NAMES.some((name) => (!name.startsWith('.') || member.startsWith('.') || member.startsWith('\uE001')) && builtGlobMatch(member, name))) return CREDENTIAL_GLOB_MESSAGE;
+      }
     }
   }
   return null;
@@ -566,6 +573,14 @@ const WRAPPER_VALUE_OPTIONS = new Map([
   ['nice', new Set(['-n', '--adjustment'])],
   ['xargs', new Set(['-I', '-L', '-n', '-P', '-s', '-d', '-E', '-a', '--max-args', '--max-procs', '--max-lines', '--max-chars', '--delimiter', '--arg-file'])],
   ['doas', new Set(['-u', '-C'])],
+  ['exec', new Set(['-a'])],
+  ['ionice', new Set(['-c', '-n', '-p', '-P', '-u'])],
+  ['su', new Set(['-c', '-s', '-g', '-G'])],
+  ['script', new Set(['-c', '--command'])],
+  ['flock', new Set(['-w', '--timeout', '-E', '--conflict-exit-code'])],
+  ['watch', new Set(['-n', '--interval'])],
+  ['strace', new Set(['-o', '-e', '-p', '-s', '-u', '-E'])],
+  ['ltrace', new Set(['-o', '-e', '-p', '-s', '-u', '-E'])],
 ]);
 // The wrappers of the account rule: the list above and the busybox and toybox applets, whose first word is the applet (busybox printenv, busybox env).
 const CREDENTIAL_WRAPPERS = new Set([...WRAPPERS, 'busybox', 'toybox']);
@@ -597,17 +612,42 @@ const commandWordAt = (words) => {
   return -1;
 };
 const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+// Words of a statement without its redirections: a word that starts with a redirection (2>f, >>f, &>f, 2>&1) is dropped, and a bare operator (>, 2>>,
+// >&, <<, <<<) takes the next word with it as its target. A redirection does not change the command that runs, so `env > f` prints the environment like `env`.
+const REDIRECTION_WORD = /^(?:\d*|&)[<>]/;
+const REDIRECTION_ALONE = /^(?:\d*|&)[<>]+&?$/;
+const withoutRedirections = (words) => {
+  const out = [];
+  for (let i = 0; i < words.length; i += 1) {
+    if (REDIRECTION_ALONE.test(words[i])) { i += 1; continue; }
+    if (!REDIRECTION_WORD.test(words[i])) out.push(words[i]);
+  }
+  return out;
+};
 // A statement prints the environment when its command word is a printer; find prints when the command of its -exec prints.
-const statementPrints = (words) => {
+const statementPrints = (statement) => {
+  const words = withoutRedirections(statement);
   const at = commandWordAt(words);
   if (at < 0) return false;
   const name = base(words[at]).toLowerCase();
   if (name === 'find') return words.some((w, k) => FIND_EXEC.has(w) && statementPrints(words.slice(k + 1)));
   return CREDENTIAL_ENV_PRINTERS.has(name) && printsEnvironment(name, words.slice(at + 1));
 };
-// A here-document with a quoted delimiter holds no expansion: its body is data, and it is removed before the text is read as commands or as expansions.
+// A here-document with a quoted delimiter holds no expansion: its body is removed before the text is read as commands or as expansions. A body that a shell
+// reads (bash <<'EOF', cat <<'EOF' | sh) is read again as a shell body (shellHeredocBodies), so its commands are judged.
 const QUOTED_HEREDOC = /<<-?\s*(['"])(\w+)\1[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g;
 const withoutQuotedHeredocs = (quoted) => quoted.replace(QUOTED_HEREDOC, '');
+const SHELL_LINE = /(?:^|[\s;&|(/])(?:bash|sh|zsh|dash|ksh|eval|source)(?=[\s;&|)]|$)/;
+const shellHeredocBodies = (quoted) => {
+  const bodies = [];
+  for (const m of quoted.matchAll(QUOTED_HEREDOC)) {
+    const lineStart = quoted.lastIndexOf('\n', m.index) + 1;
+    const lineEnd = quoted.indexOf('\n', m.index);
+    if (!SHELL_LINE.test(quoted.slice(lineStart, lineEnd < 0 ? quoted.length : lineEnd))) continue;
+    bodies.push(m[0].slice(m[0].indexOf('\n') + 1, m[0].length - m[2].length - 1));
+  }
+  return bodies;
+};
 // The text the shell takes literally: a single-quoted string holds no expansion either.
 const literalText = (quoted) => withoutQuotedHeredocs(quoted).replace(/'[^']*'/g, "''");
 // The text outside every quoted string: a message, an argument in quotes, a here-document body.
@@ -671,12 +711,21 @@ const credentialEnvHit = (plain, quoted, depth = 0) => {
   // An unterminated quote: the rest of the text is judged unquoted as well, so a quote cannot hide a command (fail-closed).
   const statements = first.open ? [...first.statements, ...commandStatements(withoutQuotedHeredocs(quoted).replace(/["']/g, '')).statements] : first.statements;
   if (statements.some(statementPrints)) return CREDENTIAL_ENV_MESSAGE;
-  for (const body of shellBodies(quoted)) {
+  for (const body of [...shellBodies(quoted), ...shellHeredocBodies(quoted)]) {
     const inner = credentialEnvHit(body.replace(/["'\\]/g, ''), body, depth + 1);
     if (inner !== null) return inner;
   }
   return null;
 };
+// The text that reads the environment of the process of an interpreter (process.env, os.environ, ENVIRON, getenv), and the programs that run such text.
+const ENV_READER = /process\.env|Deno\.env|Bun\.env|os\.environ|\bENVIRON\b|\bgetenv\s*\(|\bENV\[|System\.getenv|\$ENV\{|\$_ENV\b/i;
+// An interpreter that reads the environment is judged per statement, read with its quotes: a quoted string is one word (a commit message or a printed
+// string does not split it), a quoted here-document is data, and only a statement whose program word is an interpreter and that names the environment counts.
+const interpreterReadsEnv = (quoted) => commandStatements(withoutQuotedHeredocs(quoted)).statements.some((words) => {
+  const statement = words.join(' ');
+  return ENV_READER.test(statement) && programWords(statement).some((w) => INTERPRETER_PROGRAM.test(base(w)));
+});
+const INTERPRETER_PROGRAM = /^(?:node|nodejs|bun|deno|perl|ruby|php|lua|awk|gawk|mawk|pwsh|powershell|python[\d.]*)$/i;
 // The account backstop: a check of the words of the whole command, run after the precise reader; a denylist of words, best effort, not a boundary. It refuses a command when a word of it names an environment
 // printer or eval (in quotes, a substitution, a here-document, an env -S string, a command string of watch, flock -c or sh -c: the whole text is read), when a word holds the
 // token name ANTHROPIC_, when ps shows the environment (an option word that holds e, also after a backtick), when a glob, a brace or an expansion can spell a printer, a
@@ -706,7 +755,9 @@ function credentialReason(raw, config) {
   // A word that ends in environ reads a process environment through a relative path (cd /proc && cat self/environ), which procProcessDenial does not read.
   if (plain.split(/[\s;&|()<>`=]+/).some((w) => /(?:^|\/)environ$/.test(w))) return CREDENTIAL_MESSAGE;
   if (psEnvironmentHit(plain)) return CREDENTIAL_ENV_MESSAGE; // ps with an option that shows the environment (ps eww, ps e), as in the worker scope
-  return procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined)) || accountBackstop(joined);
+  if (interpreterReadsEnv(decodeAnsiC(joined))) return CREDENTIAL_ENV_MESSAGE; // an interpreter that reads the environment (node -e, python3 -c) is env by another name
+  // A glob or a brace in the program position spells a built name (programDenial); the account backstop reads the words of the whole command after the precise reader.
+  return programDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined)) || accountBackstop(joined);
 }
 
 // Returns the reason of a denial (text) or null.
