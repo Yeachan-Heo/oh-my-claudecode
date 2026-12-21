@@ -141,8 +141,11 @@ describe('one new wish per turn', () => {
     expect(listWishes(omcRoot).map((entry) => entry.wish_key)).toEqual(['ux:a']);
   });
 
-  it('does not limit the turn when no user turn has been counted', () => {
+  it('limits the turn from the first wish when no user turn has been counted, and lifts it at the next turn', () => {
     expect(captureWish(omcRoot, wish({ wish_key: 'ux:a' }), NOW).status).toBe('accepted');
+    expect(captureWish(omcRoot, wish({ wish_key: 'ux:b' }), NOW).status).toBe('wish_limit_turn');
+    newTurn();
+
     expect(captureWish(omcRoot, wish({ wish_key: 'ux:b' }), NOW).status).toBe('accepted');
   });
 

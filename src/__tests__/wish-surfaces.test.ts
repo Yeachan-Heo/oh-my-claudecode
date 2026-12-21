@@ -132,12 +132,15 @@ describe('turn counter with the hook and the tool', () => {
     expect(captureWish(omcRoot, { wish_key: 'ux:b', kind: 'question', text: 'Drop?', evidence: 'x:2' }, new Date(NOW)).status).toBe('accepted');
   }, 30_000);
 
-  it('leaves the counter at turn 0 when the hook is skipped, and does not lock the tool', () => {
+  it('leaves the counter at turn 0 when the hook is skipped, and limits the turn until a counted turn', () => {
     const omcRoot = join(repo, '.omc');
     runKeywordDetector({ OMC_WISHLIST: '1', OMC_SKIP_HOOKS: 'keyword-detector' });
 
     expect(readWishTurn(omcRoot).turn).toBe(0);
     expect(captureWish(omcRoot, { wish_key: 'ux:a', kind: 'question', text: 'Keep?', evidence: 'x:1' }, new Date(NOW)).status).toBe('accepted');
+    expect(captureWish(omcRoot, { wish_key: 'ux:b', kind: 'question', text: 'Drop?', evidence: 'x:2' }, new Date(NOW)).status).toBe('wish_limit_turn');
+
+    runKeywordDetector({ OMC_WISHLIST: '1' });
     expect(captureWish(omcRoot, { wish_key: 'ux:b', kind: 'question', text: 'Drop?', evidence: 'x:2' }, new Date(NOW)).status).toBe('accepted');
   }, 30_000);
 });
