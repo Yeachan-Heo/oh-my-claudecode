@@ -235,16 +235,34 @@ export function parseTomlTableHeader(line) {
   return parseTomlDottedKey(trimmed.slice(1, closingBracket));
 }
 
+// The delimiter of a multiline string that the line leaves open (`key = """` or `key = '''`), or undefined.
+function openMultilineDelimiter(line) {
+  const match = /=\s*("""|''')/.exec(line);
+  if (!match) {
+    return undefined;
+  }
+  return line.slice(match.index + match[0].length).includes(match[1]) ? undefined : match[1];
+}
+
 /**
  * Server names of the `[mcp_servers.<name>]` tables, plus a note for each table that names no server this module can
- * switch off (a name outside the simple form) and each `mcp_servers` header it cannot parse. The notes never carry
- * the text of a header: a bad header is named by its line number.
+ * switch off (a name outside the simple form), each `mcp_servers` header it cannot parse, and each other form of
+ * `mcp_servers` (a bare table, an inline table, a dotted key, a profile table) that the restriction does not switch
+ * off. The notes never carry the text of a header: they name the line number. The body of a multiline string is data,
+ * not a table or a key, so a header-like line inside it is skipped.
  */
 export function scanCodexMcpServers(content) {
   const names = new Set();
   const skipped = [];
+  let multilineDelimiter;
 
   content.split(/\r?\n/).forEach((rawLine, index) => {
+    if (multilineDelimiter !== undefined) {
+      if (rawLine.includes(multilineDelimiter)) {
+        multilineDelimiter = undefined;
+      }
+      return;
+    }
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) {
       return;
@@ -254,7 +272,10 @@ export function scanCodexMcpServers(content) {
     if (tableKeys === undefined) {
       if (/^\[\s*mcp_servers\s*[.\]]/.test(line)) {
         skipped.push(`line ${index + 1} is an mcp_servers header that cannot be parsed`);
+      } else if (/^mcp_servers\s*[.=]/.test(line)) {
+        skipped.push(`line ${index + 1} sets mcp_servers in a form that is not switched off`);
       }
+      multilineDelimiter = openMultilineDelimiter(line);
       return;
     }
     if (tableKeys[0] === 'mcp_servers' && tableKeys.length >= 2) {
@@ -264,6 +285,8 @@ export function scanCodexMcpServers(content) {
       } else {
         skipped.push(`server "${name}" is not switched off (name outside letters, digits, _ and -)`);
       }
+    } else if (tableKeys.includes('mcp_servers')) {
+      skipped.push(`line ${index + 1} sets mcp_servers in a form that is not switched off`);
     }
   });
 

@@ -49,7 +49,7 @@ export function readRoleLines(env: NodeJS.ProcessEnv = process.env, cwd: string 
     const { names, skipped } = codexMcpServers({ env, cwd });
     return [`read roles: mcp off (${names.length} codex servers)`, ...skipped.map((note) => `read roles: ${note}`)];
   } catch (err) {
-    return [`read roles: codex config unreadable (${err instanceof Error ? err.message : String(err)})`];
+    return [`read roles: ${err instanceof Error ? err.message : String(err)}`];
   }
 }
 

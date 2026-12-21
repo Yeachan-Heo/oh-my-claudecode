@@ -1,6 +1,6 @@
 // Narrow tool surface for read-only turns: `omc ask` read-only runs and team workers with a read-only role.
 // A read-only turn keeps the provider's own tools and drops what widens it: the MCP servers (Claude gets none; Codex
-// gets each server of its config switched off), Codex web search and Codex native subagents.
+// gets each server of its Codex home config switched off), Codex web search and Codex native subagents.
 // OMC_RESTRICTED_SURFACE=1 turns the surface on, 0 turns it off; unset takes the caller's default (off for omc ask,
 // on for team workers). Pure argument builders, except that the Codex builder reads the Codex config files.
 import { readFileSync } from 'node:fs';
@@ -44,7 +44,7 @@ function serversIn(file, label, strict) {
   } catch (error) {
     // A missing file has no servers. Any other read error is named by its code, never by the path.
     if (error.code === 'ENOENT') return { names: [], skipped: [] };
-    if (strict) throw error;
+    if (strict) throw new Error(`${label} unreadable (${error.code ?? 'read error'}): OMC_RESTRICTED_SURFACE=1 needs it readable`);
     return { names: [], skipped: [`${label} unreadable (${error.code ?? 'read error'})`] };
   }
   const scan = scanCodexMcpServers(content);
@@ -52,22 +52,25 @@ function serversIn(file, label, strict) {
 }
 
 /**
- * Names of the Codex MCP servers in the Codex home and in the project, sorted and listed once each, with a note for
- * each server or config that the restriction cannot switch off.
+ * Names of the Codex MCP servers in the Codex home config, sorted and listed once each, with a note for each server or
+ * config that the restriction cannot switch off. The project config (`cwd`/.codex/config.toml) adds no name: Codex may
+ * not load it (an untrusted project), and an override for one of its servers would then define a server with no
+ * transport. Its servers stay on and are noted.
  */
 export function codexMcpServers({ env = process.env, cwd } = {}) {
   const strict = failsOnUnreadable(env);
-  const sources = [{ file: join(codexHomeDir(env), 'config.toml'), label: 'codex home config' }];
-  if (cwd !== undefined) sources.push({ file: join(cwd, '.codex', 'config.toml'), label: 'project codex config' });
-
-  const names = new Set();
-  const skipped = [];
-  for (const { file, label } of sources) {
-    const found = serversIn(file, label, strict);
-    for (const name of found.names) names.add(name);
-    skipped.push(...found.skipped);
+  const home = serversIn(join(codexHomeDir(env), 'config.toml'), 'codex home config', strict);
+  const skipped = [...home.skipped];
+  if (cwd !== undefined) {
+    const project = serversIn(join(cwd, '.codex', 'config.toml'), 'project codex config', strict);
+    skipped.push(...project.skipped);
+    for (const name of project.names) {
+      if (!home.names.includes(name)) {
+        skipped.push(`project codex config: server "${name}" stays on (only the Codex home config is switched off)`);
+      }
+    }
   }
-  return { names: [...names].sort(), skipped };
+  return { names: [...home.names].sort(), skipped };
 }
 
 /** Codex arguments: one `-c mcp_servers.<name>.enabled=false` per server, then web search and the subagents off. */

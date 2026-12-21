@@ -7,14 +7,19 @@
  * permission policy configured; with a policy it drops the bypass and leaves the host's own mode in place.
  * Only Claude and Codex have profiles; the other providers keep their bypass.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { loadConfig } from '../config/loader.js';
 import { listAgentNames, parseDisallowedTools } from '../agents/utils.js';
 import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/evidence.js';
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
-import { claudeRestrictArgs, codexRestrictArgs, restrictedSurfaceEnabled } from '../../scripts/lib/restricted-surface.mjs';
+import {
+  CLAUDE_EMPTY_MCP_CONFIG,
+  claudeRestrictArgs,
+  codexRestrictArgs,
+  restrictedSurfaceEnabled,
+} from '../../scripts/lib/restricted-surface.mjs';
 import { CONTRACT_ROLES } from './cli-worker-contract.js';
 import type { CliAgentType } from './model-contract.js';
 
@@ -59,6 +64,9 @@ const OMC_CLI_BINARY = 'omc';
 
 /** Name of the log that records an unreadable permission policy, in the team state root. */
 const PERMISSION_PROBE_LOG = 'permission-probe.log';
+
+/** Name of the file that holds the empty Claude MCP configuration of a read worker on win32, in the team state root. */
+const CLAUDE_EMPTY_MCP_CONFIG_FILE = 'claude-empty-mcp.json';
 
 /**
  * Roles that deny Write and Edit but run commands: verifier runs the tests and scientist runs the analyses. The read
@@ -145,12 +153,25 @@ function readOnlyClaudeProfile(request: WorkerPermissionRequest, addDir: string[
   if (request.outputFile && (CONTRACT_ROLES as ReadonlySet<string>).has(request.role ?? '')) {
     allowed.push(`Edit(/${resolve(request.outputFile)})`);
   }
-  const restrict = restrictedSurfaceEnabled(env, true) ? claudeRestrictArgs() : [];
+  const restrict = restrictedSurfaceEnabled(env, true) ? claudeRestrictArgs(claudeMcpConfigArg(request)) : [];
   return {
     mode: 'profile',
     flags: ['--permission-mode', 'dontAsk', ...restrict, '--allowedTools', ...allowed, ...addDir],
     reason: 'read profile claude worker: dontAsk, read tools and team api only',
   };
+}
+
+/**
+ * The Claude MCP configuration with no server, as a file in the team state root on win32. The native launch line puts
+ * double quotes around each word, which mangles the inline JSON, so a path is passed there. Other platforms, and a
+ * request without a state root, keep the inline JSON.
+ */
+function claudeMcpConfigArg(request: WorkerPermissionRequest): string | undefined {
+  if (process.platform !== 'win32' || !request.stateRoot) return undefined;
+  mkdirSync(request.stateRoot, { recursive: true });
+  const file = join(request.stateRoot, CLAUDE_EMPTY_MCP_CONFIG_FILE);
+  writeFileSync(file, CLAUDE_EMPTY_MCP_CONFIG, 'utf8');
+  return file;
 }
 
 type ProbeOutcome =
