@@ -51,10 +51,14 @@ function lockOwnerAlive(pid) {
 function isStaleLock(lockPath) {
   try {
     if (Date.now() - statSync(lockPath).mtimeMs < LOCK_STALE_MS) return false;
+  } catch {
+    return false;
+  }
+  try {
     const payload = JSON.parse(readFileSync(lockPath, 'utf8'));
     return !lockOwnerAlive(payload.pid);
   } catch {
-    return false;
+    return true;
   }
 }
 

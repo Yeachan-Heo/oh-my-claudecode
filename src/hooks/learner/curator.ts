@@ -331,7 +331,7 @@ export function restoreSkill(archive: string, path: string, now: number): void {
     if (compatName !== null) compatCreated = ensureClaudeCodeUserSkillCompat(compatName, path);
     appendLedger({ action: 'restore', path, archive, at: now });
   } catch (error) {
-    try { moveFileExclusive(path, archive); } catch { /* best-effort rollback */ }
+    try { moveFile(path, archive); } catch { /* best-effort rollback */ }
     if (compatCreated && compatName !== null) {
       const compatSource = existsSync(archive) ? archive : path;
       try { removeClaudeCodeUserSkillCompat(compatName, path, compatSource); } catch { /* best-effort rollback */ }
