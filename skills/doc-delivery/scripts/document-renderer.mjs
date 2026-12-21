@@ -10,7 +10,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import process from 'node:process';
-import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
