@@ -150,6 +150,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'an-prompt-change', script: 'accounts-notice.mjs', args: ['prompt'], seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' }, expectOut: ['account changed from a to b'] },
   // StopFailure answers with the terminal sequences (OSC 777, BEL) as JSON, so ESC and BEL appear in the stdout text as the escapes \\u001b and \\u0007.
   { id: 'an-failure-session', script: 'accounts-notice.mjs', args: ['failure'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'StopFailure', session_id: SESSION_ID, error: 'rate_limit' }, expectOut: ['\\u001b]777;', '\\u0007'] },
+  { id: 'prw-stop', script: 'pr-watch-wake.mjs', payload: stop('Done.') },
 ];
 
 // Commands that run.cjs routes through a Worker thread, derived from run.cjs itself.

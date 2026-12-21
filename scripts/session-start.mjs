@@ -23,6 +23,7 @@ import { escalationStartContext } from './lib/escalation-start.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
@@ -2603,6 +2604,15 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const treeDelivered = tree ? fitStartBlocks(messages, [tree], resolveSessionStartContextBudget()) : [];
     if (treeDelivered.length > 0) {
       messages = [...messages, ...treeDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
+    // PR watch events pending for this directory and session (a session that restarts after a PR changed hears about it here).
+    const prWatchText = await prWatchInboxText(data);
+    if (prWatchText) {
+      // An untrusted-data envelope is never cut (see buildSessionStartAdditionalContext).
+      if (envelopeText) indivisibleMessages.add(prWatchText);
+      messages = [...messages, prWatchText];
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
 

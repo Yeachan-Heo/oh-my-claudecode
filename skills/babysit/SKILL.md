@@ -19,7 +19,7 @@ Move the requested PR or stack toward merge-readiness using complete, identity-p
 
 ## Observation boundary
 
-Run once when the user supplies fresh facts, asks for an authorized one-shot capture, or an authorized external event supplies them. In Orca, return control after each observation. Do not start a poller, watcher, sleep loop, daemon, or persistent mode. Nothing here discovers PRs, retries, merges, or authenticates.
+Run once when the user supplies fresh facts, asks for an authorized one-shot capture, or an authorized external event supplies them. In Orca, return control after each observation. Do not start a poller, watcher, sleep loop, daemon, or persistent mode; the only exception is the opt-in `omc pr-watch` described below. Nothing here discovers PRs, retries, merges, or authenticates.
 
 Two explicit one-shot steps exist. Capture reads one observation of the explicit targets from GitHub through the user's existing `gh` login and prints it as JSON. Status classifies a supplied observation and prints the verdict envelope. Both are bounded single invocations that emit one JSON object and exit.
 
@@ -40,6 +40,12 @@ node --import tsx src/features/watch-pr/cli.ts --status-only --input observation
 Repeated `--pr` flags define the stack order and every PR must be listed. Omit `--input` or use `--input -` for status stdin. Capture output and status input share a 16 MiB limit; an oversized capture is rejected with a typed ERROR instead of emitting an unreadable observation. There is no shared `omc watch-pr` registration.
 
 Capture uses the existing `gh` login, which belongs to the user. Never index, read, copy, or forward credentials or tokens. If `gh` is unauthenticated or the repository is inaccessible, the command fails with a typed error and a nonzero exit. Report it and stop. Do not retry with another identity, log in, or fall back to unauthenticated discovery.
+
+With `OMC_PR_WATCH=1`, you can hand the polling to the opt-in watch: run `omc pr-watch add <url>` for the PR
+(add `--session <id>` for this session) and wait. The watch reads the PR for you and delivers `[omc pr-watch]`
+events (CI failure, merge conflict, new head, state change, new comments) to this session, waking it when idle.
+Act on each event with the steps under "Act and report", and stop the watch with `omc pr-watch rm <url>` once the
+PR is merged or closed. Without the switch, the one-shot observation rule above applies.
 
 Capture binds every read to the head SHA reported by the initial PR view. All acquisition uses SHA-bound GraphQL pages. It never runs `gh pr checks`, lists PRs, or uses `gh`'s exit code as a verdict. A head that moves between observations is a legitimate new observation. A surface that cannot be fully read is preserved as a typed `unavailable` failure, never downgraded to passing or "not configured".
 
@@ -83,7 +89,7 @@ Verify the exact repository, PR, base, head branch, and SHA before any mutation.
 - CI blocker. Use `fix-ci` to classify real, flaky, or environmental failures and run the relevant checks.
 - Review blocker. Use `get-pr-comments` on the explicit repository and PR. Triage each in-scope thread. Fix real bugs and dismiss non-issues with a concrete reason. Approval does not resolve threads.
 - Conflict. Use `fix-merge-conflicts` in its no-rebase mode on an owned checkout. Resolve through a merge commit only. Report to the owner if the branch is not yours.
-- Waiting. Report the missing gate and return control for the next authorized external observation. Do not self-approve or start a watcher.
+- Waiting. Report the missing gate and return control for the next authorized external observation. Do not self-approve or start a watcher other than the opt-in `omc pr-watch`.
 - Clear. Report merge-readiness and stop. The user retains the merge decision.
 
 Never merge, rebase, force-push, or approve a review through this skill.
@@ -94,7 +100,7 @@ Report the verdict, pinned identity, observation time, changes since the last ob
 
 `createWatchRun` and `runWatchStep` in `src/features/watch-pr/runner.ts` support a read-only injected reader and clock. Each call reads at most one complete stack. State carries bounded attempts, consecutive-failure backoff advice, a deadline, and head-specific no-checks history. The host owns state storage and the next event. The runner schedules nothing, discards untrusted first-seen history, resets history on new heads or unreadable observations, and terminates a queued stack only after every observed PR is merged.
 
-This is not the full upstream watch runner. A live `gh` reader exists for one explicit capture (`createGhWatchReader`), but PR discovery, automated event delivery, background polling, scheduler, persistent state, and merge action are not provided. The host must cancel a hung reader. The deadline is checked before and after a read and does not interrupt an unresolved promise.
+This is not the full upstream watch runner. A live `gh` reader exists for one explicit capture (`createGhWatchReader`), but PR discovery, automated event delivery, background polling, scheduler, persistent state, and merge action are not provided by this runner; the opt-in `omc pr-watch` is a separate watcher. The host must cancel a hung reader. The deadline is checked before and after a read and does not interrupt an unresolved promise.
 
 <!-- omc-native-guidance:playbooks:start -->
 ## Bundled playbooks

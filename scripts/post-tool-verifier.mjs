@@ -35,6 +35,7 @@ import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
+import { prWatchInboxText, prWatchRecordOwnComments } from './lib/pr-watch-inbox.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1567,6 +1568,10 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // PR watch: remember the session's own comment links, then add the events pending for this session.
+    await prWatchRecordOwnComments(data);
+    const prWatchText = await prWatchInboxText(data);
+
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
     const baseMessage = combineMessages(
       generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
@@ -1577,6 +1582,7 @@ async function main() {
         toolInput,
       }),
       await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+      prWatchText,
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);

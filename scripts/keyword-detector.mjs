@@ -43,6 +43,7 @@ import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } fro
 import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
+import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -3071,7 +3072,9 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [listNotes.text, ...taskSizeNotes].filter(Boolean);
+    // PR watch events pending for this session go first; they are claimed here, where every output below is built.
+    const prWatchText = await prWatchInboxText(data);
+    const additionalContextParts = [prWatchText, listNotes.text, ...taskSizeNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {

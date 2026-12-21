@@ -1082,6 +1082,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PR_WATCH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PR_WATCH_BUDGET_RESERVE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PR_WATCH_CYCLE_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PR_WATCH_LIMIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PR_WATCH_WAKE_MAX_MS",
+      "class": "public"
+    },
+    {
       "name": "OMC_QQBOT_API_BASE",
       "class": "internal"
     },
