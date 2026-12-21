@@ -2853,7 +2853,7 @@ function lexShell(text) {
     }
     return end;
   }
-  const scanContext = (start, end, flat, onWord, onBoundary, onQuote, onSub, serializedNewlines = false) => {
+  const scanContext = (start, end, flat, onWord, onBoundary, onQuote, onSub, serializedNewlines = false, depth = 0) => {
     let i = start;
     let atWordStart = true;
     let inComment = false;
@@ -2948,7 +2948,9 @@ function lexShell(text) {
             const closeParen = flatCloseParen(p, end, false, serializedNewlines);
             if (closeParen < end && text[closeParen] === ')') {
               // Extglob groups are word data: scan only their nested substitutions, not literal words or separators.
-              scanContext(p + 1, closeParen, flat, () => {}, () => {}, onQuote, onSub, serializedNewlines);
+              if (depth < LEX_MAX_DEPTH && /[$`'"<>]/.test(text.slice(p + 1, closeParen))) {
+                scanContext(p + 1, closeParen, flat, () => {}, () => {}, onQuote, onSub, serializedNewlines, depth + 1);
+              }
               value += text.slice(i, closeParen + 1);
               has = true;
               i = closeParen + 1;
@@ -3265,7 +3267,7 @@ function lexShell(text) {
         if (!flat || depth >= LEX_MAX_DEPTH) return;
         if (!flatMarksAdded) nestedSubs.push([openAt, closeAt]);
         if (contentStart < contentEnd) scan(contentStart, contentEnd, true, depth + 1, serializedNewlines);
-      }, serializedNewlines);
+      }, serializedNewlines, depth);
     };
     scan(0, n, false);
     for (let id = 0; id < regionOpen.length; id++) {

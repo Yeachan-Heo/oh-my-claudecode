@@ -1362,6 +1362,11 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('bounds nested extglob traversal in flat quoted scripts', () => {
+    const nested = '@('.repeat(3000) + 'x' + ')'.repeat(3000);
+    expect(asText(`bash -c 'curl ${nested} -U user:${SECRET}'`)).not.toContain(SECRET);
+  });
+
   it('records executable scopes in conditional process substitutions', () => {
     for (const input of [
       `[[ -n <(mysql --help >/dev/null; command -p redis-cli -a ${SECRET}) ]]`,
