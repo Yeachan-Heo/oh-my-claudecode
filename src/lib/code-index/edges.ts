@@ -219,6 +219,7 @@ function changedFiles(root: string): string[] {
         encoding: 'utf-8',
         maxBuffer: 64 * 1024 * 1024,
         stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
         timeout: GIT_TIMEOUT_MS,
       });
       for (const file of output.split('\0')) if (file !== '') files.add(file);
@@ -326,6 +327,7 @@ export function historyOf(root: string, db: Database, name: string): GraphAnswer
     encoding: 'utf-8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: GIT_TIMEOUT_MS,
+    windowsHide: true,
   });
   if (pending.trim() !== '') {
     throw new Error(`${def.path} has uncommitted edits or is untracked: code_history follows the committed lines, so commit the file first`);
@@ -337,7 +339,7 @@ export function historyOf(root: string, db: Database, name: string): GraphAnswer
     output = execFileSync(
       'git',
       ['-C', root, 'log', '-s', `-L${def.startLine},${def.endLine}:${def.path}`, '--no-color', '--date=short', '--format=OMC_COMMIT%x09%h%x09%ad%x09%s'],
-      { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_TIMEOUT_MS },
+      { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_TIMEOUT_MS, windowsHide: true },
     );
   } catch (error) {
     const reason = error instanceof Error ? error.message.split('\n')[0] : String(error);

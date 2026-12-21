@@ -25,6 +25,7 @@ export function listCodeFiles(root: string, maxEntries: number = Infinity): List
     encoding: 'utf-8',
     maxBuffer: 64 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
   });
   // A conflicted path is listed once per stage, so the names are made unique.
   const names = [...new Set(output.split('\0').filter((path) => path !== '' && !path.startsWith('.omc/')))];
