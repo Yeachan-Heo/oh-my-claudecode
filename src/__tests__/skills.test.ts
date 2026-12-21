@@ -160,6 +160,7 @@ describe('Builtin Skills', () => {
         'diagram',
         'doc-delivery',
         'doc-sync',
+        'dream',
         'drydock',
         'execute',
         'external-context',
