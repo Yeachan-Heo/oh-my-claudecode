@@ -666,8 +666,8 @@ const PRELUDES_MAX = 4;
 // and suffix is bounded, so the check stays linear.
 // The match starts at the anchor; the bounded prefix before it is checked with a lookbehind, so an input with
 // millions of boundary characters and no secret path does not scan 80 characters from each of them.
+const SECRET_START = String.raw`(?:^|[\s"'\x60\\/=;|&<>()[\]{},:@*])`;
 const SECRET_BOUNDARY = String.raw`[\s"'\x60\\/=;|&<>()[\]{},:@*]`;
-const SECRET_START = String.raw`(?:^|${SECRET_BOUNDARY})`;
 const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
