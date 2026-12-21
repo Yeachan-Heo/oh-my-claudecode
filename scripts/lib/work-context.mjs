@@ -8,8 +8,9 @@
 // the project file scan (scanProjectFiles); the hook note (KNOWLEDGE_WORK_NOTE, workContextNoteFor,
 // recordWorkContextSeen). Types are in work-context.d.mts.
 
-import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { readRegularFile } from './regular-file.mjs';
 
@@ -96,6 +97,30 @@ export function readWorkContextMode(omcRoot) {
 export function writeWorkContextMode(omcRoot, mode) {
   if (!MODES.has(mode)) throw new TypeError(`unknown work context mode: ${mode}`);
   atomicWriteFileSync(workContextStatePath(omcRoot), `${JSON.stringify({ mode }, null, 2)}\n`);
+}
+
+/**
+ * The project root for a directory: the nearest workspace marker before home, then the nearest git root, then the
+ * directory itself. Independent of OMC_STATE_DIR so a centralized state directory never changes which files are scanned.
+ */
+export function projectScanDirectory(directory) {
+  const start = resolve(directory);
+  const home = (() => { try { return resolve(homedir()); } catch { return null; } })();
+  let cursor = start;
+  for (;;) {
+    if (cursor === home) break;
+    if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  cursor = start;
+  for (;;) {
+    if (existsSync(join(cursor, '.git'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) return start;
+    cursor = parent;
+  }
 }
 
 /**

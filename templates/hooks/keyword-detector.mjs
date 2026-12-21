@@ -38,7 +38,7 @@ const { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencySta
 const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, 'lib', 'config-dir.mjs')).href);
 const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
 const { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, 'lib', 'workflow-profile-runtime.mjs')).href);
-const { detectWorkContext, readWorkContextMode, recordWorkContextSeen, scanProjectFiles, workContextNoteFor } = await import(pathToFileURL(join(__dirname, 'lib', 'work-context.mjs')).href);
+const { detectWorkContext, projectScanDirectory, readWorkContextMode, recordWorkContextSeen, scanProjectFiles, workContextNoteFor } = await import(pathToFileURL(join(__dirname, 'lib', 'work-context.mjs')).href);
 
 
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT || join(__dirname, '..');
@@ -1985,7 +1985,7 @@ async function main() {
       const omcRoot = await resolveOmcStateRoot(directory);
       const workContext = detectWorkContext({
         prompt: cleanPrompt,
-        files: () => scanProjectFiles(directory),
+        files: () => scanProjectFiles(projectScanDirectory(directory)),
         state: readWorkContextMode(omcRoot),
       });
       if (sessionId && SESSION_ID_ALLOWLIST.test(sessionId)) {

@@ -266,6 +266,34 @@ describe('omc docs export', () => {
     expect(existsSync(join(cwd, 'a.pptx'))).toBe(false);
   });
 
+  it('rejects an existing directory input without calling the renderer', async () => {
+    const directoryInput = join(cwd, 'folder');
+    mkdirSync(directoryInput);
+
+    const code = await docsExportCommand(directoryInput, { to: 'pptx', out: 'a.pptx' });
+
+    expect(code).toBe(1);
+    const message = vi.mocked(console.error).mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(message).toContain('input file not found');
+    expect(existsSync(join(bin, 'args.txt'))).toBe(false);
+    expect(vi.mocked(console.log)).not.toHaveBeenCalled();
+    expect(existsSync(join(cwd, 'a.pptx'))).toBe(false);
+  });
+
+  it('rejects a FIFO input without blocking or calling the renderer', async () => {
+    const fifoInput = join(cwd, 'input.fifo');
+    if (spawnSync('mkfifo', [fifoInput]).status !== 0) return;
+
+    const code = await docsExportCommand(fifoInput, { to: 'pptx', out: 'a.pptx' });
+
+    expect(code).toBe(1);
+    const message = vi.mocked(console.error).mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(message).toContain('input file not found');
+    expect(existsSync(join(bin, 'args.txt'))).toBe(false);
+    expect(vi.mocked(console.log)).not.toHaveBeenCalled();
+    expect(existsSync(join(cwd, 'a.pptx'))).toBe(false);
+  });
+
   it('reports a renderer spawn error after the availability probe and exits 1', async () => {
     writeExecutable(
       bin,

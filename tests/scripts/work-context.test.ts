@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
@@ -331,6 +331,39 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
   it('reads a project with a package manifest as dev, even with markdown files', () => {
     const cwd = projectWith({ 'package.json': '{}', 'docs/a.md': '', 'docs/b.md': '' });
     expect(runKeywordHook(cwd, 'hello there', 'session-manifest', ON)).not.toContain(NOTE_START);
+  });
+
+  it('scans project files from the git root when launched from a subdirectory', () => {
+    const cwd = fixtureProject();
+    writeFileSync(join(cwd, 'package.json'), '{}');
+    writeFileSync(join(cwd, 'app.ts'), '');
+    mkdirSync(join(cwd, 'docs'), { recursive: true });
+    writeFileSync(join(cwd, 'docs', 'guide.md'), '');
+    writeFileSync(join(cwd, 'docs', 'guide.pdf'), '');
+    expect(runKeywordHook(join(cwd, 'docs'), 'hello there', 'session-subdir-scan', ON)).not.toContain(NOTE_START);
+  });
+
+  it('keeps the standalone mode read on a workspace marker beneath the home directory', () => {
+    const home = mkdtempSync(join(homedir(), 'work-context-marker-home-'));
+    try {
+      const workspace = join(home, 'workspace');
+      const repo = join(workspace, 'repo');
+      const docs = join(repo, 'docs');
+      mkdirSync(docs, { recursive: true });
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+      writeWorkContextMode(join(workspace, '.omc'), 'knowledge');
+
+      const context = runKeywordHook(docs, 'hello there', 'session-workspace-marker', {
+        OMC_KNOWLEDGE_MODE: '1',
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+      });
+      expect(context).toContain(NOTE_START);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('gives no note for a document project while the switch is off', () => {

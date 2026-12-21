@@ -32,7 +32,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
-import { detectWorkContext, readWorkContextMode, recordWorkContextSeen, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
+import { detectWorkContext, projectScanDirectory, readWorkContextMode, recordWorkContextSeen, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
@@ -2511,7 +2511,7 @@ async function main() {
     if (process.env.OMC_KNOWLEDGE_MODE === '1') {
       const workContext = detectWorkContext({
         prompt: cleanPrompt,
-        files: () => scanProjectFiles(directory),
+        files: () => scanProjectFiles(projectScanDirectory(directory)),
         state: readWorkContextMode(omcRoot),
       });
       if (sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
