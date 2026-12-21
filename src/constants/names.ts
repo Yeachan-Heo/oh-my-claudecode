@@ -34,6 +34,7 @@ export const TOOL_CATEGORIES = {
   SSH: 'ssh',
   IMAGE: 'image',
   MEMORY_DIRECTIVES: 'memory-directives',
+  DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',
   BINARY: 'binary',
