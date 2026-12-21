@@ -638,9 +638,12 @@ async function removeRemote(ctx, task) {
 
 // Collects each open task of the project (every project when `project` is undefined) once, without waiting. Returns the lines
 // of the tasks that settled in this pass; a failing task adds one line and the others still run.
-async function collectReady(ctx, { project }) {
+// `deadline` (epoch ms): no task starts at or after it. `quietBusy`: a task another live command holds is skipped without a line
+// (the SessionStart collect); the manual --all-ready reports it.
+async function collectReady(ctx, { project, deadline, quietBusy = false }) {
   const lines = [];
   for (const id of ledger.listTaskIds(ctx.store)) {
+    if (deadline !== undefined && Date.now() >= deadline) break;
     const dir = ledger.taskDir(ctx.store, id);
     let task;
     try {
@@ -655,6 +658,7 @@ async function collectReady(ctx, { project }) {
       const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir));
       if (outcome.settled) lines.push(...outcome.lines);
     } catch (error) {
+      if (quietBusy && ledger.isBusy(error)) continue;
       lines.push(`task ${id}: not collected (${mask(error.message)})`);
     }
   }

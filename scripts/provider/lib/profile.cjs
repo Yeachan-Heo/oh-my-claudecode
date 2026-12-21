@@ -8,6 +8,7 @@ const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { isAbsolute, join, resolve } = require('node:path');
 const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
+const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -135,6 +136,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     visionModel: false,
   }),
   offload: Object.freeze({ tasks: Object.freeze({}) }),
+  moa: Object.freeze({ presets: Object.freeze({}) }),
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -156,6 +158,13 @@ const rule = {
     let parsed;
     try { parsed = new URL(v); } catch { fail(p, 'a URL string'); }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') fail(p, URL_RULE);
+    return v;
+  },
+  // An address that receives a key with no other host check: https, or http on a loopback host.
+  secureUrl: (v, p) => {
+    rule.url(v, p);
+    const parsed = new URL(v);
+    if (parsed.protocol !== 'https:' && !LOOPBACK_HOSTS.includes(parsed.hostname)) fail(p, URL_RULE);
     return v;
   },
   int: (min, max = Number.MAX_SAFE_INTEGER) => (v, p) => {
@@ -202,7 +211,8 @@ const rule = {
     const out = {};
     for (const [name, value] of Object.entries(v)) {
       const lower = rule.headerName(name, `${p}.${name}`);
-      if (typeof value !== 'string' || /[\r\n\0]/.test(value)) fail(`${p}.${name}`, 'a string without line breaks');
+      // Node sends only tab, 0x20-0x7E and 0x80-0xFF in a header value; anything else would throw when the request is made.
+      if (typeof value !== 'string' || /[^\t\x20-\x7e\x80-\xff]/.test(value)) fail(`${p}.${name}`, 'a string of printable characters (no line breaks, no characters above U+00FF)');
       out[lower] = value;
     }
     return out;
@@ -454,7 +464,7 @@ const SCHEMA = {
   },
   // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
   batch: {
-    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    baseUrl: (v, p) => (v === null ? null : rule.secureUrl(v, p)),
     wireApi: rule.nullableStr,
     apiKeyEnv: rule.nullableStr,
   },
@@ -468,6 +478,7 @@ const SCHEMA = {
   offload: {
     tasks: offloadTasks,
   },
+  moa: (v, p) => normalizeMoa(v, p, fail),
 };
 
 function applyShape(shape, input, base, path, warnings) {
@@ -580,7 +591,7 @@ const ENV_OVERRIDES = [
   ['OMC_PROVIDER_STOP_PATTERN', 'quota.stopPattern', (v, p) => rule.regexes([v], p)[0]],
   // Batch engine (provider-batch): the wire, the endpoint and the name of the key variable, for one run without editing the profile.
   ['OMC_BATCH_PROVIDER', 'batch.wireApi', rule.str],
-  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.url],
+  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.secureUrl],
   ['OMC_BATCH_API_KEY_ENV', 'batch.apiKeyEnv', rule.str],
 ];
 
@@ -666,6 +677,13 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
   // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
   profile.contextWindowExplicit = input.contextWindow !== undefined;
+  for (const preset of Object.values(profile.moa.presets)) {
+    for (const slot of preset.reference_models) {
+      if (slot.profile && !names.includes(slot.profile)) {
+        throw new ProfileError('bad_field', `provider profile "${chosen}" moa reference names profile "${slot.profile}", which is not defined`);
+      }
+    }
+  }
   // The old single key source becomes a pool of 1 account; from here on the code reads only `accounts`.
   if (profile.apiKey !== undefined) {
     profile.accounts = [singleAccount(profile.apiKey)];
@@ -686,7 +704,6 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
 
   requireFields(profile, chosen);
   checkFallback(profile, chosen, doc.profiles);
-  checkRouter(profile, chosen);
   checkEndpoint(profile, chosen);
   checkKeylessPool(profile, chosen);
   // The process transport hands the account token to the child as CLAUDE_CODE_OAUTH_TOKEN: only a subscription (oauth-token) account has one.
@@ -694,6 +711,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
     if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes oauth-token accounts only; account ${other.id} is ${other.type}`);
   }
+  checkRouter(profile, chosen);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
@@ -717,12 +735,6 @@ function singleAccount(key) {
 // The accounts of a loaded profile. Callers read the pool through here.
 function accountsOf(profile) {
   return profile.accounts;
-}
-
-// True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
-// copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
-function subscriptionNeedsGateway(profile) {
-  return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
 // Context window of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
@@ -766,6 +778,12 @@ function checkKeylessPool(profile, chosen) {
   if (profile.accountPool.enabled && accountsOf(profile).some((entry) => entry.key.none === true)) {
     fail(`profiles.${chosen}.accounts`, 'a key source for every account while accountPool.enabled is true (apiKey none is not allowed with the pool)');
   }
+}
+
+// True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
+// copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
+function subscriptionNeedsGateway(profile) {
+  return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
@@ -817,9 +835,9 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   accountsOf,
-  subscriptionNeedsGateway,
   isKeyless,
   isPrivateNetworkHost,
+  subscriptionNeedsGateway,
   profilesFilePath,
   stateDirOf,
   statePath,

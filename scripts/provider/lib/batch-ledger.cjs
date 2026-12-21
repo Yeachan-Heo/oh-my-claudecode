@@ -84,11 +84,16 @@ function lockState(file) {
   return { raw, orphan: holder.host === hostname() && Number.isInteger(holder.pid) && !alive(holder.pid) };
 }
 
+// A lock held by another live command. It is marked busy, so the SessionStart collect can skip the task without a line.
+function busyError(message) {
+  return Object.assign(new BatchError(EXIT.FAILURE, message), { busy: true });
+}
+
 // options.beforeTakeover: a test seam, called after an orphan lock is read and before it is moved aside.
 // Returns the lock content this command wrote, which release checks before it removes the lock.
 function takeLock(dir, options = {}) {
   const file = join(dir, LOCK);
-  const busy = new BatchError(EXIT.FAILURE, `task is busy: another command holds its lock (${file})`);
+  const busy = busyError(`task is busy: another command holds its lock (${file})`);
   const body = `${JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() })}\n`;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -124,7 +129,7 @@ function takeLock(dir, options = {}) {
           if (linkError.code !== 'EEXIST') throw linkError;
         }
         rmSync(stale, { force: true });
-        throw new BatchError(EXIT.FAILURE, `${busy.message}; the lock changed during takeover`);
+        throw busyError(`${busy.message}; the lock changed during takeover`);
       }
       rmSync(stale, { force: true });
     }
@@ -160,6 +165,7 @@ async function withLock(dir, fn, options = {}) {
 module.exports = {
   batchRoot,
   ensurePrivateDir,
+  isBusy: (error) => error?.busy === true,
   listTaskIds,
   readRecord,
   rmTask: (dir) => rmSync(dir, { recursive: true, force: true }),
