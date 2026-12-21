@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createHash } from 'crypto';
 import { mkdirSync, rmSync, existsSync, mkdtempSync, writeFileSync, symlinkSync, realpathSync } from 'fs';
 import { execFileSync, execSync, spawnSync } from 'child_process';
 import { dirname, join, basename, resolve } from 'path';
@@ -1136,6 +1137,20 @@ describe('worktree-paths', () => {
 
     it('throws for invalid sessionId containing path traversal', () => {
       expect(() => resolveSessionStatePaths('ralph', '../x', workDir)).toThrow();
+    });
+
+    it('uses an explicit omcRoot for cwd-independent session state', () => {
+      const root = join(workDir, 'global-omc');
+      const paths = resolveSessionStatePaths('guard', 'sess-1', workDir, { omcRoot: root });
+      expect(paths.legacy).toBe(join(root, 'state', 'guard-state.json'));
+      expect(paths.effectiveWrite).toBe(join(root, 'state', 'sessions', 'sess-1', 'guard-state.json'));
+    });
+
+    it('hashes an invalid sessionId when hashInvalidSessionId is set', () => {
+      const root = join(workDir, 'global-omc');
+      const hash = createHash('sha256').update('../x').digest('hex');
+      const paths = resolveSessionStatePaths('guard', '../x', workDir, { omcRoot: root, hashInvalidSessionId: true });
+      expect(paths.effectiveWrite).toBe(join(root, 'state', 'sessions', hash, 'guard-state.json'));
     });
   });
 

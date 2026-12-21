@@ -119,9 +119,16 @@ describe('session-start.mjs update telemetry from the refresh child', () => {
   /**
    * Run the hook as Claude Code does. Async, so the local servers of this process keep answering while the hook runs.
    */
-  function runHook(registryBase: string, telemetryUrl: string): Promise<{ status: number | null; stdout: string }> {
+  function runHook(
+    registryBase: string,
+    telemetryUrl: string,
+    extraEnv: NodeJS.ProcessEnv = {},
+  ): Promise<{ status: number | null; stdout: string }> {
     return new Promise((resolve, reject) => {
-      const child = spawn(NODE, [SCRIPT_PATH], { env: baseEnv(registryBase, telemetryUrl), stdio: ['pipe', 'pipe', 'ignore'] });
+      const child = spawn(NODE, [SCRIPT_PATH], {
+        env: { ...baseEnv(registryBase, telemetryUrl), ...extraEnv },
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
       let stdout = '';
       child.stdout.on('data', (chunk: Buffer) => {
         stdout += chunk.toString('utf-8');
@@ -177,12 +184,19 @@ describe('session-start.mjs update telemetry from the refresh child', () => {
 
   it('the hook answers at once even when the telemetry receiver never answers', async () => {
     const hanging = await startHangingReceiver();
+    // Baseline: the same hook with telemetry off. A hook that awaited the send would be slower by up to its send bound (1.5 s).
+    const baselineStart = performance.now();
+    await runHook(UNREACHABLE_REGISTRY, hanging, { OMC_DISABLE_TELEMETRY: '1' });
+    const baselineMs = performance.now() - baselineStart;
 
+    const start = performance.now();
     const result = await runHook(UNREACHABLE_REGISTRY, hanging);
+    const elapsedMs = performance.now() - start;
 
     // The hook's output is its one JSON answer. Its telemetry is sent by the detached child, never awaited here, so the
     // answer does not depend on the receiver.
     expect(result.status).toBe(0);
     expect(result.stdout.trim().split(/\r?\n/)).toHaveLength(1);
+    expect(elapsedMs - baselineMs).toBeLessThan(1000);
   });
 });

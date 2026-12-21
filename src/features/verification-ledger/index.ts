@@ -17,3 +17,20 @@ export {
   type LedgerEntry,
   type VerificationVerdict,
 } from './ledger.js';
+export {
+  appendVerificationReceipt,
+  isVerificationReceiptFresh,
+  readVerificationReceipts,
+  validateVerificationReceipt,
+  verificationReceiptFreshnessReason,
+  type VerificationReceipt,
+  type VerificationReceiptContext,
+  type VerificationReceiptReason,
+  type VerificationReceiptValidation,
+} from './receipt.js';
+export {
+  assessVerificationReceipt,
+  type TrustedVerificationRequirements,
+  type VerificationAssessment,
+  type VerificationAssessmentReason,
+} from './assessment.js';

@@ -245,6 +245,56 @@ describe('settings-merge script', () => {
     expect(r.stdout).toContain('template: ');
   });
 
+  it('keeps secret-named OMC_* env keys out of the template and redacts them on stdout', () => {
+    const settings = writeJson('settings.json', {
+      env: {
+        OMC_A: 'a',
+        OMC_WEBHOOK: '1',
+        OMC_TELEGRAM_BOT_TOKEN: 't',
+        OMC_SLACK_WEBHOOK_URL: 'https://hooks.slack.com/x',
+        OMC_DISCORD_WEBHOOK_URL: 'https://discord.com/api/webhooks/x',
+        OMC_FEISHU_APP_SECRET: 's',
+      },
+    });
+    const patch = writeJson('patch.json', { env: { OMC_SLACK_WEBHOOK_URL: 'https://hooks.slack.com/y' } });
+    const template = writeJson('template.json', { machineEnv: [] });
+    const templateOut = join(dir, 'tmpl-out.json');
+    const output = join(dir, 'out.json');
+    const r = runTool([
+      '--settings', settings, '--patch', patch, '--output', output,
+      '--template-out', templateOut, '--template', template,
+    ]);
+    expect(r.status).toBe(0);
+    expect(JSON.parse(readFileSync(templateOut, 'utf8')).env).toEqual({ OMC_A: 'a', OMC_WEBHOOK: '1' });
+    expect(r.stdout).toContain('env.OMC_SLACK_WEBHOOK_URL: <redacted> -> <redacted>');
+    expect(r.stdout).not.toContain('hooks.slack.com');
+    expect(r.stdout).not.toContain('discord.com/api/webhooks');
+    expect(r.stdout).toContain('template: skipped secret-named OMC_* keys: OMC_TELEGRAM_BOT_TOKEN, OMC_SLACK_WEBHOOK_URL, OMC_DISCORD_WEBHOOK_URL, OMC_FEISHU_APP_SECRET');
+  });
+
+  it('keeps non-secret OMC_* env keys whose names contain key, token or pass in the template', () => {
+    const settings = writeJson('settings.json', {
+      env: {
+        OMC_RUN_BUDGET_TOKENS: '500000',
+        OMC_SUBAGENT_TOKEN_LIMIT: '1000',
+        OMC_REDACT_KEY_SHAPES: '1',
+        OMC_PANEL_QUOTA_KEY_FILE: '/home/u/quota-key.txt',
+      },
+    });
+    const template = writeJson('template.json', { machineEnv: [] });
+    const templateOut = join(dir, 'tmpl-out.json');
+    const output = join(dir, 'out.json');
+    const r = runTool(['--settings', settings, '--output', output, '--template-out', templateOut, '--template', template]);
+    expect(r.status).toBe(0);
+    expect(JSON.parse(readFileSync(templateOut, 'utf8')).env).toEqual({
+      OMC_RUN_BUDGET_TOKENS: '500000',
+      OMC_SUBAGENT_TOKEN_LIMIT: '1000',
+      OMC_REDACT_KEY_SHAPES: '1',
+      OMC_PANEL_QUOTA_KEY_FILE: '/home/u/quota-key.txt',
+    });
+    expect(r.stdout).not.toContain('skipped');
+  });
+
   it('drops the top-level autoCompactWindow from the template when the result has none', () => {
     const settings = writeJson('settings.json', { model: 'sonnet' });
     const template = writeJson('template.json', { machineEnv: [], autoCompactWindow: 99 });
