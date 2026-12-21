@@ -426,7 +426,7 @@ export function maskSecrets(text) {
     // URL credentials, headers, flags and the word rules that need a marker:
     // The password is read to the @ that ends it (an @ inside it counts when another @ follows). No length limit, and a
     // "//" ends a run, so a line of URL starts is read in linear time.
-    [/(\/\/[^/\s:@]*:)(?:[^\s@/]|\/(?!\/)|@(?=[^\s@]*@))+(?=@)/g],
+    [/(\/\/[^/\s:@]*:)(?=[^\s@]|@[^\s@]*@)[^\s@/]*(?:(?:\/(?!\/)|@(?=[^\s@]*@))[^\s@/]*)*(?=@)/g],
     [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
     [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi],
     [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi],
