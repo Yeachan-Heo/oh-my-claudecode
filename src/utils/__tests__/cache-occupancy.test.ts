@@ -979,7 +979,6 @@ describe('cache occupancy registry', () => {
     machineId.value = '';
     Object.assign(system, { kind: '', stdout: '', status: 0, runs: 0 });
     vi.resetModules();
-    // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
     const mod = await import('../../../scripts/lib/cache-occupancy.mjs');
     const pluginRoot = join(dir, 'checkout');
     const registry = join(dir, '.omc', 'cache-occupancy');
@@ -1067,7 +1066,6 @@ describe('cache occupancy registry', () => {
     ] as const;
     for (const [label, hook, payload] of entries) {
       rmSync(join(dir, '.omc'), { recursive: true, force: true });
-      // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
       const mod = await import('../../../scripts/lib/cache-occupancy.mjs');
       expect(mod.publishCacheOccupancy(pluginRoot, dir, process.pid, 'owner-start'), label).toBe(true);
       const registry = join(dir, '.omc', 'cache-occupancy');

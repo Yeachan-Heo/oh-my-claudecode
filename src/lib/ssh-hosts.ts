@@ -275,39 +275,6 @@ export function notifySshHostsChanged(): void {
   }
 }
 
-/** Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process alive. */
-export function watchSshHostFiles(): void {
-  const paths = [userSshHostsPath()];
-  const projectPath = projectSshHostsPathOrWarn();
-  if (projectPath !== undefined) paths.push(projectPath);
-  for (const path of paths) {
-    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, (curr, prev) => {
-      if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) notifySshHostsChanged();
-    });
-  }
-}
-
-const changeListeners = new Set<() => void>();
-
-/** Calls `listener` after a registry file changed. Returns the function that removes it. */
-export function onSshHostsChanged(listener: () => void): () => void {
-  changeListeners.add(listener);
-  return () => {
-    changeListeners.delete(listener);
-  };
-}
-
-/** Calls every listener. A listener that throws is reported and does not stop the others or the caller. */
-export function notifySshHostsChanged(): void {
-  for (const listener of changeListeners) {
-    try {
-      listener();
-    } catch (error) {
-      console.error(`ssh host registry listener failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-}
-
 const WATCH_INTERVAL_MS = 2000;
 
 /** Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process alive. */
