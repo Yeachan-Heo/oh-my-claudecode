@@ -678,8 +678,18 @@ export class LspClient {
    */
   private handleNotification(notification: JsonRpcNotification): void {
     if (notification.method === 'textDocument/publishDiagnostics') {
-      const params = this.translateIncomingPayload(notification.params) as { uri: string; diagnostics: Diagnostic[] };
+      const params = this.translateIncomingPayload(notification.params) as {
+        uri: string;
+        diagnostics: Diagnostic[];
+        version?: number;
+      };
       const key = uriKey(params.uri);
+      if (params.version !== undefined) {
+        const currentVersion = this.openDocumentVersion(key);
+        if (currentVersion !== undefined && params.version !== currentVersion) {
+          return;
+        }
+      }
       this.diagnostics.set(key, params.diagnostics);
       // Wake any waiters registered via waitForDiagnostics()
       const waiters = this.diagnosticWaiters.get(key);
@@ -689,6 +699,22 @@ export class LspClient {
       }
     }
     // Handle other notifications as needed
+  }
+
+  /** Version of the open document whose server URI has this diagnostic key, or undefined when it is not open. */
+  private openDocumentVersion(diagnosticKey: string): number | undefined {
+    for (const [key, hostUri] of this.openDocuments) {
+      if (uriKey(hostUri) === diagnosticKey) {
+        return this.openVersions.get(key);
+      }
+    }
+    return undefined;
+  }
+
+  /** Snapshot of the text the server holds for every open document at this moment. */
+  private captureOpenTexts(): (filePath: string) => string | undefined {
+    const openTexts = new Map(this.openTexts);
+    return (filePath) => openTexts.get(documentKey(filePath));
   }
 
   /**
@@ -972,19 +998,30 @@ export class LspClient {
     const connectionGeneration = this.connectionGeneration;
     const uri = this.toServerUri(hostUri);
     const version = (this.openVersions.get(key) ?? OPEN_DOCUMENT_VERSION) + 1;
+    const previousVersion = this.openVersions.get(key);
 
-    // Diagnostics for the old content are stale until the server publishes for the new version.
+    // Diagnostics for the old content are stale until the server publishes for the new version. The text and version are
+    // updated before the write is queued so a concurrent request snapshot and outbound write order agree with them.
     this.diagnostics.delete(uriKey(hostUri));
-
-    await this.notifyWithBackpressure('textDocument/didChange', {
-      textDocument: { uri, version },
-      contentChanges: [{ text: content }]
-    });
-
-    this.assertCurrentConnection(child, connectionGeneration);
     this.openTexts.set(key, content);
     this.openVersions.set(key, version);
-    this.throwIfTerminal();
+
+    try {
+      await this.notifyWithBackpressure('textDocument/didChange', {
+        textDocument: { uri, version },
+        contentChanges: [{ text: content }]
+      });
+
+      this.assertCurrentConnection(child, connectionGeneration);
+      this.throwIfTerminal();
+    } catch (error) {
+      if (this.openTexts.get(key) === content) {
+        this.openTexts.set(key, sentText);
+        if (previousVersion === undefined) this.openVersions.delete(key);
+        else this.openVersions.set(key, previousVersion);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -1182,8 +1219,12 @@ export class LspClient {
   /**
    * Get document symbols
    */
-  async documentSymbols(filePath: string): Promise<DocumentSymbol[] | SymbolInformation[] | null> {
+  async documentSymbols(
+    filePath: string,
+    captureOpenText?: (openText: (filePath: string) => string | undefined) => void
+  ): Promise<DocumentSymbol[] | SymbolInformation[] | null> {
     const uri = await this.prepareDocument(filePath);
+    captureOpenText?.(this.captureOpenTexts());
     const result = await this.request<DocumentSymbol[] | SymbolInformation[] | null>('textDocument/documentSymbol', {
       textDocument: { uri }
     });
@@ -1315,8 +1356,15 @@ export class LspClient {
   /**
    * Rename a symbol
    */
-  async rename(filePath: string, line: number, character: number, newName: string): Promise<WorkspaceEdit | null> {
+  async rename(
+    filePath: string,
+    line: number,
+    character: number,
+    newName: string,
+    captureOpenText?: (openText: (filePath: string) => string | undefined) => void
+  ): Promise<WorkspaceEdit | null> {
     const uri = await this.prepareDocument(filePath);
+    captureOpenText?.(this.captureOpenTexts());
     const result = await this.request<WorkspaceEdit | null>('textDocument/rename', {
       textDocument: { uri },
       position: { line, character },

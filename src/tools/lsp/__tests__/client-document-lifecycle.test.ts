@@ -716,6 +716,63 @@ describe('LspClient disk-backed document refresh', () => {
   });
 });
 
+describe('LspClient diagnostic versions', () => {
+  it('ignores diagnostics published for a superseded document version', async () => {
+    vi.useFakeTimers();
+    const workspace = mkdtempSync(join(tmpdir(), 'lsp-client-diagnostic-version-'));
+    const file = join(workspace, 'a.ts');
+    writeFileSync(file, 'const value = 1;');
+    const stdin = Object.assign(new EventEmitter(), { write: vi.fn(() => true) });
+    const client = new LspClient(workspace, SERVER_CONFIG);
+    (client as unknown as { process: { stdin: typeof stdin } }).process = { stdin };
+    const uri = pathToFileURL(file).href;
+    const oldDiagnostic = {
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+      severity: 1,
+      message: 'old',
+    };
+    const freshDiagnostic = { ...oldDiagnostic, message: 'fresh' };
+    const state = client as unknown as {
+      handleNotification: (notification: Record<string, unknown>) => void;
+    };
+
+    try {
+      const first = client.openDocument(file);
+      await vi.advanceTimersByTimeAsync(100);
+      await first;
+      writeFileSync(file, 'const value = 2;');
+      await client.openDocument(file);
+
+      let settled = false;
+      const waiting = client.waitForDiagnostics(file, 5_000).then(() => {
+        settled = true;
+      });
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri, version: 1, diagnostics: [oldDiagnostic] },
+      });
+      await Promise.resolve();
+
+      expect(settled).toBe(false);
+      expect(client.getDiagnostics(file)).toEqual([]);
+
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri, version: 2, diagnostics: [freshDiagnostic] },
+      });
+      await waiting;
+
+      expect(settled).toBe(true);
+      expect(client.getDiagnostics(file)).toEqual([freshDiagnostic]);
+    } finally {
+      vi.useRealTimers();
+      rmSync(workspace, { recursive: true });
+    }
+  });
+});
+
 describe('LspClient diagnostic waiters', () => {
   it('keeps later waiters registered when an earlier waiter times out', async () => {
     vi.useFakeTimers();

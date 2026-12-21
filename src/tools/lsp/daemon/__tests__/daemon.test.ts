@@ -311,7 +311,9 @@ describe('LSP daemon server and client', () => {
 
     await server.close();
 
-    await expect(pending).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    const error = await pending.catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(LspDaemonUnavailableError);
+    expect((error as LspDaemonUnavailableError).dispatched).toBe(true);
   });
 
   it('each call is answered with the output settings it carries, so two sessions on one daemon get their own output', async () => {
@@ -1067,6 +1069,25 @@ describe('LSP tools routed through the daemon', () => {
     await expect(hover.handler({ file: 'a.ts', line: 1, character: 0 })).rejects.toThrow('tool failed in the daemon');
   });
 
+  it('does not fall back to the local write tool when the daemon connection is lost after dispatch', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    process.env.OMC_LSP_APPLY = '1';
+    vi.resetModules();
+    const { LspDaemonUnavailableError: Unavailable } = await import('../client.js');
+    const callLspDaemon = vi.fn<CallLspDaemon>(async () => {
+      throw new Unavailable('LSP daemon connection closed', true);
+    });
+    vi.doMock('../ensure.js', () => ({ callLspDaemon }));
+    const lsp = await import('../../../lsp-tools.js');
+    const replace = (lsp.lspTools as unknown as Handled[]).find((tool) => tool.name === 'lsp_replace_symbol');
+    expect(replace).toBeDefined();
+
+    await expect(replace!.handler({ file: 'a.ts', symbol: 'add', new_body: 'function add() {}' })).rejects.toThrow(
+      'LSP daemon connection closed',
+    );
+    expect(callLspDaemon).toHaveBeenCalledTimes(1);
+  });
+
   it('gives lsp_diagnostics_directory its own whole-scan timeout', async () => {
     process.env.OMC_LSP_DAEMON = '1';
     vi.resetModules();
@@ -1104,6 +1125,31 @@ describe('LSP tools routed through the daemon', () => {
     expect(callLspDaemon).toHaveBeenCalledTimes(1);
     expect(callLspDaemon.mock.calls[0][3]).toBe(longestStart + LSP_DOCUMENT_OPEN_SETTLE_MS + waitAfterStart);
     expect(callLspDaemon.mock.calls[0][3]).toBeGreaterThan(longestStart + DEFAULT_LSP_REQUEST_TIMEOUT_MS);
+  });
+
+  it('gives lsp_replace_symbol a budget covering its outline request, document opens and post-write diagnostics wait', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    process.env.OMC_LSP_APPLY = '1';
+    delete process.env.OMC_LSP_TIMEOUT_MS;
+    vi.resetModules();
+    const callLspDaemon = vi.fn<CallLspDaemon>(async () => ({ content: [] }));
+    vi.doMock('../ensure.js', () => ({ callLspDaemon }));
+    const lsp = await import('../../../lsp-tools.js');
+    const replace = (lsp.lspTools as unknown as Handled[]).find((tool) => tool.name === 'lsp_replace_symbol');
+    expect(replace).toBeDefined();
+
+    await replace!.handler({ file: 'a.ts', symbol: 'add', new_body: 'function add() {}' });
+
+    const { DEFAULT_LSP_REQUEST_TIMEOUT_MS, LSP_DOCUMENT_OPEN_SETTLE_MS, LSP_SERVERS } = await import('../../../lsp/index.js');
+    const longestStart = Math.max(
+      DEFAULT_LSP_REQUEST_TIMEOUT_MS,
+      ...Object.values(LSP_SERVERS).map((server) => server.initializeTimeoutMs ?? 0),
+    );
+    const diagnosticsWait = Math.max(DEFAULT_LSP_REQUEST_TIMEOUT_MS, lsp.LSP_DIAGNOSTICS_WAIT_MS);
+    expect(callLspDaemon).toHaveBeenCalledTimes(1);
+    expect(callLspDaemon.mock.calls[0][3]).toBe(
+      longestStart + 2 * LSP_DOCUMENT_OPEN_SETTLE_MS + DEFAULT_LSP_REQUEST_TIMEOUT_MS + diagnosticsWait,
+    );
   });
 });
 

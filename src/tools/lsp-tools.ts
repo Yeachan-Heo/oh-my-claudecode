@@ -103,10 +103,14 @@ async function withLspClient<T>(
  * Write a WorkspaceEdit to disk, then close each changed document so the server
  * reads the new content on its next request.
  */
-async function applyEditToDisk(client: LspClient, edit: WorkspaceEdit): Promise<string> {
+async function applyEditToDisk(
+  client: LspClient,
+  edit: WorkspaceEdit,
+  openText: (filePath: string) => string | undefined = (filePath) => client.getOpenDocumentText(filePath)
+): Promise<string> {
   const applied = applyWorkspaceEdit(edit, {
     workspaceRoot: client.rootDirectory,
-    openText: (filePath) => client.getOpenDocumentText(filePath),
+    openText,
   });
   for (const filePath of applied.files) {
     await client.closeDocument(filePath);
@@ -393,12 +397,15 @@ export const lspRenameTool: ToolDefinition<{
     return withLspClient(file, 'rename', async (client) => {
       // The positions come from the server's copies of the documents: reload them so an edit made on disk is seen.
       if (apply && lspApplyEnabled()) await client!.reloadOpenDocuments();
-      const edit = await client!.rename(file, line - 1, character, newName);
+      let openText: ((filePath: string) => string | undefined) | undefined;
+      const edit = await client!.rename(file, line - 1, character, newName, (snapshot) => {
+        openText = snapshot;
+      });
       if (!edit) {
         return 'Rename failed or no edits returned';
       }
       if (apply && lspApplyEnabled()) {
-        return applyEditToDisk(client!, edit);
+        return applyEditToDisk(client!, edit, openText);
       }
 
       const { files, edits } = countEdits(edit);
@@ -437,7 +444,10 @@ export const lspReplaceSymbolTool: ToolDefinition<{
     return withLspClient(file, 'replace symbol', async (client) => {
       // The outline comes from the server's copies of the documents: reload them so the ranges match the file on disk.
       await client!.reloadOpenDocuments();
-      const outline = flattenSymbols((await client!.documentSymbols(file)) ?? []);
+      let openText: ((filePath: string) => string | undefined) | undefined;
+      const outline = flattenSymbols((await client!.documentSymbols(file, (snapshot) => {
+        openText = snapshot;
+      })) ?? []);
       const matches = outline.filter((candidate) => candidate.name === symbol);
       if (matches.length === 0) {
         const names = [...new Set(outline.map((candidate) => candidate.name))].slice(0, 50);
@@ -453,14 +463,14 @@ export const lspReplaceSymbolTool: ToolDefinition<{
           [pathToFileURL(resolve(file)).href]: [{ range: matches[0].range, newText: new_body }]
         }
       };
-      const summary = await applyEditToDisk(client!, edit);
+      const summary = await applyEditToDisk(client!, edit, openText);
 
       await client!.openDocument(file);
       let diagnostics: Diagnostic[];
       if (client!.supportsPullDiagnostics) {
         diagnostics = await client!.pullDiagnostics(file);
       } else {
-        await client!.waitForDiagnostics(file, 30_000);
+        await client!.waitForDiagnostics(file, LSP_DIAGNOSTICS_WAIT_MS);
         diagnostics = client!.getDiagnostics(file);
       }
       if (diagnostics.length === 0) {
@@ -640,7 +650,9 @@ export const LSP_DIAGNOSTICS_WAIT_MS = 30_000;
 /**
  * Client-side bound for one routed call. Other local calls start their server (up to the longest initialize timeout), open the
  * document, and then make one request. lsp_diagnostics also waits up to LSP_DIAGNOSTICS_WAIT_MS on servers that push
- * diagnostics, so its bound covers that full wait. Directory diagnostics scans many files and gets its own whole-scan bound.
+ * diagnostics, so its bound covers that full wait. lsp_replace_symbol reloads the document, requests its outline, reopens
+ * the written file and then waits for diagnostics, so its bound covers all of those phases. Directory diagnostics scans
+ * many files and gets its own whole-scan bound.
  */
 function daemonCallTimeoutMs(toolName: string): number {
   if (toolName === 'lsp_diagnostics_directory') {
@@ -650,9 +662,14 @@ function daemonCallTimeoutMs(toolName: string): number {
     DEFAULT_LSP_REQUEST_TIMEOUT_MS,
     ...Object.values(LSP_SERVERS).map((server) => server.initializeTimeoutMs ?? 0),
   );
-  const waitAfterStart = toolName === 'lsp_diagnostics'
-    ? Math.max(DEFAULT_LSP_REQUEST_TIMEOUT_MS, LSP_DIAGNOSTICS_WAIT_MS)
-    : DEFAULT_LSP_REQUEST_TIMEOUT_MS;
+  const diagnosticsWait = Math.max(DEFAULT_LSP_REQUEST_TIMEOUT_MS, LSP_DIAGNOSTICS_WAIT_MS);
+  if (toolName === 'lsp_replace_symbol') {
+    return Math.min(
+      longestStart + 2 * LSP_DOCUMENT_OPEN_SETTLE_MS + DEFAULT_LSP_REQUEST_TIMEOUT_MS + diagnosticsWait,
+      MAX_TIMER_MS,
+    );
+  }
+  const waitAfterStart = toolName === 'lsp_diagnostics' ? diagnosticsWait : DEFAULT_LSP_REQUEST_TIMEOUT_MS;
   return Math.min(longestStart + LSP_DOCUMENT_OPEN_SETTLE_MS + waitAfterStart, MAX_TIMER_MS);
 }
 
@@ -671,7 +688,7 @@ function routeThroughDaemon<T extends { name: string; handler: (args: any) => Pr
         const { callLspDaemon } = await import('./lsp/daemon/ensure.js');
         return await callLspDaemon(tool.name, args, currentOutputContext(), timeoutMs);
       } catch (error) {
-        if (!(error instanceof LspDaemonUnavailableError)) throw error;
+        if (!(error instanceof LspDaemonUnavailableError) || error.dispatched) throw error;
         if (!daemonFallbackReported) {
           daemonFallbackReported = true;
           console.error(`LSP daemon unavailable, using local LSP tools: ${error.message}`);
