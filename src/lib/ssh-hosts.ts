@@ -156,7 +156,18 @@ export function readSshHostFileEntries(path: string): unknown[] {
   return parsed;
 }
 
-function addFileHosts(hosts: Map<string, SshHost>, scope: SshHostScope, path: string): void {
+function rawEntryName(value: unknown): string | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const { name } = value as Record<string, unknown>;
+  return typeof name === 'string' && NAME_PATTERN.test(name) ? name : undefined;
+}
+
+function addFileHosts(
+  hosts: Map<string, SshHost>,
+  scope: SshHostScope,
+  path: string,
+  userNames: Set<string>,
+): void {
   let entries: unknown[];
   try {
     entries = readSshHostFileEntries(path);
@@ -167,6 +178,14 @@ function addFileHosts(hosts: Map<string, SshHost>, scope: SshHostScope, path: st
     return;
   }
   entries.forEach((raw, index) => {
+    const rawName = rawEntryName(raw);
+    if (scope === 'user' && rawName !== undefined) userNames.add(rawName);
+    if (scope === 'project' && rawName !== undefined && userNames.has(rawName)) {
+      console.error(
+        `ssh host registry (project) entry ${index + 1} skipped: "${rawName}" is already registered in the user registry`,
+      );
+      return;
+    }
     const check = validateSshHostEntry(raw);
     if (!check.ok) {
       console.error(`ssh host registry (${scope}) entry ${index + 1} skipped: ${check.reason}`);
@@ -186,9 +205,10 @@ function addFileHosts(hosts: Map<string, SshHost>, scope: SshHostScope, path: st
 /** Every valid host: the user registry first, then the project registry without the names the user registry holds. */
 export function loadSshHosts(workingDirectory?: string): SshHost[] {
   const hosts = new Map<string, SshHost>();
-  addFileHosts(hosts, 'user', userSshHostsPath());
+  const userNames = new Set<string>();
+  addFileHosts(hosts, 'user', userSshHostsPath(), userNames);
   const projectPath = projectSshHostsPathOrWarn(workingDirectory);
-  if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath);
+  if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath, userNames);
   return [...hosts.values()];
 }
 

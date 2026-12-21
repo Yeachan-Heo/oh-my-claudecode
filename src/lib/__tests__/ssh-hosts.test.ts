@@ -118,6 +118,13 @@ describe('loadSshHosts', () => {
     expect(warnings.join('\n')).toContain('prod');
   });
 
+  it('keeps a user name reserved when its user entry fails validation, instead of falling back to the project entry', () => {
+    writeUserHosts([{ name: 'prod', host: 'user.example.com', key: join(root, 'missing-key') }]);
+    writeProjectHosts([{ name: 'prod', host: 'project.example.com' }]);
+    expect(loadSshHosts()).toEqual([]);
+    expect(warnings.join('\n')).toContain('"prod" is already registered in the user registry');
+  });
+
   it('skips an invalid entry with a warning and keeps the valid ones', () => {
     writeUserHosts([
       { name: 'good', host: 'good.example.com' },
