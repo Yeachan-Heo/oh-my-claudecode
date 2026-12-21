@@ -1931,6 +1931,8 @@ async function main() {
       return;
     }
     stopInput = data;
+    // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
+    clearDeckEntry(data.session_id || data.sessionId);
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
@@ -2713,7 +2715,6 @@ async function main() {
       }
     }
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
-    clearDeckEntry(data.session_id || data.sessionId); // the turn ended without a block: no action is pending (Stream Deck entry)
     writeChildRalphRelease();
     emit(await releaseOutput(directory, sessionId, hasValidSessionId));
   } catch (error) {

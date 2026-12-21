@@ -3924,6 +3924,7 @@ async function main() {
           sessionId: data.session_id || data.sessionId || '',
           kind: 'question',
           toolName,
+          toolUseId: data.tool_use_id || data.toolUseId || null,
           question: questions.map(q => q?.question || '').filter(Boolean).join('; '),
           env: process.env,
         });

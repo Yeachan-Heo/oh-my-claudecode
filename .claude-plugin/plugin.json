@@ -97,6 +97,7 @@
     "./skills/skillify/",
     "./skills/stacked-delivery/",
     "./skills/statechart/",
+    "./skills/streamdeck-cmux/",
     "./skills/task-list/",
     "./skills/tdd/",
     "./skills/teach/",
