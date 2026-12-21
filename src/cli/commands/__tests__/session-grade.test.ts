@@ -307,6 +307,22 @@ describe('omc session grade', () => {
     expect(report.results[0].graders[0].detail).toContain('2 of 3');
   });
 
+  it('stores no llm grade when the advisor cannot run, so the next run with a working advisor grades again', async () => {
+    writeJsonl(transcriptPath(), passingRows());
+    ageFile(transcriptPath(), HOUR_MS);
+    const graders = writeGraders('g.json', [{ type: 'llm', criterion: 'the tests were run' }]);
+    vi.stubEnv('OMC_ASK_ADVISOR_SCRIPT', join(root, 'missing-advisor.cjs'));
+
+    expect(await sessionGradeCommand(SESSION, { graders, json: true, workingDirectory: repoRoot }, newLogger())).toBe(2);
+
+    const stub = join(root, 'advisor-pass.cjs');
+    writeFileSync(stub, "process.stdout.write('PASS\\nlooks right\\n');", 'utf-8');
+    vi.stubEnv('OMC_ASK_ADVISOR_SCRIPT', stub);
+    const second = newLogger();
+    expect(await sessionGradeCommand(SESSION, { graders, json: true, workingDirectory: repoRoot }, second)).toBe(0);
+    expect(parseJsonLog(second)).toMatchObject({ graded: [SESSION], unchanged: [] });
+  });
+
   it('records a CI verdict: unchanged on a repeat, replaced by a new verdict, read back by grades', async () => {
     writeJsonl(transcriptPath(), passingRows());
     ageFile(transcriptPath(), HOUR_MS);

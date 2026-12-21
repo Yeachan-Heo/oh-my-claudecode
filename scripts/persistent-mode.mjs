@@ -29,6 +29,7 @@ import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
 import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
+import { offRecordMarkedSync } from "./lib/off-record-gate.mjs";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
 import { JEV_POINTS } from "./lib/jev-points.mjs";
@@ -43,6 +44,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const SAFE_CONTINUE = { continue: true, suppressOutput: true };
+// One turn ends once: the coordinator's turn_completed row is written by the first exit that ends the turn.
+let turnRecorded = false;
 // Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the
 // Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
@@ -141,6 +144,8 @@ function getSafetyTimeoutMs() {
 }
 
 function writeSafeContinue(onFlushed) {
+  // The safety exits (the watchdog, an exception in main) end the turn too, so they record it like an emitted release.
+  recordTurnEnd();
   let settled = false;
   const finish = () => {
     if (settled) return;
@@ -586,6 +591,8 @@ function recordIdleNotificationSent(stateDir) {
 
 function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
   if (process.env.OMC_NOTIFY === "0") return false;
+  // An off-record session sends nothing out; the built notification module this child loads does not check it.
+  if (offRecordMarkedSync(sessionId)) return false;
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return false;
@@ -1866,11 +1873,26 @@ const wholeTexts = [];
 // recorded in the session coordinator's log from here, so every release path records it, not only the last one. A block never
 // ends the turn. turnEnds: false is for the one release that leaves the turn open (owned async work still running).
 let stopInput = null;
+// The channel stream module, loaded only when OMC_CHANNEL_STREAM is set (it reads dist/ at load time).
+let channelStreamRows = null;
+/** Channel stream end row (OMC_CHANNEL_STREAM): every exit that lets the turn end writes it, so the reply daemon settles the draft. */
+function recordChannelStopRow() {
+  try {
+    channelStreamRows?.recordChannelStreamRow("Stop", stopInput, stopInput.cwd || stopInput.directory || process.cwd());
+  } catch { /* never breaks the hook */ }
+}
+
+function recordTurnEnd() {
+  if (turnRecorded || !stopInput) return;
+  turnRecorded = true;
+  recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
+}
+
 function emit(output, { turnEnds = true } = {}) {
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
-  if (turnEnds && stopInput && output?.continue === true && output.decision !== "block") {
-    recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
-  }
+  if (turnEnds && stopInput && output?.decision !== "block") recordChannelStopRow();
+  // A release (continue true) and a stop of the host (continue false) both end the turn; a block keeps it running.
+  if (turnEnds && (output?.continue === true || output?.continue === false) && output.decision !== "block") recordTurnEnd();
 }
 
 // The reviewer prompt that the bridge composes quotes the original task, the completion claim and the earlier reviewer feedback
@@ -1959,6 +1981,13 @@ async function main() {
       return;
     }
     stopInput = data;
+    // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
+    clearDeckEntry(data.session_id || data.sessionId);
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        channelStreamRows = await import(new URL("./lib/progress-draft.mjs", import.meta.url).href);
+      } catch { /* never breaks the hook */ }
+    }
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
@@ -2755,23 +2784,17 @@ async function main() {
     }
 
     // No blocking needed
-    // Channel stream (OMC_CHANNEL_STREAM): the turn ends here, before the cooldown, so every end reaches the reply daemon.
-    if (process.env.OMC_CHANNEL_STREAM) {
-      try {
-        (await import(new URL("./lib/progress-draft.mjs", import.meta.url).href)).recordChannelStreamRow("Stop", data, directory);
-      } catch { /* never breaks the hook */ }
-    }
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }
     }
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
-    clearDeckEntry(data.session_id || data.sessionId); // the turn ended without a block: no action is pending (Stream Deck entry)
     writeChildRalphRelease();
     emit(await releaseOutput(directory, sessionId, hasValidSessionId));
   } catch (error) {
     // On any error, allow stop rather than blocking forever
+    if (stopInput) recordChannelStopRow();
     try {
       process.stderr.write(`[persistent-mode] Error: ${error?.message || error}\n`);
     } catch {

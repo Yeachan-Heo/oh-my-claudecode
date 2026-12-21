@@ -1,7 +1,7 @@
 /**
  * Undo command - removes the last automatic turn commit (OMC_AUTO_COMMIT=1).
  *
- * Only a HEAD that carries an OMC-Session trailer, is not in any remote branch, and whose files have no uncommitted
+ * Only a HEAD that carries an OMC-Session trailer, is not in any remote branch, and whose tracked files have no uncommitted
  * changes can be undone. The undo records a pre-undo checkpoint first, so the removed state can be restored.
  */
 
@@ -41,17 +41,32 @@ export function undoLastAutoCommit(cwd: string, options: { yes: boolean }): Undo
   const session = /^OMC-Session: (\S+)$/m.exec(body);
   if (!session) return refuse('HEAD is not an automatic turn commit (no OMC-Session trailer); nothing undone');
 
-  let remoteBranches = '';
+  // A failed check refuses: only an empty, successful answer means the commit is in no remote branch.
+  let remoteBranches: string;
   try {
     remoteBranches = git(root, ['branch', '-r', '--contains', 'HEAD']);
   } catch {
-    remoteBranches = '';
+    return refuse('could not check the remote branches; undo refused');
   }
   if (remoteBranches !== '') return refuse(`HEAD is pushed (in a remote branch); undo would rewrite shared history: ${sha.slice(0, 12)}`);
 
   const files = git(root, ['show', '--name-only', '--format=', 'HEAD']).split('\n').filter(Boolean);
-  if (files.length > 0 && git(root, ['status', '--porcelain', '--', ...files]) !== '') {
-    return refuse('the files of HEAD have uncommitted changes; undo would discard them');
+  // The reset below is --hard: it discards every tracked change, not only the files of HEAD (untracked files stay).
+  if (git(root, ['status', '--porcelain', '--untracked-files=no']) !== '') {
+    return refuse('tracked files have uncommitted changes; undo would discard them');
+  }
+
+  // The reset writes the files of HEAD~1 over the working tree: an untracked file at one of those paths would be lost.
+  const untracked = new Set(git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean));
+  let previous: string[];
+  try {
+    previous = git(root, ['ls-tree', '-r', '-z', '--name-only', 'HEAD~1']).split('\0').filter(Boolean);
+  } catch {
+    return refuse('HEAD has no parent commit to return to; undo refused');
+  }
+  const overwritten = previous.filter((path) => untracked.has(path));
+  if (overwritten.length > 0) {
+    return refuse(`untracked file(s) would be overwritten by undo: ${overwritten.join(', ')}`);
   }
 
   const short = sha.slice(0, 12);

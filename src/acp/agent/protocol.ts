@@ -66,9 +66,12 @@ class AcpAgentServer {
     );
   }
 
-  /** Ends every conversation: their prompt input closes, so the SDK finishes its turns and exits. */
+  /** Ends every conversation: a running turn is interrupted, then the prompt input closes so the SDK exits. */
   closeSessions(): void {
-    for (const { session } of this.sessions.values()) session.close();
+    for (const { session } of this.sessions.values()) {
+      void session.cancel().catch(() => undefined);
+      session.close();
+    }
   }
 
   private async dispatch(method: string, params: unknown): Promise<unknown> {
@@ -144,7 +147,11 @@ class AcpAgentServer {
       onSessionId: (sdkSessionId) => {
         record.sdkSessionId = sdkSessionId;
         record.updatedAt = new Date().toISOString();
-        saveAgentSession(record);
+        try {
+          saveAgentSession(record);
+        } catch (error) {
+          console.error(`could not save the session record: ${String(error)}`);
+        }
       },
     });
     this.sessions.set(record.id, { session, record });

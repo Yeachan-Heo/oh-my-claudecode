@@ -46,7 +46,10 @@ beforeEach(async () => {
         response.end("{}");
         return;
       }
-      response.end(JSON.stringify({ data: mentions }));
+      // Like X: only the mentions newer than since_id come back.
+      const since = new URL(request.url, "http://x").searchParams.get("since_id");
+      const visible = mentions.filter((item) => since === null || BigInt((item as { id: string }).id) > BigInt(since));
+      response.end(JSON.stringify({ data: visible }));
     } else if (request.method === "POST" && request.url === "/2/tweets") {
       posts.push(JSON.parse(body));
       response.end(JSON.stringify({ data: { id: String(900 + posts.length) } }));
@@ -66,6 +69,10 @@ afterEach(async () => {
 });
 
 function options(overrides: Partial<XPollOptions> = {}): XPollOptions {
+  // Unless a test names its own state file, the first poll has a baseline (sinceId), so the mentions are answered.
+  if (overrides.stateFile === undefined && !existsSync(join(dir, "x-state.json"))) {
+    writeFileSync(join(dir, "x-state.json"), JSON.stringify({ sinceId: "1" }));
+  }
   return {
     apiBase: base,
     botUserId: "777",
@@ -116,7 +123,10 @@ describe("X mention adapter", () => {
     await pollXMentions(options({ guests: { enabled: true, perAuthorPerDay: 5 } }));
 
     expect(stubRuns()).toHaveLength(5);
-    expect(stubRuns().every((line) => line.includes("--allowedTools Read,Grep,Glob"))).toBe(true);
+    // A guest run gets no tools and no MCP servers, and always a new session: the stub logs
+    // `-p --tools  --strict-mcp-config --session-id <id> <prompt>` with the empty argument blank.
+    expect(stubRuns().every((line) => /^-p --tools {2}--strict-mcp-config --session-id /.test(line))).toBe(true);
+    expect(stubRuns().some((line) => line.includes("Read"))).toBe(false);
     expect(posts).toHaveLength(5);
     const state = JSON.parse(readFileSync(join(dir, "x-state.json"), "utf-8")) as { guestRuns: Record<string, number> };
     expect(state.guestRuns["222"]).toBe(5);
@@ -168,5 +178,27 @@ describe("X adapter config", () => {
 
   it("rejects an enabled adapter without allowFrom, so no author is trusted by default", () => {
     expect(() => parseXReplyConfig({ ...enabled, allowFrom: [] })).toThrow("x adapter needs allowFrom");
+  });
+});
+
+describe("X mention adapter polling", () => {
+  it("only sets the baseline on the first poll: mentions written before it run no agent", async () => {
+    mentions = [mention("900", "111", "@bot old question")];
+
+    await pollXMentions(options({ stateFile: join(dir, "fresh-state.json") }));
+
+    expect(stubRuns()).toEqual([]);
+    expect(posts).toEqual([]);
+    expect(JSON.parse(readFileSync(join(dir, "fresh-state.json"), "utf-8")).sinceId).toBe("900");
+  });
+
+  it("does not answer a mention again on the next poll", async () => {
+    mentions = [mention("900", "111", "@bot hi")];
+
+    await pollXMentions(options());
+    await pollXMentions(options());
+
+    expect(stubRuns()).toHaveLength(1);
+    expect(posts).toHaveLength(1);
   });
 });

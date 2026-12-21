@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 const SLUG_LENGTH = 40;
@@ -55,11 +55,19 @@ export class ChatRegistry {
 
   private load(): Record<string, RegistryEntry> {
     if (!existsSync(this.file)) return {};
-    return JSON.parse(readFileSync(this.file, 'utf8')) as Record<string, RegistryEntry>;
+    try {
+      return JSON.parse(readFileSync(this.file, 'utf8')) as Record<string, RegistryEntry>;
+    } catch {
+      // Starting over would give the known chats new projects, so the damaged file is kept and the owner decides.
+      copyFileSync(this.file, `${this.file}.bad`);
+      throw new Error(`${this.file} is damaged; a copy is kept as .bad, and the file must be fixed or moved aside`);
+    }
   }
 
   private save(entries: Record<string, RegistryEntry>): void {
     mkdirSync(dirname(this.file), { recursive: true });
-    writeFileSync(this.file, `${JSON.stringify(entries, null, 2)}\n`, { mode: 0o600 });
+    const temp = `${this.file}.${process.pid}.tmp`;
+    writeFileSync(temp, `${JSON.stringify(entries, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temp, this.file);
   }
 }

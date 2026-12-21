@@ -77,6 +77,114 @@ describe("createCheckpoint", () => {
     expect(entries[0].createdAt).toBeTruthy();
   });
 
+  it("publishes the shadow commit under a custom ref prefix", () => {
+    const dir = makeRepo();
+    const id = createCheckpoint(dir, "scoped", { refPrefix: "refs/omc/sandboxes/abc/" });
+
+    expect(git(dir, ["for-each-ref", "refs/omc/checkpoints/"])).toBe("");
+    expect(git(dir, ["for-each-ref", "refs/omc/sandboxes/abc/"])).toContain(id);
+    // The checkpoint namespace, and so list and rollback, does not see a scoped snapshot.
+    expect(listCheckpoints(dir)).toEqual([]);
+  });
+
+  it("captures a materialized file a sparse checkout still marks skip-worktree", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    mkdirSync(join(dir, "other"), { recursive: true });
+    writeFileSync(join(dir, "sub", "included.txt"), "in\n");
+    writeFileSync(join(dir, "other", "tracked.txt"), "out\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add dirs"]);
+    git(dir, ["sparse-checkout", "init", "--cone"]);
+    git(dir, ["sparse-checkout", "set", "sub"]);
+    // Materialized again and edited, but the index still marks it skip-worktree.
+    mkdirSync(join(dir, "other"), { recursive: true });
+    writeFileSync(join(dir, "other", "tracked.txt"), "edited\n");
+    git(dir, ["update-index", "--skip-worktree", "other/tracked.txt"]);
+
+    const id = createCheckpoint(dir, "materialized");
+
+    const tree = git(dir, ["rev-parse", `${id}^{tree}`]);
+    expect(git(dir, ["show", `${tree}:other/tracked.txt`])).toBe("edited");
+  });
+
+  it("rejects a ref prefix outside refs/", () => {
+    const dir = makeRepo();
+    expect(() => createCheckpoint(dir, "x", { refPrefix: "heads/main/" })).toThrow(CheckpointError);
+  });
+
+  it("captures a live replacement of a sparse-excluded directory", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "outside"), { recursive: true });
+    writeFileSync(join(dir, "outside", "child.txt"), "child\n");
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    writeFileSync(join(dir, "sub", "included.txt"), "in\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add dirs"]);
+    git(dir, ["sparse-checkout", "init", "--cone"]);
+    git(dir, ["sparse-checkout", "set", "sub"]);
+    // The excluded directory is replaced by a regular file while its old child stays skip-worktree.
+    rmSync(join(dir, "outside"), { recursive: true, force: true });
+    writeFileSync(join(dir, "outside"), "replacement\n");
+
+    const id = createCheckpoint(dir, "replacement");
+
+    const tree = git(dir, ["rev-parse", `${id}^{tree}`]);
+    expect(git(dir, ["show", `${tree}:outside`])).toBe("replacement");
+    expect(git(dir, ["ls-tree", "-r", "--name-only", tree]).split("\n")).not.toContain("outside/child.txt");
+  });
+
+  const posixIt = process.platform === "win32" ? it.skip : it;
+
+  posixIt("keeps a non-UTF-8 filename outside the sparse cone", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    writeFileSync(join(dir, "sub", "included.txt"), "in\n");
+    mkdirSync(join(dir, "other"), { recursive: true });
+    const rawName = Buffer.concat([Buffer.from("other/"), Buffer.from([0xff]), Buffer.from(".txt")]);
+    writeFileSync(Buffer.concat([Buffer.from(`${dir}/`), rawName]), "raw\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add raw name"]);
+    git(dir, ["sparse-checkout", "init", "--cone"]);
+    git(dir, ["sparse-checkout", "set", "sub"]);
+    mkdirSync(join(dir, ".omc"), { recursive: true });
+    writeFileSync(join(dir, ".omc", "x"), "");
+
+    const id = createCheckpoint(dir, "raw", { exclude: [".omc"] });
+    const tree = git(dir, ["rev-parse", `${id}^{tree}`]);
+    const names = execFileSync("git", ["ls-tree", "-r", "--name-only", "-z", tree], { cwd: dir });
+
+    // The path is restored byte for byte, not through a UTF-8 round trip that would replace 0xff with U+FFFD.
+    expect(names.includes(rawName)).toBe(true);
+    expect(names.includes(Buffer.from("other/\ufffd.txt", "utf8"))).toBe(false);
+  });
+
+  it("snapshots a sparse checkout whose excluded path sits outside the cone", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    mkdirSync(join(dir, "other"), { recursive: true });
+    writeFileSync(join(dir, "sub", "included.txt"), "in\n");
+    writeFileSync(join(dir, "other", "tracked.txt"), "out\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add sub"]);
+    git(dir, ["sparse-checkout", "init", "--cone"]);
+    git(dir, ["sparse-checkout", "set", "sub"]);
+    // The provider's own bookkeeping sits outside the cone and is not ignored.
+    mkdirSync(join(dir, ".omc", "state", "sandbox"), { recursive: true });
+    writeFileSync(join(dir, ".omc", "state", "sandbox", "registry-1.json.lock"), "");
+
+    const id = createCheckpoint(dir, "sparse", { exclude: [".omc"] });
+
+    const tree = git(dir, ["rev-parse", `${id}^{tree}`]);
+    // The tracked file outside the cone is absent from the working tree but still part of the snapshot.
+    expect(git(dir, ["ls-tree", "-r", "--name-only", tree]).split("\n").sort()).toEqual([
+      ".gitignore",
+      "base.txt",
+      "other/tracked.txt",
+      "sub/included.txt",
+    ]);
+  });
+
   it("fails outside a git repository", () => {
     const outside = mkdtempSync(join(tmpdir(), "omc-no-repo-"));
     tempDirs.push(outside);
@@ -364,15 +472,29 @@ describe("pruneCheckpoints and checkpointIdForTurn", () => {
     createCheckpoint(dir, "manual");
     for (let turn = 1; turn <= 3; turn++) {
       writeFileSync(join(dir, "base.txt"), `v${turn + 1}\n`);
+      // Refs are ordered by commit time with one-second resolution: one second apart keeps the order of the turns.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
       createCheckpoint(dir, `auto t${turn} main: task`);
     }
 
     const removed = pruneCheckpoints(dir, { prefix: "auto ", keep: 2, maxAgeMs: Number.MAX_SAFE_INTEGER });
 
     expect(removed).toBe(1);
+    // The oldest auto checkpoint (t1) is the one removed; the newer two and the manual point stay.
     const labels = listCheckpoints(dir).map((entry) => entry.label);
-    expect(labels.filter((label) => label.startsWith("auto "))).toHaveLength(2);
-    expect(labels).toContain("manual");
+    expect([...labels].sort()).toEqual(["auto t2 main: task", "auto t3 main: task", "manual"]);
+  });
+
+  it("takes an automatic point when the latest point is a manual one with the same tree", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    createCheckpoint(dir, "auto t1 main: task");
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+    createCheckpoint(dir, "manual");
+
+    createCheckpoint(dir, "auto t2 main: task", { skipIfUnchanged: true });
+
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toContain("auto t2 main: task");
   });
 
   it("removes auto checkpoints older than maxAgeMs", () => {

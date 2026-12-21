@@ -14,7 +14,6 @@ export interface AcpAgentStatus {
     name: 'ACP';
     version: number;
     json_rpc: true;
-    serve_starts_daemon: false;
   };
 }
 
@@ -33,7 +32,7 @@ export function acpAgentStatus(env: NodeJS.ProcessEnv = process.env): AcpAgentSt
     status: enabled ? 'enabled' : 'disabled',
     supported: true,
     enabled,
-    protocol: { name: 'ACP', version: ACP_PROTOCOL_VERSION, json_rpc: true, serve_starts_daemon: false },
+    protocol: { name: 'ACP', version: ACP_PROTOCOL_VERSION, json_rpc: true },
   };
 }
 

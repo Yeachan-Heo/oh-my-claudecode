@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { Command } from 'commander';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -13,7 +14,7 @@ import { ImessageSource, loadPhotonSdk, type PhotonLineConfig } from '../../feat
 import { dedicatedLines } from '../../features/chat-observer/sources/imessage-cloud.js';
 import { imessageConfigPath, readImessageConfig, runImessageSetup } from '../../features/chat-observer/sources/imessage-setup.js';
 import { checkSlackSource, SlackSource, SLACK_POLL_MS, windowStartOf } from '../../features/chat-observer/sources/slack.js';
-import { readSlackSources, runSlackAdd } from '../../features/chat-observer/sources/slack-add.js';
+import { readSlackSources, runSlackAdd, slackNotice } from '../../features/chat-observer/sources/slack-add.js';
 import type { ChatWindow } from '../../features/chat-observer/windows.js';
 
 /** The chat observer is off unless OMC_OBSERVER is exactly 1. */
@@ -75,6 +76,7 @@ async function runReplay(options: ObserveOptions & { replay: string }): Promise<
     onlyChats: options.chat,
     handle,
     log: logLine,
+    replay: true,
   });
   await replayEvents(readReplayFile(options.replay), observer);
 }
@@ -118,12 +120,18 @@ async function runSlack(options: ObserveOptions & { slackSource: string }): Prom
   if (!token) throw new Error('Set OMC_OBSERVER_SLACK_TOKEN to the bot token (xoxb-...).');
   const record = readSlackSources(slackSourcesFile(options.root)).find(source => source.name === options.slackSource);
   if (!record) throw new Error(`No Slack source named "${options.slackSource}". Add one with: omc observe slack add --name ...`);
+  // The saved record must show the members were told, and its notice must be the one whose hash was saved.
+  if (record.membersNotified !== true) throw new Error(`The Slack source "${options.slackSource}" was saved without --members-notified.`);
+  const noticeSha256 = createHash('sha256').update(slackNotice({ name: record.name, backfillDays: record.backfillDays })).digest('hex');
+  if (noticeSha256 !== record.noticeSha256) throw new Error(`The Slack source "${options.slackSource}" does not match its saved notice.`);
+  const addedAt = Date.parse(record.addedAt);
+  if (!Number.isFinite(addedAt)) throw new Error(`The Slack source "${options.slackSource}" has no valid addedAt time.`);
   await checkSlackSource({ token, channelIds: record.channels.map(channel => channel.id) });
   const { contacts, registry } = pathsFor(options.root);
   const source = new SlackSource({
     token,
     channels: record.channels,
-    windowStart: windowStartOf(Date.parse(record.addedAt), record.backfillDays),
+    windowStart: windowStartOf(addedAt, record.backfillDays),
     pollMs: SLACK_POLL_MS,
     log: logLine,
   });
@@ -156,6 +164,8 @@ function requireSwitch(): boolean {
  */
 export function observeCommand(): Command {
   const command = new Command('observe');
+  // Options after `slack add` belong to that subcommand; the parent's --dry-run and --root must not take them.
+  command.enablePositionalOptions();
   command.description('Turn chat groups into wiki notes (off unless OMC_OBSERVER=1)');
   command
     .option('--replay <file>', 'replay a JSONL file of chat events instead of a live source')
@@ -167,6 +177,10 @@ export function observeCommand(): Command {
     .option('--chat <id>', 'keep only this chat (repeatable)', collect, [])
     .action(async (options: ObserveOptions) => {
       if (!requireSwitch()) return;
+      if (options.dryRun && !options.replay) {
+        fail('--dry-run works only with --replay: a live source is not printed.', 2);
+        return;
+      }
       try {
         if (options.replay) {
           await runReplay({ ...options, replay: options.replay });

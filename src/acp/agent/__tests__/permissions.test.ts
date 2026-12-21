@@ -66,6 +66,22 @@ describe('permissions, cancel and modes (06.3)', () => {
     await agent.close();
   });
 
+  it('pre-approves only reads, so Bash, Edit, Write and the OMC tools go through canUseTool', async () => {
+    respond = async function* () {
+      yield resultMessage('s11');
+    };
+    const agent = new AgentHarness(ENV);
+    await openSession(agent);
+
+    const [control] = queryControls;
+    const allowed = control.options.allowedTools as string[];
+    expect(control.options.permissionMode).toBe('default');
+    expect(allowed).toEqual(expect.arrayContaining(['Read', 'Grep']));
+    for (const tool of ['Bash', 'Edit', 'Write', 'Task']) expect(allowed).not.toContain(tool);
+    expect(allowed.some(tool => tool.startsWith('mcp__t__'))).toBe(false);
+    await agent.close();
+  });
+
   it('allow_once lets the tool run with its original input', async () => {
     let verdict: Message | undefined;
     respond = async function* (_text: string, control: QueryControl) {
