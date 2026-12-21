@@ -416,6 +416,8 @@ function sessionProjectRoot(projectRoot: string): string {
 
 function createCodegraphHandler(boundProjectRoot?: string): (args: unknown) => Promise<CodegraphResult> {
   return async (args: unknown): Promise<CodegraphResult> => {
+    // sessionProjectRoot() runs git, so harden Windows executable lookup before it as well as before spawning.
+    hardenWindowsExeSearch();
     const parsed = inputSchema.safeParse(args ?? {});
     if (!parsed.success) {
       return fail(`Invalid input: ${parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`);

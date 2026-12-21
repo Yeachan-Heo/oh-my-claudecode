@@ -10,16 +10,21 @@ import { join } from 'path';
 import { fileURLToPath } from 'url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools } from '../../mcp/tool-registry.js';
-import { codegraphTool, killActiveCodegraphChildren, runCodegraphCli } from '../codegraph-tools.js';
+import { bindCodegraphTool, codegraphTool, killActiveCodegraphChildren, runCodegraphCli } from '../codegraph-tools.js';
 import { shortenSessionId } from '../python-repl/paths.js';
 
 let projectRoot = '';
+let gitProbeEnv: string | undefined;
 
 vi.mock('../../lib/worktree-paths.js', async () => {
   const actual = await vi.importActual('../../lib/worktree-paths.js');
   return {
     ...actual,
     validateWorkingDirectory: vi.fn(() => projectRoot),
+    getGitTopLevel: vi.fn(() => {
+      gitProbeEnv = process.env.NoDefaultCurrentDirectoryInExePath;
+      return projectRoot;
+    }),
   };
 });
 
@@ -33,6 +38,7 @@ let savedPath: string | undefined;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'omc-codegraph-tools-'));
   projectRoot = join(dir, 'project');
+  gitProbeEnv = undefined;
   mkdirSync(projectRoot);
   savedBin = process.env.OMC_CODEGRAPH_BIN;
   savedPath = process.env.PATH;
@@ -927,6 +933,25 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
       }
     }
   }, 30_000);
+
+  it('hardens Windows executable lookup before resolving the session root', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const saved = process.env.NoDefaultCurrentDirectoryInExePath;
+    delete process.env.NoDefaultCurrentDirectoryInExePath;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      fakeCli({
+        stdout: JSON.stringify({ initialized: true, projectPath: projectRoot, fileCount: 0, nodeCount: 0, edgeCount: 0 }),
+      });
+      const result = await bindCodegraphTool(projectRoot).handler({ op: 'status' });
+      expect(result.isError).toBeFalsy();
+      expect(gitProbeEnv).toBe('1');
+    } finally {
+      Object.defineProperty(process, 'platform', platform!);
+      if (saved === undefined) delete process.env.NoDefaultCurrentDirectoryInExePath;
+      else process.env.NoDefaultCurrentDirectoryInExePath = saved;
+    }
+  });
 
   it('hardens Windows executable lookup before spawning the CLI', async () => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform');
