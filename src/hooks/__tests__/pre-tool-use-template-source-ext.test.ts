@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -155,6 +155,32 @@ describe('pre-tool-use template source extension detection', () => {
       const output = runPreToolUseHookRaw('Write', { file_path: allowed }, '/home/project', env);
       expect(hasDelegationNotice(output)).toBe(!hostIsWindows);
       expect(hasDelegationNotice(runPreToolUseHookRaw('Write', { file_path: rejected }, '/home/project', env))).toBe(true);
+    });
+
+    it('denies an edit to a locked learned skill in the standalone template', () => {
+      const home = mkdtempSync(join(tmpdir(), 'omc-pre-tool-curator-'));
+      try {
+        const skill = join(home, 'learned.md');
+        writeFileSync(skill, '---\nid: learned\nname: learned\ndescription: d\ntriggers: [x]\nsource: extracted\n---\n\n# learned\n');
+        const curatorDir = join(home, 'omc-home', 'state', 'skill-curator');
+        mkdirSync(curatorDir, { recursive: true });
+        writeFileSync(join(curatorDir, 'usage.json'), JSON.stringify({
+          [skill]: { injections: 1, firstSeen: 1, lastInjected: 1, pinned: false, locked: true, adopted: false, state: 'active' },
+        }));
+
+        const output = runPreToolUseHookRaw(
+          'Edit',
+          { file_path: skill, old_string: 'a', new_string: 'b' },
+          home,
+          { OMC_HOME: join(home, 'omc-home'), OMC_SKILL_CURATOR: '1' },
+        );
+        const hookSpecificOutput = output.hookSpecificOutput as { permissionDecision?: string; permissionDecisionReason?: string } | undefined;
+
+        expect(hookSpecificOutput?.permissionDecision).toBe('deny');
+        expect(hookSpecificOutput?.permissionDecisionReason).toContain('is a locked learned skill');
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
     });
 
     it('keeps absolute project metadata and CLAUDE_CONFIG_DIR decisions in parity', () => {

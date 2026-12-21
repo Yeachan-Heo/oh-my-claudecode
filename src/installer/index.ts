@@ -317,6 +317,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
+  'skill-curator-lock.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',

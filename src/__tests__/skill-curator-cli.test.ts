@@ -397,6 +397,32 @@ describe('omc skill-curator (sub-step c)', () => {
     expect(lockLine).not.toContain('block edits');
   });
 
+  it('restores the latest available archive after the newest copy was purged', () => {
+    const path = writeSkill('alpha', 'extracted', NOW - 90 * DAY);
+    expect(run(['archive', 'alpha'])).toBe(0);
+    writeSkill('alpha', 'extracted', NOW - 30 * DAY);
+    expect(run(['archive', 'alpha'])).toBe(0);
+
+    expect(run(['purge', 'alpha', '--yes'])).toBe(0);
+    out = [];
+    expect(run(['list-archived'])).toBe(0);
+    expect(out.join('\n')).toContain('alpha.md');
+
+    expect(run(['restore', 'alpha'])).toBe(0);
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it('restores an older archived generation by its archive file name', () => {
+    const path = writeSkill('alpha', 'extracted', NOW - 90 * DAY);
+    expect(run(['archive', 'alpha'])).toBe(0);
+    out = [];
+    expect(run(['list-archived'])).toBe(0);
+    const archiveName = out[out.length - 1];
+
+    expect(run(['restore', archiveName])).toBe(0);
+    expect(existsSync(path)).toBe(true);
+  });
+
   it.skipIf(process.getuid?.() === 0)('status still lists the other skills when one learned file cannot be read', () => {
     writeSkill('readable', 'extracted', NOW - 3 * DAY);
     const unreadable = writeSkill('unreadable', 'extracted', NOW - 3 * DAY);

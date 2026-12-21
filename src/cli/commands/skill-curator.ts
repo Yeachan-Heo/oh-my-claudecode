@@ -96,10 +96,25 @@ function idleClockNote(now: number): string | null {
 }
 
 /**
- * The latest archived copy of a skill, named by its absolute path or by its file name (`alpha` or `alpha.md`). A file
- * name shared by several archived skills is refused, and the error lists their paths.
+ * Resolves an archive file name or path to the latest ledger record whose file is still present.
+ */
+function archiveRecordForFile(name: string): { path: string; archive: string } | null {
+  const rows = readLedger();
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index];
+    if (row.action !== 'archive' || row.archive === undefined || !existsSync(row.archive)) continue;
+    if (row.archive === name || basename(row.archive) === name) return { path: row.path, archive: row.archive };
+  }
+  return null;
+}
+
+/**
+ * The latest available archived copy of a skill, named by its absolute path, its file name (`alpha` or `alpha.md`), or
+ * its archive file name/path. A file name shared by several archived skills is refused, and the error lists their paths.
  */
 function archivedCopyOf(name: string): { path: string; archive: string } | null {
+  const explicit = archiveRecordForFile(name);
+  if (explicit) return explicit;
   if (isAbsolute(name)) return latestArchiveOf(name);
   const fileName = name.endsWith('.md') ? name : `${name}.md`;
   const paths = [...new Set(readLedger()

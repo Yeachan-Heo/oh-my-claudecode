@@ -65,6 +65,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'model-routing-override-message.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'skill-curator-lock.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',

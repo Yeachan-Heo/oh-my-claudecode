@@ -5,7 +5,7 @@
  * State lives under the global OMC state directory, outside every skill directory, so the skill finder never sees it.
  */
 
-import { appendFileSync, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { basename, dirname, join } from 'path';
 
@@ -287,11 +287,23 @@ export function listArchived(): string[] {
  */
 export function latestArchiveOf(path: string): { path: string; archive: string } | null {
   const rows = readLedger();
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const row = rows[index];
-    if (row.action === 'archive' && row.path === path && row.archive !== undefined) {
+  const purged = new Set(rows
+    .filter((row) => row.action === 'purge' && row.archive !== undefined)
+    .map((row) => row.archive as string));
+  const archiveRows = rows.filter(
+    (row) => row.action === 'archive' && row.path === path && row.archive !== undefined && !purged.has(row.archive),
+  );
+  for (let index = archiveRows.length - 1; index >= 0; index -= 1) {
+    const row = archiveRows[index];
+    if (row.archive !== undefined && existsSync(row.archive)) {
       return { path: row.path, archive: row.archive };
     }
+  }
+  // No archive file remains: keep the latest restored generation so restore says "already exists" and purge says
+  // the archive file is missing. A purged generation is never selected.
+  const last = archiveRows[archiveRows.length - 1];
+  if (last && last.archive !== undefined && existsSync(last.path)) {
+    return { path: last.path, archive: last.archive };
   }
   return null;
 }

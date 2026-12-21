@@ -24,6 +24,7 @@ const __dirname = dirname(__filename);
 // Dynamic import for the shared stdin module
 const { readStdin } = await import(pathToFileURL(path.join(__dirname, 'lib', 'stdin.mjs')).href);
 const { resolveOmcStateRoot } = await import(pathToFileURL(path.join(__dirname, 'lib', 'state-root.mjs')).href);
+const { skillCuratorLockDeny } = await import(pathToFileURL(path.join(__dirname, 'lib', 'skill-curator-lock.mjs')).href);
 
 // ---------------------------------------------------------------------------
 // Skill Active State (issue #1033)
@@ -1712,8 +1713,22 @@ async function main() {
 
   // Extract tool name (handle both cases)
   const toolName = data.tool_name || data.toolName || '';
-  const worker = teamWorkerIdentity();
   const directory = data.cwd || data.directory || data.tool_input?.cwd || data.toolInput?.cwd || data.tool_input?.directory || data.toolInput?.directory || process.cwd();
+
+  const curatorLockReason = skillCuratorLockDeny(toolName, data.tool_input || data.toolInput || {}, directory);
+  if (curatorLockReason) {
+    emitPreToolUseOutput({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: curatorLockReason,
+      },
+    }, data);
+    return;
+  }
+
+  const worker = teamWorkerIdentity();
 
   if (worker) {
     if (toolName === 'Task' || toolName === 'task') {
