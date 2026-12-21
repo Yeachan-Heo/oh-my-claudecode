@@ -442,6 +442,26 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(second.done).toBe(true);
   });
 
+  it('keeps an issue that triage records while the sweep is probing, when the sweep saves its state', () => {
+    const issues = JSON.stringify([{ number: 7, url: 'https://example.invalid/o/r/issues/7' }]);
+    fakeGh({ runs: GREEN_RUNS, issues });
+    // While the sweep lists the issues, a triage of issue 7 runs in another process, as a second session would run it.
+    fakeBin('gh', [
+      `printf '%s\\n' "$*" >> ${quote(join(work, 'gh.log'))}`,
+      'case "$1 $2" in',
+      `  "run list") printf '%s' ${quote(GREEN_RUNS)} ;;`,
+      `  "issue list") ${quote(process.execPath)} ${quote(SCRIPT)} triage ${TAG} 7 >/dev/null 2>&1; printf '%s' ${quote(issues)} ;;`,
+      '  *) echo "unexpected gh $*" >&2; exit 9 ;;',
+      'esac',
+    ]);
+    writeState({ started_at: hoursAgo(1), last_delay_seconds: 7200 });
+
+    const r = runScript(['sweep', TAG]);
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8')).triaged_issues).toEqual([7]);
+  });
+
   it('triage takes a tag and positive issue numbers, and writes nothing when one is malformed', () => {
     writeState({});
     const r = runScript(['triage', TAG, 'seven']);
