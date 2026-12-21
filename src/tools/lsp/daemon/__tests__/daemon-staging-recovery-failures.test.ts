@@ -8,6 +8,8 @@ import { createDaemonTestHarness } from './daemon-test-helpers.js';
 const cryptoControl = vi.hoisted(() => ({ bytes: [] as number[] }));
 const fsControl = vi.hoisted(() => ({
   failRm: new Map<string, Error>(),
+  failLink: new Map<string, Error>(),
+  failLstat: new Map<string, { error: Error; occurrence: number; seen: number }>(),
   failTempWrite: undefined as { path: string; occurrence: number; seen: number } | undefined,
   failTempRename: undefined as
     | { from: string; to: string; occurrence: number; seen: number }
@@ -41,6 +43,27 @@ vi.mock('fs', async (importOriginal) => {
       }
       return actual.rmSync(...args);
     }) as typeof actual.rmSync,
+    lstatSync: ((...args: Parameters<typeof actual.lstatSync>) => {
+      const entry = String(args[0]);
+      const failure = fsControl.failLstat.get(entry);
+      if (failure) {
+        failure.seen += 1;
+        if (failure.seen >= failure.occurrence) {
+          fsControl.failLstat.delete(entry);
+          throw failure.error;
+        }
+      }
+      return actual.lstatSync(...args);
+    }) as typeof actual.lstatSync,
+    linkSync: ((...args: Parameters<typeof actual.linkSync>) => {
+      const target = String(args[1]);
+      const failure = fsControl.failLink.get(target);
+      if (failure) {
+        fsControl.failLink.delete(target);
+        throw failure;
+      }
+      return actual.linkSync(...args);
+    }) as typeof actual.linkSync,
     writeFileSync: ((...args: Parameters<typeof actual.writeFileSync>) => {
       const entryPath = String(args[0]);
       const failure = fsControl.failTempWrite;
@@ -114,6 +137,8 @@ function lockArtifacts(socketPath: string): string[] {
 beforeEach(() => {
   cryptoControl.bytes = [];
   fsControl.failRm.clear();
+  fsControl.failLink.clear();
+  fsControl.failLstat.clear();
   fsControl.failTempWrite = undefined;
   fsControl.failTempRename = undefined;
   fsControl.recordPidPath = undefined;
@@ -125,6 +150,8 @@ beforeEach(() => {
 afterEach(async () => {
   cryptoControl.bytes = [];
   fsControl.failRm.clear();
+  fsControl.failLink.clear();
+  fsControl.failLstat.clear();
   fsControl.failTempWrite = undefined;
   fsControl.failTempRename = undefined;
   fsControl.recordPidPath = undefined;
@@ -213,7 +240,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
   );
 
   it('persists the inherited staging record so an interrupted takeover stays reclaimable', async () => {
-    const { paths, socketPath, stalePath, staleRecord, identity } = await staleState('interrupted-takeover');
+    const { paths, socketPath, stalePath, staleRecord } = await staleState('interrupted-takeover');
     fsControl.recordPidPath = paths.pidPath;
     fsControl.failRm.set(
       stalePath,
@@ -243,7 +270,8 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()]);
 
     // Reclaiming the stale socket frees its name for this daemon's own staging socket; a leaked entry would force another name.
-    expect(fs.lstatSync(stalePath).ino).not.toBe(identity.ino);
+    const reclaimed = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as { staging?: { path?: string } };
+    expect(reclaimed.staging?.path).toBe(path.resolve(stalePath));
     expect(fs.readdirSync(paths.dir).sort()).toEqual(
       ['.0', path.basename(paths.pidPath), 'ss'].sort(),
     );
@@ -460,6 +488,73 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
 
       expect(fs.existsSync(path.join(longDir, 'ss'))).toBe(false);
       expect(fs.existsSync(path.join(longDir, 'd.pid'))).toBe(false);
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('keeps the staging record when startup rollback cleanup fails', async () => {
+    const paths = pathsIn('rollback-cleanup-failure');
+    const socketPath = path.join(paths.dir, 'ss');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const stagingPath = path.join(paths.dir, '.0');
+    cryptoControl.bytes = [0];
+    fsControl.failLink.set(
+      socketPath,
+      Object.assign(new Error('publication denied'), { code: 'EACCES' }),
+    );
+    fsControl.failLstat.set(path.resolve(stagingPath), {
+      error: Object.assign(new Error('staging lookup failed'), { code: 'EIO' }),
+      // The staging name is checked, then identified after binding, so only the rollback lookup fails.
+      occurrence: 3,
+      seen: 0,
+    });
+
+    await expect(
+      startLspDaemonServer({ socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
+    ).rejects.toThrow('publication denied');
+
+    const record = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as {
+      pid?: unknown;
+      staging?: { path?: string; dev?: number; ino?: number };
+    };
+    expect(record.pid).toBe(process.pid);
+    expect(record.staging?.path).toBe(path.resolve(stagingPath));
+    expect(typeof record.staging?.dev).toBe('number');
+    expect(typeof record.staging?.ino).toBe('number');
+  });
+
+  it('keeps a directory-qualified relative staging bind within the pathname limit', async () => {
+    const paths = pathsIn('relative-limit');
+    const previousCwd = process.cwd();
+    const relativeDirectory = [ 'd'.repeat(50), 'd'.repeat(50), 'dd' ].join(path.sep);
+    const relativeSocketPath = path.join(relativeDirectory, 'ss');
+    expect(relativeSocketPath).toHaveLength(107);
+    cryptoControl.bytes = [0];
+    process.chdir(paths.dir);
+    try {
+      fs.mkdirSync(relativeDirectory, { recursive: true });
+      const server = await serve(
+        { dir: paths.dir, socketPath: relativeSocketPath, pidPath: paths.pidPath },
+        [hoverTool()],
+      );
+      const record = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as {
+        staging?: { path?: string };
+      };
+      expect(path.isAbsolute(record.staging?.path as string)).toBe(true);
+      expect(fs.existsSync(relativeSocketPath)).toBe(true);
+
+      const connection = await connect({
+        dir: paths.dir,
+        socketPath: relativeSocketPath,
+        pidPath: paths.pidPath,
+      });
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+        content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+      });
+
+      await server.close();
+      expect(fs.existsSync(relativeSocketPath)).toBe(false);
     } finally {
       process.chdir(previousCwd);
     }

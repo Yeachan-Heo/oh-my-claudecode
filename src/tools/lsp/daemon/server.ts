@@ -107,6 +107,14 @@ interface SocketIdentity {
   ino: number;
 }
 
+/** The address to bind: a bare relative name such as `.0` is a port number to listen(), so give only that case a path prefix. */
+function stagingBindPath(stagingPath: string): string {
+  if (path.isAbsolute(stagingPath) || path.dirname(stagingPath) !== '.') return stagingPath;
+  const numeric = Number(stagingPath);
+  if (Number.isNaN(numeric) || numeric % 1 !== 0) return stagingPath;
+  return `.${path.sep}${stagingPath}`;
+}
+
 function lstatIdentity(entryPath: string): SocketIdentity {
   const stat = fs.lstatSync(entryPath);
   return { dev: stat.dev, ino: stat.ino };
@@ -201,8 +209,7 @@ function writePidRecord(pidPath: string, record: PidRecord): void {
   }
 }
 
-/** Removes a dead daemon's retained staging socket only when it is still the recorded socket entry. */
-async function reclaimStaleStaging(stale: PidRecord | null): Promise<void> {
+/** Removes a dead daemon's retained staging socket only when it is still the recorded socket entry. */async function reclaimStaleStaging(stale: PidRecord | null): Promise<void> {
   const staging = stale?.staging;
   if (!staging) return;
   try {
@@ -408,11 +415,9 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     const stagingPath = stagingSocketPath(options.socketPath);
     const stagingRecordPath = path.resolve(stagingPath);
     stagedRecordPath = stagingRecordPath;
-    // A bare relative name such as `.0` is a valid port number to listen(), so prefix it to stay a socket path.
-    const stagingBindPath = path.isAbsolute(stagingPath) ? stagingPath : `.${path.sep}${stagingPath}`;
     pidRecord.staging = { path: stagingRecordPath };
     writePidRecord(options.pidPath, pidRecord);
-    await listen(stagingBindPath);
+    await listen(stagingBindPath(stagingPath));
     const identity = lstatIdentity(stagingPath);
     listenerIdentity = identity;
     pidRecord.staging = { path: stagingRecordPath, dev: identity.dev, ino: identity.ino };
@@ -434,15 +439,17 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     }
   } catch (error) {
     const wasListening = server.listening;
+    let rollbackCleanupFailed = false;
     if (wasListening) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       try {
         removeOwnedEntry(stagedRecordPath, listenerIdentity);
       } catch {
-        // The start failure stays the reported error; a retained staging entry is still reclaimed by a later start.
+        rollbackCleanupFailed = true;
       }
     }
-    if (ownsPidFile(options.pidPath)) {
+    // A claim that names a staging entry this rollback could not remove is the only record of it, so it is kept.
+    if (ownsPidFile(options.pidPath) && !rollbackCleanupFailed) {
       if (!reclaimedStale && stalePid?.staging) writePidRecord(options.pidPath, stalePid);
       else fs.rmSync(options.pidPath, { force: true });
     }
