@@ -178,6 +178,53 @@ describe('keyword-detector packaged artifacts', () => {
     expect(pluginNegative).toEqual({ continue: true, suppressOutput: true });
   });
 
+  it('gives the knowledge work note in the standalone template hook (OMC_KNOWLEDGE_MODE=1)', () => {
+    const templatePath = join(packageRoot, 'templates', 'hooks', 'keyword-detector.mjs');
+    const projectDir = mkdtempSync(join(tmpdir(), 'keyword-work-context-'));
+    const fakeHome = mkdtempSync(join(tmpdir(), 'keyword-work-context-home-'));
+    const env = {
+      ...process.env,
+      DISABLE_OMC: '',
+      OMC_SKIP_HOOKS: '',
+      OMC_TEAM_WORKER: '',
+      OMC_STATE_DIR: '',
+      OMC_KNOWLEDGE_MODE: '1',
+      CLAUDE_PLUGIN_ROOT: '',
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      CLAUDE_CONFIG_DIR: join(fakeHome, '.claude'),
+    };
+    const run = (prompt: string, sessionId: string): string => {
+      const raw = execFileSync(process.execPath, [provisionedTemplatePath(templatePath)], {
+        cwd: projectDir,
+        input: JSON.stringify({
+          hook_event_name: 'UserPromptSubmit',
+          cwd: projectDir,
+          session_id: sessionId,
+          prompt,
+        }),
+        encoding: 'utf-8',
+        env,
+        timeout: 15000,
+      }).trim();
+      const parsed = JSON.parse(raw) as { hookSpecificOutput?: { additionalContext?: string } };
+      return parsed.hookSpecificOutput?.additionalContext ?? '';
+    };
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: projectDir, stdio: 'pipe' });
+      const first = run('summarize the interviews', 'standalone-session');
+      expect(first).toContain('[OMC WORK CONTEXT: knowledge]');
+      expect(run('summarize the interviews', 'standalone-session')).not.toContain('[OMC WORK CONTEXT: knowledge]');
+
+      const withKeyword = run('summarize the interviews and run tdd', 'standalone-keyword-session');
+      expect(withKeyword).toContain('[OMC WORK CONTEXT: knowledge]');
+      expect(withKeyword).toContain('[TDD MODE ACTIVATED]');
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
   it('does not auto-trigger team mode from keyword-detector artifacts', () => {
     const templatePath = join(packageRoot, 'templates', 'hooks', 'keyword-detector.mjs');
     const pluginPath = join(packageRoot, 'scripts', 'keyword-detector.mjs');

@@ -315,11 +315,13 @@ const STANDALONE_HOOK_LIB_FILES = [
   'model-routing-override-message.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'regular-file.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
+  'work-context.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ] as const;

@@ -10,8 +10,8 @@ import { processStartIdentity, acquireStateFileLockSync, acquireStateFileLockAtP
 export { acquireStateFileLockSync, acquireStateFileLockAtPathSync, releaseStateFileLockSync, withStateFileLockSync, withStateFileLockAtPathSync, isStateFileLockingSupported, isExclusiveStateLockingAvailable, getStateFileLockDiagnostic, getStateFileLockFailureMessage, getStateFileLockFailureKind };
 // The text of a regular file, opened without waiting for a writer: a FIFO, a device or a directory is refused (ENOTREG) and
 // never read. A mirror of the fstat check of readRegularFile in scripts/lib/regular-file.mjs; the mapping of a refused open to
-// ENOTREG is not mirrored, since every caller here treats any error alike. The standalone hooks/lib copy set does not ship
-// regular-file.mjs, so this function is duplicated in atomic-write.mjs and state-root.mjs; keep both copies byte for byte.
+// ENOTREG is not mirrored, since every caller here treats any error alike. This function is duplicated in atomic-write.mjs
+// and state-root.mjs; keep both copies byte for byte.
 function readRegularText(path) {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
   try {

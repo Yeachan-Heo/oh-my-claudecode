@@ -36,8 +36,9 @@ const __dirname = dirname(__filename);
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, 'lib', 'config-dir.mjs')).href);
-const { resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
 const { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, 'lib', 'workflow-profile-runtime.mjs')).href);
+const { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } = await import(pathToFileURL(join(__dirname, 'lib', 'work-context.mjs')).href);
 
 
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT || join(__dirname, '..');
@@ -1975,9 +1976,25 @@ async function main() {
       ? matches.filter((m) => !disabledKeywords.has(m.name))
       : matches;
 
-    // No matches - pass through
+    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    let workContextNote = '';
+    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
+      const omcRoot = await resolveOmcStateRoot(directory);
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(directory),
+        state: readWorkContextMode(omcRoot),
+      });
+      workContextNote = workContextNoteFor(omcRoot, sessionId, workContext);
+    }
+
+    // No matches - pass through, keeping a due work context note
     if (enabledMatches.length === 0) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      console.log(JSON.stringify(workContextNote
+        ? createHookOutput(workContextNote)
+        : { continue: true, suppressOutput: true }));
       return;
     }
 
@@ -2001,7 +2018,6 @@ async function main() {
     }
 
     // Activate states for modes that need them
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const stateModes = resolved.filter(m => ['ralph', 'autopilot'].includes(m.name));
     for (const mode of stateModes) {
       const activationError = await activateState(directory, prompt, mode.name, sessionId, {
@@ -2013,13 +2029,13 @@ async function main() {
       }
       if (activationError) {
         console.log(JSON.stringify(createHookOutput(
-          `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
+          workContextNote + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
         return;
       }
     }
 
-    const additionalContextParts = [];
+    const additionalContextParts = workContextNote ? [workContextNote] : [];
     for (const [keywordName, message] of [
       ['deepsearch', SEARCH_MESSAGE],
       ['analyze', ANALYZE_MESSAGE],
