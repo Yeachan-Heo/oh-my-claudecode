@@ -1827,6 +1827,7 @@ function openEscalationsMessage(omcRoot) {
     return escalationStartContext({ stateRoot: omcRoot });
   } catch {
     return null;
+  }
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.
