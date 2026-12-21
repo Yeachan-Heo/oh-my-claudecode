@@ -85,12 +85,19 @@ vi.mock('node:fs/promises', importOriginal => mockFsPromises(importOriginal));
 vi.mock('fs/promises', importOriginal => mockFsPromises(importOriginal));
 
 // Lets a test make the attestation check fail with an error that is not a refusal, to check that the pane is left alone.
-const attestationFault = vi.hoisted(() => ({ nonRefusal: false, accept: false }));
+const attestationFault = vi.hoisted(() => ({
+  nonRefusal: false,
+  accept: false,
+  assertCount: 0,
+  onAssert: undefined as ((count: number) => void) | undefined,
+}));
 vi.mock('../binary-attestation.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../binary-attestation.js')>();
   return {
     ...actual,
     assertWorkerBinaryAttested: (agentType: string, attestation: Parameters<typeof actual.assertWorkerBinaryAttested>[1]) => {
+      attestationFault.assertCount += 1;
+      attestationFault.onAssert?.(attestationFault.assertCount);
       if (attestationFault.accept) return;
       if (attestationFault.nonRefusal) throw new Error('descriptor_read_failed');
       return actual.assertWorkerBinaryAttested(agentType, attestation);
@@ -6355,6 +6362,57 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(existsSync(absPath(cwd, TeamPaths.recoveryRefusalSettlement(fixture.teamName, fixture.recoveryId)))).toBe(false);
       } finally {
         attestationFault.accept = false;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('honors a same-attempt refusal latched during the initial task inventory after the binary is restored', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await commitRecoveryPaneThenRestart('same-attempt-latched-refusal');
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        await writeFile(task2Path, JSON.stringify({
+          id: '2',
+          subject: 'Ordinary claimed task',
+          description: 'Claimed by the replacement before the inventory refusal.',
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 1,
+          claim: {
+            owner: 'worker-1',
+            token: 'same-attempt-claim-token',
+            leased_until: '2099-01-01T00:00:00.000Z',
+          },
+          created_at: new Date().toISOString(),
+        }));
+        let restored = false;
+        attestationFault.assertCount = 0;
+        attestationFault.onAssert = (count) => {
+          if (count !== 3) return;
+          // The refusal is detected in the initial inventory; restore the binary while its refusal marker is published.
+          queueMicrotask(() => {
+            restored = true;
+            attestationFault.accept = true;
+          });
+          throw new Error('worker_binary_attestation_failed:codex:binary_replaced');
+        };
+        const result = await executeRecovery(fixture);
+        expect(restored).toBe(true);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        attestationFault.accept = false;
+        attestationFault.assertCount = 0;
+        attestationFault.onAssert = undefined;
         vi.unstubAllEnvs();
       }
     });

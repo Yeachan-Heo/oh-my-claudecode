@@ -5370,7 +5370,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         );
         if (!currentWorker) return null;
         if (refusalSettlementPending) return "refused_resources_held";
-        if (!workerBinaryAttestationRefused(launchDescriptor)) return null;
+        if (!workerBinaryAttestationRefused(launchDescriptor)) {
+          return refusalClaimSettlement ? "refused_resources_held" : null;
+        }
         refusalClaimSettlement = true;
         await recordRecoveryRefusalSettlement(input, recoveryId);
         const holds = await recoveryHoldsPaneOrTasks(
