@@ -7,7 +7,7 @@
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 
-import { CREDENTIAL_OPTIONS, PROGRAMS, WINDOW_MARGIN, maskJevState } from '../../scripts/lib/jev-state-mask.mjs';
+import { CREDENTIAL_OPTIONS, PROGRAMS, SECRET_PATH, WINDOW_MARGIN, maskJevState } from '../../scripts/lib/jev-state-mask.mjs';
 
 const SECRET = 'hunter2zzQ';
 const MAX = 200;
@@ -221,5 +221,45 @@ describe('the lexer of maskJevState: the cost is the window, not the input', () 
     const small = time(512 * 1024);
     const large = time(4 * 1024 * 1024);
     expect(large, `${small.toFixed(0)} ms, then ${large.toFixed(0)} ms`).toBeLessThan(Math.max(small, 50) * 24);
+  });
+});
+
+describe('SECRET_PATH matches the same strings as the expression it replaced (commit f28def579, unbounded prefixes)', () => {
+  const SECRET_START = String.raw`(?:^|[\s"'\x60\\/=;|&<>()[\]{},:@*])`;
+  const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
+  const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
+  const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
+  const PATH_END = String.raw`(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
+  const PASSWORDS_EXT = String.raw`(?:txt|csv|tsv|kdbx?|json|ya?ml|xlsx?|ods|db|sqlite3?|dat|bak|old|enc|gpg|asc)`;
+  const OLD = new RegExp([
+    String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
+    `${SECRET_START}${SECRET_NAME}{0,80}id_(?:rsa|dsa|ecdsa|ed25519)(?![a-z])(?!${SECRET_NAME}{0,80}\\.pub(?!${SECRET_NAME}))`,
+    String.raw`\.git-credentials\b`,
+    String.raw`${SECRET_START}\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
+    String.raw`\.credentials\.json\b`,
+    String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
+    `${SECRET_START}${SECRET_NAME}{0,80}[._]netrc\\b`,
+    `${SECRET_START}${SECRET_ENV}`,
+    `${SECRET_START}[^\\s"'\\x60\\\\/=;|&<>()[\\]{},:@*.]{0,80}(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])${SECRET_ENV}`,
+    `${SECRET_START}secrets[\\\\/]+${SECRET_FILE}`,
+    `[\\\\/]credentials${PATH_END}`,
+    `[\\\\/]passwords(?:\\.${PASSWORDS_EXT})?${PATH_END}`,
+    `${SECRET_START}passwords\\.${PASSWORDS_EXT}${PATH_END}`,
+  ].join('|'), 'i');
+  const CORPUS = [
+    '/home/u/.ssh/id_ed25519', 'cat ~/.ssh/config', 'ls ~/.ssh/known_hosts', 'x.ssh/authorized_keys', '~/.ssh.bak/id_rsa', 'backup.ssh/key',
+    '.sshuttle/run', 'my_id_rsa', 'id_rsa.pub', 'id_rsa', 'copy_id_ed25519.txt', '~/.aws/credentials', 'backup.aws-old/credentials',
+    'aws/credentials.md', '~/.netrc', 'old.netrc', 'mynetrc', '_netrc', '.env', '.env.example', 'prod.env', 'ctx.app.env', 'ctx.env',
+    'edit .env, then', '/repo/.env:2:', 'backup-my-app.env', '.env.production.local', '.envrc', 'secrets/a.ts', 'src/secrets/b.ts',
+    '/run/secrets/x', 'credentials', 'ctx.credentials', 'credentials.ts', 'passwords.txt', 'passwords.ts', 'passwords', '.git-credentials',
+    '.config/gh/hosts.yml', '~/.credentials.json', 'x.credentials.json', 'plain text', 'a'.repeat(200),
+  ];
+  it.each(CORPUS)('agrees on %j', (text) => {
+    expect(SECRET_PATH.test(text)).toBe(OLD.test(text));
+  });
+  it('the corpus holds matches and misses of the old expression, so the agreement is not trivial', () => {
+    const hits = CORPUS.filter((text) => OLD.test(text));
+    expect(hits.length).toBeGreaterThan(10);
+    expect(hits.length).toBeLessThan(CORPUS.length);
   });
 });

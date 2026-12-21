@@ -276,6 +276,26 @@ describe('jev-compaction-state: SessionStart', () => {
     }
   });
 
+  it('after a /cut that removed groups: claims its record, adds no context and never reports module_missing', () => {
+    const { env, sid, spool, log } = setup();
+    post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+    const outs = [1, 2, 3].map(() => {
+      spoolRecord(spool, sid, { event: 'cut', result: 'cut', cut_groups: [2], messages_before: 40, messages_after: 30 });
+      return afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+    });
+    expect(outs).toEqual([{}, {}, {}]);
+    expect(logRows(log).map((r) => r.event)).toEqual(['cut', 'cut', 'cut']);
+    expect(readdirSync(spool)).toEqual([]);
+  });
+
+  it('a refused /cut compacted nothing: its record is logged but does not explain a compaction', () => {
+    const { env, sid, spool, log } = setup();
+    spoolRecord(spool, sid, { event: 'cut', result: 'skipped', cut_groups: [2] });
+    const out = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+    expect(out.systemMessage).toBeUndefined();
+    expect(logRows(log).map((r) => r.event)).toEqual(['cut', 'module_missing']);
+  });
+
   it('without a record: module_missing with the registry; one systemMessage after three within a day', () => {
     const { env, sid, log } = setup();
     post(env, sid, 'Write', { file_path: '/p/a.ts' });

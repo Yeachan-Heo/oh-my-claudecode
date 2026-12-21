@@ -58,7 +58,7 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
   let flaked = false;
   let gated = false;
   let rpmReads = 0;
-  const calls = { fetch: [], write: 0, toast: [], log: 0, compact: 0, usage: 0, messages: 0, settings: 0 };
+  const calls = { fetch: [], write: 0, toast: [], log: 0, compact: 0, usage: 0, messages: 0, settings: 0, commandRegister: [] };
   const $ = {
     env: { get: async (name) => env[name] },
     settings: { read: async ({ key }) => { calls.settings++; if (stallSettings) return new Promise(() => {}); return key === 'env' ? settingsEnv : undefined; } },
@@ -112,6 +112,7 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
       compact: async () => { calls.compact++; if (compactResult instanceof Error) throw compactResult; return compactResult ?? {}; },
     },
     ui: { log: () => { calls.log++; }, toast: (text) => { calls.toast.push(text); } },
+    command: { register: (spec) => { calls.commandRegister.push(spec); } },
   };
   const records = () => [...files.entries()].filter(([p]) => p.startsWith(`${SPOOL}/`)).map(([, t]) => JSON.parse(t));
   return { $, calls, files, records };
@@ -119,7 +120,8 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
 
 function load() {
   const handlers = {};
-  register((event, hook) => { handlers[event] = hook; });
+  // on(event, fn) or on(event, filter, fn): the handler is the last argument.
+  register((event, ...rest) => { handlers[event] = rest[rest.length - 1]; });
   return handlers;
 }
 
@@ -3062,14 +3064,14 @@ describe('jev-compaction module: mirrors and mods API', () => {
     const hooks = JSON.parse(readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'));
     expect(hooks.modules).toEqual(['./jev-compaction.mjs']);
     const source = readFileSync(join(root, 'hooks', 'jev-compaction.mjs'), 'utf8');
-    const registrations = [...source.matchAll(/\bon\(\s*'([^']+)'\s*,\s*([A-Za-z_$][\w$]*)\s*\)/g)];
-    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start']);
+    const registrations = [...source.matchAll(/\bon\(\s*'([^']+)'\s*,\s*(?:\{[^}]*\}\s*,\s*)?([A-Za-z_$][\w$]*)\s*\)/g)];
+    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start', 'command.run', 'tool.call']);
     for (const [, , name] of registrations) expect(source).toMatch(new RegExp(`^(?:async )?function\\*? ?${name}\\(`, 'm'));
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs']);
-    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/message-groups.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'message-groups.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -3897,7 +3899,7 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
   it('a host that rejects the turn.step registration still gets the other handlers', () => {
     const seen = [];
     register((event) => { if (event === 'turn.step') throw new Error('unknown event'); seen.push(event); });
-    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'tool.call']);
+    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'command.run', 'tool.call']);
   });
 
   it('without String.prototype.toWellFormed the regular expression gives the same result as the native method', () => {
@@ -5951,5 +5953,171 @@ describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPA
     for (const value of ['0', '', '(', '2.5', '1x', '-1', ' 2 ']) expect(await of(value), value).toBe(0);
     expect(await of('1')).toBe(1);
     expect(await of('12')).toBe(12);
+  });
+});
+
+describe('jev-compaction module: /cut removes chosen message groups from the context', () => {
+  // Jev is off here: the cut needs no request, and the fake transport records any that happens.
+  const CUT_ENV = { OMC_CUT_COMMAND: '1', HOME: '/home/u' };
+  const user = (text) => Object.freeze({ role: 'user', text, toolUses: [], toolResults: [] });
+  const assistant = (text, toolUses = []) => Object.freeze({ role: 'assistant', text, toolUses, toolResults: [] });
+  const result = (id, text) => Object.freeze({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text, isError: false }] });
+  const use = (id) => ({ tool_use_id: id, tool: 'Bash', input: { command: 'ls' } });
+  // Four groups: group 1 holds the first row and group 4 is the last one, so both are locked; groups 2 and 3 can be cut.
+  const fourGroups = () => [
+    user('Task: review the notes'),
+    assistant('look', [use('c1')]),
+    result('c1', 'LISTING-1'),
+    user('Question two'),
+    assistant('answer two', [use('c2')]),
+    result('c2', 'LISTING-2'),
+    user('Question three'),
+    assistant('answer three'),
+    user('Question four'),
+    assistant('answer four'),
+  ];
+  // The host runs /cut through command.run and the plugin's compaction through $.session.compact, which calls the module's own compact handler.
+  function session(rows, env = CUT_ENV) {
+    const fake = fakeDollar({ env, messages: rows });
+    const handlers = load();
+    const next = summaryNext();
+    const compacts = [];
+    fake.$.session.compact = async () => {
+      const out = await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'plugin', messages: rows }), next);
+      compacts.push(out);
+      return out;
+    };
+    const say = async (args) => (await handlers['command.run'](fake.$, Object.freeze({ command: 'cut', args }), next)).text;
+    return { fake, handlers, next, compacts, say, rows };
+  }
+
+  it('the command is registered only with OMC_CUT_COMMAND=1', async () => {
+    const off = fakeDollar({ env: { HOME: '/home/u' } });
+    await load()['session.start'](off.$, Object.freeze({ cwd: '/work/app' }), summaryNext());
+    expect(off.calls.commandRegister).toHaveLength(0);
+    const on = fakeDollar({ env: CUT_ENV });
+    await load()['session.start'](on.$, Object.freeze({ cwd: '/work/app' }), summaryNext());
+    expect(on.calls.commandRegister).toEqual([expect.objectContaining({ name: 'cut' })]);
+  });
+
+  it('list prints one numbered line per group with its characters and a preview, as a display-only reply', async () => {
+    const s = session(fourGroups());
+    const reply = await s.handlers['command.run'](s.fake.$, Object.freeze({ command: 'cut', args: 'list' }), s.next);
+    expect(reply).toMatchObject({ isTextDisplayOnly: true });
+    const lines = reply.text.split('\n');
+    expect(lines).toHaveLength(4);
+    expect(lines[1]).toMatch(/^2\. \d+ chars: Question two$/);
+    expect(lines[0]).toMatch(/\(locked\)/);
+    expect(s.next.seen).toHaveLength(0);
+  });
+
+  it('2-3 then confirm removes groups 2 and 3 through a plugin compaction: no Jev request, no built-in summary, and the plan is taken once', async () => {
+    const s = session(fourGroups());
+    await s.say('list');
+    expect(await s.say('2-3')).toBe('selected: 2, 3 (run confirm to remove them)');
+    expect(await s.say('confirm')).toBe('cut requested: groups 2, 3');
+    expect(s.compacts).toHaveLength(1);
+    expect(s.compacts[0].messages.map((m) => m.text)).toEqual(['Task: review the notes', 'look', '', 'Question four', 'answer four']);
+    expect(s.fake.calls.fetch).toHaveLength(0);
+    expect(s.next.seen).toHaveLength(0);
+    expect(await s.handlers['session.compact'](s.fake.$, Object.freeze({ trigger: 'plugin', messages: s.rows }), s.next)).toBe(SUMMARY);
+  });
+
+  it('a conversation that changed after the list is stale: the selection is dropped and confirm has nothing to cut', async () => {
+    const rows = fourGroups();
+    const s = session(rows);
+    await s.say('list');
+    rows.push(user('Question five'), assistant('answer five'));
+    expect(await s.say('2')).toBe('stale: run /cut list');
+    expect(await s.say('confirm')).toBe('nothing selected');
+    expect(s.compacts).toHaveLength(0);
+  });
+
+  it('the group with the first row and the last group are refused, and the selection stays empty', async () => {
+    const s = session(fourGroups());
+    await s.say('list');
+    expect(await s.say('4')).toBe('group 4 is locked and cannot be cut');
+    expect(await s.say('1-2')).toBe('group 1 is locked and cannot be cut');
+    expect(await s.say('confirm')).toBe('nothing selected');
+  });
+
+  it('numbers outside the list and malformed selections are refused, and clear empties the selection', async () => {
+    const s = session(fourGroups());
+    await s.say('list');
+    expect(await s.say('9')).toBe('no group 9');
+    expect(await s.say('3-2')).toMatch(/^usage: /);
+    expect(await s.say('2')).toBe('selected: 2 (run confirm to remove them)');
+    expect(await s.say('clear')).toBe('selection cleared');
+    expect(await s.say('confirm')).toBe('nothing selected');
+  });
+
+  it('a compaction whose groups do not match the confirmed selection is skipped and cuts nothing', async () => {
+    const rows = fourGroups();
+    const s = session(rows);
+    await s.say('list');
+    await s.say('2');
+    const changed = rows.map((m) => (m.text === 'Question two' ? Object.freeze({ ...m, text: 'Question changed' }) : m));
+    s.fake.$.session.compact = async () => s.handlers['session.compact'](s.fake.$, Object.freeze({ trigger: 'plugin', messages: changed }), s.next);
+    expect(await s.say('confirm')).toBe('cut refused: cut: the selection no longer matches');
+    expect(s.next.seen).toHaveLength(0);
+  });
+
+  it('with OMC_CUT_COMMAND unset a command.run for cut reaches the next handler and gets no reply', async () => {
+    const fake = fakeDollar({ env: { HOME: '/home/u' }, messages: fourGroups() });
+    const next = summaryNext();
+    expect(await load()['command.run'](fake.$, Object.freeze({ command: 'cut', args: 'list' }), next)).toBe(SUMMARY);
+    expect(next.seen).toHaveLength(1);
+  });
+
+  it('with OMC_CUT_COMMAND=1 a command.run for another name reaches the next handler', async () => {
+    const fake = fakeDollar({ env: CUT_ENV, messages: fourGroups() });
+    const next = summaryNext();
+    expect(await load()['command.run'](fake.$, Object.freeze({ command: 'compact', args: '' }), next)).toBe(SUMMARY);
+    expect(next.seen).toHaveLength(1);
+  });
+
+  it('reads the words of a command when the host gives its args as an array', async () => {
+    const s = session(fourGroups());
+    const listed = await s.handlers['command.run'](s.fake.$, Object.freeze({ command: 'cut', args: ['list'] }), s.next);
+    expect(listed.text.split('\n')).toHaveLength(4);
+    const selected = await s.handlers['command.run'](s.fake.$, Object.freeze({ command: 'cut', args: ['2', '3'] }), s.next);
+    expect(selected.text).toBe('selected: 2, 3 (run confirm to remove them)');
+  });
+
+  it('with OMC_JEV off a confirmed cut writes no record to the spool, since no SessionStart would ever claim it', async () => {
+    const s = session(fourGroups());
+    await s.say('list');
+    await s.say('2-3');
+    expect(await s.say('confirm')).toBe('cut requested: groups 2, 3');
+    expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([]);
+  });
+
+  // The point on in shadow (a key is needed for the mode to be on at all): the cut runs without a request and writes its record.
+  const SHADOW_CUT_ENV = { ...CUT_ENV, OMC_JEV: 'compaction:shadow', TYPESAFE_API_KEY: 'test-key' };
+
+  it('with the compaction point on a confirmed cut writes one cut record: the groups, the counts and no agent', async () => {
+    const s = session(fourGroups(), SHADOW_CUT_ENV);
+    await s.say('list');
+    await s.say('2-3');
+    expect(await s.say('confirm')).toBe('cut requested: groups 2, 3');
+    expect(s.fake.calls.fetch).toHaveLength(0);
+    expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([expect.objectContaining({
+      ts: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/), point: 'compaction', event: 'cut', session_id: 'sess-1', agent_id: null,
+      trigger: 'plugin', result: 'cut', cut_groups: [2, 3], messages_before: 10, messages_after: 5,
+    })]);
+    expect(s.fake.records().find((r) => r.event === 'cut').chars_removed).toBeGreaterThan(0);
+  });
+
+  it('with the compaction point on a confirmed cut that no longer matches writes a cut record with result skipped and removes nothing', async () => {
+    const rows = fourGroups();
+    const s = session(rows, SHADOW_CUT_ENV);
+    await s.say('list');
+    await s.say('2');
+    const changed = rows.map((m) => (m.text === 'Question two' ? Object.freeze({ ...m, text: 'Question changed' }) : m));
+    s.fake.$.session.compact = async () => s.handlers['session.compact'](s.fake.$, Object.freeze({ trigger: 'plugin', messages: changed }), s.next);
+    expect(await s.say('confirm')).toBe('cut refused: cut: the selection no longer matches');
+    expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([expect.objectContaining({
+      event: 'cut', result: 'skipped', agent_id: null, cut_groups: [2], messages_before: 10, messages_after: 10, chars_removed: 0,
+    })]);
   });
 });
