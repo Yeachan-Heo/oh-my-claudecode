@@ -423,15 +423,20 @@ function stdinRedirection(tokens, src, ctx, shellStdin = false) {
       continue;
     }
     if (token.value !== '<' && token.value !== '<>') continue;
+    const previousSupplied = seen ? supplied : shellStdin;
     seen = true;
     const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
+    if (target?.parts?.some((part) => part.kind === 'procsub' && part.op === '<(')) {
+      supplied = true;
+      continue;
+    }
     const path = target ? bashOperand(target, ctx) : null;
     if (typeof path !== 'string') {
       supplied = false;
       continue;
     }
     if (isSelfStdinPath(path)) {
-      supplied = shellStdin;
+      supplied = previousSupplied;
       continue;
     }
     let stat;
@@ -1257,10 +1262,10 @@ const recursiveLs = (arg) => arg.text === '--recursive' || (isShortCluster(arg.t
 const FD_VALUES = {
   short: 'CdtEeSojc',
   long: [
-    '--and', '--base-directory', '--change-newer-than', '--change-older-than', '--changed-after', '--changed-before',
-    '--changed-within', '--color', '--exact-depth', '--exclude', '--extension', '--format', '--ignore-file',
-    '--max-buffer-time', '--max-depth', '--max-results', '--min-depth', '--newer', '--older', '--or', '--owner',
-    '--path-separator', '--search-path', '--size', '--threads', '--type',
+    '--and', '--base-directory', '--batch-size', '--change-newer-than', '--change-older-than', '--changed-after',
+    '--changed-before', '--changed-within', '--color', '--exact-depth', '--exclude', '--extension', '--format',
+    '--ignore-contain', '--ignore-file', '--max-buffer-time', '--max-depth', '--max-results', '--min-depth', '--newer',
+    '--older', '--or', '--owner', '--path-separator', '--search-path', '--size', '--threads', '--type',
   ],
 };
 const VALUE_OPTIONS = {

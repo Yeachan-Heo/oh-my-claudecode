@@ -285,6 +285,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('rg needle < /proc/self/fd/0', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('printf needle | rg needle < /dev/stdin', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('exec < input.txt; rg needle < /proc/self/fd/0', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('printf pipeonly | rg needle < /dev/null < /dev/stdin', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf needle | rg needle < input.txt < /dev/stdin', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg needle < <(printf needle)', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg needle < <(find /)', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg needle < <(printf needle) < /dev/null', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg needle < /dev/null < <(printf needle)', { cwd: homeDir }))).toBe('allow');
   });
 
   it('resolves symlink components before applying .. in path operands', () => {
@@ -380,6 +386,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
       expect(verdictOf(bash(`${name} -x echo --max-depth=1`, { cwd: homeDir })), name).toBe('deny');
       expect(verdictOf(bash(`${name} needle src -x echo`, { cwd: homeDir })), name).toBe('allow');
     }
+  });
+
+  it('consumes fd batch-size values before deriving search roots', () => {
+    expect(verdictOf(bash('fdfind --batch-size 1 needle -X echo', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('fdfind --batch-size 1 needle -X echo', { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash('fdfind --batch-size=1 needle -X echo', { cwd: homeDir }))).toBe('deny');
   });
 
   it('checks independently resolvable fd roots with an unresolved base', () => {
