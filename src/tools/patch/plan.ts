@@ -8,7 +8,7 @@ import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { dominantNewline } from '../encoding/detect.js';
 import { applyHunks } from './match.js';
 import { PatchError, type PatchOperation } from './parser.js';
-import type { PlannedFile } from './project-files.js';
+import { snapshotAbsentProjectFile, type PlannedFile } from './project-files.js';
 
 /**
  * A path of the patch resolved to the file it names: `path` is where the file is read and written. `symlink` is set when
@@ -114,7 +114,7 @@ function readTarget(
     fd = openRegularFile(path);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
-    if (code === 'ENOENT') return { planned: null, before: null, mode: undefined };
+    if (code === 'ENOENT') return { planned: snapshotAbsentProjectFile(path), before: null, mode: undefined };
     if (code === 'ENOTREG') throw new PatchError(`${file} is not a regular file`);
     throw error;
   }

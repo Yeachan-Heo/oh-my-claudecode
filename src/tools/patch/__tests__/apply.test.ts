@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, join, resolve } from 'path';
 import { applyPatch, writeChange, type ApplyPatchOptions, type PatchRestorer, type PatchWriter } from '../apply.js';
@@ -216,6 +216,54 @@ describe('applyPatch', () => {
       ),
     ).toThrow(/after the patch was planned/);
     expect(readFileSync(join(root, 'c.txt'), 'utf8')).toBe('made by the user\n');
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
+  });
+
+  it('refuses to create a file after its planned parent is replaced by a symlink outside the project', () => {
+    const outside = join(stateBase, 'outside');
+    mkdirSync(outside);
+    mkdirSync(join(root, 'dir'));
+    writeFileSync(join(root, 'a.txt'), 'alpha\n');
+    const swapParent: PatchWriter = (path, content, mode, planned) => {
+      if (basename(path) === 'new.txt') {
+        rmSync(join(root, 'dir'), { recursive: true, force: true });
+        symlinkSync(outside, join(root, 'dir'));
+      }
+      writeChange(path, content, mode, planned);
+    };
+    let caught: unknown;
+    try {
+      applyPatch(
+        patch(['*** Update File: a.txt', '@@', '-alpha', '+ALPHA', '*** Add File: dir/new.txt', '+escaped']),
+        options(swapParent),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PatchError);
+    expect((caught as Error).message).toMatch(/parent directory changed/);
+    expect(existsSync(join(outside, 'new.txt'))).toBe(false);
+    expect(existsSync(join(root, 'dir', 'new.txt'))).toBe(false);
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
+  });
+
+  it('refuses to create a file after its planned parent directory is replaced with another directory', () => {
+    mkdirSync(join(root, 'dir'));
+    writeFileSync(join(root, 'a.txt'), 'alpha\n');
+    const swapParent: PatchWriter = (path, content, mode, planned) => {
+      if (basename(path) === 'new.txt') {
+        rmSync(join(root, 'dir'), { recursive: true, force: true });
+        mkdirSync(join(root, 'dir'));
+      }
+      writeChange(path, content, mode, planned);
+    };
+    expect(() =>
+      applyPatch(
+        patch(['*** Update File: a.txt', '@@', '-alpha', '+ALPHA', '*** Add File: dir/new.txt', '+new']),
+        options(swapParent),
+      ),
+    ).toThrow(/parent directory changed/);
+    expect(existsSync(join(root, 'dir', 'new.txt'))).toBe(false);
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
   });
 

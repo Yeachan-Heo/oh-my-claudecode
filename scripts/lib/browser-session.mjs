@@ -82,7 +82,10 @@ function preserveEndpointQuery(discoveredUrl, configuredUrl) {
   const configured = new URL(configuredUrl);
   if (configured.search === '') return discoveredUrl;
   const target = new URL(discoveredUrl);
-  for (const [key, value] of configured.searchParams) target.searchParams.set(key, value);
+  const discoveredKeys = new Set(target.searchParams.keys());
+  for (const [key, value] of configured.searchParams) {
+    if (!discoveredKeys.has(key)) target.searchParams.append(key, value);
+  }
   return target.href;
 }
 

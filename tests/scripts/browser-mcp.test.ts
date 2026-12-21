@@ -936,6 +936,31 @@ describe('attach endpoints', () => {
     }
   });
 
+  it('keeps query parameters supplied by the discovered WebSocket endpoint', async () => {
+    let port = 0;
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+      if (url.pathname === '/json/version' && url.searchParams.get('token') === 'discovery') {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/attach?token=session&session=1`,
+        }));
+      } else {
+        res.statusCode = 401;
+        res.end();
+      }
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()));
+    port = (server.address() as AddressInfo).port;
+    try {
+      expect(await resolveAttachEndpoint(`http://127.0.0.1:${port}/?token=discovery&extra=2`)).toBe(
+        `ws://127.0.0.1:${port}/devtools/browser/attach?token=session&session=1&extra=2`,
+      );
+    } finally {
+      await closeServer(server);
+    }
+  });
+
   it('resolves a bare ws root through /json/version on the same host, and keeps the root when nothing answers', async () => {
     const { server, port } = await serveVersion();
     try {

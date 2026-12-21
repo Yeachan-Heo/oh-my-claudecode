@@ -13,6 +13,7 @@ import type { PatchTargetResolver, PlannedChange } from './plan.js';
 import {
   PlannedFileChangedError,
   removePlannedFile,
+  snapshotAbsentProjectFile,
   writePlannedFile,
   type PlannedFile,
 } from './project-files.js';
@@ -64,7 +65,7 @@ function readUndoTarget(
     fd = openRegularFile(path);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
-    if (code === 'ENOENT') return { snapshot: null, bytes: null };
+    if (code === 'ENOENT') return { snapshot: snapshotAbsentProjectFile(path), bytes: null };
     if (code === 'ENOTREG') throw new PatchError(`Refusing to undo patch ${id}: ${entryPath} is not a regular file`);
     throw error;
   }

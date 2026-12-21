@@ -187,6 +187,29 @@ describe('summarizeProfile: V8 CPU profile', () => {
     ]);
   });
 
+  it('keeps V8 call frames from different scripts separate when interning', () => {
+    const profile = {
+      nodes: [
+        { id: 1, callFrame: { functionName: '(root)', url: '', lineNumber: -1 }, children: [2, 4, 6] },
+        { id: 2, callFrame: { functionName: 'callerA', url: '', lineNumber: 1 }, children: [3] },
+        { id: 3, callFrame: { functionName: 'run', url: '', lineNumber: 9, columnNumber: 11, scriptId: '11' }, children: [] },
+        { id: 4, callFrame: { functionName: 'callerB', url: '', lineNumber: 2 }, children: [5] },
+        { id: 5, callFrame: { functionName: 'run', url: '', lineNumber: 9, columnNumber: 11, scriptId: '12' }, children: [] },
+        { id: 6, callFrame: { functionName: 'otherHot', url: '', lineNumber: 3 }, children: [] },
+      ],
+      startTime: 0,
+      endTime: 36000,
+      samples: [6, 3, 5, 1, 1],
+      timeDeltas: [1000, 15000, 10000, 9000, 1000],
+    };
+    const [observed] = summarizeProfile(profile, { top: 1 }).profiles;
+    expect(observed.self_hotspots.map((row) => row.name)).toEqual(['otherHot']);
+    const [all] = summarizeProfile(profile, { top: 3 }).profiles;
+    expect(all.self_hotspots.map((row) => row.name)).toEqual(['otherHot', 'run', 'run']);
+    expect(all.self_hotspots[1]).toMatchObject({ name: 'run', scriptId: '11', self_ms: 10 });
+    expect(all.self_hotspots[2]).toMatchObject({ name: 'run', scriptId: '12', self_ms: 9 });
+  });
+
   it('keeps V8 call frames at different columns separate when interning', () => {
     const profile = {
       nodes: [
