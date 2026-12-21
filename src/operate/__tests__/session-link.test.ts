@@ -154,7 +154,7 @@ describe('session link', () => {
 
   it('refuses to continue when the pane pid changed', () => {
     writeMarker(omcRoot, 'sess-pid', { tmux_pane: '%7' });
-    const link = { paneId: '%7', panePid: '5555', sessionId: 'sess-pid', transcriptPath: null };
+    const link = { paneId: '%7', panePid: '5555', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-pid', transcriptPath: null };
     const check = verifySessionLink(omcRoot, link);
     expect(check.ok).toBe(false);
     expect(check.ok ? '' : check.reason).toContain('pane pid');
