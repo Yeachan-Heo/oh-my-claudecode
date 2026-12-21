@@ -1005,7 +1005,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(100); // 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis and bot-webhook-ui
+      // 100 canonical skills: 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis and bot-webhook-ui
+      expect(names).toHaveLength(100);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');

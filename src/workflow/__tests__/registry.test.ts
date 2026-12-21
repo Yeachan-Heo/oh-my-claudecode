@@ -86,7 +86,7 @@ describe('workflow registry — aliases and classification', () => {
   it('classifies all 100 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 100 = 88 + agent-topology, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, agent-quality, actions-audit, repo-health, data-analysis and bot-webhook-ui.
+    // execute/review/research and graph ship as real skill directories; 100 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis and bot-webhook-ui.
     expect(skills).toHaveLength(100);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
