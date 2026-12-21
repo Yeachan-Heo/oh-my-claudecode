@@ -1842,6 +1842,20 @@ Agents come from `.omc/a2a-agents.json` in the project and from `a2a-agents.json
 
 Card signatures (A2A v1.0 section 8.4) are off by default. `OMC_A2A_TRUSTED_SIGNERS=<file>` names a JWKS (ES256, EdDSA or RS256 keys, matched by `kid`); a fetched or discovered card that has signatures is accepted when at least one of them verifies against it. A card with no signature is still accepted, and so is a card whose signatures were removed, which is a downgrade a man in the middle can make. `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` (with the trusted set) also refuses an unsigned card. Without the trusted set, `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` is an error.
 
+#### Peers (`OMC_A2A_PEERS=1`)
+
+Off unless `OMC_A2A=1` and `OMC_A2A_PEERS=1` are both set. Each instance has an ed25519 identity in `a2a/identity.json` under the OMC state directory (mode 0600). Its card (`omc-a2a://...`) holds the name, the optional address and the public key, never the private key.
+
+```bash
+omc a2a id --name alpha --address http://10.0.0.1:8080   # first run creates the identity and prints the card
+omc a2a peers add omc-a2a://...                          # the peer's card; stays pending
+omc a2a peers accept beta
+omc a2a peers revoke beta                                # takes effect for the next request
+omc a2a peers list
+```
+
+Peer states are `pending`, `accepted` and `revoked`; they are stored in `a2a/trust.json` (mode 0600). A peer cannot reuse this instance's name or key.
+
 ### HUD Presets
 
 Enable a supported preset for agent and context visibility in your status line:

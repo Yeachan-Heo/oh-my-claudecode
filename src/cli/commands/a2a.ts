@@ -6,10 +6,14 @@
 
 import { Command } from 'commander';
 import {
+  addPeerCommand,
   discoverAgent,
+  identityCommand,
   listAgents,
+  listPeersCommand,
   loginAgent,
   setAgentEnabledByName,
+  setPeerStatusCommand,
   showAgent,
   type A2aCommandContext,
 } from '../../a2a/commands.js';
@@ -76,6 +80,47 @@ Examples:
   $ omc a2a discover https://example.com/.well-known/agent.json --add partner`)
     .action(async (url: string, options: { add?: string }) => {
       process.exitCode = await discoverAgent(commandContext(), url, options.add);
+    });
+
+  cmd
+    .command('id')
+    .description('Print this instance\'s peer card; creates the identity on first use (needs OMC_A2A_PEERS=1)')
+    .option('--name <name>', 'peer name, [a-z0-9_-]+ (default omc; set on first use only)')
+    .option('--address <url>', 'address other peers reach this instance at (set on first use only)')
+    .action(async (options: { name?: string; address?: string }) => {
+      process.exitCode = await identityCommand(commandContext(), options);
+    });
+
+  const peers = cmd
+    .command('peers')
+    .description('Peers allowed to reach this instance (needs OMC_A2A_PEERS=1)');
+
+  peers
+    .command('add <card>')
+    .description('Add a peer from its omc-a2a:// card; it stays pending until accepted')
+    .action(async (card: string) => {
+      process.exitCode = await addPeerCommand(commandContext(), card);
+    });
+
+  peers
+    .command('accept <name>')
+    .description('Accept a pending or revoked peer')
+    .action(async (name: string) => {
+      process.exitCode = await setPeerStatusCommand(commandContext(), name, 'accepted');
+    });
+
+  peers
+    .command('revoke <name>')
+    .description('Revoke a peer; the change applies to the next request')
+    .action(async (name: string) => {
+      process.exitCode = await setPeerStatusCommand(commandContext(), name, 'revoked');
+    });
+
+  peers
+    .command('list')
+    .description('List peers with their status and address')
+    .action(async () => {
+      process.exitCode = await listPeersCommand(commandContext());
     });
 
   return cmd;
