@@ -140,9 +140,47 @@ describe('state-root resolver git probe', () => {
 
     const resolved = await resolveWithoutGit(resolveOmcStateRoot as (d: string) => Promise<string>, docs);
     expect(resolved).toBe(join(repo, '.omc'));
-    expect(existsSync(join(repo, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'))).toBe(true);
+    const migrated = join(repo, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+    expect(existsSync(migrated)).toBe(true);
     expect(existsSync(join(repo, '.omc', 'state', 'sessions', sessionId, 'foreign-state.json'))).toBe(false);
     expect(existsSync(join(repo, '.omc', 'state', 'ralph-state.json'))).toBe(true);
+    expect(existsSync(join(legacyState, 'sessions', sessionId, 'ralph-state.json'))).toBe(false);
+    expect(existsSync(join(legacyState, 'sessions', sessionId, 'foreign-state.json'))).toBe(true);
+
+    // Deleting the canonical state (cancel) must not reimport the retired source.
+    rmSync(migrated);
+    await resolveWithoutGit(resolveOmcStateRoot as (d: string) => Promise<string>, docs);
+    expect(existsSync(migrated)).toBe(false);
+  });
+
+  it('does not migrate legacy state for non-git directories', async () => {
+    const { resolveOmcStateRoot } = await import('../../scripts/lib/state-root.mjs');
+    const dir = mkdtempSync(join(longTmp, 'omc-state-root-nongit-legacy-'));
+    fixtures.push(dir);
+    const home = mkdtempSync(join(longTmp, 'omc-state-root-nongit-home-'));
+    fixtures.push(home);
+    const sessionId = 'nongit-legacy-session';
+    const legacySession = join(dir, '.omc', 'state', 'sessions', sessionId);
+    mkdirSync(legacySession, { recursive: true });
+    writeFileSync(
+      join(legacySession, 'autoresearch-state.json'),
+      JSON.stringify({ active: true, session_id: sessionId, project_path: dir }),
+    );
+    const savedHome = process.env.HOME;
+    const savedUserProfile = process.env.USERPROFILE;
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    try {
+      const resolved = await resolveWithoutGit(resolveOmcStateRoot as (d: string) => Promise<string>, dir);
+      expect(resolved).toBe(join(home, '.omc'));
+      expect(existsSync(join(home, '.omc', 'state', 'sessions', sessionId, 'autoresearch-state.json'))).toBe(false);
+      expect(existsSync(join(legacySession, 'autoresearch-state.json'))).toBe(true);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = savedUserProfile;
+    }
   });
 
   it('keeps a workspace marker below the git top-level when a packaged hook runs from a subdirectory', async () => {

@@ -197,25 +197,50 @@ function isOwnedLegacyStateFile(filePath, sessionId, rawDir, canonicalRoot) {
   }
 }
 
-function migrateLegacyCwdState(directory, canonicalRoot) {
+let migrationActive = false;
+
+async function migrateLegacyCwdState(directory, canonicalRoot) {
   if (process.env.OMC_STATE_DIR) return;
   try {
     const rawDir = resolve(directory);
     const canonical = resolve(canonicalRoot);
     const legacyRoot = join(rawDir, '.omc');
     if (resolve(legacyRoot) === canonical) return;
+    // Only Git-anchor normalization is migrated automatically; non-Git
+    // directories keep their state behind the explicit migration flow.
+    if (!findGitRootFs(rawDir)) return;
     const legacyState = join(legacyRoot, 'state');
     if (!existsSync(legacyState)) return;
-    const migrateFile = (source, target, sessionId) => {
-      if (existsSync(target) || !isOwnedLegacyStateFile(source, sessionId, rawDir, canonical)) return;
-      mkdirSync(dirname(target), { recursive: true });
-      const tmp = `${target}.migrating-${process.pid}`;
+    const migrateFile = async (source, sessionId, fileName) => {
+      if (!isOwnedLegacyStateFile(source, sessionId, rawDir, canonical)) return;
+      let target;
       try {
-        copyFileSync(source, tmp);
-        renameSync(tmp, target);
+        const stateName = fileName.endsWith('.json') ? fileName.slice(0, -5) : fileName;
+        const paths = await resolveSessionStatePathsForHook(
+          directory,
+          stateName,
+          sessionId ?? undefined,
+          { fileName },
+        );
+        target = paths.writePath;
       } catch {
-        try { unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+        return;
       }
+      if (!target || resolve(target) === resolve(source)) return;
+      if (!existsSync(target)) {
+        mkdirSync(dirname(target), { recursive: true });
+        const tmp = `${target}.migrating-${process.pid}`;
+        try {
+          copyFileSync(source, tmp);
+          renameSync(tmp, target);
+        } catch {
+          try { unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+          return;
+        }
+      }
+      // Retire the source once the canonical target exists so a later
+      // canonical deletion (for example cancel) cannot reimport old state.
+      try { unlinkSync(source); } catch { /* next resolve retries retirement */ }
     };
     let entries;
     try { entries = readdirSync(legacyState, { withFileTypes: true }); } catch { return; }
@@ -227,15 +252,14 @@ function migrateLegacyCwdState(directory, canonicalRoot) {
         for (const sessionDir of sessionDirs) {
           if (!sessionDir.isDirectory() || !SESSION_ID_RE.test(sessionDir.name)) continue;
           const sourceDir = join(legacySessions, sessionDir.name);
-          const targetDir = join(canonical, 'state', 'sessions', sessionDir.name);
           let files;
           try { files = readdirSync(sourceDir, { withFileTypes: true }); } catch { continue; }
           for (const file of files) {
-            if (file.isFile()) migrateFile(join(sourceDir, file.name), join(targetDir, file.name), sessionDir.name);
+            if (file.isFile()) await migrateFile(join(sourceDir, file.name), sessionDir.name, file.name);
           }
         }
       } else if (entry.isFile()) {
-        migrateFile(join(legacyState, entry.name), join(canonical, 'state', entry.name), null);
+        await migrateFile(join(legacyState, entry.name), null, entry.name);
       }
     }
   } catch {
@@ -243,8 +267,15 @@ function migrateLegacyCwdState(directory, canonicalRoot) {
   }
 }
 
-function finalizeOmcStateRoot(directory, root) {
-  migrateLegacyCwdState(directory, root);
+async function finalizeOmcStateRoot(directory, root) {
+  if (!migrationActive) {
+    migrationActive = true;
+    try {
+      await migrateLegacyCwdState(directory, root);
+    } finally {
+      migrationActive = false;
+    }
+  }
   return root;
 }
 
