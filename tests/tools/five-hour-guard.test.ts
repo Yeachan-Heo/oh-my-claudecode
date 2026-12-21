@@ -9925,7 +9925,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
       expect(existsSync(f.pause), 'the pause file is still there: its removal was refused').toBe(true);
       expect(lines(out(), /RESUMED \(model bucket/g), 'the leave is not reported while the file holds the sessions').toBe(0);
       rmSync(flag);
-      await waitFor(() => /RESUMED \(pause file removed on retry\)/.test(out()), 20000, 'the removal on retry');
+      // log() prints the line before it appends it, so a wait on out() can meet the stdout copy a moment before the log file holds it:
+      // wait for the append itself, which the count below checks
+      await waitFor(() => /RESUMED \(pause file removed on retry\)/.test(readText(f.log)), 20000, 'the removal on retry');
       expect(existsSync(f.pause), 'the pause file is gone').toBe(false);
       expect(storedBuckets(f)).toBeFalsy();
       expect(lines(readText(f.log), /RESUMED \(/g), 'one RESUMED line for the whole leave, as for the five-hour pause (the log file; stdout repeats it)').toBe(1);
