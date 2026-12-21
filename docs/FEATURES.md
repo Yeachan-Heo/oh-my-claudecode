@@ -10,7 +10,8 @@
 5. [Task List](#task-list)
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
-8. [Effect Journal](#effect-journal)
+8. [Sandbox Snapshots and Forks](#sandbox-snapshots-and-forks)
+9. [Effect Journal](#effect-journal)
 
 ---
 
@@ -421,6 +422,22 @@ const entries = await readLedger(path);
 - Cells starting with a formula character are `'`-prefixed; tabs/newlines flatten; append-only, history is never rewritten
 - Vocabulary credit: pstack orch ledger (see docs/CREDITS.md)
 
+## Local Voice Conversation
+
+Internal library: the speech engine runner. Nothing calls `speak()` yet, so no reply is spoken and `OMC_VOICE_TTS_CMD` has no effect in this release; the speech hook that calls it is added later in the same change set.
+
+### Variables
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` ; the caller passes the voice (no CLI sets one yet); run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
+
+The speech engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
+
+### Implementation
+
+- Modules: `src/voice/` (`index.ts` barrel, `tts.ts`).
+
 ## Jev Task-Size Configuration
 
 Optional environment variables to customize heavy-mode suppression in active task-size mode (`OMC_JEV=task-size:active`). By default, `keyword-detector.mjs` drops heavy modes (`ralph`, `autopilot`, `ralplan`) when Jev answers `small` with confidence ≥ 0.9 AND the classifier agrees or a size prefix is found. Slash commands at prompt start are never suppressed.
@@ -537,6 +554,49 @@ starts), `provider-task.cjs` (read-only start check); operator documentation in
 - A marker or a slot file may name the start identity of its process (field 22 of `/proc/<pid>/stat` on Linux, the start time `ps` reports on macOS, the .NET start time ticks on Windows; null where no identity is readable): it stands until an identity read at the named pid names another start, so a recycled pid neither keeps a dead pause in force nor inherits the exemption of its previous life, and a slot of a recycled pid frees the capacity again. An identity the reader cannot read back (a probe that fails or times out, a procfs that hides the pid) proves nothing: the record is then judged by the pid alone, so a failed probe never deletes the marker of a live holder or frees the slot of a live session. A scan reads the identities of all records it judges with one probe of the platform (`startIdentities`), so the critical section under the slot lock stays within a few probe timeouts however many slots stand. Records without the field, from an older writer or a host where no identity is readable, are judged by the pid alone, and only they by the slot age limit: a record that names the start of its owner stands as long as the owner lives in that life, however old it is, so a pause held for weeks (the weekly pause the guard extends at successive resets) does not age out under a holder that keeps running.
 - The holder command (`provider-slot-hold`) is in the default blocked commands of the worker Bash guard (`guard.blockedCommands`), so a worker cannot run the holder and keep the pool blocked with a live stdin.
 
+---
+
+## Sandbox Snapshots and Forks
+
+Provider-neutral snapshots and branches for a sandbox, and the `local_worktree` provider that is the only one so far
+(`src/features/sandbox/`). The module entry point is `src/features/sandbox/index.ts`; `spi.ts` holds the record shapes
+and fidelity tiers, `local-worktree.ts` the provider, and `registry.ts` the registry file. Record shapes and tiers
+follow the loopx RFC provider-neutral-sandbox-snapshot-fork-spi-v0 (Apache-2.0).
+
+A snapshot is a checkpoint (`createCheckpoint` in `src/features/checkpoint/`): a git shadow commit published under
+`refs/omc/sandboxes/<registry key>/` that holds the tracked, modified and untracked-but-not-ignored files. A fork is a
+detached git worktree under `.omc/sandboxes/<branchIsolationId>`. Fidelity is `filesystem_only`: no process state is
+captured.
+
+### API
+
+- `createLocalWorktreeProvider(cwd)`: the provider of the repository that contains `cwd`; throws `git_failed` outside one.
+- `LOCAL_WORKTREE_HANDLE`: the repository's own worktree, the only parent a `local_worktree` snapshot is taken from.
+- `registryKeyFor(root)`, `registryPathFor(root)`: the key of a repository's registry and the path of the file, `.omc/state/sandbox/registry-<key>.json` (`key` is a digest of the toplevel, so sub-repositories that share a workspace `.omc/` never see each other's snapshots).
+- `snapshot(handle, request)`: takes a snapshot at `request.target_tier` and returns its `SandboxSnapshotDescriptor` (`snapshot_id`, `parent_sandbox_id`, `fidelity_tier`, `rootfs_digest` — the git tree id — and `byte_size`, the summed blob sizes).
+- `fork(snapshotId)`: adds a detached worktree of the snapshot and returns its `SandboxBranchHandle` (`branch_isolation_id`, `snapshot_id`, `location`, `egress_policy_id` — null, the provider enforces none — and `achieved_fidelity`).
+- `destroy(branchIsolationId)`: removes the branch's worktree and its registry entry; `false` when there was no such branch.
+- `release(snapshotId)`: drops the parent's holder; `false` when the snapshot is unknown or the parent does not hold it.
+- `list()`: the provider's `SandboxListing` — `{ snapshots, branches }` as the registry records them.
+- `FIDELITY_TIERS`, `isTierAchievable(requested, peak)`, `assertSnapshotRequest(handle, target, peak)`: the tier order `filesystem_only < filesystem_and_env < process_tree_quiesced < microvm_memory_exact` and the check that refuses a tier above the provider peak.
+- `SandboxError` with code `snapshot_not_found`, `snapshot_ambiguous`, `fidelity_unavailable`, `git_failed`, `registry_invalid`, `unsafe_branch_location`, `submodule_dirty` or `embedded_repository`.
+
+### Rules
+
+- Snapshots are held by holder tokens: `parent` once the parent takes the snapshot, `branch:<branchIsolationId>` for as long as a branch lives. A snapshot goes when its last holder is dropped, and only then is the retention ref in this worktree's namespace deleted, so one branch leaving never removes a snapshot another holder still forks from. Re-snapshotting an unchanged tree yields the same shadow commit and keeps the holders it already has.
+- Each worktree keeps its snapshots under its own ref namespace (`refs/omc/sandboxes/<registry key>/`) and never deletes the `refs/omc/checkpoints/` ref, so calling `createCheckpoint` for a sandbox does not add an entry to `omc checkpoint list`. Linked worktrees share one object database: an unchanged tree snapshotted at the same timestamp is the same shadow commit in both, and a shared ref name would let one worktree's `release` delete the commit the other still holds. The per-registry lock cannot reach across registries, so the namespace, not the lock, is what isolates them.
+- A fork whose `git worktree add` fails still cleans up: a failing `post-checkout` hook leaves the worktree registered and populated while the command exits nonzero, so the branch's checkout is removed before the error is reported and no branch record is written.
+
+The `snapshot`, `fork`, `destroy`, `release` and `list` contract and its rules are in this section; `createCheckpoint` takes an optional `refPrefix` for a caller that names its own retention namespace.
+- The checkpoint and the registry entry that holds it are made under the registry lock (`.lock` next to the registry file, `src/lib/file-lock.ts`), as is every other read-modify-write, so a concurrent `release` or `destroy` cannot delete a ref that a `snapshot` is about to register. Commands wait up to 30 seconds for the lock.
+- A snapshot id is a prefix of at least four hex characters of the short id or of the native ref. A prefix that matches more than one snapshot is `snapshot_ambiguous` rather than a guess; no match is `snapshot_not_found`.
+- The registry is validated when it is read, with a Zod schema for both record kinds: the file, both maps, every field of every snapshot descriptor and branch record, a known fidelity tier, the `local_worktree` provider id, a snapshot `native_ref` that is its key, and queued removals (commit ids for snapshot refs, and module-store relative paths plus commit ids for module pins). A record that is not fully shaped, or that names another provider, is `registry_invalid` — a clear failure instead of a crash or a record that silently drops out of `list()`. Writes go through a temporary file and a rename, so a registry file is never half written.
+- `destroy` reads the location from the registry, so it refuses (`unsafe_branch_location`) a path outside `.omc/sandboxes/`, a location that is not exactly that branch's own entry, a symlinked location, a location that resolves outside that directory after every symlink on the way is followed, and an existing checkout that belongs to another repository (a shared `.omc/`, from a workspace marker or `OMC_STATE_DIR`, holds several) — `git worktree remove --force` follows a symlink and would delete its target. Only the recorded worktree's registration is removed, also when its directory was deleted by hand: `git worktree prune` is never run, because it would also drop an unrelated checkout whose directory is temporarily unavailable. A registration is matched by resolved path, so a symlinked sandboxes directory still matches the path git registered.
+- A snapshot whose registry write fails removes the retention ref it just published, because no record holds it; a snapshot whose record already existed keeps the ref and its holders. A ref deletion that git refuses (a stale `<ref>.lock`, say) is queued in the registry (`pending_ref_removals`, native commit ids only, so an edited file cannot name another ref) and retried by the next `release` or `destroy`, so a snapshot's record and its ref never diverge permanently. Module-pin deletions that git refuses are queued the same way (`pending_module_pin_removals`) and retried; each module store is resolved and canonicalized against this repository's own `modules/` directory before any ref is written or deleted, so an edited registry cannot point a release at another repository's store. A snapshot taken again with the same tree cancels a queued deletion of its ref, and a queued entry whose commit a live record holds again is never deleted.
+- A fork materializes initialized submodules (`git submodule update --init --checkout --reference <parent module> -- <path>`, so a `submodule.<name>.update` strategy such as `none` cannot leave one empty and a module at a locally committed, unpushed revision comes from the parent's object store; the borrowed objects are then repacked into the module's own store and the alternates file is dropped, so a parent reset or prune cannot break the branch; the loop follows the captured gitlinks, so a module deleted from the checkout is not materialized, and it recurses into nested modules with their own parent store, which may be the store `git submodule deinit` leaves behind, even when the outer module had no parent copy to borrow from) before it reports success, so the branch holds the whole filesystem it claims; a submodule that cannot be fetched fails the fork and removes the checkout. A snapshot pins every captured module commit in that module's own object store (`refs/omc/sandbox/<registry key>/<commit>`, namespaced so providers of a superproject and a submodule sharing a module store never delete each other's pin) before it registers, because the superproject's shadow commit keeps only the gitlink and a parent reset or prune must not drop a module commit the snapshot still holds; the pins are kept in the snapshot record (module store relative to the repository's git directory, and commit), so the last holder drops them even for a module deinitialized meanwhile; a snapshot whose registration fails drops the pins it took. A snapshot refuses (`submodule_dirty`) while a gitlink in the captured tree has uncommitted changes, checked in every captured module recursively against a temporary index seeded from the captured tree (no assume-unchanged flags, so an edited file marked `--assume-unchanged` cannot pass as clean; skip-worktree flags are preserved for sparse checkouts) and with `--ignore-submodules=none` so a module's own `submodule.<name>.ignore` policy cannot hide a change in a nested module that the snapshot would miss, because it captures only the committed gitlink and a fork would restore content the snapshot never held — the tree is what decides, so a module added but not staged is checked too; nested declarations and gitlinks are read through each module's git directory, so a deinitialized module's retained store still snapshots; a submodule that is not initialized has no working tree to capture and is skipped. A checkpoint stages with `--sparse` in a sparse checkout, applies its exclusions while staging (so an excluded path is never visited; a symlinked state directory is excluded at the symlink, because git refuses a pathspec below one), keeps the entries the checkout leaves out of the working tree by restoring them from the real index (a materialized file, or a directory replaced by a file, is left as the worktree has it), and drops any remaining excluded entry from its temporary index by name, so a snapshot holds every tracked file with `.omc/` outside the sparse cone. A fork checks that tree out without the parent's sparse patterns (`-c core.sparseCheckout=false`), so a file the parent had materialized outside its cone is in the branch as well.
+- A nested git repository that is no declared submodule is `embedded_repository`: git stores it as a gitlink only, and a fork has no submodule declaration to materialize it, so the branch would hold an empty directory. The declarations are read from the snapshot tree (`git config --blob <tree>:.gitmodules`), so a sparse checkout that leaves `.gitmodules` out of the working tree still recognizes its modules.
+- The sandbox directory and the registry directory are left out of every snapshot, so a fork never restores another sandbox's files into its branch.
+---
 ## Effect Journal
 
 One record per protected effect key under `<stateDir>/effects/<scope>/<sha256(key)>.json`, written under a cross-process
