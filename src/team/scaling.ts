@@ -27,6 +27,7 @@ import {
 import {
   assertWorkerBinaryAttested,
   attestWorkerBinary,
+  isWorkerBinaryAttestEnabled,
   type WorkerBinaryAttestation,
 } from "./binary-attestation.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
@@ -1538,7 +1539,8 @@ export async function scaleUpOwned(
                 launchBootstrapPath: resolveRuntimeCliPath(),
                 launchStateCwd: leaderCwd,
                 launchContext: { kind: "initial" },
-                ...(launchDescriptor.binary_attestation
+                ...(launchDescriptor.binary_attestation &&
+                isWorkerBinaryAttestEnabled()
                   ? { binaryAttestation: launchDescriptor.binary_attestation }
                   : {}),
                 ...(ownershipResult.ownership.tmuxServerIdentity

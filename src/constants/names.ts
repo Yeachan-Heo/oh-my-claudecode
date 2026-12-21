@@ -35,6 +35,7 @@ export const TOOL_CATEGORIES = {
   IMAGE: 'image',
   SANDBOX: 'sandbox',
   EFFECT: 'effect',
+  DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',
   BINARY: 'binary',

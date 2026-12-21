@@ -13,7 +13,7 @@ import {
   type WorkerLaunchAttempt,
 } from './worker-launch-ack.js';
 import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, terminateOwnedProcessTree } from '../platform/process-utils.js';
-import { assertWorkerBinaryAttested, verifyAttestation, type WorkerBinaryAttestation } from './binary-attestation.js';
+import { assertWorkerBinaryAttested, isWorkerBinaryAttestEnabled, type WorkerBinaryAttestation } from './binary-attestation.js';
 export interface RecoveryActivationGate {
   recoveryId: string;
   workerName: string;
@@ -23,10 +23,10 @@ export interface RecoveryActivationGate {
   activatePath: string;
   runPath: string;
   launchAttempt?: WorkerLaunchAttempt;
-  /** The worker type and binary identity attested at preflight; re-verified at the actual provider spawn. */
-  provider?: string;
-  binary_attestation?: WorkerBinaryAttestation;
   providerArgv: string[];
+  agentType?: string;
+  /** The worker type and binary identity attested at preflight; re-verified at the actual provider spawn. */
+  binaryAttestation?: WorkerBinaryAttestation;
   cwd: string;
   env?: NodeJS.ProcessEnv;
   pollIntervalMs?: number;
@@ -35,7 +35,8 @@ export interface RecoveryActivationGate {
 
 export type RecoveryActivationGateResult =
   | { outcome: 'ran'; exitCode: number | null; signal: NodeJS.Signals | null }
-  | { outcome: 'activation_timeout' | 'run_timeout' | 'invalid_provider_argv' | 'provider_spawn_failed' | 'provider_cleanup_unverified' | 'binary_attestation_failed' | 'superseded' };
+  | { outcome: 'binary_attestation_failed'; error: string }
+  | { outcome: 'activation_timeout' | 'run_timeout' | 'invalid_provider_argv' | 'provider_spawn_failed' | 'provider_cleanup_unverified' | 'superseded' };
 
 interface GateRecord {
   recovery_id: string;
@@ -106,8 +107,9 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
         && value.launch_attempt_id === expected.launch_attempt_id && value.launch_nonce === expected.launch_nonce;
     } catch { return false; }
   };
+  type RefusalOutcome = Exclude<RecoveryActivationGateResult['outcome'], 'ran' | 'binary_attestation_failed'>;
   const refuse = async (
-    outcome: Exclude<RecoveryActivationGateResult['outcome'], 'ran'>,
+    outcome: RefusalOutcome,
     extra: Record<string, unknown> = {},
   ): Promise<RecoveryActivationGateResult> => {
     try {
@@ -132,12 +134,6 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
   await writeAtomic(`${gate.readyPath}.adoption-ready`, { ...expected, written_at: new Date().toISOString() });
   if (await waitForRecoveryGateRecord(gate.runPath, expected, timeoutMs, pollIntervalMs) !== 'matched') return refuse('run_timeout');
   const fenced = await withWorkerLaunchAttemptFence(launchAttempt, async () => {
-    try {
-      if (gate.binary_attestation !== undefined) verifyAttestation(gate.binary_attestation);
-      else assertWorkerBinaryAttested(gate.provider ?? 'worker', undefined);
-    } catch {
-      return { outcome: 'binary_attestation_failed' as const };
-    }
     const {
       OMC_RECOVERY_GATE_SPEC: _recoveryGateSpec,
       OMC_RECOVERY_GATE_SPEC_B64: _encodedRecoveryGateSpec,
@@ -160,6 +156,34 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
       });
     } catch {
       return { outcome: 'provider_spawn_failed' as const };
+    }
+    // Revalidate at the actual provider-spawn boundary: the owner's check ran before this gate was
+    // launched, and activation, adoption and service reconciliation can take long enough to swap the CLI.
+    // A missing attestation is also a refusal while the switch is on: the launch must fail closed.
+    if (gate.binaryAttestation !== undefined || isWorkerBinaryAttestEnabled()) {
+      try {
+        assertWorkerBinaryAttested(gate.agentType ?? 'worker', gate.binaryAttestation, true);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await invocation.cleanup().catch(() => undefined);
+        const refusalTerminal = {
+          ...expected,
+          provider_pid: null,
+          outcome: 'binary_attestation_failed',
+          cleanup_verified: true,
+          error: message,
+          written_at: new Date().toISOString(),
+        };
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          try {
+            await writeAtomic(`${gate.runPath}.terminal`, refusalTerminal);
+            break;
+          } catch {
+            if (attempt < 4) await new Promise(resolve => setTimeout(resolve, 10 * (attempt + 1)));
+          }
+        }
+        return { outcome: 'binary_attestation_failed' as const, error: message };
+      }
     }
     const child = spawn(invocation.command, invocation.args, {
       cwd: gate.cwd,
@@ -345,7 +369,8 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
     if (!fenced.value.completion) return refuse('provider_spawn_failed');
     return await fenced.value.completion;
   }
-  if (fenced.value.outcome !== 'superseded' && fenced.value.outcome !== 'ran' && !await matchesTerminal()) {
+  if (fenced.value.outcome !== 'superseded' && fenced.value.outcome !== 'ran'
+    && fenced.value.outcome !== 'binary_attestation_failed' && !await matchesTerminal()) {
     return refuse(fenced.value.outcome);
   }
   return fenced.value;

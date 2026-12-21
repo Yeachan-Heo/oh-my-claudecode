@@ -17,6 +17,32 @@ import {
 } from '../worker-launch-ack.js';
 import { isProcessAlive } from '../../platform/process-utils.js';
 
+const fsFault = vi.hoisted(() => ({
+  target: undefined as string | undefined,
+  remaining: 0,
+}));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    writeFile: async (
+      path: Parameters<typeof actual.writeFile>[0],
+      data: Parameters<typeof actual.writeFile>[1],
+      options?: Parameters<typeof actual.writeFile>[2],
+    ) => {
+      if (
+        fsFault.target &&
+        fsFault.remaining > 0 &&
+        String(path).startsWith(`${fsFault.target}.tmp.`)
+      ) {
+        fsFault.remaining -= 1;
+        throw Object.assign(new Error('transient write failure'), { code: 'EIO' });
+      }
+      return actual.writeFile(path, data, options);
+    },
+  };
+});
+
 
 let cwd: string;
 const INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
@@ -110,6 +136,84 @@ describe('worker recovery activation gate', () => {
       launch_nonce: launchAttempt.nonce,
       pane_attempt_id: 'attempt-a',
     });
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses to spawn a provider whose binary changed after attestation', async () => {
+    const readyPath = join(cwd, 'attest-ready.json');
+    const activatePath = join(cwd, 'attest-activate.json');
+    const runPath = join(cwd, 'attest-run.json');
+    const launchAttempt = await acceptedAttempt('worker-1', '%2', 'recovery-attest', 2, 'attempt-attest');
+    const record = { recovery_id: 'recovery-attest', worker_name: 'worker-1', replacement_generation: 2,
+      pane_attempt_id: 'attempt-attest', launch_attempt_id: launchAttempt.attempt_id, launch_nonce: launchAttempt.nonce,
+      instance_id: INSTANCE_ID, written_at: new Date().toISOString() };
+    writeFileSync(activatePath, JSON.stringify(record));
+    writeFileSync(runPath, JSON.stringify(record));
+    const binDir = join(cwd, 'bin');
+    mkdirSync(binDir);
+    const binary = join(binDir, 'codex');
+    writeFileSync(binary, '#!/bin/sh\nexit 0\n');
+    chmodSync(binary, 0o755);
+    chmodSync(binDir, 0o755);
+    const attestation = attestBinary(binary);
+    writeFileSync(`${binary}.new`, '#!/bin/sh\nexit 1\n');
+    chmodSync(`${binary}.new`, 0o755);
+    renameSync(`${binary}.new`, binary);
+
+    await expect(runWorkerActivationGate({
+      recoveryId: 'recovery-attest', workerName: 'worker-1', replacementGeneration: 2,
+      paneAttemptId: 'attempt-attest', readyPath, activatePath, runPath,
+      providerArgv: [binary], agentType: 'codex', binaryAttestation: attestation,
+      launchAttempt, cwd, timeoutMs: 1_000, pollIntervalMs: 5,
+    })).resolves.toMatchObject({ outcome: 'binary_attestation_failed' });
+    expect(existsSync(`${runPath}.launched`)).toBe(false);
+    expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8'))).toMatchObject({
+      outcome: 'binary_attestation_failed',
+      cleanup_verified: true,
+      provider_pid: null,
+      error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
+    });
+  });
+
+  it.runIf(process.platform !== 'win32')('persists the refusal terminal when its first publication fails transiently', async () => {
+    const readyPath = join(cwd, 'attest-retry-ready.json');
+    const activatePath = join(cwd, 'attest-retry-activate.json');
+    const runPath = join(cwd, 'attest-retry-run.json');
+    const launchAttempt = await acceptedAttempt('worker-1', '%2', 'recovery-attest-retry', 2, 'attempt-attest-retry');
+    const record = { recovery_id: 'recovery-attest-retry', worker_name: 'worker-1', replacement_generation: 2,
+      pane_attempt_id: 'attempt-attest-retry', launch_attempt_id: launchAttempt.attempt_id, launch_nonce: launchAttempt.nonce,
+      instance_id: INSTANCE_ID, written_at: new Date().toISOString() };
+    writeFileSync(activatePath, JSON.stringify(record));
+    writeFileSync(runPath, JSON.stringify(record));
+    const binDir = join(cwd, 'bin');
+    mkdirSync(binDir);
+    const binary = join(binDir, 'codex');
+    writeFileSync(binary, '#!/bin/sh\nexit 0\n');
+    chmodSync(binary, 0o755);
+    chmodSync(binDir, 0o755);
+    const attestation = attestBinary(binary);
+    writeFileSync(`${binary}.new`, '#!/bin/sh\nexit 1\n');
+    chmodSync(`${binary}.new`, 0o755);
+    renameSync(`${binary}.new`, binary);
+    fsFault.target = `${runPath}.terminal`;
+    fsFault.remaining = 1;
+    try {
+      await expect(runWorkerActivationGate({
+        recoveryId: 'recovery-attest-retry', workerName: 'worker-1', replacementGeneration: 2,
+        paneAttemptId: 'attempt-attest-retry', readyPath, activatePath, runPath,
+        providerArgv: [binary], agentType: 'codex', binaryAttestation: attestation,
+        launchAttempt, cwd, timeoutMs: 1_000, pollIntervalMs: 5,
+      })).resolves.toMatchObject({ outcome: 'binary_attestation_failed' });
+      expect(fsFault.remaining).toBe(0);
+      expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8'))).toMatchObject({
+        outcome: 'binary_attestation_failed',
+        cleanup_verified: true,
+        provider_pid: null,
+        error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
+      });
+    } finally {
+      fsFault.target = undefined;
+      fsFault.remaining = 0;
+    }
   });
 
   it.runIf(process.platform !== 'win32')('keeps a nested recovery provider in the durable bootstrap group during rollback', async () => {
@@ -439,7 +543,7 @@ describe('worker recovery activation gate', () => {
     writeFileSync(activatePath, JSON.stringify(record));
     const gate = runWorkerActivationGate({
       recoveryId: 'recovery-attest', workerName: 'worker-1', replacementGeneration: 2, paneAttemptId: 'attempt-attest',
-      readyPath, activatePath, runPath, provider: 'codex', binary_attestation: attestation, providerArgv: [binary],
+      readyPath, activatePath, runPath, agentType: 'codex', binaryAttestation: attestation, providerArgv: [binary],
       launchAttempt, cwd, timeoutMs: 2_000, pollIntervalMs: 5,
     });
     for (let index = 0; index < 200 && !existsSync(`${readyPath}.adoption-ready`); index++) {
@@ -451,7 +555,7 @@ describe('worker recovery activation gate', () => {
     renameSync(`${binary}.new`, binary);
     writeFileSync(runPath, JSON.stringify(record));
 
-    await expect(gate).resolves.toEqual({ outcome: 'binary_attestation_failed' });
+    await expect(gate).resolves.toMatchObject({ outcome: 'binary_attestation_failed' });
     expect(existsSync(marker)).toBe(false);
     expect(existsSync(`${runPath}.launched`)).toBe(false);
     expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8'))).toMatchObject({
@@ -501,7 +605,7 @@ describe('worker recovery activation gate', () => {
       written_at: new Date().toISOString(),
     }));
 
-    await expect(bootstrap).resolves.toEqual({ outcome: 'binary_attestation_failed' });
+    await expect(bootstrap).resolves.toMatchObject({ outcome: 'binary_attestation_failed' });
     expect(existsSync(marker)).toBe(false);
     expect(existsSync(spec.started_path)).toBe(false);
   });
