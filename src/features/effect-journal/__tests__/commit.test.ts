@@ -508,6 +508,16 @@ describe('effect_commit', () => {
     expect(callCounts(c).accept).toBe(1);
   });
 
+  it('replays after reordering keys inside objects nested in argument arrays', async () => {
+    const c = freshCase();
+    const first = { effect_kind: 'release', effect_id: 'e28', args: { items: [{ a: 1, b: 2 }] } };
+    const reordered = { effect_kind: 'release', effect_id: 'e28', args: { items: [{ b: 2, a: 1 }] } };
+
+    expect(await effectCommit(first, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
+    expect(await effectCommit(reordered, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
   it('stores the provider receipt and never the argument payload', async () => {
     const c = freshCase();
     await effectCommit({ ...RELEASE_INPUT, effect_id: 'e9', args: { tag: 'v1', body: 'secret-payload' } }, c.options());
