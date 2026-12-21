@@ -84,7 +84,11 @@ describe('classifyTempFile', () => {
     const inScratch = makeFile('test_s.py', scratch);
     expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
-    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
+    // The root must exist, or realpath fails and the null comes from a missing directory, not from the root check.
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    expect(classifyTempFile(makeFile('test_d.py', join(root, 'work', 'd')), { tmpRoot: join(root, 'work') })?.category).toBe('test');
+    expect(classifyTempFile(makeFile('test_e.py', join(root, 'work', 'e')), { tmpRoot: elsewhere })).toBeNull();
   });
 
   it('rejects a file in the project directory under the temp root, and a file below a .git directory', () => {
@@ -259,6 +263,7 @@ describe('session end', () => {
     OMC_TEMP_CLEANUP: process.env.OMC_TEMP_CLEANUP,
     HOME: process.env.HOME,
     USERPROFILE: process.env.USERPROFILE,
+    TMPDIR: process.env.TMPDIR,
   };
 
   beforeEach(() => {
@@ -286,6 +291,26 @@ describe('session end', () => {
 
     expect(existsSync(file)).toBe(false);
     expect(outcome).toHaveProperty('tempCleanup');
+  });
+
+  it('neither tracks nor deletes a test file outside the temp directory', async () => {
+    const project = join(root, 'project-outside');
+    initProject(project);
+    // os.tmpdir() reads TMPDIR on each call: the session's temp root is `tmp`, and the file lies beside it, not under it.
+    const tmp = join(root, 'tmp');
+    mkdirSync(tmp);
+    process.env.TMPDIR = tmp;
+    const inside = makeFile('test_in.py', join(tmp, 'work'));
+    const outside = makeFile('test_out.py', join(root, 'home-user'));
+    const projectState = join(project, '.omc', 'state');
+    // Control: the same kind of file under the temp directory is tracked, so the refusal below comes from the root check.
+    expect(trackTempFile({ stateDir: projectState, sessionId: 'sOut', filePath: inside })).toBe(true);
+    expect(trackTempFile({ stateDir: projectState, sessionId: 'sOut', filePath: outside })).toBe(false);
+
+    process.env.OMC_TEMP_CLEANUP = 'clean';
+    await runForegroundSessionEndCleanup(project, 'sOut', false);
+
+    expect(existsSync(outside)).toBe(true);
   });
 
   it('leaves tracked files alone with the switch off', async () => {

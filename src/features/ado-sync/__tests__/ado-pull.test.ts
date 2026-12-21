@@ -33,6 +33,8 @@ let server: FakeAdo;
 let remote: Map<number, Remote>;
 /** The ids the query returns; null returns every work item the service holds. */
 let queried: number[] | null;
+/** A failure the query answers with instead of its ids; null answers normally. */
+let failQuery: FakeResponse | null = null;
 
 function processEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
@@ -71,6 +73,7 @@ const workItem = (r: Remote) => ({
 /** The service: the query answers with the ids in `queried` (or all of them), the batch read with the work items of the ids asked for. */
 function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
   return (request) => {
+    if (failQuery && request.method === 'POST' && request.path.endsWith('/wit/wiql')) return failQuery;
     if (request.method === 'POST' && request.path === `/${PROJECT}/_apis/wit/wiql`) {
       const ids = queried ?? [...remote.keys()];
       return { status: 200, json: { workItems: ids.map((id) => ({ id, url: '' })) } };
@@ -109,6 +112,7 @@ beforeEach(async () => {
     [3, { id: 3, rev: 1, title: 'Gamma', state: 'Removed', changed: '2026-12-01T12:00:00Z' }],
   ]);
   queried = null;
+  failQuery = null;
   server = await startFakeAdo(serviceRoute());
 });
 
@@ -138,7 +142,7 @@ describe('omc tasks ado pull', () => {
 
     await pull(sid, { areaPath: 'Alpha\\Team', types: 'Bug,Task', states: 'New,Active' });
 
-    expect(wiqlQueries()[0]).toContain("[System.AreaPath] UNDER 'Alpha\\\\Team'");
+    expect(wiqlQueries()[0]).toContain("[System.AreaPath] UNDER 'Alpha\\Team'");
     expect(wiqlQueries()[0]).toContain("[System.WorkItemType] IN ('Bug', 'Task')");
     expect(wiqlQueries()[0]).toContain("[System.State] IN ('New', 'Active')");
 
@@ -282,5 +286,27 @@ describe('omc tasks ado pull', () => {
 
     expect(readFileSync(join(LOGS, 'lists', sid, 'main.json'), 'utf8')).not.toContain(PAT);
     expect(readFileSync(linksFile(sid), 'utf8')).not.toContain(PAT);
+  });
+
+  it('reports a refused query as a refusal of the command, and writes nothing', async () => {
+    failQuery = { status: 401, json: { message: 'TF400813: the token is not valid' } };
+    const sid = session();
+
+    const result = await pull(sid);
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toMatch(/^Not pulled: /);
+    expect(mainList(sid)).toEqual([]);
+  });
+
+  it('retries a query that keeps failing with 503 four times, then reports it as a refusal', async () => {
+    failQuery = { status: 503, headers: { 'retry-after': '0' }, json: { message: 'unavailable' } };
+    const sid = session();
+
+    const result = await pull(sid);
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toMatch(/^Not pulled: /);
+    expect(wiqlQueries()).toHaveLength(4);
   });
 });

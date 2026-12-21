@@ -33,6 +33,8 @@ let server: FakeAdo;
 let remote: Map<number, Remote>;
 /** Work items the service refuses to return (403). */
 let forbidden: Set<number>;
+/** A failure the query answers with instead of its ids; null answers normally. */
+let failQuery: FakeResponse | null = null;
 
 function processEnv(): NodeJS.ProcessEnv {
   return {
@@ -70,6 +72,7 @@ const ONE_ITEM = /^\/Alpha\/_apis\/wit\/workitems\/(\d+)$/;
 
 function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
   return (request) => {
+    if (failQuery && request.method === 'POST' && request.path.endsWith('/wit/wiql')) return failQuery;
     if (request.method === 'POST' && request.path === `/${PROJECT}/_apis/wit/wiql`) {
       return { status: 200, json: { workItems: [...remote.keys()].map((id) => ({ id, url: '' })) } };
     }
@@ -113,6 +116,7 @@ beforeEach(async () => {
   mkdirSync(CWD, { recursive: true });
   remote = new Map([[1, { id: 1, rev: 3, title: 'Alpha', state: 'Active', changed: '2026-12-01T10:00:00Z' }]]);
   forbidden = new Set();
+  failQuery = null;
   server = await startFakeAdo(serviceRoute());
 });
 
@@ -233,5 +237,27 @@ describe('omc tasks ado sync', () => {
 
     expect(result.code).toBe(1);
     expect(server.requests).toHaveLength(0);
+  });
+
+  it('reports a refused query as a refusal of the sync, and writes nothing', async () => {
+    failQuery = { status: 401, json: { message: 'TF400813: the token is not valid' } };
+    const sid = session();
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toMatch(/^Not synced: /);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('retries a query that keeps failing with 503 four times, then reports it as a refusal', async () => {
+    failQuery = { status: 503, headers: { 'retry-after': '0' }, json: { message: 'unavailable' } };
+    const sid = session();
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toMatch(/^Not synced: /);
+    expect(server.requests.filter((request) => request.path.endsWith('/wit/wiql'))).toHaveLength(4);
   });
 });

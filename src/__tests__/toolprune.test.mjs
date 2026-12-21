@@ -123,12 +123,23 @@ describe('proposeTools', () => {
 
   it('does not count sessions of another project or sessions below the call threshold', () => {
     const project = '/work/p';
+    // The four project sessions leave NotebookEdit unused. A fifth session counted by mistake (another project, or Read:5
+    // below the threshold) uses no NotebookEdit, so it would make NotebookEdit proposable.
     const stats = statsOf([
-      ...[1, 2, 3, 4].map((n) => session(project, usageExcept([]), n * 100)),
-      session('/work/other', usageExcept(['NotebookEdit'])),
+      ...[1, 2, 3, 4].map((n) => session(project, usageExcept(['NotebookEdit']), n * 100)),
+      session('/work/other', { Read: 20 }),
       session(project, { Read: 5 }, 900),
     ]);
     expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual([]);
+  });
+
+  it('counts a session of exactly minCalls calls as qualifying', () => {
+    const project = '/work/p';
+    const stats = statsOf([
+      ...[1, 2, 3, 4].map((n) => session(project, usageExcept(['NotebookEdit']), n * 100)),
+      session(project, { Read: 20 }, 500),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit']);
   });
 
   it('never lists Bash, and reads the thresholds it is given', () => {

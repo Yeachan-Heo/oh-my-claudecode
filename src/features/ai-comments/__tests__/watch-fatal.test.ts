@@ -15,6 +15,10 @@ function enospc(): NodeJS.ErrnoException {
   return Object.assign(new Error('ENOSPC: System limit for number of file watchers reached'), { code: 'ENOSPC' });
 }
 
+function errnoError(code: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`${code}: test`), { code });
+}
+
 function fakeWatcher() {
   const emitter = new EventEmitter() as EventEmitter & { close: () => void };
   emitter.close = vi.fn();
@@ -76,5 +80,66 @@ describe('startAiCommentWatch when the watch cannot cover the repository', () =>
 
     expect(watched).toContain(join(repo, 'src'));
     expect(watched.some((path) => path.includes('node_modules') || path.includes('.git'))).toBe(false);
+  });
+
+  it('skips a subdirectory that cannot be watched and keeps watching the others', () => {
+    mkdirSync(join(repo, 'locked'));
+    mkdirSync(join(repo, 'src'));
+    const watched: string[] = [];
+    vi.mocked(fsWatch).mockImplementation((path) => {
+      if (String(path) === join(repo, 'locked')) throw errnoError('EACCES');
+      watched.push(String(path));
+      return fakeWatcher() as unknown as ReturnType<typeof fsWatch>;
+    });
+    const onFatal = vi.fn();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const handle = startAiCommentWatch({ root: repo, omcRoot: join(repo, '.omc'), deliver: () => true, onFatal });
+      handle.close();
+
+      expect(onFatal).not.toHaveBeenCalled();
+      expect(watched).toContain(join(repo, 'src'));
+      expect(watched).not.toContain(join(repo, 'locked'));
+      expect(errors.mock.calls.some((call) => String(call[0]).includes('locked'))).toBe(true);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('does not end the watch when a new directory is gone before it can be watched', () => {
+    let onChange: ((event: string, name: string | null) => void) | undefined;
+    vi.mocked(fsWatch).mockImplementation(((path: unknown, listener: unknown) => {
+      if (String(path) === repo) onChange = listener as (event: string, name: string | null) => void;
+      if (String(path) === join(repo, 'fresh')) throw errnoError('ENOENT');
+      return fakeWatcher();
+    }) as unknown as typeof fsWatch);
+    const onFatal = vi.fn();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const handle = startAiCommentWatch({ root: repo, omcRoot: join(repo, '.omc'), deliver: () => true, onFatal });
+      mkdirSync(join(repo, 'fresh'));
+      expect(() => onChange?.('rename', 'fresh')).not.toThrow();
+      handle.close();
+
+      expect(onFatal).not.toHaveBeenCalled();
+      expect(errors.mock.calls.some((call) => String(call[0]).includes('fresh'))).toBe(true);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('stops with onFatal when a subdirectory hits the watcher limit', () => {
+    mkdirSync(join(repo, 'src'));
+    vi.mocked(fsWatch).mockImplementation((path) => {
+      if (String(path) === join(repo, 'src')) throw enospc();
+      return fakeWatcher() as unknown as ReturnType<typeof fsWatch>;
+    });
+    const onFatal = vi.fn();
+
+    startAiCommentWatch({ root: repo, omcRoot: join(repo, '.omc'), deliver: () => true, onFatal });
+
+    expect(onFatal).toHaveBeenCalledTimes(1);
   });
 });
