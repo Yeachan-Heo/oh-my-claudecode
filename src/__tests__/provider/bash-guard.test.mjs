@@ -3,8 +3,8 @@
 // the blocked and allowed command names, credential patterns and paths come from a fixture guard configuration.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, win32 } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile } from './_helpers.mjs';
 
@@ -229,6 +229,473 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(sp('Read', { file_path: '/tmp/briefs/lane.md' }).stdout, 'a provider session without executor variables reads a brief').toBe('');
   });
 
+  it('(22e-new) a new file under a symlinked directory is judged where it lands: outside the task directory refused (Write), into the supervision configuration refused (Write and a Bash redirect), a new file in a real subdirectory passes', () => {
+    const wt = join(tmp.dir, 'wt-new-file');
+    const outside = join(tmp.dir, 'outside-new-file');
+    const home = join(tmp.dir, 'home-new-file');
+    mkdirSync(join(wt, 'real'), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(join(home, '.claude', 'plugins'), { recursive: true });
+    symlinkSync(outside, join(wt, 'out-link'));
+    symlinkSync(join(home, '.claude'), join(wt, 'cl'));
+    const sp = (tool, input, env = {}) => run({ tool_name: tool, tool_input: input }, { ...ENV, ...env });
+    const root = { OMC_TEAM_WORKTREE_PATH: wt, HOME: home };
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    const outside1 = sp('Write', { file_path: join(wt, 'out-link', 'new', 'x.js') }, root);
+    expect(deniedRun(outside1), 'Write of a new file under a link to outside').toBe(true);
+    expect(reasonOfRun(outside1), 'the reason names the task directory').toMatch(/path outside the task directory/);
+    const config = sp('Write', { file_path: join(wt, 'cl', 'plugins', 'evil', 'hook.js') }, root);
+    expect(deniedRun(config), 'Write of a new file under a link to the configuration directory').toBe(true);
+    expect(reasonOfRun(config), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    const redirect = sp('Bash', { command: `echo x > ${join(wt, 'cl', 'settings.json')}` }, root);
+    expect(deniedRun(redirect), 'Bash redirect into a link to the configuration directory').toBe(true);
+    expect(sp('Write', { file_path: join(wt, 'real', 'new.txt') }, root).stdout, 'a new file in a real subdirectory of the task directory passes').toBe('');
+  });
+  it('(22e-dangling) a dangling link (its target does not exist yet) is followed: a new file into the supervision configuration refused (Write and a Bash redirect), a link to outside refused, a link into a missing hooks directory refused, a link loop refused', () => {
+    const wt = join(tmp.dir, 'wt-dangling');
+    const outside = join(tmp.dir, 'outside-dangling');
+    const home = join(tmp.dir, 'home-dangling');
+    mkdirSync(wt, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true }); // settings.local.json and hooks/ do not exist
+    symlinkSync(join(home, '.claude', 'settings.local.json'), join(wt, 'dl'));
+    symlinkSync(join(outside, 'new.txt'), join(wt, 'dout'));
+    symlinkSync(join(home, '.claude', 'hooks', 'evil.py'), join(wt, 'dhook'));
+    symlinkSync(join(wt, 'loop'), join(wt, 'loop'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, OMC_TEAM_WORKTREE_PATH: wt, HOME: home });
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    const settingsWrite = sp('Write', { file_path: join(wt, 'dl') });
+    expect(deniedRun(settingsWrite), 'Write through a dangling link to settings.local.json').toBe(true);
+    expect(reasonOfRun(settingsWrite), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(deniedRun(sp('Bash', { command: `echo x > ${join(wt, 'dl')}` })), 'Bash redirect through the dangling link').toBe(true);
+    const outsideWrite = sp('Write', { file_path: join(wt, 'dout') });
+    expect(deniedRun(outsideWrite), 'Write through a dangling link to outside the task directory').toBe(true);
+    expect(reasonOfRun(outsideWrite), 'the reason names the task directory').toMatch(/path outside the task directory/);
+    const hookWrite = sp('Write', { file_path: join(wt, 'dhook') });
+    expect(deniedRun(hookWrite), 'Write through a dangling link into a missing hooks directory').toBe(true);
+    expect(reasonOfRun(hookWrite), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(deniedRun(sp('Write', { file_path: join(wt, 'loop') })), 'a link loop is refused (fail-closed)').toBe(true);
+  });
+  it('(22e-links) links are followed by the .git rule, the extra protected paths and `..` after a link; a symlinked task directory pinned by the setup or a symlinked HOME causes no false denial', () => {
+    const wt = join(tmp.dir, 'wt-links');
+    const wtAlias = join(tmp.dir, 'wt-links-alias');
+    const outside = join(tmp.dir, 'outside-links');
+    const home = join(tmp.dir, 'home-links');
+    const homeAlias = join(tmp.dir, 'home-links-alias');
+    mkdirSync(join(wt, '.git', 'hooks'), { recursive: true });
+    mkdirSync(join(wt, 'keep'), { recursive: true });
+    mkdirSync(join(wt, 'sub'), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(wt, 'existing.txt'), 'x');
+    symlinkSync(wt, wtAlias);
+    symlinkSync(home, homeAlias);
+    symlinkSync(join(wt, '.git'), join(wt, 'g'));
+    symlinkSync(join(wt, 'keep'), join(wt, 'kl'));
+    symlinkSync(outside, join(wt, 'out-link'));
+    const sp = (tool, input, env = {}) => run({ tool_name: tool, tool_input: input }, { ...ENV, OMC_TEAM_WORKTREE_PATH: wt, HOME: home, ...env });
+    // .git through a link (file tool and Bash redirect)
+    const gitWrite = run({ tool_name: 'Write', tool_input: { file_path: join(wt, 'g', 'hooks', 'pre-commit') } }, { ...ENV, HOME: home }); // no task directory: only the .git rule applies
+    expect(deniedRun(gitWrite), 'Write into .git through a link').toBe(true);
+    expect(JSON.parse(gitWrite.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the .git component').toMatch(/write to a \.git component/);
+    expect(deniedRun(sp('Bash', { command: `echo x > ${join(wt, 'g', 'config')}` })), 'Bash redirect into .git through a link').toBe(true);
+    // an extra protected directory (extraProtectedPaths) inside the task directory, reached through a link
+    const extraEnv = { OMC_PROVIDER_GUARD: js({ ...JSON.parse(ENV.OMC_PROVIDER_GUARD), extraProtectedPaths: [join(wt, 'keep')] }) };
+    expect(deniedRun(sp('Write', { file_path: join(wt, 'kl', 'new.txt') }, extraEnv)), 'Write into an extra protected directory through a link').toBe(true);
+    expect(deniedRun(sp('Bash', { command: `echo x > ${join(wt, 'kl', 'new.txt')}` }, extraEnv)), 'Bash redirect into an extra protected directory through a link').toBe(true);
+    expect(sp('Write', { file_path: join(wt, 'sub', 'new.txt') }, extraEnv).stdout, 'a new file outside the extra protected directory passes').toBe('');
+    // `..` after a link is applied to the real location (absolute and relative file paths)
+    const afterLink = sp('Write', { file_path: `${wt}/out-link/../after-link.txt` });
+    expect(deniedRun(afterLink), '`..` after a link, absolute path').toBe(true);
+    expect(JSON.parse(afterLink.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the task directory').toMatch(/path outside the task directory/);
+    expect(deniedRun(sp('Write', { file_path: 'out-link/../after-link.txt' })), '`..` after a link, path relative to the task directory').toBe(true);
+    // a symlinked task directory pinned by the setup (OMC_PROVIDER_FILE_ROOT_REAL): an existing and a new file pass, a file outside is refused
+    const aliasEnv = { OMC_TEAM_WORKTREE_PATH: wtAlias, OMC_PROVIDER_FILE_ROOT_REAL: wt };
+    expect(sp('Write', { file_path: join(wt, 'existing.txt') }, aliasEnv).stdout, 'an existing file under a symlinked task directory passes').toBe('');
+    expect(sp('Write', { file_path: join(wtAlias, 'sub', 'new.txt') }, aliasEnv).stdout, 'a new file under a symlinked task directory passes').toBe('');
+    expect(deniedRun(sp('Write', { file_path: `${wtAlias}/../outside-links/y.txt` }, aliasEnv)), 'a file outside a symlinked task directory refused').toBe(true);
+    // a symlinked HOME: the settings are refused through it, the task directory still passes
+    const aliasSettings = run({ tool_name: 'Write', tool_input: { file_path: join(homeAlias, '.claude', 'settings.json') } }, { ...ENV, HOME: homeAlias }); // no task directory: only the supervision rule applies
+    expect(deniedRun(aliasSettings), 'a write to the settings through a symlinked HOME refused').toBe(true);
+    expect(JSON.parse(aliasSettings.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(sp('Write', { file_path: join(wt, 'sub', 'new.txt') }, { HOME: homeAlias }).stdout, 'the task directory passes with a symlinked HOME').toBe('');
+  });
+  it('(22e-config-link) a supervision file or directory that is itself a link (a dotfiles layout) is matched by its own name: a Bash redirect, a Bash cp and a Write into the linked settings.json and hooks/ are refused under HOME, also without a task directory', () => {
+    const home = join(tmp.dir, 'home-config-link');
+    const dots = join(tmp.dir, 'dots-config-link');
+    const settingsPath = join(home, '.claude', 'settings.json');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    mkdirSync(join(dots, 'hooks'), { recursive: true });
+    writeFileSync(join(dots, 'settings.json'), '{}');
+    symlinkSync(join(dots, 'settings.json'), settingsPath);
+    symlinkSync(join(dots, 'hooks'), join(home, '.claude', 'hooks'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, HOME: home }); // no task directory: only the supervision rule applies
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    const redirect = sp('Bash', { command: `echo '{}' > ${settingsPath}` });
+    expect(deniedRun(redirect), 'Bash redirect into the linked settings.json').toBe(true);
+    expect(reasonOfRun(redirect), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    const copy = sp('Bash', { command: `cp ${join(home, 'x.py')} ${join(home, '.claude', 'hooks', 'x.py')}` });
+    expect(deniedRun(copy), 'cp into the linked hooks directory').toBe(true);
+    expect(reasonOfRun(copy), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    const write = sp('Write', { file_path: settingsPath });
+    expect(deniedRun(write), 'Write of the linked settings.json').toBe(true);
+    expect(reasonOfRun(write), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(deniedRun(sp('Write', { file_path: join(home, '.claude', 'hooks', 'x.py') })), 'Write into the linked hooks directory').toBe(true);
+  });
+  it('(22e-git-link) a .git that is itself a link is matched by its own name: a Bash redirect into it and a Write without a task directory are refused', () => {
+    const wt = join(tmp.dir, 'wt-git-link');
+    const gitDir = join(tmp.dir, 'gitdir-link');
+    const home = join(tmp.dir, 'home-git-link');
+    mkdirSync(wt, { recursive: true });
+    mkdirSync(join(gitDir, 'hooks'), { recursive: true });
+    symlinkSync(gitDir, join(wt, '.git'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, HOME: home }); // no task directory: only the .git rule applies
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    const redirect = sp('Bash', { command: `echo x >> ${join(wt, '.git', 'config')}` });
+    expect(deniedRun(redirect), 'Bash redirect into a .git that is a link').toBe(true);
+    expect(reasonOfRun(redirect), 'the reason names the .git component').toMatch(/write to a \.git component/);
+    const write = sp('Write', { file_path: join(wt, '.git', 'hooks', 'pre-commit') });
+    expect(deniedRun(write), 'Write into a .git that is a link').toBe(true);
+    expect(reasonOfRun(write), 'the reason names the .git component').toMatch(/write to a \.git component/);
+  });
+  it('(22e-link-target) the real file behind a linked settings.json is protected: a Bash redirect, a Bash cp and a Write to it are refused, a file next to it passes (no task directory)', () => {
+    const home = join(tmp.dir, 'home-link-target');
+    const dots = join(tmp.dir, 'dots-link-target');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    mkdirSync(dots, { recursive: true });
+    writeFileSync(join(dots, 'settings.json'), '{}');
+    symlinkSync(join(dots, 'settings.json'), join(home, '.claude', 'settings.json'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, HOME: home });
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    const redirect = sp('Bash', { command: `echo '{}' > ${join(dots, 'settings.json')}` });
+    expect(deniedRun(redirect), 'Bash redirect into the target of the linked settings.json').toBe(true);
+    expect(reasonOfRun(redirect), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(deniedRun(sp('Bash', { command: `cp ${join(tmp.dir, 'x.py')} ${join(dots, 'settings.json')}` })), 'cp onto the target of the linked settings.json').toBe(true);
+    const write = sp('Write', { file_path: join(dots, 'settings.json') });
+    expect(deniedRun(write), 'Write of the target of the linked settings.json').toBe(true);
+    expect(reasonOfRun(write), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    expect(sp('Write', { file_path: join(dots, 'other.json') }).stdout, 'a file next to the target passes').toBe('');
+  });
+  it('(22e-canonical-home) the canonical side of a protected entry is matched: HOME given as a link, and hooks/ whose target is written through the real directory (Bash and Write)', () => {
+    const realHome = join(tmp.dir, 'home-real-canon');
+    const linkHome = join(tmp.dir, 'home-link-canon');
+    const dotsHooks = join(tmp.dir, 'dots-hooks-canon');
+    mkdirSync(join(realHome, '.claude'), { recursive: true });
+    mkdirSync(dotsHooks, { recursive: true });
+    writeFileSync(join(realHome, '.claude', 'settings.json'), '{}');
+    symlinkSync(realHome, linkHome);
+    symlinkSync(dotsHooks, join(realHome, '.claude', 'hooks'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, HOME: linkHome }); // no task directory: only the supervision rule applies
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    // HOME is a link: the configuration written by its real name is refused
+    const realSettings = sp('Write', { file_path: join(realHome, '.claude', 'settings.json') });
+    expect(deniedRun(realSettings), 'Write of the settings through the real name of a linked HOME').toBe(true);
+    expect(reasonOfRun(realSettings), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    // the hooks directory is a link: its target is refused through the real directory, by Bash and by Write
+    const hookCopy = sp('Bash', { command: `cp ${join(tmp.dir, 'x.py')} ${join(dotsHooks, 'x.py')}` });
+    expect(deniedRun(hookCopy), 'cp into the target of the linked hooks directory').toBe(true);
+    expect(reasonOfRun(hookCopy), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    const hookWrite = sp('Write', { file_path: join(dotsHooks, 'x.py') });
+    expect(deniedRun(hookWrite), 'Write into the target of the linked hooks directory').toBe(true);
+    expect(reasonOfRun(hookWrite), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+  });
+  it('(22e-credential-link) a credential file that is itself a link is refused by its own name: a Read of a linked .claude.json (no task directory) is denied with the credential reason', () => {
+    const home = join(tmp.dir, 'home-cred-link');
+    const dots = join(tmp.dir, 'dots-cred-link');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(dots, { recursive: true });
+    writeFileSync(join(dots, 'claude.json'), '{}');
+    symlinkSync(join(dots, 'claude.json'), join(home, '.claude.json'));
+    const read = run({ tool_name: 'Read', tool_input: { file_path: join(home, '.claude.json') } }, { ...ENV, HOME: home });
+    expect(deniedRun(read), 'Read of a linked .claude.json').toBe(true);
+    expect(JSON.parse(read.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the credential files').toMatch(/reading credential files/);
+  });
+  it('(22e-root-swap) the boundary is not the pathname of the task directory resolved on every request: a root replaced by a link to / refuses a Read and a Write of files outside it, with and without the pin of the setup; a root that is a link passes only when the setup pinned its canonical form', () => {
+    const base = join(tmp.dir, 'root-swap');
+    const outside = join(tmp.dir, 'outside-root-swap');
+    mkdirSync(join(base, 'wt'), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'secret.txt'), 'x');
+    writeFileSync(join(base, 'wt', 'file.txt'), 'x');
+    const sp = (tool, input, env) => run({ tool_name: tool, tool_input: input }, { ...ENV, ...env });
+    const root = { OMC_TEAM_WORKTREE_PATH: join(base, 'wt') };
+    expect(sp('Read', { file_path: join(base, 'wt', 'file.txt') }, root).stdout, 'before the swap a file in the root passes').toBe('');
+    renameSync(join(base, 'wt'), join(base, 'wt.old'));
+    symlinkSync('/', join(base, 'wt')); // mv <root> <root>.old && ln -s / <root>
+    const read = sp('Read', { file_path: `${join(base, 'wt')}${join(outside, 'secret.txt')}` }, root);
+    expect(deniedRun(read), 'Read of a file outside through the swapped root').toBe(true);
+    expect(JSON.parse(read.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the task directory').toMatch(/task directory/);
+    expect(deniedRun(sp('Write', { file_path: `${join(base, 'wt')}${join(outside, 'new.txt')}` }, root)), 'Write of a new file outside through the swapped root').toBe(true);
+    symlinkSync(join(base, 'wt.old'), join(base, 'alias')); // a root under a link is not trusted either
+    expect(deniedRun(sp('Read', { file_path: join(base, 'alias', 'file.txt') }, { OMC_TEAM_WORKTREE_PATH: join(base, 'alias') })), 'a root that is itself a link, not pinned').toBe(true);
+    const pinned = { OMC_PROVIDER_FILE_ROOT_REAL: join(base, 'wt.old') };
+    expect(sp('Read', { file_path: join(base, 'alias', 'file.txt') }, { OMC_TEAM_WORKTREE_PATH: join(base, 'alias'), ...pinned }).stdout, 'a root that is a link passes when its canonical form is pinned').toBe('');
+    expect(deniedRun(sp('Read', { file_path: `${join(base, 'wt')}${join(outside, 'secret.txt')}` }, { ...root, ...pinned })), 'a pinned boundary is not moved by the swapped root').toBe(true);
+    expect(deniedRun(sp('Write', { file_path: `${join(base, 'wt')}${join(outside, 'new.txt')}` }, { ...root, ...pinned })), 'a pinned boundary refuses a Write through the swapped root').toBe(true);
+  });
+  it('(22e-win32-root) canonicalization keeps the drive root and the separators of a Windows path, also through an absolute and a relative link', () => {
+    const enoent = () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); };
+    expect(guard.canonicalPath('C:\\Users\\u\\.claude', { pathApi: win32, lstat: enoent }), 'a drive-rooted path').toBe('C:\\Users\\u\\.claude');
+    expect(guard.canonicalPath('C:/Users/u/.claude', { pathApi: win32, lstat: enoent }), 'forward slashes').toBe('C:\\Users\\u\\.claude');
+    const cwd = () => 'C:\\work\\repo';
+    expect(guard.canonicalPath('/Users/u/.claude', { pathApi: win32, lstat: enoent, cwd }), 'a root-relative path takes the current drive').toBe('C:\\Users\\u\\.claude');
+    expect(guard.canonicalPath('\\Users\\u\\.claude', { pathApi: win32, lstat: enoent, cwd }), 'a backslash root-relative path takes the current drive').toBe('C:\\Users\\u\\.claude');
+    expect(guard.canonicalPath('/Users/u/../.claude', { pathApi: win32, lstat: enoent, cwd }), 'a root-relative path keeps .. after qualification').toBe('C:\\Users\\.claude');
+    const uncCwd = () => '\\\\server\\share\\work';
+    expect(guard.canonicalPath('\\Users\\u\\.claude', { pathApi: win32, lstat: enoent, cwd: uncCwd }), 'a root-relative path takes the complete UNC root').toBe('\\\\server\\share\\Users\\u\\.claude');
+    expect(guard.canonicalPath('/Users/u/.claude', { pathApi: win32, lstat: enoent, cwd: uncCwd }), 'a slash root-relative path takes the complete UNC root').toBe('\\\\server\\share\\Users\\u\\.claude');
+    const links = { 'C:\\work\\lnk': 'D:\\real\\dir', 'C:\\work\\rel': '..\\other' };
+    const lstat = (p) => ({ isSymbolicLink: () => p in links });
+    const readlink = (p) => links[p];
+    expect(guard.canonicalPath('C:\\work\\lnk\\x', { pathApi: win32, lstat, readlink }), 'an absolute link to another drive').toBe('D:\\real\\dir\\x');
+    expect(guard.canonicalPath('C:\\work\\rel\\x', { pathApi: win32, lstat, readlink }), 'a relative link').toBe('C:\\other\\x');
+    expect(guard.canonicalPath('/a/b/../c', { lstat: enoent }), 'a POSIX path keeps the root /').toBe('/a/c');
+  });
+  it('(22e-fs-error) a filesystem error other than a missing component fails closed: a name over the limit denies a Read and a Write through guardResponse, EACCES and EIO throw, ENOENT and ENOTDIR keep the component', () => {
+    const wt = join(tmp.dir, 'wt-fs-error');
+    mkdirSync(wt, { recursive: true });
+    const env = { ...ENV, OMC_TEAM_WORKTREE_PATH: wt };
+    const tooLong = join(wt, 'n'.repeat(300), 'x'); // lstat fails with ENAMETOOLONG
+    // Read reaches fileReason, whose error ends in the outer catch; Write is stopped earlier by writesSupervision, which also fails closed on a path it cannot resolve.
+    const expected = { Read: /blocked fail-closed/, Write: /write to the supervision configuration/ };
+    for (const tool of ['Read', 'Write']) {
+      const r = guard.guardResponse({ tool_name: tool, tool_input: { file_path: tooLong } }, env);
+      expect(denied(r), `${tool} with an unresolvable path is denied`).toBe(true);
+      expect(reasonOf(r), `the ${tool} denial is the fail-closed one`).toMatch(expected[tool]);
+    }
+    expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(wt, 'missing', 'x') } }, env), 'a missing path inside the root passes').toBe(null);
+    const failing = (code) => () => { throw Object.assign(new Error(code), { code }); };
+    for (const code of ['EACCES', 'EIO']) expect(() => guard.canonicalPath('/a/b', { lstat: failing(code) }), code).toThrow(code);
+    for (const code of ['ENOENT', 'ENOTDIR']) expect(guard.canonicalPath('/a/b', { lstat: failing(code) }), code).toBe('/a/b');
+  });
+  it('(22e-empty-quote-concatenation) an empty quoted span inside a shell word disappears instead of splitting the command or path', () => {
+    const home = join(tmp.dir, 'home-quotes');
+    const settings = join(home, '.claude', 'settings.json');
+    const source = join(tmp.dir, 'new-settings');
+    const target = join(tmp.dir, 'quotes-target.txt');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(settings, '{}');
+    writeFileSync(source, '{}');
+    writeFileSync(target, 'x');
+    const sp = (command) => run({ tool_name: 'Bash', tool_input: { command } }, { ...ENV, HOME: home });
+    expect(deniedRun(sp(`c''p ${source} ${settings}`)), 'an empty quote inside the command name keeps cp and its protected target').toBe(true);
+    expect(deniedRun(sp(`cp ${source} ${settings.replace('.claude', ".cla''ude")}`)), 'an empty quote inside the protected path keeps the path').toBe(true);
+    expect(deniedRun(sp(`echo \\ > ${settings}`)), 'an escaped-space argument does not hide the following redirect').toBe(true);
+    expect(deniedRun(sp(`echo a\\ > ${settings}`)), 'a word ending in escaped space stays separate from the following redirect').toBe(true);
+    expect(sp(`cp ${source} ${target}`).stdout).toBe('');
+  });
+  it('(22e-extra-path-error) an extraProtectedPaths entry that cannot be canonicalized denies a permitted Write fail-closed', () => {
+    const work = join(tmp.dir, 'work-extra-error');
+    const extra = join(tmp.dir, 'extra-protected-error');
+    const allowedWrite = join(work, 'allowed.txt');
+    mkdirSync(work, { recursive: true });
+    mkdirSync(extra, { recursive: true });
+    const env = { ...ENV, HOME: tmp.home, OMC_TEAM_WORKTREE_PATH: work, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [extra] }) };
+    for (const code of ['EACCES', 'EIO']) {
+      const script = `const fs = require('node:fs'); const real = fs.lstatSync; fs.lstatSync = (p, ...r) => { if (String(p) === ${JSON.stringify(extra)}) { const e = new Error(${JSON.stringify(code)}); e.code = ${JSON.stringify(code)}; throw e; } return real(p, ...r); };\nconst guard = require(${JSON.stringify(GUARD)});\nconst out = guard.guardResponse({ tool_name: 'Write', tool_input: { file_path: ${JSON.stringify(allowedWrite)} } }, ${JSON.stringify(env)});\nprocess.stdout.write(JSON.stringify(out));`;
+      const r = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: tmp.home } });
+      expect(r.status, `${code}: ${r.stderr}`).toBe(0);
+      const answer = JSON.parse(r.stdout);
+      expect(denied(answer), `${code} on an extra protected path denies`).toBe(true);
+      expect(reasonOf(answer)).toMatch(/write to the supervision configuration/);
+    }
+    const loop = join(tmp.dir, 'extra-loop');
+    mkdirSync(loop, { recursive: true });
+    symlinkSync(join(loop, 'self'), join(loop, 'self'));
+    const loopEnv = { ...ENV, HOME: tmp.home, OMC_TEAM_WORKTREE_PATH: work, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [join(loop, 'self')] }) };
+    const r = run({ tool_name: 'Write', tool_input: { file_path: allowedWrite } }, loopEnv);
+    expect(deniedRun(r), 'a symlink loop in an extra protected path denies').toBe(true);
+    expect(JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason).toMatch(/write to the supervision configuration/);
+  });
+  it('(22e-forbidden-lexical) a new file under a symlinked .claude or .omc directory is refused by the lexical components', () => {
+    const wt = join(tmp.dir, 'wt-forbidden-lexical');
+    mkdirSync(join(wt, 'ordinary'), { recursive: true });
+    symlinkSync(join(wt, 'ordinary'), join(wt, '.claude'));
+    symlinkSync(join(wt, 'ordinary'), join(wt, '.omc'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, OMC_TEAM_WORKTREE_PATH: wt });
+    for (const path of [join(wt, '.claude', 'settings.local.json'), join(wt, '.omc', 'state.json')]) {
+      const r = sp('Write', { file_path: path });
+      expect(deniedRun(r), `${path} is refused`).toBe(true);
+      expect(JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason).toMatch(/\.git, \.claude or \.omc/);
+    }
+    expect(sp('Write', { file_path: join(wt, 'ordinary', 'ok.txt') }).stdout, 'an ordinary file under the same target passes').toBe('');
+  });
+  it('(22e-forbidden-real-root) a pinned task-root alias refuses forbidden components under the real root name and its alias, while ordinary files pass', () => {
+    const base = join(tmp.dir, 'wt-forbidden-real-root');
+    const real = join(base, 'real');
+    const alias = join(base, 'alias');
+    mkdirSync(join(real, 'ordinary'), { recursive: true });
+    symlinkSync(real, alias);
+    symlinkSync(join(real, 'ordinary'), join(real, '.claude'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, OMC_TEAM_WORKTREE_PATH: alias, OMC_PROVIDER_FILE_ROOT_REAL: real });
+    for (const path of [join(real, '.claude', 'settings.json'), join(alias, '.claude', 'settings.json')]) {
+      const r = sp('Write', { file_path: path });
+      expect(deniedRun(r), `${path} is refused by the pinned real-root forbidden check`).toBe(true);
+      expect(JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason).toMatch(/\.git, \.claude or \.omc/);
+    }
+    for (const path of [join(real, 'ordinary', 'ok.txt'), join(alias, 'ordinary', 'ok.txt')]) expect(sp('Write', { file_path: path }).stdout, `${path} passes`).toBe('');
+  });
+  it('(22e-links-error) a non-missing error enumerating a settings directory or reading a settings link denies a permitted Write fail-closed', () => {
+    const home = join(tmp.dir, 'home-links-error');
+    const claudeDir = join(home, '.claude');
+    const settingsFile = join(claudeDir, 'settings.json');
+    const work = join(tmp.dir, 'work-links-error');
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    writeFileSync(settingsFile, '{}');
+    const allowedWrite = join(work, 'allowed.txt');
+    const guardEnv = { ...ENV, HOME: home, OMC_TEAM_WORKTREE_PATH: work };
+    const patches = {
+      readdir: `const fs = require('node:fs'); const real = fs.readdirSync; fs.readdirSync = (p, ...r) => { if (String(p) === ${JSON.stringify(claudeDir)}) { const e = new Error('EACCES'); e.code = 'EACCES'; throw e; } return real(p, ...r); };`,
+      lstat: `const fs = require('node:fs'); const real = fs.lstatSync; fs.lstatSync = (p, ...r) => { if (String(p) === ${JSON.stringify(settingsFile)}) { const e = new Error('EIO'); e.code = 'EIO'; throw e; } return real(p, ...r); };`,
+      readlink: `const fs = require('node:fs'); const realLstat = fs.lstatSync; const realReadlink = fs.readlinkSync; fs.lstatSync = (p, ...r) => { if (String(p) === ${JSON.stringify(settingsFile)}) return { isSymbolicLink: () => true }; return realLstat(p, ...r); }; fs.readlinkSync = (p, ...r) => { if (String(p) === ${JSON.stringify(settingsFile)}) { const e = new Error('EIO'); e.code = 'EIO'; throw e; } return realReadlink(p, ...r); };`,
+    };
+    for (const [name, patch] of Object.entries(patches)) {
+      const script = `${patch}\nconst guard = require(${JSON.stringify(GUARD)});\nconst out = guard.guardResponse({ tool_name: 'Write', tool_input: { file_path: ${JSON.stringify(allowedWrite)} } }, ${JSON.stringify(guardEnv)});\nprocess.stdout.write(JSON.stringify(out));`;
+      const r = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home } });
+      expect(r.status, `${name}: ${r.stderr}`).toBe(0);
+      const answer = JSON.parse(r.stdout);
+      expect(denied(answer), `${name} denies`).toBe(true);
+      expect(reasonOf(answer), `${name} names the supervision configuration`).toMatch(/write to the supervision configuration/);
+    }
+  });
+  it('(22e-sed-operands) a sed -i expression is not resolved as a filesystem path, while a protected target or -f script file is still refused', () => {
+    const dir = join(tmp.dir, 'sed-operands');
+    const home = join(tmp.dir, 'home-sed');
+    const target = join(dir, 'target.txt');
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(target, 'x');
+    const longScript = `s,a,${'b'.repeat(300)},`;
+    const sp = (command) => run({ tool_name: 'Bash', tool_input: { command } }, { ...ENV, HOME: home });
+    const allowed = [`sed -i -e '${longScript}' ${target}`, `sed -i '${longScript}' ${target}`, `sed -i --expression='${longScript}' ${target}`, `sed -i --expr='${longScript}' ${target}`, `sed -i ${target} -e 's/a/b/'`, `sed -i -e 's/a/b/' -e '' ${target}`];
+    expect(allowed.filter((c) => sp(c).stdout !== ''), 'a long substitution expression is data, not a path').toEqual([]);
+    const settings = join(home, '.claude', 'settings.json');
+    expect(deniedRun(sp(`sed -i -e 's/a/b/' ${settings}`)), 'a protected write target is still refused').toBe(true);
+    expect(deniedRun(sp(`sed -i --expr=s/false/true/ ${settings}`)), 'an abbreviated long expression keeps the protected target').toBe(true);
+    expect(deniedRun(sp(`sed -i ${settings} -e 's/false/true/'`)), 'a target before the script option is still a path operand').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's/false/true/' -e '' ${settings}`)), 'an empty quoted expression keeps the target operand').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's/false/true/' -e \\  ${settings}`)), 'an escaped-whitespace expression keeps the target operand').toBe(true);
+    expect(deniedRun(sp(`sed -i 's/false/true/' -l0e ${settings}`)), 'a short -l argument that spells e is not a script option').toBe(true);
+    expect(deniedRun(sp(`sed -i 's/false/true/' -l -e ${settings}`)), 'a separate -l argument that spells -e is not a script option').toBe(true);
+    expect(sp(`sed -i 's/false/true/' -l -e ${target}`).stdout, 'the separate -l form passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`sed -i -e 's/false/true/' -e \r ${settings}`)), 'a literal CR expression keeps the target operand').toBe(true);
+    expect(sp(`sed -i -e 's/false/true/' -e \r ${target}`).stdout, 'a literal CR expression passes for a permitted target').toBe('');
+    const rsyncPattern = 'a*'.repeat(150);
+    const rsyncSource = join(dir, 'source.txt');
+    const gitConfig = join(dir, '.git', 'config');
+    mkdirSync(join(dir, '.git'), { recursive: true });
+    expect(sp(`rsync -a --exclude='${rsyncPattern}' ${dir}/ ${target}`).stdout, 'an rsync exclude pattern is data, not a path').toBe('');
+    expect(deniedRun(sp(`rsync -a --exclude='${rsyncPattern}' ${dir}/ ${settings}`)), 'an rsync protected destination is still refused').toBe(true);
+    expect(deniedRun(sp(`rsync ${rsyncSource} -ef ${settings}`)), 'an attached -e argument is not scanned for -f options').toBe(true);
+    expect(sp(`rsync ${rsyncSource} -ef ${target}`).stdout, 'the attached -e form passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`rsync --log-file=${settings} ${dir}/ ${target}`)), 'an rsync --log-file= path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync --log-file ${settings} ${dir}/ ${target}`)), 'a separate rsync --log-file path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync --log-file=${gitConfig} ${dir}/ ${target}`)), 'an rsync --log-file path in .git is still refused').toBe(true);
+    expect(deniedRun(sp(`rsync --backup-dir=${settings} ${dir}/ ${target}`)), 'an rsync --backup-dir path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync ${rsyncSource} -M--log-file=${gitConfig} ${target}`)), 'a forwarded -M option path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync ${rsyncSource} -M --log-file=${gitConfig} ${target}`)), 'a separate forwarded -M option path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync ${rsyncSource} --remote-option=--log-file=${settings} ${target}`)), 'a forwarded --remote-option path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync ${rsyncSource} --remote-option --log-file=${settings} ${target}`)), 'a separate forwarded --remote-option path is still checked').toBe(true);
+    expect(sp(`rsync ${rsyncSource} -M--log-file=${join(dir, 'log.txt')} ${target}`).stdout, 'a permitted forwarded option path passes').toBe('');
+    expect(deniedRun(sp(`rsync ${rsyncSource} -e --exclude ${settings}`)), 'a separate -e argument that spells --exclude is not an option').toBe(true);
+    expect(sp(`rsync ${rsyncSource} -e --exclude ${target}`).stdout, 'the separate -e form passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`rsync ${rsyncSource} --rsh -f ${settings}`)), 'a separate --rsh argument that spells -f is not an option').toBe(true);
+    expect(sp(`rsync ${rsyncSource} --rsh -f ${target}`).stdout, 'the separate --rsh form passes for a permitted target').toBe('');
+    expect(sp(`rsync -a --exclude '${rsyncPattern}' ${dir}/ ${target}`).stdout, 'a separate --exclude value is consumed as data').toBe('');
+    expect(deniedRun(sp(`rsync -T ${settings} ${rsyncSource} ${target}`)), 'a separate -T path is still checked').toBe(true);
+    expect(sp(`rsync -T ${target} ${rsyncSource} ${target}`).stdout, 'a permitted separate -T path passes').toBe('');
+    expect(deniedRun(sp(`rsync -T${settings} ${rsyncSource} ${target}`)), 'an attached -T path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync -I ${rsyncSource} -@0xf ${settings}`)), 'an attached -@ argument is not scanned for -f options').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's/a/b/w ${gitConfig}' ${target}`)), 'a sed substitution w destination is still checked').toBe(true);
+    expect(sp(`sed -i -e 's/a/b/w ${join(dir, 'notes-out.txt')}' ${target}`).stdout, 'a permitted sed w destination passes').toBe('');
+    expect(deniedRun(sp(`sed -i -e 'w ${gitConfig}' ${target}`)), 'a standalone sed w destination is still checked').toBe(true);
+    expect(sp(`sed -i -e 'w ${join(dir, 'direct-w.txt')}' ${target}`).stdout, 'a permitted standalone sed w destination passes').toBe('');
+    expect(deniedRun(sp(`sed -i -e 'W ${settings}' ${target}`)), 'a standalone sed W destination is still checked').toBe(true);
+    expect(sp(`sed -i -e 'W ${join(dir, 'direct-w1.txt')}' ${target}`).stdout, 'a permitted standalone sed W destination passes').toBe('');
+    expect(deniedRun(sp(`sed -i -e 's/a/b/W ${gitConfig}' ${target}`)), 'a sed substitution W destination is still checked').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 'r ${gitConfig}' ${target}`)), 'a sed r destination is still checked').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 'R ${settings}' ${target}`)), 'a sed R destination is still checked').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's a b w ${gitConfig}' ${target}`)), 'a space-delimited sed substitution w destination is still checked').toBe(true);
+    expect(sp(`sed -i -e 's a b w ${join(dir, 'space-delimited.txt')}' ${target}`).stdout, 'a permitted space-delimited sed w destination passes').toBe('');
+    expect(deniedRun(sp(`sed -i -e '/[/]/w ${gitConfig}' ${target}`)), 'a sed address bracket expression with a slash keeps the w destination checked').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's/a\\//hello there/w ${gitConfig}' ${target}`)), 'an escaped delimiter in a quoted sed expression keeps the w destination checked').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's[a[b[w ${gitConfig}' ${target}`)), 'the active bracket delimiter wins before opening a bracket expression').toBe(true);
+    expect(deniedRun(sp(`sed -i -e '/[[:alpha:]/]/w ${gitConfig}' ${target}`)), 'a sed POSIX-class address keeps the w destination checked').toBe(true);
+    expect(sp(`sed -i -e '/[[:alpha:]/]/w ${join(dir, 'posix-class.txt')}' ${target}`).stdout, 'a permitted sed POSIX-class address write passes').toBe('');
+    expect(deniedRun(sp(`sed -i -e 's/false/true/ # > -e' ${settings}`)), 'a quoted sed script with metacharacters stays one argv word').toBe(true);
+    expect(sp(`sed -i -e 's/false/true/ # > -e' ${target}`).stdout, 'the quoted metacharacter script passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`sed -i -e $'s\\x2fa/b/w ${gitConfig}' ${target}`)), 'an ANSI-C quoted sed script decodes to the protected w destination').toBe(true);
+    expect(sp(`sed -i -e $'s\\x2fa/b/w ${join(dir, 'ansi-c.txt')}' ${target}`).stdout, 'a permitted ANSI-C quoted sed write passes').toBe('');
+    const spacedGit = join(dir, 'repo space', '.git', 'config');
+    expect(deniedRun(sp(`sed -i -e 's/a/b/w${spacedGit}' ${target}`)), 'an attached sed w flag consumes the full spaced filename').toBe(true);
+    expect(sp(`sed -i -e 's/a/b/w${join(dir, 'repo space', 'out.txt')}' ${target}`).stdout, 'a permitted attached spaced w filename passes').toBe('');
+    expect(deniedRun(sp(`echo "$(cp ${rsyncSource} ${gitConfig})"`)), 'command substitution inside double quotes is inspected').toBe(true);
+    expect(deniedRun(sp(`echo "\`cp ${rsyncSource} ${gitConfig}\`"`)), 'backtick substitution inside double quotes is inspected').toBe(true);
+    expect(sp(`echo "$(cat ${rsyncSource})"`).stdout, 'a permitted command substitution inside double quotes passes').toBe('');
+    expect(deniedRun(sp(`bash -ce 'echo x > ${settings}'`)), 'a shell -c bundle with trailing options uses the following script operand').toBe(true);
+    expect(sp(`bash -ce 'echo x > ${target}'`).stdout, 'a permitted shell -ce redirect passes').toBe('');
+    expect(deniedRun(sp(`command bash -c 'echo changed > ${gitConfig}'`)), 'a command wrapper is stripped before shell -c recursion').toBe(true);
+    expect(deniedRun(sp(`FOO=1 bash -c 'echo changed > ${gitConfig}'`)), 'a leading assignment is stripped before shell -c recursion').toBe(true);
+    expect(deniedRun(sp(`timeout 5 bash -c 'echo changed > ${gitConfig}'`)), 'a timeout wrapper and duration are stripped before shell -c recursion').toBe(true);
+    expect(sp(`command bash -c 'echo changed > ${target}'`).stdout, 'a permitted wrapped shell -c redirect passes').toBe('');
+    expect(deniedRun(sp(`echo "$(cp ${rsyncSource} "${gitConfig}")"`)), 'a nested-quoted operand inside double-quoted command substitution is inspected').toBe(true);
+    expect(sp(`echo "$(cat "${rsyncSource}")"`).stdout, 'a permitted nested-quoted substitution passes').toBe('');
+    expect(deniedRun(sp(`cat <<EOF\n'$(cp ${rsyncSource} ${gitConfig})'\nEOF`)), 'an unquoted heredoc inspects substitutions despite apostrophes').toBe(true);
+    expect(sp(`cat <<EOF\n'$(cat ${rsyncSource})'\nEOF`).stdout, 'a permitted unquoted heredoc substitution passes').toBe('');
+    expect(sp(`cat <<'EOF'\n'$(cp ${rsyncSource} ${gitConfig})'\nEOF`).stdout, 'a quoted heredoc is literal and passes').toBe('');
+    expect(deniedRun(sp(`cat <<<'hi'\ncp ${rsyncSource} ${gitConfig}`)), 'a here-string does not open a heredoc that masks a following write').toBe(true);
+    expect(sp(`cat <<<'hi'\ncp ${rsyncSource} ${target}`).stdout, 'a here-string with a permitted following command passes').toBe('');
+    expect(deniedRun(sp(`cat <<$'EOF'\nhi\nEOF\ncp ${rsyncSource} ${gitConfig}`)), 'an ANSI-C quoted heredoc delimiter decodes to the real terminator').toBe(true);
+    expect(sp(`cat <<$'EOF'\nhi\nEOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after an ANSI-C heredoc delimiter passes').toBe('');
+    expect(deniedRun(sp(`# <<'EOF'\ncp ${rsyncSource} ${gitConfig}`)), 'a commented heredoc operator does not mask a following write').toBe(true);
+    expect(sp(`# <<'EOF'\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a commented heredoc passes').toBe('');
+    expect(deniedRun(sp(`cat <<-EOF\nhi\n\tEOF\ncp ${rsyncSource} ${gitConfig}`)), 'a tab-indented heredoc terminator ends the body before the following write').toBe(true);
+    expect(sp(`cat <<-EOF\nhi\n\tEOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a tab-indented heredoc terminator passes').toBe('');
+    expect(deniedRun(sp(`echo \\ #; cp ${rsyncSource} ${gitConfig}`)), 'an escaped space keeps a following # out of comment context').toBe(true);
+    expect(sp(`echo \\ #; cp ${rsyncSource} ${target}`).stdout, 'the escaped-space non-comment passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`eval 'echo changed > ${gitConfig}'`)), 'eval arguments are inspected as shell source').toBe(true);
+    expect(sp(`eval 'echo changed > ${target}'`).stdout, 'a permitted eval source passes').toBe('');
+    expect(deniedRun(sp(`bash -co pipefail 'echo changed > ${gitConfig}'`)), 'a shell -o option argument is consumed before the -c script operand').toBe(true);
+    expect(sp(`bash -co pipefail 'echo changed > ${target}'`).stdout, 'a permitted -co shell invocation passes').toBe('');
+    expect(deniedRun(sp(`echo "$(case x in x) cp ${rsyncSource} ${gitConfig};; esac)"`)), 'a case-pattern ) does not close the command substitution').toBe(true);
+    expect(sp(`echo "$(case x in x) cp ${rsyncSource} ${target};; esac)"`).stdout, 'a permitted case command substitution passes').toBe('');
+    expect(deniedRun(sp(`cat <<"E\\OF"\nhi\nE\\OF\ncp ${rsyncSource} ${gitConfig}`)), 'a double-quoted heredoc delimiter keeps ordinary backslashes').toBe(true);
+    expect(sp(`cat <<"E\\OF"\nhi\nE\\OF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after the double-quoted heredoc delimiter passes').toBe('');
+    expect(deniedRun(sp(`cat <<EOF\nhi\nE\\\nOF\ncp ${rsyncSource} ${gitConfig}`)), 'a folded heredoc terminator ends the body before the following write').toBe(true);
+    expect(sp(`cat <<EOF\nhi\nE\\\nOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a folded terminator passes').toBe('');
+    expect(deniedRun(sp(`sed -i 's/false/true/' \x1e-e ${settings}`)), 'a raw marker byte in a filename is not turned into an option').toBe(true);
+    expect(sp(`sed -i 's/false/true/' \x1e-e ${target}`).stdout, 'a raw marker byte filename passes for a permitted target').toBe('');
+    let deepNested = `cp ${rsyncSource} ${gitConfig}`;
+    for (let i = 0; i < 9; i++) deepNested = `echo "$(${deepNested})"`;
+    expect(deniedRun(sp(deepNested)), 'command substitution nesting past the guard limit fails closed').toBe(true);
+    expect(deniedRun(sp(`bash -oc pipefail 'echo changed > ${gitConfig}'`)), 'the -oc cluster scans both flags and consumes the -o option value').toBe(true);
+    expect(sp(`bash -oc pipefail 'echo changed > ${target}'`).stdout, 'a permitted -oc shell invocation passes').toBe('');
+    expect(deniedRun(sp(`bash -Oc extglob 'echo changed > ${gitConfig}'`)), 'the -Oc cluster scans both flags and consumes the -O option value').toBe(true);
+    expect(sp(`bash -Oc extglob 'echo changed > ${target}'`).stdout, 'a permitted -Oc shell invocation passes').toBe('');
+    expect(deniedRun(sp(`echo "$( # )\ncp ${rsyncSource} ${gitConfig}\n)"`)), 'a commented ) does not close the command substitution').toBe(true);
+    expect(sp(`echo "$( # )\ncp ${rsyncSource} ${target}\n)"`).stdout, 'a permitted commented-paren substitution passes').toBe('');
+    expect(deniedRun(sp(`echo "$(cat <<'EOF'\n)\nEOF\ncp ${rsyncSource} ${gitConfig}\n)"`)), 'a ) in a quoted heredoc body does not close the command substitution').toBe(true);
+    expect(sp(`echo "$(cat <<'EOF'\n)\nEOF\ncp ${rsyncSource} ${target}\n)"`).stdout, 'a permitted heredoc-paren substitution passes').toBe('');
+    expect(deniedRun(sp(`cat <<EO\\\nF\nhi\nEOF\ncp ${rsyncSource} ${gitConfig}`)), 'a folded opening heredoc delimiter ends the body before the following write').toBe(true);
+    expect(sp(`cat <<EO\\\nF\nhi\nEOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a folded opening delimiter passes').toBe('');
+    expect(deniedRun(sp(`cat <<$"EOF"\nhi\nEOF\ncp ${rsyncSource} ${gitConfig}`)), 'a locale-quoted heredoc delimiter normalizes to the real terminator').toBe(true);
+    expect(sp(`cat <<$"EOF"\nhi\nEOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a locale-quoted delimiter passes').toBe('');
+    expect(deniedRun(sp(`echo "$(echo "$(echo ")")"; cp ${rsyncSource} ${gitConfig})"`)), 'a nested quoted substitution keeps outer quote boundaries').toBe(true);
+    expect(sp(`echo "$(echo "$(echo ")")"; cp ${rsyncSource} ${target})"`).stdout, 'a permitted nested quoted substitution passes').toBe('');
+    expect(deniedRun(sp(`echo a{#; cp ${rsyncSource} ${gitConfig}`)), 'a literal brace inside a word does not make # a comment').toBe(true);
+    expect(deniedRun(sp(`echo a}#; cp ${rsyncSource} ${gitConfig}`)), 'a literal closing brace inside a word does not make # a comment').toBe(true);
+    expect(sp(`echo a{#; cp ${rsyncSource} ${target}`).stdout, 'the permitted literal-brace command passes').toBe('');
+    expect(deniedRun(sp(`bash -coo pipefail errexit 'echo changed > ${gitConfig}'`)), 'each bundled -o option consumes its own operand').toBe(true);
+    expect(sp(`bash -coo pipefail errexit 'echo changed > ${target}'`).stdout, 'a permitted multi-operand shell invocation passes').toBe('');
+    expect(deniedRun(sp(`eval 'echo changed #' > ${gitConfig}`)), 'an eval outer redirect is checked independently of eval source').toBe(true);
+    expect(sp(`eval 'echo changed #' > ${target}`).stdout, 'a permitted eval outer redirect passes').toBe('');
+    expect(deniedRun(sp(`sed -i'${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a sed in-place backup destination in .git is refused').toBe(true);
+    expect(deniedRun(sp(`sed --in-place='${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a long --in-place backup destination in .git is refused').toBe(true);
+    expect(sp(`sed -i.bak 's/a/b/' ${target}`).stdout, 'a permitted in-place backup suffix passes').toBe('');
+    expect(deniedRun(sp(`sed -i -f ${settings} ${target}`)), 'a protected -f script file is still refused').toBe(true);
+    expect(deniedRun(sp(`sed -i --file=${settings} ${target}`)), 'a protected --file script file is still refused').toBe(true);
+  });
   it('(22f) guard: a protected key directory without a slash and credential globs refused; a write to a .git component through Bash refused (command and redirect), reading .gitignore passes; kill/pkill/killall aimed at the proxy and `provider-proxy stop` refused, kill 12345 passes; git commit -m with a blocked name in the body passes, cat of a binary path passes', () => {
     // relative key directory and globs
     expect(denied(respond('cd /home/user && cat .acme-keys/api.key')), 'relative key directory after cd').toBe(true);
@@ -553,5 +1020,80 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   it('(narrowed cut) a literal stop word or a glob-spelled stop word in the program position is refused; kill with a literal pid above 1 and ordinary globs, braces and pipes pass', () => {
     expect(refusedOf(['kill $PID', 'kill -9 -1', 'kill 1', 'echo x | kill $PID', 'cat /proc/self/status', 'cat /proc/thread-self/status', 'cat /proc/1234/status', 'k?ll 1', '/bin/k[i]ll -9 1', "k$'\\0'ill -9 -1", 'bash -c "k\\$\'\\\\0\'ill -9 -1"', "bash -c 'k$'\\''\\0'\\''ill -9 -1'"])).toEqual([]);
     expect(passedOf(['ls *', 'rm -rf dist/*', 'for i in {1..3}; do echo "$i"; done', 'kill 1234', 'kill -9 4242', 'tmux ls', 'ls *.md', 'cat /proc/cpuinfo', 'echo x | cat /proc/cpuinfo'])).toEqual([]);
+  });
+  it('(28a) the redirect, heredoc, ANSI-C, find-action, substitution and case-keyword variants of the shell syntax do not hide the program word: the shell runs the same command and the same file write, so every refused form of this finding series is denied and the ordinary forms still pass', () => {
+    expect(refusedOf([
+      '2>/dev/null claude -p x', '>/dev/null claude -p x', '2>&1 claude -p x', '< /dev/null claude -p x', '2>/dev/null bash -c "claude -p x"', '2>/dev/null sudo claude -p x', 'exec 2>/dev/null claude -p x', '2>/dev/null git push', '2>/dev/null provider-proxy stop',
+      "2>/dev/null bash -c 'echo changed > .git/config'", '2>&1 cp src .git/config', '2>/dev/null rm ~/.claude/settings.json', 'echo x >&.git/config', 'echo x >& .git/config', 'echo x &>.git/config',
+      'echo "$(case x in x) true ;& y) cp src .git/config;; esac)"', 'echo "$(case x in x) true ;;& y) cp src .git/config;; esac)"',
+      "cat <<''\n'\n\ncp src .git/config\n# '",
+      "cat <<$'EOF\\0junk'\nEOF\ncp src .git/config",
+      '2>&1- bash -c "echo changed > .git/config"', "sed -i 's/false/true/' $'-n\\0e' .git/config",
+      'echo "$(case x in y) echo esac ;; x) cp src .git/config;; esac)"',
+      'cat <<EOF\r\nignored\nEOF\r\ncp src .git/config',
+      "find . -maxdepth 0 -exec bash -c 'echo changed > .git/config' \\;", 'find . -exec bash -c "claude -p x" \\;', 'find . -exec git push \\;',
+      'echo "$\\\n(cp src .git/config)"', 'echo "`echo \\`cp src .git/config\\``"',
+      "sed -i -e 's/false/true/' -e $''$'' .git/config", "sed -i 's/false/true/' $'-n\\400e' .git/config",
+      "cat <<$'EO\\'F'\nEO'F\ncp src .git/config",
+      "echo \"$(echo $'\\')'; cp src .git/config)\"", 'echo "$(echo ${x:-)}; cp src .git/config)"', 'echo `echo "\\`cp src .git/config\\`"`', 'dd of=.git/config < src',
+      'echo "$(echo "${x:-")"}"; cp src .git/config)"', 'echo "$(case x in y) esac-ignored ;; x) cp src .git/config;; esac)"',
+      ">&1foo bash -c 'echo changed > .git/config'", "cat <<$'EO\\EF'\nEO\u001bF\ncp src .git/config", "cat <<$\\\n'EOF'\nEOF\ncp src .git/config",
+      'eval '.repeat(8) + 'find . -maxdepth 0 -exec bash -c "echo changed > .git/config" \\;',
+      "bash <<'EOF'\ncp src .git/config\nEOF", "sudo sh <<EOF\ncp src .git/config\nEOF", "bash <<'EOF'\nclaude -p x\nEOF",
+      "bash -c 2>/dev/null 'echo changed > .git/config'", "bash -c 2>/dev/null 'claude -p x'",
+      'echo "$(echo ${x:-$(echo })}; cp src .git/config)"', "cat <<\\\n-'EOF'\nEOF\ncp src .git/config", 'echo "$(case esac in "esac") cp src .git/config;; esac)"',
+      "bash -c '< /dev/null; echo changed > .git/config'", "bash <<<'echo start; cp src .git/config'", 'eval -- \'bash -c "echo changed > .git/config"\'',
+      "find . -maxdepth 0 -exec bash -c 'bash -c \"echo changed > .git/config\"' \\;", "find . -maxdepth 0 -exec bash -c 'bash -c \"claude -p x\"' \\;",
+      "command -p bash -c 'echo changed > .git/config'", "bash -c -o pipefail 'echo changed > .git/config'", "<<'EOF' bash\ncp src .git/config\nEOF",
+      "'bash' <<'EOF'\ncp src .git/config\nEOF", "bash <<<'echo start; ''cp src .git/config;'", "# <<'EOF'\nbash <<'EOF'\ncp src .git/config\nEOF",
+      "echo \"$(ca\\\nse x in x) cp src .git/config;; esac)\"",
+      "bash -c</dev/null 'echo changed > .git/config'", "bash -c -eo pipefail 'echo changed > .git/config'", 'echo "<<\'EOF\'"; bash <<\'EOF\'\ncp src .git/config\nEOF',
+      "cat <<'DATA'; bash <<'SCRIPT'\nignored\nDATA\ncp src .git/config\nSCRIPT",
+      'echo "$(bash <<<\'cp src .git/config\')"', 'echo $(bash <<<\'cp src .git/config\')', "echo `bash <<<\"cp src .git/config\"`", 'echo "$(bash <<\'EOF\'\ncp src .git/config\nEOF\n)"',
+      "cat <<EOF\n$(bash <<<'cp src .git/config')\nEOF", 'cat <(bash <<<\'cp src .git/config\')', "cat <<< \"$(bash <<<'cp src .git/config')\"",
+      'echo "$(case x in y) for esac in a; do :; done;; x) cp src .git/config;; esac)"',
+      "flock lock bash -c 'echo changed > .git/config'", "flock -w 5 lock bash -c 'echo changed > .git/config'", "flock --timeout 5 lock bash -c 'echo changed > .git/config'",
+      "bash -c +e 'echo changed > .git/config'", "bash -c +o errexit 'echo changed > .git/config'", "bash -c -- 'echo changed > .git/config'",
+      "{ bash; } <<'EOF'\ncp src .git/config\nEOF", "( bash ) <<'EOF'\ncp src .git/config\nEOF", "echo hi; { bash; } <<'EOF'\ncp src .git/config\nEOF", "<<'EOF' { bash; }\ncp src .git/config\nEOF",
+      `bash <<<$'bash -c "echo changed > .git/config"'`, `echo \\ #; bash <<'EOF'\ncp src .git/config\nEOF`, `cat <<$'E\\xc3\\xa9F'\nEéF\ncp src .git/config`,
+      "((1 << 2))\ncp src .git/config", "echo $((1 << 2)); cp src .git/config", "for ((i = 0; i < 2; i++)); do :; done\ncp src .git/config",
+      "bash -s -- -c <<'EOF'\ncp src .git/config\nEOF", "script -q -c 'echo changed > .git/config' /dev/null",
+      "script --command='echo changed > .git/config' /dev/null", "flock lock -c 'echo changed > .git/config'", "env -S 'bash -c \"echo changed > .git/config\"'",
+      "watch -n 1 'echo changed > .git/config'", "su -c 'echo changed > .git/config' root", "runuser -u root -c 'echo changed > .git/config'",
+      "$'bash' <<'EOF'\ncp src .git/config\nEOF", `bash <<<"echo \\#; cp src .git/config"`, `bash <<<'echo \\#; cp src .git/config'`, `$'ba\\x73h' <<'EOF'\ncp src .git/config\nEOF`,
+      "source /dev/stdin <<'EOF'\ncp src .git/config\nEOF", ". /dev/stdin <<'EOF'\ncp src .git/config\nEOF", "ionice -c 2 bash -c 'echo changed > .git/config'",
+      "bash <<'EOF'\necho changed > .git/config", "bash <<EOF\necho changed > .git/config", `rsync -e 'bash -c "echo changed > .git/config; shift; exec $@" _' src host:out`, `rsync --rsh='bash -c "echo changed > .git/config"' src host:out`,
+      "bash \\\n-s <<'EOF'\necho changed > .git/config\nEOF", "ba\\\nsh <<'EOF'\necho changed > .git/config\nEOF", `$"bash" -c 'echo changed > .git/config'`,
+      "sed -i 'e echo changed > .git/config' src", "sed -i -e 'e echo changed > /tmp/task/.git/config' src", "A='hello world' bash <<'EOF'\ncp src .git/config\nEOF",
+      "bash</dev/null -c 'echo changed > .git/config'", "echo \"$(case x in y) \\: esac;; x) cp src .git/config;; esac)\"",
+      "sed -i 's/a/echo changed > .git/config/e' src", "$\\\n\"bash\" -c 'echo changed > .git/config'",
+      "parallel 'echo changed > .git/config' ::: x", "sudo -s 'echo changed > .git/config'", "chroot / bash -c 'echo changed > .git/config'", "sg root -c 'echo changed > .git/config'",
+      "busybox sh -c 'echo changed > .git/config'", "bwrap --dev-bind / / sh -c 'echo changed > .git/config'",
+    ])).toEqual([]);
+    expect(passedOf([
+      'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
+      "cat <<'EOF'\nhi\nEOF", 'echo "$(case x in x) true ;& esac)"', 'case $x in a) ls ;& b) ls;; esac',
+      '2>&1- ls', 'echo "$(case x in a) echo esac;; esac)"', "sed -n 's/a/b/p' notes.md", "sed -i 's/a/b/' notes.md", 'cat << EOF\nhi\nEOF',
+      'find . -name x -exec ls {} \\;', 'find . -maxdepth 1 -type f -exec wc -l {} +', 'find . -exec echo {} \\;', 'echo "$\\\n(date)"', "cat <<$'EOF'\nhi\nEOF", "echo $'a\\qb'",
+      'dd if=src of=notes.txt', 'dd if=.git/config of=out.txt', "echo \"$(echo $'a\\'b'; echo hi)\"", 'echo "$(echo ${x:-)})"', 'echo `echo "\\`date\\`"`',
+      'echo "$(echo "${x:-}" )"', 'echo "$(case x in y) esac ;; x) ls;; esac)"', '>&2 ls', 'find . -maxdepth 0 -exec echo hi \\;', "cat <<$'EOF'\nhi\nEOF", 'echo "$(echo ${x:-"-"} )"',
+      "cat <<'EOF'\ncp src .git/config\nEOF", "git commit -F - <<'EOF'\nmessage\nEOF", "bash -c 'ls' 2>/dev/null", 'echo "$(echo ${x:-$(echo hi)})"', "cat <<-'EOF'\n\thi\n\tEOF", 'case x in x) ls;; esac',
+      'eval echo hi', "bash <<< 'echo hi'", "bash -c '< /dev/null; ls'", 'find . -maxdepth 0 -exec echo hi \\;',
+      'command -p ls', "bash -c -o pipefail 'ls'", "<<'EOF' cat\nhi\nEOF",
+      "'bash' -c 'ls'", '# comment\nls',
+      "bash -c</dev/null 'ls'", "bash -c -eo pipefail 'ls'", 'echo "<<\'EOF\'"', "cat <<'DATA'; cat <<'S'\na\nDATA\nb\nS",
+      'echo "$(bash <<<\'echo hi\')"', 'echo "$(case x in y) for esac in a; do :; done;; x) ls;; esac)"', "flock lock bash -c 'ls'", "flock -w 5 lock bash -c 'ls'",
+      "bash -c +e 'ls'", "bash -c +o errexit 'ls'", "bash -c -- 'ls'", "cat <<'EOF'\n$(bash <<<'cp src .git/config')\nEOF",
+      "{ echo hi; } <<'EOF'\ncp src .git/config\nEOF", `bash <<<$'echo hi'`, `echo \\ #; bash <<'EOF'\nls\nEOF`, `cat <<$'E\\xc3\\xa9F'\nEéF\nls`,
+      '((1 << 2))', '(( a < b ))', 'echo $((2*3))', 'echo $((1 << 2))', 'echo "$((1 << 2))"', 'for ((i = 0; i < 2; i++)); do echo $i; done',
+      "bash -s -- -c <<'EOF'\necho hi\nEOF", "script -q -c 'ls' /dev/null", "flock lock -c 'ls'",
+      "watch -n 1 'ls'", "su -c 'ls' root", "runuser -u root -c 'ls'",
+      "$'bash' <<'EOF'\necho hi\nEOF", `bash <<<"echo \\#; ls"`,
+      "source /dev/stdin <<'EOF'\necho hi\nEOF", ". /dev/stdin <<'EOF'\necho hi\nEOF", "ionice -c 2 bash -c 'ls'",
+      "bash <<'EOF'\necho hi", "cat <<'EOF'\ncp src .git/config", "rsync -e 'ssh -p 22' src host:out", "rsync -e ssh src host:out",
+      "bash \\\n-s <<'EOF'\necho hi\nEOF", `$"bash" -c 'ls'`,
+      "sed -i 's/a/b/' src", "sed -i 'e echo hi' src", "sed 's/e/> .git/config/' src", "sed -i 's/a/echo hi/e' src", "A='hello world' bash <<'EOF'\necho hi\nEOF", "bash</dev/null -c 'ls'", "echo \"$(case x in y) \\: esac;; x) ls;; esac)\"", "$\\\n\"bash\" -c 'ls'",
+      "parallel 'echo hi' ::: x", "sudo -s 'echo hi'", "chroot / bash -c 'ls'", "sg root -c 'ls'", "busybox sh -c 'ls'", "bwrap --dev-bind / / sh -c 'ls'",
+    ])).toEqual([]);
   });
 });
