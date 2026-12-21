@@ -174,6 +174,7 @@ const stripCode = (text) => {
   };
   const inFenceContainer = (line, fence) => {
     if (/^[ \t]*$/.test(line)) return !fence.quoteDepth;
+    if (fence.listColumn >= 0 && indentWidth(fence.quoteDepth ? line.replace(/^(?: {0,3}>[ \t]?)+/, '') : line) < fence.listColumn) return false;
     const source = fenceSource(line);
     if (fence.quoteDepth) {
       const depth = (line.slice(0, line.length - source.length).match(/>/g) || []).length;
@@ -256,6 +257,7 @@ const stripCode = (text) => {
     return true;
   };
   const openRaw = (line) => {
+    if (inParagraph && !line.startsWith('<')) return false;
     const raw = !comment && line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)/i);
     if (!raw) return false;
     inParagraph = false;
@@ -453,6 +455,10 @@ const stripCode = (text) => {
       else if (key != lastKey) { code = 0; tag = null; }
       lastDepth = depth;
       lastKey = key;
+    } else if (comment && depth < lastDepth) {
+      comment = false;
+      commentItem = false;
+      commentOwner = null;
     }
     if (code && (/^[ \t]*$/.test(line) || blockLine || newItem)) code = 0;
     if (tag && (/^[ \t]*$/.test(line) || blockLine || newItem)) tag = null;
@@ -483,7 +489,7 @@ const stripCode = (text) => {
     }
     if (restClaimed) continue;
     const blockTag = !comment && /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[ ]+|\/?>|$)/i.test(line);
-    if (blockTag) { inParagraph = false; code = 0; tag = null; rawBlock = true; rawBlockItem = itemMarkerIndent(line) >= 0 ? itemMarkerIndent(line) : currentItem; breakBlock(); continue; }
+    if (blockTag && (!inParagraph || line.startsWith('<'))) { inParagraph = false; code = 0; tag = null; rawBlock = true; rawBlockItem = itemMarkerIndent(line) >= 0 ? itemMarkerIndent(line) : currentItem; breakBlock(); continue; }
     if (!comment && !code) {
       if (inIndented) {
         if (rawBlank || rawIndented) continue;
