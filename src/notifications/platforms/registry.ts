@@ -35,7 +35,22 @@ export interface PlatformAdapter {
   startInbound?(onMessage: InboundHandler, signal: AbortSignal, log: (message: string) => void): Promise<void>;
   /** False when a pairing code must not be issued for this adapter, because its sender is not a single person. */
   readonly allowsPairing?: boolean;
+  /** Sends text to one conversation, named by its chat id (`InboundMessage.chat`). Errors are reported in the result. */
+  sendToChat?(chat: string, text: string): Promise<NotificationResult>;
+  /** Sends one media file to a conversation. Errors are reported in the result, never thrown. */
+  sendMediaToChat?(chat: string, media: ChatMedia): Promise<NotificationResult>;
+  /** Scheduled sends may start a conversation with no message from the user first. Off unless set to true. */
+  canColdSend?: boolean;
 }
+
+/** A file to send to a chat: the kind as the adapter names it, and an https URL the adapter may fetch. */
+export interface ChatMedia {
+  kind: string;
+  url: string;
+}
+
+/** An adapter that answers in a chat by its chat id: the group persona and the schedules need it. */
+export type ChatAdapter = PlatformAdapter & { sendToChat(chat: string, text: string): Promise<NotificationResult> };
 
 const adapters = new Map<string, PlatformAdapter>();
 for (const adapter of BUILTIN_PLATFORM_ADAPTERS) adapters.set(adapter.id, adapter);
@@ -51,6 +66,12 @@ export function platformAdapter(id: string): PlatformAdapter | undefined {
 
 export function platformAdapters(): PlatformAdapter[] {
   return [...adapters.values()];
+}
+
+/** The adapter with this id when it can answer in a chat by chat id. */
+export function chatAdapter(id: string): ChatAdapter | undefined {
+  const adapter = platformAdapter(id);
+  return adapter?.sendToChat ? (adapter as ChatAdapter) : undefined;
 }
 
 /** The environment switch of a platform: OMC_<ID>, with dashes read as underscores. */

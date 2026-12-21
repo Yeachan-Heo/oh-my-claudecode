@@ -74,12 +74,15 @@ import { appendRoomEvent, roomsDir } from "./room-events.js";
 import { pollXMentions } from "./x-poll.js";
 import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
 import {
+  chatAdapter,
   isAdapterActivated,
   platformAdapter,
   platformAdapters,
   type InboundHandler,
   type PromptOutcome,
 } from "./platforms/registry.js";
+import { groupPersonaEnabled, handleChatMessage, personaOptionsFor } from "./group-persona.js";
+import { runDueChannelJobs } from "./channel-cron.js";
 import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
@@ -704,6 +707,18 @@ function recordRoomMessage(route: ReplyRoute, message: InboundMessage): void {
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
 
+/** How often the scheduled chat turns are checked. */
+const SCHEDULE_TICK_MS = 60_000;
+
+/** Runs the due jobs of every active adapter that can cold-send. */
+async function runScheduledTurns(log: (message: string) => void): Promise<void> {
+  for (const adapter of platformAdapters()) {
+    const chat = chatAdapter(adapter.id);
+    if (!chat || !isAdapterActivated(chat.id)) continue;
+    await runDueChannelJobs(personaOptionsFor(chat, DEFAULT_STATE_DIR), log);
+  }
+}
+
 /**
  * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
  * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
@@ -721,6 +736,12 @@ async function handleAdapterMessage(
     lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
     paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
   });
+  // The group persona answers the messages that are not replies and have no tmux route, for adapters that can
+  // send to a chat. A route of such an adapter gives way to it while OMC_CHANNEL_GROUP_PERSONA=1.
+  const persona = chatAdapter(message.platform);
+  if ((decision.action === "none" || decision.action === "route") && persona && groupPersonaEnabled()) {
+    return handleChatMessage(message, personaOptionsFor(persona, DEFAULT_STATE_DIR));
+  }
   switch (decision.action) {
     case "drop":
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
@@ -2815,6 +2836,21 @@ async function pollLoop(): Promise<void> {
       )
       .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
     log(`${adapter.id} adapter listener started`);
+  }
+
+  // Scheduled chat turns: checked once a minute while the group persona is on. A tick that is still running is skipped.
+  if (groupPersonaEnabled()) {
+    let scheduling = false;
+    const scheduler = setInterval(() => {
+      if (scheduling) return;
+      scheduling = true;
+      runScheduledTurns(log)
+        .catch((error) => log(`ERROR: scheduled chat turns failed: ${String(error)}`))
+        .finally(() => {
+          scheduling = false;
+        });
+    }, SCHEDULE_TICK_MS);
+    adapterAbort.signal.addEventListener("abort", () => clearInterval(scheduler), { once: true });
   }
 
   // Graceful shutdown handlers

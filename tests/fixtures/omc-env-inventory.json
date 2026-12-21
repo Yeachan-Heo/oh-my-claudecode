@@ -170,6 +170,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CHANNEL_GROUP_ADMINS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CHANNEL_GROUP_PERSONA",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL_MESSAGE_TOOL",
       "class": "public"
     },
