@@ -1,13 +1,15 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import type { MissionBoardServer } from "../../hud/mission-board-serve.js";
+import type { MissionBoardServeOptions, MissionBoardServer } from "../../hud/mission-board-serve.js";
 
 // The servers the command starts, kept so that the test can answer requests and close them.
 const startedServers = vi.hoisted(() => [] as MissionBoardServer[]);
+const startedOptions = vi.hoisted(() => [] as Array<MissionBoardServeOptions | undefined>);
 vi.mock("../../hud/mission-board-serve.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../hud/mission-board-serve.js")>();
   return {
     ...actual,
     startMissionBoardServer: async (...args: Parameters<typeof actual.startMissionBoardServer>) => {
+      startedOptions.push(args[1]);
       const board = await actual.startMissionBoardServer(...args);
       startedServers.push(board);
       return board;
@@ -56,6 +58,21 @@ describe("mission-board --serve", () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.errors.join("\n")).toContain("OMC_MISSION_BOARD_SERVE=1");
+  });
+
+  it("passes --session to the live server", async () => {
+    process.env.OMC_MISSION_BOARD_SERVE = "1";
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const before = startedOptions.length;
+    try {
+      const result = await runMissionBoardServe(["--serve", "--session", "sessionA"]);
+      expect(result.exitCode).toBeUndefined();
+      expect(startedOptions[before]).toMatchObject({ session: "sessionA" });
+      expect(startedServers.length).toBeGreaterThan(0);
+    } finally {
+      log.mockRestore();
+      await Promise.all(startedServers.splice(0).map((server) => server.close()));
+    }
   });
 
   it("exits 1 for a non-loopback host without --token", async () => {

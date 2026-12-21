@@ -53,7 +53,6 @@ export const MCP_PROTOCOL_WORDS: readonly string[] = [
 ];
 
 const PROTOCOL_KEYS: ReadonlySet<string> = new Set(MCP_PROTOCOL_WORDS);
-const OPAQUE_VALUE_KEYS: ReadonlySet<string> = new Set(['requestId', 'progressToken']);
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -109,7 +108,15 @@ function isBinaryBlock(record: Record<string, unknown>): boolean {
   return record.type === 'image' || record.type === 'audio';
 }
 
-type MapContext = 'resourceContents' | 'schema' | 'schemaMap' | 'schemaArray' | null;
+type MapContext =
+  | 'root'
+  | 'plain'
+  | 'protocolParams'
+  | 'protocolMeta'
+  | 'resourceContents'
+  | 'schema'
+  | 'schemaMap'
+  | 'schemaArray';
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -122,6 +129,13 @@ function isBinaryField(record: Record<string, unknown>, key: string, context: Ma
   return key === 'blob' && context === 'resourceContents' && typeof record.uri === 'string';
 }
 
+/** Correlation fields are opaque only where the MCP protocol carries them, not in application data that uses the same name. */
+function isOpaqueField(key: string, context: MapContext): boolean {
+  if (key === 'requestId') return context === 'root' || context === 'protocolParams';
+  if (key === 'progressToken') return context === 'root' || context === 'protocolParams' || context === 'protocolMeta';
+  return false;
+}
+
 const SCHEMA_MAP_KEYS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
 const SCHEMA_ARRAY_KEYS = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
 const SCHEMA_KEYS = new Set([
@@ -132,17 +146,22 @@ const SCHEMA_ROOT_KEYS = new Set(['inputSchema', 'outputSchema', 'requestedSchem
 
 function childContextOf(record: Record<string, unknown>, key: string, item: unknown, context: MapContext): MapContext {
   if (context === 'schema') {
-    if (SCHEMA_MAP_KEYS.has(key)) return isObject(item) ? 'schemaMap' : null;
+    if (SCHEMA_MAP_KEYS.has(key)) return isObject(item) ? 'schemaMap' : 'plain';
     if (SCHEMA_ARRAY_KEYS.has(key) || (key === 'items' && Array.isArray(item))) return 'schemaArray';
-    if (SCHEMA_KEYS.has(key)) return isObject(item) ? 'schema' : null;
-    return null;
+    if (SCHEMA_KEYS.has(key)) return isObject(item) ? 'schema' : 'plain';
+    return 'plain';
   }
-  if (context === 'schemaMap') return isObject(item) ? 'schema' : null;
-  if (context !== null) return null;
-  if (SCHEMA_ROOT_KEYS.has(key)) return isObject(item) ? 'schema' : null;
-  if (key === 'contents' && Array.isArray(item)) return 'resourceContents';
+  if (context === 'schemaMap') return isObject(item) ? 'schema' : 'plain';
+  if (context === 'schemaArray') return 'plain';
+  if (SCHEMA_ROOT_KEYS.has(key)) return isObject(item) ? 'schema' : 'plain';
+  if (context === 'root') {
+    if (key === 'params' && isObject(item)) return 'protocolParams';
+    if (key === '_meta' && isObject(item)) return 'protocolMeta';
+    if (key === 'contents' && Array.isArray(item)) return 'resourceContents';
+  }
+  if (context === 'protocolParams' && key === '_meta' && isObject(item)) return 'protocolMeta';
   if (key === 'resource' && record.type === 'resource' && isObject(item)) return 'resourceContents';
-  return null;
+  return 'plain';
 }
 
 function longestString(value: unknown, length = 0): number {
@@ -167,7 +186,7 @@ function adjustSchemaConstraints(record: Record<string, unknown>, out: Record<st
   Object.defineProperty(out, 'maxLength', { value: needed, enumerable: true, writable: true, configurable: true });
 }
 
-function mapValue(value: unknown, transform: (text: string) => string, context: MapContext = null): unknown {
+function mapValue(value: unknown, transform: (text: string) => string, context: MapContext = 'root'): unknown {
   if (typeof value === 'string') return transform(value);
   if (Array.isArray(value)) {
     const itemContext: MapContext = context === 'schemaArray' ? 'schema' : context;
@@ -179,7 +198,7 @@ function mapValue(value: unknown, transform: (text: string) => string, context: 
     for (const [key, item] of Object.entries(record)) {
       const outKey = PROTOCOL_KEYS.has(key) ? key : transform(key);
       const childContext = childContextOf(record, key, item, context);
-      const keepWhole = typeof item === 'string' && (OPAQUE_VALUE_KEYS.has(key) || isBinaryField(record, key, context));
+      const keepWhole = typeof item === 'string' && (isOpaqueField(key, context) || isBinaryField(record, key, context));
       const outValue = keepWhole ? item : mapValue(item, transform, childContext);
       // Define the key as an own data property so an own `__proto__` key stays a field instead of changing the prototype.
       Object.defineProperty(out, outKey, { value: outValue, enumerable: true, writable: true, configurable: true });

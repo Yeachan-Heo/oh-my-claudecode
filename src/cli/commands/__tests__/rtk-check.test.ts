@@ -151,6 +151,18 @@ describe.skipIf(process.platform === 'win32')('omc rtk-check', () => {
     expect(process.exitCode).toBe(0);
   });
 
+  it('preserves target options after the first operand, including options named like the wrapper flag', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    process.env.RTK_STUB_CODE = '0';
+    await rtkCheckCommand().parseAsync(['--json', 'gh', 'pr', 'view', '--json', 'number'], { from: 'user' });
+    expect(recordedArgv()).toEqual(['2', 'rewrite', 'gh pr view --json number']);
+    expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({
+      verdict: 'rewrite',
+      rewritten: 'rtk gh pr view --json number',
+      exitCode: 0,
+    });
+  });
+
   it('requires a command', async () => {
     await expect(rtkCheckCommand().exitOverride().parseAsync(['--json'], { from: 'user' })).rejects.toMatchObject({
       code: 'commander.missingArgument',

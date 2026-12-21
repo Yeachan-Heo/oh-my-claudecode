@@ -174,6 +174,7 @@ program
   .name('omc')
   .description('Multi-agent orchestration system for Claude Agent SDK')
   .version(version)
+  .enablePositionalOptions()
   .allowUnknownOption()
   .action(defaultAction);
 
@@ -1603,6 +1604,7 @@ program
           host: options.host,
           port: options.port,
           token: options.token,
+          session: options.session,
           onError: (error) => console.error(chalk.yellow(`mission board: ${error instanceof Error ? error.message : String(error)}`)),
         });
         console.log(`Mission board: ${board.url}`);

@@ -218,6 +218,34 @@ describe('mission board live server', () => {
     expect(response.status).toBe(405);
   });
 
+  it('restricts the live snapshot and polls to the selected session', async () => {
+    const cwd = makeWorkspace();
+    startSession(cwd, 'Selected session');
+    recordMissionAgentStart(cwd, {
+      sessionId: 'other-session',
+      agentId: 'agent-2',
+      agentType: 'oh-my-claudecode:executor',
+      parentMode: 'ultrawork',
+      taskDescription: 'Other session',
+    }, 'other-session');
+    const board = await startBoard(cwd, { session: SESSION, pollIntervalMs: 20 });
+
+    const selected = (await (await fetch(`${board.url}snapshot`)).json()) as MissionBoardState;
+    expect(selected.missions.map((mission) => mission.id)).toEqual([`session:${SESSION}:ultrawork`]);
+
+    const client = await openSse(`${board.url}events`);
+    await client.waitFor('event: snapshot\n');
+    recordMissionAgentStop(cwd, {
+      sessionId: 'other-session',
+      agentId: 'agent-2',
+      success: true,
+      outputSummary: 'Other finished',
+    }, 'other-session');
+    await new Promise((resolve) => { setTimeout(resolve, 100); });
+    expect(client.text()).not.toContain('event: change');
+    client.close();
+  });
+
   it('requires the token when one is set, as a bearer header or a token query parameter', async () => {
     const cwd = makeWorkspace();
     startSession(cwd);

@@ -70,6 +70,8 @@ export interface MissionBoardServeOptions {
   port?: number;
   /** Required on every request, as `Authorization: Bearer <token>` or the `token` query parameter. */
   token?: string;
+  /** Restrict the initial snapshot and every poll to this one session id. */
+  session?: string;
   /** How often the workspace is read for changes. */
   pollIntervalMs?: number;
   /** Called once per distinct failure of a poll; the board keeps serving the last good snapshot. */
@@ -103,7 +105,7 @@ export async function startMissionBoardServer(
     throw new Error(`serving on ${host} needs --token; only loopback hosts run without one`);
   }
 
-  let latest = readView(directory);
+  let latest = readView(directory, options.session);
   let hashes = missionHashes(latest.missions);
   let latestId = 0;
   const epoch = randomBytes(8).toString('hex');
@@ -111,7 +113,7 @@ export async function startMissionBoardServer(
   const clients = new Set<ServerResponse>();
 
   const poll = (): void => {
-    const state = readView(directory);
+    const state = readView(directory, options.session);
     const next = missionHashes(state.missions);
     latest = state;
     if (sameHashes(hashes, next)) return;
@@ -242,8 +244,8 @@ export async function startMissionBoardServer(
   };
 }
 
-function readView(directory: string): MissionBoardState {
-  return collectMissionBoardSnapshot(directory, listSnapshotSessionIds(directory));
+function readView(directory: string, session?: string): MissionBoardState {
+  return collectMissionBoardSnapshot(directory, session !== undefined ? [session] : listSnapshotSessionIds(directory));
 }
 
 function missionHashes(missions: MissionBoardMission[]): Map<string, string> {

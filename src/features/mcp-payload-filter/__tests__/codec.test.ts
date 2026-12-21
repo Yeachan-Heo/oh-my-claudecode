@@ -163,6 +163,15 @@ describe('encodeValue and decodeValue', () => {
     });
   });
 
+  it('filters ordinary requestId and progressToken fields in application data and tool arguments', () => {
+    expect(encodeValue({ structuredContent: { requestId: 'Acme-123', progressToken: 'Acme-2' } }, matcher)).toEqual({
+      structuredContent: { requestId: '[[x:41636d65]]-123', progressToken: '[[x:41636d65]]-2' },
+    });
+    expect(decodeValue({ arguments: { requestId: '[[x:41636d65]]-123', progressToken: '[[x:41636d65]]-2' } }, matcher)).toEqual({
+      arguments: { requestId: 'Acme-123', progressToken: 'Acme-2' },
+    });
+  });
+
   it('keeps a blob byte for byte in an MCP resource content or an embedded resource block', () => {
     expect(encodeValue({ type: 'resource', resource: { uri: 'acme://notes/1', mimeType: 'application/pdf', blob: 'xxAcmexx' } }, matcher)).toEqual({
       type: 'resource',

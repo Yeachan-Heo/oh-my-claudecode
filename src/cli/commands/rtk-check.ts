@@ -133,6 +133,7 @@ export function rtkCheckCommand(): Command {
     .description('Dry-run RTK rewrite for a command without running it (needs OMC_RTK_CHECK=1; rtk rewrite may record a tee-read entry; put --json before the command if the command has its own flags)')
     .option('--json', 'print the verdict as JSON')
     .allowUnknownOption()
+    .passThroughOptions()
     .argument('<command...>', 'command to check, e.g. git status')
     .action((command: string[], options: RtkCheckCommandOptions) => {
       if (process.env.OMC_RTK_CHECK !== '1') {
