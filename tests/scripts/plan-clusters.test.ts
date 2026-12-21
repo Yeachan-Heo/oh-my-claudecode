@@ -19,6 +19,10 @@ const fixture = JSON.parse(readFileSync(process.env.FAKE_GH_FIXTURE, 'utf8'));
 appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
 const [cmd, sub] = args;
 if (cmd === 'api') {
+  if (fixture.search_raw !== undefined) {
+    process.stdout.write(fixture.search_raw);
+    process.exit(0);
+  }
   const url = new URL(args[1], 'https://api.github.test/');
   const q = url.searchParams.get('q') ?? '';
   const page = Number(url.searchParams.get('page') ?? '1');
@@ -38,6 +42,10 @@ if ((cmd === 'issue' || cmd === 'pr') && sub === 'view') {
   if (fixture.comment_errors?.[args[2]]) {
     process.stderr.write(fixture.comment_errors[args[2]]);
     process.exit(1);
+  }
+  if (fixture.comment_raw && Object.prototype.hasOwnProperty.call(fixture.comment_raw, args[2])) {
+    process.stdout.write(fixture.comment_raw[args[2]]);
+    process.exit(0);
   }
   process.stdout.write(JSON.stringify({ comments: fixture.comments[args[2]] ?? [] }));
   process.exit(0);
@@ -83,6 +91,8 @@ interface Fixture {
   repo?: string;
   repo_error?: string;
   comment_errors?: Record<string, string>;
+  search_raw?: string;
+  comment_raw?: Record<string, string>;
 }
 
 const dirs: string[] = [];
@@ -307,6 +317,53 @@ describe('plan-clusters issues-snapshot: --prs', () => {
     const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo'));
     const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo', dateDirs[0], 'prs.json'), 'utf8'));
     expect(data.items.map((item: { number: number }) => item.number)).toEqual([7]);
+  });
+});
+
+describe('plan-clusters issues-snapshot: malformed gh JSON', () => {
+  it.each([
+    {
+      name: 'search',
+      failing: { items: [issue(1)], comments: {}, search_raw: '{broken' } as Fixture,
+    },
+    {
+      name: 'comment',
+      failing: { items: [issue(1)], comments: { '1': [] }, comment_raw: { '1': '{broken' } } as Fixture,
+    },
+  ])('exits 1 with the non-JSON diagnostic and writes no snapshot for malformed $name output', ({ failing }) => {
+    const r = run(['--repo', 'octo/demo'], failing);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('returned non-JSON output');
+    expect(r.stdout).toBe('');
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+
+  it.each([
+    {
+      name: 'search',
+      failing: { items: [issue(1)], comments: {}, search_raw: '{broken' } as Fixture,
+    },
+    {
+      name: 'comment',
+      failing: { items: [issue(1)], comments: { '1': [] }, comment_raw: { '1': '{broken' } } as Fixture,
+    },
+  ])('does not overwrite an existing snapshot when $name output is malformed', ({ failing }) => {
+    const shared = mkdtempSync(join(tmpdir(), 'plan-clusters-state-'));
+    dirs.push(shared);
+    const successful = run(['--repo', 'octo/demo'], { items: [issue(2)], comments: { '2': [] } }, { stateDir: shared });
+    expect(successful.status, successful.stderr).toBe(0);
+    const root = join(shared, 'non-git', 'plan-clusters', 'octo', 'demo');
+    const beforeFiles = readdirSync(root);
+    const snapshotPath = join(root, beforeFiles[0], 'issues.json');
+    const before = readFileSync(snapshotPath, 'utf8');
+
+    const failed = run(['--repo', 'octo/demo'], failing, { stateDir: shared });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain('returned non-JSON output');
+    expect(failed.stdout).toBe('');
+    expect(readdirSync(root)).toEqual(beforeFiles);
+    expect(readFileSync(snapshotPath, 'utf8')).toBe(before);
   });
 });
 
