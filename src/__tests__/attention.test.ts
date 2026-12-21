@@ -1,10 +1,17 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { attentionCommand, attentionReply } from '../cli/commands/attention.js';
-import { collectAttention, readAttentionForHud, type AttentionItem } from '../features/attention/index.js';
+import {
+  attentionCachePath,
+  claimAttentionRefresh,
+  collectAttention,
+  readAttentionForHud,
+  writeAttentionCache,
+  type AttentionItem,
+} from '../features/attention/index.js';
 import { sendToPane } from '../features/rate-limit-wait/tmux-detector.js';
 import { renderAttention } from '../hud/elements/attention.js';
 import { resolveSessionStatePaths } from '../lib/worktree-paths.js';
@@ -237,6 +244,25 @@ describe('omc attention reply', () => {
     expect(sendToPane).not.toHaveBeenCalled();
   });
 
+  it('exits 1 and sends nothing while OMC_ATTENTION is off', async () => {
+    vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
+
+    const result = await attentionReply('A', 'yes', { env: { ...env, OMC_ATTENTION: '0' } });
+
+    expect(result.code).toBe(1);
+    expect(sendToPane).not.toHaveBeenCalled();
+  });
+
+  it('exits 1 when the pane does not take the reply', async () => {
+    vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
+    vi.mocked(sendToPane).mockReturnValueOnce(false);
+
+    const result = await attentionReply('A', 'yes', { env });
+
+    expect(result.code).toBe(1);
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+  });
+
   it('exits 1 for an empty reply without sending anything', async () => {
     vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
 
@@ -258,20 +284,66 @@ describe('omc attention switch and HUD cache', () => {
 
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('OMC_ATTENTION=1');
-    expect(readAttentionForHud(off)).toBeNull();
-    expect(readAttentionForHud(env)?.items).toHaveLength(1);
+    expect(readAttentionForHud(off, repo)).toBeNull();
+    expect(readAttentionForHud(env, repo)?.items).toHaveLength(1);
   });
 
   it('writes the cache the HUD reads when refreshed', async () => {
     hostRows([{ sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'permission prompt', cwd: repo }]);
 
     const result = await attentionCommand({ refreshCache: true }, { cwd: repo, env });
-    const cache = readAttentionForHud(env);
+    const cache = readAttentionForHud(env, repo);
 
     expect(result.code).toBe(0);
     expect(cache?.items.map((entry) => entry.session_id)).toEqual(['A']);
     expect(typeof cache?.generatedAt).toBe('string');
-    expect(JSON.parse(readFileSync(join(process.env.OMC_HOME ?? '', 'state', 'attention-cache.json'), 'utf8')).host).toBe('ok');
+    expect(JSON.parse(readFileSync(attentionCachePath(repo), 'utf8')).host).toBe('ok');
+  });
+
+  it('keeps the cache of each directory apart, so a HUD shows only the items of its own directory', () => {
+    const other = join(root, 'other');
+    mkdirSync(other);
+    execFileSync('git', ['init', '-q', other]);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'A' })] }, repo);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'B' })] }, other);
+
+    expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['A']);
+    expect(readAttentionForHud(env, other)?.items.map((entry) => entry.session_id)).toEqual(['B']);
+  });
+
+  it('lets one refresh start per directory within the refresh window', () => {
+    expect(claimAttentionRefresh(repo)).toBe(true);
+    expect(claimAttentionRefresh(repo)).toBe(false);
+    expect(claimAttentionRefresh(join(repo, 'sub'))).toBe(true);
+  });
+
+  it('starts a refresh again once the window has run out, and when the stamp lies in the future', () => {
+    expect(claimAttentionRefresh(repo)).toBe(true);
+    const stamp = `${attentionCachePath(repo)}.refresh`;
+    const at = (ms: number) => new Date(Date.now() + ms);
+    utimesSync(stamp, at(-9_000), at(-9_000));
+    expect(claimAttentionRefresh(repo)).toBe(false);
+    utimesSync(stamp, at(-11_000), at(-11_000));
+    expect(claimAttentionRefresh(repo)).toBe(true);
+    utimesSync(stamp, at(60_000), at(60_000));
+    expect(claimAttentionRefresh(repo)).toBe(true);
+  });
+
+  it('answers false instead of throwing when the state root cannot be written', () => {
+    const blocker = join(root, 'not-a-dir');
+    writeFileSync(blocker, '');
+    process.env.OMC_HOME = join(blocker, 'home');
+
+    expect(() => claimAttentionRefresh(repo)).not.toThrow();
+    expect(claimAttentionRefresh(repo)).toBe(false);
+  });
+
+  it('gives the HUD no cache once the cache is older than a minute', () => {
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'OLD' })] }, repo, new Date(Date.now() - 120_000));
+    expect(readAttentionForHud(env, repo)).toBeNull();
+
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'NEW' })] }, repo);
+    expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['NEW']);
   });
 });
 

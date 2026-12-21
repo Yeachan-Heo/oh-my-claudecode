@@ -172,4 +172,48 @@ describe('config migration plan: MCP servers', () => {
     ]);
     expect(codexPlan.sideEffects).toEqual([]);
   });
+
+  it('warns that a project import writes env values into .mcp.json, for adds and for overwrite conflicts alike', () => {
+    writeFileSync(join(codexDir, 'config.toml'), [
+      '[mcp_servers.fresh]',
+      'command = "fresh-bin"',
+      '[mcp_servers.fresh.env]',
+      'FRESH_TOKEN = "f1"',
+      '',
+      '[mcp_servers.beta]',
+      'command = "beta-bin"',
+      '[mcp_servers.beta.env]',
+      'BETA_TOKEN = "b1"',
+      '',
+    ].join('\n'));
+    writeFileSync(join(projectDir, '.mcp.json'), JSON.stringify({ mcpServers: { beta: { command: 'other-bin' } } }));
+    const mcpFile = join(projectDir, '.mcp.json');
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+
+    expect(plan.sideEffects).toEqual([
+      `plaintext env or header values of fresh will be written to ${mcpFile} (usually committed)`,
+      `with --overwrite, plaintext env or header values of beta will also be written to ${mcpFile} (usually committed)`,
+    ]);
+  });
+
+  it('plans a Cursor server with a key the registry does not carry, or a ${env:} reference, as a conflict', () => {
+    mkdirSync(join(projectDir, '.cursor'), { recursive: true });
+    writeFileSync(join(projectDir, '.cursor', 'mcp.json'), JSON.stringify({
+      mcpServers: {
+        disabledOne: { command: 'node', disabled: true },
+        refOne: { command: 'node', args: ['$' + '{env:TOKEN}'] },
+        clean: { command: 'node' },
+      },
+    }));
+
+    const plan = buildMigrationPlan({ from: 'cursor', scope: 'project', projectRoot: projectDir });
+    const byName = new Map(plan.items.filter(item => item.kind === 'mcp').map(item => [item.name, item]));
+
+    expect(byName.get('disabledOne')).toMatchObject({ action: 'conflict' });
+    expect(byName.get('disabledOne')?.reason).toMatch(/disabled/);
+    expect(byName.get('refOne')).toMatchObject({ action: 'conflict' });
+    expect(byName.get('refOne')?.reason).toMatch(/environment-variable reference/);
+    expect(byName.get('clean')).toMatchObject({ action: 'add' });
+  });
 });
