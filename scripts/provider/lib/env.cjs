@@ -201,7 +201,8 @@ function isAccountPoolGateway(env) {
   if (!(port >= 1 && port <= 65535)) return false;
   try {
     const url = new URL(env.ANTHROPIC_BASE_URL);
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    // URL.port is empty for the HTTP default port, so port 80 reads as '80' here.
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }

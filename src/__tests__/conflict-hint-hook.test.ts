@@ -212,8 +212,10 @@ describe('conflict hint of the Read hook', () => {
       expect(runRead({ ...p.input(), tool_name: 'Edit' }, p.home, SWITCH_ON)).not.toContain('Merge conflict markers');
       const missing = { cwd: p.root, session_id: 'conflict-hint-missing', tool_name: 'Read', tool_input: { file_path: join(p.root, 'missing.txt') } };
       expect(runRead(missing, p.home, { ...SWITCH_ON, ...GROUP_ON })).not.toContain('Merge conflict markers');
-      expect(runRead({ ...p.input(), session_id: 'conflict-hint-disabled' }, p.home, { ...SWITCH_ON, OMC_DISABLE_TOOLS: 'conflict' }))
-        .toContain('fix-merge-conflicts');
+      // The group is enabled and then disabled by OMC_DISABLE_TOOLS: the hint must not name its tools.
+      const disabled = runRead({ ...p.input(), session_id: 'conflict-hint-disabled' }, p.home, { ...SWITCH_ON, ...GROUP_ON, OMC_DISABLE_TOOLS: 'conflict' });
+      expect(disabled).toContain('fix-merge-conflicts');
+      expect(disabled).not.toContain('conflict_resolve');
     } finally {
       rmSync(p.root, { recursive: true, force: true });
     }
