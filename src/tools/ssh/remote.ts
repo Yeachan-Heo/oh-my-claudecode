@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -22,7 +23,16 @@ LIMIT_BYTES = 16 * 1024 * 1024
 WINDOW_BYTES = 40 * 1024
 SEARCH_BYTES = 40 * 1024
 SEARCH_MATCHES = 500
+SEARCH_SECONDS = 50
 BOM = b'\xef\xbb\xbf'
+
+
+class SearchTimeout(Exception):
+    pass
+
+
+def on_alarm(signum, frame):
+    raise SearchTimeout()
 
 
 class Refusal(Exception):
@@ -47,7 +57,11 @@ def sha256(data):
 def resolve_path(root, rel, must_exist):
     if not isinstance(rel, str) or rel == '' or '\x00' in rel or os.path.isabs(rel):
         refuse('bad_path', 'the path must be relative to the root and not empty')
-    target = os.path.join(root, rel)
+    # '..' is resolved lexically before anything is looked up, so the target holds no '..' and every link on its way is seen by
+    # the checks below. A target that is the root itself, or that climbs out of it, is refused.
+    target = os.path.normpath(os.path.join(root, rel))
+    if target == root or not inside(target, root):
+        refuse('outside_root', 'the path leaves the root or names the root itself: ' + rel)
     probe = target
     while not os.path.lexists(probe):
         parent = os.path.dirname(probe)
@@ -65,7 +79,8 @@ def resolve_path(root, rel, must_exist):
         return real
     if must_exist:
         refuse('not_found', 'no such file: ' + rel)
-    return os.path.normpath(os.path.join(os.path.realpath(probe), os.path.relpath(target, probe)))
+    # The missing tail has no '..' and no existing link in it, so it is joined to the real path of the deepest existing ancestor.
+    return os.path.join(os.path.realpath(probe), os.path.relpath(target, probe))
 
 
 def read_limited(path):
@@ -169,12 +184,19 @@ def op_write(req, root):
         refuse('too_large', 'the content is larger than 16 MiB')
     path = resolve_path(root, req.get('path'), False)
     check_expected(path, req.get('expected_sha256'))
-    parent = os.path.dirname(path)
-    os.makedirs(parent, exist_ok=True)
-    if not inside(os.path.realpath(parent), root):
-        refuse('outside_root', 'the directory leaves the root')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     write_atomic(path, data, current_mode(path))
     return {'bytes': len(data), 'sha256': sha256(data)}
+
+
+def line_ending_at(text, position):
+    end = text.find('\n', position)
+    if end >= 0:
+        return '\r\n' if end > 0 and text[end - 1] == '\r' else '\n'
+    start = text.rfind('\n', 0, position)
+    if start >= 0:
+        return '\r\n' if start > 0 and text[start - 1] == '\r' else '\n'
+    return '\n'
 
 
 def op_edit(req, root):
@@ -189,48 +211,52 @@ def op_edit(req, root):
     data = read_limited(path)
     bom = data.startswith(BOM)
     text = decode_text(data[3:] if bom else data)
-    crlf = '\r\n' in text
-    normal = text.replace('\r\n', '\n')
+    # The old text matches with either line ending at each of its line breaks. Only the matched text is replaced, and the
+    # new text takes the line ending of the place it goes, so every other byte of the file stays as it was.
     needle = old.replace('\r\n', '\n')
     replacement = new.replace('\r\n', '\n')
-    found = normal.count(needle)
-    if found == 0:
+    pattern = re.compile(r'\r?\n'.join(re.escape(piece) for piece in needle.split('\n')))
+    matches = list(pattern.finditer(text))
+    if len(matches) == 0:
         refuse('not_found', 'the old text is not in the file')
     replace_all = req.get('replace_all') is True
-    if found > 1 and not replace_all:
-        refuse('ambiguous', 'the old text occurs %d times; give more context or set replace_all' % found)
-    if replace_all:
-        edited = normal.replace(needle, replacement)
-    else:
-        edited = normal.replace(needle, replacement, 1)
-    if crlf:
-        edited = edited.replace('\n', '\r\n')
-    out = (BOM if bom else b'') + edited.encode('utf-8')
+    if len(matches) > 1 and not replace_all:
+        refuse('ambiguous', 'the old text occurs %d times; give more context or set replace_all' % len(matches))
+    chosen = matches if replace_all else matches[:1]
+    parts = []
+    last = 0
+    for match in chosen:
+        parts.append(text[last:match.start()])
+        eol = '\r\n' if '\r\n' in match.group(0) else line_ending_at(text, match.start())
+        parts.append(replacement.replace('\n', eol))
+        last = match.end()
+    parts.append(text[last:])
+    out = (BOM if bom else b'') + ''.join(parts).encode('utf-8')
     write_atomic(path, out, current_mode(path))
-    return {'replacements': found if replace_all else 1, 'bytes': len(out), 'sha256': sha256(out)}
+    return {'replacements': len(chosen), 'bytes': len(out), 'sha256': sha256(out)}
 
 
-def git_toplevel(root):
+def git_files(root):
+    # Inside a repository, ls-files lists the files under root, whatever the repository's top level is, and honours every
+    # .gitignore above root. Outside a repository it fails and the caller walks the tree.
     try:
-        done = subprocess.run(['git', '-C', root, 'rev-parse', '--show-toplevel'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except OSError:
-        return None
-    if done.returncode != 0:
-        return None
-    return done.stdout.decode('utf-8', 'replace').strip()
-
-
-def list_files(root):
-    errors = []
-    toplevel = git_toplevel(root)
-    if toplevel is not None and os.path.realpath(toplevel) == root:
         done = subprocess.run(
             ['git', '-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        if done.returncode == 0:
-            return [name for name in done.stdout.decode('utf-8', 'surrogateescape').split('\0') if name], False
+    except OSError:
+        return None
+    if done.returncode != 0:
+        return None
+    return [name for name in done.stdout.decode('utf-8', 'surrogateescape').split('\0') if name]
+
+
+def list_files(root):
+    listed = git_files(root)
+    if listed is not None:
+        return listed, False
+    errors = []
     names = []
     for dirpath, dirnames, filenames in os.walk(root, onerror=errors.append):
         dirnames[:] = [name for name in dirnames if name != '.git']
@@ -250,46 +276,60 @@ def op_search(req, root):
         pattern = re.compile(pattern_text, re.IGNORECASE if req.get('ignore_case') is True else 0)
     except re.error as error:
         refuse('bad_pattern', 'invalid regular expression: %s' % error)
+    seconds = req.get('search_seconds', SEARCH_SECONDS)
+    if not isinstance(seconds, int) or isinstance(seconds, bool) or not 1 <= seconds <= SEARCH_SECONDS:
+        refuse('bad_request', 'search_seconds must be a whole number of seconds from 1 to %d' % SEARCH_SECONDS)
     names, incomplete = list_files(root)
     lines = []
     used = 0
     truncated = False
-    for rel in sorted(names):
-        if glob and not fnmatch.fnmatch(rel, glob):
-            continue
-        try:
-            path = resolve_path(root, rel, True)
-        except Refusal:
-            continue
-        if not os.path.isfile(path):
-            continue
-        try:
-            if os.stat(path).st_size > LIMIT_BYTES:
+    # The time budget is a SIGALRM: a regular expression with catastrophic backtracking is interrupted by it, and the
+    # search returns what it has found, marked truncated. Without the budget the remote process would keep running after the
+    # local ssh was stopped.
+    previous = signal.signal(signal.SIGALRM, on_alarm)
+    signal.alarm(seconds)
+    try:
+        for rel in sorted(names):
+            if glob and not fnmatch.fnmatch(rel, glob):
                 continue
-            with open(path, 'rb') as handle:
-                data = handle.read()
-        except OSError:
-            incomplete = True
-            continue
-        if b'\x00' in data[:8192]:
-            continue
-        try:
-            text = data.decode('utf-8')
-        except UnicodeDecodeError:
-            continue
-        for number, line in enumerate(text.split('\n'), 1):
-            line = line.rstrip('\r')
-            if not pattern.search(line):
+            try:
+                path = resolve_path(root, rel, True)
+            except Refusal:
                 continue
-            entry = '%s:%d: %s' % (rel, number, line[:1000])
-            cost = len(entry.encode('utf-8')) + 1
-            if used + cost > SEARCH_BYTES or len(lines) >= SEARCH_MATCHES:
-                truncated = True
+            if not os.path.isfile(path):
+                continue
+            try:
+                if os.stat(path).st_size > LIMIT_BYTES:
+                    continue
+                with open(path, 'rb') as handle:
+                    data = handle.read()
+            except OSError:
+                incomplete = True
+                continue
+            if b'\x00' in data[:8192]:
+                continue
+            try:
+                text = data.decode('utf-8')
+            except UnicodeDecodeError:
+                continue
+            for number, line in enumerate(text.split('\n'), 1):
+                line = line.rstrip('\r')
+                if not pattern.search(line):
+                    continue
+                entry = '%s:%d: %s' % (rel, number, line[:1000])
+                cost = len(entry.encode('utf-8')) + 1
+                if used + cost > SEARCH_BYTES or len(lines) >= SEARCH_MATCHES:
+                    truncated = True
+                    break
+                lines.append(entry)
+                used += cost
+            if truncated:
                 break
-            lines.append(entry)
-            used += cost
-        if truncated:
-            break
+    except SearchTimeout:
+        truncated = True
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
     return {'matches': '\n'.join(lines), 'count': len(lines), 'incomplete': incomplete, 'truncated': truncated}
 
 

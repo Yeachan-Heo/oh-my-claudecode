@@ -146,6 +146,195 @@ describe('git status with 40 changed and untracked files', () => {
   });
 });
 
+describe('git status keeps staged and unstaged changes apart', () => {
+  it('labels each long-format entry with its section', () => {
+    const text = [
+      'On branch main',
+      '',
+      'Changes to be committed:',
+      '  (use "git restore --staged <file>..." to unstage)',
+      '\tmodified:   staged/a.ts',
+      '\tnew file:   staged/b.ts',
+      '',
+      'Changes not staged for commit:',
+      '  (use "git add <file>..." to update what will be committed)',
+      '\tmodified:   unstaged/c.ts',
+      '',
+    ].join('\n');
+    const out = filterFor('git status').apply(text);
+
+    expect(out).toContain('staged modified (1):\nstaged/: a.ts');
+    expect(out).toContain('staged new file (1):\nstaged/: b.ts');
+    expect(out).toContain('unstaged modified (1):\nunstaged/: c.ts');
+  });
+
+  it('gives every unmerged code its own label, and the long Unmerged paths block too', () => {
+    const short = ['UU src/c.ts', 'AA src/d.ts', 'DD src/e.ts', 'AU src/f.ts', 'UD src/g.ts', 'UA src/h.ts', 'DU src/i.ts', '!! build/', ''].join('\n');
+    const shortOut = filterFor('git status --short').apply(short);
+
+    expect(shortOut).toContain('unmerged (7):');
+    expect(shortOut).toContain('!! (1):');
+    expect(shortOut).not.toContain('staged');
+    expect(shortOut).not.toContain('unstaged');
+
+    const long = [
+      'On branch main',
+      'You have unmerged paths.',
+      '',
+      'Unmerged paths:',
+      '  (use "git add <file>..." to mark resolution)',
+      '\tboth modified:   src/c.ts',
+      '',
+    ].join('\n');
+    expect(filterFor('git status').apply(long)).toContain('unmerged (1):\nsrc/: c.ts');
+  });
+
+  it('keeps both halves of a short-format code (AM, MM) and the untracked label', () => {
+    const text = [' M unstaged/a.ts', 'M  staged/b.ts', 'AM both/c.ts', 'MM both/d.ts', '?? new/e.ts', ''].join('\n');
+    const out = filterFor('git status --short').apply(text);
+
+    expect(out).toContain('unstaged modified (3):\nunstaged/: a.ts\nboth/: c.ts d.ts');
+    expect(out).toContain('staged modified (2):\nstaged/: b.ts\nboth/: d.ts');
+    expect(out).toContain('staged new file (1):\nboth/: c.ts');
+    expect(out).toContain('untracked (1):\nnew/: e.ts');
+  });
+});
+
+describe('kubectl get: only the default pod table is cut', () => {
+  const pods = fixture('kubectl-get.txt');
+
+  it('still cuts the default pod table to NAME, READY, STATUS and RESTARTS', () => {
+    const out = filterFor('kubectl get pods -n web').apply(pods);
+    expect(out.split('\n')[0]).toBe('NAME  READY  STATUS  RESTARTS');
+  });
+
+  it.each([
+    [
+      'kubectl get pods -A',
+      [
+        'NAMESPACE   NAME             READY   STATUS    RESTARTS   AGE',
+        'staging     api-6f9d7c8b5    1/1     Running   0          3d',
+        'prod        api-6f9d7c8b5    1/1     Running   0          3d',
+        '',
+      ].join('\n'),
+    ],
+    [
+      'kubectl get pods -o wide',
+      [
+        'NAME           READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES',
+        'omc-api-1      1/1     Running   0          3d    10.42.0.12   node-a   <none>           <none>',
+        '',
+      ].join('\n'),
+    ],
+    [
+      'kubectl get svc',
+      [
+        'NAME            TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE',
+        'omc-api         ClusterIP   10.0.0.5     <none>        80/TCP    3d',
+        '',
+      ].join('\n'),
+    ],
+    [
+      'kubectl get deploy',
+      ['NAME        READY   UP-TO-DATE   AVAILABLE   AGE', 'omc-api     3/3     3            3           3d', ''].join('\n'),
+    ],
+    [
+      'kubectl get all -n web',
+      [
+        'NAME                         READY   STATUS    RESTARTS   AGE',
+        'pod/omc-api-1               1/1     Running   0          3d',
+        '',
+        'NAME              TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE',
+        'service/omc-api   ClusterIP   10.0.0.5     <none>        80/TCP    3d',
+        '',
+      ].join('\n'),
+    ],
+  ])('passes the output of %s through unchanged', (command, text) => {
+    expect(filterFor(command).apply(text)).toBe(text);
+  });
+});
+
+describe('git log keeps the diff, the stat and the names that were asked for', () => {
+  const header = [
+    'commit 1111111111111111111111111111111111111111',
+    'Author: Ada Example <ada@example.com>',
+    'Date:   Thu Dec 17 18:02:11 2026 +0100',
+    '',
+    '    fix: keep the value',
+    '',
+    '    Body line that goes.',
+    '',
+  ];
+
+  it('drops the message body of the default format', () => {
+    expect(filterFor('git log -1').apply(header.join('\n'))).toBe('1111111 Ada Example: fix: keep the value');
+  });
+
+  it('keeps the patch of git log -p', () => {
+    const text = [
+      ...header,
+      'diff --git a/src/a.ts b/src/a.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1 +1 @@',
+      '-old value',
+      '+new value',
+      '',
+    ].join('\n');
+    const out = filterFor('git log -p -1 -- src/a.ts').apply(text);
+
+    expect(out).toContain('1111111 Ada Example: fix: keep the value');
+    expect(out).toContain('+new value');
+    expect(out).not.toContain('Body line that goes.');
+  });
+
+  it('keeps the stat of git log --stat', () => {
+    const text = [...header, ' src/a.ts | 2 +-', ' 1 file changed, 1 insertion(+), 1 deletion(-)', ''].join('\n');
+    const out = filterFor('git log --stat -1').apply(text);
+
+    expect(out).toContain(' src/a.ts | 2 +-');
+    expect(out).toContain(' 1 file changed');
+  });
+
+  it('cuts the message of a second commit that follows a patch', () => {
+    const second = [
+      'commit 2222222222222222222222222222222222222222',
+      'Author: Bob Example <bob@example.com>',
+      'Date:   Fri Dec 18 09:00:00 2026 +0100',
+      '',
+      '    chore: second change',
+      '',
+      '    Second body line.',
+      '',
+    ];
+    const text = [
+      ...header,
+      'diff --git a/src/a.ts b/src/a.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1 +1 @@',
+      '-old value',
+      '+new value',
+      '',
+      ...second,
+    ].join('\n');
+    const out = filterFor('git log -p -2').apply(text);
+
+    expect(out).toContain('1111111 Ada Example: fix: keep the value');
+    expect(out).toContain('+new value');
+    expect(out).toContain('2222222 Bob Example: chore: second change');
+    expect(out).not.toContain('Author: Bob');
+    expect(out).not.toContain('Second body line.');
+  });
+
+  it('keeps the file names of git log --name-only', () => {
+    const text = [...header, 'src/a.ts', 'src/b.ts', ''].join('\n');
+    expect(filterFor('git log --name-only -1').apply(text)).toContain('src/a.ts\nsrc/b.ts');
+  });
+});
+
 describe('cargo test with 400 lines and 2 failures', () => {
   const cargoTest = () => {
     const passing = Array.from({ length: 98 }, (_, i) => `tests::pass_${i} ... ok`);
@@ -187,7 +376,53 @@ describe('cargo test with 400 lines and 2 failures', () => {
   });
 });
 
+describe('git show of two commits keeps each message', () => {
+  it('does not treat the second commit message as context of the first diff', () => {
+    const text = [
+      'commit 1111111111111111111111111111111111111111',
+      'Author: Ada Example <ada@example.com>',
+      'Date:   Thu Dec 17 18:02:11 2026 +0100',
+      '',
+      '    first message',
+      '',
+      'diff --git a/src/a.ts b/src/a.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,3 +1,3 @@',
+      ' keep one',
+      '-old value',
+      '+new value',
+      ' keep two',
+      'commit 2222222222222222222222222222222222222222',
+      'Author: Bob Example <bob@example.com>',
+      'Date:   Fri Dec 18 09:00:00 2026 +0100',
+      '',
+      '    second message',
+      '',
+      '    second body line',
+      '',
+    ].join('\n');
+    const out = filterFor('git show abc1234 def5678').apply(text);
+
+    expect(out).toContain('    second message');
+    expect(out).toContain('    second body line');
+    expect(out).not.toContain('context lines omitted');
+  });
+});
+
 describe('runCommandFilter: the runtime gate', () => {
+  it('returns null when a filter leaves nothing, so the model still sees the raw output', () => {
+    const passing = `${Array.from({ length: 60 }, (_, i) => `ok      example.com/pkg${i}    0.0${i % 10}s`).join('\n')}\n`;
+    expect(runCommandFilter('go test ./...', passing)).toBeNull();
+  });
+
+  it('does not filter a result over 4 MiB', () => {
+    const big = `${'ok  \tpkg\t0.1s\n'.repeat(350000)}FAIL\tpkg\n`;
+    expect(bytes(big)).toBeGreaterThan(4 * 1024 * 1024);
+    expect(runCommandFilter('go test ./...', big)).toBeNull();
+  });
+
   it('returns null when the command has no filter', () => {
     expect(runCommandFilter('cat notes.txt', 'x'.repeat(5000))).toBeNull();
   });

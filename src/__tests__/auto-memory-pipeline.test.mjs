@@ -26,6 +26,63 @@ describe('auto memory transcript and private tags', () => {
       else process.env.OMC_PRIVATE_TAGS = previous;
     }
   });
+
+  it('keeps the text after a private block whose closing tag lies beyond the clip limit', () => {
+    const entries = [
+      { kind: 'user', text: `<private>${'x'.repeat(2500)}</private> visible after the block` },
+      { kind: 'user', text: 'later line' },
+    ];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      process.env.OMC_PRIVATE_TAGS = '1';
+      const condensed = condense(entries);
+      expect(condensed).not.toContain('xxxxxxxxxx');
+      expect(condensed).toContain('visible after the block');
+      expect(condensed).toContain('later line');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
+
+  it('removes a block that crosses the cut of a transcript longer than the condensed limit', () => {
+    const filler = Array.from({ length: 80 }, () => ({ kind: 'text', text: 'filler '.repeat(120) }));
+    const entries = [
+      { kind: 'user', text: '<private>' },
+      ...filler,
+      { kind: 'user', text: 'SECRET-BODY</private> visible-tail' },
+    ];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      process.env.OMC_PRIVATE_TAGS = '1';
+      const condensed = condense(entries);
+      expect(condensed).not.toContain('SECRET-BODY');
+      expect(condensed).toContain('visible-tail');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
+
+  it('hides the rest of the transcript after an unclosed private tag, and strips private tool results', () => {
+    const entries = [
+      { kind: 'user', text: 'before <private>hidden' },
+      { kind: 'user', text: 'after-line' },
+      { kind: 'tool_result', text: '<private>token-value</private> out' },
+    ];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      process.env.OMC_PRIVATE_TAGS = '1';
+      const condensed = condense(entries);
+      expect(condensed).toContain('before');
+      expect(condensed).not.toContain('hidden');
+      expect(condensed).not.toContain('after-line');
+      expect(condensed).not.toContain('token-value');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
 });
 const HOUR = 60 * 60 * 1000;
 
@@ -260,6 +317,12 @@ describe('auto memory pipeline: skill drafts and CLI commands', () => {
 
     const again = run(box, ['skills', 'promote', 'release-checklist', '--project', box.project]);
     expect(again.status).not.toBe(0);
+  });
+
+  it('keeps the script off the multi-repo path gate whitelist: its skill promotion builds no raw .omc path', () => {
+    const gate = readFileSync(fileURLToPath(new URL('../../scripts/ci/check-multirepo-paths.mjs', import.meta.url)), 'utf8');
+    expect(gate).not.toContain("'scripts/auto-memory.mjs'");
+    expect(readFileSync(PIPELINE, 'utf8')).not.toContain("'.omc'");
   });
 
   it('view prints the summary; clear removes only the store of the project it is run for', () => {

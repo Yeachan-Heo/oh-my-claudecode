@@ -706,6 +706,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MOBILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PLUGIN_ROOT",
       "class": "public"
     },
@@ -834,11 +838,11 @@
       "class": "internal"
     },
     {
-      "name": "OMC_REPO_MAP",
+      "name": "OMC_REPORT_METRIC",
       "class": "public"
     },
     {
-      "name": "OMC_REPORT_METRIC",
+      "name": "OMC_REPO_MAP",
       "class": "public"
     },
     {

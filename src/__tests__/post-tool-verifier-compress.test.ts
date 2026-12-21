@@ -1,13 +1,13 @@
 /**
- * Compression of tool results in the PostToolUse hook (OMC_COMPRESS_OUTPUT=1|shadow): composeToolOutput cuts the text of a
- * default tool (Bash stdout, a string result of WebFetch, Grep or Glob) after masking, stores the masked original and
- * replaces the result. `shadow` only counts. The hook process writes one savings row per compressed call and drops rows
- * older than 30 days when it writes.
+ * Compression of tool results in the PostToolUse hook (OMC_COMPRESS_OUTPUT=1|shadow): composeToolOutput cuts the text of the
+ * default tool (Bash stdout) after masking, stores the masked original and replaces the result. `shadow` only counts, with
+ * the size the `on` mode writes. The hook process writes one savings row per compressed call, and prunes the log once a day:
+ * rows older than 30 days go, and so do the stored originals of sessions idle for 30 days.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -200,11 +200,84 @@ describe('composeToolOutput: the command filter of a Bash result', () => {
   });
 });
 
+const bigJson = () =>
+  JSON.stringify(
+    Array.from({ length: 1000 }, (_, i) => ({
+      id: i,
+      name: `job-${i}`,
+      status: i === 400 ? 'error' : 'ok',
+      ms: i === 700 ? 9000 : 40 + (i % 13),
+      [`extra${i % 7}`]: i,
+    })),
+  );
+
+describe('composeToolOutput: shadow counts the cut the on mode writes', () => {
+  it('counts a JSON cut with the size of the on mode row, and stores nothing', () => {
+    const response = bashResult(bigJson());
+    const shadow = compressed({ tool_name: 'Bash', session_id: 'sess-parity', tool_response: response }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-parity'))).toBe(false);
+    const on = compressed({ tool_name: 'Bash', session_id: 'sess-parity', tool_response: response }, { OMC_COMPRESS_OUTPUT: '1' });
+
+    expect(shadow.savings).toHaveLength(1);
+    expect(shadow.savings[0]).toMatchObject({ kind: 'json', shadow: true });
+    expect(on.savings[0]).toMatchObject({ kind: 'json', shadow: false });
+    expect(shadow.savings[0].after).toBe(on.savings[0].after);
+  });
+
+  it('counts a log cut with the marker the on mode adds', () => {
+    const response = bashResult(bigLog());
+    const shadow = compressed({ tool_name: 'Bash', session_id: 'sess-parity-log', tool_response: response }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-parity-log'))).toBe(false);
+    const on = compressed({ tool_name: 'Bash', session_id: 'sess-parity-log', tool_response: response }, { OMC_COMPRESS_OUTPUT: '1' });
+
+    expect(shadow.savings[0]).toMatchObject({ kind: 'log', shadow: true });
+    expect(shadow.savings[0].after).toBe(on.savings[0].after);
+  });
+});
+
+describe('composeToolOutput: masking and content rules with the cut', () => {
+  it('cuts the masked text, so a key in a kept tail line is not in the replacement', () => {
+    const text = bigLog().replace('3 failed, 997 passed in 41.2s', `ANTHROPIC_API_KEY=${KEY}`);
+    const out = compressed(
+      { tool_name: 'Bash', session_id: 'sess-mask-tail', tool_response: bashResult(text) },
+      { OMC_COMPRESS_OUTPUT: '1', OMC_REDACT_TOOL_OUTPUT: '1' },
+    );
+
+    expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+    expect(out.updatedToolOutput.stdout).not.toContain(KEY);
+  });
+
+  it('keeps the masking replacement when the original cannot be stored', () => {
+    const blocker = join(stateDir, 'blocked-state-root');
+    writeFileSync(blocker, 'x');
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1', OMC_REDACT_TOOL_OUTPUT: '1' }, () =>
+      composeToolOutput({ tool_name: 'Bash', session_id: 'sess-mask-store', tool_response: bashResult(bigLog()) }, '', { stateRoot: blocker }),
+    );
+
+    expect(out.updatedToolOutput.stdout).not.toContain(KEY);
+    expect(out.updatedToolOutput.stdout).not.toContain('[omc-compressed: ');
+  });
+
+  it('keeps the content rules text in the message with the switch on', () => {
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
+      composeToolOutput({ tool_name: 'Bash', session_id: 'sess-rules', tool_response: bashResult(bigLog()) }, 'message', {
+        stateRoot,
+        contentRules: { text: 'RULE TEXT', commit: () => {} },
+      }),
+    );
+
+    expect(out.message).toBe('message | RULE TEXT');
+    expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+  });
+});
+
 describe('composeToolOutput: the other default tools and OMC_COMPRESS_TOOLS', () => {
-  it('cuts a string result of WebFetch, Grep and Glob', () => {
+  it('cuts a string result of WebFetch, Grep and Glob only when OMC_COMPRESS_TOOLS names them', () => {
     for (const tool_name of ['WebFetch', 'Grep', 'Glob']) {
-      const out = compressed({ tool_name, session_id: 'sess-tools', tool_response: bigLog() }, { OMC_COMPRESS_OUTPUT: '1' });
-      expect(out.updatedToolOutput, tool_name).toEqual(expect.stringContaining('[omc-compressed: '));
+      const data = { tool_name, session_id: 'sess-tools', tool_response: bigLog() };
+      expect(compressed(data, { OMC_COMPRESS_OUTPUT: '1' }).updatedToolOutput, tool_name).toBeUndefined();
+      const named = compressed(data, { OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: tool_name });
+      expect(named.updatedToolOutput, tool_name).toEqual(expect.stringContaining('[omc-compressed: '));
     }
   });
 
@@ -243,13 +316,25 @@ describe('the hook process', () => {
     const on = runHook({ tool_name: 'Bash', session_id: 'hook-on', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: '1' });
     expect(bytes(on.hookSpecificOutput.updatedToolOutput.stdout)).toBeLessThanOrEqual(9 * 1024);
 
+    const rows = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.filter((row) => row.session === 'hook-on' && row.shadow === false)).toHaveLength(1);
+
     const before = existsSync(savingsPath()) ? readFileSync(savingsPath(), 'utf8') : '';
     const off = runHook({ tool_name: 'Bash', session_id: 'hook-off', tool_response: bashResult(bigLog()) });
     expect(off.hookSpecificOutput?.updatedToolOutput).toBeUndefined();
     expect(existsSync(savingsPath()) ? readFileSync(savingsPath(), 'utf8') : '').toBe(before);
   });
 
-  it('drops rows older than 30 days when it writes the log', () => {
+  it.each(['true', '0', 'on', 'SHADOW'])('leaves the result unchanged and writes no row for OMC_COMPRESS_OUTPUT=%s', (value) => {
+    const session = `hook-value-${value}`;
+    const out = runHook({ tool_name: 'Bash', session_id: session, tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: value });
+
+    expect(out.hookSpecificOutput?.updatedToolOutput).toBeUndefined();
+    const rows = existsSync(savingsPath()) ? readFileSync(savingsPath(), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+    expect(rows.filter((row) => row.session === session)).toHaveLength(0);
+  });
+
+  it('drops rows older than 30 days when the log is pruned', () => {
     mkdirSync(join(stateRoot, 'state', 'compress'), { recursive: true });
     const old = new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString();
     const recent = new Date(Date.now() - 2 * 24 * 3600 * 1000).toISOString();
@@ -259,11 +344,37 @@ describe('the hook process', () => {
       '',
     ].join('\n'));
 
+    rmSync(`${savingsPath()}.pruned`, { force: true });
     runHook({ tool_name: 'Bash', session_id: 'hook-retention', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
 
     const sessions = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line).session);
     expect(sessions).not.toContain('old');
     expect(sessions).toContain('recent');
     expect(sessions).toContain('hook-retention');
+  });
+
+  it('prunes the log at most once a day', () => {
+    const old = new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString();
+    appendFileSync(savingsPath(), JSON.stringify({ ts: old, session: 'old-again', agent: null, tool: 'Bash', kind: 'log', rule: null, before: 60000, after: 3000, shadow: true }) + '\n');
+
+    runHook({ tool_name: 'Bash', session_id: 'hook-same-day', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+
+    const sessions = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line).session);
+    expect(sessions).toContain('old-again');
+    expect(sessions).toContain('hook-same-day');
+  });
+
+  it('removes the stored originals of sessions idle for 30 days, with the old rows', () => {
+    const idle = join(stateRoot, 'state', 'compress', 'sess-idle');
+    mkdirSync(idle, { recursive: true });
+    writeFileSync(join(idle, 'abc123def456.txt'), 'old original');
+    const old = new Date(Date.now() - 40 * 24 * 3600 * 1000);
+    utimesSync(idle, old, old);
+    rmSync(`${savingsPath()}.pruned`, { force: true });
+
+    runHook({ tool_name: 'Bash', session_id: 'hook-idle', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+
+    expect(existsSync(idle)).toBe(false);
+    expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-store'))).toBe(true);
   });
 });

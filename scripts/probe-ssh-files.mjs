@@ -5,6 +5,10 @@
 // The probe writes one file under a new directory in the host root, edits it, searches it and reads it back. It does
 // not delete anything: the directory is printed at the end, and it can be removed by hand.
 
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
+
 const name = process.argv[2];
 if (!name) {
   console.error('usage: node scripts/probe-ssh-files.mjs <registry-host-name>');

@@ -19,12 +19,21 @@ import {
   getMeta,
   getRow,
   neighbors,
-  openStore,
+  openStore as openStoreFile,
   pruneFtsStores,
   search,
   setMeta,
   upsert,
 } from '../../scripts/lib/fts-store.mjs';
+
+// Every store opened by a test is closed before its state root is removed (Windows keeps open files locked).
+type OpenOptions = Parameters<typeof openStoreFile>[1];
+const openedStores: Array<NonNullable<ReturnType<typeof openStoreFile>>> = [];
+const openStore = (name: string, options: OpenOptions) => {
+  const store = openStoreFile(name, options);
+  if (store) openedStores.push(store);
+  return store;
+};
 
 const MODULE_URL = pathToFileURL(fileURLToPath(new URL('../../scripts/lib/fts-store.mjs', import.meta.url))).href;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -39,7 +48,8 @@ const indexFile = (stateRoot: string, name: string) => join(stateRoot, 'state', 
 
 afterEach(() => {
   vi.useRealTimers();
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const store of openedStores.splice(0)) closeStore(store);
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 });
 
 const LOG_TEXT = [
@@ -67,13 +77,13 @@ describe('fts-store: engine', () => {
     expect(options, 'better-sqlite3 is built without ENABLE_FTS5; run `npm rebuild better-sqlite3`').toContain('ENABLE_FTS5');
   });
 
-  it('creates the index under <state root>/state/fts with user_version 1', () => {
+  it('creates the index under <state root>/state/fts with user_version 2', () => {
     const stateRoot = makeStateRoot();
     const store = openStore('output', { stateRoot, retentionDays: 7 });
     expect(store).not.toBeNull();
     expect(existsSync(indexFile(stateRoot, 'output'))).toBe(true);
     const db = new Database(indexFile(stateRoot, 'output'), { readonly: true });
-    expect(db.pragma('user_version', { simple: true })).toBe(1);
+    expect(db.pragma('user_version', { simple: true })).toBe(2);
     db.close();
   });
 
@@ -169,6 +179,16 @@ describe('fts-store: output index', () => {
     expect(() => add(store!, { sourceKey: 'bad', kind: 'other:x', text: 'x' })).toThrow(TypeError);
   });
 
+  it('a single line longer than a chunk is split, and a term in its tail is still found', () => {
+    const stateRoot = makeStateRoot();
+    const store = openStore('output', { stateRoot, retentionDays: null })!;
+    const added = add(store, { sourceKey: 'minified', kind: 'doc:bundle', text: `${'longword '.repeat(10000)}needle-777` });
+    const hits = search(store, 'needle');
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.sha).toBe(added?.sha);
+    expect(hits[0]?.text.length).toBeLessThan(4096);
+  });
+
   it('a long text is split into chunks and a term in its last part is still found', () => {
     const stateRoot = makeStateRoot();
     const store = openStore('output', { stateRoot, retentionDays: null })!;
@@ -223,6 +243,16 @@ describe('fts-store: damaged index and concurrent writers', () => {
 });
 
 describe('fts-store: retention', () => {
+  it('a reopen without retentionDays keeps the stored retention', () => {
+    const stateRoot = makeStateRoot();
+    openStore('output', { stateRoot, retentionDays: 7 });
+    expect(openStore('output', { stateRoot })).not.toBeNull();
+
+    const db = new Database(indexFile(stateRoot, 'output'), { readonly: true });
+    expect(db.prepare("SELECT value FROM meta WHERE key = 'retention_days'").get()).toEqual({ value: '7' });
+    db.close();
+  });
+
   it('pruning drops the expired sources of a 7-day index and keeps those of an index without retention', () => {
     const stateRoot = makeStateRoot();
     const output = openStore('output', { stateRoot, retentionDays: 7 })!;
@@ -237,6 +267,58 @@ describe('fts-store: retention', () => {
     expect(removed).toBe(1);
     expect(search(output, 'retained')).toEqual([]);
     expect(search(mem, 'retained')).toHaveLength(1);
+  });
+});
+
+// The schema of a file made before the row columns (schema 1): the sources table has no ref, row_key or pos.
+const SCHEMA_1 = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sources (
+  id INTEGER PRIMARY KEY,
+  source_key TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL,
+  session TEXT,
+  agent TEXT,
+  tool TEXT,
+  sha TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  created INTEGER NOT NULL,
+  body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sources_sha ON sources (sha, created);
+CREATE INDEX IF NOT EXISTS sources_created ON sources (created);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_porter USING fts5(text, source_id UNINDEXED, ord UNINDEXED, tokenize = 'porter unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_trigram USING fts5(text, source_id UNINDEXED, ord UNINDEXED, tokenize = 'trigram');
+`;
+
+describe('fts-store: schema 1 file', () => {
+  it('adds the row columns to a file made before them, and keeps its sources searchable and upsertable', () => {
+    const stateRoot = makeStateRoot();
+    mkdirSync(join(stateRoot, 'state', 'fts'), { recursive: true });
+    const old = new Database(indexFile(stateRoot, 'mem'));
+    old.exec(SCHEMA_1);
+    old.prepare(
+      "INSERT INTO sources (source_key, kind, session, agent, tool, sha, bytes, created, body) VALUES ('run:legacy', 'run:bash', NULL, NULL, 'sandbox_run', 'aaaaaaaaaaaa', 6, 1000, 'legacy')",
+    ).run();
+    old.prepare("INSERT INTO chunks_porter (text, source_id, ord) VALUES ('legacy', 1, 0)").run();
+    old.prepare("INSERT INTO chunks_trigram (text, source_id, ord) VALUES ('legacy', 1, 0)").run();
+    old.pragma('user_version = 1');
+    old.close();
+
+    const store = openStore('mem', { stateRoot, retentionDays: null })!;
+    expect(search(store, 'legacy').map((hit) => hit.sha)).toEqual(['aaaaaaaaaaaa']);
+    expect(upsert(store, 'transcript', 'ref-a', [{ key: 'row1', pos: 1, text: 'fresh row', created: 1_000 }])).toEqual({ added: 1, removed: 0 });
+    expect(getRow(store, 'row1')).toMatchObject({ key: 'row1', ref: 'ref-a', pos: 1, text: 'fresh row' });
+    closeStore(store);
+
+    // The upgrade is kept: a second open finds schema 2 and does not add the columns again.
+    const reopened = openStore('mem', { stateRoot, retentionDays: null })!;
+    expect(search(reopened, 'legacy').map((hit) => hit.sha)).toEqual(['aaaaaaaaaaaa']);
+    expect(getRow(reopened, 'row1')).toMatchObject({ key: 'row1', ref: 'ref-a', pos: 1 });
+    closeStore(reopened);
+    const check = new Database(indexFile(stateRoot, 'mem'));
+    expect(check.pragma('user_version', { simple: true })).toBe(2);
+    check.close();
   });
 });
 

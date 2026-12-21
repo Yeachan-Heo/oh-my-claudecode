@@ -10,6 +10,7 @@ function fakeRtk(log: string): string {
 printf '%s\\n' "$3" >> "${log}"
 case "$3" in
   "git status"|"ls -la"|cmd-*) echo "rtk $3"; exit 3 ;;
+  slow-*) sleep 5; exit 0 ;;
   *) exit 1 ;;
 esac
 `;
@@ -44,7 +45,15 @@ function rtkLog(): string[] {
   return existsSync(log) ? readFileSync(log, 'utf-8').split('\n').filter(Boolean) : [];
 }
 
-describe('rewritableVerdicts', () => {
+// The fake rtk is a #!/bin/sh script: it cannot run on Windows, where these tests would find no usable rtk.
+describe.skipIf(process.platform === 'win32')('rewritableVerdicts', () => {
+  it('keeps a command whose rtk answer failed as null, not as not rewritable', () => {
+    // The heavier command is asked first; the slow one outlives the rtk timeout, so its answer is missing.
+    const verdicts = rewritableVerdicts([call('git status', 10), call('slow-one', 5)]);
+    expect(verdicts?.get('git status')).toBe(true);
+    expect(verdicts?.get('slow-one')).toBeNull();
+  }, 60000);
+
   it('marks a command rtk rewrites as rewritable and one it does not as not', () => {
     const verdicts = rewritableVerdicts([call('git status', 4000), call('echo hi', 5)]);
     expect(verdicts?.get('git status')).toBe(true);

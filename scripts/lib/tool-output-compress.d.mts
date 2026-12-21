@@ -19,8 +19,10 @@ export function compressToolOutput(input: {
   text: string;
   toolInput?: unknown;
   limits?: CompressLimits;
-  store?: { stateRoot: string; session: string } | null;
+  store?: { stateRoot: string; session: string; dryRun?: boolean } | null;
 }): CompressedToolOutput | null;
+
+export function originalPath(stateRoot: string, session: string, text: string): string;
 
 export function storeOriginal(stateRoot: string, session: string, text: string): { path: string; sha12: string };
 

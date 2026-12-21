@@ -6,13 +6,12 @@
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { modelText } from './observer.mjs';
 import { closeEvents, observationRows, observationStoreUnavailableReason, openEvents } from './observation-store.mjs';
+import { providerLib } from './provider-lib.mjs';
 
-const require = createRequire(import.meta.url);
-const { childBinary, childEnv, startChild } = require('../provider/lib/claude-child.cjs');
+const { CHILD_TIMEOUT_MS, childBinary, childEnv, startChild } = providerLib('claude-child.cjs');
 
 export const CORPUS_MODEL = 'sonnet';
 export const CORPUS_DEFAULT_LIMIT = 50;
@@ -127,21 +126,27 @@ function succeeded(result) {
   return Boolean(result) && !result.error && !result.timedOut && result.code === 0;
 }
 
-/** The default model call: a claude child in `cwd`, with the prompt on stdin. Resolves with { code, stdout, stderr, error, timedOut }. */
-export function defaultCorpusRun({ args, cwd, prompt }) {
+/**
+ * The default model call: a claude child in `cwd`, with the prompt on stdin. The child is killed after `timeoutMs` (the same limit as
+ * runClaudeChild). Resolves with { code, stdout, stderr, error, timedOut }.
+ */
+export function defaultCorpusRun({ args, cwd, prompt, timeoutMs = CHILD_TIMEOUT_MS, binary = childBinary(process.env) }) {
   return new Promise((resolve) => {
     const env = childEnv(process.env);
     let stdout = '';
     let stderr = '';
+    let timedOut = false;
     let settled = false;
+    let timer = null;
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      resolve({ stdout, stderr, timedOut: false, code: null, error: null, ...result });
+      clearTimeout(timer);
+      resolve({ stdout, stderr, timedOut, code: null, error: null, ...result });
     };
     let child;
     try {
-      child = startChild({ binary: childBinary(process.env), args, env, cwd, prompt });
+      child = startChild({ binary, args, env, cwd, prompt });
     } catch (error) {
       finish({ error: error.code || error.message });
       return;
@@ -150,6 +155,10 @@ export function defaultCorpusRun({ args, cwd, prompt }) {
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
+    timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill('SIGKILL'); } catch { /* already ended */ }
+    }, timeoutMs);
     child.on('error', (error) => finish({ error: error.code || error.message }));
     child.on('close', (code) => finish({ code }));
   });

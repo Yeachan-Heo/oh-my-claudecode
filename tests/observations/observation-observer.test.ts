@@ -1,20 +1,25 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireLease } from '../../scripts/lib/auto-memory-store.mjs';
+import { closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
 import { parseObserverOutput, runObserver } from '../../scripts/lib/observer.mjs';
 import {
   appendEvent,
   callsUsed,
   closeEvents,
+  eventsDbPath,
+  memRowId,
   observationRows,
   openEvents,
   pendingEvents,
   summaryRows,
 } from '../../scripts/lib/observation-store.mjs';
+import { getMem, searchMem } from '../../src/features/mem-search/index.js';
 
 const ON = { OMC_OBSERVATIONS: '1' };
+const DAY = 24 * 60 * 60 * 1000;
 
 const observationXml = (count: number) => Array.from({ length: count }, (_, i) =>
   `<observation><type>decision</type><title>Choice ${i}</title><narrative>why ${i}</narrative><files>src/a.ts</files><concepts>auth</concepts></observation>`).join('\n');
@@ -121,7 +126,7 @@ describe('observer run', () => {
     expect(runModel.mock.calls[0][0].prompt.split('\n')[0]).toBe('[OMC OBSERVER]');
   });
 
-  it('batches 20 events per call and stops at the call limit, leaving 5 events pending', async () => {
+  it('batches 20 events per call and stops at the call limit, dropping the 5 events past it', async () => {
     seed('s1', 25);
     const runModel = vi.fn(async () => answer(observationXml(1)));
 
@@ -130,7 +135,7 @@ describe('observer run', () => {
     expect(runModel).toHaveBeenCalledTimes(1);
     const db = openEvents(omcRoot, { create: false })!;
     try {
-      expect(pendingEvents(db, 's1', 50)).toHaveLength(5);
+      expect(pendingEvents(db, 's1', 50)).toHaveLength(0);
       expect(callsUsed(db, 's1')).toBe(1);
     } finally {
       closeEvents(db);
@@ -152,7 +157,7 @@ describe('observer run', () => {
     }
   });
 
-  it('skips the excluded session and off-record sessions', async () => {
+  it('skips the excluded session and drops the events of an off-record session', async () => {
     seed('current', 2);
     seed('off', 2);
     seed('other', 2);
@@ -165,8 +170,107 @@ describe('observer run', () => {
     const db = openEvents(omcRoot, { create: false })!;
     try {
       expect(pendingEvents(db, 'current', 50)).toHaveLength(2);
-      expect(pendingEvents(db, 'off', 50)).toHaveLength(2);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM events WHERE session = ?').get('off')).toEqual({ n: 0 });
       expect(pendingEvents(db, 'other', 50)).toHaveLength(0);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  it('renews the lease before each model call and stops when another owner took it', async () => {
+    seed('s1', 25);
+    const leaseFile = join(omcRoot, 'state', 'observations', 'lease.json');
+    const runModel = vi.fn(async () => {
+      writeFileSync(leaseFile, JSON.stringify({ owner: 'other-process', expiresAt: Date.now() + 600_000 }));
+      return answer(observationXml(1));
+    });
+
+    await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff });
+
+    expect(runModel).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(leaseFile, 'utf8')).owner).toBe('other-process');
+    const db = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(pendingEvents(db, 's1', 50)).toHaveLength(5);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  it('stamps the observations with the time of the last event of the batch', async () => {
+    seed('s1', 3);
+    const runModel = vi.fn(async () => answer(observationXml(1)));
+
+    await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff, now: Date.UTC(2030, 0, 1) });
+
+    const db = openEvents(omcRoot, { create: false })!;
+    try {
+      const rows = observationRows(db, 50);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].ts).toBe(1002);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  it('removes processed events older than seven days and keeps the recent ones', async () => {
+    const now = Date.now();
+    const db = openEvents(omcRoot)!;
+    try {
+      appendEvent(db, { session: 's1', ts: now - 8 * DAY, tool: 'Bash', paths: null, command: 'old', exit_code: null, result_tail: '' });
+      appendEvent(db, { session: 's1', ts: now - DAY, tool: 'Bash', paths: null, command: 'recent', exit_code: null, result_tail: '' });
+      db.prepare('UPDATE events SET processed = 1').run();
+    } finally {
+      closeEvents(db);
+    }
+    const runModel = vi.fn(async () => answer(observationXml(1)));
+
+    await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff, now });
+
+    const after = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(after.prepare('SELECT command FROM events').all()).toEqual([{ command: 'recent' }]);
+    } finally {
+      closeEvents(after);
+    }
+  });
+
+  it('stores the observations under the ids that mem_get reads', async () => {
+    seed('s1', 3);
+    const runModel = vi.fn(async () => answer(observationXml(3)));
+
+    await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff });
+
+    const db = openEvents(omcRoot, { create: false })!;
+    let rows: ReturnType<typeof observationRows>;
+    try {
+      rows = observationRows(db, 50);
+    } finally {
+      closeEvents(db);
+    }
+    const reference = eventsDbPath(omcRoot);
+    const store = openStore('mem', { stateRoot: omcRoot, retentionDays: null })!;
+    try {
+      const hits = searchMem(store, { query: 'Choice', kind: 'observation', limit: 10 });
+      expect(hits.map((hit) => hit.id).sort()).toEqual(rows.map((row) => memRowId('observation', reference, row.id)).sort());
+      expect(getMem(store, memRowId('observation', reference, rows[0].id))?.text).toContain('Choice');
+    } finally {
+      closeStore(store);
+    }
+  });
+
+  it('marks the batch processed and stores nothing for an answer without observation blocks', async () => {
+    seed('s1', 2);
+    const runModel = vi.fn(async () => answer('Sorry, I cannot do that.'));
+
+    await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff });
+
+    expect(runModel).toHaveBeenCalledTimes(1);
+    const db = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(observationRows(db, 50)).toHaveLength(0);
+      expect(pendingEvents(db, 's1', 50)).toHaveLength(0);
+      expect(callsUsed(db, 's1')).toBe(1);
     } finally {
       closeEvents(db);
     }

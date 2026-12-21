@@ -5,7 +5,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,6 +55,10 @@ interface HookRun {
   detail: string;
 }
 
+/**
+ * One pre-tool-enforcer hook run. A crash or a stdout that is not one JSON object throws, so no test passes on a hook that did not run
+ * (a crashed hook would otherwise read as an allow).
+ */
 function runHook(payload: Record<string, unknown>, env: Record<string, string>): HookRun {
   const run = spawnSync(process.execPath, [RUN_CJS, join('scripts', 'pre-tool-enforcer.mjs')], {
     cwd: REPO,
@@ -64,11 +68,15 @@ function runHook(payload: Record<string, unknown>, env: Record<string, string>):
     timeout: CHILD_TIMEOUT_MS,
   });
   const detail = run.error?.message ?? run.stderr;
-  let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } = {};
+  if (run.error) throw new Error(`pre-tool-enforcer did not run: ${detail}`);
+  let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } | null = null;
   try {
     output = JSON.parse(run.stdout.trim());
   } catch {
-    return { denied: false, reason: '', detail: `stdout is not one JSON object: ${run.stdout} ${detail}` };
+    output = null;
+  }
+  if (output === null || typeof output !== 'object') {
+    throw new Error(`pre-tool-enforcer printed no decision: stdout ${JSON.stringify(run.stdout)}; stderr ${run.stderr}`);
   }
   const specific = output.hookSpecificOutput;
   return { denied: specific?.permissionDecision === 'deny', reason: specific?.permissionDecisionReason ?? '', detail };
@@ -77,6 +85,9 @@ function runHook(payload: Record<string, unknown>, env: Record<string, string>):
 const MODEL_ON = { OMC_TDD_GUARD_MODEL: '1' };
 const SKILL_TDD = { tool_name: 'Skill', tool_input: { skill: 'tdd' } };
 const EDIT_SOURCE = { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } };
+const BASH_SOURCE = (command: string) => ({ tool_name: 'Bash', tool_input: { command } });
+/** The number of model calls the stub recorded. */
+const modelCalls = (): number => (existsSync(mark) ? readFileSync(mark, 'utf8').split('\n').filter((line) => line !== '').length : 0);
 
 // The 20 s limit of the hook (MODEL_TIMEOUT_MS) is not run through the hook: a stub that hangs would take that long. The launcher
 // test below covers the kill of a hanging child with a short limit; the hook passes the same limit to the launcher.
@@ -110,6 +121,32 @@ describe('TDD model check through the production hook entry (command variant, OM
     expect(existsSync(mark), 'the model was asked').toBe(true);
     expect(run.detail, 'the skipped check is visible on stderr').toContain('model check skipped');
     expect(run.detail, 'the exit code is named').toContain('exited with code 1');
+  });
+
+  it('a Bash command that writes a source file is refused by the model while the tdd skill is armed', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    const run = runHook(BASH_SOURCE('echo x > src/a.ts'), MODEL_ON);
+    expect(run.denied, `refused by the model: ${run.detail}`).toBe(true);
+    expect(run.reason).toContain('the test covers two behaviours');
+  });
+
+  it('a Bash command with several guarded targets asks the model once, not once per target', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    const run = runHook(BASH_SOURCE('sed -i s/a/b/ src/a.ts src/b.ts src/c.ts'), { ...MODEL_ON, STUB_ANSWER: 'ALLOW' });
+    expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
+    expect(modelCalls(), 'one model call for the command').toBe(1);
+  });
+
+  it('a Bash command with the model check off does not ask the model', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    expect(runHook(BASH_SOURCE('echo x > src/a.ts'), {}).denied, 'model check off').toBe(false);
+    expect(modelCalls()).toBe(0);
+  });
+
+  it('a Bash command without the tdd skill armed does not ask the model, and the write passes', () => {
+    const run = runHook(BASH_SOURCE('echo x > src/a.ts'), MODEL_ON);
+    expect(run.denied, `no skill, no refusal: ${run.detail}`).toBe(false);
+    expect(modelCalls(), 'the model is not asked').toBe(0);
   });
 
   it('without the tdd skill the model is not asked', () => {

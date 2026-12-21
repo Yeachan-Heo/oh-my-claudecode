@@ -9,6 +9,9 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runObserver } from './lib/observer.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 export async function main(argv, env) {
   const directory = resolve(argv[0] || process.cwd());

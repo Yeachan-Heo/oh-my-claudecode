@@ -487,10 +487,6 @@ function sizeMismatch(name: string): Error {
   return new Error(`Archive entry does not match its size in the archive directory: ${name.slice(0, 120)}`);
 }
 
-function crcMismatch(name: string): Error {
-  return new Error(`Archive entry does not match its CRC in the archive directory: ${name.slice(0, 120)}`);
-}
-
 // ---------------------------------------------------------------------------
 // tar and tar.gz
 // ---------------------------------------------------------------------------
@@ -697,4 +693,8 @@ async function parseTar(source: TarSource): Promise<TarRecord[]> {
     byPath.set(path, { path, isDirectory, size: isDirectory ? 0 : size, dataStart });
   }
   return [...byPath.values()];
+}
+
+function crcMismatch(name: string): Error {
+  return new Error(`Archive entry does not match its CRC in the archive directory: ${name.slice(0, 120)}`);
 }
