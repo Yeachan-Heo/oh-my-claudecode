@@ -18,6 +18,7 @@ import {
 import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
+import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
@@ -91,8 +92,12 @@ setStandaloneCallToolRequestHandler(CallToolRequestSchema, async (request) => {
 // Without this, LSP child processes (e.g. jdtls) survive the MCP server exit
 // and become orphaned, consuming memory indefinitely.
 async function gracefulShutdown(signal: string): Promise<void> {
+  terminateActiveGhProcesses();
   // Hard deadline: exit even if cleanup hangs (e.g. unresponsive LSP server)
-  const forceExitTimer = setTimeout(() => process.exit(1), 5_000);
+  const forceExitTimer = setTimeout(() => {
+    terminateActiveGhProcesses();
+    process.exit(1);
+  }, 5_000);
   forceExitTimer.unref();
 
   console.error(`OMC MCP Server: received ${signal}, disconnecting LSP servers...`);
@@ -112,6 +117,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   } catch {
     // Best-effort — MCP transport cleanup
   }
+  terminateActiveGhProcesses();
   process.exit(0);
 }
 

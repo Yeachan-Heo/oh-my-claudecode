@@ -1,34 +1,29 @@
-# oh-my-claudecode v5.23.0: block plan-mode turns, account session launcher, the user edits
+# oh-my-claudecode v5.27.0: account notices, gateway, add the SQL, attest worker CLI
 
 ## Release Notes
 
-Release with **6 new features**, **2 bug fixes** across **8 merged PRs**.
+Release with **6 new features** across **6 merged PRs**.
 
 ### Highlights
 
-- **feat(hooks): block plan-mode turns that end without a question or a plan** (#5624)
-- **feat(provider): account session launcher through the local gateway** (#5638)
-- **feat(task-list): the user edits the main task list with omc tasks, and the agent is told of the edit once** (#5656)
-- **feat(skills): add explicit-only goal-draft skill and omc goal check** (#5682)
-- **feat: add opt-in background-job gate, agent_yield results and ACP client** (#5691)
+- **feat(provider): account notices, gateway restart and account status line in account sessions** (#5641)
+- **feat(tools): add the SQL validator for the read-only SQLite reader** (#5794)
+- **feat(team): attest worker CLI binaries at preflight and before launch spawns behind OMC_WORKER_BINARY_ATTEST** (#5757)
+- **feat(tools): add the opt-in research_ledger tool** (#5775)
+- **feat(cli): add omc term for named Claude Code shell sessions** (#5767)
 
 ### New Features
 
-- **feat(hooks): block plan-mode turns that end without a question or a plan** (#5624)
-- **feat(provider): account session launcher through the local gateway** (#5638)
-- **feat(task-list): the user edits the main task list with omc tasks, and the agent is told of the edit once** (#5656)
-- **feat(skills): add explicit-only goal-draft skill and omc goal check** (#5682)
-- **feat: add opt-in background-job gate, agent_yield results and ACP client** (#5691)
-- **feat: add scripted cron jobs, plan inventory and human-ask graph nodes behind switches** (#5692)
-
-### Bug Fixes
-
-- **fix(jev): close shared-state and budget gaps in the compaction module** (#5710)
-- **fix(jev): clamp local server probabilities to 0-1** (#5723)
+- **feat(provider): account notices, gateway restart and account status line in account sessions** (#5641)
+- **feat(tools): add the SQL validator for the read-only SQLite reader** (#5794)
+- **feat(team): attest worker CLI binaries at preflight and before launch spawns behind OMC_WORKER_BINARY_ATTEST** (#5757)
+- **feat(tools): add the opt-in research_ledger tool** (#5775)
+- **feat(cli): add omc term for named Claude Code shell sessions** (#5767)
+- **feat(provider): enable and disable accounts in an account session** (#5639)
 
 ### Stats
 
-- **8 PRs merged** | **6 new features** | **2 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **6 PRs merged** | **6 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
 
 ### Install / Update
 
@@ -37,7 +32,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.23.0
+npm install -g oh-my-claude-sisyphus@5.27.0
 ```
 
 **Claude Code plugin:**
@@ -46,10 +41,10 @@ npm install -g oh-my-claude-sisyphus@5.23.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.22.0...v5.23.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.26.0...v5.27.0
 
 ## Contributors
 
 Thank you to all contributors who made this release possible!
 
-@maciejdrazkowski @Yeachan-Heo
+@maciejdrazkowski

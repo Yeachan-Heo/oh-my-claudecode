@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, win32 as win32Path } from 'node:path';
 import { ADVISOR, ROLE_TEMPLATE, fakeAdvisorClaude, readRows, runAdvisor } from './_advisor-helpers.mjs';
 import { makeTmp, waitProcessGone, writeProfile } from './_helpers.mjs';
 
@@ -365,6 +365,100 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     check(w1.refusal && w1.refusal.includes('credential pattern'), js(w1));
   });
 
+  it('(verify-path) a Windows path: containment and the forbidden components use both separators, so a worktree file is not refused', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const check1 = (raw) => verifyPath(raw, 'C:\\proj', { realpathFn: (p) => p, env: {}, platform: 'win32' });
+    const inside = check1('C:\\proj\\src\\a.txt');
+    check(inside.real === 'C:\\proj\\src\\a.txt', js(inside));
+    check(check1('D:\\other\\a.txt').refusal?.startsWith('outside the worktree'), js(check1('D:\\other\\a.txt')));
+    check(check1('C:\\proj\\..\\other\\a.txt').refusal?.startsWith('outside the worktree'), js(check1('C:\\proj\\..\\other\\a.txt')));
+    check(check1('C:\\proj\\.git\\config').refusal?.includes('component'), js(check1('C:\\proj\\.git\\config')));
+    check(check1('C:\\proj\\sub\\.omc\\state.json').refusal?.includes('component'), js(check1('C:\\proj\\sub\\.omc\\state.json')));
+    check(check1('C:\\proj\\.env').refusal?.includes('key file'), js(check1('C:\\proj\\.env')));
+  });
+
+  it('(verify-path fs) the default path API and the real realpath: a sibling that starts with the base, a symlink out, a `..foo` directory, the base itself and a parent of it', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const root = join(TMP, 'verify-path-fs');
+    const base = join(root, 'proj');
+    mkdirSync(join(base, '..foo'), { recursive: true });
+    mkdirSync(join(root, 'proj-evil'));
+    mkdirSync(join(base, '.git'));
+    writeFileSync(join(base, 'a.txt'), 'a');
+    writeFileSync(join(base, '..foo', 'b.txt'), 'b');
+    writeFileSync(join(base, '.git', 'config'), 'c');
+    writeFileSync(join(base, '.env'), 'E=1');
+    writeFileSync(join(root, 'proj-evil', 'x.txt'), 'x');
+    writeFileSync(join(root, 'outside.txt'), 'o');
+    symlinkSync(join(root, 'outside.txt'), join(base, 'link.txt'));
+    const baseReal = realpathSync(base);
+    const check2 = (raw) => verifyPath(raw, base, { env: {} });
+    check(check2('a.txt').real === join(baseReal, 'a.txt'), js(check2('a.txt')));
+    check(check2('..foo/b.txt').real === join(baseReal, '..foo', 'b.txt'), js(check2('..foo/b.txt')));
+    check(check2(join(root, 'proj-evil', 'x.txt')).refusal?.startsWith('outside the worktree'), js(check2(join(root, 'proj-evil', 'x.txt'))));
+    check(check2('../proj-evil/x.txt').refusal?.startsWith('outside the worktree'), js(check2('../proj-evil/x.txt')));
+    check(check2('link.txt').refusal?.startsWith('outside the worktree'), js(check2('link.txt')));
+    check(check2('..').refusal?.startsWith('outside the worktree'), js(check2('..')));
+    check(js(check2(base)) === js({ real: baseReal }), js(check2(base)));
+    check(check2('.git/config').refusal?.includes('component'), js(check2('.git/config')));
+    check(check2('.env').refusal?.includes('key file'), js(check2('.env')));
+  });
+
+  it('(verify-path case) the forbidden components, the key files and the credential pattern ignore case, on every platform', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const refusal = (raw, base, platform) => verifyPath(raw, base, { realpathFn: (p) => p, env: {}, platform }).refusal ?? '';
+    // Windows and macOS open `.GIT` as `.git`: the spelling the caller typed is refused in any case.
+    const win = 'win32';
+    check(refusal('C:\\proj\\.GIT\\config', 'C:\\proj', win).includes('component'), 'uppercase .GIT under a win32 base');
+    check(refusal('C:\\proj\\.Omc\\x', 'C:\\proj', win).includes('component'), 'mixed-case .Omc under a win32 base');
+    check(refusal('C:\\proj\\.Claude\\settings.json', 'C:\\proj', win).includes('component'), 'mixed-case .Claude under a win32 base');
+    check(refusal('C:\\proj\\.ENV', 'C:\\proj', win).includes('key file'), 'upper-case .ENV under a win32 base');
+    check(refusal('C:\\proj\\A.PEM', 'C:\\proj', win).includes('key file'), 'upper-case A.PEM under a win32 base');
+    // Windows drops trailing dots and spaces from a name: `.git.` is `.git`, and `.env ` is `.env`.
+    check(refusal('C:\\proj\\.git.\\config', 'C:\\proj', win).includes('component'), 'trailing dot on .git under a win32 base');
+    check(refusal('C:\\proj\\.env ', 'C:\\proj', win).includes('key file'), 'trailing space on .env under a win32 base');
+    check(refusal('C:\\proj\\x.pem ', 'C:\\proj', win).includes('key file'), 'trailing space on x.pem under a win32 base');
+    // The same names on a POSIX base: the checks do not depend on the host file system.
+    const posix = 'linux';
+    check(refusal('/proj/.GIT/config', '/proj', posix).includes('component'), 'uppercase .GIT on a posix base');
+    check(refusal('/proj/ID_RSA', '/proj', posix).includes('key file'), 'upper-case ID_RSA on a posix base');
+    check(refusal('.CREDENTIALS.JSON', '/proj', posix).includes('credential pattern'), 'upper-case credential file name');
+  });
+
+  it('(verify-path credential) a credential file reached through an in-worktree symlink is refused by its resolved path, whatever its contents', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    // A real symlink: the link spelling hides the protected name, so only the resolved target can refuse it. The content is
+    // an ordinary sentence, which the content scan of the embedding (secretsInText) does not recognise as a secret.
+    const root = join(TMP, 'verify-path-cred');
+    const base = join(root, 'proj');
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, '.credentials.json'), '{"note":"an ordinary sentence, not a pattern of the content scan"}');
+    symlinkSync(join(base, '.credentials.json'), join(base, 'alias.txt'));
+    const linked = verifyPath('alias.txt', base, { env: {} });
+    check(linked.refusal?.includes('credential pattern'), js(linked));
+    // The same alias on a win32 path, where the target is known only to realpath (the long name behind an 8.3 alias too).
+    const winBase = 'C:\\proj';
+    const targets = new Map([
+      [winBase, winBase],
+      [winBase + '\\alias.txt', winBase + '\\.credentials.json'],
+      [winBase + '\\CREDEN~1.JSO', winBase + '\\.credentials.json'],
+    ]);
+    const realpathFn = (p) => {
+      const hit = targets.get(p);
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    for (const raw of ['alias.txt', 'CREDEN~1.JSO']) {
+      const r = verifyPath(raw, winBase, { realpathFn, env: {}, platform: 'win32' });
+      check(r.refusal?.includes('credential pattern'), `${raw}: ${js(r)}`);
+    }
+    // A link to an ordinary file in the worktree is accepted, so the refusal above is the resolved name, not the link.
+    writeFileSync(join(base, 'plain.txt'), 'plain');
+    symlinkSync(join(base, 'plain.txt'), join(base, 'plain-alias.txt'));
+    const plain = verifyPath('plain-alias.txt', base, { env: {} });
+    check(plain.real === join(realpathSync(base), 'plain.txt'), js(plain));
+  });
+
   // ===== Journal of explicit advice and cost (OMC_PROVIDER_ADVISOR_JOURNAL=1; off by default) =====
   const journalOn = (extra = {}) => ({ OMC_TEAM_WORKER: 'job-0002', OMC_PROVIDER_ADVISOR_JOURNAL: '1', ...extra });
   it('(J1) off (no OMC_PROVIDER_ADVISOR_JOURNAL): the old behaviour: argv stays the question in full (the --event flag does not exist with the journal off, so nothing is taken off), the old row shape, no protocol fields', () => {
@@ -574,6 +668,48 @@ for (const p of procs) p.on('exit', (code) => { finished++; if (code === 0) ok++
     const r2 = advisor(inputOn(wt, { OMC_PROVIDER_ADVISOR_DIFF_BASE: startRef }), [withoutFiles]);
     check(r2.status === 0 && r2.stdin.includes('=== diff file b.go ===') && r2.stdin.includes('TASK DIFF (git diff'), js(r2.stdin.slice(0, 800)));
   });
+  it('(K16) untracked files go through verifyPath like named files: an untracked symlink to a file outside the worktree, an untracked .env.local and an untracked .omc/ file are omitted with their reason and their content is not in stdin; an untracked symlink to a file inside the worktree passes verifyPath and is omitted as a symbolic link (the lstat check); none of them is in shown', () => {
+    const wt = worktree();
+    const outside = join(TMP, 'outside-k16.txt');
+    writeFileSync(outside, 'OUTSIDE-KEY-PLAIN-7731\n'); // a bare key-like value that no secret pattern matches
+    symlinkSync(outside, join(wt, 'notes.txt'));
+    symlinkSync(join(wt, 'a.go'), join(wt, 'alias.go')); // its realpath is under the worktree, so only the lstat check refuses it
+    writeFileSync(join(wt, '.env.local'), 'ENVLOCAL-PLAIN-42\n');
+    mkdirSync(join(wt, '.omc'), { recursive: true });
+    writeFileSync(join(wt, '.omc', 'x.txt'), 'OMC-STATE-PLAIN-55\n');
+    const r = advisor(inputOn(wt), [withoutFiles]);
+    check(r.status === 0 && r.called, js({ s: r.status, e: r.stderr.slice(0, 140) }));
+    check(!r.stdin.includes('OUTSIDE-KEY-PLAIN-7731') && !r.stdin.includes('ENVLOCAL-PLAIN-42') && !r.stdin.includes('OMC-STATE-PLAIN-55'), js(r.stdin.slice(-600)));
+    check(r.stdin.includes('UNTRACKED FILES OMITTED:') && r.stdin.includes('notes.txt (outside the worktree') && r.stdin.includes('.env.local (key file') && r.stdin.includes('.omc/x.txt (component .git, .claude or .omc') && r.stdin.includes('alias.go (symbolic link)'), js(r.stdin.slice(-600)));
+    check(!r.stdin.includes('=== file alias.go'), js(r.stdin.slice(-600)));
+    const w = lastRow();
+    const shown = w.shown || {};
+    check(!('notes.txt' in shown) && !('.env.local' in shown) && !('.omc/x.txt' in shown) && !('alias.go' in shown), js(shown));
+  });
+  it('(K19) an untracked lstat failure (EACCES, ENOTDIR) or a vanished entry is omitted without aborting the consultation, and the remaining untracked file is still embedded', () => {
+    const wt = worktree();
+    writeFileSync(join(wt, 'bad.txt'), 'BAD-EACCES-91\n');
+    writeFileSync(join(wt, 'dirgone.txt'), 'BAD-ENOTDIR-92\n');
+    writeFileSync(join(wt, 'gone.txt'), 'BAD-GONE-93\n');
+    writeFileSync(join(wt, 'good.txt'), 'GOOD-UNTRACKED-94\n');
+    const hook = join(TMP, 'lstat-fault.cjs');
+    writeFileSync(hook, [
+      "const fs = require('node:fs');",
+      'const orig = fs.lstatSync;',
+      'fs.lstatSync = function (p, opts) {',
+      '  const s = String(p);',
+      "  if (s.endsWith('bad.txt')) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; }",
+      "  if (s.endsWith('dirgone.txt')) { const e = new Error('ENOTDIR: not a directory'); e.code = 'ENOTDIR'; throw e; }",
+      "  if (s.endsWith('gone.txt')) return undefined;",
+      '  return orig.call(this, p, opts);',
+      '};',
+    ].join('\n'));
+    const r = advisor(inputOn(wt, { NODE_OPTIONS: `--require=${hook}` }), [withoutFiles]);
+    check(r.status === 0 && r.called, js({ s: r.status, e: r.stderr.slice(0, 300) }));
+    check(!r.stdin.includes('BAD-EACCES-91') && !r.stdin.includes('BAD-ENOTDIR-92') && !r.stdin.includes('BAD-GONE-93'), js(r.stdin.slice(-600)));
+    check(r.stdin.includes('UNTRACKED FILES OMITTED:') && r.stdin.includes('bad.txt (inaccessible at read time)') && r.stdin.includes('dirgone.txt (inaccessible at read time)') && r.stdin.includes('gone.txt (inaccessible at read time)'), js(r.stdin.slice(-600)));
+    check(r.stdin.includes('=== file good.txt (untracked, 1 lines) ===') && r.stdin.includes('GOOD-UNTRACKED-94'), js(r.stdin.slice(-600)));
+  });
   it('(K14) parseDiff: the marker `\\ No newline at end of file` has no number and is not in shown (a 3-line file = shown [1,2,3]); a diff row `+++ b/bad` as the content of an added line does not replace the file name and the numbering does not shift', () => {
     const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
     const diff1 = [
@@ -731,5 +867,165 @@ for (const p of procs) p.on('exit', (code) => { finished++; if (code === 0) ok++
     check(r.status === 0 && r.called && systemPrompt(r) === DEFAULT_ROLE && r.argv[r.argv.indexOf('--model') + 1] === 'opus', js({ s: r.status, e: r.stderr }));
     const none = advisor({ OMC_PROVIDER_ADVISOR_CLAUDE_BIN: undefined, PATH: join(TMP, 'empty-path') });
     check(none.status === 127 && lastRow().status === 'no-binary' && /none found on PATH/.test(none.stderr), js({ s: none.status, e: none.stderr }));
+  });
+});
+
+// Path handling of verifyPath runs on every host (the suite above is skipped on win32 for its
+// symlink and git fixtures); Windows spellings are judged explicitly on every platform too.
+describe('provider advisor verifyPath path handling', () => {
+  const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
+  it('(P1) host platform: a root-level relative file and a nested file under the worktree pass; a sibling with the same prefix and an absolute file outside are refused; .git components are refused', () => {
+    const tmp = makeTmp('advisor-verifypath-');
+    try {
+      const base = join(tmp.dir, 'wt');
+      mkdirSync(join(base, 'sub', '.git'), { recursive: true });
+      writeFileSync(join(base, 'notes.txt'), 'notes\n');
+      writeFileSync(join(base, 'sub', 'nested.txt'), 'nested\n');
+      writeFileSync(join(base, 'sub', '.git', 'config'), 'config\n');
+      writeFileSync(join(tmp.dir, 'outside.txt'), 'outside\n');
+      const sibling = join(tmp.dir, 'wt2');
+      mkdirSync(sibling);
+      writeFileSync(join(sibling, 'x.txt'), 'sibling\n');
+      const root = inputLib.verifyPath('notes.txt', base, { env: {} });
+      check(root.real && !root.refusal, js(root));
+      const nested = inputLib.verifyPath('sub/nested.txt', base, { env: {} });
+      check(nested.real && !nested.refusal, js(nested));
+      const outside = inputLib.verifyPath(join(tmp.dir, 'outside.txt'), base, { env: {} });
+      check(outside.refusal && outside.refusal.includes('outside the worktree'), js(outside));
+      const sib = inputLib.verifyPath(join(sibling, 'x.txt'), base, { env: {} });
+      check(sib.refusal && sib.refusal.includes('outside the worktree'), js(sib));
+      const gitComponent = inputLib.verifyPath(join('sub', '.git', 'config'), base, { env: {} });
+      check(gitComponent.refusal && gitComponent.refusal.includes('component .git'), js(gitComponent));
+    } finally { tmp.cleanup(); }
+  });
+  it('(P2) Windows backslash realpath: root-level and nested untracked names pass verifyPath; sibling prefixes, other drives and outside paths are refused; .omc components and key names are caught across backslashes', () => {
+    const base = 'C:\\Users\\worker\\worktree';
+    const win = (...parts) => win32Path.join(...parts);
+    const paths = new Map([
+      [base.toLowerCase(), base],
+      [win(base, 'notes.txt').toLowerCase(), win(base, 'notes.txt')],
+      [win(base, 'src', 'app.js').toLowerCase(), win(base, 'src', 'app.js')],
+      [win(base, 'sub', '.omc', 'state.txt').toLowerCase(), win(base, 'sub', '.omc', 'state.txt')],
+      [win(base, 'sub', '.OMC', 'state.txt').toLowerCase(), win(base, 'sub', '.OMC', 'state.txt')],
+      [win(base, '.env.local').toLowerCase(), win(base, '.env.local')],
+      [win(base, '.ENV.local').toLowerCase(), win(base, '.ENV.local')],
+      [win(base, 'NOTES.PEM').toLowerCase(), win(base, 'NOTES.PEM')],
+      ['c:\\users\\worker\\worktree2\\notes.txt', 'c:\\users\\worker\\worktree2\\notes.txt'],
+      ['c:\\users\\worker\\other\\notes.txt', 'c:\\users\\worker\\other\\notes.txt'],
+      ['d:\\users\\worker\\worktree\\notes.txt', 'd:\\users\\worker\\worktree\\notes.txt'],
+    ]);
+    const realpathFn = (p) => {
+      const hit = paths.get(String(p).toLowerCase());
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    const verify = (raw) => inputLib.verifyPath(raw, base, { realpathFn, env: {}, platform: 'win32' });
+    const root = verify('notes.txt');
+    check(root.real && !root.refusal, js(root));
+    const nested = verify('src/app.js');
+    check(nested.real && !nested.refusal && nested.real === win(base, 'src', 'app.js'), js(nested));
+    const outside = verify('C:\\Users\\worker\\other\\notes.txt');
+    check(outside.refusal && outside.refusal.includes('outside the worktree'), js(outside));
+    const sibling = verify('C:\\Users\\worker\\worktree2\\notes.txt');
+    check(sibling.refusal && sibling.refusal.includes('outside the worktree'), js(sibling));
+    const otherDrive = verify('D:\\Users\\worker\\worktree\\notes.txt');
+    check(otherDrive.refusal && otherDrive.refusal.includes('outside the worktree'), js(otherDrive));
+    const component = verify('sub/.omc/state.txt');
+    check(component.refusal && component.refusal.includes('component .git, .claude or .omc'), js(component));
+    const upperComponent = verify('sub/.OMC/state.txt');
+    check(upperComponent.refusal && upperComponent.refusal.includes('component .git, .claude or .omc'), js(upperComponent));
+    const key = verify('.env.local');
+    check(key.refusal && key.refusal.includes('key file'), js(key));
+    const upperKey = verify('.ENV.local');
+    check(upperKey.refusal && upperKey.refusal.includes('key file'), js(upperKey));
+    const upperPem = verify('NOTES.PEM');
+    check(upperPem.refusal && upperPem.refusal.includes('key file'), js(upperPem));
+  });
+  it('(P3) POSIX filesystem-root base: absolute descendants stay contained in / and reach the component and key-name checks', () => {
+    const paths = new Map([
+      ['/', '/'],
+      ['/etc/notes.txt', '/etc/notes.txt'],
+      ['/work/.git/config', '/work/.git/config'],
+      ['/work/.env', '/work/.env'],
+    ]);
+    const realpathFn = (p) => {
+      const hit = paths.get(String(p));
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    const verify = (raw) => inputLib.verifyPath(raw, '/', { realpathFn, env: {}, platform: 'linux' });
+    const ok = verify('/etc/notes.txt');
+    check(ok.real === '/etc/notes.txt' && !ok.refusal, js(ok));
+    const git = verify('/work/.git/config');
+    check(git.refusal && git.refusal.includes('component .git'), js(git));
+    const key = verify('/work/.env');
+    check(key.refusal && key.refusal.includes('key file'), js(key));
+  });
+  it('(P4) Windows NTFS stream aliases: a stream suffix does not hide a key file name or a forbidden component', () => {
+    const base = 'C:\\Users\\worker\\worktree';
+    const win = (...parts) => win32Path.join(...parts);
+    const names = ['.env::$DATA', '.env:secret', '.ENV::$data', 'notes.pem::$DATA', 'sub/.omc::$INDEX_ALLOCATION/state.txt', 'notes.txt::$DATA'];
+    const paths = new Map([[base.toLowerCase(), base]]);
+    for (const name of names) {
+      const full = win(base, ...name.split('/'));
+      paths.set(full.toLowerCase(), full);
+    }
+    const realpathFn = (p) => {
+      const hit = paths.get(String(p).toLowerCase());
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    const verify = (raw) => inputLib.verifyPath(raw, base, { realpathFn, env: {}, platform: 'win32' });
+    for (const name of ['.env::$DATA', '.env:secret', '.ENV::$data', 'notes.pem::$DATA']) {
+      const r = verify(name);
+      check(r.refusal && r.refusal.includes('key file'), `${name}: ${js(r)}`);
+    }
+    const component = verify('sub/.omc::$INDEX_ALLOCATION/state.txt');
+    check(component.refusal && component.refusal.includes('component .git, .claude or .omc'), js(component));
+    const plain = verify('notes.txt::$DATA');
+    check(plain.real && !plain.refusal, js(plain));
+  });
+  it('(P5) Windows 8.3 short-name aliases are resolved through native realpath before key-name and credential checks', () => {
+    const fsLib = require('node:fs');
+    const base = 'C:\\Users\\worker\\worktree';
+    const win = (...parts) => win32Path.join(...parts);
+    const paths = new Map([
+      [base.toLowerCase(), base],
+      [win(base, 'ENVPRO~1.LOC').toLowerCase(), win(base, '.env.production.local')],
+      [win(base, 'CREDEN~1.JSO').toLowerCase(), win(base, '.credentials.json')],
+    ]);
+    const fakeNative = (p) => {
+      const hit = paths.get(String(p).toLowerCase());
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    const originalNative = fsLib.realpathSync.native;
+    fsLib.realpathSync.native = fakeNative;
+    try {
+      const r = inputLib.verifyPath('ENVPRO~1.LOC', base, { env: {}, platform: 'win32' });
+      check(r.refusal && r.refusal.includes('key file'), js(r));
+      const cred = inputLib.verifyPath('CREDEN~1.JSO', base, { env: {}, platform: 'win32' });
+      check(cred.refusal && cred.refusal.includes('credential pattern'), js(cred));
+    } finally {
+      fsLib.realpathSync.native = originalNative;
+    }
+  });
+  it('(P6) Windows case-sensitive directories: a sibling that differs only by case is outside the worktree', () => {
+    const base = 'C:\\tasks\\repo';
+    const paths = new Map([
+      ['C:\\tasks\\repo', 'C:\\tasks\\repo'],
+      ['C:\\tasks\\repo\\notes.txt', 'C:\\tasks\\repo\\notes.txt'],
+      ['C:\\tasks\\REPO\\notes.txt', 'C:\\tasks\\REPO\\notes.txt'],
+    ]);
+    const realpathFn = (p) => {
+      const hit = paths.get(String(p));
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    const verify = (raw) => inputLib.verifyPath(raw, base, { realpathFn, env: {}, platform: 'win32' });
+    const inside = verify('C:\\tasks\\repo\\notes.txt');
+    check(inside.real === 'C:\\tasks\\repo\\notes.txt' && !inside.refusal, js(inside));
+    const sibling = verify('C:\\tasks\\REPO\\notes.txt');
+    check(sibling.refusal && sibling.refusal.includes('outside the worktree'), js(sibling));
   });
 });
