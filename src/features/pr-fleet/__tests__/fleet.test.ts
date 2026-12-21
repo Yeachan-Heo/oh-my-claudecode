@@ -213,6 +213,51 @@ describe('PR fleet record', () => {
     expect(fake.comments.get(12)).toHaveLength(1);
   });
 
+  it('accepts its own notification when GitHub reports the comment time coarsely', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    let held: ReturnType<typeof acquireFileLockSync> = null;
+    const runner: GhRunner = (args) => {
+      const result = fake.runner(args);
+      if (!held && args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        held = acquireFileLockSync(lockPathFor(join(stateDir, 'pr-fleet.json')));
+      }
+      return result;
+    };
+    try {
+      expect(() => recordFleetRound({ ...ctxWith(runner), stateLockTimeoutMs: 20 }, { repo: 'o/r', pr: 12, round: 8, verdict: 'progress' })).toThrow('Failed to acquire file lock');
+    } finally {
+      if (held) releaseFileLockSync(held);
+    }
+    // The comment exists with this generation's marker, but its server timestamp is well behind the local stop time.
+    fake.comments.set(12, (fake.comments.get(12) ?? []).map((comment) => ({ ...comment, createdAt: new Date(Date.now() - 5000).toISOString() })));
+
+    record(fake.runner, 9, 'progress');
+    expect(fake.comments.get(12)).toHaveLength(1);
+  });
+
+  it('retries a stop whose label add failed even when an older marker comment exists', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 8; round++) record(fake.runner, round, 'progress');
+    rearmFleetPr(ctxWith(fake.runner), 'o/r', 12);
+    // The previous generation's comment is older than this stop, as a real one would be.
+    fake.comments.set(12, (fake.comments.get(12) ?? []).map((comment) => ({ ...comment, createdAt: new Date(Date.now() - 10_000).toISOString() })));
+    const failing: GhRunner = (args) =>
+      args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)
+        ? { status: 1, stdout: '', stderr: 'forbidden' }
+        : fake.runner(args);
+    record(fake.runner, 1, 'blocked');
+    record(fake.runner, 2, 'blocked');
+    expect(() => record(failing, 3, 'blocked')).toThrow(/forbidden/);
+
+    // The old generation's comment must not pass for this stop's notification: the retry adds the label and comments.
+    record(fake.runner, 4, 'progress');
+
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect((fake.comments.get(12) ?? []).filter((comment) => comment.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(2);
+  });
+
   it('enrolls a PR when gh reports that a fleet label already exists', () => {
     const fake = fakeGh();
     // The label list is capped at 200 and can miss a label that exists, so the create call is what reports it.

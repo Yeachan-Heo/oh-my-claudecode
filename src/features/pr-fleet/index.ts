@@ -242,6 +242,9 @@ function escalationMarker(generation: string): string {
   return `<!-- omc-fleet escalation:${generation} -->`;
 }
 
+/** GitHub reports comment times to the second, so a comment written for a stop can look slightly older than it. */
+const COMMENT_CLOCK_TOLERANCE_MS = 1_000;
+
 /** True when a comment carrying the marker exists, optionally only one written since `since`. */
 function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, since?: string | null): boolean {
   const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
@@ -260,9 +263,12 @@ function escalate(ctx: FleetContext, entry: FleetEntry, retry: boolean): void {
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
   // Legacy entries predate the generation field; their armedAt still gives the marker a stable value.
   const marker = escalationMarker(entry.generation ?? entry.armedAt);
-  const alreadyNotified = retry
-    ? markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.needsHumanAt)
-    : markerCommentSince(ctx, entry.repo, entry.pr, marker);
+  // This generation's marker is exact; the cross-root fallback allows for GitHub's second-level rounding.
+  const since = entry.needsHumanAt
+    ? iso(Date.parse(entry.needsHumanAt) - COMMENT_CLOCK_TOLERANCE_MS)
+    : undefined;
+  const alreadyNotified = markerCommentSince(ctx, entry.repo, entry.pr, marker)
+    || (retry && markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, since));
   if (!alreadyNotified) {
     const body = [
       NEEDS_HUMAN_MARKER,
@@ -318,7 +324,11 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
     if (stored && stored.needsHumanAt !== null && !labels.has(FLEET_NEEDS_HUMAN_LABEL)) {
       // A stop whose comment is on GitHub but whose label is gone was rearmed elsewhere: this registry follows.
       // A stop that never reached GitHub keeps its record, so the failed label or comment still gets its retry.
-      if (latestEscalationCommentAt(ctx, input.repo, input.pr) !== null) storeRearmed(ctx, key, stored, ctx.now);
+      const evidence = latestEscalationCommentAt(ctx, input.repo, input.pr);
+      // Only a comment written for this stop is evidence of a rearm: an older generation's marker is not.
+      if (evidence !== null && evidence >= Date.parse(stored.needsHumanAt) - COMMENT_CLOCK_TOLERANCE_MS) {
+        storeRearmed(ctx, key, stored, ctx.now);
+      }
     }
     if (!stored) {
       ensureFleetLabels(ctx, input.repo);
