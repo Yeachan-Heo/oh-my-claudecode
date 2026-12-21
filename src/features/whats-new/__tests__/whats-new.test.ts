@@ -565,6 +565,12 @@ describe('whats-new consent', () => {
       );
       const profiled = run({ OMC_NOTIFY_PROFILE: 'work' });
       expect(additionalContextOf(profiled.stdout)).toContain('1 new switch waits for a decision');
+      writeFileSync(
+        join(config, '.omc-config.json'),
+        JSON.stringify({ stopHookCallbacks: { telegram: { enabled: true, botToken: '123:abc', chatId: '42' } } }),
+      );
+      const legacy = run({});
+      expect(additionalContextOf(legacy.stdout)).toContain('1 new switch waits for a decision');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

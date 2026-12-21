@@ -42,33 +42,62 @@ function envTelegramToken(env) {
   return token && chatId ? token : undefined;
 }
 
-function readNotifications(configDir, env) {
+function hasEnvPlatform(env) {
+  return Boolean(
+    (env.OMC_DISCORD_NOTIFIER_BOT_TOKEN && env.OMC_DISCORD_NOTIFIER_CHANNEL) ||
+      env.OMC_DISCORD_WEBHOOK_URL ||
+      envTelegramToken(env) ||
+      env.OMC_SLACK_WEBHOOK_URL ||
+      (env.OMC_SLACK_BOT_TOKEN && env.OMC_SLACK_BOT_CHANNEL) ||
+      (env.OMC_FEISHU === '1' && env.OMC_FEISHU_APP_ID && env.OMC_FEISHU_APP_SECRET && env.OMC_FEISHU_CHAT_ID),
+  );
+}
+
+function readConfig(configDir, env) {
   try {
     const path = join(configDir, '.omc-config.json');
-    if (!existsSync(path)) return null;
+    if (!existsSync(path)) return { notifications: null, blocked: false, legacyTelegramToken: undefined };
     const raw = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { notifications: null, blocked: false, legacyTelegramToken: undefined };
+    }
     const effectiveProfile = env.OMC_NOTIFY_PROFILE;
+    let hasSelection = false;
     if (effectiveProfile && raw.notificationProfiles && typeof raw.notificationProfiles === 'object') {
       const profile = raw.notificationProfiles[effectiveProfile];
       if (profile !== undefined) {
-        if (!profile || typeof profile !== 'object' || Array.isArray(profile) || typeof profile.enabled !== 'boolean') return null;
-        return profile;
+        hasSelection = true;
+        if (!profile || typeof profile !== 'object' || Array.isArray(profile) || typeof profile.enabled !== 'boolean') {
+          return { notifications: null, blocked: true, legacyTelegramToken: undefined };
+        }
+        return { notifications: profile, blocked: false, legacyTelegramToken: undefined };
       }
     }
-    const notifications = raw.notifications;
-    if (!notifications || typeof notifications !== 'object' || Array.isArray(notifications)) return null;
-    return typeof notifications.enabled === 'boolean' ? notifications : null;
+    if (!hasSelection && raw.notifications !== undefined) {
+      const notifications = raw.notifications;
+      if (!notifications || typeof notifications !== 'object' || Array.isArray(notifications) || typeof notifications.enabled !== 'boolean') {
+        return { notifications: null, blocked: true, legacyTelegramToken: undefined };
+      }
+      return { notifications, blocked: false, legacyTelegramToken: undefined };
+    }
+    const callbacks = raw.stopHookCallbacks;
+    const telegram = callbacks && typeof callbacks === 'object' ? callbacks.telegram : null;
+    const legacyTelegramToken =
+      telegram && typeof telegram === 'object' && telegram.enabled && typeof telegram.botToken === 'string' && telegram.botToken
+        ? telegram.botToken
+        : undefined;
+    return { notifications: null, blocked: false, legacyTelegramToken };
   } catch {
-    return null;
+    return { notifications: null, blocked: false, legacyTelegramToken: undefined };
   }
 }
 
 /** Mirror getReplyListenerPlatformConfig: effective top-level or first enabled event-level telegram credentials. */
 function telegramRequirementMet(configDir, env) {
-  const notifications = readNotifications(configDir, env);
+  const { notifications, blocked, legacyTelegramToken } = readConfig(configDir, env);
   const envToken = envTelegramToken(env);
-  if (!notifications) return Boolean(envToken);
+  if (blocked) return false;
+  if (!notifications) return hasEnvPlatform(env) ? Boolean(envToken) : Boolean(legacyTelegramToken);
   const top = notifications.telegram && typeof notifications.telegram === 'object' ? notifications.telegram : undefined;
   if (!top && envToken) return true;
   if (top && typeof top.botToken === 'string' && top.botToken.length > 0) return true;

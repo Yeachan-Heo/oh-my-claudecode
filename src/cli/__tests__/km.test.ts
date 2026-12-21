@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -45,6 +46,15 @@ describe('omc km', () => {
 
     expect(kmCommand('auto', { cwd: dir, env: env('1') })).toBe(0);
     expect(storedMode()).toBe('auto');
+  });
+
+  it('on stores the mode at the git root when run from a subdirectory without OMC_STATE_DIR', () => {
+    execFileSync('git', ['init', '--quiet'], { cwd: dir, stdio: 'pipe' });
+    const subdir = join(dir, 'docs');
+    mkdirSync(subdir);
+    expect(kmCommand('on', { cwd: subdir, env: { OMC_KNOWLEDGE_MODE: '1' } })).toBe(0);
+    expect(existsSync(join(subdir, '.omc'))).toBe(false);
+    expect(JSON.parse(readFileSync(join(dir, '.omc', 'state', 'work-context.json'), 'utf8'))).toEqual({ mode: 'knowledge' });
   });
 
   it('on leaves a state file that already says knowledge exactly as it is', () => {
