@@ -438,6 +438,13 @@ describe('custom tools: the documented global directory', () => {
 });
 
 describe('custom tools: the surfaces that list the group', () => {
+  it('reserves the names of the built-in tools that sit behind their own switch', () => {
+    const names = builtinToolNames();
+    for (const name of ['acp_run', 'desktop_observe', 'desktop_act', 'repo_map', 'agent_yield']) {
+      expect(names.has(name), name).toBe(true);
+    }
+  });
+
   it('leaves the group out of the in-process server and the SDK aggregate, and keeps it in the standalone registry', async () => {
     vi.resetModules();
     vi.stubEnv('OMC_ENABLE_TOOLS', 'custom');
