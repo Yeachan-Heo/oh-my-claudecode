@@ -610,11 +610,14 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
     } finally { removeConfig(); }
   }, SLOW);
 
-  it('(G14) the launcher mode of a named entry: a bad suffix after active keeps active only with OMC_JEV_SESSION_STRICT; by default it reads as shadow, as released', () => {
+  it('(G14) the launcher mode of a named entry: a bad suffix is ignored only with OMC_JEV_SESSION_STRICT, by default it reads as shadow; the suffix is case-insensitive in both; OFF is the switch only with it', () => {
     const named = (value, env = {}) => namedLauncherMode({ OMC_JEV: value, ...env });
-    assert.equal(named('session-routing:active,session-routing:abc'), 'shadow');
-    assert.equal(named('session-routing:active,session-routing:abc', SESSION_STRICT), 'active');
-    assert.equal(named('session-routing:ACTIVE'), 'shadow');
+    assert.equal(named('session-routing:active,session-routing:abc'), 'shadow', 'released: the bad suffix is a shadow entry');
+    assert.equal(named('session-routing:active,session-routing:abc', SESSION_STRICT), 'active', 'strict: the bad suffix is ignored');
+    assert.equal(named('session-routing:abc', SESSION_STRICT), undefined, 'strict: no named entry left');
+    assert.equal(named('session-routing: active'), 'shadow', 'released: a space before the suffix keeps it as is');
+    assert.equal(named('session-routing: active', SESSION_STRICT), 'active', 'strict: the suffix is trimmed');
+    assert.equal(named('session-routing:ACTIVE'), 'active', 'the suffix ignores case, as the TS config does');
     assert.equal(named('session-routing:ACTIVE', SESSION_STRICT), 'active');
     assert.equal(resolveLauncherMode({}, { OMC_JEV: 'OFF' }), 'shadow');
     assert.equal(resolveLauncherMode({}, { OMC_JEV: 'OFF', ...SESSION_STRICT }), 'off');

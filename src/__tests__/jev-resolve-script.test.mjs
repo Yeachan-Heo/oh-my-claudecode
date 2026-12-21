@@ -21,7 +21,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 import { boundExcerpts, parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
 import { namedLauncherMode, resolveLauncherMode } from '../../scripts/jev-session.mjs';
-import { isJevShadowOptedIn, jevModeFor } from '../../scripts/lib/jev-shadow.mjs';
+import { isJevShadowOptedIn, jevModeFor, mayRequestJev } from '../../scripts/lib/jev-shadow.mjs';
 import { excerptCharsFor, parseJevConfig, pointState } from '../hooks/jev/config.ts';
 import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 
@@ -45,6 +45,9 @@ function baseEnv(overrides = {}) {
     ...overrides,
   };
 }
+
+// OMC_JEV_SESSION_STRICT=1: the stricter reading of OMC_JEV in every channel. The tables below run under both readings where they agree.
+const STRICT = { OMC_JEV_SESSION_STRICT: '1' };
 
 describe('resolveJevTimeoutMs', () => {
   it.each(['1e3', '1.5', '2000ms', ' 2000 ', '01', '9007199254740993'])(
@@ -74,14 +77,39 @@ describe('parseJevEnv tri-state parity', () => {
     expect(parseJevEnv('model-routing', { TYPESAFE_API_KEY: 'k', OMC_JEV: 'off' })).toBe('off');
   });
 
-  it.each(['OFF', 'Off', ' off '])('off when OMC_JEV=%j withdraws the profile points, as in the TS config', (value) => {
+  it.each([
+    ['OFF', 'shadow'],
+    ['Off', 'shadow'],
+    [' off ', 'off'],
+  ])('released: OMC_JEV=%j is the master switch only when it is exactly off; the profile point is %s', (value, want) => {
     const env = { TYPESAFE_API_KEY: 'k', OMC_JEV: value, OMC_JEV_PROFILE: 'all-shadow' };
+    expect(parseJevEnv('task-size', env)).toBe(want);
+    expect(pointState('task-size', parseJevConfig(env))).toBe(want);
+    expect(isJevShadowOptedIn('task-size', env)).toBe(want !== 'off');
+  });
+
+  it.each(['OFF', 'Off', ' off '])('strict: OMC_JEV=%j withdraws the profile points, as in the TS config', (value) => {
+    const env = { TYPESAFE_API_KEY: 'k', OMC_JEV: value, OMC_JEV_PROFILE: 'all-shadow', ...STRICT };
     expect(parseJevEnv('task-size', env)).toBe('off');
+    expect(pointState('task-size', parseJevConfig(env))).toBe('off');
     expect(isJevShadowOptedIn('task-size', env)).toBe(false);
   });
 
-  it('the session launcher reads OMC_JEV=OFF as off, like the script resolver', () => {
-    expect(resolveLauncherMode({ mode: 'active' }, { OMC_JEV: 'OFF', OMC_JEV_SESSION_MODE: 'active' })).toBe('off');
+  it.each([
+    [{ OMC_JEV: 'off' }, false],
+    [{ OMC_JEV: 'OFF' }, true],
+    [{ OMC_JEV: 'OFF', OMC_JEV_PROFILE: 'all-shadow' }, true],
+    [{ OMC_JEV: 'OFF', ...STRICT }, false],
+    [{ OMC_JEV: ' Off ', ...STRICT }, false],
+    [{ OMC_JEV: 'OFF', OMC_JEV_PROFILE: 'all-shadow', ...STRICT }, false],
+    [{ OMC_JEV: 'model-routing', ...STRICT }, true],
+  ])('mayRequestJev (jev-shadow) for %j: %s', (extra, want) => {
+    expect(mayRequestJev({ TYPESAFE_API_KEY: 'test-key', ...extra })).toBe(want);
+  });
+
+  it('the session launcher reads OMC_JEV=OFF as off only with OMC_JEV_SESSION_STRICT=1; released, OFF is a named entry', () => {
+    expect(resolveLauncherMode({}, { OMC_JEV: 'OFF' })).toBe('shadow');
+    expect(resolveLauncherMode({}, { OMC_JEV: 'OFF', ...STRICT })).toBe('off');
   });
 
   it('shadow for a listed point, off for an unlisted one', () => {
@@ -95,7 +123,10 @@ describe('parseJevEnv tri-state parity', () => {
     expect(parseJevEnv('task-size', baseEnv({ OMC_JEV: 'all:active' }))).toBe('active');
   });
 
-  it('point:off turns one point off under all, all:active and its own earlier entries; a later non-off entry turns it back on', () => {
+  it.each([
+    ['released', {}],
+    ['strict', STRICT],
+  ])('point:off turns one point off under all, all:active and its own earlier entries; a later non-off entry turns it back on (%s)', (_reading, extra) => {
     const cases = [
       ['model-routing:off', 'off'],
       ['all,model-routing:off', 'off'],
@@ -104,7 +135,6 @@ describe('parseJevEnv tri-state parity', () => {
       ['model-routing:active,model-routing:off', 'off'],
       ['model-routing:off,model-routing:active', 'active'],
       ['model-routing:off,model-routing', 'shadow'],
-      ['model-routing:active,model-routing', 'shadow'],
       ['all:active,model-routing: off', 'off'],
       ['all:active,model-routing:OFF', 'off'],
       ['all:active,model-routing:off,model-routing:active', 'active'],
@@ -113,20 +143,32 @@ describe('parseJevEnv tri-state parity', () => {
       ['all:active,all:off,model-routing', 'shadow'],
     ];
     for (const [value, expected] of cases) {
-      const env = baseEnv({ OMC_JEV: value });
+      const env = baseEnv({ OMC_JEV: value, ...extra });
       expect(parseJevEnv('model-routing', env), value).toBe(expected);
       expect(pointState('model-routing', parseJevConfig(env)), value).toBe(expected);
       // Other points keep the `all` semantics.
       expect(parseJevEnv('task-size', env), value).toBe(pointState('task-size', parseJevConfig(env)));
     }
-    expect(parseJevEnv('task-size', baseEnv({ OMC_JEV: 'all:active,model-routing:off' }))).toBe('active');
+    expect(parseJevEnv('task-size', baseEnv({ OMC_JEV: 'all:active,model-routing:off', ...extra }))).toBe('active');
     // Plan mode never turns an off point back on.
-    const planEnv = baseEnv({ OMC_JEV: 'all:active,model-routing:off', OMC_JEV_PLAN_MODE: 'shadow' });
+    const planEnv = baseEnv({ OMC_JEV: 'all:active,model-routing:off', OMC_JEV_PLAN_MODE: 'shadow', ...extra });
     expect(parseJevEnv('model-routing', planEnv, 'plan')).toBe('off');
     expect(parseJevEnv('task-size', planEnv, 'plan')).toBe('shadow');
   });
 
-  it('named-only compaction: all and all:active leave it off; only its own entry enables it, in its own mode', () => {
+  it('a bare entry after point:active keeps the activation as released and clears it with OMC_JEV_SESSION_STRICT=1', () => {
+    const env = baseEnv({ OMC_JEV: 'model-routing:active,model-routing' });
+    expect(parseJevEnv('model-routing', env)).toBe('active');
+    expect(pointState('model-routing', parseJevConfig(env))).toBe('active');
+    const strict = baseEnv({ OMC_JEV: 'model-routing:active,model-routing', ...STRICT });
+    expect(parseJevEnv('model-routing', strict)).toBe('shadow');
+    expect(pointState('model-routing', parseJevConfig(strict))).toBe('shadow');
+  });
+
+  it.each([
+    ['released', {}],
+    ['strict', STRICT],
+  ])('named-only compaction: all and all:active leave it off; only its own entry enables it, in its own mode (%s)', (_reading, extra) => {
     const cases = [
       ['all', 'off'],
       ['all:active', 'off'],
@@ -139,7 +181,7 @@ describe('parseJevEnv tri-state parity', () => {
       ['model-routing:active', 'off'],
     ];
     for (const [value, expected] of cases) {
-      const env = baseEnv({ OMC_JEV: value });
+      const env = baseEnv({ OMC_JEV: value, ...extra });
       expect(parseJevEnv('compaction', env), value).toBe(expected);
       expect(pointState('compaction', parseJevConfig(env)), value).toBe(expected);
       // Every other point keeps the `all` semantics.
@@ -163,11 +205,30 @@ describe('entry modifiers: the script channel reads them as the TS config does',
     'all:active,all',
     'all:active,all:shadow',
     'all:shadow,all:active',
-  ])('OMC_JEV=%j matches the TS config for every point', (value) => {
-    const env = { TYPESAFE_API_KEY: 'test-key', OMC_JEV: value };
-    for (const point of ['model-routing', 'task-size', 'compaction']) {
-      expect(parseJevEnv(point, env), `${value} ${point}`).toBe(pointState(point, parseJevConfig(env)));
+  ])('OMC_JEV=%j matches the TS config for every point, in both readings', (value) => {
+    for (const extra of [{}, STRICT]) {
+      const env = { TYPESAFE_API_KEY: 'test-key', OMC_JEV: value, ...extra };
+      for (const point of ['model-routing', 'task-size', 'compaction']) {
+        expect(parseJevEnv(point, env), `${value} ${point} ${JSON.stringify(extra)}`).toBe(pointState(point, parseJevConfig(env)));
+      }
     }
+  });
+
+  it.each([
+    ['model-routing:disabled', 'shadow', 'off'],
+    ['all:false', 'shadow', 'off'],
+    ['model-routing:Active', 'active', 'active'],
+    ['model-routing: active', 'shadow', 'active'],
+    ['model-routing:active,model-routing', 'active', 'shadow'],
+    ['all:active,all', 'active', 'shadow'],
+    ['all:active,all:shadow', 'active', 'shadow'],
+  ])('OMC_JEV=%j gives model-routing %s as released and %s with OMC_JEV_SESSION_STRICT=1, in both channels', (value, released, strict) => {
+    const env = { TYPESAFE_API_KEY: 'test-key', OMC_JEV: value };
+    expect(parseJevEnv('model-routing', env)).toBe(released);
+    expect(pointState('model-routing', parseJevConfig(env))).toBe(released);
+    const strictEnv = { ...env, ...STRICT };
+    expect(parseJevEnv('model-routing', strictEnv)).toBe(strict);
+    expect(pointState('model-routing', parseJevConfig(strictEnv))).toBe(strict);
   });
 });
 
@@ -179,24 +240,41 @@ describe('session launcher: namedLauncherMode reads the modifiers as parseJevCor
     ['session-routing:SHADOW', 'shadow'],
     ['session-routing:off', 'off'],
     ['session-routing:OFF', 'off'],
-    ['session-routing:abc', undefined],
-    ['session-routing:', undefined],
-    ['session-routing:active,session-routing:abc', 'active'],
+    ['session-routing:abc', 'shadow'],
+    ['session-routing:', 'shadow'],
+    ['session-routing:active,session-routing:abc', 'shadow'],
+    ['session-routing: active', 'shadow'],
     ['session-routing:active,session-routing:off', 'off'],
     ['session-routing:off,session-routing:active', 'active'],
     ['session-routing:active,session-routing', 'shadow'],
     ['task-size:active', undefined],
-  ])('OMC_JEV=%j gives mode %s', (omcJev, want) => {
+  ])('released: OMC_JEV=%j gives mode %s', (omcJev, want) => {
     expect(namedLauncherMode({ OMC_JEV: omcJev })).toBe(want);
+  });
+
+  it.each([
+    ['session-routing:abc', undefined],
+    ['session-routing:', undefined],
+    ['session-routing:active,session-routing:abc', 'active'],
+    ['session-routing: active', 'active'],
+    ['session-routing:Active', 'active'],
+  ])('strict: OMC_JEV=%j gives mode %s', (omcJev, want) => {
+    expect(namedLauncherMode({ OMC_JEV: omcJev, ...STRICT })).toBe(want);
   });
 
   it.each([
     [{ OMC_JEV: 'session-routing:abc', OMC_JEV_SESSION_MODE: 'active' }, 'active'],
     [{ OMC_JEV: 'session-routing:abc' }, 'shadow'],
     [{ OMC_JEV: 'session-routing:off' }, 'off'],
-    [{ OMC_JEV: 'session-routing:active,session-routing:abc' }, 'active'],
     [{ OMC_JEV: 'session-routing:abc', OMC_JEV_SESSION_MODE: 'shadow' }, 'shadow'],
   ])('resolveLauncherMode(%j) gives %s', (env, want) => {
+    expect(resolveLauncherMode({}, env)).toBe(want);
+  });
+
+  it.each([
+    [{ OMC_JEV: 'session-routing:active,session-routing:abc' }, 'shadow'],
+    [{ OMC_JEV: 'session-routing:active,session-routing:abc', ...STRICT }, 'active'],
+  ])('resolveLauncherMode(%j) gives %s: the bad suffix is a shadow entry as released, ignored with the strict switch', (env, want) => {
     expect(resolveLauncherMode({}, env)).toBe(want);
   });
 });
@@ -216,12 +294,14 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
     ['all:active,skill-trigger:shadow,skill-trigger:active,task-size:active,task-size:shadow', { 'skill-trigger': 'active', 'task-size': 'shadow', 'model-routing': 'active' }],
     ['learner-extraction:shadow,task-size:shadow,model-routing:active', { 'learner-extraction': 'shadow', 'task-size': 'shadow', 'model-routing': 'active', 'skill-trigger': 'off' }],
     ...['intent', 'intent:active', 'intent:shadow', 'all:active,intent', 'all:active,intent:abc', 'intent:off,intent:active', 'intent:off,intent', 'all:active,intent:shadow,intent:active', 'all:active,intent:active,intent:shadow'].map(value => [value, { intent: 'off' }]),
-  ])('OMC_JEV=%s', (omcJev, expected) => {
-    for (const [point, want] of Object.entries(expected)) {
-      expect(parseJevEnv(point, env(omcJev)), `${omcJev} ${point}`).toBe(want);
-      expect(pointState(point, parseJevConfig(env(omcJev))), `${omcJev} ${point}`).toBe(want);
-      expect(jevModeFor(point, env(omcJev)), `${omcJev} ${point}`).toBe(want);
-      expect(isJevShadowOptedIn(point, env(omcJev)), `${omcJev} ${point}`).toBe(want !== 'off');
+  ])('OMC_JEV=%s, in both readings', (omcJev, expected) => {
+    for (const extra of [{}, STRICT]) {
+      for (const [point, want] of Object.entries(expected)) {
+        expect(parseJevEnv(point, env(omcJev, extra)), `${omcJev} ${point}`).toBe(want);
+        expect(pointState(point, parseJevConfig(env(omcJev, extra))), `${omcJev} ${point}`).toBe(want);
+        expect(jevModeFor(point, env(omcJev, extra)), `${omcJev} ${point}`).toBe(want);
+        expect(isJevShadowOptedIn(point, env(omcJev, extra)), `${omcJev} ${point}`).toBe(want !== 'off');
+      }
     }
   });
 

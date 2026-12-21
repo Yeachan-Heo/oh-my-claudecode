@@ -167,20 +167,36 @@ describe('handoff module', () => {
     assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --name "s (successor)"` }, context), true);
   });
 
-  it('isLauncherCommand without OMC_JEV_HANDOFF_STRICT: the released grammar; the bare word needs no launcher on PATH; an empty or relative PATH entry in front of the launcher is refused', () => {
+  it('isLauncherCommand without OMC_JEV_HANDOFF_STRICT: the released grammar; the bare word passes with or without the launcher on PATH, also behind an empty or relative entry', () => {
     const dir = tempDir();
     const bin = join(dir, 'bin');
     mkdirSync(bin, { recursive: true });
     writeFileSync(join(bin, 'jev-session'), '');
     const call = 'jev-session --role worker';
-    assert.equal(isLauncherCommand('jev-session --role worker --brief /a --brief /b', { PATH: bin }), true, 'a repeated flag passes as released');
+    assert.equal(isLauncherCommand('jev-session --role worker --brief /a --brief /b', { PATH: bin }), true, 'a repeated flag is still a launcher call; the handoff gate refuses it');
     assert.equal(isLauncherCommand('jev-session --role worker --name x$y', { PATH: bin }), true, 'a dollar sign without a parenthesis passes as released');
     assert.equal(isLauncherCommand(call, { PATH: '/usr/bin' }), true, 'the launcher is not on PATH: the shell fails, as released');
     assert.equal(isLauncherCommand(call, { PATH: bin }), true);
     assert.equal(isLauncherCommand(call, { PATH: `${bin}${delimiter}` }), true, 'an entry after the launcher is never reached');
-    assert.equal(isLauncherCommand(call, { PATH: `${delimiter}${bin}` }), false, 'an empty entry in front: the shell would search the working directory');
-    assert.equal(isLauncherCommand(call, { PATH: `.${delimiter}${bin}` }), false, 'a relative entry in front');
+    assert.equal(isLauncherCommand(call, { PATH: `${delimiter}${bin}` }), true, 'an empty entry in front passes as released; OMC_JEV_HANDOFF_STRICT=1 refuses it');
+    assert.equal(isLauncherCommand(call, { PATH: `.${delimiter}${bin}` }), true, 'a relative entry in front passes as released');
     assert.equal(isLauncherCommand(`${join(bin, 'jev-session')} --role worker`, { PATH: `.${delimiter}${bin}` }), true, 'a path word is not searched on PATH');
+    assert.equal(isLauncherCommand(call, { PATH: `${delimiter}${bin}`, ...STRICT }), false, 'the strict switch refuses the empty entry in front');
+  });
+
+  it('handoff mode without OMC_JEV_HANDOFF_STRICT: a repeated --brief is refused, since the launcher reads the last value; a single --brief passes; an empty PATH entry in front passes as released', () => {
+    const dir = tempDir();
+    const cwd = join(dir, 'proj');
+    mkdirSync(cwd, { recursive: true });
+    const registered = join(cwd, 'HANDOFF.md');
+    writeFileSync(registered, 'x');
+    const context = { cwd, sessionStateDir: join(dir, 'sessions', 's'), state: { handoff_path: registered }, logDir: tempDir(), env: { PATH: LAUNCHER_BIN } };
+    const repeated = `jev-session --role worker --brief ${registered} --brief /etc/hostname --name "s (successor)"`;
+    assert.equal(isLauncherCommand(repeated, { PATH: LAUNCHER_BIN }), true, 'the launcher check itself is the released one');
+    assert.equal(handoffModeTools('Bash', { command: repeated }, context), false, 'a second --brief: the gate would read the first value, the launcher the last');
+    assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --brief=/etc/hostname --name "s (successor)"` }, context), false, 'a second --brief in the = form');
+    assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --name "s (successor)"` }, context), true, 'the registered call passes');
+    assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --name "s (successor)"` }, { ...context, env: { PATH: `${delimiter}${LAUNCHER_BIN}` } }), true, 'an empty PATH entry in front passes as released');
   });
 
   it('modelAlias: Claude model ids to the aliases of the use marker', () => {
