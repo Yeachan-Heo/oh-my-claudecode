@@ -443,6 +443,63 @@ describe('Stop gate regressions', () => {
     });
   });
 
+  describe('autoresearch phase complete', () => {
+    const originalFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+    const skillActiveFixture = {
+      active: true,
+      skill_name: 'tdd',
+      started_at: nowIso(),
+      last_checked_at: nowIso(),
+      reinforcement_count: 0,
+      max_reinforcements: 5,
+      stale_ttl_ms: 15 * 60 * 1000,
+    };
+
+    afterEach(() => {
+      if (originalFallthrough === undefined) {
+        delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+      } else {
+        process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = originalFallthrough;
+      }
+    });
+
+    it('keeps blocking a mission in phase complete while OMC_STOP_GATE_INACTIVE_FALLTHROUGH is unset, as on dev', async () => {
+      delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+      const sessionId = 'autoresearch-complete-unset';
+      writeState(sessionId, 'autoresearch-state.json', {
+        active: true,
+        current_phase: 'complete',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+      writeState(sessionId, 'skill-active-state.json', { ...skillActiveFixture, session_id: sessionId });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('autoresearch');
+    });
+
+    it('releases a mission in phase complete with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1 and lets an active skill block', async () => {
+      process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = '1';
+      const sessionId = 'autoresearch-complete-fallthrough';
+      writeState(sessionId, 'autoresearch-state.json', {
+        active: true,
+        current_phase: 'complete',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+      writeState(sessionId, 'skill-active-state.json', { ...skillActiveFixture, session_id: sessionId });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('skill-active');
+    });
+  });
+
   describe('deactivated scheduled wakeup', () => {
     function writeWakeup(sessionId: string, active: boolean, pending: boolean): void {
       writeState(sessionId, 'scheduled-wakeup-state.json', {

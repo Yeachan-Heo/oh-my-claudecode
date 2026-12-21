@@ -1,0 +1,208 @@
+// Stop gates of the plugin hook (scripts/persistent-mode.mjs) and of its standalone copy (templates/hooks/persistent-mode.mjs):
+// autoresearch phases complete and canceled behind OMC_STOP_GATE_INACTIVE_FALLTHROUGH, the lower-priority fallthrough to an
+// active team, the deactivated scheduled wakeup, and the stop-reason fields behind OMC_TODO_STOP_REASON_FIELDS.
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { spawnSync } from "child_process";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { copyHookLibDir } from "./helpers/hook-lib.js";
+import { provisionStandaloneStateLockBridge } from "../installer/index.js";
+// @ts-expect-error the hook helper module has no type declarations
+import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
+
+const WORKTREE = process.cwd();
+const FUTURE = () => new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+let TMP = "";
+let HOME_DIR = "";
+let PROJECT = "";
+let STATE_DIR = "";
+let STATE_ROOT = "";
+let TEMPLATE_HOOK = "";
+
+// The plugin hook runs from the repository; the template runs from an installed-layout copy with lib/ beside it.
+const HOOKS: Array<[string, () => string]> = [
+  ["plugin hook", () => path.join(WORKTREE, "scripts", "persistent-mode.mjs")],
+  ["standalone template", () => TEMPLATE_HOOK],
+];
+
+beforeAll(async () => {
+  TMP = fs.mkdtempSync(path.join(os.tmpdir(), "omc-stop-gates-"));
+  HOME_DIR = path.join(TMP, "home");
+  PROJECT = path.join(TMP, "project");
+  STATE_DIR = path.join(TMP, "state");
+  const hooksDir = path.join(TMP, "hooks");
+  for (const dir of [path.join(HOME_DIR, ".claude"), PROJECT, STATE_DIR, hooksDir]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(HOME_DIR, ".claude", ".claude.json"), JSON.stringify({ projects: {} }));
+  copyHookLibDir(path.join(hooksDir, "lib"));
+  provisionStandaloneStateLockBridge(WORKTREE, path.join(hooksDir, "lib", "state-lock.mjs"));
+  TEMPLATE_HOOK = path.join(hooksDir, "persistent-mode.mjs");
+  fs.copyFileSync(path.join(WORKTREE, "templates", "hooks", "persistent-mode.mjs"), TEMPLATE_HOOK);
+  process.env.OMC_STATE_DIR = STATE_DIR;
+  try {
+    STATE_ROOT = await resolveOmcStateRoot(PROJECT);
+  } finally {
+    delete process.env.OMC_STATE_DIR;
+  }
+});
+
+afterAll(() => {
+  if (TMP) fs.rmSync(TMP, { recursive: true, force: true });
+});
+
+function hookEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? "",
+    HOME: HOME_DIR,
+    USERPROFILE: HOME_DIR,
+    CLAUDE_CONFIG_DIR: path.join(HOME_DIR, ".claude"),
+    TMPDIR: TMP,
+    TEMP: TMP,
+    TMP: TMP,
+    OMC_STATE_DIR: STATE_DIR,
+    OMC_JEV_LOG_DIR: path.join(TMP, "logs"),
+    OMC_JEV_QUIET: "1",
+    ...extra,
+  };
+}
+
+function newSession(name: string): string {
+  return `gates-${name}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function writeState(sid: string, fileName: string, state: Record<string, unknown>): void {
+  const dir = path.join(STATE_ROOT, "state", "sessions", sid);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, fileName), JSON.stringify({ session_id: sid, project_path: PROJECT, ...state }));
+}
+
+function writeAutoresearch(sid: string, phase: string): void {
+  const now = new Date().toISOString();
+  writeState(sid, "autoresearch-state.json", {
+    active: true,
+    mission_slug: "gates",
+    current_phase: phase,
+    started_at: now,
+    updated_at: now,
+  });
+}
+
+function writeTranscript(sid: string): string {
+  const file = path.join(TMP, `${sid}.jsonl`);
+  const row = JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [{ type: "text", text: "End of turn without tool calls." }] } });
+  fs.writeFileSync(file, row + "\n");
+  return file;
+}
+
+function runStop(hook: string, sid: string, input: Record<string, unknown> = {}, env: Record<string, string> = {}): Record<string, unknown> {
+  const result = spawnSync(process.execPath, [hook], {
+    cwd: PROJECT,
+    input: JSON.stringify({
+      hook_event_name: "Stop",
+      cwd: PROJECT,
+      session_id: sid,
+      stop_hook_active: false,
+      last_assistant_message: "",
+      transcript_path: writeTranscript(sid),
+      ...input,
+    }),
+    env: hookEnv(env),
+    encoding: "utf8",
+    timeout: 120000,
+  });
+  expect(result.status).toBe(0);
+  return JSON.parse(result.stdout || "{}") as Record<string, unknown>;
+}
+
+describe.each(HOOKS)("Stop gates of the %s", (_label, hookOf) => {
+  it("blocks a mission in phase complete while OMC_STOP_GATE_INACTIVE_FALLTHROUGH is unset, as on dev", () => {
+    const sid = newSession("complete-unset");
+    writeAutoresearch(sid, "complete");
+
+    const out = runStop(hookOf(), sid);
+
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toContain("AUTORESEARCH");
+  });
+
+  it("releases a mission in phase complete with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1", () => {
+    const sid = newSession("complete-fallthrough");
+    writeAutoresearch(sid, "complete");
+
+    const out = runStop(hookOf(), sid, {}, { OMC_STOP_GATE_INACTIVE_FALLTHROUGH: "1" });
+
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+  });
+
+  it("lets an active team block ahead of an inactive autoresearch run with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1", () => {
+    const sid = newSession("team-fallthrough");
+    writeAutoresearch(sid, "canceled");
+    const now = new Date().toISOString();
+    writeState(sid, "team-state.json", { active: true, current_phase: "team-exec", started_at: now, updated_at: now });
+
+    const out = runStop(hookOf(), sid, {}, { OMC_STOP_GATE_INACTIVE_FALLTHROUGH: "1" });
+
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toContain("Team mode active");
+  });
+
+  it("does not treat a deactivated wakeup with a future due time as pending work", () => {
+    const sid = newSession("wakeup-off");
+    writeAutoresearch(sid, "executing");
+    writeState(sid, "scheduled-wakeup-state.json", { active: false, pending: false, due_at: FUTURE() });
+
+    const out = runStop(hookOf(), sid);
+
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toContain("AUTORESEARCH");
+  });
+
+  it("still releases for an armed wakeup with a future due time", () => {
+    const sid = newSession("wakeup-on");
+    writeAutoresearch(sid, "executing");
+    writeState(sid, "scheduled-wakeup-state.json", { active: true, pending: true, due_at: FUTURE() });
+
+    const out = runStop(hookOf(), sid);
+
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+  });
+
+  it("matches the hyphenated user-cancel stop reason only with OMC_TODO_STOP_REASON_FIELDS=1", () => {
+    const unset = newSession("hyphen-unset");
+    writeAutoresearch(unset, "executing");
+    expect(runStop(hookOf(), unset, { stop_reason: "user-cancel" }).decision).toBe("block");
+
+    const set = newSession("hyphen-set");
+    writeAutoresearch(set, "executing");
+    const out = runStop(hookOf(), set, { stop_reason: "user-cancel" }, { OMC_TODO_STOP_REASON_FIELDS: "1" });
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+  });
+
+  it("reads the generic reason field for user abort only with OMC_TODO_STOP_REASON_FIELDS=1", () => {
+    const unset = newSession("reason-unset");
+    writeAutoresearch(unset, "executing");
+    expect(runStop(hookOf(), unset, { reason: "user_cancel" }).decision).toBe("block");
+
+    const set = newSession("reason-set");
+    writeAutoresearch(set, "executing");
+    const out = runStop(hookOf(), set, { reason: "user_cancel" }, { OMC_TODO_STOP_REASON_FIELDS: "1" });
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+  });
+
+  it("normalises the rate-limit stop reason only with OMC_TODO_STOP_REASON_FIELDS=1", () => {
+    const unset = newSession("rate-unset");
+    writeAutoresearch(unset, "executing");
+    expect(runStop(hookOf(), unset, { stop_reason: "rate-limit" }).decision).toBe("block");
+
+    const set = newSession("rate-set");
+    writeAutoresearch(set, "executing");
+    const out = runStop(hookOf(), set, { stop_reason: "rate-limit" }, { OMC_TODO_STOP_REASON_FIELDS: "1" });
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+  });
+});
