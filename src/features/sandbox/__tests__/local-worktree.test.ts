@@ -698,6 +698,10 @@ describe('local_worktree sandbox provider', () => {
       osState.home = writableHome;
       const lockPath = sandboxLockPathFor('/tmp/example-registry.json');
       expect(lockPath.startsWith(join(writableHome, '.omc', 'sandbox-locks'))).toBe(true);
+
+      osState.home = join(blocker, 'also-unusable');
+      const fallbackLockPath = sandboxLockPathFor('/tmp/example-registry.json');
+      expect(basename(dirname(fallbackLockPath))).toMatch(/^omc-sandbox-locks-/);
     } finally {
       osState.userHomedir = previous.userHomedir;
       osState.home = previous.home;
