@@ -43,7 +43,7 @@ type StandaloneCallToolRequestRegistrar = (
 ) => void;
 
 // Opt-in groups with a registered tool add one index line naming them; the default server sends no instructions.
-const instructions = optInInstructions(getEnabledTools(process.env.OMC_DISABLE_TOOLS));
+const instructions = optInInstructions(process.env);
 // The ssh group changes its tool description while the server runs (the host list), so it declares listChanged.
 const sshGroupEnabled = isToolGroupEnabled(
   TOOL_CATEGORIES.SSH,
