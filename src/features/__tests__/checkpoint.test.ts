@@ -235,6 +235,18 @@ describe("snapshots seeded from the real index", () => {
     expect(git(dir, ["status", "--porcelain"])).toBe("");
   });
 
+  it("treats exclude paths as literal pathspecs", () => {
+    const dir = makeRepo();
+    const literal = ":(exclude)state";
+    mkdirSync(join(dir, literal));
+    writeFileSync(join(dir, literal, "keep.txt"), "kept\n");
+
+    const id = createCheckpoint(dir, "literal exclude", { exclude: [literal] });
+    const tree = git(dir, ["ls-tree", "-r", "--name-only", id]);
+    expect(tree).toContain("base.txt");
+    expect(tree).not.toContain(`${literal}/keep.txt`);
+  });
+
   it("keeps a submodule that is not checked out", () => {
     const dir = makeRepo();
     // As after a clone without --recurse-submodules: a gitlink and an empty directory.
