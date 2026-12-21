@@ -92,10 +92,8 @@ function normalizeGhHost(host) {
 function ghConfigDir() {
   if (process.env.GH_CONFIG_DIR) return process.env.GH_CONFIG_DIR;
   if (process.env.XDG_CONFIG_HOME) return join(process.env.XDG_CONFIG_HOME, 'gh');
-  const home = homedir();
-  if (process.platform === 'win32') return join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'gh');
-  if (process.platform === 'darwin') return join(home, 'Library', 'Application Support', 'gh');
-  return join(home, '.config', 'gh');
+  if (process.platform === 'win32' && process.env.AppData) return join(process.env.AppData, 'GitHub CLI');
+  return join(homedir(), '.config', 'gh');
 }
 
 function configuredGhHosts() {
