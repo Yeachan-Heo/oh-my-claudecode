@@ -119,9 +119,8 @@ describe.skipIf(process.platform === 'win32')('repo-health remote protocol and c
     });
     const primary = run(repo, '2026-12-16');
     expect(primary.status, primary.stderr).toBe(0);
-    const duplicate = run(worktree, '2026-12-16');
-    expect(duplicate.status).toBe(2);
-    expect(duplicate.stderr).toMatch(/date already present/);
+    const rewrite = run(worktree, '2026-12-16');
+    expect(rewrite.status, rewrite.stderr).toBe(0);
     const nextDay = run(worktree, '2026-12-17');
     expect(nextDay.status, nextDay.stderr).toBe(0);
     const workspaceId = `ws-no-remote-worktree-${createHash('sha256').update('ws-no-remote-worktree').digest('hex').slice(0, 16)}`;

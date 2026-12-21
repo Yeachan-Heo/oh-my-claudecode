@@ -58,6 +58,9 @@ export function writeFakeGh(
         ;;
     esac`;
   const script = `#!/bin/sh
+case "$1 $2" in
+  "repo view") exit 1 ;;
+esac
 if [ -n "$GH_ARGS_LOG" ]; then printf '%s\\n' "$*" >> "$GH_ARGS_LOG"; fi
 case "$1 $2" in
   "issue list")

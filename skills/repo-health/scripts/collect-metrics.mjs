@@ -3,19 +3,20 @@
 // installed and logged in. The file is written only after every gh call succeeds.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
+// Default --date: the last completed UTC day, so its seven-day window is complete.
 // Default FILE: repo-health/<repository-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
 // The repository id keeps sibling repositories that share a workspace state root separate.
 // Merge windows are UTC days: the 7 days that end on --date.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
-// A date that already has a row in the file is rejected (exit 2), so each date appears at most once.
-// Exit codes: 0 row appended; 2 bad arguments, bad date, duplicate date, gh failure, truncated list, lock acquisition failure, or write failure.
+// A rerun for a date that already has a row replaces that row atomically, so one date stays one sample.
+// Exit codes: 0 row written; 2 bad arguments, bad date, gh failure, truncated list, lock acquisition failure, or write failure.
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
@@ -44,16 +45,16 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const WINDOW_DAYS = 7;
 const GH_LIMIT = '1000';
+const LOCK_ATTEMPTS = 200;
 const SUPPORTED_REMOTE_PROTOCOLS = new Set(['ssh:', 'git+ssh:', 'git:', 'http:', 'git+https:', 'https:']);
 
-function localToday() {
-  const now = new Date();
-  const pad = (value) => String(value).padStart(2, '0');
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+// The window of this date ends at the UTC midnight that has most recently passed.
+function lastCompletedUtcDay() {
+  return new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
 }
 
 function parseArgs(argv) {
-  const options = { out: null, date: localToday() };
+  const options = { out: null, date: lastCompletedUtcDay() };
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -196,6 +197,26 @@ function identifierFromCanonical(canonical) {
   return `${name}-${hash}`;
 }
 
+function workingDirectoryId(directory) {
+  const root = resolve(directory);
+  const name = basename(root).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repository';
+  return `${name}-${createHash('sha256').update(root).digest('hex').slice(0, 16)}`;
+}
+
+function viewRepo(target) {
+  try {
+    const stdout = execFileSync('gh', ['repo', 'view', ...(target ? [target] : []), '--json', 'url'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    });
+    const data = JSON.parse(stdout);
+    return data && typeof data.url === 'string' ? canonicalGitRemote(data.url) : '';
+  } catch {
+    return '';
+  }
+}
+
 function readRemotes(gitRoot) {
   const remotes = new Map();
   for (const line of gitText(['remote', '-v'], gitRoot).split('\n')) {
@@ -233,12 +254,21 @@ function remoteSortScore(name) {
 function effectiveGhRepository(cwd) {
   const defaultHost = ghDefaultHost();
   const rawGhRepo = (process.env.GH_REPO || '').trim();
+  const rawParts = rawGhRepo.replace(/\/+$/g, '').split('/');
+  if (rawGhRepo && defaultHost.source === 'default' && rawParts.length === 2 && !rawParts[0].includes(':')) {
+    const viewed = viewRepo(rawGhRepo);
+    if (viewed) return { id: identifierFromCanonical(viewed), repo: viewed };
+  }
   const ghRepo = canonicalRepositorySelector(rawGhRepo, defaultHost.host);
   if (ghRepo) return { id: identifierFromCanonical(ghRepo), repo: ghRepo };
   if (rawGhRepo) throw new Error(`invalid GH_REPO: ${rawGhRepo}`);
   const workTreeRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
   const gitRoot = workTreeRoot || gitText(['rev-parse', '--absolute-git-dir'], cwd);
-  if (!gitRoot) return { id: 'non-git', repo: '' };
+  if (!gitRoot) {
+    const viewed = viewRepo(null);
+    if (viewed) return { id: identifierFromCanonical(viewed), repo: viewed };
+    return { id: workingDirectoryId(cwd), repo: '' };
+  }
   const knownHosts = new Set(['github.com']);
   for (const host of configuredGhHosts()) {
     const normalized = normalizeGhHost(host);
@@ -269,6 +299,8 @@ function effectiveGhRepository(cwd) {
   if (remotes.length > 0) {
     return { id: identifierFromCanonical(remotes[0].canonical), repo: remotes[0].canonical };
   }
+  const viewedDefault = viewRepo(null);
+  if (viewedDefault) return { id: identifierFromCanonical(viewedDefault), repo: viewedDefault };
   const commonDir = workTreeRoot
     ? gitText(['rev-parse', '--path-format=absolute', '--git-common-dir'], gitRoot)
     : '';
@@ -342,21 +374,14 @@ function buildRow(date, repo) {
   return [date, issues.length, openPulls.length, merged.length, median(hours), untriaged].join(',');
 }
 
-// The date column is the first field; the header and blank lines are not dates.
-function hasDate(out, date) {
-  if (!existsSync(out) || statSync(out).size === 0) return false;
-  for (const line of readFileSync(out, 'utf8').split(/\r?\n/)) {
-    if (!line || line === HEADER) continue;
-    if (line.split(',')[0] === date) return true;
-  }
-  return false;
-}
-
-function appendRow(out, row) {
-  const empty = !existsSync(out) || statSync(out).size === 0;
-  const existing = empty ? '' : readFileSync(out, 'utf8');
-  const prefix = empty ? `${HEADER}\n` : existing.endsWith('\n') ? existing : `${existing}\n`;
-  atomicWriteFileSync(out, `${prefix}${row}\n`);
+// Replace the row of an existing date so a rerun leaves one sample per date; append otherwise.
+function writeRow(out, row) {
+  const lines = existsSync(out) && statSync(out).size > 0 ? readFileSync(out, 'utf8').trimEnd().split('\n') : [HEADER];
+  const date = row.split(',', 1)[0];
+  const index = lines.findIndex((line) => line.split(',', 1)[0] === date);
+  if (index === -1) lines.push(row);
+  else lines[index] = row;
+  atomicWriteFileSync(out, `${lines.join('\n')}\n`);
 }
 
 async function main(argv) {
@@ -365,21 +390,18 @@ async function main(argv) {
     const repository = effectiveGhRepository(process.cwd());
     const out = options.out
       ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', repository.id, 'metrics-timeseries.csv');
-    if (hasDate(out, options.date)) throw new Error(`date already present in ${out}: ${options.date}`);
     const row = buildRow(options.date, repository.repo);
     mkdirSync(dirname(out), { recursive: true });
     let outcome = 'unavailable';
     withStateFileLockSync(out, () => {
-      if (hasDate(out, options.date)) {
-        outcome = 'duplicate';
-        return outcome;
-      }
-      appendRow(out, row);
-      outcome = 'appended';
+      writeRow(out, row);
+      outcome = 'written';
       return outcome;
-    });
-    if (outcome === 'duplicate') throw new Error(`date already present in ${out}: ${options.date}`);
-    if (outcome === 'appended') return 0;
+    }, false, LOCK_ATTEMPTS);
+    if (outcome === 'written') {
+      process.stdout.write(`${out}\n`);
+      return 0;
+    }
     throw new Error(`could not lock ${out}`);
   } catch (error) {
     process.stderr.write(`collect-metrics: ${error instanceof Error ? error.message : String(error)}\n`);

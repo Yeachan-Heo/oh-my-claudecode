@@ -113,6 +113,7 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 97 -> 99 canonical when agent-quality and actions-audit (manual
     // skills) shipped as real skill directories; additions, not alias retirements.
+    // Raised 97 -> 98 canonical when repo-health (manual skill) shipped as a real skill directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(101);
     const canonical = all.filter((s) => !s.aliasOf);

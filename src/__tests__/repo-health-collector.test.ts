@@ -87,16 +87,13 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
   });
 
-  it('exits 2 and leaves the file unchanged when the date already has a row', () => {
+  it('replaces the row when the date already has a row', () => {
     const out = join(root, 'duplicate.csv');
     const first = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
     expect(first.status, first.stderr).toBe(0);
-    const before = readFileSync(out, 'utf8');
-    const second = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
-    expect(second.status).toBe(2);
-    expect(second.stderr).toMatch(/date already present/);
-    expect(readFileSync(out, 'utf8')).toBe(before);
-    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    const second = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
   });
 
   it('exits 2 and leaves the CSV unchanged when the series lock cannot be acquired', async () => {
@@ -150,8 +147,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       child.once('exit', (status) => resolve({ status, stderr }));
     });
     const results = await Promise.all([run(), run()]);
-    expect(results.map((result) => result.status).sort()).toEqual([0, 2]);
-    expect(results.find((result) => result.status === 2)?.stderr).toMatch(/date already present/);
+    expect(results.map((result) => result.status)).toEqual([0, 0]);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
@@ -734,7 +730,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(seriesA).not.toBe(seriesB);
   });
 
-  it('defaults to the local date when --date is omitted', () => {
+  it('defaults to the last completed UTC day when --date is omitted', () => {
     const out = join(root, 'default-date.csv');
     const argsLog = join(root, 'default-date.log');
     const wrapper = join(root, 'fixed-clock.mjs');
@@ -747,16 +743,16 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       encoding: 'utf8',
       env: {
         ...process.env,
-        TZ: 'UTC',
+        TZ: 'Pacific/Kiritimati',
         GH_ARGS_LOG: argsLog,
         PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
       },
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-15,4,3,0,,2']);
     const lines = readFileSync(argsLog, 'utf8').split('\n');
     expect(lines.find((line) => line.startsWith('pr list ') && line.includes('--state merged')))
-      .toContain('--search merged:2026-12-10..2026-12-16');
+      .toContain('--search merged:2026-12-09..2026-12-15');
   });
 
   it('exits 2 for malformed dates and invalid timestamps without querying gh', () => {
