@@ -41,8 +41,8 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a project memory directive by id.',
-  [TOOL_CATEGORIES.EDIT]: 'edit: edit_file edits project files by hashline tags or find blocks.',
-  [TOOL_CATEGORIES.DEBUG]: 'debug: debug drives one DAP debugger session (launch, breakpoints, stepping, inspection).',
+  [TOOL_CATEGORIES.EDIT]: 'edit: edit_file.',
+  [TOOL_CATEGORIES.DEBUG]: 'debug: DAP debugger.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
 

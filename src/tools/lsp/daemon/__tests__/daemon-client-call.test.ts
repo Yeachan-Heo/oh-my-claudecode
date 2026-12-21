@@ -45,7 +45,7 @@ describe('LSP daemon client call handling', () => {
     };
 
     const error = await connection
-      .call('lsp_hover', args, { cwd: '/work', signal: controller.signal })
+      .call('lsp_hover', args, { context: { cwd: '/work', groupedOutput: false }, signal: controller.signal })
       .then(
         () => undefined,
         (reason: unknown) => reason,
@@ -98,7 +98,7 @@ describe('LSP daemon client call handling', () => {
           'lsp_hover',
           { file: 'abandoned.ts' },
           {
-            cwd: '/work',
+            context: { cwd: '/work', groupedOutput: false },
             signal: mode === 'abort' ? controller.signal : undefined,
             timeoutMs: mode === 'timeout' ? 20 : undefined,
           },

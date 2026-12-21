@@ -435,11 +435,11 @@ describe('LSP daemon start and attach failures', () => {
     });
   });
 
-  it('a start after a crash replaces the pid file and socket that the dead daemon left', async () => {
+  it('a start after a crash replaces the pid file that the dead daemon left', async () => {
     const paths = pathsIn('crashed');
-    // No process has this pid: the files are what a daemon killed with SIGKILL leaves behind.
+    // No process has this pid: the pid file is what a daemon killed with SIGKILL leaves behind. A socket path that holds a
+    // regular file is refused, so no socket file is written here.
     fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1 }), { mode: 0o600 });
-    fs.writeFileSync(paths.socketPath, '');
 
     await serve(paths, [hoverTool()]);
 
