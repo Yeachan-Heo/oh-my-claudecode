@@ -194,6 +194,17 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
+  it('recognizes risky ATX headings inside blockquotes', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\n> ## Security\n>\n> Entry point: `src/old.ts`.\n');
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'quoted security heading']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
   it('marks a README with an unstaged edit as dirty', () => {
     const cwd = makeRepo();
     appendFileSync(join(cwd, 'README.md'), '\nUnreviewed local note.\n');

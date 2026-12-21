@@ -1205,7 +1205,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:ketchup-video`                         | Catch up as a short subtitled video of slides                                                 |
 | `/oh-my-claudecode:statechart <spec.tla>`                 | Check a TLA+ model and draw the statechart with bug paths                                     |
 | `/oh-my-claudecode:how <subsystem>`                       | Two-pass subsystem walkthrough with file:line citations                                       |
-| `/oh-my-claudecode:learn-codebase [--manifest \| --done <path> \| --remaining]` | Read every text source file of the repository in pages; resume with `--remaining` |
+| `/oh-my-claudecode:learn-codebase [--manifest \| --next [N] \| --done <path>]` | Read every text source file of the repository in pages; resume with `--next` |
 | `/oh-my-claudecode:loft <design-question>`               | Loft the shape before cutting steel: a throwaway artifact answers a design question prose cannot settle |
 | `/oh-my-claudecode:minimal-code-discipline`              | Apply the YAGNI-ladder writing-time discipline while implementing                              |
 | `/oh-my-claudecode:minimal-prose-discipline`             | Apply the writing-time discipline for the agent's own prose                                    |

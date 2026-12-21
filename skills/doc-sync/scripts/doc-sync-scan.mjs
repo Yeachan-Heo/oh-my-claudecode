@@ -174,9 +174,18 @@ function dirtyDocs() {
   return dirty;
 }
 
+function stripBlockquotePrefix(line) {
+  let rest = line;
+  for (;;) {
+    const match = rest.match(/^ {0,3}>[ \t]?(.*)$/);
+    if (match === null) return rest;
+    rest = match[1];
+  }
+}
+
 function riskyHeadings(text) {
   const risky = [];
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/\r?\n/).map(stripBlockquotePrefix);
   const setextUnderline = /^ {0,3}(?:=+|-+)[ \t]*$/;
   const riskyTitle = (title) => {
     if (RISKY_HEADINGS.some((word) => new RegExp(`\\b${escapeRegExp(word)}\\b`, 'i').test(title))) {

@@ -29,7 +29,7 @@ if (cmd === 'api') {
     if (q.includes('-label:plan') && item.labels.some((label) => label.name === 'plan')) return false;
     return true;
   });
-  const total = fixture.total_count ?? matches.length;
+  const total = fixture.page_totals ? (fixture.page_totals[page - 1] ?? fixture.total_count ?? matches.length) : (fixture.total_count ?? matches.length);
   const items = matches.slice((page - 1) * 2, page * 2);
   process.stdout.write(JSON.stringify({ total_count: total, incomplete_results: fixture.incomplete_results === true, items }));
   process.exit(0);
@@ -77,6 +77,7 @@ function comment(body: string) {
 interface Fixture {
   items: (ReturnType<typeof issue> & { pull_request?: object })[];
   total_count?: number;
+  page_totals?: number[];
   incomplete_results?: boolean;
   comments: Record<string, ReturnType<typeof comment>[]>;
   repo?: string;
@@ -212,6 +213,22 @@ describe('plan-clusters issues-snapshot: incomplete snapshot', () => {
 
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('incomplete: 2 of 3');
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+});
+
+describe('plan-clusters issues-snapshot: changing totals', () => {
+  it('exits 1 without writing when total_count shrinks between pages and leaves excess collected items', () => {
+    const fixture: Fixture = {
+      items: [issue(1), issue(2)],
+      total_count: 3,
+      page_totals: [3, 1],
+      comments: {},
+    };
+    const r = run(['--repo', 'octo/demo'], fixture);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('incomplete: total_count changed during pagination');
     expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
   });
 });

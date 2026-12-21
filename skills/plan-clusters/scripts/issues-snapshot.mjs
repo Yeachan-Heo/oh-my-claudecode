@@ -104,7 +104,10 @@ async function listOpen(repo, type) {
     if (result.incomplete_results === true) {
       throw new Error('incomplete: search reported incomplete_results; nothing written, rerun the snapshot');
     }
-    total = result.total_count;
+    if (page === 1) total = result.total_count;
+    else if (result.total_count !== total) {
+      throw new Error('incomplete: total_count changed during pagination; nothing written, rerun the snapshot');
+    }
     let added = 0;
     for (const item of result.items) {
       if (!byNumber.has(item.number)) {
@@ -119,7 +122,7 @@ async function listOpen(repo, type) {
 }
 
 function assertComplete(count, total) {
-  if (count < total) {
+  if (count !== total) {
     throw new Error(`incomplete: ${count} of ${total} open items listed; nothing written, rerun the snapshot`);
   }
 }

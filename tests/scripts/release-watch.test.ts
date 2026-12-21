@@ -290,6 +290,33 @@ describe('start', () => {
     expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8'))).toMatchObject({ commit: SHA });
   });
 
+  it.each([
+    {
+      name: 'a tree target',
+      tagRef: JSON.stringify({ object: { type: 'tree', sha: SHA } }),
+      diagnostic: 'it points to a tree, not a commit',
+    },
+    {
+      name: 'a blob target',
+      tagRef: JSON.stringify({ object: { type: 'blob', sha: SHA } }),
+      diagnostic: 'it points to a blob, not a commit',
+    },
+    {
+      name: 'a commit target with a malformed SHA',
+      tagRef: JSON.stringify({ object: { type: 'commit', sha: 'not-a-sha' } }),
+      diagnostic: 'it points to a commit, not a commit',
+    },
+  ])('rejects $name without writing state or leaving a lock', ({ tagRef, diagnostic }) => {
+    fakeGh({ tagRef });
+
+    const r = runScript(['start', '--repo', 'o/r', '--tag', TAG]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('does not resolve to a commit');
+    expect(r.stderr).toContain(diagnostic);
+    expect(existsSync(statePathOf(TAG))).toBe(false);
+    expect(existsSync(`${statePathOf(TAG)}.lock`)).toBe(false);
+  });
+
   it('rejects an annotated tag chain past the depth limit without writing state or leaving a lock', () => {
     const chainSha = (index: number) => index.toString(16).padStart(40, '0');
     const tagObjects: Record<string, string> = {};
