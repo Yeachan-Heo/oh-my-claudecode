@@ -15,6 +15,7 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from '../cli/commands/public-check.js';
+import { publicBoundaryLockDenial, publicBoundarySnapshotPath } from '../../scripts/lib/public-boundary.mjs';
 
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION_START_SCRIPT = join(process.cwd(), 'scripts', 'session-start.mjs');
@@ -63,9 +64,9 @@ function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.Process
 }
 
 // SessionStart takes the rules snapshot of the session; the hook compares against it.
-function startSession(extraEnv: Record<string, string | undefined> = lockEnv()): void {
+function startSession(extraEnv: Record<string, string | undefined> = lockEnv(), source = 'startup'): void {
   const result = spawnSync(process.execPath, [SESSION_START_SCRIPT], {
-    input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: SESSION_ID, cwd: repo }),
+    input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: SESSION_ID, cwd: repo }),
     env: hookEnv(extraEnv),
     encoding: 'utf8',
     timeout: 60000,
@@ -74,12 +75,12 @@ function startSession(extraEnv: Record<string, string | undefined> = lockEnv()):
   expect(result.status, result.stderr).toBe(0);
 }
 
-function runHook(toolName: string, toolInput: Record<string, unknown>, extraEnv: Record<string, string | undefined> = lockEnv()) {
+function runHook(toolName: string, toolInput: Record<string, unknown>, extraEnv: Record<string, string | undefined> = lockEnv(), omitSession = false) {
   const payload = {
     hook_event_name: 'PreToolUse',
     tool_name: toolName,
     tool_input: toolInput,
-    session_id: SESSION_ID,
+    ...(omitSession ? {} : { session_id: SESSION_ID }),
     tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}`,
     cwd: repo,
   };
@@ -102,6 +103,20 @@ function reasonOf(result: ReturnType<typeof runHook>): string | null {
 
 function bash(command: string, extraEnv?: Record<string, string | undefined>) {
   return runHook('Bash', { command }, extraEnv);
+}
+
+// Gives stdin and stdout the TTY flag for one test; the returned function puts both streams back.
+function stubTty(value: boolean): () => void {
+  const streams = [process.stdin, process.stdout];
+  const before = streams.map((stream) => Object.getOwnPropertyDescriptor(stream, 'isTTY'));
+  for (const stream of streams) Object.defineProperty(stream, 'isTTY', { value, configurable: true });
+  return () => {
+    streams.forEach((stream, index) => {
+      const descriptor = before[index];
+      if (descriptor) Object.defineProperty(stream, 'isTTY', descriptor);
+      else delete (stream as { isTTY?: boolean }).isTTY;
+    });
+  };
 }
 
 beforeAll(() => {
@@ -144,6 +159,18 @@ describe('public boundary lock: external rules file', () => {
     expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toContain('rules-changed');
   });
 
+  it('keeps the snapshot on compact and resume, and takes the current rules on a new startup', () => {
+    writeRules({ orgMarkers: ['Projekt-Tajny'] });
+    startSession();
+    writeRules({ orgMarkers: [] });
+    for (const source of ['compact', 'resume']) {
+      startSession(lockEnv(), source);
+      expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"')), source).toContain('rules-changed');
+    }
+    startSession();
+    expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toBeNull();
+  });
+
   it('denies every send when the external file lies inside the project, and says to move it', () => {
     writeRules({ orgMarkers: [] });
     const inside = join(repo, 'public-rules.json');
@@ -157,29 +184,166 @@ describe('public boundary lock: external rules file', () => {
     }
   });
 
-  it('denies a body file that cannot be read', () => {
+  it('denies a body file that cannot be read, and allows the same call once the file is readable', () => {
     writeRules({ orgMarkers: [] });
     startSession();
-    expect(reasonOf(bash(`gh pr comment 1 --body-file ${join(tmp, 'missing.md')}`))).not.toBeNull();
+    expect(reasonOf(bash(`gh pr comment 1 --body-file ${join(tmp, 'missing.md')}`))).toContain('cannot be read');
+    const readable = join(tmp, 'readable.md');
+    writeFileSync(readable, 'clean\n');
+    expect(reasonOf(bash(`gh pr comment 1 --body-file ${readable}`))).toBeNull();
+  });
+
+  it('denies a gh body read from standard input when it cannot be read', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(bash('gh pr comment 1 -F -'))).toContain('cannot be read');
   });
 
   it('denies a Write to the external rules file', () => {
     writeRules({ orgMarkers: [] });
     startSession();
-    expect(reasonOf(runHook('Write', { file_path: rulesPath, content: '{}' }))).not.toBeNull();
+    expect(reasonOf(runHook('Write', { file_path: rulesPath, content: '{}' }))).toContain('rules-locked');
   });
 
   it('denies a Bash redirect into the external rules file', () => {
     writeRules({ orgMarkers: [] });
     startSession();
-    expect(reasonOf(bash(`echo x > ${rulesPath}`))).not.toBeNull();
+    expect(reasonOf(bash(`echo x > ${rulesPath}`))).toContain('rules-locked');
   });
 
   it('denies an Edit of the configuration file of the Claude config directory', () => {
     writeRules({ orgMarkers: [] });
     startSession();
     const edit = { file_path: join(configDir, '.omc-config.json'), old_string: 'a', new_string: 'b' };
-    expect(reasonOf(runHook('Edit', edit))).not.toBeNull();
+    expect(reasonOf(runHook('Edit', edit))).toContain('rules-locked');
+  });
+
+  it('denies a Bash command that writes the rules with tee, cp, sed -i or mv', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const snapshot = join(stateDir, 'sessions', SESSION_ID, 'public-boundary-rules.json');
+    for (const command of [`echo x | tee ${rulesPath}`, `cp /dev/null ${rulesPath}`, `sed -i s/a/b/ ${rulesPath}`, `mv /dev/null ${snapshot}`]) {
+      expect(reasonOf(bash(command)), command).toContain('rules-locked');
+    }
+  });
+
+  it('denies a Write to the owner of the rules, public-safe-text.mjs', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const owner = join(process.cwd(), 'scripts', 'lib', 'public-safe-text.mjs');
+    expect(reasonOf(runHook('Write', { file_path: owner, content: '' }))).toContain('rules-locked');
+  });
+
+  it('denies every send with rules-changed when the owner of the rules changes after SessionStart', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const owner = join(process.cwd(), 'scripts', 'lib', 'public-safe-text.mjs');
+    const original = readFileSync(owner);
+    writeFileSync(owner, `${original}\n// lock test: owner change\n`);
+    try {
+      expect(reasonOf(bash('gh pr comment 5 --body "see docs"'))).toContain('rules-changed');
+    } finally {
+      writeFileSync(owner, original);
+    }
+  });
+
+  it('denies every send with rules-changed when the publicBoundary section of the configuration changes', () => {
+    const config = join(configDir, '.omc-config.json');
+    writeFileSync(config, JSON.stringify({ publicBoundary: { publicRemotes: ['origin'] } }));
+    try {
+      writeRules({ orgMarkers: [] });
+      startSession();
+      writeFileSync(config, JSON.stringify({ publicBoundary: { publicRemotes: ['upstream'] } }));
+      expect(reasonOf(bash('gh pr comment 5 --body "see docs"'))).toContain('rules-changed');
+    } finally {
+      rmSync(config, { force: true });
+    }
+  });
+
+  it('denies every send when the call carries no session id, since it has no snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(runHook('Bash', { command: 'gh pr comment 5 --body "see docs"' }, lockEnv(), true))).toContain('no rules snapshot');
+  });
+
+  it('refuses with the reason when the external rules file has an unknown key', () => {
+    writeRules({ orgMarkers: [], extra: [] });
+    startSession();
+    expect(reasonOf(bash('gh pr comment 5 --body "see docs"'))).toContain('unknown key: extra');
+  });
+
+  it('refuses with the reason when a rule of the external rules file is not a valid regular expression', () => {
+    writeRules({ orgMarkers: ['('] });
+    startSession();
+    expect(reasonOf(bash('gh pr comment 5 --body "see docs"'))).toContain('not a valid regular expression');
+  });
+
+  it('refuses with the reason when OMC_PUBLIC_BOUNDARY_CONFIG is a relative path', () => {
+    writeRules({ orgMarkers: [] });
+    const env = lockEnv({ OMC_PUBLIC_BOUNDARY_CONFIG: 'public-rules.json' });
+    startSession(env);
+    expect(reasonOf(bash('gh pr comment 5 --body "see docs"', env))).toContain('must be an absolute path');
+  });
+
+  it('denies a gh body that names a private path of the external rules file as local_path', () => {
+    writeRules({ orgMarkers: [], privatePaths: ['/srv/private-tree'] });
+    startSession();
+    const reason = reasonOf(bash('gh pr comment 5 --body "see /srv/private-tree/notes"'));
+    expect(reason).toContain('local_path');
+    expect(reason).not.toContain('/srv/private-tree');
+  });
+
+  it('denies a Bash interpreter one-liner that names the external rules file', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(bash(`python3 -c "open('${rulesPath}','w').write('{}')"`))).toContain('rules-locked');
+  });
+
+  it('denies a Write to a session rules snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const snapshot = join(stateDir, 'sessions', SESSION_ID, 'public-boundary-rules.json');
+    expect(reasonOf(runHook('Write', { file_path: snapshot, content: '{}' }))).toContain('rules-locked');
+  });
+
+  it('denies a Bash redirect into a session rules snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const snapshot = join(stateDir, 'sessions', SESSION_ID, 'public-boundary-rules.json');
+    expect(reasonOf(bash(`echo '{}' > ${snapshot}`))).toContain('rules-locked');
+  });
+
+  it('denies a Bash command that runs --accept-rules from inside the session', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(bash('omc public-check --accept-rules'))).toContain('rules-locked');
+  });
+
+  it('denies a Bash command that names the owner of the rules by full path, or the configuration file by name', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const owner = join(process.cwd(), 'scripts', 'lib', 'public-safe-text.mjs');
+    expect(reasonOf(bash(`cat ${owner}`))).toContain('rules-locked');
+    expect(reasonOf(bash('cat .omc-config.json'))).toContain('rules-locked');
+  });
+
+  it('denies a Write to a project file named like a session snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(runHook('Write', { file_path: join(repo, 'public-boundary-rules.json'), content: '{}' }))).toContain('rules-locked');
+  });
+
+  it('does not take an empty configuration name for a rules file, so a plain command is not denied', () => {
+    const denial = publicBoundaryLockDenial({
+      toolName: 'Bash',
+      toolInput: { command: 'ls' },
+      data: { tool_name: 'Bash', tool_input: { command: 'ls' } },
+      cwd: repo,
+      configPath: '',
+      env: { OMC_PUBLIC_BOUNDARY_CONFIG: rulesPath },
+      snapshotPath: null,
+    });
+    expect(denial).toBeNull();
   });
 
   it('with the lock unset the external file is not read and a write to it is allowed', () => {
@@ -188,6 +352,15 @@ describe('public boundary lock: external rules file', () => {
     startSession(lockEnv(off));
     expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"', lockEnv(off)))).toBeNull();
     expect(reasonOf(runHook('Write', { file_path: rulesPath, content: '{}' }, lockEnv(off)))).toBeNull();
+  });
+
+  it('with the lock unset the Bash name checks, the accept-rules check and the snapshot-name check stay inert', () => {
+    writeRules({ orgMarkers: [] });
+    const off = { OMC_PUBLIC_BOUNDARY_LOCK: undefined };
+    startSession(lockEnv(off));
+    expect(reasonOf(bash('cat .omc-config.json', lockEnv(off)))).toBeNull();
+    expect(reasonOf(bash('omc public-check --accept-rules', lockEnv(off)))).toBeNull();
+    expect(reasonOf(runHook('Write', { file_path: join(repo, 'public-boundary-rules.json'), content: '{}' }, lockEnv(off)))).toBeNull();
   });
 });
 
@@ -218,7 +391,62 @@ describe('public boundary lock: omc public-check and the rules acceptance', () =
     startSession();
     writeRules({ orgMarkers: [] });
     expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toContain('rules-changed');
-    expect(await acceptPublicBoundaryRulesCommand({ cwd: repo })).toBe(0);
+    const restore = stubTty(true);
+    try {
+      expect(await acceptPublicBoundaryRulesCommand({ cwd: repo })).toBe(0);
+    } finally {
+      restore();
+    }
     expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toBeNull();
+  });
+
+  it('--accept-rules refuses to run without a terminal and leaves the snapshot as it was', async () => {
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    vi.stubEnv('OMC_STATE_DIR', stateDir);
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_LOCK', '1');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_CONFIG', rulesPath);
+    writeRules({ orgMarkers: ['Projekt-Tajny'] });
+    startSession();
+    writeRules({ orgMarkers: [] });
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
+    const snapshot = await publicBoundarySnapshotPath(repo, SESSION_ID);
+    expect(snapshot).not.toBeNull();
+    const before = sha256(snapshot as string);
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    const restore = stubTty(false);
+    try {
+      expect(await acceptPublicBoundaryRulesCommand({ cwd: repo })).toBe(2);
+    } finally {
+      restore();
+    }
+    expect(errors.join('\n')).toContain('runs only from a terminal');
+    expect(sha256(snapshot as string)).toBe(before);
+    expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toContain('rules-changed');
+  });
+
+  it('--accept-rules refuses when stdout is piped, even from a terminal, and leaves the snapshot as it was', async () => {
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    vi.stubEnv('OMC_STATE_DIR', stateDir);
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_LOCK', '1');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_CONFIG', rulesPath);
+    writeRules({ orgMarkers: ['Projekt-Tajny'] });
+    startSession();
+    writeRules({ orgMarkers: [] });
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
+    const snapshot = await publicBoundarySnapshotPath(repo, SESSION_ID);
+    expect(snapshot).not.toBeNull();
+    const before = sha256(snapshot as string);
+    const restore = stubTty(true);
+    Object.defineProperty(process.stdout, 'isTTY', { value: false, configurable: true });
+    try {
+      expect(await acceptPublicBoundaryRulesCommand({ cwd: repo })).toBe(2);
+    } finally {
+      restore();
+    }
+    expect(sha256(snapshot as string)).toBe(before);
+    expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toContain('rules-changed');
   });
 });

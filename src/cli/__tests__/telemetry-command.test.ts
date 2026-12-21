@@ -72,7 +72,7 @@ describe('omc telemetry', { timeout: 30_000 }, () => {
     await run('on');
     const { log } = await run('status');
 
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('enabled'));
+    expect(log).toHaveBeenCalledWith('Update telemetry: enabled');
     expect(log).not.toHaveBeenCalledWith(expect.stringContaining('disabled'));
   });
 

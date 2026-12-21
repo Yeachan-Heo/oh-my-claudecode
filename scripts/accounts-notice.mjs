@@ -214,7 +214,10 @@ function main() {
   const cursorDir = join(accountsDir, 'cursors');
   const cursorFile = join(cursorDir, session);
   const cursor = readCursor(cursorFile);
-  for (const change of unseenChanges(changes, cursor)) lines.push(changeText(change));
+  // No cursor: the session's cursor was never written or was swept. A cursor is swept only when its file is older than CURSOR_MAX_AGE_MS, and a
+  // cursor is written with the change it names, so every change older than that window was shown before the sweep: only the window is unseen.
+  const unseen = cursor ? changes : changes.filter((change) => Date.parse(change.t) > now - CURSOR_MAX_AGE_MS);
+  for (const change of unseenChanges(unseen, cursor)) lines.push(changeText(change));
   // The notice is printed before the cursor is written: a cursor that cannot be written makes the change show again, it does not hide the notice.
   if (lines.length > 0) process.stdout.write(`${JSON.stringify({ continue: true, systemMessage: lines.join('\n') })}\n`);
   const next = cursorAfter(changes);

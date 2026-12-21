@@ -146,11 +146,11 @@
       "class": "internal"
     },
     {
-      "name": "OMC_CONTENT_RULES",
+      "name": "OMC_CONTENT_RULES_WHEN",
       "class": "public"
     },
     {
-      "name": "OMC_CONTENT_RULES_WHEN",
+      "name": "OMC_CONTENT_RULES",
       "class": "public"
     },
     {
@@ -196,6 +196,10 @@
     {
       "name": "OMC_DELEGATION_ROUTING_ENABLED",
       "class": "internal"
+    },
+    {
+      "name": "OMC_DESKTOP",
+      "class": "public"
     },
     {
       "name": "OMC_DISABLE_ALIAS_RESOLVER",
@@ -474,6 +478,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_ONNX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_MAX_CHARS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_MAX_LOADED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_THREADS",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_POOL_SESSION_COUNTER",
       "class": "public"
     },
@@ -504,6 +524,10 @@
     {
       "name": "OMC_JOB_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_KNOWLEDGE_MODE",
+      "class": "public"
     },
     {
       "name": "OMC_LOCK_DEBUG",
@@ -542,11 +566,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_MCP_PAYLOAD_FILTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },
     {
       "name": "OMC_MIGRATE_LEGACY_STATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MISSION_BOARD_SERVE",
       "class": "public"
     },
     {
@@ -830,6 +862,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RTK_CHECK",
+      "class": "public"
+    },
+    {
       "name": "OMC_RUNTIME_CLI_PATH",
       "class": "internal"
     },
@@ -859,6 +895,10 @@
     },
     {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SKILL_CURATOR",
       "class": "public"
     },
     {
@@ -899,6 +939,10 @@
     },
     {
       "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },
     {
@@ -1046,8 +1090,20 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEMP_CLEANUP",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TERM_CONTEXT_WINDOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TERM_SESSION",
+      "class": "public"
     },
     {
       "name": "OMC_TEST_BOOT_ID",
@@ -1130,10 +1186,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEMP_CLEANUP",
-      "class": "internal"
-    },
-    {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
       "class": "internal"
     },
@@ -1170,8 +1222,20 @@
       "class": "internal"
     },
     {
+      "name": "OMC_VOICE_TTS_CMD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WORKER_BINARY_ATTEST",
+      "class": "public"
     },
     {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",

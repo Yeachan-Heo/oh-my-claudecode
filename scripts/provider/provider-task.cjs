@@ -108,11 +108,15 @@ const { ProfileError, loadProfile, statePath } = require('./lib/profile.cjs');
 const { executorEnv, isForeignProvider } = require('./lib/env.cjs');
 const { mask, maskSpecific } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
+const { resolveEndpoint } = require('./lib/proxy-state.cjs');
 const { gate } = require('./lib/quota.cjs');
 const { SLOT_MAX_AGE_MS, namesAnotherLife, pauseInForce, startIdentities } = require('./lib/slots.cjs');
 const { failureClass } = require('./lib/failure-class.cjs');
 const { CAUSES, EXIT, FAILURE_CLASSES, STATUSES, taskSubject } = require('./lib/vocab.cjs');
 const { resolveOmcStateRoot } = require('../lib/state-root.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const fail = (code, text) => { console.error(`provider-task: ${mask(text)}`); process.exit(code); }; // messages go through the redaction
 const argv = process.argv.slice(2);
@@ -449,6 +453,8 @@ function doctor() {
   if (!real) fail(EXIT.NO_BINARY, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)');
   const read = settingsLib.readKey(profile, env, helperPath);
   if (read.error) fail(EXIT.MISSING, read.error);
+  // The endpoint and the token the workers use: the worker gateway when one runs, else worker.baseUrl, else the interactive endpoint.
+  const endpoint = resolveEndpoint(profile, env, 'worker');
   const file = join(statePath(profile, env, 'worker-settings'), `doctor-${Date.now()}-${randomUUID().slice(0, 8)}.json`);
   // The context window is read from the built settings.
   let window = String(profile.contextWindow);
@@ -458,7 +464,8 @@ function doctor() {
     const shimEnv = { ...env, OMC_PROVIDER_SHIM_DIR: env.OMC_PROVIDER_SHIM_DIR || settingsLib.shimDir(profile, env, 'worker') };
     const settings = settingsLib.addProvider({}, {
       profile,
-      baseUrl: profile.baseUrl,
+      baseUrl: endpoint.baseUrl,
+      proxyPort: endpoint.viaProxy ? new URL(endpoint.baseUrl).port : undefined,
       helperPath,
       env: shimEnv,
       file,
@@ -476,7 +483,7 @@ function doctor() {
     window = (settings.env && settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) || window;
   } catch (e) { fail(EXIT.CONFIG, `cannot prepare the provider settings (${e.message}); the smoke test is aborted`); }
   // The environment of the child is built from the allow-list of the executor; the key goes in explicitly: a process with the provider key does not get the rest of the environment of the lead.
-  const childEnv = executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: read.key }, profile });
+  const childEnv = executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: endpoint.viaProxy ? endpoint.clientToken : read.key }, profile });
   const args = ['-p', 'Reply with just: ok', '--output-format', 'json', '--model', alias, '--effort', effort, '--settings', file, '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
   const begin = Date.now();
   const w = spawnSync(real, args, { encoding: 'utf8', env: childEnv, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });

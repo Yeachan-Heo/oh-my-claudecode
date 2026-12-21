@@ -51,6 +51,13 @@ describe('bashWriteTargets: write targets by command kind', () => {
     expect(targetsOf(command)).toEqual(expected);
   });
 
+  it.each([
+    ['sed -i after then', 'if true; then sed -i s/a/b/ src/a.ts; fi', ['/ws/src/a.ts']],
+    ['cp after else', 'if false; then echo; else cp new.ts src/a.ts; fi', ['/ws/src/a.ts']],
+  ])('a keyword before the command is skipped: %s', (_label, command, expected) => {
+    expect(targetsOf(command)).toEqual(expected);
+  });
+
   it('every target of a command list, in order', () => {
     expect(targetsOf('echo a > x.ts && cp y.ts z.ts; ls > out.txt')).toEqual(['/ws/x.ts', '/ws/z.ts', '/ws/out.txt']);
   });

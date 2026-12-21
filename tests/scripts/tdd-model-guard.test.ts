@@ -55,6 +55,10 @@ interface HookRun {
   detail: string;
 }
 
+/**
+ * One pre-tool-enforcer hook run. A crash or a stdout that is not one JSON object throws, so no test passes on a hook that did not run
+ * (a crashed hook would otherwise read as an allow).
+ */
 function runHook(payload: Record<string, unknown>, env: Record<string, string>): HookRun {
   const run = spawnSync(process.execPath, [RUN_CJS, join('scripts', 'pre-tool-enforcer.mjs')], {
     cwd: REPO,
@@ -64,11 +68,15 @@ function runHook(payload: Record<string, unknown>, env: Record<string, string>):
     timeout: CHILD_TIMEOUT_MS,
   });
   const detail = run.error?.message ?? run.stderr;
-  let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } = {};
+  if (run.error) throw new Error(`pre-tool-enforcer did not run: ${detail}`);
+  let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } | null = null;
   try {
     output = JSON.parse(run.stdout.trim());
   } catch {
-    return { denied: false, reason: '', detail: `stdout is not one JSON object: ${run.stdout} ${detail}` };
+    output = null;
+  }
+  if (output === null || typeof output !== 'object') {
+    throw new Error(`pre-tool-enforcer printed no decision: stdout ${JSON.stringify(run.stdout)}; stderr ${run.stderr}`);
   }
   const specific = output.hookSpecificOutput;
   return { denied: specific?.permissionDecision === 'deny', reason: specific?.permissionDecisionReason ?? '', detail };
@@ -129,10 +137,16 @@ describe('TDD model check through the production hook entry (command variant, OM
     expect(modelCalls(), 'one model call for the command').toBe(1);
   });
 
-  it('a Bash command with the model check off, or the tdd skill not armed, does not ask the model', () => {
+  it('a Bash command with the model check off does not ask the model', () => {
     runHook(SKILL_TDD, MODEL_ON);
     expect(runHook(BASH_SOURCE('echo x > src/a.ts'), {}).denied, 'model check off').toBe(false);
     expect(modelCalls()).toBe(0);
+  });
+
+  it('a Bash command without the tdd skill armed does not ask the model, and the write passes', () => {
+    const run = runHook(BASH_SOURCE('echo x > src/a.ts'), MODEL_ON);
+    expect(run.denied, `no skill, no refusal: ${run.detail}`).toBe(false);
+    expect(modelCalls(), 'the model is not asked').toBe(0);
   });
 
   it('without the tdd skill the model is not asked', () => {

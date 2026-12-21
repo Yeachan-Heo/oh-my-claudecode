@@ -4,12 +4,13 @@
 // For each grep result line "path:line:text" it adds the function, method or class that holds
 // the line as additional context. With OMC_GREP_GRAPH=1 it also adds the callers and callees of those
 // symbols from the CodeGraph index. The tool output is not changed. Lines without a number (grep
-// run without -n) add nothing. The same search within 10 minutes of an annotated one adds nothing,
+// run without -n) add nothing. A relative path is read from the directory the search ran in: the session directory moved by
+// a `cd` that precedes the search, and a search whose directory cannot be told adds nothing. The same search within 10 minutes of an annotated one adds nothing,
 // so a model that repeats it gets the raw result. The hook always exits 0 and answers with continue: true.
 
 import { createHash } from 'crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
-import { basename, dirname, join, resolve } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
@@ -22,6 +23,7 @@ const BLOCK_MAX_BYTES = 2000;
 const REPEAT_WINDOW_MS = 10 * 60 * 1000;
 const SWEEP_AGE_MS = 24 * 60 * 60 * 1000;
 const SEARCH_COMMANDS = new Set(['grep', 'rg', 'ugrep']);
+const MOVE_COMMANDS = new Set(['cd', 'pushd', 'popd']);
 const HIT_LINE = /^(.+?):([1-9]\d*):/;
 const REPEAT_NOTE = 'Powtórzone to samo zapytanie w ciągu 10 minut nie dostanie tego bloku.';
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -44,35 +46,73 @@ function emit(additionalContext) {
   console.log(JSON.stringify(response));
 }
 
-/** True when the last command of the last pipeline of a Bash command is grep, rg or ugrep. */
-function endsInSearch(command) {
-  const parsed = tokenizeBash(command);
-  if (parsed.errors.length > 0) return false;
-  let stage = [];
-  for (const token of parsed.tokens) {
-    if (token.type === 'op') stage = [];
-    else if (token.type === 'word') stage.push(token);
-  }
-  if (stage.length === 0) return false;
-  return SEARCH_COMMANDS.has(basename(wordValue(stage[0], command)));
+/** The directory a `cd` or `pushd` stage moves to, or null when it cannot be told from the text. */
+function movedTo(directory, stage, command) {
+  if (directory === null) return null;
+  const args = stage.slice(1).map((word) => wordValue(word, command)).filter((value) => value !== '--' && value !== '-L' && value !== '-P');
+  if (args.length !== 1 || args[0] === '-' || /[$`~*?[{+]/.test(args[0])) return null;
+  return resolve(directory, args[0]);
 }
 
 /**
- * The text of the search result and the key of the search, or null when the call is not a search whose
- * output the hook reads. The key is the sha256 of the command, or of the Grep inputs that select the search.
+ * Whether the last command of the last pipeline of a Bash command is grep, rg or ugrep, and the directory it ran in: the
+ * session directory moved by every `cd` or `pushd` that came before it as a command of its own. The directory is null when
+ * it cannot be told (a `cd` with a variable, `-`, no argument, or one that only runs on a failure or in the background).
+ * Returns null when the command does not end in a search.
  */
-function searchOf(data) {
+function searchOf(command, sessionDirectory) {
+  const parsed = tokenizeBash(command);
+  if (parsed.errors.length > 0) return null;
+  let directory = sessionDirectory;
+  let stage = [];
+  // The operator that ends the stage before this one; null at the start of the command.
+  let before = null;
+  let afterPipe = false;
+  let moved = false;
+  let grouped = false;
+  for (const token of parsed.tokens) {
+    if (token.type === 'word') {
+      stage.push(token);
+      continue;
+    }
+    if (token.type !== 'op') continue;
+    // A `cd` behind a reserved word, `!`, `builtin` or `{` has another word first, so the first three words are read.
+    const head = stage.slice(0, 3).map((word) => basename(wordValue(word, command)));
+    if (!SEARCH_COMMANDS.has(head[0]) && head.some((name) => MOVE_COMMANDS.has(name))) {
+      moved = true;
+      // The move is certain only when the shell runs this stage: it starts the command or follows `;` or a newline, and ends the same way.
+      const certain = MOVE_COMMANDS.has(head[0]) && (before === null || before === ';' || before === '\n') && ['&&', ';', '\n'].includes(token.value);
+      // A stage inside a pipeline runs in a subshell, and a `cd` that runs only on a failure or in the background may not apply.
+      if (certain && !afterPipe) directory = head[0] === 'popd' ? null : movedTo(directory, stage, command);
+      else if (!['|', '|&'].includes(token.value) && !afterPipe) directory = null;
+    }
+    if (token.value === '(' || token.value === ')') grouped = true;
+    afterPipe = token.value === '|' || token.value === '|&';
+    before = token.value;
+    stage = [];
+  }
+  if (stage.length === 0 || !SEARCH_COMMANDS.has(basename(wordValue(stage[0], command)))) return null;
+  return { directory: moved && grouped ? null : directory };
+}
+
+/**
+ * The text of the search result, the key of the search and the directory its relative paths are read from, or null
+ * when the call is not a search whose output the hook reads (directory null: the search ran in a directory that cannot
+ * be told). The key is the sha256 of the command, or of the Grep inputs that select the search.
+ */
+function searchOfCall(data, cwd) {
   const input = data.tool_input && typeof data.tool_input === 'object' ? data.tool_input : {};
   const response = data.tool_response && typeof data.tool_response === 'object' ? data.tool_response : {};
   if (data.tool_name === 'Bash') {
-    if (typeof input.command !== 'string' || !endsInSearch(input.command)) return null;
-    if (typeof response.stdout !== 'string') return null;
-    return { text: response.stdout, key: keyOf({ command: input.command }) };
+    if (typeof input.command !== 'string') return null;
+    const search = searchOf(input.command, cwd);
+    if (search === null || typeof response.stdout !== 'string') return null;
+    return { text: response.stdout, key: keyOf({ command: input.command }), directory: search.directory };
   }
   if (data.tool_name === 'Grep') {
     if (response.mode !== 'content' || typeof response.content !== 'string') return null;
     const { pattern, path, glob, type, output_mode: outputMode } = input;
-    return { text: response.content, key: keyOf({ pattern, path, glob, type, output_mode: outputMode }) };
+    return { text: response.content, key: keyOf({ pattern, path, glob, type, output_mode: outputMode }), directory: cwd };
   }
   return null;
 }
@@ -99,9 +139,14 @@ function hitsOf(text) {
   return hits;
 }
 
+// The functions come from dist modules already shipped on dev, which re-export them (src/tools/ast-tools.ts). The
+// CodeGraph loader uses the module the enclosing loader already imported: the opt-in tools module pulls in every
+// opt-in tool and does not fit the hook's 2.5 s budget. Until the next release build carries the re-exports, the
+// function is absent and the hook degrades as when a module is missing.
 async function loadEnclosingSymbols() {
   try {
-    return await import(pathToFileURL(join(pluginRoot, 'dist', 'features', 'enclosing-symbol', 'index.js')).href);
+    const mod = await import(pathToFileURL(join(pluginRoot, 'dist', 'tools', 'ast-tools.js')).href);
+    return typeof mod.enclosingSymbols === 'function' ? mod : null;
   } catch {
     return null;
   }
@@ -109,7 +154,8 @@ async function loadEnclosingSymbols() {
 
 async function loadCodegraphTools() {
   try {
-    return await import(pathToFileURL(join(pluginRoot, 'dist', 'tools', 'codegraph-tools.js')).href);
+    const mod = await import(pathToFileURL(join(pluginRoot, 'dist', 'tools', 'ast-tools.js')).href);
+    return typeof mod.codegraphExecutable === 'function' && typeof mod.runCodegraphCli === 'function' ? mod : null;
   } catch {
     return null;
   }
@@ -120,7 +166,7 @@ async function loadCodegraphTools() {
  * readable hit is outside a symbol), skipped-unsupported, skipped-size, unavailable (ast-grep does not load),
  * error, timeout (the budget ran out; no line is kept). targets: the distinct symbols of the annotated lines.
  */
-async function annotate(hits, cwd, deadline) {
+async function annotate(hits, directory, deadline) {
   const enclosing = await loadEnclosingSymbols();
   if (!enclosing) return { status: 'unavailable', lines: [], targets: [] };
   const linesByFile = new Map();
@@ -134,7 +180,7 @@ async function annotate(hits, cwd, deadline) {
   let readable = false;
   for (const [file, numbers] of linesByFile) {
     if (Date.now() > deadline) return { status: 'timeout', lines: [], targets: [] };
-    const result = enclosing.enclosingSymbols(resolve(cwd, file), numbers);
+    const result = enclosing.enclosingSymbols(resolve(directory, file), numbers);
     if (result.status === 'skipped') {
       skipped ??= `skipped-${result.reason === 'size' ? 'size' : 'unsupported'}`;
       continue;
@@ -162,6 +208,12 @@ function refText(ref) {
   const file = ref.filePath ?? ref.file;
   const line = ref.startLine ?? ref.line;
   return `${String(ref.name)} (${String(ref.kind)}) ${String(file)}:${String(line)}`;
+}
+
+/** Whether `directory` is `cwd` or lies below it: the CodeGraph index of `cwd` covers only that tree. */
+function insideProject(cwd, directory) {
+  const rel = relative(cwd, directory);
+  return rel === '' || (rel.split(sep)[0] !== '..' && !isAbsolute(rel));
 }
 
 /** The newest modification time of the CodeGraph index (the .codegraph directory and its entries), or null. */
@@ -198,10 +250,10 @@ async function cliRefs(tools, executable, op, name, cwd, timeoutMs) {
 }
 
 /**
- * The graph lines for up to GRAPH_MAX_SYMBOLS targets: their callers and callees from CodeGraph. Nothing when the
+ * The graph lines for up to GRAPH_MAX_SYMBOLS targets (files named relative to `directory`): their callers and callees from CodeGraph. Nothing when the
  * index is missing, the CLI is not found, or the file is newer than the index. A failed call drops only its line.
  */
-async function graphLines(targets, cwd, deadline) {
+async function graphLines(targets, cwd, deadline, directory) {
   const indexed = indexTime(cwd);
   if (indexed === null) return [];
   const tools = await loadCodegraphTools();
@@ -216,7 +268,7 @@ async function graphLines(targets, cwd, deadline) {
   let bytes = Buffer.byteLength(GRAPH_HEADING);
   for (const { name, file } of targets.slice(0, GRAPH_MAX_SYMBOLS)) {
     try {
-      if (statSync(resolve(cwd, file)).mtimeMs > indexed) continue;
+      if (statSync(resolve(directory, file)).mtimeMs > indexed) continue;
     } catch {
       continue;
     }
@@ -336,7 +388,8 @@ async function main() {
     return emit(null);
   }
   if (!switchOn('OMC_GREP_CONTEXT') || !data || typeof data !== 'object') return emit(null);
-  const search = searchOf(data);
+  const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+  const search = searchOfCall(data, cwd);
   if (search === null) return emit(null);
   const hits = hitsOf(search.text);
   if (hits.length === 0) return emit(null);
@@ -347,13 +400,18 @@ async function main() {
     recordLast('skipped-repeat', data.tool_name, now);
     return emit(null);
   }
-  const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+  // A relative path joined to the wrong directory names the wrong function: without the directory the search ran in, no block.
+  if (search.directory === null) {
+    recordLast('skipped-cwd', data.tool_name, now);
+    return emit(null);
+  }
   const deadline = now + BUDGET_MS;
-  const { status, lines, targets } = await annotate(hits, cwd, deadline);
+  const { status, lines, targets } = await annotate(hits, search.directory, deadline);
   recordLast(status, data.tool_name, now);
   if (status !== 'annotated') return emit(null);
   rememberSearch(file, search.key, now);
-  const graph = switchOn('OMC_GREP_GRAPH') ? await graphLines(targets, cwd, deadline) : [];
+  // The graph is read from the index of the session directory, so a search moved out of that tree gets none.
+  const graph = switchOn('OMC_GREP_GRAPH') && insideProject(cwd, search.directory) ? await graphLines(targets, cwd, deadline, search.directory) : [];
   return emit(blockOf(lines, graph));
 }
 

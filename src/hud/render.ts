@@ -557,6 +557,7 @@ export async function render(
   if (enabledElements.accountPool && context.accountPool) {
     rendered.set("accountPool", renderAccountPool(context.accountPool));
   }
+
   if (enabledElements.attention && context.attention) {
     const attention = renderAttention(context.attention);
     if (attention) rendered.set("attention", attention);

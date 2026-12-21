@@ -304,20 +304,20 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 5,
+            "timeout": 25,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
-              "stop"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/stop-dispatch.mjs"
             ]
           },
           {
             "type": "command",
             "command": "node",
-            "timeout": 25,
+            "timeout": 5,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/stop-dispatch.mjs"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "stop"
             ]
           }
         ]

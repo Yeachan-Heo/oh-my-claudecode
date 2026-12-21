@@ -72,7 +72,8 @@ const MULTI_SLASH_LOCAL_PATH = new RegExp(
   'gi',
 );
 const REMOTE_LOCATION = /\b(?:https?|file|s3|gs|tos|hdfs):\/\//gi;
-const CATEGORIZED_LOCAL_PATH = /\/Users\//g;
+// A home path starts a path, so `/Users/` inside a repository path (`src/models/Users/x.ts`, `/api/Users/42`) is not one.
+const CATEGORIZED_LOCAL_PATH = /(?<![A-Za-z0-9_.-])\/Users\//g;
 const HTTP_URL = new RegExp(String.raw`\bhttps?://${TOKEN_RUN}+`, 'gi');
 const EXPLICIT_PATH_PREFIX_AT_END = /(?<![\w:])path:[\\/]$/i;
 
@@ -107,7 +108,7 @@ function maskHttpUrlPaths(text) {
   });
 }
 
-function compileExpressions(name, expressions, flags) {
+export function compileExpressions(name, expressions, flags) {
   return expressions.map((expression, index) => {
     if (typeof expression !== 'string' || expression === '') {
       throw new TypeError(`${name}[${index}] must be a non-empty regular expression string`);
