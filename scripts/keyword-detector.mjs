@@ -2162,15 +2162,15 @@ const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.ques
 
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
-const NO_RECALL_NOTE = 'OMC: no-recall: this prompt runs without memory recall.';
+const NO_RECALL_NOTE = 'OMC: no-recall: no learned skills for this prompt.';
 
 /** The reason of the `omc: help` block: the forms of the record commands and the session's state. */
 function recordHelpReason(offRecord) {
   return [
     'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
-    '- omc: off-record: this session sends nothing out and writes no memory',
+    '- omc: off-record: this session sends nothing out and writes no <remember> entry or wiki capture',
     '- omc: on-record: this session sends again',
-    '- omc: no-recall <prompt>: this prompt runs without memory recall',
+    '- omc: no-recall <prompt>: no learned skills for this prompt',
     '- omc: help: this list',
     `off-record: ${offRecord ? 'yes' : 'no'}`,
     'This prompt was not sent to the model. It stays in the host transcript.',

@@ -102,7 +102,7 @@ Separate hook names with commas to skip only those hooks.
 With `OMC_OFF_RECORD=1` (default off), a prompt whose first line is one of these commands is handled by the hooks:
 
 - `omc: off-record` / `omc: on-record`: an off-record session sends nothing out (notifications, Jev) and writes no `<remember>` entry or wiki capture. The state is kept per session.
-- `omc: no-recall <prompt>`: this prompt gets no learned skill, and the hook adds a note that it runs without memory recall. The rest of the prompt is handled as usual.
+- `omc: no-recall <prompt>`: this prompt gets no learned skills, and the hook adds a note saying so. Project memory, the wiki index, auto-memory and CLAUDE.md still load for it. The rest of the prompt is handled as usual.
 - `omc: help`: blocks the prompt with the list of these forms and the session's state. The host keeps the prompt in its transcript.
 
 ## Five-hour limit guard (opt-in, not part of the plugin hook set)

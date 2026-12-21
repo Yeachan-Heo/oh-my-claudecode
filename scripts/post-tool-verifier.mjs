@@ -1392,7 +1392,7 @@ async function main() {
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
-      // An off-record session (OMC_OFF_RECORD=1) writes no memory.
+      // An off-record session (OMC_OFF_RECORD=1) writes no <remember> entry.
       if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory);
     }
 

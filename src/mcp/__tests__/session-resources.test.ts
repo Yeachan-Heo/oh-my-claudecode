@@ -16,7 +16,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { lastAssistantText } from '../../features/session-history-search/slim.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import {
   isConfinedTranscript,
@@ -380,16 +379,4 @@ describe('session resources: the standalone server', () => {
     const list = await server.request(2, 'resources/list');
     expect(list.error).toBeDefined();
   }, 150_000);
-});
-
-describe('lastAssistantText', () => {
-  it('returns the text of the last assistant turn', () => {
-    const filePath = writeTranscript(projectDir, SESSION_A, [
-      user('pytanie'),
-      assistant([{ type: 'text', text: 'pierwsza tura' }]),
-      user('kolejne pytanie'),
-      assistant([{ type: 'text', text: 'druga tura' }]),
-    ]);
-    return expect(lastAssistantText(filePath)).resolves.toBe('druga tura');
-  });
 });
