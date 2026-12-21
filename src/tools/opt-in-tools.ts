@@ -36,7 +36,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip files.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list and conflict_resolve handle merge conflicts.',
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
-  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view reads MRs, issues, files, pipelines, search.',
+  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view reads MRs, issues, pipelines, files.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph answers questions about the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
@@ -45,9 +45,9 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
-  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a project memory directive by id.',
-  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
-  [TOOL_CATEGORIES.X]: 'x: x_read reads X posts, profiles or search via xAI.',
+  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
+  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list, artifact_delete: public file URLs.',
+  [TOOL_CATEGORIES.X]: 'x: x_read reads X posts via xAI.',
 };
 
 /**
