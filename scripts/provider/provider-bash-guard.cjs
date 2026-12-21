@@ -1439,9 +1439,11 @@ function shellHeredocBodies(command, depth = 0) {
     }
     return null;
   };
+  // The word the shell runs after quote decoding: ANSI-C spans ($'bash') and quoted words are decoded before the program is compared with the shell names.
+  const receiverWord = (word) => decodeAnsiC(word).replace(/\$(["'])/g, '$1').replace(/["'\\]/g, '');
   const commandsReadScript = (inner) => {
     for (const segment of inner.split(/[\n;&|{}()]+/)) {
-      const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean)).map((w) => w.replace(/["'\\]/g, ''));
+      const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean)).map(receiverWord);
       if (SHELLS.has(programWord(words)) && !shellHasCommandOption(words)) return true;
     }
     return false;
@@ -1463,7 +1465,7 @@ function shellHeredocBodies(command, depth = 0) {
       if (inner !== null) return { words: [inner.trim() || 'true'], shell: commandsReadScript(inner) };
     }
     if (/(?:^|\s)(?:fi|done|esac)$/.test(receiver)) return { words: [receiver], shell: commandsReadScript(receiver) };
-    const words = withoutRedirects(trimmed.split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean)).map((w) => w.replace(/["'\\]/g, ''));
+    const words = withoutRedirects(trimmed.split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean)).map(receiverWord);
     return { words, shell: SHELLS.has(programWord(words)) && !shellHasCommandOption(words) };
   };
   // the receiver is the command of the statement, before the operator or, when the redirect leads the statement (<<'EOF' bash), behind its delimiter word
@@ -1559,7 +1561,22 @@ function shellHeredocBodies(command, depth = 0) {
           if (source[n] === '"') { k = n - 1; continue; } // $"" is a double-quoted word: parse the quote on the next turn
         }
         if (c === "'") { k++; while (k < source.length && source[k] !== "'") { word += source[k]; k++; } j = Math.min(k + 1, source.length); continue; }
-        if (c === '"') { k++; while (k < source.length && source[k] !== '"') { if (source[k] === '\\' && k + 1 < source.length) { word += source[k + 1]; k += 2; continue; } word += source[k]; k++; } j = Math.min(k + 1, source.length); continue; }
+        if (c === '"') {
+          k++;
+          while (k < source.length && source[k] !== '"') {
+            if (source[k] === '\\' && k + 1 < source.length) {
+              const next = source[k + 1];
+              if (next === '\n') { k += 2; continue; }
+              word += '$`"\\'.includes(next) ? next : `\\${next}`; // in double quotes a backslash escapes only $ ` " \ (and the newline), so `echo \#` keeps its backslash
+              k += 2;
+              continue;
+            }
+            word += source[k];
+            k++;
+          }
+          j = Math.min(k + 1, source.length);
+          continue;
+        }
         if (c === '\\' && k + 1 < source.length) { word += source[k + 1]; k++; j = k + 1; continue; }
         if (/[ \t\n;&|<>()]/.test(c)) { j = k; break; }
         word += c;

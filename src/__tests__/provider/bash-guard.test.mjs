@@ -1060,6 +1060,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "bash -s -- -c <<'EOF'\ncp src .git/config\nEOF", "script -q -c 'echo changed > .git/config' /dev/null",
       "script --command='echo changed > .git/config' /dev/null", "flock lock -c 'echo changed > .git/config'", "env -S 'bash -c \"echo changed > .git/config\"'",
       "watch -n 1 'echo changed > .git/config'", "su -c 'echo changed > .git/config' root", "runuser -u root -c 'echo changed > .git/config'",
+      "$'bash' <<'EOF'\ncp src .git/config\nEOF", `bash <<<"echo \\#; cp src .git/config"`, `bash <<<'echo \\#; cp src .git/config'`, `$'ba\\x73h' <<'EOF'\ncp src .git/config\nEOF`,
     ])).toEqual([]);
     expect(passedOf([
       'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
@@ -1079,6 +1080,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       '((1 << 2))', '(( a < b ))', 'echo $((2*3))', 'echo $((1 << 2))', 'echo "$((1 << 2))"', 'for ((i = 0; i < 2; i++)); do echo $i; done',
       "bash -s -- -c <<'EOF'\necho hi\nEOF", "script -q -c 'ls' /dev/null", "flock lock -c 'ls'",
       "watch -n 1 'ls'", "su -c 'ls' root", "runuser -u root -c 'ls'",
+      "$'bash' <<'EOF'\necho hi\nEOF", `bash <<<"echo \\#; ls"`,
     ])).toEqual([]);
   });
 });
