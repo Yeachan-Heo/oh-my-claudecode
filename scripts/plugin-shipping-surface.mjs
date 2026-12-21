@@ -19,7 +19,6 @@ const MODULE_EXTENSIONS = new Set(['.js', '.cjs', '.mjs']);
 const DECLARATION_EXTENSION = '.d.ts';
 const RESOLVABLE_EXTENSIONS = ['.js', '.cjs', '.mjs', '.json', '.d.ts'];
 const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
-  'bridge/repo-map-refresh.cjs',
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
 ]);
@@ -451,8 +450,6 @@ function collectRuntimeClosure(root, initialPaths, standaloneBundles) {
     if (isModulePath(repoPath) || isDeclarationPath(repoPath)) {
       const references = moduleReferences(source, repoPath);
       for (const generatedPath of references.generated) {
-        // An optional payload named by a module is required only when it exists: the module degrades without it.
-        if (OPTIONAL_BRIDGE_PAYLOADS.includes(generatedPath) && !existsSync(join(root, generatedPath))) continue;
         if (!requiredPaths.has(generatedPath)) queue.push(generatedPath);
       }
       if (!standaloneBundles.has(repoPath)) {
