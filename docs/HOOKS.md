@@ -285,14 +285,14 @@ Without this registration the overlay still applies from SessionStart, and a mod
 
 ### Tool pruning (`scripts/lib/toolprune.mjs`)
 
-Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root (`cwd`) with each session's tool counts in the session statistics file; with it off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
+Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project as the `cwd` of the session's first call, with each session's tool counts in the session statistics file (a later `cd` does not move the session to another project); with it off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
 
 A candidate is proposed when none of the last `OMC_TOOLPRUNE_SESSIONS` sessions of the project, each with at least `OMC_TOOLPRUNE_MIN_CALLS` calls, used it. Fewer qualifying sessions propose nothing.
 
 - `omc toolprune status` shows the mode and whether the project is quiet (read only).
 - `omc toolprune propose` lists the proposal (needs `propose` or `apply`).
 - `omc toolprune apply` writes the proposal as `permissions.deny` into `.claude/settings.local.json` of the project (needs `apply`). It is refused while a session of the project was active within `OMC_TOOLPRUNE_QUIET_MINUTES`, and it refuses a settings file that is not valid JSON, leaving the file unchanged.
-- `omc toolprune restore` removes only the deny rules that `apply` added, recorded in `.omc/state/toolprune.json`. It is not sticky: with `OMC_TOOLPRUNE=apply` still set, the next quiet `SessionStart` writes the same rules again. Unset `OMC_TOOLPRUNE` to keep them off.
+- `omc toolprune restore` removes only the deny rules that `apply` added, recorded in one file per project, `state/toolprune/<hash of the project path>.json`, under the `.omc` state root: the anchored root of the project inside git or a workspace (the same root as the other state files, shared by the projects of that repository or workspace), or the project's own `.omc` outside git. Each project keeps its own file, so restoring one project never touches another's rules. It is not sticky: with `OMC_TOOLPRUNE=apply` still set, the next quiet `SessionStart` writes the same rules again. Unset `OMC_TOOLPRUNE` to keep them off.
 - At `SessionStart`, mode `apply` writes the proposal once the project has been quiet for the window, and adds one line that names the number of tools and the restore command. Mode `propose` and unset write nothing.
 
 | Variable | Default | Meaning |
@@ -395,6 +395,7 @@ Fires when Claude finishes a response.
 |--------|------|---------|
 | `context-guard-stop.mjs` | Blocks Stop to suggest `/compact` at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%) | 5s |
 | `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift, and with `OMC_PLAN_TURN_GUARD=1` a plan-mode turn that ends with neither AskUserQuestion nor ExitPlanMode | 10s |
+| `text-toolcall-guard.mjs` | Opt-in (`OMC_TEXT_TOOLCALL_GUARD=1`): blocks a tool call written as text in the final answer (`<tool_call>`, `<function_calls>`, `<invoke name=`, `[TOOL_CALLS]`, a bare call object line), outside code. A Stop that continues another Stop hook (`stop_hook_active` is true) is let through, so the guard checks the first Stop of a turn only | 3s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
 
@@ -1025,6 +1026,18 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 |----------|---------|-------------|
 | `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
 | `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
+
+### Computer use over qwen-cua-driver (`OMC_COMPUTER=1`)
+
+Set `OMC_COMPUTER` to `1` to add three checks for the MCP tools whose server name contains `cua` (for example `mcp__qwen-cua-driver__type_text`; a tool such as `mcp__ops__evacuate_nodes` is not matched). Without it, each hook answers as before. The switch is off by default. The matcher is `^mcp__(?:(?!__).)*cua`, the same rule the scripts apply.
+
+- `computer-guard.mjs` (PreToolUse, a trusted Worker in `run.cjs`) denies `launch_app` of a terminal or a password manager (by the `name`, `launch_path` or `bundle_id` field, matched against the display name, path or bundle id) and a text-entry tool (`type_text`, `paste`, `set_value`) whose text holds a credential by its form (the `maskHighConfidenceSecrets` profile). The reason never repeats the text. It is a best-effort advisory guard, not a boundary: the terminal and password-manager lists are not exhaustive, and key chords (`press_key`, `hotkey`) are not checked.
+- `computer-observe.mjs` (PostToolUse, through `composeToolOutput`): the text block of a snapshot that holds an element tree (`[N]` rows) is cut to 12000 bytes. The rows that carry the bare word `focused` (the driver's focus field) are kept, and a line says how many rows were cut and that `get_window_state` with `query` or `max_elements` reads the rest. Image blocks (screenshots) are not changed. The replacement follows the MCP rule of the masking above.
+- `post-tool-use-failure.mjs` (PostToolUseFailure): after a window-not-found error (`window_target_not_found`, `window_id_not_found`, `px_window_not_found`, or the stale-window text "is stale or no longer running") the guidance says the window was not found; after a `permission_denied` error (also its `accessibility_`, `screen_recording_` and `tcc_` forms) it says permission was denied.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_COMPUTER` | (unset, off) | `1` enables the three checks above. Any other value leaves the hooks unchanged. |
 
 ## Magic Keywords
 

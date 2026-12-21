@@ -193,6 +193,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'pr', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Advisory PR-body assembly from existing verify evidence; never recollects evidence or gates delivery.' }),
   entry({ name: 'refit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked retrospective; only lands findings approved by the user.' }),
   entry({ name: 'session-audit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked premise audit by a critic in a fresh context; writes only its own verdict files under the OMC state root.' }),
+  entry({ name: 'compress-file', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only prompt compression; the checker script blocks losses and apply overwrites the file only after user approval, with a backup (rules adapted from oh-my-pi, MIT).' }),
   entry({ name: 'session-flow', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked session reorientation; updates only its own session-flow Tasks.' }),
   entry({ name: 'handoff', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked handoff file for a fresh session; writes one file, loaded once after /clear when OMC_HANDOFF=1.' }),
   entry({ name: 'map', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Router over shipped skills; routes and never executes.' }),
@@ -287,6 +288,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'task-list', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in via OMC_TASK_LIST=1; with the switch off it only names the host task tools.' }),
   entry({ name: 'trace', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
   entry({ name: 'standup', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in cross-branch standup: branches talk through one room file in the git common directory; the facilitator never merges.' }),
+  entry({ name: 'computer-use', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Desktop control skill over the opt-in qwen-cua-driver MCP server (OMC_COMPUTER=1); the PreToolUse guard in scripts/computer-guard.mjs is a best-effort advisory check, not a boundary.' }),
   entry({ name: 'co-change', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked companion-file check for a diff; reports missing files, never edits.' }),
   entry({ name: 'pr-program', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in PR program inventory across repositories with a stored baseline; read-only on GitHub, reports material changes, never merges (ported from loopx, Apache-2.0).' }),
 ];

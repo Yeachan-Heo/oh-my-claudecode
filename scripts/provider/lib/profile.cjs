@@ -6,7 +6,8 @@
 
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { join, resolve } = require('node:path');
+const { isAbsolute, join, resolve } = require('node:path');
+const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
 const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
@@ -107,6 +108,13 @@ const PROFILE_DEFAULTS = Object.freeze({
     journalMaxBytes: 8 * 1024 * 1024,
     sharedDir: null,
     fallbackProfile: null,
+  }),
+  batch: Object.freeze({ baseUrl: null, wireApi: null, apiKeyEnv: null }),
+  router: Object.freeze({
+    enabled: false,
+    module: null,
+    virtualModels: Object.freeze([]),
+    timeoutMs: 2000,
   }),
   moa: Object.freeze({ presets: Object.freeze({}) }),
 });
@@ -213,7 +221,11 @@ const TIER = {
   id: rule.str,
   name: rule.str,
   description: rule.str,
+  contextWindow: rule.int(1),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
+  toolShim: rule.bool,
 };
+const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
 // Schema tree: a function validates a leaf; a nested object describes an object section.
 const SCHEMA = {
@@ -340,6 +352,18 @@ const SCHEMA = {
     sharedDir: rule.nullableStr,
     fallbackProfile: rule.nullableStr,
   },
+  // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
+  batch: {
+    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    wireApi: rule.nullableStr,
+    apiKeyEnv: rule.nullableStr,
+  },
+  router: {
+    enabled: rule.bool,
+    module: rule.nullableStr,
+    virtualModels: rule.strs,
+    timeoutMs: rule.int(1, 2 ** 31),
+  },
   moa: (v, p) => normalizeMoa(v, p, fail),
 };
 
@@ -451,6 +475,10 @@ const ENV_OVERRIDES = [
   ['OMC_PROVIDER_STATE_DIR', 'stateDir', rule.str],
   ['OMC_PROVIDER_POOL_DIR', 'quota.pool.dir', rule.str],
   ['OMC_PROVIDER_STOP_PATTERN', 'quota.stopPattern', (v, p) => rule.regexes([v], p)[0]],
+  // Batch engine (provider-batch): the wire, the endpoint and the name of the key variable, for one run without editing the profile.
+  ['OMC_BATCH_PROVIDER', 'batch.wireApi', rule.str],
+  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.url],
+  ['OMC_BATCH_API_KEY_ENV', 'batch.apiKeyEnv', rule.str],
 ];
 
 function requireFields(profile, name) {
@@ -464,10 +492,41 @@ function requireFields(profile, name) {
   for (const tier of ['opus', 'sonnet', 'haiku']) {
     if (profile.models[tier] !== undefined) need(typeof profile.models[tier].id === 'string' && profile.models[tier].id.trim() !== '', `models.${tier}.id`);
   }
+  // A profile translates all of its tiers or none: a mix would send one tier to the translated route and another to <baseUrl>/v1/messages.
+  const wireOf = (tier) => (profile.models[tier] ?? profile.models.sonnet).wireApi ?? 'anthropic';
+  for (const tier of TIERS) {
+    const translatedTier = wireOf(tier) !== 'anthropic';
+    if (translatedTier !== (wireOf('opus') !== 'anthropic')) {
+      throw new ProfileError('bad_field', `provider profile "${name}" mixes wireApi values: models.${tier}.wireApi is "${wireOf(tier)}" but models.opus.wireApi is "${wireOf('opus')}"; set one value on every tier, or none`);
+    }
+  }
 }
 
 // The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
 // another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
+// The router needs an absolute module path and at least one virtual model id, and a virtual id is not a model id of the profile.
+function checkRouter(profile, name) {
+  const router = profile.router;
+  if (!router.enabled) return;
+  const field = `profiles.${name}.router`;
+  if (router.module === null || !isAbsolute(router.module)) throw new ProfileError('bad_field', `provider profile field ${field}.module: expected an absolute path when router is enabled`);
+  if (router.virtualModels.length === 0) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected at least one id when router is enabled`);
+  // A tier without its own model (haiku is optional) takes the sonnet model, as the router does.
+  const ids = ['opus', 'sonnet', 'haiku'].map((tier) => (profile.models[tier] ?? profile.models.sonnet).id);
+  if (router.virtualModels.some((id) => ids.includes(id))) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected ids that are not model ids of the profile`);
+}
+
+// The tool shim writes the calls into the answer text, so its model must be translated (a wireApi other than anthropic).
+function checkToolShim(profile, name) {
+  for (const tier of ['opus', 'sonnet', 'haiku']) {
+    const entry = profile.models[tier];
+    if (!isPlain(entry) || entry.toolShim !== true) continue;
+    if ((entry.wireApi ?? 'anthropic') === 'anthropic') {
+      throw new ProfileError('bad_field', `provider profile field profiles.${name}.models.${tier}.toolShim: expected a wireApi other than anthropic`);
+    }
+  }
+}
+
 function checkFallback(profile, name, profiles) {
   const fallback = profile.accountPool.fallbackProfile;
   if (fallback === null) return;
@@ -508,6 +567,8 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warnings = [];
   const base = JSON.parse(JSON.stringify(PROFILE_DEFAULTS));
   const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
+  // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
+  profile.contextWindowExplicit = input.contextWindow !== undefined;
   for (const preset of Object.values(profile.moa.presets)) {
     for (const slot of preset.reference_models) {
       if (slot.profile && !names.includes(slot.profile)) {
@@ -530,9 +591,18 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const testUrl = testBaseUrl(env);
   if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
   if (testUrl) profile.baseUrl = testUrl;
+  if (nonEmpty(env.OMC_PROVIDER_ROUTER) === '1') profile.router.enabled = true;
 
   requireFields(profile, chosen);
   checkFallback(profile, chosen, doc.profiles);
+  checkRouter(profile, chosen);
+  checkToolShim(profile, chosen);
+  // The tool shim is opt-in twice: models.<tier>.toolShim and OMC_PROVIDER_TOOL_SHIM=1. Without the switch every tier is off.
+  if (nonEmpty(env.OMC_PROVIDER_TOOL_SHIM) !== '1') {
+    for (const tier of ['opus', 'sonnet', 'haiku']) {
+      if (isPlain(profile.models[tier]) && profile.models[tier].toolShim === true) profile.models[tier].toolShim = false;
+    }
+  }
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
@@ -540,6 +610,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
   profile.accounts = profile.accounts.map((entry) => (entry.key.file ? { ...entry, key: { file: resolve(expandHome(entry.key.file)) } } : entry));
+  if (catalogEnabled(env)) {
+    profile.windows = resolveWindows(profile, loadModelCatalog(stateDirOf(profile, env)));
+    profile.contextWindow = profile.windows[profile.models.default].contextWindow;
+  }
   return { name: chosen, file: path, profile, fromFile: true };
 }
 
@@ -551,6 +625,23 @@ function singleAccount(key) {
 // The accounts of a loaded profile. Callers read the pool through here.
 function accountsOf(profile) {
   return profile.accounts;
+}
+
+// Context window of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
+// then a one-million id marker ("[1m]"), then the catalog's prompt window of the tier's model id, then the profile default. A tier without its own
+// entry (haiku) follows the sonnet entry. `fallback` is true when the window is only the profile default.
+const ONE_MILLION_WINDOW = 1000000;
+function resolveWindows(profile, catalogDoc) {
+  const windows = {};
+  for (const tier of TIERS) {
+    const entry = profile.models[tier] ?? profile.models.sonnet;
+    const known = promptWindowOf(limitsFor(catalogDoc, entry.id));
+    const explicit = entry.contextWindow
+      ?? (profile.contextWindowExplicit ? profile.contextWindow : undefined)
+      ?? (hasOneMillionMarker(entry.id) ? ONE_MILLION_WINDOW : undefined);
+    windows[tier] = { contextWindow: explicit ?? known ?? profile.contextWindow, fallback: explicit === undefined && known === undefined };
+  }
+  return windows;
 }
 
 // True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be

@@ -44,6 +44,10 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'encoding': 'encoding',
   'memory-directives': 'memory-directives',
   'artifact': 'artifact',
+  'custom': 'custom',
+  'document': 'document',
+  'info': 'info',
+  'ext': 'ext',
   'skill-mcp': 'skill-mcp',
 };
 
@@ -68,6 +72,9 @@ const OPT_IN_GROUPS = [
   'encoding',
   'memory-directives',
   'artifact',
+  'custom',
+  'document',
+  'info',
 ];
 
 function parseGroupList(value) {

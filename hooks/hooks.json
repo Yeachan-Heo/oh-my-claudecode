@@ -109,6 +109,20 @@
             ]
           }
         ]
+      },
+      {
+        "matcher": "^mcp__(?:(?!__).)*cua",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/computer-guard.mjs"
+            ]
+          }
+        ]
       }
     ],
     "PermissionRequest": [
@@ -258,6 +272,15 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/workflow-drift-guard.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 3,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/text-toolcall-guard.mjs"
             ]
           },
           {

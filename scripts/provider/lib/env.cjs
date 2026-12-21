@@ -10,6 +10,7 @@ const { ADVISOR_EVENTS } = require('./vocab.cjs');
 const CREDENTIAL_ENV = Object.freeze(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']);
 const MARKER_ENV = Object.freeze(['OMC_PROVIDER', 'OMC_PROVIDER_SETTINGS_FILE']);
 const FABLE_ENV = 'ANTHROPIC_DEFAULT_FABLE_MODEL';
+const MIN_COMPACT_WINDOW = 100000;
 const PROVIDER_MARKER_RE = /^OMC_PROVIDER(_|$)/;
 
 const TIER_LABEL = { opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' };
@@ -28,10 +29,24 @@ function displayName(profile, tier) {
   return profile.models[tier]?.name ?? `${TIER_LABEL[tier]} (${profile.name || 'provider'})`;
 }
 
+// Context window of a tier: its own resolved window with the catalog switch on, else the profile contextWindow.
+function windowOf(profile, tier) {
+  return profile.windows?.[tier]?.contextWindow ?? profile.contextWindow;
+}
+
+// Compaction window of the session. With the catalog switch on the compaction window is at least 100000, and the model window is set too unless the
+// default tier's window is only the profile default (no explicit value, no catalog entry): a hard model window would then be a guess.
+function compactWindowEnv(profile) {
+  if (!profile.windows) return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(profile.contextWindow) };
+  const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(MIN_COMPACT_WINDOW, profile.contextWindow)) };
+  if (profile.windows[profile.models.default]?.fallback !== true) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(profile.contextWindow);
+  return env;
+}
+
 function displayDescription(profile, tier) {
   const id = tierEntry(profile, tier).id;
   return profile.models[tier]?.description
-    ?? `${TIER_LABEL[tier]} tier: model ${id} on provider ${profile.name || 'provider'}, context ${profile.contextWindow} tokens, for ${TIER_USE[tier]}.`;
+    ?? `${TIER_LABEL[tier]} tier: model ${id} on provider ${profile.name || 'provider'}, context ${windowOf(profile, tier)} tokens, for ${TIER_USE[tier]}.`;
 }
 
 // Session environment for the given base URL. Credentials, the subagent model and the
@@ -55,7 +70,7 @@ function providerEnv(profile, baseUrl = profile.baseUrl) {
     API_TIMEOUT_MS: String(profile.requestTimeoutMs),
     BASH_DEFAULT_TIMEOUT_MS: shellTimeout,
     BASH_MAX_TIMEOUT_MS: shellTimeout,
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(profile.contextWindow),
+    ...compactWindowEnv(profile),
     CLAUDE_CODE_AUTO_MODE_SERVER: '0',
     CLAUDE_CODE_AUTO_MODE_MODEL: entry('opus').id,
     CLAUDE_CODE_ALWAYS_ENABLE_EFFORT: '1',
@@ -71,6 +86,8 @@ const SAMPLE_PROFILE = Object.freeze({
   baseUrl: 'https://sample.invalid/anthropic',
   models: { default: 'sonnet', opus: { id: 'sample-opus' }, sonnet: { id: 'sample-sonnet' } },
   contextWindow: 1,
+  // Sample with the catalog switch on, so the key set holds the model window variable too.
+  windows: {},
   requestTimeoutMs: 1,
   shellTimeoutMs: 1,
 });

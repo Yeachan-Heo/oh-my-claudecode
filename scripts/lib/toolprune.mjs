@@ -9,9 +9,11 @@
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
 
-import { mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
-import { dirname, join } from 'path';
+import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { createHash } from 'crypto';
+import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
+import { anchoredOmcRootSync } from './state-root.mjs';
 
 export const TOOLPRUNE_MCP_PREFIX = 'mcp__plugin_oh-my-claudecode_t__';
 
@@ -59,7 +61,22 @@ function canonicalToolName(name) {
 }
 
 const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
-const STATE_RELATIVE = join('.omc', 'state', 'toolprune.json');
+
+/**
+ * The file that records the deny rules this module added for one project. It sits under the state root: the anchored .omc root
+ * inside git or a workspace, which several projects of that repository or workspace share, otherwise the project's own .omc. The
+ * file name is the hash of the project's real path, so each project has its own record under that root.
+ */
+export function toolPruneRecordPath(projectDir) {
+  let real;
+  try {
+    real = realpathSync(projectDir);
+  } catch {
+    real = resolve(projectDir);
+  }
+  const key = createHash('sha256').update(real).digest('hex');
+  return join(anchoredOmcRootSync(projectDir) ?? join(projectDir, '.omc'), 'state', 'toolprune', `${key}.json`);
+}
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -192,7 +209,7 @@ function readSettings(projectDir) {
 
 // The deny rules this module added in the project. A broken file is refused, because it would not know which rules are its own.
 function readOwned(projectDir) {
-  const path = join(projectDir, STATE_RELATIVE);
+  const path = toolPruneRecordPath(projectDir);
   if (!existsSync(path)) return { ok: true, tools: [] };
   try {
     const state = JSON.parse(readFileSync(path, 'utf8'));
@@ -202,7 +219,7 @@ function readOwned(projectDir) {
   } catch {
     // Handled below with the same message.
   }
-  return { ok: false, message: `${STATE_RELATIVE} is not readable; nothing was changed` };
+  return { ok: false, message: 'the tool pruning record is not readable; nothing was changed' };
 }
 
 /**
@@ -221,7 +238,7 @@ export function applyTools(projectDir, tools) {
     const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
     writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     const ownTools = [...new Set([...owned.tools, ...added])];
-    writeFileAtomic(join(projectDir, STATE_RELATIVE), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
+    writeFileAtomic(toolPruneRecordPath(projectDir), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
     return { ok: true, added };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
@@ -234,7 +251,7 @@ export function restoreTools(projectDir) {
     const owned = readOwned(projectDir);
     if (!owned.ok) return owned;
     if (owned.tools.length === 0) {
-      rmSync(join(projectDir, STATE_RELATIVE), { force: true });
+      rmSync(toolPruneRecordPath(projectDir), { force: true });
       return { ok: true, removed: [] };
     }
     const current = readSettings(projectDir);
@@ -245,7 +262,7 @@ export function restoreTools(projectDir) {
       const settings = { ...current.settings, permissions: { ...current.settings.permissions, deny } };
       writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     }
-    rmSync(join(projectDir, STATE_RELATIVE), { force: true });
+    rmSync(toolPruneRecordPath(projectDir), { force: true });
     return { ok: true, removed };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };

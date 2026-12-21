@@ -122,6 +122,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_COMPUTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_CONFIG_PATH",
       "class": "internal"
     },
@@ -136,6 +140,10 @@
     {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CUSTOM_TOOLS_PATHS",
+      "class": "public"
     },
     {
       "name": "OMC_DAEMON_CONFIG_FILE",
@@ -228,6 +236,10 @@
     {
       "name": "OMC_EXTERNAL_MODELS_FALLBACK_POLICY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_EXT_MANAGER",
+      "class": "public"
     },
     {
       "name": "OMC_FACTORY_HMAC_SECRET",
@@ -368,6 +380,22 @@
     {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
+    },
+    {
+      "name": "OMC_IMAGE_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_PROVIDER",
+      "class": "public"
     },
     {
       "name": "OMC_INTEGRATION_BRANCH",
@@ -770,6 +798,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RESEARCH_MIN_RUNS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -856,6 +888,10 @@
     {
       "name": "OMC_SLACK_WEBHOOK_URL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
     },
     {
       "name": "OMC_SPARKSHELL",
@@ -1119,6 +1155,10 @@
     },
     {
       "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_TOOLS",
       "class": "public"
     },
     {

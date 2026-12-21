@@ -2015,6 +2015,27 @@ async function getTodoStatus(directory, data) {
   return '';
 }
 
+// omc_info (opt-in group info) reads the permission mode of the session from this file. The switch is read from the hook's
+// own environment; a group named in OMC_DISABLE_TOOLS stays off, as in the server.
+const PERMISSION_MODE_FILE = 'permission-mode.json';
+
+function isInfoGroupOn() {
+  const names = (value) => (value || '').split(',').map((name) => name.trim().toLowerCase());
+  return names(process.env.OMC_ENABLE_TOOLS).includes('info') && !names(process.env.OMC_DISABLE_TOOLS).includes('info');
+}
+
+// The record is advisory: a failed write keeps the previous value and never blocks the tool call.
+async function recordPermissionMode(directory, sessionId, permissionMode) {
+  try {
+    const { writePath } = await resolveSessionStatePathsForHook(directory, 'permission', sessionId, { fileName: PERMISSION_MODE_FILE });
+    let recorded = null;
+    try { recorded = JSON.parse(readFileSync(writePath, 'utf8')).permission_mode; } catch { /* no record yet */ }
+    if (recorded === permissionMode) return;
+    const { atomicWriteFileSync } = await import('./lib/atomic-write.mjs');
+    atomicWriteFileSync(writePath, `${JSON.stringify({ permission_mode: permissionMode })}\n`);
+  } catch { /* advisory only */ }
+}
+
 function isValidSessionId(sessionId) {
   return typeof sessionId === 'string' && SESSION_ID_PATTERN.test(sessionId);
 }
@@ -3827,6 +3848,10 @@ async function main() {
 
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     await recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId);
+    // The permission mode of the main session, for omc_info. Recorded only while OMC_ENABLE_TOOLS names info.
+    if (sessionId && !(data.agent_id || data.agentId) && typeof data.permission_mode === 'string' && isInfoGroupOn()) {
+      await recordPermissionMode(directory, sessionId, data.permission_mode);
+    }
 
     // Opt-in session handoff at a large transcript (OMC_JEV_HANDOFF=1, lib/jev-handoff.mjs). A main session: after the takeover
     // line in the handoff file every tool is refused (through the denial counter under the guard name `handoff`); from the

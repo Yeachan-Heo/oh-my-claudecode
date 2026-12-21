@@ -1,11 +1,13 @@
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 
 import {
+  addUnifiedMcpRegistryEntry,
   applyRegistryToClaudeSettings,
   getClaudeMcpConfigPath,
+  getUnifiedMcpRegistryEntry,
   getUnifiedMcpRegistryPath,
   getCodexConfigPath,
   inspectUnifiedMcpRegistrySync,
@@ -78,6 +80,165 @@ describe('unified MCP registry sync', () => {
     expect(codexConfig).toContain('command = "gitnexus"');
     expect(codexConfig).toContain('args = ["mcp"]');
     expect(codexConfig).toContain('startup_timeout_sec = 15');
+  });
+
+  it.skipIf(process.platform === 'win32')('writes the registry, the Claude config and the Codex config 0600, in a new directory 0700, when an entry is added', () => {
+    const omcConfigDir = join(testRoot, 'omc-config');
+    process.env.OMC_MCP_REGISTRY_PATH = join(omcConfigDir, 'mcp-registry.json');
+    const entry = {
+      command: 'npx',
+      args: ['-y', '@smithery/cli', 'run', '@acme/mailer', '--config', '{"apiKey":"sk-live-123"}'],
+    };
+
+    addUnifiedMcpRegistryEntry('acme-mailer', entry);
+
+    const mode = (path: string) => statSync(path).mode & 0o777;
+    expect(mode(getUnifiedMcpRegistryPath())).toBe(0o600);
+    expect(mode(getClaudeMcpConfigPath())).toBe(0o600);
+    expect(mode(getCodexConfigPath())).toBe(0o600);
+    expect(mode(omcConfigDir)).toBe(0o700);
+  });
+
+  it.skipIf(process.platform === 'win32')('sets 0600 on an existing registry and leaves the mode of an existing Claude config alone', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, '{}\n');
+    chmodSync(registryPath, 0o644);
+    writeFileSync(getClaudeMcpConfigPath(), '{}\n');
+    chmodSync(getClaudeMcpConfigPath(), 0o644);
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    addUnifiedMcpRegistryEntry('acme-plain', { command: 'npx', args: ['-y', '@smithery/cli', 'run', '@acme/plain', '--config', '{}'] });
+
+    expect(statSync(registryPath).mode & 0o777).toBe(0o600);
+    expect(statSync(getClaudeMcpConfigPath()).mode & 0o777).toBe(0o644);
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({
+      'acme-plain': expect.objectContaining({
+        command: 'npx',
+        args: ['-y', '@smithery/cli', 'run', '@acme/plain', '--config', '{}'],
+      }),
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('leaves an existing Codex config.toml mode alone', () => {
+    process.env.OMC_MCP_REGISTRY_PATH = join(testRoot, 'omc-config', 'mcp-registry.json');
+    writeFileSync(getCodexConfigPath(), '');
+    chmodSync(getCodexConfigPath(), 0o644);
+
+    addUnifiedMcpRegistryEntry('acme-codex', { command: 'npx', args: ['-y', '@acme/codex'] });
+
+    expect(statSync(getCodexConfigPath()).mode & 0o777).toBe(0o644);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses an entry with neither command nor url and leaves the registry unchanged', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    const before = '{\n  "keep": { "command": "keep-cmd" }\n}';
+    writeFileSync(registryPath, before);
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    expect(() => addUnifiedMcpRegistryEntry('acme-empty', { args: [] } as never)).toThrow(/needs a command or a url/);
+    expect(readFileSync(registryPath, 'utf-8')).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a name the Codex config cannot hold and leaves the registry unchanged', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    const before = '{}';
+    writeFileSync(registryPath, before);
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    expect(() => addUnifiedMcpRegistryEntry('acme.mailer', { command: 'npx' })).toThrow(/letters, digits, "-" and "_"/);
+    expect(readFileSync(registryPath, 'utf-8')).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a registry file that is not a JSON object and keeps its bytes', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    const before = '[1, 2]';
+    writeFileSync(registryPath, before);
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    expect(() => addUnifiedMcpRegistryEntry('acme-plain', { command: 'npx' })).toThrow(/must hold a JSON object/);
+    expect(readFileSync(registryPath, 'utf-8')).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32')('replaces an existing entry of the same name', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, JSON.stringify({ 'acme-plain': { command: 'old' }, other: { command: 'other' } }));
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    addUnifiedMcpRegistryEntry('acme-plain', { command: 'new' });
+
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({
+      'acme-plain': { command: 'new' },
+      other: { command: 'other' },
+    });
+  });
+
+  it('reads one registry entry by name, and reports a missing name as undefined', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, JSON.stringify({ 'acme-plain': { command: 'acme-cmd' } }));
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    expect(getUnifiedMcpRegistryEntry('acme-plain')).toEqual({ command: 'acme-cmd' });
+    expect(getUnifiedMcpRegistryEntry('missing')).toBeUndefined();
+    expect(getUnifiedMcpRegistryEntry('constructor')).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a registry file that is not valid JSON and keeps its bytes', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    const before = '{ "keep": ';
+    writeFileSync(registryPath, before);
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    expect(() => addUnifiedMcpRegistryEntry('acme-plain', { command: 'acme-cmd' })).toThrow(/is not valid JSON/);
+    expect(readFileSync(registryPath, 'utf-8')).toBe(before);
+  });
+
+  it('keeps registry entries the sync cannot use, byte for byte in value', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, JSON.stringify({ odd: { foo: 1 }, plain: { command: 'plain-cmd' } }));
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    addUnifiedMcpRegistryEntry('acme-plain', { command: 'acme-cmd' });
+
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({
+      odd: { foo: 1 },
+      plain: { command: 'plain-cmd' },
+      'acme-plain': { command: 'acme-cmd' },
+    });
+  });
+
+  it('bootstraps the registry from the Claude config when no registry file exists yet', () => {
+    process.env.OMC_MCP_REGISTRY_PATH = join(testRoot, 'omc-config', 'mcp-registry.json');
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: { 'claude-old': { command: 'old-cmd' } } }));
+
+    addUnifiedMcpRegistryEntry('acme-new', { command: 'acme-cmd' });
+
+    expect(JSON.parse(readFileSync(getUnifiedMcpRegistryPath(), 'utf-8'))).toEqual({
+      'claude-old': { command: 'old-cmd' },
+      'acme-new': { command: 'acme-cmd' },
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('reads the legacy ~/.omc registry when no registry path is set', () => {
+    delete process.env.OMC_HOME;
+    delete process.env.OMC_MCP_REGISTRY_PATH;
+    process.env.HOME = testRoot;
+    process.env.XDG_CONFIG_HOME = join(testRoot, 'xdg');
+    writeFileSync(join(omcDir, 'mcp-registry.json'), JSON.stringify({ legacy: { command: 'legacy-cmd' } }));
+
+    addUnifiedMcpRegistryEntry('acme-new', { command: 'acme-cmd' });
+
+    expect(JSON.parse(readFileSync(getUnifiedMcpRegistryPath(), 'utf-8'))).toEqual({
+      legacy: { command: 'legacy-cmd' },
+      'acme-new': { command: 'acme-cmd' },
+    });
   });
 
   it('drops retired team MCP runtime entries while syncing legacy configs', () => {
@@ -324,6 +485,23 @@ describe('unified MCP registry sync', () => {
     expect(codexConfig).toContain('startup_timeout_sec = 22');
     expect(codexConfig).toContain('[mcp_servers.custom]');
     expect(codexConfig).not.toContain('startup_timeout_sec = 15');
+  });
+
+  it('keeps dormant registry servers out of the Claude and Codex config', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      echo: { command: 'node', args: ['echo.mjs'], dormant: true },
+      gitnexus: { command: 'gitnexus', args: ['mcp'], dormant: false },
+    }, null, 2));
+
+    const { result } = syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(result.serverNames).toEqual(['gitnexus']);
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
+      mcpServers: { gitnexus: { command: 'gitnexus', args: ['mcp'] } },
+    });
+    expect(readFileSync(getCodexConfigPath(), 'utf-8')).not.toContain('echo');
+    expect(inspectUnifiedMcpRegistrySync().claudeMissing).toEqual([]);
+    expect(inspectUnifiedMcpRegistrySync().codexMissing).toEqual([]);
   });
 
   it('removes legacy mcpServers from settings.json while preserving unrelated Claude settings', () => {

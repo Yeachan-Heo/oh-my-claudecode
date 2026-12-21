@@ -1,7 +1,7 @@
 /**
  * OMC Tools Server - In-process MCP server for custom tools
  *
- * Exposes the tools of the standalone registry (tool-registry.ts), plus the interop tools when
+ * Exposes the tools of the standalone registry (tool-registry.ts) except the custom group, plus the interop tools when
  * OMC_INTEROP_TOOLS_ENABLED=1, via the Claude Agent SDK's createSdkMcpServer helper for local
  * Node.js Agent SDK integrations. This is not a VS Code extension host or CI runner by itself.
  */
@@ -23,6 +23,7 @@ export interface OmcToolContext {
 interface ToolDef {
   name: string;
   description: string;
+  describe?: () => string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
   handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
@@ -35,10 +36,16 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The skill MCP tools are
-// left out: only the standalone server closes the skill MCP servers on shutdown.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The custom group, the extension
+// manager and the skill MCP tools are left out: only the standalone server loads custom tools, runs the extension manager, which announces
+// the list changes it makes, and closes the skill MCP servers on shutdown.
 const allTools: ToolDef[] = [
-  ...(registryTools as unknown as ToolDef[]).filter((tool) => tool.category !== TOOL_CATEGORIES.SKILL_MCP),
+  ...(registryTools as unknown as ToolDef[]).filter(
+    (tool) =>
+      tool.category !== TOOL_CATEGORIES.CUSTOM &&
+      tool.category !== TOOL_CATEGORIES.EXT &&
+      tool.category !== TOOL_CATEGORIES.SKILL_MCP,
+  ),
   ...interopTools,
 ];
 
@@ -55,7 +62,7 @@ const buildSdkTools = (context?: OmcToolContext) =>
         : t;
     return tool(
       def.name,
-      def.description,
+      def.describe?.() ?? def.description,
       def.schema as Parameters<typeof tool>[2],
       async (args: unknown) => await def.handler(args, context)
     );
