@@ -144,6 +144,25 @@ describe('dap.json of the project and of the user', () => {
   });
 });
 
+describe('rejecting an invalid user dap.json', () => {
+  const cases: Array<[string, string, RegExp]> = [
+    ['invalid JSON', '{', /is not valid JSON/],
+    ['a non-object adapters field', JSON.stringify({ adapters: [] }), /must be an object with an "adapters" object/],
+    ['an invalid adapter field', JSON.stringify({ adapters: { x: { command: 'x', connectMode: 'udp' } } }), /adapter x is invalid/],
+    ['an empty command', JSON.stringify({ adapters: { x: { command: '' } } }), /adapter x is invalid/],
+    ['a custom adapter without a command', JSON.stringify({ adapters: { x: { args: [] } } }), /adapter x needs a command/],
+  ];
+
+  it('rejects every malformed user file with its own error', () => {
+    for (const [label, contents, error] of cases) {
+      const userRoot = join(work, `reject-${label.replace(/\W+/g, '-')}`);
+      mkdirSync(userRoot, { recursive: true });
+      writeFileSync(join(userRoot, 'dap.json'), contents);
+      expect(() => loadAdapterConfig(join(work, 'no-project'), userRoot), label).toThrow(error);
+    }
+  });
+});
+
 describe('built-in attach arguments', () => {
   it('translates a pid and a host/port target for every built-in adapter', () => {
     const { adapters } = loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file'));
@@ -155,7 +174,7 @@ describe('built-in attach arguments', () => {
       ['gdb', { pid: 42 }, { pid: 42 }],
       ['gdb', { port: 5678, host: '127.0.0.1' }, { host: '127.0.0.1', port: 5678 }],
       ['lldb-dap', { pid: 42 }, { pid: 42 }],
-      ['lldb-dap', { port: 5678, host: '127.0.0.1' }, { host: '127.0.0.1', port: 5678 }],
+      ['lldb-dap', { port: 5678, host: '127.0.0.1' }, { attachCommands: ['process connect connect://127.0.0.1:5678'] }],
       ['codelldb', { pid: 42 }, { pid: 42 }],
       ['codelldb', { port: 5678, host: '127.0.0.1' }, { host: '127.0.0.1', port: 5678 }],
     ];
@@ -372,6 +391,22 @@ describe('finding an adapter command', () => {
     setEnv('PATH', dir);
     try {
       expect(findExecutable('fakegdb', work)).toBeNull();
+    } finally {
+      setEnv('PATH', savedPath);
+    }
+  });
+
+  it('resolves a relative PATH entry against the requested cwd', () => {
+    const cwd = join(work, 'relative-path-cwd');
+    const bin = join(cwd, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const exe = join(bin, 'fakegdb');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    const savedPath = process.env.PATH;
+    setEnv('PATH', 'bin');
+    try {
+      expect(findExecutable('fakegdb', cwd)).toBe(exe);
     } finally {
       setEnv('PATH', savedPath);
     }

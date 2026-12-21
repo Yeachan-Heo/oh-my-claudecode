@@ -79,6 +79,12 @@ function dlvAttachArguments(target: AttachTarget): Record<string, unknown> {
   return target.pid !== undefined ? { processId: target.pid } : genericAttachArguments(target);
 }
 
+/** lldb-dap does not read a host/port pair; a remote target is the connect:// command of LLDB. */
+function lldbAttachArguments(target: AttachTarget): Record<string, unknown> {
+  if (target.pid !== undefined) return { pid: target.pid };
+  return { attachCommands: [`process connect connect://${target.host ?? '127.0.0.1'}:${target.port}`] };
+}
+
 /** Built-in adapters. The user file may change or replace them; the project file cannot. */
 const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
   gdb: {
@@ -104,7 +110,7 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     attachDefaults: {},
     acceptsDirectoryProgram: false,
     skipAttachRequest: false,
-    attachArguments: genericAttachArguments,
+    attachArguments: lldbAttachArguments,
     installHint: 'Install LLDB and put lldb-dap on PATH.',
   },
   codelldb: {
@@ -213,7 +219,9 @@ export function findExecutable(command: string, cwd: string): string | null {
   }
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
     if (!dir) continue;
-    const found = firstExecutable(executableNames(join(dir, command)));
+    // A relative PATH entry belongs to the adapter's cwd, not to the host process's working directory.
+    const searchDir = isAbsolute(dir) ? dir : resolve(cwd, dir);
+    const found = firstExecutable(executableNames(join(searchDir, command)));
     if (found) return found;
   }
   return null;
