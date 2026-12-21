@@ -846,6 +846,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_STOP_GATE_STRICT_CRITIC_MATCH",
+      "class": "internal"
+    },
+    {
       "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },
