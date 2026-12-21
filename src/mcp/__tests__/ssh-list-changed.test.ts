@@ -53,6 +53,7 @@ interface Message {
 class ServerClient {
   private readonly child: ChildProcess;
   private buffer = '';
+  private stderr = '';
   private readonly messages: Message[] = [];
 
   constructor(env: Record<string, string>, cwd: string) {
@@ -62,6 +63,9 @@ class ServerClient {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk.toString()));
+    this.child.stderr?.on('data', (chunk: Buffer) => {
+      this.stderr += chunk.toString();
+    });
   }
 
   private onData(text: string): void {
@@ -89,7 +93,9 @@ class ServerClient {
     for (;;) {
       const found = this.messages.find(predicate);
       if (found) return found;
-      if (Date.now() > deadline) throw new Error('timed out waiting for a message from the server');
+      if (Date.now() > deadline) {
+        throw new Error(`timed out waiting for a message from the server; server stderr: ${this.stderr.slice(-4000)}`);
+      }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   }
