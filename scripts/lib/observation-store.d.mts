@@ -47,8 +47,30 @@ export function openEventsFile(file: string, options?: { create?: boolean }): Ev
 
 export function closeEvents(db: EventsDb | null): void;
 
+/** Writes a consistent copy of the events database at `file` to `target` (VACUUM INTO, read-only). The target must not exist. */
+export function vacuumEventsInto(file: string, target: string): void;
+
 /** Observations, newest first. */
 export function observationRows(db: EventsDb, limit?: number): ObservationRow[];
 
 /** Summaries, newest first. */
 export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];
+
+/** Cleans text before it is stored: private blocks are removed, then credentials are masked. */
+export function sanitizeText(text: unknown): string;
+
+/** Stores one observation (its text is cleaned first) and returns its row id. */
+export function insertObservation(
+  db: EventsDb,
+  session: string,
+  ts: number,
+  observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
+): number;
+
+/** Stores one summary (its text is cleaned first) and returns its row id. */
+export function insertSummary(
+  db: EventsDb,
+  session: string,
+  ts: number,
+  summary: { investigated: string; learned: string; completed: string; notes: string },
+): number;

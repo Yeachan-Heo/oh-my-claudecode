@@ -86,6 +86,8 @@ import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
+import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import {
   backupCompareCommand,
   backupExportCommand,
@@ -1549,6 +1551,8 @@ memorySkillsCmd
   });
 
 registerMemoryCorpusCommand(memoryCmd);
+registerMemoryBundleCommands(memoryCmd);
+registerMemoryBackupCommands(memoryCmd);
 
 memorySkillsCmd
   .command('promote <name>')

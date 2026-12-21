@@ -824,6 +824,49 @@ omc session discover --no-rtk
 - Asks `rtk rewrite` (the `rtk` binary on PATH) about the 500 heaviest distinct commands and reports how many calls it would rewrite; `rewritable` is `null` when rtk is not on PATH or with `--no-rtk`
 - `adoption` is the share of calls whose command already starts with `rtk`
 - Subagent transcripts are reported apart as `podagenci` and do not change the main totals
+### `omc memory export|lint|import|sync`
+
+A portable memory bundle of the project memory set: custom notes, user directives, wiki pages, project skills (`.omc/skills`), the notepad, and the observations and summaries of the events database.
+
+```bash
+omc memory export --out ./bundle              # or --json-file memory.json
+omc memory lint ./bundle [--strict] [--json]  # exit 0 clean, 1 warnings, 2 critical (or any issue with --strict)
+omc memory import ./bundle [--dry-run] [--prune]
+omc memory sync --dir ~/Syncthing/omc-memory [--push|--pull]
+```
+
+- Each element is one Markdown file with its content SHA-256, its source trace and its update time; the bundle has an index per folder, a corpus digest and a `complete` flag.
+- Secrets are masked on export. An import lints first (critical issues refuse the bundle), then writes only the elements that differ.
+- `--prune` removes elements that an earlier import of the same bundle wrote and the bundle no longer has. It is refused when the bundle is not complete or its digest does not match its files.
+- `sync` pulls the other devices' bundles and then pushes this device's bundle. The folder is synchronised by your own tool. An element both devices changed keeps the newer version; the other version is kept in `state/memory-sync/conflicts/`. Deletions are not propagated.
+
+### `omc memory import --from`
+
+```bash
+omc memory import --from claude-auto [--source <dir>|--all] [--dry-run]
+omc memory import --from watch                 # folders in OMC_MEMORY_WATCH_ROOTS
+omc memory import --from mem0 --source-account <label> --user <id> [--max-records N] [--timeout-ms N]
+omc memory import --from supermemory --source-account <label> --namespace <name> [--documents]
+omc memory import --from codex --dir <folder> --preview | --sections 1,3 | --condense [--max-calls N] [--retry|--cancel]
+```
+
+- `claude-auto` reads the Claude Code auto memory of the project (or the `autoMemoryDirectory` setting). A source whose real path leaves the projects directory is refused.
+- `watch` reads Markdown files from the folders named in `OMC_MEMORY_WATCH_ROOTS` (separated by the platform path separator). Hidden names, links and files over 64 KiB are skipped; sources are never written.
+- `mem0` and `supermemory` read the provider's HTTP API with `MEM0_API_KEY` or `SUPERMEMORY_API_KEY`. Nothing is sent before the namespace and the key are checked.
+- `codex` reads a Codex memory folder. `--condense` makes one claude call per pack of 8 sections, up to `--max-calls` (default 32) and a 512000-token budget; `--retry` resumes without calling the packs already done.
+- Imported items are wiki pages tagged `imported`; a repeat import stores nothing new.
+
+### `omc memory backup|restore`
+
+```bash
+omc memory backup run | list | status
+omc memory restore <snapshot>
+```
+
+- A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. `list` marks a snapshot whose verification fails as `BAD`.
+- Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7).
+- With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals.
+- `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot.
 ### `omc backup`
 
 Export, verify, restore, and compare a copy of the OMC state (`.omc` or the centralized state directory) and its configuration (the user and project `omc.jsonc`/`config.jsonc` files and `.omc-config.json`).
