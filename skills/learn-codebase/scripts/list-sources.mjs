@@ -172,7 +172,12 @@ function manifest() {
 
 function readProgress() {
   if (!existsSync(PROGRESS_FILE)) return { done: [] };
-  const parsed = JSON.parse(readFileSync(PROGRESS_FILE, 'utf8'));
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(PROGRESS_FILE, 'utf8'));
+  } catch (error) {
+    throw new Error(`progress file is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
   if (!parsed || !Array.isArray(parsed.done)) throw new Error(`${PROGRESS_FILE} has no "done" array`);
   return parsed;
 }

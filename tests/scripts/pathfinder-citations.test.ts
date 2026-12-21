@@ -225,6 +225,16 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it.each([
+    ['subroutine', 'A[["Evaluate items[i]<br/>src/a.ts:1"]]'],
+    ['double-circle', 'A(("call(items[i])<br/>src/a.ts:1"))'],
+  ])('accepts a cited %s Mermaid node whose quoted label contains delimiters', (_name, node) => {
+    writeArtifacts({ flowchart: `\`\`\`mermaid\nflowchart TD\n  ${node}\n\`\`\`\n` });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it("keeps an apostrophe in an unquoted subgraph label from swallowing following nodes", () => {
     writeArtifacts({
       flowchart: [

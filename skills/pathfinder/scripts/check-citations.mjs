@@ -23,10 +23,6 @@ const MERMAID_OPEN = /^\s*```mermaid\s*$/;
 const FENCE = /^\s*```/;
 const HEADING = /^#{1,3}\s/;
 const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)(?![\w-])/;
-// `ID["label"]`, `ID[label]`, `ID("label")`, `ID(label)`, `ID{label}` and quoted variants. Property-style
-// `@{...}` blocks end at the matching brace outside quoted strings, so braces in labels do not truncate them.
-const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\}|@\{(?:[^}"]|"(?:[^"\\]|\\.)*")*\})/g;
-const ASYMMETRIC_NODE_DEF = /([A-Za-z0-9_](?:[\w-]*[\w])?)\s*(>[^\]]*\])/g;
 const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
 const EDGE_ID = /(?<![\w@-])([A-Za-z0-9_][\w-]*)@(?=\s*(?:<|--|==|-[\.]|~~|[ox]))/g;
 const ARROW = /(?:<|(?<![\w-])[ox])?(?:--+|==+|-[.]-?)(?:>|o|x)?|~{3,}|&/g;
@@ -261,6 +257,111 @@ function maskMermaidStructures(text) {
   return out;
 }
 
+function matchingDelimiter(char) {
+  return char === '[' ? ']' : char === '(' ? ')' : '}';
+}
+
+function parseNodeShape(text, start) {
+  const stack = [];
+  let index = start;
+  if (text.startsWith('@{', start)) {
+    stack.push('}');
+    index += 2;
+  } else if (text[start] === '[' || text[start] === '(' || text[start] === '{') {
+    stack.push(matchingDelimiter(text[start]));
+    index += 1;
+  } else {
+    return null;
+  }
+  while (index < text.length && stack.length > 0) {
+    const char = text[index];
+    if (char === '"') {
+      index += 1;
+      while (index < text.length) {
+        if (text[index] === '\\' && index + 1 < text.length) index += 2;
+        else if (text[index] === '"') {
+          index += 1;
+          break;
+        } else {
+          index += 1;
+        }
+      }
+      continue;
+    }
+    if (char === '[' || char === '(' || char === '{') {
+      stack.push(matchingDelimiter(char));
+      index += 1;
+      continue;
+    }
+    if (char === ']' || char === ')' || char === '}') {
+      if (stack[stack.length - 1] !== char) return null;
+      stack.pop();
+      index += 1;
+      continue;
+    }
+    index += 1;
+  }
+  if (stack.length > 0) return null;
+  return { label: text.slice(start, index), end: index };
+}
+
+function parseAsymmetricShape(text, start) {
+  let index = start + 1;
+  while (index < text.length) {
+    if (text[index] === '"') {
+      index += 1;
+      while (index < text.length) {
+        if (text[index] === '\\' && index + 1 < text.length) index += 2;
+        else if (text[index] === '"') {
+          index += 1;
+          break;
+        } else {
+          index += 1;
+        }
+      }
+      continue;
+    }
+    if (text[index] === ']') return { label: text.slice(start, index + 1), end: index + 1 };
+    index += 1;
+  }
+  return null;
+}
+
+function findNodeDefs(text) {
+  const defs = [];
+  for (let index = 0; index < text.length; ) {
+    if (!/[A-Za-z0-9_]/.test(text[index])) {
+      index += 1;
+      continue;
+    }
+    const start = index;
+    const idMatch = text.slice(index).match(/^[A-Za-z0-9_](?:[\w-]*[A-Za-z0-9_])?/);
+    if (idMatch === null) {
+      index += 1;
+      continue;
+    }
+    const id = idMatch[0];
+    index = start + id.length;
+    let shapeStart = index;
+    while (shapeStart < text.length && /\s/.test(text[shapeStart])) shapeStart += 1;
+    const shape = parseNodeShape(text, shapeStart) ?? (text[shapeStart] === '>' ? parseAsymmetricShape(text, shapeStart) : null);
+    if (shape === null) continue;
+    defs.push({ id, label: shape.label, start, end: shape.end });
+    index = shape.end;
+  }
+  return defs;
+}
+
+function maskNodeDefs(text, defs) {
+  let out = '';
+  let last = 0;
+  for (const def of defs) {
+    out += text.slice(last, def.start) + ' '.repeat(def.end - def.start);
+    last = def.end;
+  }
+  return out + text.slice(last);
+}
+
 function parseMermaidBlock(text, startLine, block, ctx) {
   const statements = splitMermaidStatements(text, startLine);
   const edgeIds = new Set();
@@ -280,19 +381,14 @@ function parseMermaidBlock(text, startLine, block, ctx) {
     }
     if (MERMAID_KEYWORD.test(trimmed)) continue;
     const withoutClasses = stripEdgeLabels(trimmed.replace(/:::[\w-]+/g, ''));
-    const nodeMatches = [...withoutClasses.matchAll(NODE_DEF)];
+    const nodeMatches = findNodeDefs(withoutClasses);
     for (const match of nodeMatches) {
-      if (edgeIds.has(match[1]) && match[2].startsWith('@{')) continue;
-      block.defs.push({ id: match[1], line: statement.line, cited: citations(match[2], ctx).length > 0 });
+      if (edgeIds.has(match.id) && match.label.startsWith('@{')) continue;
+      block.defs.push({ id: match.id, line: statement.line, cited: citations(match.label, ctx).length > 0 });
     }
-    const withoutNodeDefs = withoutClasses.replace(NODE_DEF, (match) => ' '.repeat(match.length));
-    for (const match of withoutNodeDefs.matchAll(ASYMMETRIC_NODE_DEF)) {
-      block.defs.push({ id: match[1], line: statement.line, cited: citations(match[2], ctx).length > 0 });
-    }
+    const withoutNodeDefs = maskNodeDefs(withoutClasses, nodeMatches);
     // Drop node labels and edge operators, then read the remaining node ids.
-    const edges = withoutClasses
-      .replace(NODE_DEF, ' ')
-      .replace(ASYMMETRIC_NODE_DEF, ' ')
+    const edges = withoutNodeDefs
       .replace(/\|[^|]*\|/g, ' ')
       .replace(ARROW, ' ');
     for (const part of edges.split(/\s+/)) {

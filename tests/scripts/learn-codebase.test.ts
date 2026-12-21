@@ -299,6 +299,25 @@ describe('learn-codebase list-sources.mjs in a git repository', () => {
     expect(r.stderr).toContain('gone.md');
   });
 
+  it.each([
+    { name: 'truncated progress JSON', content: '{"done":[', diagnostic: 'progress file is not valid JSON' },
+    { name: 'missing done field', content: '{}', diagnostic: 'has no "done" array' },
+    { name: 'non-array done field', content: '{"done":"a.ts"}', diagnostic: 'has no "done" array' },
+  ])('fails closed on $name for both --next and --done without changing progress', ({ content, diagnostic }) => {
+    const dir = makeRepo();
+    expect(run(dir, ['--done', 'a.ts']).status).toBe(0);
+    const progressFile = progressOf(dir);
+    writeFileSync(progressFile, content);
+
+    for (const args of [['--next'], ['--done', 'c.md']]) {
+      const r = run(dir, args);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(diagnostic);
+      expect(r.stdout).toBe('');
+      expect(readFileSync(progressFile, 'utf8')).toBe(content);
+    }
+  });
+
   it('reports a git listing failure instead of walking untracked files when the index is corrupt', () => {
     const dir = makeGitRepo();
     writeFileSync(join(dir, '.git', 'index'), 'corrupt index');
