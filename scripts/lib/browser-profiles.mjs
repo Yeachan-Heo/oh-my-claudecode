@@ -10,6 +10,7 @@ import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { parse as parseJsonc } from 'jsonc-parser';
+import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
@@ -63,7 +64,8 @@ function normalizeProfile(name, raw) {
  */
 export function loadBrowserProfiles(text) {
   const errors = [];
-  const config = text.trim() ? parseJsonc(text, errors, { allowTrailingComma: true }) : {};
+  const source = stripLeadingUtf8Bom(text);
+  const config = source.trim() ? parseJsonc(source, errors, { allowTrailingComma: true }) : {};
   if (errors.length > 0) throw new Error(`omc.jsonc is not valid JSONC (error code ${errors[0].error})`);
   const declared = config?.browser?.profiles ?? {};
   const profiles = new Map();
