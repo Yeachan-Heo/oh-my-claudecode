@@ -32,9 +32,10 @@ const identityPath = join(tmp, 'identity.json');
 writeFileSync(identityPath, JSON.stringify({ [BOB_EMAIL]: 'bob' }));
 
 function runScript(args, { enabled = true, env = {} } = {}) {
-  const childEnv = { ...process.env, ...env };
+  const childEnv = { ...process.env };
   delete childEnv.OMC_PR_REVIEWERS;
   delete childEnv.OMC_PR_REVIEWERS_DEEP_HISTORY;
+  Object.assign(childEnv, env);
   if (enabled) childEnv.OMC_PR_REVIEWERS = '1';
   const result = spawnSync(NODE, [SCRIPT, ...args], { encoding: 'utf8', env: childEnv });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
