@@ -459,6 +459,28 @@ describe('teamRenewTaskClaim', () => {
     const onDisk = JSON.parse(await readFile(taskPath(cwd, '1'), 'utf8')) as TeamTask;
     expect(onDisk).toMatchObject({ status: 'pending', version: 1 });
   });
+
+  it('claims a worker implied by worker_count while the roster is still empty', async () => {
+    // Startup window: the leader has written worker_count but not the workers array yet, so the
+    // claim fence must see the same implied roster the claim itself sees and not fence it.
+    await writeTeamConfig(cwd);
+    const teamConfigPath = join(teamRoot(cwd), 'config.json');
+    const cfg = JSON.parse(await readFile(teamConfigPath, 'utf8')) as Record<string, unknown>;
+    cfg.workers = [];
+    await writeFile(teamConfigPath, JSON.stringify(cfg, null, 2));
+    await writeTask(cwd, task('1', 'pending'));
+
+    const previousAttempt = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
+    process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = '00000000-0000-4000-8000-000000000003';
+    try {
+      await expect(teamClaimTask(teamName, 'task-1', 'worker-2', null, cwd)).resolves.toMatchObject({
+        ok: true,
+        task: { owner: 'worker-2', status: 'in_progress' },
+      });
+    } finally {
+      restoreEnv('OMC_WORKER_LAUNCH_ATTEMPT_ID', previousAttempt);
+    }
+  });
 });
 
 describe('renew-task-claim api dispatch', () => {
