@@ -385,6 +385,8 @@ export function transitionPhase(
 
   const now = new Date().toISOString();
   const oldPhase = state.phase;
+  // Minimal or hand-edited states may come without phase_durations.
+  state.phase_durations ??= {};
 
   // Record duration for old phase (if we have a start time recorded)
   const phaseStartKey = `${oldPhase}_start_ms`;
@@ -554,7 +556,7 @@ export function transitionRalphToUltraQA(
     directory,
     {
       ralph_iterations:
-        ralphState?.iteration ?? autopilotState.execution.ralph_iterations,
+        ralphState?.iteration ?? autopilotState.execution?.ralph_iterations,
       ralph_completed_at: new Date().toISOString(),
     },
     sessionId,
