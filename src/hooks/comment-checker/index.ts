@@ -276,6 +276,10 @@ export function createCommentCheckerHook(config?: CommentCheckerConfig) {
       session_id: string;
       tool_input: Record<string, unknown>;
     }): { decision: string } | null => {
+      if (config?.enabled === false) {
+        return null;
+      }
+
       const toolLower = input.tool_name.toLowerCase();
 
       if (
@@ -311,6 +315,14 @@ export function createCommentCheckerHook(config?: CommentCheckerConfig) {
         tool: toolLower,
       });
 
+      // A newer call for the same session and file replaces older ones. An older call whose
+      // postToolUse never ran (failed or denied) must not be checked in place of the current edit.
+      for (const [staleCallId, staleCall] of pendingCalls) {
+        if (staleCall.sessionId === input.session_id && staleCall.filePath === filePath) {
+          pendingCalls.delete(staleCallId);
+        }
+      }
+
       pendingCalls.set(callId, {
         filePath,
         content,
@@ -334,6 +346,10 @@ export function createCommentCheckerHook(config?: CommentCheckerConfig) {
       tool_input: Record<string, unknown>;
       tool_response?: string;
     }): string | null => {
+      if (config?.enabled === false) {
+        return null;
+      }
+
       const toolLower = input.tool_name.toLowerCase();
 
       if (
@@ -344,12 +360,20 @@ export function createCommentCheckerHook(config?: CommentCheckerConfig) {
         return null;
       }
 
-      // Find the pending call for this session
+      const postedFilePath = (input.tool_input.file_path ??
+        input.tool_input.filePath ??
+        input.tool_input.path) as string | undefined;
+
+      // Find the pending call for this session and file
       let pendingCall: PendingCall | undefined;
       let callIdToDelete: string | undefined;
 
       for (const [callId, call] of pendingCalls) {
-        if (call.sessionId === input.session_id && call.tool === toolLower) {
+        if (
+          call.sessionId === input.session_id &&
+          call.tool === toolLower &&
+          call.filePath === postedFilePath
+        ) {
           pendingCall = call;
           callIdToDelete = callId;
           break;
