@@ -294,23 +294,6 @@ describe("speak", () => {
     expect(existsSync(lock)).toBe(false);
   });
 
-  it("takes over a speaker lock that outlived the stop and start operations", async () => {
-    const out = join(dir, "stale.txt");
-    fakeEngine(dir, "stale-tts", `cat "$1" > "${out}"`);
-    const stateDir = join(dir, "omc-home", "state");
-    mkdirSync(stateDir, { recursive: true });
-    const lock = join(stateDir, "voice-speaker.lock");
-    writeFileSync(lock, `${process.pid} ${randomUUID()}\n`);
-    const old = new Date(Date.now() - 60_000);
-    utimesSync(lock, old, old);
-
-    speak("after the stale lock", { env: { ...process.env, OMC_VOICE_TTS_CMD: "stale-tts {text_path}" } });
-
-    expect(existsSync(lock)).toBe(false);
-    await waitFor(() => written(out));
-    expect(readFileSync(out, "utf8")).toBe("after the stale lock");
-  });
-
   it("removes the spoken text and speaker record when the engine cannot start", async () => {
     const stateDir = join(dir, "omc-home", "state");
     speak("missing engine", { env: { ...process.env, OMC_VOICE_TTS_CMD: `missing-tts-${randomUUID()} {text_path}` } });
@@ -366,22 +349,86 @@ describe("speak", () => {
     expect(existsSync(text)).toBe(true);
   });
 
-  it("recovers an abandoned reaper gate and still takes over a stale speaker lock", async () => {
-    const out = join(dir, "recovered.txt");
-    fakeEngine(dir, "recovered-tts", `cat "$1" > "${out}"`);
+  it("takes over a lock whose owner process is gone", async () => {
+    const out = join(dir, "dead-owner.txt");
+    fakeEngine(dir, "dead-owner-tts", `cat "$1" > "${out}"`);
     const stateDir = join(dir, "omc-home", "state");
     mkdirSync(stateDir, { recursive: true });
     const dead = spawnSync(process.execPath, ["-e", ""]);
-    const deadPid = dead.pid as number;
-    writeFileSync(join(stateDir, "voice-speaker.lock"), `${deadPid} dead-reaper\n`);
-    writeFileSync(join(stateDir, "voice-speaker.lock.reap"), `${deadPid} dead-reaper\n`);
+    writeFileSync(join(stateDir, "voice-speaker.lock"), JSON.stringify({ pid: dead.pid, nonce: randomUUID() }));
 
-    speak("after the dead reaper", { env: { ...process.env, OMC_VOICE_TTS_CMD: "recovered-tts {text_path}" } });
+    speak("after the dead owner", { env: { ...process.env, OMC_VOICE_TTS_CMD: "dead-owner-tts {text_path}" } });
 
-    await waitFor(() => written(out));
-    expect(readFileSync(out, "utf8")).toBe("after the dead reaper");
     expect(existsSync(join(stateDir, "voice-speaker.lock"))).toBe(false);
-    expect(existsSync(join(stateDir, "voice-speaker.lock.reap"))).toBe(false);
+    await waitFor(() => written(out));
+    expect(readFileSync(out, "utf8")).toBe("after the dead owner");
+  });
+
+  it("recovers an ownerless lock left by a write that never finished", async () => {
+    const out = join(dir, "ownerless.txt");
+    fakeEngine(dir, "ownerless-tts", `cat "$1" > "${out}"`);
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const lock = join(stateDir, "voice-speaker.lock");
+    writeFileSync(lock, "");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+
+    speak("after the ownerless lock", { env: { ...process.env, OMC_VOICE_TTS_CMD: "ownerless-tts {text_path}" } });
+
+    expect(existsSync(lock)).toBe(false);
+    await waitFor(() => written(out));
+    expect(readFileSync(out, "utf8")).toBe("after the ownerless lock");
+  });
+
+  it("keeps tracking when a live speaker cannot be signalled", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${process.pid}\nrecorded-identity\n${text}\n`);
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce("recorded-identity");
+    const kill = vi.spyOn(process, "kill").mockImplementation((target) => {
+      if (target < 0) throw Object.assign(new Error("signal denied"), { code: "EPERM" });
+      return true;
+    });
+    try {
+      expect(stopSpeaking()).toBe(false);
+    } finally {
+      kill.mockRestore();
+    }
+    expect(existsSync(record)).toBe(true);
+    expect(existsSync(text)).toBe(true);
+  });
+
+  it("keeps a pending record when the startup identity lookup fails", async () => {
+    const stateDir = join(dir, "omc-home", "state");
+    const enginePid = join(dir, "pending-engine.pid");
+    fakeEngine(dir, "pending-tts", `echo $$ > "${enginePid}"; exec sleep 30`);
+    const record = join(stateDir, "voice-speaker.pid");
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce(null);
+    const pid = speak("pending identity", { env: { ...process.env, OMC_VOICE_TTS_CMD: "pending-tts {text_path}" } });
+    expect(pid).toBeTypeOf("number");
+    const lines = readFileSync(record, "utf8").split("\n");
+    expect(lines[0]).toBe(String(pid));
+    expect(lines[1]).toBe("pending");
+
+    // The live pid cannot be verified, so a stop blocks and keeps the record for a later attempt.
+    expect(stopSpeaking()).toBe(false);
+    expect(existsSync(record)).toBe(true);
+
+    // Once the runner is gone the pending record is discarded.
+    try {
+      process.kill(-(pid as number), "SIGKILL");
+    } catch {
+      // already gone
+    }
+    await waitFor(() => !isAlive(pid as number));
+    expect(stopSpeaking()).toBe(false);
+    expect(existsSync(record)).toBe(false);
   });
 
   it("discards the record of a speaker whose pid is gone", () => {

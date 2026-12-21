@@ -14,7 +14,7 @@
  */
 
 import { spawn, spawnSync } from "child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
 import { randomUUID } from "crypto";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
@@ -29,17 +29,15 @@ export interface TtsOptions {
 
 const SPEAKER_PID_FILE = "voice-speaker.pid";
 const SPEAKER_LOCK_FILE = "voice-speaker.lock";
-const SPEAKER_REAP_LOCK_FILE = "voice-speaker.lock.reap";
 const SPOKEN_TEXT_NAME = /^voice-speech-[0-9a-f-]+\.txt$/;
+const PENDING_IDENTITY = "pending";
 /** A stop of the taskkill call that is bounded, so a stuck call cannot hold a hook. */
 const TASKKILL_TIMEOUT_MS = 5000;
 /** How long a speaker operation waits for another process before it reports the speaker as busy. */
 const SPEAKER_LOCK_WAIT_MS = 10_000;
 const SPEAKER_LOCK_POLL_MS = 25;
-/** Reaping a stale lock is two syscalls; a competing reaper waits this long for its turn. */
-const SPEAKER_REAP_WAIT_MS = 2_000;
-/** A lock older than this belongs to a process that never released it. */
-const SPEAKER_LOCK_STALE_MS = 30_000;
+/** A lock file without a readable owner is a create that died before its write; it is recovered after this age. */
+const SPEAKER_OWNERLESS_LOCK_STALE_MS = 2_000;
 
 /**
  * Runs in a detached node process: starts the engine. Once the engine has ended it
@@ -144,93 +142,108 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-/** A lock is stale when its holder is gone, or when it outlived any operation that could still be running. */
-function isStaleSpeakerLock(path: string): boolean {
-  let holder = Number.NaN;
+/** One read of a lock file, bound to the file identity that was observed before and after the read. */
+interface LockSnapshot {
+  raw: string;
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeMs: number;
+}
+
+function readLockSnapshot(path: string): LockSnapshot | null {
   try {
-    holder = Number.parseInt(readFileSync(path, "utf8").trim().split(/\s+/)[0] ?? "", 10);
+    const first = statSync(path, { bigint: true });
+    if (!first.isFile()) return null;
+    const raw = readFileSync(path, "utf8");
+    const second = statSync(path, { bigint: true });
+    if (first.dev !== second.dev || first.ino !== second.ino || first.size !== second.size) return null;
+    return { raw, dev: second.dev, ino: second.ino, size: second.size, mtimeMs: Number(second.mtimeMs) };
   } catch {
-    return false;
-  }
-  if (Number.isInteger(holder) && holder > 0 && !isProcessAlive(holder)) return true;
-  try {
-    return Date.now() - statSync(path).mtimeMs > SPEAKER_LOCK_STALE_MS;
-  } catch {
-    return false;
+    return null;
   }
 }
 
-/** A lock is abandoned only when its holder is dead: an old lock can still belong to a live operation. */
-function isAbandonedLock(path: string): boolean {
+function sameLockArtifact(left: LockSnapshot, right: LockSnapshot): boolean {
+  return left.raw === right.raw && left.dev === right.dev && left.ino === right.ino && left.size === right.size;
+}
+
+function parseLockOwner(raw: string): number | null {
   try {
-    const holder = Number.parseInt(readFileSync(path, "utf8").trim().split(/\s+/)[0] ?? "", 10);
-    return Number.isInteger(holder) && holder > 0 && !isProcessAlive(holder);
+    const value = JSON.parse(raw) as { pid?: unknown };
+    return Number.isSafeInteger(value.pid) && (value.pid as number) > 0 ? (value.pid as number) : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-/** Creates a lock file only when the path is free. */
-function tryCreateLock(path: string, owner: string): boolean {
-  try {
-    writeFileSync(path, `${owner}\n`, { flag: "wx", mode: 0o600 });
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw error;
-  }
-}
-
-/** Removes a lock only while its content is this owner's: a replacement belongs to another process. */
-function releaseLock(path: string, owner: string): void {
-  try {
-    if (readFileSync(path, "utf8").trim() === owner) rmSync(path, { force: true });
-  } catch {
-    // The lock is already gone; another owner's lock must not be deleted.
-  }
+function canReclaimLock(snapshot: LockSnapshot): boolean {
+  const holder = parseLockOwner(snapshot.raw);
+  if (holder !== null) return !isProcessAlive(holder);
+  // A crash between the exclusive create and its content write leaves an ownerless file. It becomes reclaimable only
+  // after the write could have finished, so a live creator is never mistaken for a dead one.
+  return Date.now() - snapshot.mtimeMs > SPEAKER_OWNERLESS_LOCK_STALE_MS;
 }
 
 /**
- * Removes a stale speaker lock. Reapers are serialized through their own gate, so a stale decision made before another
- * reaper recovered the lock cannot remove the fresh lock that the other reaper has just acquired.
+ * Removes exactly the lock artifact that was inspected. Renaming the artifact to a quarantine path makes the identity
+ * check atomic with respect to competing reapers: a replacement publication stays at the lock path and is never
+ * unlinked by an earlier stale decision.
  */
-function reapSpeakerLock(path: string): void {
-  const gatePath = join(getGlobalOmcStateRoot(), SPEAKER_REAP_LOCK_FILE);
-  const owner = `${process.pid} ${randomUUID()}`;
-  const deadline = Date.now() + SPEAKER_REAP_WAIT_MS;
-  while (!tryCreateLock(gatePath, owner)) {
-    if (isAbandonedLock(gatePath)) {
-      // A process that died while reaping leaves the gate behind; recover it instead of blocking every stop and start.
-      rmSync(gatePath, { force: true });
-      continue;
-    }
-    // Another live process is reaping; the caller retries and re-checks the speaker lock after the gate is released.
-    if (Date.now() >= deadline) return;
-    sleepSync(SPEAKER_LOCK_POLL_MS);
-  }
+function reclaimLock(path: string, observed: LockSnapshot): void {
+  const current = readLockSnapshot(path);
+  if (current === null || !sameLockArtifact(current, observed)) return;
+  const quarantine = `${path}.reclaim.${process.pid}.${randomUUID()}`;
   try {
-    if (isStaleSpeakerLock(path)) rmSync(path, { force: true });
-  } finally {
-    releaseLock(gatePath, owner);
+    renameSync(path, quarantine);
+  } catch {
+    return;
+  }
+  const moved = readLockSnapshot(quarantine);
+  if (moved !== null && sameLockArtifact(moved, observed)) {
+    try {
+      rmSync(quarantine, { force: true });
+      return;
+    } catch {
+      // Restore below rather than leave the lock path absent.
+    }
+  }
+  // A replacement was moved instead of the observed lock, or its deletion was denied: put it back when the path is
+  // still free. A replacement that already won the path is left at the path, never deleted.
+  try {
+    linkSync(quarantine, path);
+    rmSync(quarantine, { force: true });
+  } catch {
+    // A replacement already won the path; leave the quarantined artifact for the recovery path.
   }
 }
 
 /**
  * Takes the lock that serializes speaker operations between OMC processes. Without it, a second speak() that starts
  * while the first is between spawning its runner and writing the record stops nothing and can overlap the audio.
- * The wait is bounded: an operation that cannot take the lock reports the speaker as busy instead of starting another.
+ * Locks are reclaimed only from a dead owner or an ownerless publication; a live owner is waited for, and the wait is
+ * bounded so a wedge reports the speaker as busy instead of starting another.
  */
 function acquireSpeakerLock(): () => void {
   const path = join(getGlobalOmcStateRoot(), SPEAKER_LOCK_FILE);
-  const owner = `${process.pid} ${randomUUID()}`;
+  const owner = JSON.stringify({ pid: process.pid, nonce: randomUUID() });
   const deadline = Date.now() + SPEAKER_LOCK_WAIT_MS;
   for (;;) {
-    if (tryCreateLock(path, owner)) return () => releaseLock(path, owner);
+    try {
+      writeFileSync(path, owner, { flag: "wx", mode: 0o600 });
+      return () => {
+        const current = readLockSnapshot(path);
+        if (current !== null && current.raw === owner) rmSync(path, { force: true });
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
     if (Date.now() >= deadline) {
       throw new Error("the voice speaker is busy: another OMC process holds the speaker lock");
     }
-    if (isStaleSpeakerLock(path)) {
-      reapSpeakerLock(path);
+    const observed = readLockSnapshot(path);
+    if (observed !== null && canReclaimLock(observed)) {
+      reclaimLock(path, observed);
       continue;
     }
     sleepSync(SPEAKER_LOCK_POLL_MS);
@@ -251,7 +264,7 @@ function isSpokenTextPath(path: string): boolean {
   return resolve(dirname(path)) === resolve(getGlobalOmcStateRoot()) && SPOKEN_TEXT_NAME.test(basename(path));
 }
 
-/** The record is three lines: the runner's pid, its start identity, and the text file it speaks. */
+/** The record is three lines: the runner's pid, its start identity (or `pending`), and the text file it speaks. */
 function readSpeaker(): SpeakerRecord | null {
   const path = speakerPidPath();
   let content: string;
@@ -269,34 +282,46 @@ function readSpeaker(): SpeakerRecord | null {
     : null;
 }
 
+type SignalOutcome = "signalled" | "gone" | "failed";
+
 /**
  * Ends the speech's process tree. The caller has checked that the pid still holds the recorded start identity: a pid
  * that was reused belongs to another process, whose tree must not be ended. On Windows there is no process group, so
  * taskkill /T ends the runner and the engine it started.
  */
-function signalSpeaker(speaker: SpeakerRecord): boolean {
+function signalSpeaker(speaker: SpeakerRecord): SignalOutcome {
   if (process.platform === "win32") {
-    return (
-      spawnSync("taskkill", ["/PID", String(speaker.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-        timeout: TASKKILL_TIMEOUT_MS,
-      }).status === 0
-    );
+    const status = spawnSync("taskkill", ["/PID", String(speaker.pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+      timeout: TASKKILL_TIMEOUT_MS,
+    }).status;
+    if (status === 0) return "signalled";
+    return isProcessAlive(speaker.pid) ? "failed" : "gone";
   }
   try {
     process.kill(-speaker.pid, "SIGTERM");
-    return true;
-  } catch {
-    return false;
+    return "signalled";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return "gone";
+    return isProcessAlive(speaker.pid) ? "failed" : "gone";
   }
 }
 
 interface StopResult {
   /** A running speech was signalled. */
   stopped: boolean;
-  /** The speaker may still be alive but its identity could not be verified, so a replacement must not start. */
+  /** The speaker may still be alive or could not be ended, so a replacement must not start. */
   blocked: boolean;
+}
+
+function removeSpeaker(recordPath: string, textPath: string): void {
+  rmSync(recordPath, { force: true });
+  try {
+    rmSync(textPath, { force: true });
+  } catch {
+    // Best effort: on Windows the engine may still hold the file open for a moment after it is signalled.
+  }
 }
 
 /**
@@ -321,29 +346,37 @@ function stopSpeakingLocked(): StopResult {
     rmSync(recordPath, { force: true });
     return { stopped: false, blocked: false };
   }
+  if (speaker.startIdentity === PENDING_IDENTITY) {
+    if (isProcessAlive(speaker.pid)) {
+      // The startup lookup failed, so this pid cannot be told apart from a reused one. Keep the record so no second
+      // engine starts over the live runner, and let the runner remove the record when it ends.
+      return { stopped: false, blocked: true };
+    }
+    removeSpeaker(recordPath, speaker.textPath);
+    return { stopped: false, blocked: false };
+  }
   const identity = getProcessStartIdentitySync(speaker.pid);
   if (identity === null) {
     if (isProcessAlive(speaker.pid)) {
-      // A live pid with a failed lookup may still be the speaker. Keep the record and the text so a later stop can end it.
+      // A live pid with a failed lookup may still be the speaker. Keep the record and text so a later stop can end it.
       return { stopped: false, blocked: true };
     }
     // The pid is gone: the runner was killed before its cleanup and no speech is running.
-    rmSync(recordPath, { force: true });
-    try {
-      rmSync(speaker.textPath, { force: true });
-    } catch {
-      // Best effort; the file is the runner's to remove when it is still alive.
-    }
+    removeSpeaker(recordPath, speaker.textPath);
     return { stopped: false, blocked: false };
   }
-  rmSync(recordPath, { force: true });
-  const stopped = identity === speaker.startIdentity ? signalSpeaker(speaker) : false;
-  try {
-    rmSync(speaker.textPath, { force: true });
-  } catch {
-    // Best effort: on Windows the engine may still hold the file open for a moment after it is signalled.
+  if (identity !== speaker.startIdentity) {
+    // The pid was reused by another process: the runner that spoke is gone.
+    removeSpeaker(recordPath, speaker.textPath);
+    return { stopped: false, blocked: false };
   }
-  return { stopped, blocked: false };
+  const outcome = signalSpeaker(speaker);
+  if (outcome === "failed" && isProcessAlive(speaker.pid)) {
+    // The live speaker could not be ended. Keep its record so a later stop can retry, and do not let a new engine start.
+    return { stopped: false, blocked: true };
+  }
+  removeSpeaker(recordPath, speaker.textPath);
+  return { stopped: outcome === "signalled", blocked: false };
 }
 
 /**
@@ -388,10 +421,14 @@ export function speak(text: string, options: TtsOptions = {}): number | null {
       rmSync(textPath, { force: true });
       throw new Error("could not start the speech process");
     }
-    // Without a start identity the runner cannot be told apart from a reused pid later, so no record is written
-    // and the speech cannot be stopped by a later reply.
+    const recordPath = speakerPidPath();
+    // Publish the record before the slow start-identity lookup: until it completes, another stop must know that a
+    // runner exists so it cannot start a second engine over it.
+    writeFileSync(recordPath, `${child.pid}\n${PENDING_IDENTITY}\n${textPath}\n`, { mode: 0o600 });
     const startIdentity = getProcessStartIdentitySync(child.pid);
-    if (startIdentity !== null) writeFileSync(speakerPidPath(), `${child.pid}\n${startIdentity}\n${textPath}\n`, { mode: 0o600 });
+    // Without a verified identity the runner cannot be told apart from a reused pid later. The pending record remains
+    // so a later stop blocks on the live pid instead of losing the runner.
+    if (startIdentity !== null) writeFileSync(recordPath, `${child.pid}\n${startIdentity}\n${textPath}\n`, { mode: 0o600 });
     return child.pid;
   } finally {
     release();
