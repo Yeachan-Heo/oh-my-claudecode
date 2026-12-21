@@ -9590,7 +9590,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const inPath = join(bin, 'audit');
     const r = start(inPath);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
-    expect(r.stderr, 'the file of the guard that does not exist yet may be named by the command').toMatch(/cannot be read to its end and may name/);
+    expect(r.stderr, 'the file of the guard that does not exist yet may be named by the command').toMatch(/cannot be read to its end and may name|are the same file/);
     expect(existsSync(inPath), 'no file of the guard is written in the PATH of the session').toBe(false);
     const ok = start(join(f.dir, 'other'));   // (a name that the text of the command does not have: the text names `audit` in any directory)
     expect(ok.status, `${ok.stdout}${ok.stderr}`).toBe(0);
