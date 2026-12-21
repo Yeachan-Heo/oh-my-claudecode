@@ -203,7 +203,7 @@ function trustCandidates(dir, strict) {
 //   when there is no exact hit the ancestors are walked (inside a repository only up to its root; outside one up to /), so trust of a parent covers its subdirectories;
 //   CLAUDE_CODE_SANDBOXED means always trusted, CLAUDE_CODE_IGNORE_PERSISTED_TRUST means no persisted flag counts; the trust of the home directory is session-only in the host.
 // This check is deliberately more permissive than the host: it answers `untrusted` only when the config file is readable AND neither the directory, nor any ancestor, nor the main repository
-// of a linked worktree that its main repository lists has the flag. Anything unclear (no or unreadable file, a legacy .config.json, a custom OAuth config, a worktree whose back-link is missing or whose main repository cannot be resolved) answers `unknown` and the start goes on.
+// of a linked worktree has the flag (with OMC_JEV_SESSION_STRICT=1 a linked worktree counts only when its main repository lists it, and the walk follows the real path only; by default the given path and its real path are both walked). Anything unclear (no or unreadable file, a legacy .config.json, a custom OAuth config, a worktree whose back-link is missing or whose main repository cannot be resolved) answers `unknown` and the start goes on.
 export function checkTrust(dir, env = process.env) {
   try {
     if (env.CLAUDE_CODE_SANDBOXED || env.CLAUDE_CODE_IGNORE_PERSISTED_TRUST || env.CLAUDE_CODE_CUSTOM_OAUTH_URL) return { verdict: 'unknown', reason: 'host-env' };

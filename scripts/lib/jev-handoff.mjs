@@ -248,8 +248,10 @@ function argumentValue(command, name) {
 }
 
 // The flag appears more than once: argumentValue reads the first value, the launcher reads the last one, so the call is refused instead.
+// Quotes and backslashes do not hide the flag: "--brief", '--brief' and \--brief count as one.
 function repeatedFlag(command, name) {
-  return [...String(command || '').matchAll(new RegExp(`(?:^|\\s)--${name}(?=[\\s=]|$)`, 'g'))].length > 1;
+  const plain = String(command || '').replace(/["'\\]/g, '');
+  return [...plain.matchAll(new RegExp(`(?:^|\\s)--${name}(?=[\\s=]|$)`, 'g'))].length > 1;
 }
 
 // The outcome of the last launcher call of this handoff, from the launcher's own journal (sessions.jsonl in the Jev log directory, with
