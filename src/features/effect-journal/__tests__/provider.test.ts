@@ -93,6 +93,20 @@ describe('callProvider', () => {
     await expect(callProvider('printf x', { op: 'accept' }, 5_000)).resolves.toEqual({ ok: false, failure: 'spawn_failed' });
   });
 
+  it('returns the child failure when stdin emits EPIPE before close', async () => {
+    const stdout = new EventEmitter();
+    const stdin = Object.assign(new EventEmitter(), { end: () => undefined });
+    const child = Object.assign(new EventEmitter(), { stdout, stdin });
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      setTimeout(() => {
+        stdin.emit('error', new Error('EPIPE'));
+        child.emit('close', 1);
+      }, 0);
+      return child as unknown as ChildProcess;
+    });
+    await expect(callProvider('exit 1', { op: 'accept' }, 5_000)).resolves.toEqual({ ok: false, failure: 'exit_code' });
+  });
+
   it('accepts an answer just under the output cap and refuses one over it as invalid_output', async () => {
     await expect(callProvider(printJsonString(1_000), { op: 'accept' }, 10_000)).resolves.toMatchObject({ ok: true });
     await expect(callProvider(printJsonString(70_000), { op: 'accept' }, 10_000)).resolves.toEqual({
