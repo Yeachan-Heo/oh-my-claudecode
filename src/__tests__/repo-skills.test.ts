@@ -1,5 +1,5 @@
-import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { spawn, spawnSync } from 'child_process';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -298,6 +298,63 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
 
     expect(series).toHaveLength(2);
     expect(series.map((name) => name.replace(/-[0-9a-f]{16}$/, ''))).toEqual(['one', 'two']);
+  });
+
+  it('collects from a standalone skill layout with helpers under hooks/lib', () => {
+    const config = join(root, 'standalone-config');
+    const scripts = join(config, 'skills', 'repo-health', 'scripts');
+    mkdirSync(scripts, { recursive: true });
+    copyFileSync(COLLECTOR, join(scripts, 'collect-metrics.mjs'));
+    mkdirSync(join(config, 'hooks', 'lib'), { recursive: true });
+    for (const name of ['state-root.mjs', 'windows-search.mjs']) {
+      copyFileSync(join(REPO_ROOT, 'scripts', 'lib', name), join(config, 'hooks', 'lib', name));
+    }
+    const out = join(root, 'standalone.csv');
+
+    const result = spawnSync(process.execPath, [join(scripts, 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('exits 2 without writing while another collector holds the series lock', () => {
+    const out = join(root, 'locked.csv');
+    writeFileSync(`${out}.lock`, String(process.pid));
+
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/metrics series is locked/);
+    expect(existsSync(out)).toBe(false);
+    rmSync(`${out}.lock`);
+  });
+
+  it('keeps both rows when two collectors write the same series at once', async () => {
+    const repo = join(root, 'concurrent-series');
+    mkdirSync(repo, { recursive: true });
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    const runOne = (date: string) => new Promise<{ code: number | null; stderr: string }>((resolve) => {
+      const child = spawn(process.execPath, [COLLECTOR, '--date', date], {
+        cwd: repo,
+        env: { ...process.env, OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      let stderr = '';
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+      child.once('exit', (code) => resolve({ code, stderr }));
+    });
+
+    const results = await Promise.all([runOne('2026-12-16'), runOne('2026-12-17')]);
+
+    for (const result of results) expect(result.code, result.stderr).toBe(0);
+    const seriesRoot = join(repo, '.omc', 'repo-health');
+    const [series] = readdirSync(seriesRoot);
+    const rows = readRows(join(seriesRoot, series, 'metrics-timeseries.csv'));
+    expect(rows[0]).toBe(CSV_HEADER);
+    expect(rows.slice(1).sort()).toEqual(['2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
   });
 
   it('exits 2 and writes nothing for an impossible date', () => {

@@ -9,15 +9,36 @@
 // The repository directory uses GH_REPO when it is set and the git root otherwise, so sibling repositories in a shared
 // .omc-workspace keep separate series.
 // Merge windows are UTC days: the 7 days that end on --date.
+// Shared helpers resolve from scripts/lib in the package tree and from hooks/lib in a standalone install.
+// A per-series lock serializes the read/replace/write, so parallel collectors keep every date's row.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row written; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
-import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+// The package tree keeps helpers under scripts/lib; a standalone install copies them under hooks/lib.
+const HELPER_BASES = [
+  new URL('../../../scripts/lib/', import.meta.url),
+  new URL('../../../hooks/lib/', import.meta.url),
+];
+
+async function importHelper(name) {
+  let lastError;
+  for (const base of HELPER_BASES) {
+    try {
+      return await import(new URL(name, base).href);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+const { resolveOmcStateRoot } = await importHelper('state-root.mjs');
+const { hardenWindowsExeSearch } = await importHelper('windows-search.mjs');
 
 hardenWindowsExeSearch();
 
@@ -137,13 +158,64 @@ function repositoryKey(directory) {
   return `${name}-${createHash('sha256').update(root).digest('hex').slice(0, 16)}`;
 }
 
+// One collector at a time updates a series: read, replace and write must not interleave, or one date's row is lost.
+const LOCK_TIMEOUT_MS = 2000;
+const LOCK_STALE_MS = 30_000;
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function acquireSeriesLock(file) {
+  const lock = `${file}.lock`;
+  mkdirSync(dirname(lock), { recursive: true });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  while (true) {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      return () => {
+        try {
+          unlinkSync(lock);
+        } catch {
+          // Already removed.
+        }
+      };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      try {
+        const age = Date.now() - statSync(lock).mtimeMs;
+        if (age > LOCK_STALE_MS && !isProcessAlive(Number(readFileSync(lock, 'utf8')))) {
+          unlinkSync(lock);
+          continue;
+        }
+      } catch {
+        // The lock vanished or is unreadable; retry.
+      }
+      if (Date.now() >= deadline) throw new Error(`metrics series is locked: ${lock}`);
+      Atomics.wait(sleeper, 0, 0, 25);
+    }
+  }
+}
+
 async function main(argv) {
   try {
     const options = parseArgs(argv);
     const row = buildRow(options.date);
     const out = options.out
       ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', repositoryKey(process.cwd()), 'metrics-timeseries.csv');
-    writeRow(out, row);
+    const release = acquireSeriesLock(out);
+    try {
+      writeRow(out, row);
+    } finally {
+      release();
+    }
     return 0;
   } catch (error) {
     process.stderr.write(`collect-metrics: ${error instanceof Error ? error.message : String(error)}\n`);

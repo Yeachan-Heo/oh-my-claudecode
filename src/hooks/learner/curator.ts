@@ -274,7 +274,15 @@ export function readLedger(): LedgerRow[] {
 function appendLedger(row: LedgerRow): void {
   const { ledgerFile } = skillCuratorPaths();
   mkdirSync(dirname(ledgerFile), { recursive: true });
-  appendFileSync(ledgerFile, `${JSON.stringify(row)}\n`);
+  let prefix = '';
+  try {
+    const text = readFileSync(ledgerFile, 'utf8');
+    // A torn last record has no newline: start the new one on a fresh line so it is not read as part of it.
+    if (text.length > 0 && !text.endsWith('\n')) prefix = '\n';
+  } catch {
+    // No ledger yet.
+  }
+  appendFileSync(ledgerFile, `${prefix}${JSON.stringify(row)}\n`);
 }
 
 export function sha256Hex(bytes: Buffer): string {

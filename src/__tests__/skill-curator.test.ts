@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'crypto';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -353,6 +353,35 @@ describe('restore and archive (review fix)', () => {
     expect(existsSync(archive)).toBe(true);
   });
 
+  it('archives a skill reached through a symlinked omc-learned root and removes its compat entry', async () => {
+    const claudeDir = join(tmp, 'claude-symlink');
+    const learnedDir = join(claudeDir, 'skills', 'omc-learned');
+    const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    vi.resetModules();
+    try {
+      mkdirSync(learnedDir, { recursive: true });
+      const source = join(learnedDir, 'sym.md');
+      writeFileSync(source, skillBody('sym', 'extracted'));
+      mkdirSync(omcHome, { recursive: true });
+      symlinkSync(learnedDir, userDir, 'dir');
+      const compat = await import('../utils/user-skill-compat.js');
+      expect(compat.ensureClaudeCodeUserSkillCompat('sym', source)).toBe(true);
+      const entry = join(claudeDir, 'skills', 'sym', 'SKILL.md');
+      expect(existsSync(entry)).toBe(true);
+      const curator = await import('../hooks/learner/curator.js');
+
+      curator.archiveSkill(join(userDir, 'sym.md'), NOW);
+
+      expect(existsSync(entry)).toBe(false);
+      expect(existsSync(join(userDir, 'sym.md'))).toBe(false);
+    } finally {
+      if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+      vi.resetModules();
+    }
+  });
+
   it('archive removes a copy-style Claude Code compat entry and restore recreates it', async () => {
     const claudeDir = join(tmp, 'claude');
     const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
@@ -490,6 +519,20 @@ describe('restore and archive (review fix)', () => {
 
     restoreSkill(archive, path, NOW + DAY);
     expect(existsSync(path)).toBe(true);
+  });
+
+  it('starts a new ledger record after a torn record with no newline', () => {
+    const first = writeUserSkill('first-torn', 'extracted', NOW - 60 * DAY);
+    archiveSkill(first, NOW);
+    appendFileSync(skillCuratorPaths().ledgerFile, '{"action":"archive"');
+
+    const second = writeUserSkill('second-after-torn', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(second, NOW + DAY);
+
+    expect(latestArchiveOf(second)?.archive).toBe(archive);
+
+    restoreSkill(archive, second, NOW + 2 * DAY);
+    expect(existsSync(second)).toBe(true);
   });
 
   it('finds the older archive after the newest copy is purged', () => {
