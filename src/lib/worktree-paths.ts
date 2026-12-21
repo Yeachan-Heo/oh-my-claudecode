@@ -280,8 +280,10 @@ function sensitiveAbsoluteRoots(): string[] {
     const drive = (home && /^[a-zA-Z]:/.exec(home))?.[0];
     if (drive) roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
   } else {
-    // /tmp and /private/tmp are always temp roots, whatever TMPDIR points at.
-    roots.push('/tmp', '/private/tmp', '/var', '/usr', '/etc', '/opt', '/private/var');
+    // Subdirectories of /tmp and /private/tmp are roots only behind OMC_STATE_TMP_ROOTS_SENSITIVE=1.
+    // The exact paths stay sensitive either way (isSensitiveStateLocation).
+    if (process.env.OMC_STATE_TMP_ROOTS_SENSITIVE === '1') roots.push('/tmp', '/private/tmp');
+    roots.push('/var', '/usr', '/etc', '/opt', '/private/var');
   }
   return roots;
 }
@@ -1590,9 +1592,11 @@ export function isValidTranscriptPath(transcriptPath: string): boolean {
   const normalized = real(expandedPath);
   const home = homedir();
 
-  // Allowed: [$CLAUDE_CONFIG_DIR|~/.claude], ~/.omc/..., system temp dir
+  // Allowed: [$CLAUDE_CONFIG_DIR|~/.claude], its projects directory by real path (which may link to another disk),
+  // ~/.omc/..., system temp dir
   const allowedPrefixes = [
     getClaudeConfigDir(),
+    join(getClaudeConfigDir(), 'projects'),
     join(home, '.omc'),
     tmpdir(), // honors $TMPDIR; covers /tmp and macOS /var/folders defaults
     '/tmp',

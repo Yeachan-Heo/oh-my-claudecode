@@ -846,6 +846,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_STATE_TMP_ROOTS_SENSITIVE",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },
