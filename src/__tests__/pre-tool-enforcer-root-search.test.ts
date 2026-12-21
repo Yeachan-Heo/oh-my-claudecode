@@ -37,6 +37,7 @@ beforeAll(() => {
   writeFileSync(join(homeDir, 'input.txt'), 'needle\n', 'utf8');
   writeFileSync(join(homeDir, 'empty.txt'), '', 'utf8');
   writeFileSync(join(homeDir, 'existing.txt'), 'old\n', 'utf8');
+  writeFileSync(join(homeDir, 'projekty', 'regular'), 'x\n', 'utf8');
   symlinkSync(join(homeDir, 'projekty'), join(projectDir, 'alias'), 'dir');
   symlinkSync(join(projectDir, 'src'), join(homeDir, 'alias'), 'dir');
   symlinkSync(join(tmp, 'outside', 'a', 'b', 'c'), join(projectDir, 'deepalias'), 'dir');
@@ -574,6 +575,8 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('exec < input.txt; if true; then exec < input.txt; rg needle; fi', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('exec < input.txt; if true; then exec < /dev/null; fi; rg needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('exec < input.txt; if true; then :; fi < /dev/null; rg needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('exec < input.txt; if true; then { exec < /dev/null; }; rg needle; fi', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; if true; then { exec < input.txt; }; rg needle; fi', { cwd: homeDir }))).toBe('allow');
   });
 
   it('preserves stdin when a redirection-only exec fails', () => {
@@ -892,6 +895,24 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('changes cwd only for the exact cd builtin', () => {
     expect(verdictOf(bash(`CD "$HOME/projekty"; find . -name needle`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash(`./cd "$HOME/projekty"; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('keeps case pattern parentheses inside a subshell', () => {
+    expect(verdictOf(bash(`(cd "$HOME"; case x in x) find . -name needle;; esac)`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('case x in x) cd "$HOME";; esac; find . -name needle', { cwd: projectDir }))).toBe('deny');
+  });
+
+  it('applies shell option setters behind command and builtin prefixes', () => {
+    expect(verdictOf(bash(`command set -C; cd "$HOME/projekty" >existing.txt; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`builtin set -C; cd "$HOME/projekty" >existing.txt; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('retains both option values after an uncertain setter redirection', () => {
+    expect(verdictOf(bash(`exec 9<input.txt; set -C <&9; cd "$HOME/projekty" >existing.txt; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('rejects a physical cd through a regular file component', () => {
+    expect(verdictOf(bash(`cd -P "$HOME/projekty/regular/.."; find . -name needle`, { cwd: homeDir }))).toBe('deny');
   });
 
   it('models conditional setters as two possible option states', () => {

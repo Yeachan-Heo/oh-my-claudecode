@@ -85,6 +85,8 @@ function physicalPath(path) {
       for (let i = targetParts.length - 1; i >= 0; i -= 1) queue.unshift(targetParts[i]);
       continue;
     }
+    // A plain component that is not a directory cannot be traversed, even when a later ".." would erase it.
+    if (!stat.isDirectory() && queue.length > 0) return null;
     parts.push(part);
   }
   return root + parts.join(sep);
@@ -518,15 +520,57 @@ function redirectionFailure(tokens, src, ctx, noclobber = false) {
   return unknown ? 'unknown' : null;
 }
 
-function setNoclobberState(words, src) {
+// The word an executing `command`/`builtin` prefix runs (after assignments and control words), or -1 for a query or invalid form
+// that runs nothing. The set, exec and cd builtins all read through it.
+function executingCommandIndex(words, src) {
   let i = 0;
   while (i < words.length) {
     const text = wordValue(words[i], src);
-    if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text) || text === 'time') i += 1;
-    else break;
+    if (text === 'time') {
+      i += 1;
+      while (i < words.length && wordValue(words[i], src) === '-p') i += 1;
+      if (i < words.length && wordValue(words[i], src) === '--') i += 1;
+      continue;
+    }
+    if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text)) {
+      i += 1;
+      continue;
+    }
+    if (text !== 'command' && text !== 'builtin') return i;
+    let j = i + 1;
+    let query = false;
+    let invalid = false;
+    while (j < words.length) {
+      const option = wordValue(words[j], src);
+      if (option === '--') {
+        j += 1;
+        break;
+      }
+      if (!isOption(option)) break;
+      if (text === 'builtin' || option.startsWith('--')) {
+        invalid = true;
+        break;
+      }
+      for (const letter of option.slice(1)) {
+        if (letter === 'v' || letter === 'V') query = true;
+        else if (letter !== 'p') {
+          invalid = true;
+          break;
+        }
+      }
+      if (invalid) break;
+      j += 1;
+    }
+    if (query || invalid) return -1;
+    i = j;
   }
+  return i;
+}
+
+function setNoclobberState(words, src) {
   // Only the set builtin changes options: SET or ./set are different (or missing) commands.
-  if (i >= words.length || wordValue(words[i], src) !== 'set') return undefined;
+  const i = executingCommandIndex(words, src);
+  if (i < 0 || i >= words.length || wordValue(words[i], src) !== 'set') return undefined;
   let state;
   for (let j = i + 1; j < words.length; j += 1) {
     const arg = wordValue(words[j], src);
@@ -559,14 +603,9 @@ function setNoclobberState(words, src) {
 // The physical option (set -P, set -o physical) after this command: true when set, false when unset, undefined when the command does
 // not change it. Like noclobber, the state only changes when the command certainly runs.
 function setPhysicalState(words, src) {
-  let i = 0;
-  while (i < words.length) {
-    const text = wordValue(words[i], src);
-    if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text) || text === 'time') i += 1;
-    else break;
-  }
   // Only the set builtin changes options: SET or ./set are different (or missing) commands.
-  if (i >= words.length || wordValue(words[i], src) !== 'set') return undefined;
+  const i = executingCommandIndex(words, src);
+  if (i < 0 || i >= words.length || wordValue(words[i], src) !== 'set') return undefined;
   let state;
   for (let j = i + 1; j < words.length; j += 1) {
     const arg = wordValue(words[j], src);
@@ -598,45 +637,8 @@ function setPhysicalState(words, src) {
 
 // Whether a command is redirection-only exec (`exec < file`, `exec -c < file`), which changes the current shell's stdin for later commands.
 function redirectionOnlyExec(words, src) {
-  let i = 0;
-  while (i < words.length) {
-    const text = wordValue(words[i], src);
-    if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text) || text === 'time') {
-      i += 1;
-      continue;
-    }
-    if (text === 'command' || text === 'builtin') {
-      let j = i + 1;
-      let query = false;
-      let invalid = false;
-      while (j < words.length) {
-        const option = wordValue(words[j], src);
-        if (option === '--') {
-          j += 1;
-          break;
-        }
-        if (!isOption(option)) break;
-        if (text === 'builtin' || option.startsWith('--')) {
-          invalid = true;
-          break;
-        }
-        for (const letter of option.slice(1)) {
-          if (letter === 'v' || letter === 'V') query = true;
-          else if (letter !== 'p') {
-            invalid = true;
-            break;
-          }
-        }
-        if (invalid) break;
-        j += 1;
-      }
-      if (query || invalid) return false;
-      i = j;
-      continue;
-    }
-    break;
-  }
-  if (i >= words.length || wordValue(words[i], src) !== 'exec') return false;
+  let i = executingCommandIndex(words, src);
+  if (i < 0 || i >= words.length || wordValue(words[i], src) !== 'exec') return false;
   i += 1;
   while (i < words.length) {
     const text = wordValue(words[i], src);
@@ -816,14 +818,17 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
         execStdin = nextStdin;
       }
     }
-    // A set builtin whose redirections fail never runs, so it leaves the shell options as they were.
-    let settersMayRun = !pipelineStage && !pipeNext && !backgroundCommand;
+    // A set builtin whose redirections definitely fail never runs, so it leaves the shell options as they were; a redirection the
+    // guard cannot judge leaves the old and the new option value both possible.
+    let setterFailed = false;
+    let setterUncertain = conditional;
     // A pipeline runs each command in its own subshell: its cd does not change the directory of later commands.
     if (!pipelineStage && !pipeNext) {
       const nextScopes = [];
       for (const scope of scopes) {
         const redirection = redirectionFailure(tokensInCommand, src, scope, noclobber);
-        if (redirection !== null) settersMayRun = false;
+        if (redirection === 'failed') setterFailed = true;
+        else if (redirection === 'unknown') setterUncertain = true;
         const next = redirection === 'failed' ? undefined : afterCd(words, src, scope, physical);
         if (next === undefined) addScope(nextScopes, scope);
         else if (Array.isArray(next)) {
@@ -839,11 +844,12 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
       scopes = nextScopes;
     }
     for (const text of leading) if (BLOCK_ENDS.has(text)) blockDepth = Math.max(0, blockDepth - 1);
-    // A conditional setter (true && set -C) may or may not run: the old and the new option value both stay possible.
+    // A conditional or uncertain setter (true && set -C) may or may not run: the old and the new option value both stay possible.
+    const settersMayRun = !pipelineStage && !pipeNext && !backgroundCommand && !setterFailed;
     const noclobberState = settersMayRun ? setNoclobberState(words, src) : undefined;
-    if (noclobberState !== undefined) noclobber = conditional && noclobberState !== noclobber ? 'maybe' : noclobberState;
+    if (noclobberState !== undefined) noclobber = setterUncertain && noclobberState !== noclobber ? 'maybe' : noclobberState;
     const physicalState = settersMayRun ? setPhysicalState(words, src) : undefined;
-    if (physicalState !== undefined) physical = conditional && physicalState !== physical ? 'maybe' : physicalState;
+    if (physicalState !== undefined) physical = setterUncertain && physicalState !== physical ? 'maybe' : physicalState;
     return null;
   };
   const skipNewlines = (from) => {
@@ -855,14 +861,44 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
     let depth = kind === 'brace' ? 1 : 0;
     let commandStart = true;
     let skipTarget = false;
+    // A ) that ends a case pattern is not a subshell delimiter; true while the next pattern is expected.
+    const casePatterns = [];
     const start = kind === 'brace' ? openIndex + 1 : openIndex;
     for (let j = start; j < tokens.length; j += 1) {
       const part = tokens[j];
       if (kind === 'paren') {
-        if (part.type === 'op' && part.value === '(') depth += 1;
-        else if (part.type === 'op' && part.value === ')') {
-          depth -= 1;
-          if (depth === 0) return j;
+        if (part.type === 'op') {
+          commandStart = true;
+          skipTarget = false;
+          if (part.value === '(') depth += 1;
+          else if (part.value === ')') {
+            if (casePatterns.length > 0 && casePatterns[casePatterns.length - 1]) casePatterns[casePatterns.length - 1] = false;
+            else {
+              depth -= 1;
+              if (depth === 0) return j;
+            }
+          } else if ((part.value === ';;' || part.value === ';&' || part.value === ';;&') && casePatterns.length > 0) {
+            casePatterns[casePatterns.length - 1] = true;
+          }
+          continue;
+        }
+        if (part.type === 'redir') {
+          skipTarget = part.target === undefined;
+          continue;
+        }
+        if (part.type !== 'word') continue;
+        if (skipTarget) {
+          skipTarget = false;
+          continue;
+        }
+        const text = wordValue(part, src);
+        if (commandStart) {
+          if (text === 'case') casePatterns.push(true);
+          else if (text === 'esac') {
+            if (casePatterns.length > 0) casePatterns.pop();
+          } else if (!CONTROL_WORDS.has(text) && text !== 'then' && text !== 'else' && text !== 'elif' && text !== 'do' && text !== 'in') {
+            commandStart = false;
+          }
         }
         continue;
       }
@@ -1091,6 +1127,19 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
         pipelineStage = false;
         piped = false;
       } else if (token.value === ')') {
+        const caseFrame = blockStack.length > 0 && blockStack[blockStack.length - 1].end === 'esac' && blockStack[blockStack.length - 1].pattern
+          ? blockStack[blockStack.length - 1] : null;
+        if (caseFrame !== null) {
+          // This ) ends a case pattern, not the enclosing subshell or command list.
+          caseFrame.pattern = false;
+          commandTokens = [];
+          conditionalNext = false;
+          piped = false;
+          pipelineStage = false;
+          listScopes = scopes;
+          listStdin = captureStdinState();
+          continue;
+        }
         const hit = flush(false);
         if (hit) return hit;
         groupPipes.pop();
@@ -1106,6 +1155,17 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
         piped = false;
         pipelineStage = false;
         conditionalNext = false;
+      } else if (token.value === ';;' || token.value === ';&' || token.value === ';;&') {
+        const hit = flush(false);
+        if (hit) return hit;
+        const caseFrame = blockStack.length > 0 && blockStack[blockStack.length - 1].end === 'esac'
+          ? blockStack[blockStack.length - 1] : null;
+        if (caseFrame !== null) caseFrame.pattern = true;
+        listScopes = scopes;
+        listStdin = captureStdinState();
+        conditionalNext = false;
+        piped = false;
+        pipelineStage = false;
       } else {
         const pipe = token.value === '|' || token.value === '|&';
         const continuesList = pipe || token.value === '&&' || token.value === '||';
@@ -1146,6 +1206,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
           stdin: redirValue === null ? baseStdin : redirValue,
           entryStdin: baseStdin,
           redirected: redirValue !== null,
+          pattern: text === 'case',
           groupDepth: groupPipes.length,
         });
       } else if (atStart && BLOCK_ENDS.has(text) && blockStack.length > 0 && blockStack[blockStack.length - 1].end === text) {
@@ -1265,7 +1326,11 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
             parent.stdin = groupEntry.exec;
             parent.exec = groupEntry.exec;
           } else {
-            execStdin = groupEntry.exec;
+            // The brace body runs in the current shell: the active block frame, not the shell level, reads stdin next.
+            const block = blockStack.length > 0 && groupPipes.length === blockStack[blockStack.length - 1].groupDepth
+              ? blockStack[blockStack.length - 1] : null;
+            if (block !== null) block.stdin = groupEntry.exec;
+            else execStdin = groupEntry.exec;
           }
         }
         if (frame.redirUnknown && !frame.stage && !trailingPipe && !frame.asyncGroup && !frame.redirFailed) {
@@ -2217,52 +2282,9 @@ function traversableDirectory(path) {
 }
 
 function afterCd(words, src, ctx, shellPhysical = false) {
-  let k = 0;
-  while (k < words.length) {
-    const text = wordValue(words[k], src);
-    if (text === 'time') {
-      k += 1;
-      while (k < words.length && wordValue(words[k], src) === '-p') k += 1;
-      if (k < words.length && wordValue(words[k], src) === '--') k += 1;
-      continue;
-    }
-    if (CONTROL_WORDS.has(text) || ASSIGNMENT.test(text)) {
-      k += 1;
-      continue;
-    }
-    if (text === 'command' || text === 'builtin') {
-      let j = k + 1;
-      let query = false;
-      let invalid = false;
-      while (j < words.length) {
-        const option = wordValue(words[j], src);
-        if (option === '--') {
-          j += 1;
-          break;
-        }
-        if (!isOption(option)) break;
-        if (text === 'builtin' || option.startsWith('--')) {
-          invalid = true;
-          break;
-        }
-        for (const letter of option.slice(1)) {
-          if (letter === 'v' || letter === 'V') query = true;
-          else if (letter !== 'p') {
-            invalid = true;
-            break;
-          }
-        }
-        if (invalid) break;
-        j += 1;
-      }
-      if (query || invalid) return undefined;
-      k = j;
-      continue;
-    }
-    break;
-  }
   // Only the cd builtin changes the shell's directory: CD and ./cd are different (or missing) commands.
-  if (k >= words.length || wordValue(words[k], src) !== 'cd') return undefined;
+  const k = executingCommandIndex(words, src);
+  if (k < 0 || k >= words.length || wordValue(words[k], src) !== 'cd') return undefined;
   const rest = words.slice(k + 1);
   const args = [];
   let physical = shellPhysical;
