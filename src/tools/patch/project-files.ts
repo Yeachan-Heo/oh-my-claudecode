@@ -8,7 +8,7 @@
  * check nothing: they put back bytes the patch itself wrote.
  */
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, statSync, unlinkSync, type BigIntStats } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, statSync, unlinkSync, type BigIntStats } from 'fs';
 import { dirname, isAbsolute, join, relative, sep } from 'path';
 import {
   atomicReplaceUserFileSync,
@@ -20,6 +20,7 @@ import {
 
 export interface PlannedDirectorySnapshot {
   readonly path: string;
+  readonly realPath: string;
   readonly dev: bigint;
   readonly ino: bigint;
 }
@@ -86,7 +87,13 @@ export function snapshotAbsentProjectFile(path: string): PlannedAbsentFile {
   if (stats.isSymbolicLink() || !stats.isDirectory()) {
     throw new Error(`Parent of ${path} is not a directory: ${anchorPath}`);
   }
-  return { absent: true, anchor: { path: anchorPath, dev: stats.dev, ino: stats.ino }, parentPath };
+  let realPath: string;
+  try {
+    realPath = realpathSync(anchorPath);
+  } catch {
+    throw new Error(`Parent of ${path} cannot be resolved: ${anchorPath}`);
+  }
+  return { absent: true, anchor: { path: anchorPath, realPath, dev: stats.dev, ino: stats.ino }, parentPath };
 }
 
 /** The identity and mtime of the file at `path` now, or its anchored absent state when there is no file. */
@@ -102,12 +109,19 @@ function parentChanged(path: string): PlannedFileChangedError {
 
 function assertAnchorUnchanged(path: string, planned: PlannedAbsentFile): void {
   const stats = lstatOrNull(planned.anchor.path);
+  let realPath: string;
+  try {
+    realPath = realpathSync(planned.anchor.path);
+  } catch {
+    throw parentChanged(path);
+  }
   if (
     stats === null ||
     stats.isSymbolicLink() ||
     !stats.isDirectory() ||
     stats.dev !== planned.anchor.dev ||
-    stats.ino !== planned.anchor.ino
+    stats.ino !== planned.anchor.ino ||
+    realPath !== planned.anchor.realPath
   ) {
     throw parentChanged(path);
   }

@@ -237,6 +237,10 @@ function parseResolvedRefs(value: unknown): ResolvedRef[] {
 
 const CANDIDATE_SOURCES: readonly CandidateSource[] = ['built', 'incremental', 'remote_reconciled', 'supplied'];
 
+function isSymbolicRef(repo: string, ref: string): boolean {
+  return runGit(repo, ['symbolic-ref', '--quiet', ref]).status === 0;
+}
+
 function parseReceipt(value: unknown): SyncReceipt | null {
   if (value === undefined || value === null) {
     return null;
@@ -281,6 +285,9 @@ function validatePlan(repo: string, raw: Record<string, unknown>): IntegrationPl
   }
   const sourceRefs = normalizeSourceRefs(sourceValue);
   const integrationRef = `refs/heads/${integrationBranch}`;
+  if (isSymbolicRef(repo, integrationRef)) {
+    throw new IntegrationBranchError(`integration branch \`${integrationBranch}\` must not be a symbolic ref`);
+  }
   const baseIdentity = canonicalRefName(repo, baseRef);
   if (baseIdentity === integrationRef || baseRef === integrationBranch || baseRef === integrationRef) {
     throw new IntegrationBranchError('integration branch must not also be the configured base ref');
@@ -887,6 +894,9 @@ function confirmCheckoutOwnership(repo: string, checkout: string, ref: string): 
  */
 function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: string | null, candidateSha: string): void {
   const ref = `refs/heads/${branch}`;
+  if (isSymbolicRef(repo, ref)) {
+    throw new IntegrationBranchError(`integration branch \`${branch}\` must not be a symbolic ref`);
+  }
   if (resolveOptionalCommit(repo, ref) !== expectedOldSha) {
     throw new IntegrationBranchError('integration branch changed while the candidate was being built; rerun sync');
   }
@@ -898,7 +908,7 @@ function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: s
     }
   }
   const zero = '0'.repeat(candidateSha.length);
-  const updateRef = runGit(repo, ['update-ref', ref, candidateSha, expectedOldSha ?? zero]);
+  const updateRef = runGit(repo, ['update-ref', '--no-deref', ref, candidateSha, expectedOldSha ?? zero]);
   if (updateRef.status !== 0) {
     throw new IntegrationBranchError('integration branch changed while the candidate was being built; rerun sync');
   }
@@ -909,7 +919,7 @@ function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: s
       : ['read-tree', '-m', '-u', expectedOldSha, candidateSha]);
   } catch (error) {
     if (expectedOldSha !== null && resolveOptionalCommit(repo, ref) === candidateSha) {
-      runGit(repo, ['update-ref', ref, expectedOldSha, candidateSha]);
+      runGit(repo, ['update-ref', '--no-deref', ref, expectedOldSha, candidateSha]);
     }
     throw error;
   }

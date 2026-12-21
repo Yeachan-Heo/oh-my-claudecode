@@ -247,6 +247,34 @@ describe('applyPatch', () => {
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
   });
 
+  it('refuses to create a file after an ancestor above its anchor is moved outside and symlinked back', () => {
+    const outside = join(stateBase, 'outside');
+    mkdirSync(join(outside, 'outer'), { recursive: true });
+    mkdirSync(join(root, 'outer', 'inner'), { recursive: true });
+    writeFileSync(join(root, 'a.txt'), 'alpha\n');
+    const swapAncestor: PatchWriter = (path, content, mode, planned) => {
+      if (basename(path) === 'new.txt') {
+        renameSync(join(root, 'outer'), join(outside, 'outer'));
+        symlinkSync(join(outside, 'outer'), join(root, 'outer'));
+      }
+      writeChange(path, content, mode, planned);
+    };
+    let caught: unknown;
+    try {
+      applyPatch(
+        patch(['*** Update File: a.txt', '@@', '-alpha', '+ALPHA', '*** Add File: outer/inner/new.txt', '+escaped']),
+        options(swapAncestor),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PatchError);
+    expect((caught as Error).message).toMatch(/parent directory changed/);
+    expect(existsSync(join(outside, 'outer', 'inner', 'new.txt'))).toBe(false);
+    expect(existsSync(join(root, 'outer', 'inner', 'new.txt'))).toBe(false);
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
+  });
+
   it('refuses to create a file after its planned parent directory is replaced with another directory', () => {
     mkdirSync(join(root, 'dir'));
     writeFileSync(join(root, 'a.txt'), 'alpha\n');

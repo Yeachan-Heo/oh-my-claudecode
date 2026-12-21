@@ -150,6 +150,22 @@ describe('configure', () => {
     ).toThrow(/must not also be a source branch/);
   });
 
+  it('refuses a symbolic integration branch that points at the base ref', () => {
+    const repo = scenarioRepo();
+    git(repo, 'symbolic-ref', 'refs/heads/integration', 'refs/heads/main');
+    const headBefore = git(repo, 'rev-parse', 'refs/heads/main');
+    expect(() => configure(repo)).toThrow(/symbolic ref/);
+    expect(git(repo, 'rev-parse', 'refs/heads/main')).toBe(headBefore);
+    expect(git(repo, 'symbolic-ref', '--quiet', 'refs/heads/integration')).toBe('refs/heads/main');
+  });
+
+  it('refuses status when the configured integration branch became a symbolic ref', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    git(repo, 'symbolic-ref', 'refs/heads/integration', 'refs/heads/main');
+    expect(() => integrationBranchStatus({ repoPath: repo })).toThrow(/symbolic ref/);
+  });
+
   it('refuses a plan file that the repository does not ignore', () => {
     const repo = createRepo(false);
     commitFile(repo, 'base.txt', 'base\n', 'base');
