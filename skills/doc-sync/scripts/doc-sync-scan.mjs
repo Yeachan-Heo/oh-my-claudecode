@@ -195,13 +195,19 @@ function stripBlockquotePrefixes(line, count) {
   return rest;
 }
 
-function stripListItemPrefix(line) {
+function stripListItemPrefixWithWidth(line) {
   let rest = line;
+  let width = 0;
   for (;;) {
-    const match = rest.match(/^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+(.*)$/);
-    if (match === null) return rest;
-    rest = match[1];
+    const match = rest.match(/^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)(.*)$/);
+    if (match === null) return { content: rest, width };
+    width += match[1].length;
+    rest = match[2];
   }
+}
+
+function stripListItemPrefix(line) {
+  return stripListItemPrefixWithWidth(line).content;
 }
 
 function riskyHeadings(text) {
@@ -217,30 +223,44 @@ function riskyHeadings(text) {
   let fenceChar = null;
   let fenceLength = 0;
   let fenceDepth = 0;
+  let fenceListIndent = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (fenceChar !== null && fenceDepth > 0 && nodes[i].depth < fenceDepth) {
       fenceChar = null;
       fenceLength = 0;
       fenceDepth = 0;
+      fenceListIndent = 0;
+    }
+    if (fenceChar !== null) {
+      const rawCandidate = fenceDepth > 0 ? stripBlockquotePrefixes(nodes[i].raw, fenceDepth) : nodes[i].raw;
+      if (fenceListIndent > 0 && rawCandidate.trim() !== '' && !rawCandidate.startsWith(' '.repeat(fenceListIndent))) {
+        fenceChar = null;
+        fenceLength = 0;
+        fenceDepth = 0;
+        fenceListIndent = 0;
+      } else {
+        const candidate = fenceListIndent > 0 ? rawCandidate.slice(fenceListIndent) : rawCandidate;
+        const fence = candidate.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+        if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
+          fenceChar = null;
+          fenceLength = 0;
+          fenceDepth = 0;
+          fenceListIndent = 0;
+        }
+        continue;
+      }
     }
     if (fenceChar === null) {
-      const fence = stripListItemPrefix(line).match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      const opening = stripListItemPrefixWithWidth(line);
+      const fence = opening.content.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
       if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
         fenceChar = fence[1][0];
         fenceLength = fence[1].length;
         fenceDepth = nodes[i].depth;
+        fenceListIndent = opening.width;
         continue;
       }
-    } else {
-      const candidate = fenceDepth > 0 ? stripBlockquotePrefixes(nodes[i].raw, fenceDepth) : nodes[i].raw;
-      const fence = candidate.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
-        fenceChar = null;
-        fenceLength = 0;
-        fenceDepth = 0;
-      }
-      continue;
     }
     const heading = stripListItemPrefix(line).match(/^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/);
     if (heading) {

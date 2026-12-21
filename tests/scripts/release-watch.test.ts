@@ -202,6 +202,21 @@ function writeTimeoutClampPreload(): string {
   return preload;
 }
 
+function writeClockPreload(): string {
+  const preload = join(work, 'advance-clock.cjs');
+  writeFileSync(
+    preload,
+    [
+      'const realNow = Date.now;',
+      'const base = realNow();',
+      'let reads = 0;',
+      'Date.now = () => { reads += 1; return base + reads * 2 * 60 * 60 * 1000; };',
+      '',
+    ].join('\n'),
+  );
+  return preload;
+}
+
 function surfaceOf(out: SweepOutput, name: string): Surface {
   const found = out.surfaces.find((item) => item.name === name);
   if (!found) throw new Error(`no surface named ${name}`);
@@ -719,6 +734,35 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(r.status, r.stderr).toBe(0);
     expect(existsSync(lockDir)).toBe(false);
     expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8')).triaged_issues).toEqual([7]);
+  });
+
+  it('times out while waiting for a live watch lock without running probes or changing state', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    const marker = join(work, 'probe-ran.txt');
+    writeState({
+      started_at: hoursAgo(25),
+      last_delay_seconds: 7200,
+      probes: [[process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`]],
+    });
+    const stateBefore = readFileSync(statePathOf(TAG), 'utf8');
+    const lockDir = `${statePathOf(TAG)}.lock`;
+    mkdirSync(lockDir);
+    const ownerPath = join(lockDir, 'owner.json');
+    writeFileSync(
+      ownerPath,
+      JSON.stringify({ token: 'live-owner', pid: process.pid, createdAt: new Date().toISOString() }),
+    );
+    const lockBefore = readFileSync(ownerPath, 'utf8');
+    const preload = writeClockPreload();
+
+    const r = runScript(['sweep', TAG], { NODE_OPTIONS: `--require=${preload}` });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('timed out waiting for release-watch lock');
+    expect(r.stdout).toBe('');
+    expect(existsSync(marker)).toBe(false);
+    expect(readFileSync(statePathOf(TAG), 'utf8')).toBe(stateBefore);
+    expect(existsSync(lockDir)).toBe(true);
+    expect(readFileSync(ownerPath, 'utf8')).toBe(lockBefore);
   });
 
   it.skipIf(!POSIX)('waits for a fresh ownerless watch lock and recovers it once aged', async () => {

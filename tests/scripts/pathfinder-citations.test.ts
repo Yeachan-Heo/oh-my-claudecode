@@ -538,6 +538,17 @@ describe('pathfinder check-citations.mjs', () => {
     expect(noChart.report.problems).not.toContainEqual(expect.objectContaining({ kind: 'node-no-citation' }));
   });
 
+  it('normalizes line numbers before deduplicating duplication citations', () => {
+    writeArtifacts({
+      duplication: '# Duplication\n\n### Same source line\n\n- `src/a.ts:1` reads the config\n- `src/a.ts:01` reads it again\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: '02-duplication-report.md', kind: 'duplication-needs-two' }),
+    );
+  });
+
   it('validates a duplication section whose heading is indented by up to three spaces', () => {
     writeArtifacts({
       duplication: '# Duplication\n\n   ### Duplicate concern\n\n- `src/a.ts:1` reads the config\n',

@@ -602,7 +602,9 @@ function checkDuplicationSections(file, lines, problems, ctx) {
     }
     if (heading === null) return;
     for (const match of citations(text, ctx)) {
-      keys.add(`${canonicalCitationPath(ctx.root, match[1])}:${match[2]}-${match[3] ?? match[2]}`);
+      const start = Number(match[2]);
+      const end = match[3] === undefined ? start : Number(match[3]);
+      keys.add(`${canonicalCitationPath(ctx.root, match[1])}:${start}-${end}`);
     }
   });
   flush();

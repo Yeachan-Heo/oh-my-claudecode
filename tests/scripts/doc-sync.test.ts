@@ -241,6 +241,21 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
+  it('honors ordered-list indentation when closing a fenced example', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      ['# Demo', '', '10. ```ts', '    const example = 1;', '    ```', '', '## Security', '', 'See `src/old.ts`.', ''].join('\n'),
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'ordered-list fence']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
   it('recognizes risky ATX headings inside blockquotes', () => {
     const cwd = makeRepo();
     write(cwd, 'README.md', '# Demo\n\n> ## Security\n>\n> Entry point: `src/old.ts`.\n');
