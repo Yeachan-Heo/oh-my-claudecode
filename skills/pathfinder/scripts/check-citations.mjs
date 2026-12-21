@@ -21,7 +21,7 @@ hardenWindowsExeSearch();
 const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_.@+][\w./()\[\]@+-]*):(\d+)(?:-(\d+))?/g;
 const MERMAID_OPEN = /^\s*```mermaid\s*$/;
 const FENCE = /^\s*```/;
-const HEADING = /^#{1,3}\s/;
+const HEADING = /^ {0,3}#{1,3}\s/;
 const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)(?![\w-])/;
 const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
 const EDGE_ID = /(?<![\w@-])([A-Za-z0-9_][\w-]*)@(?=\s*(?:<|--|==|-[\.]|~~|[ox]))/g;
@@ -209,8 +209,11 @@ function stripEdgeLabels(text) {
   const spans = [];
   for (const { pattern, replacement } of [
     { pattern: /(?<!-)--\s+[\s\S]+?\s+-->/g, replacement: ' --> ' },
+    { pattern: /(?<!-)--\s+[\s\S]+?\s+---(?![->])/g, replacement: ' --- ' },
     { pattern: /(?<!=)==\s+[\s\S]+?\s+==>/g, replacement: ' ==> ' },
+    { pattern: /(?<!=)==\s+[\s\S]+?\s+===(?![=>])/g, replacement: ' === ' },
     { pattern: /(?<![-.])-[.]\s+[\s\S]+?\s+[.]->/g, replacement: ' -.-> ' },
+    { pattern: /(?<![-.])-[.]\s+[\s\S]+?\s+[.]-(?!>)/g, replacement: ' -.- ' },
   ]) {
     for (const match of masked.matchAll(pattern)) {
       spans.push({ start: match.index, end: match.index + match[0].length, replacement });
@@ -436,8 +439,17 @@ function isLabelFreeProperty(label) {
   return label.startsWith('@{') && !/\blabel\s*:/i.test(label);
 }
 
+function stripMermaidFrontmatter(text) {
+  const lines = text.split('\n');
+  if (lines[0]?.trim() !== '---') return { text, skippedLines: 0 };
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end === -1) return { text, skippedLines: 0 };
+  return { text: lines.slice(end + 1).join('\n'), skippedLines: end + 1 };
+}
+
 function parseMermaidBlock(text, startLine, block, ctx) {
-  const statements = splitMermaidStatements(text, startLine);
+  const body = stripMermaidFrontmatter(text);
+  const statements = splitMermaidStatements(body.text, startLine + body.skippedLines);
   const edgeIds = new Set();
   for (const statement of statements) {
     const trimmed = statement.text.trim();
@@ -547,7 +559,7 @@ function checkDuplicationSections(file, lines, problems, ctx) {
       flush();
       heading = index + 1;
       keys = new Set();
-      if (!text.startsWith('###')) heading = null;
+      if (!text.replace(/^ {0,3}/, '').startsWith('###')) heading = null;
       return;
     }
     if (heading === null) return;

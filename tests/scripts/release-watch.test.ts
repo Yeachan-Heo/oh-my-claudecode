@@ -554,6 +554,30 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(out.done).toBe(false);
   });
 
+  it.each([
+    { version: '{}', evidence: 'npm reports no version for example-pkg@1.2.3' },
+    { version: JSON.stringify({ version: '1.2.2' }), evidence: 'npm reports 1.2.2 for example-pkg@1.2.3' },
+  ])('reports npm pending for an object without the pinned version ($version) and still runs custom probes', ({
+    version,
+    evidence,
+  }) => {
+    fakeGh({ runs: GREEN_RUNS });
+    fakeNpm({ version, tags: JSON.stringify({ latest: '1.2.3' }) });
+    const marker = join(work, 'npm-version-probe.txt');
+    const probe = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`];
+    writeState({ package: 'example-pkg', started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [probe] });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'npm')).toMatchObject({ status: 'pending' });
+    expect(surfaceOf(out, 'npm').evidence).toContain(evidence);
+    expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'ok', evidence: 'exit:0' });
+    expect(existsSync(marker)).toBe(true);
+    expect(out.next_delay_seconds).toBe(45);
+    expect(out.done).toBe(false);
+  });
+
   it('an npm network error is unavailable and keeps the window open even past 24 hours', () => {
     fakeGh({ runs: GREEN_RUNS });
     fakeNpm({ error: 'npm ERR! code ENOTFOUND' });

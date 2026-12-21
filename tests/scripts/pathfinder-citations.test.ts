@@ -237,6 +237,36 @@ describe('pathfinder check-citations.mjs', () => {
     },
   );
 
+  it.each(['-- calls ---', '== calls ===', '-. calls .-'])(
+    'strips inline labels on open Mermaid links (%s) before collecting node references',
+    (label) => {
+      writeArtifacts({
+        flowchart: `\`\`\`mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] ${label} B["Next<br/>src/a.ts:10-10"]\n\`\`\`\n`,
+      });
+      const { status, report } = run();
+      expect(status).toBe(0);
+      expect(report).toEqual({ ok: true, problems: [] });
+    },
+  );
+
+  it('accepts Mermaid YAML frontmatter before the flowchart', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        '---',
+        'title: Overview',
+        '---',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:3"] --> B["Next<br/>src/a.ts:10-10"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it.each(['A --- B --> C', 'A === B ==> C', 'A -.- B -.-> C'])(
     'does not strip chained open edges as inline labels: %s',
     (chain) => {
@@ -384,6 +414,17 @@ describe('pathfinder check-citations.mjs', () => {
     const outOfRange = run();
     expect(outOfRange.status).toBe(1);
     expect(outOfRange.report.problems).toContainEqual(expect.objectContaining({ kind: 'line-out-of-range' }));
+  });
+
+  it('validates a duplication section whose heading is indented by up to three spaces', () => {
+    writeArtifacts({
+      duplication: '# Duplication\n\n   ### Duplicate concern\n\n- `src/a.ts:1` reads the config\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: '02-duplication-report.md', kind: 'duplication-needs-two' }),
+    );
   });
 
   it('counts differently spelled paths to the same line as one duplication location', () => {
