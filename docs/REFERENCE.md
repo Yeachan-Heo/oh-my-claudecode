@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (113 Total)](#skills-113-total)
+- [Skills (118 Total)](#skills-118-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -169,6 +169,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_RUN_BUDGET_TOKENS`    | _(unset)_            | Opt-in session token budget for unattended modes. Ralph and autopilot compare spend at iteration/phase boundaries (via the `trace_summary` tool): warn at 90%, stop with a resumable budget report at 100%. Advisory today — the model reads the tool output.               |
 | `OMC_BEADS_DETECT`         | _(unset)_            | Set to `1` to add a short `<beads-context>` hint at session start when the working directory or the git root has a `.beads/` directory. The hint points to `bd prime`, `bd ready` and the `beads` skill. Off by default. |
 | `OMC_STALE_RUN_HOURS`      | `2`                  | Stale-run watchdog threshold in hours. A SessionStart hook reports unattended-mode state files left `active: true` with no mtime progress for this long (the signature of a crashed run). Advisory only — the watchdog never mutates state or resumes runs.                |
+| `OMC_PRECOMPACT_MODES` | _(unset)_ | Set to `1` to add the ralplan phase and the active ultragoal story, its plan artifact and its stop-block count to the PreCompact checkpoint and the restore block after compaction. The ultragoal entry is also limited to the session that runs the ultragoal. Unset or any other value: the checkpoint and its restore block are unchanged. |
 | `OMC_FIVE_HOUR_GUARD_CONFIG` | _(unset)_ | Path of the JSON configuration file of the opt-in five-hour limit guard and its settings tool (`tools/five-hour-guard/`). Nothing reads it unless you run those scripts. See [Five-hour limit guard](HOOKS.md#five-hour-limit-guard-opt-in-not-part-of-the-plugin-hook-set). |
 | `OMC_HOST_LOAD_THRESHOLD` | _(dynamic)_ | CPU load threshold (1-minute average). Gate blocks operations when load exceeds this. Default: 80% of available cores. Zero is valid; empty, malformed, negative, or non-finite values use the default. |
 | `OMC_FREE_MEMORY_THRESHOLD` | `256` | Free memory threshold in MB. Gate blocks operations when free memory falls below this. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
@@ -478,6 +479,19 @@ This is a TypeScript monorepo using:
 - Tests alongside source files
 ```
 
+### Star Request at Session Start (opt-in)
+
+Off by default. When on, one line asks you to star oh-my-claudecode on GitHub. It is shown at most once per install, only at a top-level session start (not for subagents or team workers). The GitHub check runs in a background child, so session start never waits for it. The line appears at a session start after that check has found the repository unstarred, so the first session after turning it on may show nothing. The check needs a logged-in `gh` CLI; without one the line never appears. The check is repeated every 30 days until the repository is starred or the request was shown.
+
+```bash
+omc config-star-reminder on
+omc config-star-reminder off
+```
+
+The setup skill (`/omc-setup`) asks the same question once. The setting is the `starReminder` key in `.omc-config.json`; the hook reads that file directly.
+
+The star line is shown only by the plugin's session-start hook, and only in a directory that has an OMC workspace. A session in a directory without one, and the standalone hook template that `omc install` copies to `~/.claude/hooks`, do not show it.
+
 ### Stop Callback Notification Tags
 
 Configure tags for Telegram/Discord stop callbacks with `omc config-stop-callback`.
@@ -756,6 +770,61 @@ With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project t
 - The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
 - The summary and the drafts are heuristic. Check them against the repository before relying on them.
 
+### `omc session import`
+
+```bash
+omc session import <file> [--provider codex|claude|claude-ai] [--conversation <id>] [--next-session]
+omc session import --discover codex|claude
+```
+
+- Turns a Codex rollout, a Claude Code transcript or a claude.ai export into a redacted, bounded context document and prints `Document: <path>`. Read the document in ranges.
+- `--discover` lists the sessions of the current directory. Codex sessions match by session cwd. Claude transcripts come from this directory's own project directory only, not from the main repository or the worktree parent.
+- `--next-session` queues the document. The next fresh session start (a startup: resume, clear and compact do not show it; not a subagent, a team worker or a headless `claude -p` run) adds one line that points to it. The queue entry expires after 24 hours and is then removed without a message. With `--json` the one object carries `queued: true` instead of a line after it. Only the plugin's session-start hook reads the queue, and only in a directory with an OMC workspace; the standalone hook template installed by `omc install` does not read it. A pointer longer than 300 bytes is refused: the command exits 1 with a message, writes no queue marker, and the document is still written. The hook shows the pointer only when the document is still the file that was queued (same sha256, not a symlink).
+- A directory, or a file that cannot be read, exits 1 with a one-line message. With `--json` the message goes to stderr and stdout stays empty, as for every other import error.
+- A conversation longer than 5000 messages keeps its last 5000 messages.
+- Secrets are masked as `***`. The masking is the wide profile of the compaction masking (`maskSecrets`), so an identifier of 32 or more letters and digits in the conversation text (a UUID, a 32-character hash) is masked too. The session id in the provenance and the document name is kept as the source wrote it.
+
+### `omc aside`
+
+```bash
+omc aside [exec] <prompt>
+omc aside account|mcp|repl [args]
+```
+
+- A thin wrapper around the external Aside CLI, which must already be installed (`~/.local/bin/aside`, the macOS app path, or `PATH`). OMC does not download or install it.
+- `exec` (and a bare prompt) stops after 570 seconds: SIGTERM, then SIGKILL after 5 seconds, exit code 124.
+- `disableExternalLLM` refuses `exec`, prompts, `repl` and `mcp`.
+- `account`, `mcp`, `repl` and `help` are subcommands only when the words after them are flags or none. Other words make the whole argv a prompt (`omc aside help me refactor` is a prompt). For an argv that starts with one of those words, use `omc aside exec <args>`.
+
+### `omc capture-terminal`
+
+```bash
+omc capture-terminal --pane %3 --out evidence/run-1
+omc capture-terminal --from-file run.ans --cols 100 --rows 30 --out evidence/run-2
+```
+
+- Saves a terminal pane as review evidence: `terminal.txt` (plain text), `terminal-ansi.txt` (ANSI SGR kept), `terminal.html` (styles rendered for a browser), and `metadata.json` (`cols`, `rows`, `capturedAt`, `command`, `source`, `ansi`)
+- When masking changes the captured text, `terminal-ansi.txt` and `terminal.html` are written without colour and `ansi` is `false`, even for colour that is not part of a secret. The plain text file is the evidence in that case.
+- Masking runs per line. Only the line breaks tmux made are joined (`-J`); text the application wrapped itself (a line break and indentation the program writes, as a TUI does) is not joined, so a secret the program breaks across lines can leave its tail visible in all four files.
+- `--pane` takes a tmux pane (`%N`), a cmux surface, or a herdr pane (`wN:pM`); tmux gives true ANSI, cmux and herdr give plain text and `ansi: false`
+- `--from-file` reads ANSI text saved earlier; `--cols` and `--rows` record its size (default 80x24) and apply only to `--from-file`
+- Secrets in the captured text are masked by the same rules as the compaction masking (`maskSecrets`) in every file; `--no-mask` writes the text as captured
+- Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane` or `--from-file`)
+
+### `omc session discover`
+
+```bash
+omc session discover --since 7d
+omc session discover --session <id> --json
+omc session discover --no-rtk
+```
+
+- Counts the Bash calls of the sessions in the current project (`--project all` for every project) and groups them by command family: the first word, or the first two words for `git`, `npm`, `pnpm`, `cargo`, `go` and `docker`
+- Prints counts and result bytes only; no command text or arguments are printed
+- Asks `rtk rewrite` (the `rtk` binary on PATH) about the 500 heaviest distinct commands and reports how many calls it would rewrite; `rewritable` is `null` when rtk is not on PATH or with `--no-rtk`
+- `adoption` is the share of calls whose command already starts with `rtk`
+- Subagent transcripts are reported apart as `podagenci` and do not change the main totals
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
@@ -770,6 +839,45 @@ omc checkpoint rollback <id> --force
 - `rollback` restores the worktree and index and removes files created after the snapshot (`git clean -fd` keeps ignored paths such as `node_modules`)
 - `rollback` refuses to discard uncommitted changes unless `--force` is passed
 - Requires a git repository; no external storage is involved
+
+### `omc finalize`
+
+Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook releases with that message).
+
+```bash
+omc finalize init            # propose commands from package.json
+omc finalize init --yes      # save the proposal (after you confirm it)
+omc finalize run             # run every command and write its receipt
+omc finalize check [--lanes unit,types-lint] [--json]
+omc finalize record-review --verdict APPROVE --evidence "what was reviewed"   # a review set by hand
+omc finalize require --session <id>
+```
+
+- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale. `omc finalize run` refuses a repository without a commit or with uncommitted changes, so commit the work (and the finalize section) first. Receipts and reviews are kept per repository, so repositories that share one state root do not overwrite each other.
+- A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit).
+- `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
+- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked). It names the missing commands. It blocks at most 3 times per session and commit. A stop_hook_active re-entry never blocks: it releases the stop with a message. A message that ends with a question is not a claim.
+- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
+- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it.
+
+### `omc ci-evidence`
+
+Signed evidence that one push run passed on GitHub. The commands run only when you type them; no hook calls them. OMC reads the run through `gh api`, so `gh` holds the credentials and OMC never reads or passes a token.
+
+```bash
+omc ci-evidence collect --policy ci-policy.json --run <id> --attempt <n> --out bundle.json
+omc ci-evidence challenge --bundle bundle.json --out challenge.json
+omc ci-evidence sign --bundle bundle.json --challenge challenge.json --key key.pem --policy ci-policy.json --out signed.json
+omc ci-evidence verify --bundle bundle.json --signature signed.json --public-key pub.pem
+```
+
+- Policy (`ci-policy.json`): `repository`, `repositoryId`, `workflowId`, `workflowPath`, `branch`, `commit` (40 lowercase hex), `checks` (job name to the step names that must succeed), `pins` (path to SHA-256). Limits: 32 pinned files, 32 checked jobs, 32 steps per job, 100 jobs in the run, 256 KiB per document, a result at most 7 days old. A missing field or an exceeded limit exits 2.
+- `collect` accepts only a successful `push` run of the policy repository, workflow, branch and commit. Each required step must have succeeded exactly once. Each pinned path must be a regular file in the commit whose content has the pinned SHA-256.
+- A challenge carries a 32-byte random nonce and is valid for one hour. Its nonce is journaled in `<state>/ci-evidence/nonces.jsonl`. `sign` accepts a challenge once.
+- `sign` collects the run again and refuses unless the bundle digest is reproduced. The key is an Ed25519 PEM. The key and the challenge must be single-link regular files with mode 0600.
+- `collect`, `challenge` and `sign` exit 2 on a refused input and write no file. `verify` exits 0 when the record matches and 1 otherwise.
+- `omc finalize run --ci-evidence signed.json --ci-bundle bundle.json --ci-public-key pub.pem` verifies the record for HEAD. It needs `OMC_CI_EVIDENCE=1` (default off), and the flags exit 1 without it. A finalize command whose name is a job of that CI run gets its receipt from the run and is not run again. The other commands run as usual.
+- Boundaries: the evidence states what GitHub reports for the run. It does not show that the test set was complete or that the runner was not altered. Keep the signing key outside the agent's working directory. Evidence is not archived with immutable retention.
 
 ### `omc lookout`
 
@@ -1128,7 +1236,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (113 Total)
+## Skills (118 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1146,6 +1254,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `architect`               | Parallel design exploration before cross-boundary code; decision with rejected alternatives | `/oh-my-claudecode:architect`             |
 | `architecture-survey`     | Shipyard survey: report ranked architecture-deepening candidates with evidence, never edit code | `/oh-my-claudecode:architecture-survey`     |
 | `arena`                   | N-candidate bakeoff: parallel attempts, cross-judge, pick by rubric, graft the best parts      | `/oh-my-claudecode:arena`                   |
+| `aside`                   | Run the external Aside CLI via `omc aside` (opt-in; OMC never installs it)     | `/oh-my-claudecode:aside`                   |
 | `ask`                     | Ask Claude, Codex, Gemini, Antigravity, Grok, or Cursor via local CLI          | `/oh-my-claudecode:ask`                     |
 | `ask-navigator`           | Shipyard navigator: chart foggy efforts into decision-ticket maps, hand off to launch | `/oh-my-claudecode:ask-navigator`    |
 | `autopilot`               | Full autonomous execution from idea to working code                            | `/oh-my-claudecode:autopilot`               |
@@ -1188,6 +1297,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `handoff`                 | Write a handoff file that carries the session into a fresh one, loaded once after `/clear` | `/oh-my-claudecode:handoff`                 |
 | `how`                     | Two-pass subsystem walkthrough: explore, then explain with file:line citations | `/oh-my-claudecode:how`                     |
 | `hud`                     | Configure HUD/statusline                                                        | `/oh-my-claudecode:hud`                     |
+| `import-session`          | Import a Codex or Claude transcript as a redacted context document, then read it in ranges | `/oh-my-claudecode:import-session`          |
 | `intent`                  | Internal requirements intake for non-engineer contributors                      | `/oh-my-claudecode:intent`                  |
 | `interrogate`             | Adversarial three-reviewer panel over a diff or design; run-proven findings, severity-merged verdict | `/oh-my-claudecode:interrogate`             |
 | `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
@@ -1201,6 +1311,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `mem-search`              | Manual three-step search of prior session transcripts (search, timeline, get) through the opt-in `mem` tool group | `/oh-my-claudecode:mem-search`              |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |
 | `minimal-prose-discipline` | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action | `/oh-my-claudecode:minimal-prose-discipline` |
+| `mobile-qa`               | Device QA through the mobile MCP server (manual; needs `OMC_MOBILE=1` and `omc mobile enable`) | `/oh-my-claudecode:mobile-qa`              |
 | `models`                  | Setup wizard for role-based model routing (`team.roleRouting`) and panel diversity | `/oh-my-claudecode:models`              |
 | `omc-doctor`              | Diagnose and fix installation issues                                           | `/oh-my-claudecode:omc-doctor`              |
 | `omc-plan`                | Strategic planning with optional interview and consensus modes                 | `/oh-my-claudecode:omc-plan`               |
@@ -1239,12 +1350,14 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `standup`                 | Cross-branch standup: branches talk in one shared room until they agree on a consolidation plan | `/oh-my-claudecode:standup` |
 | `statechart`              | Check a TLA+ model as a Mermaid statechart; shortest path to each broken rule  | `/oh-my-claudecode:statechart`              |
 | `team`                    | Coordinated multi-agent workflow                                               | `/oh-my-claudecode:team`                    |
+| `team-report`             | Team activity report from GitHub and Discord (manual; needs `OMC_TEAM_REPORT=1`) | `/oh-my-claudecode:team-report`             |
 | `teach`                   | Explain a subsystem by composing how and why, with a landing check             | `/oh-my-claudecode:teach`                   |
 | `technical-writing`       | Layered prose standard for docs, RFCs, PR descriptions, commit messages        | `/oh-my-claudecode:technical-writing`       |
 | `task-list`               | Show or edit the session's task list with omc tasks (done, drop, start, rm, append, export, import) | `/oh-my-claudecode:task-list` |
 | `tdd`                     | Test-first discipline at pre-agreed seams                                     | `/oh-my-claudecode:tdd`                     |
 | `trace`                   | Evidence-driven tracing lane with parallel tracer hypotheses                   | `/oh-my-claudecode:trace`                  |
 | `typescript-best-practices` | TS syntax grounding for type-system discipline                               | `/oh-my-claudecode:typescript-best-practices` |
+| `ui-design-qa`            | Design contract for UI work: design branch, DESIGN.md, and visual QA evidence  | `/oh-my-claudecode:ui-design-qa`           |
 | `ultragoal`               | Durable multi-goal workflow with checkpointed artifacts                        | `/oh-my-claudecode:ultragoal`              |
 | `verify`                  | Verify that a change really works before claiming completion                    | `/oh-my-claudecode:verify`                 |
 | `video-pipeline`          | Plan a multi-agent video production run on `omc team` from an approved brief   | `/oh-my-claudecode:video-pipeline`         |
@@ -1612,6 +1725,8 @@ stopomc
 | `task_list` | ✅ Implemented (off by default) | Task list of this agent: send the whole list as `items`, or `advance`, `done` or `start` as in `update_plan`. The tool checks the shape of the call and confirms it. |
 | `agent_result` | ✅ Implemented (off by default) | Saved final report of a subagent by its `id`: 4000 characters from `offset` (the footer gives the next offset), `query` for one field of the JSON in it, or without `id` a list of the saved results. The results are saved by the `SubagentStop` hook only with `OMC_AGENT_RESULT=1`. |
 
+> **Note**: `report_metric` is registered only when `OMC_REPORT_METRIC=1` is set when the MCP server starts, in the same three places as `task_list` (the standalone server, the in-process server and the `allCustomTools` aggregate). It takes a title (1 to 80 characters) and up to 8 rows, each a label (1 to 32 characters) and a finite value of 0 or more, and it replies with a confirmation that does not repeat the chart. The chart is saved per agent by the `PostToolUse` hook `scripts/post-tool-verifier.mjs` (`scripts/lib/report-metric.mjs`) to `state/sessions/<session>/metrics/<agent_id|main>.json`, and only while `OMC_REPORT_METRIC=1` is set in the hook's environment; the variable is read by the hook as well as by the server, so both must be set to use the feature. `OMC_DISABLE_TOOLS=report-metric` hides the tool again in the two MCP servers. The HUD shows the charts of the session when the HUD element `metrics` is enabled (default `false` in every preset): one line per chart in the presets, and a title with one line per row in `omc hud --watch` and in the `full` preset. An agent's charts leave the HUD 10 minutes after the subagent tracker records its completion, and the main thread's 30 minutes after its last update. An agent the tracker lists as still running leaves 30 minutes after its last chart update, and an agent the tracker no longer lists 10 minutes after its last update. At session end the metrics of the ending session are removed, and files not written for 14 days are removed in every session. The element reads the saved files and needs no environment variable of its own.
+
 > **Note**: `task_list` is registered only when `OMC_TASK_LIST=1` is set when the MCP server starts, in the standalone server, in the in-process server (`omcToolsServer`, `getOmcToolNames()` and so `createOmcSession()`) and in the exported `allCustomTools` aggregate (the tool surface `omc capabilities` reports; the aggregate reads the variable when its module loads, and a capabilities lockfile made with the variable set differs from one made without it); without it the tool does not exist and the servers and the aggregate expose the same tools as before. With the variable set, `OMC_DISABLE_TOOLS=task-list` hides the tool again in the two MCP servers; the aggregate, like the LSP, AST and Python tools in it, is not filtered by `OMC_DISABLE_TOOLS`. The list itself is saved per agent by the `PostToolUse` hook `scripts/post-tool-verifier.mjs`, which is registered for every tool and saves a list call only while `OMC_TASK_LIST=1` is set (also turned off by `OMC_SKIP_HOOKS=task-list` or `DISABLE_OMC=1`). Details, storage layout and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs).
 
 ### Research Ledger Tool (opt-in)
@@ -1873,3 +1988,23 @@ MIT - see [LICENSE](../LICENSE)
 ## Credits
 
 Inspired by [oh-my-opencode](https://github.com/code-yeongyu/oh-my-opencode) by code-yeongyu.
+
+## Crash journal (opt-in)
+
+`OMC_CRASH_LOG=1` turns on the crash journal. Off by default: nothing is written and nothing is read. With it on, these failures are recorded as one JSON row each in `crashes.jsonl`:
+
+- a hook that exits with a code other than 0 or 2 (exit code 2 is the legal block of the hook protocol), including a hook killed by a signal (its row names the signal and has no exit code), and a hook that runs past its time limit (`timeout`);
+- an uncaught exception or unhandled rejection in the MCP server or the CLI, which then exits with code 1.
+
+Rows with the same signature (kind, script name and the top three stack frames, without absolute paths) are one group. The journal rotates at 2 MiB and keeps two older files.
+
+- `omc crash list [--json]` lists the groups with their counts and whether an issue exists. The text form prints each signature in full (64 hex characters); `show` and `report` take that full value, not a prefix.
+- `omc crash show <signature>` prints the rows of one group.
+- `omc crash report <signature>` prints the sanitized report and its sha256. `omc crash report <signature> --confirm <first 12 characters of the sha256>` creates one GitHub issue with `gh`, after checking for an existing issue with the same signature. Without `gh` or a login it prints the text for manual pasting and exits with code 2.
+- At session start, one line for the user appears at most once a day while a signature has no issue.
+- `OMC_CRASH_REPO` (`owner/repo`) overrides the repository used by `omc crash report`; the default is the repository in `package.json`.
+
+Script-only settings (read by `scripts/`):
+
+- `OMC_CRASH_LOG_DIR`: the journal directory, default `~/.omc/state/crash/`. `CLAUDE_PLUGIN_DATA` is not used. The directory is created owner-only (0700) and the files are 0600. The row's message has control characters removed; the text is sanitized only when `omc crash report` or the relay reads it.
+- `OMC_CRASH_SENTRY_DSN`: an optional Sentry DSN. Only with `OMC_CRASH_LOG=1` and a DSN set does session start launch a detached process that sends each unsent signature as one envelope, after sanitizing it (a sanitizer refusal skips that signature). The code contains no DSN; the operator sets it.

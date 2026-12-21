@@ -89,7 +89,7 @@ export function lookupSession(sessionId: string, scope: TranscriptScope): Lookup
 }
 
 // Subagent transcripts sit next to the session file: <dir>/<session id>/subagents/agent-*.jsonl.
-function subagentFiles(ref: SessionTranscriptRef): Array<{ file: string; agent: string }> {
+export function subagentFiles(ref: SessionTranscriptRef): Array<{ file: string; agent: string }> {
   const dir = join(dirname(ref.file), ref.sessionId, 'subagents');
   if (!existsSync(dir)) return [];
   return readdirSync(dir)

@@ -59,15 +59,46 @@ const clip = (text, max) => {
   return value.length > max ? `${value.slice(0, max)}...` : value;
 };
 
+const PRIVATE_TAG = /<(\/?)private>/gi;
+
+// The visible part of the text of one entry, given the number of private blocks still open from the entries before it. A block still
+// open at the end of the text hides the rest of it, as stripPrivate does for a whole text.
+function visibleText(text, open) {
+  let depth = open;
+  let out = '';
+  let copiedUpTo = 0;
+  for (const match of text.matchAll(PRIVATE_TAG)) {
+    if (match[1] !== '/') {
+      if (depth === 0) out += text.slice(copiedUpTo, match.index);
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0) copiedUpTo = match.index + match[0].length;
+    }
+  }
+  return { text: depth > 0 ? out : out + text.slice(copiedUpTo), open: depth };
+}
+
 // The transcript as lines: user text, assistant text, tool calls and short tool results. Only the newest CONDENSED_CHARS are kept.
 export function condense(entries) {
+  const privateTags = process.env.OMC_PRIVATE_TAGS === '1';
+  let open = 0;
+  // With OMC_PRIVATE_TAGS=1 each text loses its private blocks before it is clipped and before the cut, in transcript order. A block
+  // that opens in one entry and closes in a later one, or whose closing tag lies beyond the clip limit, is removed all the same.
+  const shown = (value) => {
+    const text = String(value ?? '');
+    if (!privateTags) return text;
+    const visible = visibleText(text, open);
+    open = visible.open;
+    return visible.text;
+  };
   const lines = [];
   for (const entry of entries) {
     const tag = entry.agent ? `[${entry.agent}] ` : '';
-    if (entry.kind === 'user') lines.push(`${tag}USER: ${clip(entry.text, 2000)}`);
-    else if (entry.kind === 'text') lines.push(`${tag}ASSISTANT: ${clip(entry.text, 1500)}`);
-    else if (entry.kind === 'tool_use') lines.push(`${tag}TOOL ${entry.tool ?? '?'} ${clip(entry.target, 200)}`);
-    else if (entry.kind === 'tool_result') lines.push(`${tag}RESULT: ${clip(entry.text, 300)}`);
+    if (entry.kind === 'user') lines.push(`${tag}USER: ${clip(shown(entry.text), 2000)}`);
+    else if (entry.kind === 'text') lines.push(`${tag}ASSISTANT: ${clip(shown(entry.text), 1500)}`);
+    else if (entry.kind === 'tool_use') lines.push(`${tag}TOOL ${entry.tool ?? '?'} ${clip(shown(entry.target), 200)}`);
+    else if (entry.kind === 'tool_result') lines.push(`${tag}RESULT: ${clip(shown(entry.text), 300)}`);
     else if (entry.kind === 'compaction') lines.push('[context compacted]');
   }
   const text = lines.join('\n');

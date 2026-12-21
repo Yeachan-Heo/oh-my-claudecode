@@ -3,7 +3,6 @@
  * registry name, ssh starts without a local shell, and host keys are checked strictly.
  */
 
-import { execFile } from 'child_process';
 import { z } from 'zod';
 import { loadSshHosts, notifySshHostsChanged, sshTargetArgs, type SshHostEntry } from '../lib/ssh-hosts.js';
 import {
@@ -15,17 +14,15 @@ import {
   writeSshHostInfo,
 } from '../lib/ssh-host-info.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
+import { MAX_BUFFER_BYTES, quotePosix, runSsh, SSH_CONNECT_FAILED } from './ssh/transport.js';
 import type { ToolDefinition } from './types.js';
 
 const OUTPUT_CAP_BYTES = 32 * 1024;
 const STDERR_CAP_BYTES = 2048;
-const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const PROBE_TIMEOUT_MS = 10_000;
 const HOST_LIST_LIMIT = 20;
 const DESCRIPTION_LIMIT_CHARS = 4096;
 const HOST_LIST_HEADER = 'Hosts in the registry (name (host) | system/shell):';
-/** Exit status of ssh itself for a connection or authentication failure. */
-const SSH_CONNECT_FAILED = 255;
 const HOST_KEY_FAILED = 'Host key verification failed';
 
 const SSH_EXEC_DESCRIPTION = [
@@ -54,11 +51,6 @@ function toolError(text: string): ToolResult {
 
 // Quoting and the remote cd prefix follow packages/coding-agent/src/tools/ssh.ts of gajae-code (MIT licence).
 
-/** Single-quoted POSIX word: an embedded single quote becomes '\''. */
-function quotePosix(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
 /** Double-quoted cmd word: an embedded double quote is doubled. */
 function quoteCmd(value: string): string {
   return `"${value.replace(/"/g, '""')}"`;
@@ -83,44 +75,6 @@ function remoteCommand(entry: SshHostEntry, command: string, cwd: string | undef
     }
   }
   return `cd -- ${quotePosix(cwd)} && ${command}`;
-}
-
-interface SshRun {
-  exitCode?: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
-  /** The output passed MAX_BUFFER_BYTES and ssh was stopped; stdout and stderr hold the part read so far. */
-  outputCut: boolean;
-  failure?: string;
-}
-
-function runSsh(args: string[], timeoutMs: number): Promise<SshRun> {
-  return new Promise((resolve) => {
-    const child = execFile(
-      'ssh',
-      args,
-      { timeout: timeoutMs, maxBuffer: MAX_BUFFER_BYTES, encoding: 'utf8', windowsHide: true },
-      (error, stdout, stderr) => {
-        if (error === null) {
-          resolve({ exitCode: 0, stdout, stderr, timedOut: false, outputCut: false });
-          return;
-        }
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-          resolve({ stdout, stderr, timedOut: false, outputCut: true });
-        } else if (typeof code === 'number') {
-          resolve({ exitCode: code, stdout, stderr, timedOut: false, outputCut: false });
-        } else if (typeof code !== 'string' && error.killed) {
-          resolve({ stdout, stderr, timedOut: true, outputCut: false });
-        } else {
-          resolve({ stdout, stderr, timedOut: false, outputCut: false, failure: error.message });
-        }
-      },
-    );
-    // The remote command gets end of file on stdin. An open pipe would make a command that reads stdin wait until the timeout.
-    child.stdin?.end();
-  });
 }
 
 function connectFailureMessage(name: string, stderr: string): string {

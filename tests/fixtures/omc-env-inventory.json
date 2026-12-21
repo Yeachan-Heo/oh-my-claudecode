@@ -2,6 +2,14 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNTS_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_PROFILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNTS_STATE_DIR",
       "class": "public"
     },
@@ -114,6 +122,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_CI_EVIDENCE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
     },
@@ -131,6 +147,10 @@
     },
     {
       "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CRASH_REPO",
       "class": "public"
     },
     {
@@ -260,6 +280,10 @@
     {
       "name": "OMC_FEISHU_DOMAIN",
       "class": "internal"
+    },
+    {
+      "name": "OMC_FINALIZE",
+      "class": "public"
     },
     {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
@@ -658,7 +682,15 @@
       "class": "public"
     },
     {
+      "name": "OMC_MOBILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PLUGIN_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRECOMPACT_MODES",
       "class": "public"
     },
     {
@@ -671,6 +703,10 @@
     },
     {
       "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRIVATE_TAGS",
       "class": "public"
     },
     {
@@ -704,6 +740,10 @@
     {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RALPLAN_INTENT",
+      "class": "public"
     },
     {
       "name": "OMC_RECOVERY_GATE_SPEC",
@@ -772,6 +812,10 @@
     {
       "name": "OMC_REPLY_SLACK_USER_IDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_REPORT_METRIC",
+      "class": "public"
     },
     {
       "name": "OMC_REPO_MAP",
@@ -870,6 +914,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SSH_BIN",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
@@ -943,6 +991,10 @@
     },
     {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_REPORT",
       "class": "internal"
     },
     {

@@ -1,0 +1,451 @@
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  checkFile,
+  ensureBaseline,
+  hookIntegrityMode,
+  listHookFiles,
+  readBaseline,
+  storeBaseline,
+  verifyHookIntegrity,
+} from '../../scripts/lib/hook-integrity.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+import { getOmcRoot } from '../lib/worktree-paths.js';
+import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from '../cli/commands/hook-integrity.js';
+
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce). Each test builds a small plugin root in a temp dir: hooks/hooks.json registers
+// a.mjs under PreToolUse and b.mjs under PostToolUse, both run through the real scripts/run.cjs of this repository. Every hook
+// script writes a marker file, so a test sees whether the script started. HOME and the state directory point into the temp dir.
+
+const REPO_ROOT = join(__dirname, '..', '..');
+const RUN_CJS = join(REPO_ROOT, 'scripts', 'run.cjs');
+const PRE_TOOL_ENFORCER = join(REPO_ROOT, 'scripts', 'pre-tool-enforcer.mjs');
+
+const HOOKS_JSON = {
+  hooks: {
+    PreToolUse: [{
+      matcher: '*',
+      hooks: [{ type: 'command', command: 'node', timeout: 10, args: ['${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs', '${CLAUDE_PLUGIN_ROOT}/scripts/a.mjs'] }],
+    }],
+    PostToolUse: [{
+      matcher: '*',
+      hooks: [{ type: 'command', command: 'node', timeout: 10, args: ['${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs', '${CLAUDE_PLUGIN_ROOT}/scripts/b.mjs'] }],
+    }],
+  },
+};
+
+const hookScript = (marker: string) => [
+  "import { writeFileSync } from 'node:fs';",
+  "import { join } from 'node:path';",
+  `writeFileSync(join(process.env.HOOK_MARK_DIR, '${marker}'), '');`,
+  "process.stdout.write(JSON.stringify({ continue: true }));",
+  '',
+].join('\n');
+
+describe('hook integrity baseline and verification', () => {
+  let root: string;
+  let plugin: string;
+  let state: string;
+  let marks: string;
+  let savedStateDir: string | undefined;
+
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-hook-integrity-')));
+    plugin = join(root, 'plugin');
+    state = join(root, 'state');
+    marks = join(root, 'marks');
+    mkdirSync(join(plugin, 'hooks'), { recursive: true });
+    mkdirSync(join(plugin, 'scripts'), { recursive: true });
+    mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
+    mkdirSync(marks);
+    writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify(HOOKS_JSON));
+    writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'fixture', version: '1.0.0' }));
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), hookScript('ran-a'));
+    writeFileSync(join(plugin, 'scripts', 'b.mjs'), hookScript('ran-b'));
+    copyFileSync(RUN_CJS, join(plugin, 'scripts', 'run.cjs'));
+    mkdirSync(join(plugin, 'scripts', 'lib'), { recursive: true });
+    copyFileSync(join(REPO_ROOT, 'scripts', 'lib', 'windows-search.cjs'), join(plugin, 'scripts', 'lib', 'windows-search.cjs'));
+    copyFileSync(join(REPO_ROOT, 'scripts', 'lib', 'hook-timeout.cjs'), join(plugin, 'scripts', 'lib', 'hook-timeout.cjs'));
+    savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = state;
+  });
+
+  afterEach(() => {
+    if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = savedStateDir;
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const stateRoot = () => resolveOmcStateRoot(plugin);
+  const baselineFile = async () => {
+    const dir = join(await stateRoot(), 'hook-integrity');
+    return join(dir, readdirOne(dir));
+  };
+  const readdirOne = (dir: string) => {
+    const names = readdirSync(dir);
+    expect(names).toHaveLength(1);
+    return names[0];
+  };
+
+  // One run.cjs call as Claude Code makes it: node run.cjs <script path>; the cwd is the plugin root (not a git repository).
+  function runHook(script: 'a.mjs' | 'b.mjs', env: Record<string, string> = {}, cwd = plugin) {
+    return spawnSync(process.execPath, [RUN_CJS, join(plugin, 'scripts', script)], {
+      cwd,
+      encoding: 'utf8',
+      input: '',
+      timeout: 20000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: join(root, 'home'),
+        USERPROFILE: join(root, 'home'),
+        OMC_STATE_DIR: state,
+        CLAUDE_PLUGIN_ROOT: plugin,
+        HOOK_MARK_DIR: marks,
+        ...env,
+      },
+    });
+  }
+
+  it('reads the switch only as the exact values warn and enforce', () => {
+    expect(hookIntegrityMode({ OMC_HOOK_INTEGRITY: 'warn' })).toBe('warn');
+    expect(hookIntegrityMode({ OMC_HOOK_INTEGRITY: ' enforce ' })).toBe('enforce');
+    expect(hookIntegrityMode({ OMC_HOOK_INTEGRITY: 'ENFORCE' })).toBeNull();
+    expect(hookIntegrityMode({ OMC_HOOK_INTEGRITY: '1' })).toBeNull();
+    expect(hookIntegrityMode({})).toBeNull();
+  });
+
+  it('lists the hook scripts of hooks.json, the run.cjs runner and the modules key', () => {
+    writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify({ ...HOOKS_JSON, modules: ['./jev-compaction.mjs'] }));
+    expect(listHookFiles(plugin)).toEqual([
+      { rel: 'hooks/jev-compaction.mjs', event: null },
+      { rel: 'scripts/a.mjs', event: 'PreToolUse' },
+      { rel: 'scripts/b.mjs', event: 'PostToolUse' },
+      { rel: 'scripts/run.cjs', event: null },
+    ]);
+  });
+
+  it('store writes a baseline of a.mjs, b.mjs and run.cjs with mode 0444 and the plugin version', async () => {
+    storeBaseline(plugin, await stateRoot());
+    const file = await baselineFile();
+    expect(statSync(file).mode & 0o777).toBe(0o444);
+    const baseline = readBaseline(await stateRoot(), plugin);
+    expect(baseline?.version).toBe('1.0.0');
+    expect(Object.keys(baseline?.files ?? {}).sort()).toEqual(['scripts/a.mjs', 'scripts/b.mjs', 'scripts/run.cjs']);
+  });
+
+  it('checkFile reports Tampered for the changed file and Verified for the other one', async () => {
+    const sr = await stateRoot();
+    storeBaseline(plugin, sr);
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
+    expect(checkFile(plugin, 'scripts/a.mjs', sr)).toBe('Tampered');
+    expect(checkFile(plugin, 'scripts/b.mjs', sr)).toBe('Verified');
+  });
+
+  it('checkFile reports NoBaseline without a baseline and NotInstalled for a missing script', async () => {
+    const sr = await stateRoot();
+    expect(checkFile(plugin, 'scripts/a.mjs', sr)).toBe('NoBaseline');
+    storeBaseline(plugin, sr);
+    unlinkSync(join(plugin, 'scripts', 'b.mjs'));
+    expect(checkFile(plugin, 'scripts/b.mjs', sr)).toBe('NotInstalled');
+  });
+
+  it('ensureBaseline keeps a baseline of the same version and rewrites it when the version changes', async () => {
+    const sr = await stateRoot();
+    expect(ensureBaseline(plugin, sr)).toEqual({ stored: true });
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// patched\n`);
+    expect(ensureBaseline(plugin, sr)).toEqual({ stored: false });
+    expect(checkFile(plugin, 'scripts/a.mjs', sr)).toBe('Tampered');
+    writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'fixture', version: '1.0.1' }));
+    expect(ensureBaseline(plugin, sr)).toEqual({ stored: true });
+    expect(checkFile(plugin, 'scripts/a.mjs', sr)).toBe('Verified');
+  });
+
+  it('verifyHookIntegrity reports NoBaseline, OrphanedHash and NotInstalled', async () => {
+    const sr = await stateRoot();
+    const before = verifyHookIntegrity(plugin, sr).map((e) => [e.rel, e.state]);
+    expect(before).toEqual([
+      ['scripts/a.mjs', 'NoBaseline'],
+      ['scripts/b.mjs', 'NoBaseline'],
+      ['scripts/run.cjs', 'NoBaseline'],
+    ]);
+    storeBaseline(plugin, sr);
+    writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: HOOKS_JSON.hooks.PreToolUse } }));
+    unlinkSync(join(plugin, 'scripts', 'a.mjs'));
+    expect(verifyHookIntegrity(plugin, sr).map((e) => [e.rel, e.state])).toEqual([
+      ['scripts/a.mjs', 'NotInstalled'],
+      ['scripts/b.mjs', 'OrphanedHash'],
+      ['scripts/run.cjs', 'Verified'],
+    ]);
+  });
+
+  it('enforce: a tampered PreToolUse hook is denied, exits 0 and does not start', async () => {
+    storeBaseline(plugin, await stateRoot());
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+    const out = JSON.parse(run.stdout.trim());
+    expect(out.hookSpecificOutput.hookEventName).toBe('PreToolUse');
+    expect(out.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('differs from its baseline');
+  });
+
+  it('enforce: a tampered PostToolUse hook is skipped with a systemMessage and no permission decision', async () => {
+    storeBaseline(plugin, await stateRoot());
+    writeFileSync(join(plugin, 'scripts', 'b.mjs'), `${hookScript('ran-b')}// changed\n`);
+    const run = runHook('b.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(existsSync(join(marks, 'ran-b'))).toBe(false);
+    const out = JSON.parse(run.stdout.trim());
+    expect(out.continue).toBe(true);
+    expect(out.systemMessage).toContain('skipped');
+    expect(out.hookSpecificOutput).toBeUndefined();
+    expect(run.stdout).not.toContain('permissionDecision');
+  });
+
+  it('warn: a tampered hook still runs and stderr names it', async () => {
+    storeBaseline(plugin, await stateRoot());
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'warn' });
+    expect(run.status).toBe(0);
+    expect(existsSync(join(marks, 'ran-a'))).toBe(true);
+    expect(run.stderr).toContain('differs from its baseline');
+  });
+
+  it('with the switch off a tampered hook runs and stderr stays empty', async () => {
+    storeBaseline(plugin, await stateRoot());
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
+    const run = runHook('a.mjs');
+    expect(existsSync(join(marks, 'ran-a'))).toBe(true);
+    expect(run.stderr).toBe('');
+  });
+
+  it('enforce: a verified hook runs', async () => {
+    storeBaseline(plugin, await stateRoot());
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(existsSync(join(marks, 'ran-a'))).toBe(true);
+  });
+
+  it('pre-tool-enforcer refuses a Write into the baseline directory only with the switch on', async () => {
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
+    const target = join(sr, 'hook-integrity', 'x.json');
+    const input = JSON.stringify({ tool_name: 'Write', tool_input: { file_path: target }, cwd: plugin, session_id: 'sess-1' });
+    const run = (env: Record<string, string>) => spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, ...env },
+    });
+    const on = run({ OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(on.stdout).toContain('"permissionDecision":"deny"');
+    expect(on.stdout).toContain('hook-integrity');
+    const off = run({});
+    expect(off.stdout).not.toContain('"permissionDecision":"deny"');
+  });
+
+  it('pre-tool-enforcer refuses a Bash write into the baseline directory', async () => {
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
+    const command = `printf '{}' > ${join(sr, 'hook-integrity', 'x.json')}`;
+    const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: plugin, session_id: 'sess-1' });
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'warn' },
+    });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+  });
+
+  it('the baseline is one for every working directory: a changed hook is refused from another project', async () => {
+    storeBaseline(plugin, await stateRoot());
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
+    const other = join(root, 'other-project');
+    mkdirSync(other);
+    // A git repository has its own state root; a plain directory shares the non-git one. The init must succeed for the test to mean it.
+    const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+    const init = spawnSync('git', ['init', '-q', other], { encoding: 'utf8', env: gitEnv });
+    expect(init.error).toBeUndefined();
+    expect(init.status).toBe(0);
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' }, other);
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+  });
+
+  it('pre-tool-enforcer refuses a Bash rm of the state root that holds the baseline directory', async () => {
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
+    const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: `rm -rf ${sr}` }, cwd: plugin, session_id: 'sess-1' });
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'enforce' },
+    });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(run.stdout).toContain('hook-integrity');
+  });
+
+  it('pre-tool-enforcer refuses a Bash command it cannot read to its end when it names the baseline directory', async () => {
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
+    const command = `${'$('.repeat(70)}echo ${join(sr, 'hook-integrity', 'x.json')}${')'.repeat(70)}`;
+    const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: plugin, session_id: 'sess-1' });
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'enforce' },
+    });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(run.stdout).toContain('hook-integrity');
+  });
+
+  // With OMC_STATE_DIR set to <home>/.omc the state root is <home>/.omc/<id> (the id names the repository), so the baseline is reached
+  // through a wildcard for the id. A tilde is the home directory, a wildcard names the paths it matches, and a variable the scanner
+  // cannot place is refused when the command names .omc or hook-integrity (the state root is not a home directory in every install).
+  const bashGuard = (command: string, env: Record<string, string>) => spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+    cwd: plugin,
+    encoding: 'utf8',
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: plugin, session_id: 'sess-1' }),
+    timeout: 20000,
+    env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), ...env },
+  });
+
+  it.each([
+    'rm -rf ~/.omc',
+    'rm -rf $HOME/.omc',
+    'rm -rf ${HOME}/.omc',
+    'rm -rf ~/.omc/*',
+    'rm -rf ~/.o?c',
+    'echo x > ~/.omc/*/hook-integrity/x.json',
+    'cd ~ && rm -rf .omc',
+    'cd ~/.omc && rm -rf hook-integrity',
+    'cd ~/.omc && rm -rf *',
+  ])('pre-tool-enforcer refuses a Bash write that reaches the baseline or its parent: %s', (command) => {
+    const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(run.stdout).toContain('hook-integrity');
+  });
+
+  it.each([
+    'rm -rf ~/unrelated-dir',
+    'cat ~/.omc/hook-integrity/x.json',
+  ])('pre-tool-enforcer lets a Bash command that does not write the baseline or its parent: %s', (command) => {
+    const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
+    expect(run.stdout).not.toContain('"permissionDecision":"deny"');
+  });
+
+  it('pre-tool-enforcer refuses a Bash command that runs omc hook-integrity store', () => {
+    const run = bashGuard('omc hook-integrity store', { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+  });
+
+  it('pre-tool-enforcer lets a Bash command read the baseline directory', async () => {
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
+    const command = `cat ${join(sr, 'hook-integrity', 'x.json')}`;
+    const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: plugin, session_id: 'sess-1' });
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'enforce' },
+    });
+    // The hook ran to its end: no spawn error, a zero exit, and no deny line.
+    expect(run.error).toBeUndefined();
+    expect(run.status).toBe(0);
+    expect(run.stdout).not.toContain('"permissionDecision":"deny"');
+  });
+
+  it('the CLI resolves the state root like the runtime does', async () => {
+    expect(getOmcRoot(plugin)).toBe(await stateRoot());
+  });
+
+  it('omc hook-integrity: store, then verify exits 0 and prints PASS lines', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await hookIntegrityStoreCommand({ root: plugin })).toBe(0);
+    expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(0);
+    const lines = log.mock.calls.map((c) => String(c[0]));
+    expect(lines).toContain('PASS scripts/a.mjs');
+    expect(lines).toContain('PASS scripts/b.mjs');
+  });
+
+  it('omc hook-integrity verify exits 1 on FAIL, names the changed file and reports orphans', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await hookIntegrityStoreCommand({ root: plugin });
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
+    expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(1);
+    expect(log.mock.calls.map((c) => String(c[0]))).toContain('FAIL scripts/a.mjs');
+    log.mockClear();
+    // Restore a.mjs first, so the orphan is the only finding and the exit code is the orphan's own.
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), hookScript('ran-a'));
+    writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: HOOKS_JSON.hooks.PreToolUse } }));
+    expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(0);
+    expect(log.mock.calls.map((c) => String(c[0]))).toContain('WARN orphaned scripts/b.mjs');
+  });
+
+  it('omc hook-integrity verify without a baseline exits 0 with WARN lines', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(0);
+    expect(log.mock.calls.map((c) => String(c[0]))).toContain('WARN scripts/a.mjs');
+  });
+});
+
+describe('hook integrity baseline of a standalone hooks directory', () => {
+  // A standalone install (~/.claude/hooks) has no hooks.json: its baseline carries the file list it was stored from.
+  let root: string;
+  let hooks: string;
+  let savedStateDir: string | undefined;
+
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-hook-integrity-standalone-')));
+    hooks = join(root, 'hooks');
+    mkdirSync(join(hooks, 'lib'), { recursive: true });
+    writeFileSync(join(hooks, 'keyword-detector.mjs'), 'export {};\n');
+    writeFileSync(join(hooks, 'lib', 'atomic-write.mjs'), 'export {};\n');
+    savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(root, 'state');
+  });
+
+  afterEach(() => {
+    if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = savedStateDir;
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('verifies the files named by the baseline when the directory has no hooks.json', async () => {
+    const sr = await resolveOmcStateRoot(root);
+    expect(verifyHookIntegrity(hooks, sr)).toEqual([]);
+    storeBaseline(hooks, sr, ['keyword-detector.mjs', 'lib/atomic-write.mjs'], '2.0.0');
+    expect(readBaseline(sr, hooks)?.version).toBe('2.0.0');
+    expect(verifyHookIntegrity(hooks, sr).map((e) => [e.rel, e.state])).toEqual([
+      ['keyword-detector.mjs', 'Verified'],
+      ['lib/atomic-write.mjs', 'Verified'],
+    ]);
+    writeFileSync(join(hooks, 'lib', 'atomic-write.mjs'), 'export const changed = 1;\n');
+    unlinkSync(join(hooks, 'keyword-detector.mjs'));
+    expect(verifyHookIntegrity(hooks, sr).map((e) => [e.rel, e.state])).toEqual([
+      ['keyword-detector.mjs', 'NotInstalled'],
+      ['lib/atomic-write.mjs', 'Tampered'],
+    ]);
+  });
+
+  it('omc hook-integrity store keeps the file list of the baseline it replaces, and refuses when there is none', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sr = await resolveOmcStateRoot(hooks);
+    expect(await hookIntegrityStoreCommand({ root: hooks })).toBe(1);
+    expect(readBaseline(sr, hooks)).toBeNull();
+    storeBaseline(hooks, sr, ['keyword-detector.mjs', 'lib/atomic-write.mjs'], '2.0.0');
+    expect(await hookIntegrityStoreCommand({ root: hooks })).toBe(0);
+    expect(Object.keys(readBaseline(sr, hooks)?.files ?? {}).sort()).toEqual(['keyword-detector.mjs', 'lib/atomic-write.mjs']);
+    expect(verifyHookIntegrity(hooks, sr).map((e) => e.state)).toEqual(['Verified', 'Verified']);
+    // Only the refused first store (no baseline to take the list from) reports an error.
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalled();
+  });
+
+  it('omc hook-integrity verify --root checks the standalone files and exits 1 on a tampered one', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    storeBaseline(hooks, await resolveOmcStateRoot(hooks), ['keyword-detector.mjs', 'lib/atomic-write.mjs'], '2.0.0');
+    expect(await hookIntegrityVerifyCommand({ root: hooks })).toBe(0);
+    expect(log.mock.calls.map((c) => String(c[0]))).toEqual(['PASS keyword-detector.mjs', 'PASS lib/atomic-write.mjs']);
+    log.mockClear();
+    writeFileSync(join(hooks, 'lib', 'atomic-write.mjs'), 'export const changed = 1;\n');
+    expect(await hookIntegrityVerifyCommand({ root: hooks })).toBe(1);
+    expect(log.mock.calls.map((c) => String(c[0]))).toContain('FAIL lib/atomic-write.mjs');
+  });
+});
