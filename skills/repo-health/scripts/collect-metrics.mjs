@@ -84,7 +84,7 @@ function repositoryRoot(directory) {
 function ghTarget() {
   const ghRepo = process.env.GH_REPO?.trim();
   if (ghRepo) {
-    const host = process.env.GH_HOST?.trim();
+    const host = process.env.GH_HOST?.trim() || 'github.com';
     return ghRepo.split('/').length < 3 && host ? `${host}/${ghRepo}` : ghRepo;
   }
   try {

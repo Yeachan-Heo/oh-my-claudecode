@@ -201,6 +201,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
   let evenDir: string;
   let noLogDir: string;
   let defaultDir: string;
+  let githubDir: string;
   let failDir: string;
 
   beforeAll(() => {
@@ -211,6 +212,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     evenDir = join(root, 'gh-even');
     noLogDir = join(root, 'gh-no-log');
     defaultDir = join(root, 'gh-default');
+    githubDir = join(root, 'gh-github');
     failDir = join(root, 'gh-fail');
     writeFakeGh(okDir, { open: THREE_OPEN_PRS, merged: [] });
     writeFakeGh(mergedDir, {
@@ -228,6 +230,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     writeFakeGh(failDir, null);
     writeFakeGh(noLogDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, false);
     writeFakeGh(defaultDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'https://ghe.one/alpha/one');
+    writeFakeGh(githubDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'https://github.com/alpha/one');
   });
 
   afterAll(() => {
@@ -364,6 +367,24 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('canonicalizes an unqualified GH_REPO to the same host as gh repo view', () => {
+    const plain = join(root, 'plain-canonical');
+    const stateDir = join(root, 'canonical-state');
+    mkdirSync(plain, { recursive: true });
+    const run = (ghRepo: string, fake: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: plain,
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: ghRepo, OMC_STATE_DIR: stateDir, PATH: `${fake}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const inferred = run('', githubDir);
+    const explicit = run('alpha/one', okDir);
+    expect(inferred.status, inferred.stderr).toBe(0);
+    expect(explicit.status, explicit.stderr).toBe(0);
+    expect(explicit.stdout.trim()).toBe(inferred.stdout.trim());
+    expect(explicit.stdout).toContain('github_com_alpha_one-');
+    expect(readRows(explicit.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
   it('keys the default output by the repository gh repo view reports', () => {
     const plain = join(root, 'plain-default');
     const stateDir = join(root, 'default-state');
@@ -414,8 +435,8 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(one.status, one.stderr).toBe(0);
     expect(two.status, two.stderr).toBe(0);
     expect(one.stdout.trim()).not.toBe(two.stdout.trim());
-    expect(one.stdout).toContain('alpha_one-');
-    expect(two.stdout).toContain('beta_two-');
+    expect(one.stdout).toContain('github_com_alpha_one-');
+    expect(two.stdout).toContain('github_com_beta_two-');
     for (const runResult of [one, two]) {
       expect(readRows(runResult.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     }
