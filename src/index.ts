@@ -17,7 +17,7 @@ import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
-import { omcToolsServer, getOmcToolNames } from './mcp/omc-tools-server.js';
+import { createOmcToolsServer, omcToolsServer, getOmcToolNames } from './mcp/omc-tools-server.js';
 import { createMagicKeywordProcessor, detectMagicKeywords } from './features/magic-keywords.js';
 import { continuationSystemPromptAddition } from './features/continuation-enforcement.js';
 import { appendSkininthegamebrosGuidance } from './agents/skininthegamebros-guidance.js';
@@ -390,6 +390,11 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   // Create background task manager
   const backgroundTaskManager = createBackgroundTaskManager(state, config);
 
+  // A session with its own working directory needs its own tool server so tools such as github_view do not fall back
+  // to the launcher's directory. The default session keeps sharing the eagerly constructed singleton.
+  const sessionToolsServer =
+    workingDirectory === resolve(process.cwd()) ? omcToolsServer : createOmcToolsServer({ workingDirectory });
+
   return {
     queryOptions: {
       options: {
@@ -398,7 +403,7 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
         agents,
         mcpServers: {
           ...toSdkMcpFormat(externalMcpServers),
-          't': omcToolsServer as any
+          't': sessionToolsServer as any
         },
         allowedTools,
         permissionMode: 'acceptEdits'

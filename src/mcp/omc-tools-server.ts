@@ -13,13 +13,17 @@ import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
 
+export interface OmcToolContext {
+  workingDirectory?: string;
+}
+
 // Type for our tool definitions
 interface ToolDef {
   name: string;
   description: string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
-  handler: (args: unknown) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
+  handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 
 
@@ -38,16 +42,25 @@ const allTools: ToolDef[] = [
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
-// Convert to SDK tool format
-// The SDK's tool() expects a ZodRawShape directly (not wrapped in z.object())
-const sdkTools = enabledTools.map(t =>
-  tool(
-    t.name,
-    t.description,
-    t.schema as Parameters<typeof tool>[2],
-    async (args: unknown) => await t.handler(args)
-  )
-);
+// Convert to SDK tool format; the optional context carries session-scoped values such as the working directory.
+const buildSdkTools = (context?: OmcToolContext) =>
+  enabledTools.map(t =>
+    tool(
+      t.name,
+      t.description,
+      t.schema as Parameters<typeof tool>[2],
+      async (args: unknown) => await t.handler(args, context)
+    )
+  );
+
+/** Build an in-process MCP server whose tool handlers receive the given session context. */
+export function createOmcToolsServer(context?: OmcToolContext) {
+  return createSdkMcpServer({
+    name: "t",
+    version: "1.0.0",
+    tools: buildSdkTools(context)
+  });
+}
 
 /**
  * In-process MCP server exposing all OMC custom tools
@@ -55,11 +68,7 @@ const sdkTools = enabledTools.map(t =>
  * Tools will be available as mcp__t__<tool_name>.
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
-export const omcToolsServer = createSdkMcpServer({
-  name: "t",
-  version: "1.0.0",
-  tools: sdkTools
-});
+export const omcToolsServer = createOmcToolsServer();
 
 /** Async callers share the same eagerly constructed ESM singleton. */
 export async function getOmcToolsServer() {

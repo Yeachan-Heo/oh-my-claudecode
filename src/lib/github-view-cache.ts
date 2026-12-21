@@ -664,6 +664,8 @@ async function publishIfLatest(dir: string, file: string, claim: FetchClaim, tex
   if (latestFetch.get(file) !== claim.seq) return false;
   try {
     return await withFileLock(dir, file, (fence) => {
+      // A fetch older than the hard TTL must not resurrect after a newer view expired and lost its ordering record.
+      if (Date.now() - claim.startedAt > hardTtlMs()) return false;
       // Another process may have published a later-started fetch while this one was running; never roll it back.
       const existing = readStoredView(dir, file);
       const existingStarted = existing?.fetchStartedAt ?? existing?.fetchedAt;

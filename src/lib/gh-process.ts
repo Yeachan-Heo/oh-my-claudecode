@@ -7,6 +7,7 @@ export interface GhProcessOptions {
   timeoutMs: number;
   maxBufferBytes: number;
   env?: NodeJS.ProcessEnv;
+  cwd?: string;
   killGraceMs?: number;
 }
 
@@ -72,6 +73,7 @@ export function runGhProcess(args: string[], options: GhProcessOptions): Promise
       windowsHide: true,
       detached: process.platform !== 'win32',
       env: options.env,
+      cwd: options.cwd,
     });
     let stdout = '';
     let stderr = '';

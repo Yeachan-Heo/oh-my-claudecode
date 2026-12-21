@@ -125,6 +125,20 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(callsOf('issue')[0]).toEqual(['issue', 'view', '1', '--repo', 'a/b']);
   });
 
+  it('resolves an implicit repository in the session working directory and runs gh there', async () => {
+    const other = join(root, 'session-work');
+    mkdirSync(other);
+    writeFileSync(join(other, 'repo.txt'), 'c/d\n');
+    const handler = tool.handler as (
+      args: unknown,
+      context?: { workingDirectory?: string },
+    ) => Promise<ToolResult>;
+    const result = await handler({ kind: 'issue', number: 1 }, { workingDirectory: other });
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(textOf(result)).toContain('Issue 1');
+    expect(callsOf('issue')[0]).toEqual(['issue', 'view', '1', '--repo', 'github.com/c/d']);
+  });
+
   it('uses XDG_CONFIG_HOME/gh/hosts.yml when GH_CONFIG_DIR is unset', async () => {
     delete process.env.GH_CONFIG_DIR;
     const xdg = join(root, 'xdg');
@@ -701,6 +715,26 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
     expect(stored.text).toContain('newer from other process');
     expect(stored.text).not.toContain('background old');
+  });
+
+  it('does not publish a background claim that outlived the hard TTL after its ordering record was swept', async () => {
+    process.env.OMC_GITHUB_CACHE_SOFT_TTL_SEC = '0';
+    process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = '1';
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    vi.setSystemTime(T0 + 500);
+    process.env.FAKE_GH_ISSUE_BODY = 'older in-flight snapshot';
+    process.env.FAKE_GH_ISSUE_DELAY_MS = '300';
+    const stale = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    expect(firstLine(stale)).toBe('Cached: 1s ago (refreshing in background)');
+    await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(2));
+    // The newer stored view has been expired and removed; only the deliberately removed ordering fence remembered it.
+    rmSync(path, { force: true });
+    vi.setSystemTime(T0 + 1_600);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(existsSync(path)).toBe(false);
   });
 
   it('rejects stdout and stderr overflows without publishing cache', async () => {
