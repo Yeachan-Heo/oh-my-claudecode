@@ -771,7 +771,7 @@
     },
     {
       "name": "OMC_RULES_FOLLOW_SYMLINKS",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_RULES_NATIVE_DEDUPE",

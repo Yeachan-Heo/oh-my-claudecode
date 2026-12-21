@@ -106,8 +106,8 @@ export function findGitRoot(startPath: string): string | null {
  * In a project walk (projectRealRoot set) a symlink is followed only when its real path lies inside the project root, and
  * a rule directory whose real path lies outside it is not walked at all. Any other link is skipped, so a link in a cloned
  * project cannot bring a file from outside it into the model context. Without a project root (user rules) the bound is
- * the real path of the directory the walk started in (walkRealRoot). Unless OMC_RULES_FOLLOW_SYMLINKS=1, every link is
- * skipped and no real-path bound applies.
+ * the real path of the directory the walk started in (walkRealRoot). Unless OMC_RULES_FOLLOW_SYMLINKS=1, a link entry is
+ * skipped and no real-path bound applies; a rule directory that is itself a link is read as on dev.
  */
 function findRuleFilesRecursive(
   dir: string,

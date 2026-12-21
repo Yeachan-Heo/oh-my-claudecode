@@ -317,6 +317,10 @@ Fires when Claude Code loads a rule or instruction file natively. The load reaso
 
 The rules injector (`post-tool-rules-injector.mjs`) and the directory context injector skip the files that the journal lists, so the same file is not put into the context twice: the rule file or the `AGENTS.md` that Claude Code has loaded is left out, and the other sources are injected as before. `session-start.mjs` clears the journal of a session that resumes after a compaction (`source: compact`), since the files it lists are no longer in the context. The skipping is on by default and is turned off by `OMC_RULES_NATIVE_DEDUPE=0`, which restores the injection of every source. A journal event that arrives after the injector has already injected a file cannot remove that copy; the copy then appears twice in the context.
 
+### Rule symlinks (`OMC_RULES_FOLLOW_SYMLINKS`)
+
+The rules injector reads rule files from `.github/instructions`, `.cursor/rules` and `.claude/rules` in the file's directory and in each directory above it up to the project root, and from the user rules directory. Off by default: a symbolic link entry inside one of these directories is skipped, and a rule directory that is itself a link is read as before. `OMC_RULES_FOLLOW_SYMLINKS=1` follows a link entry when its real target lies inside the project root (project rules) or inside the real path of the user rule directory (user rules). A link whose target lies outside that boundary, or a link that cannot be resolved, is skipped. A rule directory whose real path lies outside the project root is not walked. Each real directory is walked once, so a link cycle stops.
+
 ### PostToolUseFailure
 
 Fires when a tool use fails.
