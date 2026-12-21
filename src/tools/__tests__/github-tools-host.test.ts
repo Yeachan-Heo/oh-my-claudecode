@@ -232,6 +232,27 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
   });
 
+  it('rechecks expiry under the publication lock before sweeping a replaced view', async () => {
+    process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = '1';
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    vi.setSystemTime(T0 + 2 * 60 * 60 * 1000);
+    writeFileSync(lock, 'in-flight-writer', { mode: 0o600 });
+    const pending = tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    writeFileSync(
+      path,
+      JSON.stringify({ fetchedAt: T0 + 2 * 60 * 60 * 1000, fetchStartedAt: T0 + 2 * 60 * 60 * 1000, text: 'newer publication' }),
+    );
+    rmSync(lock, { force: true });
+    const result = await pending;
+    expect(firstLine(result)).toBe('Cached: 0s ago');
+    expect(textOf(result)).toContain('newer publication');
+  });
+
   it('completes after reaper-lock contention is released', async () => {
     await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
     const [file] = cachedFiles();

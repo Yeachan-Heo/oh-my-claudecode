@@ -457,7 +457,7 @@ function removeStoredView(dir: string, file: string): void {
 }
 
 /** Removes the stored views past the hard TTL (and unreadable ones) at most once per SWEEP_INTERVAL_MS in this process. */
-function sweepIfDue(dir: string, hardMs: number, now: number): void {
+async function sweepIfDue(dir: string, hardMs: number, now: number): Promise<void> {
   if (lastSweepAt !== undefined && now - lastSweepAt < SWEEP_INTERVAL_MS) return;
   lastSweepAt = now;
   let files: string[];
@@ -469,7 +469,17 @@ function sweepIfDue(dir: string, hardMs: number, now: number): void {
   for (const file of files) {
     if (!VIEW_FILE.test(file)) continue;
     const stored = readStoredView(dir, file);
-    if (stored === undefined || now - stored.fetchedAt > hardMs) removeStoredView(dir, file);
+    if (stored !== undefined && now - stored.fetchedAt <= hardMs) continue;
+    try {
+      await withFileLock(dir, file, () => {
+        // Re-check under the publication lock: another process may have replaced the expired view.
+        const latest = readStoredView(dir, file);
+        if (latest !== undefined && Date.now() - latest.fetchedAt <= hardMs) return;
+        removeStoredView(dir, file);
+      });
+    } catch (error) {
+      console.error(`github_view: could not remove a stored view: ${message(error)}`);
+    }
   }
 }
 
@@ -671,7 +681,7 @@ export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
   const dir = cacheDir();
   const now = Date.now();
   const hardMs = hardTtlMs();
-  sweepIfDue(dir, hardMs, now);
+  await sweepIfDue(dir, hardMs, now);
   const inlineComments = request.inlineComments ?? true;
   const file = viewFileName(authKey, request.repo, request.kind, request.number, request.comments, inlineComments);
   if (!request.refresh) {
