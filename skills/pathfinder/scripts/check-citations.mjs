@@ -27,6 +27,7 @@ const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|lin
 const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\}|@\{[^}]*\})/g;
 const ASYMMETRIC_NODE_DEF = /([A-Za-z0-9_](?:[\w-]*[\w])?)\s*(>[^\]]*\])/g;
 const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
+const EDGE_ID = /(?<![\w@-])([A-Za-z0-9_][\w-]*)@(?=\s*(?:<|--|==|-[\.]|~~|[ox]))/g;
 const ARROW = /(?:<|(?<![\w-])[ox])?(?:--+|==+|-[.]-?)(?:>|o|x)?|~{3,}|&/g;
 
 function usage() {
@@ -212,15 +213,72 @@ function stripEdgeLabels(text) {
     .replace(/-[.]\s+[^.>-]+?\s+[.]->/g, ' -.-> ');
 }
 
+function maskMermaidStructures(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (char === '"' || char === "'") {
+      const quote = char;
+      out += ' ';
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === '\\' && i + 1 < text.length) i += 2;
+        else if (text[i] === quote) break;
+        else i += 1;
+      }
+      out += ' ';
+      continue;
+    }
+    if (char === '[' || char === '(' || char === '{') {
+      let depth = 1;
+      out += ' ';
+      i += 1;
+      while (i < text.length && depth > 0) {
+        const inner = text[i];
+        if (inner === '"' || inner === "'") {
+          const quote = inner;
+          i += 1;
+          while (i < text.length) {
+            if (text[i] === '\\' && i + 1 < text.length) i += 2;
+            else if (text[i] === quote) break;
+            else i += 1;
+          }
+        } else if (inner === '[' || inner === '(' || inner === '{') {
+          depth += 1;
+        } else if (inner === ']' || inner === ')' || inner === '}') {
+          depth -= 1;
+        }
+        i += 1;
+      }
+      out += ' ';
+      i -= 1;
+      continue;
+    }
+    out += char;
+  }
+  return out;
+}
+
 function parseMermaidBlock(text, startLine, block, ctx) {
-  for (const statement of splitMermaidStatements(text, startLine)) {
+  const statements = splitMermaidStatements(text, startLine);
+  const edgeIds = new Set();
+  for (const statement of statements) {
     const trimmed = statement.text.trim();
     if (trimmed === '' || trimmed.startsWith('%%') || MERMAID_KEYWORD.test(trimmed)) continue;
     const withoutClasses = stripEdgeLabels(trimmed.replace(/:::[\w-]+/g, ''));
-    for (const match of withoutClasses.matchAll(NODE_DEF)) {
+    for (const match of maskMermaidStructures(withoutClasses).matchAll(EDGE_ID)) edgeIds.add(match[1]);
+  }
+  for (const statement of statements) {
+    const trimmed = statement.text.trim();
+    if (trimmed === '' || trimmed.startsWith('%%') || MERMAID_KEYWORD.test(trimmed)) continue;
+    const withoutClasses = stripEdgeLabels(trimmed.replace(/:::[\w-]+/g, ''));
+    const nodeMatches = [...withoutClasses.matchAll(NODE_DEF)];
+    for (const match of nodeMatches) {
+      if (edgeIds.has(match[1]) && match[2].startsWith('@{')) continue;
       block.defs.push({ id: match[1], line: statement.line, cited: citations(match[2], ctx).length > 0 });
     }
-    for (const match of withoutClasses.matchAll(ASYMMETRIC_NODE_DEF)) {
+    const withoutNodeDefs = withoutClasses.replace(NODE_DEF, (match) => ' '.repeat(match.length));
+    for (const match of withoutNodeDefs.matchAll(ASYMMETRIC_NODE_DEF)) {
       block.defs.push({ id: match[1], line: statement.line, cited: citations(match[2], ctx).length > 0 });
     }
     // Drop node labels and edge operators, then read the remaining node ids.

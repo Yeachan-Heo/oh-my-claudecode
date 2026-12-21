@@ -180,6 +180,24 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('accepts cited Mermaid flowcharts with edge IDs and edge animation metadata', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] e1@--> B["Next<br/>src/a.ts:10-10"]\n  e1@{ animate: true }\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('does not treat quoted node labels containing comparison text as asymmetric nodes', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["x>items[i]<br/>src/a.ts:1"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it('accepts extensionless repository paths as citations and validates their line ranges', () => {
     mkdirSync(join(repo, 'bin'), { recursive: true });
     writeFileSync(join(repo, 'bin', 'omc'), '#!/usr/bin/env node\nconsole.log(1);\n');

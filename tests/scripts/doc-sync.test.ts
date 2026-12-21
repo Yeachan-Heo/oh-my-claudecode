@@ -290,6 +290,23 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
   });
 
+  it('reports a deleted source file as a stale path with null replacement', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n\nEntry point: `src/deleted.ts`.\n');
+    write(cwd, 'src/deleted.ts', 'export const value = 1;\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    unlinkSync(join(cwd, 'src/deleted.ts'));
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'delete source']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.dirty).toBe(false);
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/deleted.ts', new: null });
+  });
+
   it('resolves relative Markdown links from each document before matching renamed paths', () => {
     const cwd = makeRepo();
     write(cwd, 'README.md', '# Demo\n\nSee [source](./src/old.ts).\n');
