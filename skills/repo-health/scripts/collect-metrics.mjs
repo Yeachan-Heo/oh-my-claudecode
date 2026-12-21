@@ -112,7 +112,8 @@ function configuredGhHosts() {
   if (!existsSync(file)) return [];
   try {
     const hosts = [];
-    for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const content = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    for (const line of content.split(/\r?\n/)) {
       const match = /^([^\s#][^\n]*?):\s*(?:\{.*\})?\s*(?:#.*)?$/.exec(line);
       if (!match) continue;
       const host = match[1].trim().replace(/^['"]|['"]$/g, '');

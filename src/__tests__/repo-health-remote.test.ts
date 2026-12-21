@@ -57,6 +57,7 @@ describe.skipIf(process.platform === 'win32')('repo-health remote protocol and c
       { name: 'dot-segment', upstream: 'https://github.com/ignored/../example/beta.git', expected: 'github.com/example/alpha' },
       { name: 'encoded-dot-segment', upstream: 'https://github.com/ignored/%2e%2e/example/beta.git', expected: 'github.com/example/alpha' },
       { name: 'malformed-url-escape', upstream: 'https://github.com/example/%ZZ.git', expected: 'github.com/example/alpha' },
+      { name: 'dot-segment-scp', upstream: 'git@github.com:example/.', expected: 'github.com/example/alpha' },
     ];
     for (const entry of cases) {
       const workspace = join(root, `scheme-workspace-${entry.name}`);
@@ -155,6 +156,40 @@ describe.skipIf(process.platform === 'win32')('repo-health remote protocol and c
     expect(result.stderr).toContain('missing helper: state-root.mjs');
     expect(readFileSync(out, 'utf8')).toBe('OLD\n');
     expect(existsSync(argsLog)).toBe(false);
+  });
+
+  it('strips a UTF-8 BOM from hosts.yml before resolving the configured gh host', () => {
+    const workspace = join(root, 'bom-config-workspace');
+    const central = join(root, 'bom-config-state');
+    const configDir = join(root, 'bom-config');
+    const repo = join(workspace, 'repo');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'hosts.yml'), '\uFEFFghe.example.com:\n    user: tester\n');
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-bom-config' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    const argsLog = join(root, 'bom-config.log');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_CONFIG_DIR: configDir,
+        GH_REPO: 'example/beta',
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines.every((line) => line.includes('--repo ghe.example.com/example/beta'))).toBe(true);
+    const workspaceId = `ws-bom-config-${createHash('sha256').update('ws-bom-config').digest('hex').slice(0, 16)}`;
+    const series = join(central, workspaceId, 'repo-health', idFromCanonical('ghe.example.com/example/beta'), 'metrics-timeseries.csv');
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
   it('falls back when hosts.yml cannot be read', () => {
