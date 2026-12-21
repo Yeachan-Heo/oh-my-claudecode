@@ -398,6 +398,47 @@ describe('local_worktree sandbox provider', () => {
     expect(() => provider.release(snapshot.snapshot_id)).not.toThrow();
   });
 
+  it('re-acquires the parent holder after release and keeps the snapshot when a branch is destroyed', () => {
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), '.omc/\n');
+    withFixedCommitClock(() => {
+      const provider = createLocalWorktreeProvider(repo);
+      const first = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(first.snapshot_id);
+      expect(provider.release(first.snapshot_id)).toBe(true);
+
+      const second = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      expect(second.snapshot_id).toBe(first.snapshot_id);
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+
+      expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([first.snapshot_id]);
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(first.snapshot_id);
+      expect(provider.release(first.snapshot_id)).toBe(true);
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+    });
+  });
+
+  it('refuses to destroy a branch that contains a nested sandbox worktree', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    const nestedProvider = createLocalWorktreeProvider(outer.location);
+    const nestedSnapshot = nestedProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const nestedBranch = nestedProvider.fork(nestedSnapshot.snapshot_id);
+    expect(nestedBranch.location).toContain(outer.location);
+    writeFileSync(join(nestedBranch.location, 'keep.txt'), 'keep\n');
+
+    try {
+      expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_worktrees');
+      expect(existsSync(join(nestedBranch.location, 'keep.txt'))).toBe(true);
+      expect(git(repo, ['worktree', 'list', '--porcelain', '-z'])).toContain(nestedBranch.location);
+    } finally {
+      nestedProvider.destroy(nestedBranch.branch_isolation_id);
+      nestedProvider.release(nestedSnapshot.snapshot_id);
+    }
+    expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+  });
+
   it('keeps a branch holder when the same unchanged tree is snapshotted again', () => {
     // .omc is ignored here so the fork leaves the tree as it was: the same tree and clock give the same snapshot.
     writeFileSync(join(repo, '.git', 'info', 'exclude'), '.omc/\n');

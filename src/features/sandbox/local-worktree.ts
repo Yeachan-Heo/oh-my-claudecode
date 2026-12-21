@@ -109,15 +109,16 @@ function restoreShadowRef(root: string, nativeRef: string): void {
   git(root, ['update-ref', `${CHECKPOINT_REF_PREFIX}${nativeRef}`, nativeRef]);
 }
 
-function isRegisteredWorktree(root: string, location: string): boolean {
-  const target = canonicalPath(location);
+function registeredWorktrees(root: string): string[] {
   return git(root, ['worktree', 'list', '--porcelain', '-z'])
     .split('\0')
-    .some((field) => {
-      if (!field.startsWith('worktree ')) return false;
-      const candidate = field.slice('worktree '.length);
-      return candidate === location || canonicalPath(candidate) === target;
-    });
+    .filter((field) => field.startsWith('worktree '))
+    .map((field) => field.slice('worktree '.length));
+}
+
+function isRegisteredWorktree(root: string, location: string): boolean {
+  const target = canonicalPath(location);
+  return registeredWorktrees(root).some((candidate) => candidate === location || canonicalPath(candidate) === target);
 }
 
 /** Removes only a branch's worktree registration and its directory, never pruning other worktrees. */
@@ -128,6 +129,20 @@ function removeBranchWorktree(root: string, location: string): void {
     git(root, ['worktree', 'remove', '--force', location]);
   }
   rmSync(location, { recursive: true, force: true });
+}
+
+/** Refuses to remove a checkout that contains another registered worktree, such as a nested sandbox. */
+function assertNoNestedWorktrees(root: string, location: string): void {
+  const outer = canonicalPath(location);
+  for (const candidate of registeredWorktrees(root)) {
+    const inner = canonicalPath(candidate);
+    if (inner !== outer && isInside(outer, inner)) {
+      throw new SandboxError(
+        'nested_worktrees',
+        `branch at ${location} contains the registered worktree ${candidate}; destroy the nested branch first`,
+      );
+    }
+  }
 }
 
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
@@ -258,6 +273,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         ) {
           throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
         }
+        assertNoNestedWorktrees(root, branch.location);
         removeBranchWorktree(root, branch.location);
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));

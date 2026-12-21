@@ -235,7 +235,7 @@ describe("snapshots seeded from the real index", () => {
     expect(git(dir, ["status", "--porcelain"])).toBe("");
   });
 
-  it("treats exclude paths as literal pathspecs", () => {
+  it.skipIf(process.platform === 'win32')("treats exclude paths as literal pathspecs", () => {
     const dir = makeRepo();
     const literal = ":(exclude)state";
     mkdirSync(join(dir, literal));
