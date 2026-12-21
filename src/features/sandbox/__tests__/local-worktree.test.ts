@@ -417,6 +417,35 @@ describe('local_worktree sandbox provider', () => {
     });
   });
 
+  it('refuses to fork a snapshot whose tree contains a submodule', () => {
+    mkdirSync(join(repo, 'sub'));
+    const head = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['update-index', '--add', '--cacheinfo', `160000,${head},sub`]);
+    git(repo, ['-c', 'user.name=owner', '-c', 'user.email=owner@example.invalid', 'commit', '-q', '-m', 'add sub']);
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    expect(codeOf(() => provider.fork(snapshot.snapshot_id))).toBe('submodules_unsupported');
+    expect(provider.list().branches).toEqual([]);
+    expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);
+  });
+
+  it('refuses to destroy a branch that holds only a nested snapshot registry', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    const nestedProvider = createLocalWorktreeProvider(outer.location);
+    const nestedSnapshot = nestedProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_sandboxes');
+    expect(nestedProvider.list().snapshots.map((item) => item.snapshot_id)).toEqual([nestedSnapshot.snapshot_id]);
+    expect(provider.list().branches.map((item) => item.branch_isolation_id)).toEqual([outer.branch_isolation_id]);
+
+    expect(nestedProvider.release(nestedSnapshot.snapshot_id)).toBe(true);
+    expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+  });
+
   it('refuses to destroy a branch that contains a nested sandbox worktree', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });

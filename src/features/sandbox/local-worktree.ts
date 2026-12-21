@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, realpathSync, rmSync } from 'fs';
+import { existsSync, readdirSync, realpathSync, rmSync, type Dirent } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
@@ -145,6 +145,56 @@ function assertNoNestedWorktrees(root: string, location: string): void {
   }
 }
 
+/** Nested sandbox registries inside a checkout, found under any .omc/state/sandbox directory below it. */
+function nestedSandboxRegistries(location: string): string[] {
+  if (!existsSync(location)) return [];
+  const registries: string[] = [];
+  const pending = [location];
+  while (pending.length > 0) {
+    const dir = pending.pop() as string;
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const child = join(dir, entry.name);
+      if (entry.name === '.omc') {
+        const sandboxDir = join(child, 'state', 'sandbox');
+        if (!existsSync(sandboxDir)) continue;
+        for (const file of readdirSync(sandboxDir)) {
+          if (/^registry-.+\.json$/.test(file)) registries.push(join(sandboxDir, file));
+        }
+        continue;
+      }
+      pending.push(child);
+    }
+  }
+  return registries;
+}
+
+/** Refuses to remove a checkout that still holds snapshots or branches in a nested registry. */
+function assertNoNestedSandboxes(location: string): void {
+  for (const registryPath of nestedSandboxRegistries(location)) {
+    const nested = readRegistry(registryPath);
+    if (Object.keys(nested.snapshots).length > 0 || Object.keys(nested.branches).length > 0) {
+      throw new SandboxError(
+        'nested_sandboxes',
+        `branch at ${location} contains sandbox state at ${registryPath}; release or destroy the nested sandboxes first`,
+      );
+    }
+  }
+}
+
+function snapshotHasSubmodules(root: string, commitish: string): boolean {
+  return git(root, ['ls-tree', '-r', '-z', commitish])
+    .split('\0')
+    .some((entry) => entry.startsWith('160000 '));
+}
+
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const root = repoToplevel(cwd);
   const registryPath = registryPathFor(root);
@@ -216,6 +266,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       return update((registry) => {
         const found = findSnapshot(registry, snapshotId);
         if (!found) throw new SandboxError('snapshot_not_found', `unknown snapshot "${snapshotId}"`);
+        if (snapshotHasSubmodules(root, found.ref)) {
+          throw new SandboxError('submodules_unsupported', 'local_worktree cannot materialize submodules in a fork');
+        }
 
         const branchIsolationId = randomBytes(6).toString('hex');
         const location = join(sandboxesRoot, branchIsolationId);
@@ -274,6 +327,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
         }
         assertNoNestedWorktrees(root, branch.location);
+        assertNoNestedSandboxes(branch.location);
         removeBranchWorktree(root, branch.location);
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
