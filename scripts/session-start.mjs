@@ -11,6 +11,7 @@ import { fork, spawn } from 'child_process';
 import { performance } from 'node:perf_hooks';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
@@ -1988,6 +1989,20 @@ async function main() {
     const updateNotice = await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
+    // Crash journal (opt-in, OMC_CRASH_LOG=1). Loaded only with the switch on; a failure here never drops the SessionStart output.
+    if (process.env.OMC_CRASH_LOG === '1') {
+      try {
+        // One line for the user when a signature has no issue, at most once a day.
+        const crashNudge = createRequire(import.meta.url)('./lib/crash-log.cjs').crashNudgeMessage();
+        if (crashNudge) userMessages.push(crashNudge);
+      } catch { /* best-effort */ }
+      try {
+        // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
+        const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
+        startCrashRelayInBackground();
+      } catch { /* best-effort */ }
+    }
+
     // Warn if silentAutoUpdate is enabled but running in plugin mode (#1773)
     if (process.env.CLAUDE_PLUGIN_ROOT) {
       try {
@@ -2386,6 +2401,21 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         messages = withAdvisories;
         additionalContext = withAdvisoriesContext;
       }
+    }
+
+    // Project registers (opt-in OMC_PROJECT_REGISTERS=1): the design revisions of this branch and the open-issue counts.
+    // The block is read in a child step with its own budget, so a slow git call or a large designs folder cannot hold up
+    // this hook. It is fitted after the advisories and before the workspace layout block, so it never displaces the restore
+    // or an advisory that fits, and the layout block stays the lowest-priority start block.
+    const registersBlock = process.env.OMC_PROJECT_REGISTERS === '1'
+      ? await settledStep(runAbsorbedStep('registers', { omcRoot, directory }))
+      : null;
+    const registersDelivered = registersBlock
+      ? fitStartBlocks(messages, [registersBlock], resolveSessionStartContextBudget())
+      : [];
+    if (registersDelivered.length > 0) {
+      messages = [...messages, ...registersDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
     // The workspace layout block is the lowest-priority start block: it is kept only whole (full or short form) and only when

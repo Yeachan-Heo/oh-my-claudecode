@@ -76,6 +76,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | `OMC_PROVIDER_POOL_DIR`, `OMC_PROVIDER_STOP_PATTERN` | `quota.pool.dir`, `quota.stopPattern` (none) | Quota guard: pool directory and stop pattern. |
 | `OMC_PROVIDER_GUARD` | built from `guard.*` | Set by the settings: JSON configuration of the Bash guard. |
 | `OMC_PROVIDER_FILE_ROOT` | `OMC_TEAM_WORKTREE_PATH` | Bash guard and advisor input: base directory of file paths. |
+| `OMC_PROVIDER_FILE_ROOT_REAL` | canonical path of the configured task directory | Set by the session settings: the canonical (symlink-free) form of the task directory, pinned before the worker starts. A task directory that is a symbolic link, or lies under one, is accepted by the file-tool rules only when this is set; unset, the boundary is the task directory as written. |
 | `OMC_PROVIDER_TASK_ID` | unset | Set for a task team: task key of the hooks (8 hex characters). |
 | `OMC_PROVIDER_RESCUE`, `OMC_PROVIDER_RESCUE_THRESHOLD`, `OMC_PROVIDER_RESCUE_ADVISOR_LIMIT` | `rescue.mode` (`off`), `rescue.threshold` (`2`), `rescue.advisorLimit` (`2`) | Rescue hooks. Written to the settings env block of a worker. |
 | `OMC_PROVIDER_MODEL_PREFIXES` | `modelIdPrefixes` | Set by the session settings (comma-separated): model prefixes accepted by the model gate. |

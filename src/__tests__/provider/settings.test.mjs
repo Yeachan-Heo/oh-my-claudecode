@@ -3,7 +3,7 @@
 // compaction switch.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
@@ -11,6 +11,8 @@ import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 const require = createRequire(import.meta.url);
 const settings = require('../../../scripts/provider/lib/settings.cjs');
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
+const { executorEnv } = require('../../../scripts/provider/lib/env.cjs');
+const guard = require('../../../scripts/provider/provider-bash-guard.cjs');
 
 const DAY_MS = 86400_000;
 
@@ -173,6 +175,67 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect('apiKeyHelper' in withKey).toBe(false);
   });
 
+  it('addProvider pins the canonical task root of the session from the effective file-root override', () => {
+    const dir = join(tmp.dir, 'add-provider-pin');
+    const real = join(dir, 'real-wt');
+    const alias = join(dir, 'alias-wt');
+    const override = join(dir, 'real-override');
+    const overrideAlias = join(dir, 'alias-override');
+    mkdirSync(real, { recursive: true });
+    mkdirSync(override, { recursive: true });
+    symlinkSync(real, alias);
+    symlinkSync(override, overrideAlias);
+    writeFileSync(join(real, 'other.txt'), 'x');
+    writeFileSync(join(override, 'inside.txt'), 'x');
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_TEAM_WORKTREE_PATH: alias };
+    const out = settings.addProvider({ env: { OMC_PROVIDER_FILE_ROOT: overrideAlias } }, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect(out.env.OMC_PROVIDER_FILE_ROOT).toBe(overrideAlias);
+    expect(out.env.OMC_PROVIDER_FILE_ROOT_REAL).toBe(realpathSync(override));
+    const effective = { ...env, ...out.env };
+    const readOutside = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(real, 'other.txt') } }, effective);
+    expect(readOutside?.hookSpecificOutput?.permissionDecision, 'the broader parent root does not allow a file outside the settings override').toBe('deny');
+    expect(readOutside.hookSpecificOutput.permissionDecisionReason).toMatch(/path outside the task directory/);
+    expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(override, 'inside.txt') } }, effective), 'a file inside the pinned override passes').toBe(null);
+  });
+  it('addProvider derives the pin from the filtered child environment, not an inherited provider override', () => {
+    const dir = join(tmp.dir, 'add-provider-filtered');
+    const repo = join(dir, 'repo');
+    const task = join(repo, 'task');
+    mkdirSync(task, { recursive: true });
+    writeFileSync(join(repo, 'other.txt'), 'x');
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_PROVIDER_FILE_ROOT: repo, OMC_TEAM_WORKTREE_PATH: task };
+    const out = settings.addProvider({}, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect(out.env.OMC_PROVIDER_FILE_ROOT_REAL).toBe(realpathSync(task));
+    const childEnv = executorEnv(env, { profile, session: false });
+    expect(childEnv.OMC_PROVIDER_FILE_ROOT, 'the inherited provider override is filtered from the child').toBeUndefined();
+    const effective = { ...childEnv, ...out.env };
+    const readOutside = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(repo, 'other.txt') } }, effective);
+    expect(readOutside?.hookSpecificOutput?.permissionDecision, 'the broader inherited root does not allow an outside file').toBe('deny');
+    expect(readOutside.hookSpecificOutput.permissionDecisionReason).toMatch(/path outside the task directory/);
+  });
+  it('addProvider omits the pin when the task directory cannot be resolved and the guard still denies an outside path', () => {
+    const dir = join(tmp.dir, 'add-provider-unresolved');
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const outside = join(dir, 'outside.txt');
+    writeFileSync(outside, 'x');
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const missingRoot = join(dir, 'missing-wt');
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_TEAM_WORKTREE_PATH: missingRoot };
+    const out = settings.addProvider({ env: { OMC_PROVIDER_FILE_ROOT_REAL: '/stale/pin' } }, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect('OMC_PROVIDER_FILE_ROOT_REAL' in out.env, 'a stale pin is removed when the root cannot be resolved').toBe(false);
+    const effective = { ...env, ...out.env };
+    const r = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: outside } }, effective);
+    expect(r?.hookSpecificOutput?.permissionDecision, 'the guard keeps the configured root as the boundary').toBe('deny');
+    expect(r?.hookSpecificOutput?.permissionDecisionReason).toMatch(/path outside the task directory/);
+  });
   it('an account copy written again from another install of the package keeps one guard hook', () => {
     const dir = join(tmp.dir, 'guard-once');
     mkdirSync(dir, { recursive: true });
@@ -231,7 +294,6 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(settings.removeAccountsSession(session).env).toEqual({ KEEP: '1' });
     expect(settings.removeAccountsSession(same).env).toEqual({});
   });
-
   it('(13) jevWithoutCompaction: compaction:active becomes off; bare compaction becomes off; a missing entry is appended; off and empty stay; the rest keeps its order', () => {
     const cases = [
       ['all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active', 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active'],
