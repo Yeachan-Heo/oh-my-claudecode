@@ -575,9 +575,11 @@ describe('PR fleet rearm', () => {
     // Another state root escalated again after the interrupted rearm: the label is back on the PR.
     fake.labels.get(12)?.add(FLEET_NEEDS_HUMAN_LABEL);
 
+    const adoptedAt = Date.now();
     const entry = recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
 
-    expect(entry.needsHumanAt).not.toBeNull();
+    // The adopted stop starts its countdown here: the previous escalation date would let a sweep release it early.
+    expect(Date.parse(entry.needsHumanAt ?? '')).toBeGreaterThanOrEqual(adoptedAt - 1000);
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
@@ -811,6 +813,7 @@ describe('PR fleet sweep', () => {
       }
       if (cmd === 'pr' && sub === 'edit') {
         const set = live.get(pr) ?? new Set<string>();
+        if (args.includes('--add-label')) set.add(args[args.indexOf('--add-label') + 1]);
         if (args.includes('--remove-label')) set.delete(args[args.indexOf('--remove-label') + 1]);
         live.set(pr, set);
         return ok();
@@ -918,6 +921,28 @@ describe('PR fleet sweep', () => {
 
     expect(outcomes).toEqual([expect.objectContaining({ pr: 81, action: 'skipped' })]);
     expect(live.get(81)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('restores the takeover when a rearm interleaves with its release', () => {
+    writeStopped({ 71: 4 });
+    const live = new Map([[71, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[71, BOTH]]), live, []);
+    let interleaved = false;
+    const runner: GhRunner = (args) => {
+      const result = base(args);
+      // Another state root rearms right after this sweep removes the takeover label.
+      if (!interleaved && args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label') && args.includes(FLEET_TAKEOVER_LABEL)) {
+        interleaved = true;
+        live.get(71)?.delete(FLEET_NEEDS_HUMAN_LABEL);
+      }
+      return result;
+    };
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 71, action: 'skipped' })]);
+    expect(live.get(71)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(live.get(71)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
   });
 
   it('keeps omc:takeover when the comment cannot be posted, so the next sweep retries', () => {

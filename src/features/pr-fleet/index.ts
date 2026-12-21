@@ -603,6 +603,13 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   ].join('\n');
   run(ctx, ['pr', 'comment', String(pr), '--repo', repo, '--body', body]);
   editLabel(ctx, repo, pr, '--remove-label', FLEET_TAKEOVER_LABEL);
+  const after = readPrLabels(ctx, repo, pr);
+  if (!after.has(FLEET_NEEDS_HUMAN_LABEL)) {
+    // A rearm in another state root removed the escalation label while this release ran: honour it and put the
+    // takeover back, rather than leaving the PR with no fleet label at all.
+    editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+    return { pr, action: 'skipped', reason: 'a rearm interleaved; the takeover stayed in place' };
+  }
 
   updateFleetState(ctx, (current) => {
     current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
@@ -640,11 +647,11 @@ function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr:
       needsHumanAt: null,
       releasedAt: null,
     };
-    // The stop's age restarts here: a marker comment left by an older generation cannot date this escalation, and
-    // releasing a stop early is worse than releasing it a period late.
+    // The stop's age restarts here: a marker comment or a previous stop cannot date this escalation, and releasing a
+    // stop early is worse than releasing it a period late.
     state.prs[key] = {
       ...base,
-      needsHumanAt: base.needsHumanAt ?? iso(now),
+      needsHumanAt: iso(now),
       escalationApplied: notified,
       rearmPending: false,
     };
