@@ -48,6 +48,7 @@ vi.mock("../config.js", () => ({
     users: undefined,
     roles: undefined,
   }),
+  validateMention: (raw: string | undefined) => raw,
 }));
 
 // Mock https for Telegram
