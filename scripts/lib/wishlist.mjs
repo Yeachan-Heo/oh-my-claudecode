@@ -120,8 +120,8 @@ export function advanceWishTurn(omcRoot) {
  * Records a wish. A wish_key already on file is updated (`duplicate`) and does not count toward the turn limit; a done
  * or dropped wish keeps its status, so a repeated key never reopens it.
  * A new wish is refused with `wish_limit_turn` when one was already accepted in the current user turn, and with
- * `wish_list_full` when OPEN_WISH_LIMIT wishes are open. The turn limit applies once a user turn has been counted
- * (the keyword-detector hook counts it with OMC_WISHLIST=1); before that it cannot apply.
+ * `wish_list_full` when OPEN_WISH_LIMIT wishes are open. The turn is counted by the keyword-detector hook
+ * (OMC_WISHLIST=1); while no turn has been counted, the first new wish still blocks the next one until a turn counts.
  * Invalid input throws WishInputError.
  * @returns {{ status: 'accepted' | 'duplicate' | 'wish_limit_turn' | 'wish_list_full', wish?: object }}
  */
@@ -138,7 +138,7 @@ export function captureWish(omcRoot, input, now = new Date()) {
   }
 
   const turn = readWishTurn(omcRoot);
-  if (turn.turn > 0 && turn.capturedTurn === turn.turn) return { status: 'wish_limit_turn' };
+  if (turn.capturedTurn === turn.turn) return { status: 'wish_limit_turn' };
   if (listFrom(records, 'open').length >= OPEN_WISH_LIMIT) return { status: 'wish_list_full' };
 
   const wish = { ...fields, status: 'open', created_at: stamp, updated_at: stamp };
