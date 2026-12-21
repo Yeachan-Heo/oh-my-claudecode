@@ -258,8 +258,12 @@ describe("speak", () => {
     const stateDir = join(dir, "omc-home", "state");
     mkdirSync(stateDir, { recursive: true });
     const lock = join(stateDir, "voice-speaker.lock");
-    // A live holder with a fresh lock stands in for a speak() that is stopping and starting in another process.
-    writeFileSync(lock, `${process.pid} ${randomUUID()}\n`);
+    // A valid JSON owner keeps this process as the live holder; the wait is longer than the ownerless threshold so the
+    // live-owner path, not the ownerless aging path, is what keeps the child waiting.
+    writeFileSync(
+      lock,
+      JSON.stringify({ pid: process.pid, processStart: getProcessStartIdentitySync(process.pid), nonce: randomUUID() }),
+    );
 
     const child = spawn(
       process.execPath,
@@ -282,7 +286,7 @@ describe("speak", () => {
     const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
     try {
       await ready;
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => setTimeout(resolve, 2200));
       // The child holds no lock yet, so it has not started its engine while this process holds the lock.
       expect(existsSync(out)).toBe(false);
     } finally {
@@ -292,6 +296,90 @@ describe("speak", () => {
     await waitFor(() => written(out));
     expect(readFileSync(out, "utf8")).toBe("locked");
     expect(existsSync(lock)).toBe(false);
+  });
+
+  it("takes over a lock whose pid was reused by an unrelated process", async () => {
+    const out = join(dir, "reused-pid.txt");
+    fakeEngine(dir, "reused-pid-tts", `cat "$1" > "${out}"`);
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    // The pid is alive (this process), but its start identity is from another process generation.
+    const lock = join(stateDir, "voice-speaker.lock");
+    writeFileSync(
+      lock,
+      JSON.stringify({ pid: process.pid, processStart: "previous-generation", nonce: randomUUID() }),
+    );
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+
+    speak("after the reused pid", { env: { ...process.env, OMC_VOICE_TTS_CMD: "reused-pid-tts {text_path}" } });
+
+    await waitFor(() => written(out));
+    expect(readFileSync(out, "utf8")).toBe("after the reused pid");
+    expect(existsSync(join(stateDir, "voice-speaker.lock"))).toBe(false);
+  });
+
+  it("keeps tracking when the speaker record cannot be read", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${process.pid}\nrecorded-identity\n/x\n`);
+    vi.mocked(readFileSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    });
+
+    expect(stopSpeaking()).toBe(false);
+    expect(existsSync(record)).toBe(true);
+  });
+
+  it("escalates to SIGKILL when the engine ignores SIGTERM", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${process.pid}\nrecorded-identity\n${text}\n`);
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce("recorded-identity");
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      expect(stopSpeaking()).toBe(true);
+      expect(kill).toHaveBeenCalledWith(-process.pid, "SIGTERM");
+      expect(kill).toHaveBeenCalledWith(-process.pid, "SIGKILL");
+    } finally {
+      kill.mockRestore();
+    }
+    expect(existsSync(record)).toBe(false);
+    expect(existsSync(text)).toBe(false);
+  });
+
+  it("ends an engine group that outlived its runner before discarding the record", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "a long reply");
+    const dead = spawnSync(process.execPath, ["-e", ""]);
+    const record = join(stateDir, "voice-speaker.pid");
+    writeFileSync(record, `${dead.pid}\nrecorded-identity\n${text}\n`);
+
+    vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce(null);
+    const groupProbes: number[] = [];
+    const kill = vi.spyOn(process, "kill").mockImplementation((target) => {
+      if (target === dead.pid) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      if (target === -(dead.pid as number)) {
+        groupProbes.push(target);
+        throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      }
+      return true;
+    });
+    try {
+      expect(stopSpeaking()).toBe(false);
+    } finally {
+      kill.mockRestore();
+    }
+    expect(groupProbes).toContain(-(dead.pid as number));
+    expect(existsSync(record)).toBe(false);
+    expect(existsSync(text)).toBe(false);
   });
 
   it("removes the spoken text and speaker record when the engine cannot start", async () => {
@@ -319,7 +407,18 @@ describe("speak", () => {
     expect(existsSync(text)).toBe(true);
 
     // A later stop with a verified identity still ends the speaker that the first attempt could not verify.
-    const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+    let signalled = false;
+    const kill = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+      if (target < 0) {
+        if (signal === 0) {
+          if (signalled) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+          return true;
+        }
+        signalled = true;
+        return true;
+      }
+      return true;
+    });
     try {
       vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce("recorded-identity");
       expect(stopSpeaking()).toBe(true);
