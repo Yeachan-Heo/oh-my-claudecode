@@ -16,6 +16,12 @@ function printJsonString(chars: number): string {
   return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
 }
 
+/** A shell command that writes a first chunk (JSON padded to `firstLength`) and a delayed second chunk. */
+function writeChunks(payload: string, firstLength: number, secondCode: string): string {
+  const code = `const p = ${JSON.stringify(payload)}; process.stdout.write(p + ' '.repeat(${firstLength} - p.length), () => setTimeout(() => process.stdout.write(${secondCode}), 50))`;
+  return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
+}
+
 describe('callProvider', () => {
   it('returns the parsed answer of a provider that exits 0 with JSON', async () => {
     await expect(callProvider(`printf '%s' '{"ok":true}'`, { op: 'describe' }, 5_000)).resolves.toEqual({
@@ -58,6 +64,22 @@ describe('callProvider', () => {
   it('accepts an answer just under the output cap and refuses one over it as invalid_output', async () => {
     await expect(callProvider(printJsonString(1_000), { op: 'accept' }, 10_000)).resolves.toMatchObject({ ok: true });
     await expect(callProvider(printJsonString(70_000), { op: 'accept' }, 10_000)).resolves.toEqual({
+      ok: false,
+      failure: 'invalid_output',
+    });
+  });
+
+  it('refuses a later chunk after a complete answer at the output cap instead of parsing the prefix', async () => {
+    const command = writeChunks('{"ok":true}', 64 * 1024, JSON.stringify('NOT JSON'));
+    await expect(callProvider(command, { op: 'accept' }, 10_000)).resolves.toEqual({
+      ok: false,
+      failure: 'invalid_output',
+    });
+  });
+
+  it('refuses a chunk that crosses the output cap instead of keeping it whole', async () => {
+    const command = writeChunks('{"ok":true}', 50_000, `' '.repeat(20_000)`);
+    await expect(callProvider(command, { op: 'accept' }, 10_000)).resolves.toEqual({
       ok: false,
       failure: 'invalid_output',
     });
