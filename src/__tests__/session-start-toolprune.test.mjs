@@ -3,7 +3,7 @@
  * .claude/settings.local.json and the session start names them in one line; in any other mode the hook writes nothing.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
@@ -80,7 +80,10 @@ function runSessionStart(fixture, env) {
   });
   expect(result.status, `stderr: ${result.stderr}`).toBe(0);
   const settingsPath = join(projectDir, '.claude', 'settings.local.json');
+  // The record path follows OMC_STATE_DIR, so it is resolved with the value the hook ran with.
+  vi.stubEnv('OMC_STATE_DIR', childEnv.OMC_STATE_DIR);
   const statePath = toolPruneRecordPath(projectDir);
+  vi.unstubAllEnvs();
   return {
     context: String(JSON.parse(result.stdout.trim()).hookSpecificOutput?.additionalContext ?? ''),
     settings: existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null,

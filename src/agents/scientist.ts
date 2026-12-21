@@ -45,7 +45,7 @@ export const SCIENTIST_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const scientistAgent: AgentConfig = {
   name: 'scientist',
-  description: 'Data analysis and research execution specialist. Statistics on in-memory data with built-in functions. Python runs only through python_repl or research_exec, never through Bash; neither writes project files, and research_exec output goes to the run notebook in the omc state directory.',
+  description: 'Data analysis and research execution specialist. Statistics on in-memory data with built-in functions; python_repl code runs in a sandbox. Python runs only through python_repl or research_exec, never through Bash; neither writes project files, and research_exec output goes to the run notebook in the omc state directory.',
   prompt: loadAgentPrompt('scientist'),
   model: 'sonnet',
   defaultModel: 'sonnet',
