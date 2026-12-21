@@ -527,9 +527,11 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
   it('keeps a directory-qualified relative staging bind within the pathname limit', async () => {
     const paths = pathsIn('relative-limit');
     const previousCwd = process.cwd();
-    const relativeDirectory = [ 'd'.repeat(50), 'd'.repeat(50), 'dd' ].join(path.sep);
+    // Darwin reserves one more byte for the terminating NUL than Linux does for a Unix socket pathname.
+    const socketPathBudget = process.platform === 'darwin' ? 103 : 107;
+    const relativeDirectory = 'd'.repeat(socketPathBudget - 3);
     const relativeSocketPath = path.join(relativeDirectory, 'ss');
-    expect(relativeSocketPath).toHaveLength(107);
+    expect(relativeSocketPath).toHaveLength(socketPathBudget);
     cryptoControl.bytes = [0];
     process.chdir(paths.dir);
     try {
