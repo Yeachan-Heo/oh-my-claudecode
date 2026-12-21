@@ -303,6 +303,18 @@ describe('DAP client over tcp', () => {
 
     await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
   });
+
+  it('drains adapter output before waiting for the adapter to listen', async () => {
+    const client = await start(
+      spec(
+        'fake-tcp-logging',
+        [fakePath, '--port', PORT_PLACEHOLDER, '--pre-connect-log-bytes', String(1024 * 1024)],
+        'tcp',
+      ),
+    );
+
+    await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
+  });
 });
 
 describe('DAP client over a socket', () => {

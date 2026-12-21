@@ -138,6 +138,32 @@ describe('dap.json of the project and of the user', () => {
       'js-debug-adapter',
     );
   });
+
+  it('does not advertise rdbg until a standalone DAP launch is supported', () => {
+    expect(loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file')).adapters).not.toHaveProperty('rdbg');
+  });
+});
+
+describe('built-in attach arguments', () => {
+  it('translates a pid and a host/port target for every built-in adapter', () => {
+    const { adapters } = loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file'));
+    const cases: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+      ['debugpy', { pid: 42 }, { processId: 42 }],
+      ['debugpy', { port: 5678, host: '127.0.0.1' }, { connect: { host: '127.0.0.1', port: 5678 } }],
+      ['dlv', { pid: 42 }, { processId: 42 }],
+      ['dlv', { port: 5678, host: '127.0.0.1' }, { host: '127.0.0.1', port: 5678 }],
+      ['gdb', { pid: 42 }, { pid: 42 }],
+      ['gdb', { port: 5678, host: '127.0.0.1' }, { host: '127.0.0.1', port: 5678 }],
+      ['lldb-dap', { pid: 42 }, { pid: 42 }],
+      ['lldb-dap', { port: 5678, host: '127.0.0.1' }, { host: '127.0.0.1', port: 5678 }],
+      ['codelldb', { pid: 42 }, { pid: 42 }],
+      ['codelldb', { port: 5678, host: '127.0.0.1' }, { host: '127.0.0.1', port: 5678 }],
+    ];
+
+    for (const [name, target, expected] of cases) {
+      expect(adapters[name].attachArguments(target), `${name} ${JSON.stringify(target)}`).toEqual(expected);
+    }
+  });
 });
 
 describe('adapter selection by file type', () => {
@@ -309,6 +335,27 @@ describe('finding an adapter command', () => {
     try {
       expect(asPlatform('win32', () => findExecutable('fakegdb', work))).toBe(exe);
       expect(asPlatform('win32', () => findExecutable(join(dir, 'fakegdb'), work))).toBe(exe);
+    } finally {
+      setEnv('PATH', savedPath);
+      setEnv('PATHEXT', savedExt);
+    }
+  });
+
+  it('prefers a Windows PATHEXT launcher over an extensionless POSIX shim beside it', () => {
+    const dir = join(work, 'win-shim');
+    mkdirSync(dir, { recursive: true });
+    const shim = join(dir, 'fakegdb');
+    const launcher = join(dir, 'fakegdb.cmd');
+    writeFileSync(shim, '');
+    writeFileSync(launcher, '');
+    chmodSync(shim, 0o755);
+    chmodSync(launcher, 0o755);
+    const savedPath = process.env.PATH;
+    const savedExt = process.env.PATHEXT;
+    setEnv('PATH', dir);
+    setEnv('PATHEXT', '.EXE;.cmd');
+    try {
+      expect(asPlatform('win32', () => findExecutable('fakegdb', work))).toBe(launcher);
     } finally {
       setEnv('PATH', savedPath);
       setEnv('PATHEXT', savedExt);

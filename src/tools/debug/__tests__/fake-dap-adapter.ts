@@ -1,6 +1,7 @@
 // The fake DAP adapter that the DAP client tests run against: a Node script that speaks DAP over stdio. With
 // `--port <n>` or `--socket <path>` it speaks the same protocol over a loopback port or a unix socket it listens on, after
-// `--listen-after-ms <n>`. Tests write it to a file and start it with node.
+// `--listen-after-ms <n>`; `--pre-connect-log-bytes <n>` writes that many bytes to stderr before it listens. Tests write
+// it to a file and start it with node.
 //
 // Requests it handles: initialize (answers, then emits initialized), disconnect (answers, then exits), x-exit (answers,
 // then exits at once), x-invalid-frame (writes a framed JSON null, then answers), x-reverse (answers, sends a reverse
@@ -80,11 +81,16 @@ function serve(input, output) {
 const listenPort = option('--port');
 const listenSocket = option('--socket');
 if (listenPort !== undefined || listenSocket !== undefined) {
-  setTimeout(() => {
-    const server = createServer((socket) => serve(socket, socket));
-    if (listenPort !== undefined) server.listen(Number(listenPort), '127.0.0.1');
-    else server.listen(listenSocket);
-  }, Number(option('--listen-after-ms') ?? 0));
+  const listen = () => {
+    setTimeout(() => {
+      const server = createServer((socket) => serve(socket, socket));
+      if (listenPort !== undefined) server.listen(Number(listenPort), '127.0.0.1');
+      else server.listen(listenSocket);
+    }, Number(option('--listen-after-ms') ?? 0));
+  };
+  const preConnectLogBytes = Number(option('--pre-connect-log-bytes') ?? 0);
+  if (preConnectLogBytes > 0) process.stderr.write('x'.repeat(preConnectLogBytes), listen);
+  else listen();
 } else {
   serve(process.stdin, process.stdout);
 }

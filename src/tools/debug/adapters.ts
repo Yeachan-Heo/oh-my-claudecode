@@ -146,19 +146,6 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     attachArguments: dlvAttachArguments,
     installHint: 'Install Delve: go install github.com/go-delve/delve/cmd/dlv@latest.',
   },
-  rdbg: {
-    command: 'rdbg',
-    args: ['--open', '--command', '--'],
-    connectMode: 'stdio',
-    fileTypes: ['.rb', '.rake', '.gemspec'],
-    rootMarkers: ['Gemfile', 'Rakefile', '.ruby-version'],
-    launchDefaults: { type: 'rdbg' },
-    attachDefaults: { type: 'rdbg' },
-    acceptsDirectoryProgram: false,
-    skipAttachRequest: false,
-    attachArguments: genericAttachArguments,
-    installHint: 'Install the debug gem: gem install debug.',
-  },
 };
 
 function readAdaptersFile(path: string): Record<string, unknown> | null {
@@ -232,11 +219,13 @@ export function findExecutable(command: string, cwd: string): string | null {
   return null;
 }
 
-/** On Windows a command is a file with one of the PATHEXT extensions (gdb is gdb.exe), so each is tried after the name. */
+/** On Windows a command is a file with one of the PATHEXT extensions (gdb is gdb.exe). The PATHEXT launchers come
+ * before the extensionless name: npm installs a POSIX shim beside the .cmd launcher, and the shim cannot start on Windows. */
 function executableNames(path: string): string[] {
   if (process.platform !== 'win32') return [path];
   const extensions = (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
-  return [path, ...extensions.map((extension) => path + extension)];
+  if (extensions.includes(extname(path).toLowerCase())) return [path];
+  return [...extensions.map((extension) => path + extension), path];
 }
 
 function firstExecutable(candidates: string[]): string | null {

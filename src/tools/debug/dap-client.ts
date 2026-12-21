@@ -385,10 +385,20 @@ function startChild(command: string, args: string[], cwd: string): ChildProcess 
   return child;
 }
 
+/**
+ * tcp and socket adapters can write startup logs before they listen. Drain both pipes until the connection exists, or a
+ * full pipe blocks the adapter before it accepts a connection; the DAP channel of those modes is the socket, not stdio.
+ */
+function drainBeforeConnect(child: ChildProcess): void {
+  child.stdout?.resume();
+  child.stderr?.resume();
+}
+
 async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<DapClient> {
   const port = await reservePort();
   const args = spec.args.map((arg) => arg.split(PORT_PLACEHOLDER).join(String(port)));
   const child = startChild(spec.command, args, spec.cwd);
+  drainBeforeConnect(child);
   try {
     const socket = await connectWithRetry(() => connect({ host: '127.0.0.1', port }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, null, options);
@@ -403,6 +413,7 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
   const socketPath = join(dir, 'dap.sock');
   const args = spec.args.map((arg) => arg.split(SOCKET_PLACEHOLDER).join(socketPath));
   const child = startChild(spec.command, args, spec.cwd);
+  drainBeforeConnect(child);
   try {
     const socket = await connectWithRetry(() => connect({ path: socketPath }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, dir, options);
