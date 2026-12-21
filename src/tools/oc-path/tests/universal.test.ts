@@ -84,6 +84,7 @@ describe("resolveOcPath", () => {
   it.each([
     { ast: parseJsonc('{"id":9007199254740993}'), uri: "oc://ids.json/id" },
     { ast: parseJsonl('{"id":9007199254740993}\n'), uri: "oc://ids.jsonl/L1/id" },
+    { ast: parseYaml("id: 9007199254740993\n"), uri: "oc://ids.yaml/id" },
   ])("preserves the stored numeric token at $uri", ({ ast, uri }) => {
     expect(resolve(ast, uri)).toMatchObject({
       kind: "leaf",

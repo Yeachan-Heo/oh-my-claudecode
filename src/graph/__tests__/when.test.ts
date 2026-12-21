@@ -306,6 +306,22 @@ describe("when conditions in sealed descriptors", () => {
     ).not.toThrow();
   });
 
+  it("rejects a reference that a concurrent entry can bypass", () => {
+    setSwitch("1");
+    const input = chainWith({ when: "products.a.hasEvidence == 1" });
+    expect(() =>
+      sealGraphDescriptor({
+        ...input,
+        nodes: [...input.nodes, executableNode("c", "command")],
+        edges: [...input.edges, { id: "e-c-b", kind: "fixed", from: "c", to: "b" }],
+        entry_node_ids: ["a", "c"],
+        concurrency_limit: 2,
+      }),
+    ).toThrow(
+      /node b when references node a, which is not settled before every activation of b/,
+    );
+  });
+
   it("rejects an expression that does not parse, naming the node", () => {
     setSwitch("1");
     expect(() =>

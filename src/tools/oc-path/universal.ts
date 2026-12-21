@@ -3,7 +3,7 @@
  * (MIT License): the JSON, JSONC, JSONL, YAML and Markdown branches.
  */
 
-import { isMap, isSeq, type Node } from "yaml";
+import { isMap, isScalar, isSeq, type Node } from "yaml";
 import type { MdAst } from "./ast.js";
 import { setMdOcPath } from "./edit.js";
 import { OcPathEditError } from "./edit-error.js";
@@ -164,7 +164,11 @@ export function resolveOcPath(ast: OcAst, path: OcPath): OcMatch | null {
     return resolveUniversalRoot(ast, m);
   }
   if (m.kind === "scalar" || m.kind === "pair") {
-    return yamlScalarToMatch(m.value, yamlLine(ast, m.node));
+    return yamlScalarToMatch(
+      m.value,
+      yamlLine(ast, m.node),
+      isScalar(m.node) ? m.node.source : undefined,
+    );
   }
   return { kind: "node", descriptor: `yaml-${m.kind}`, line: yamlLine(ast, m.node) };
 }
@@ -190,9 +194,20 @@ function jsoncValueToMatch(value: JsoncValue, line: number): OcMatch {
   };
 }
 
-function yamlScalarToMatch(value: unknown, line: number): OcMatch {
+function yamlScalarToMatch(value: unknown, line: number, source?: string): OcMatch {
   const leafType = typeof value;
-  if (leafType === "number" || leafType === "boolean") {
+  if (leafType === "number") {
+    const unsafe =
+      typeof value === "number" &&
+      (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)));
+    return {
+      kind: "leaf",
+      valueText: unsafe && source !== undefined ? source : String(value),
+      leafType,
+      line,
+    };
+  }
+  if (leafType === "boolean") {
     return { kind: "leaf", valueText: String(value), leafType, line };
   }
   if (value === null) {

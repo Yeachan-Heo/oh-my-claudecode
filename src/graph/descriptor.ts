@@ -198,6 +198,27 @@ function isReachable(
   return false;
 }
 
+/** Reachability that cannot pass through `blocked`, so a path without a referenced product is detectable. */
+function isReachableWithout(
+  starts: readonly string[],
+  target: string,
+  adjacency: ReadonlyMap<string, readonly string[]>,
+  blocked: string,
+): boolean {
+  const pending = starts.filter((start) => start !== blocked);
+  const visited = new Set<string>();
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (current === target) return true;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    for (const next of adjacency.get(current) ?? []) {
+      if (next !== blocked) pending.push(next);
+    }
+  }
+  return false;
+}
+
 function reachableSet(
   starts: readonly string[],
   adjacency: ReadonlyMap<string, readonly string[]>,
@@ -423,10 +444,12 @@ function assertWhenSwitchForNewInput(descriptor: GraphDescriptor): void {
 
 /**
  * Structural checks of `when` fields: the expression parses and names known
- * strict ancestors (reached by forward edges, never the node itself, and never
- * a join node, which has no product), the terminal node has none, and a node with conditional edges names a declared
- * route as its skip_route. A referenced ancestor always settles before the node
- * is activated; a sibling or downstream node may not have a product yet.
+ * strict ancestors that are settled on every activation path of the node
+ * (reached by forward edges, never the node itself, and never a join node,
+ * which has no product), the terminal node has none, and a node with conditional
+ * edges names a declared route as its skip_route. A referenced ancestor that a
+ * concurrent entry can bypass does not settle before every activation of the
+ * node, so it is rejected.
  */
 function validateWhenConditions(
   descriptor: GraphDescriptor,
@@ -471,6 +494,17 @@ function validateWhenConditions(
       ) {
         issues.push(
           `node ${node.id} when references node ${referenced}, which is not a strict ancestor of ${node.id}`,
+        );
+      } else if (
+        isReachableWithout(
+          descriptor.entry_node_ids,
+          node.id,
+          forwardAdjacency,
+          referenced,
+        )
+      ) {
+        issues.push(
+          `node ${node.id} when references node ${referenced}, which is not settled before every activation of ${node.id}; every path to ${node.id} must pass through ${referenced}`,
         );
       }
     }
