@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureTeamPane } from '../../../team/tmux-session.js';
@@ -170,6 +170,26 @@ describe('captureTerminalCommand --from-file', () => {
     expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain(word);
   });
 
+  it.skipIf(process.platform === 'win32')('replaces evidence symlinks instead of writing through them', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'captured text\n');
+    const out = join(dir, 'out');
+    mkdirSync(out);
+    const victim = join(dir, 'victim.txt');
+    writeFileSync(victim, 'keep me');
+    symlinkSync(victim, join(out, 'terminal.txt'));
+    symlinkSync(victim, join(out, 'metadata.json'));
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    expect(readFileSync(victim, 'utf8')).toBe('keep me');
+    for (const file of EVIDENCE_FILES) {
+      expect(lstatSync(join(out, file)).isSymbolicLink(), file).toBe(false);
+    }
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toBe('captured text\n');
+  });
+
   it('writes the captured text unmasked with mask: false', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');
@@ -237,6 +257,33 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --pane for
       const text = readFileSync(join(out, file), 'utf8');
       expect(text, file).not.toContain(secret.slice(80));
       expect(text, file).not.toContain(secret.slice(40, 90));
+    }
+  });
+
+  it('masks a secret that appears only in the later ANSI snapshot', async () => {
+    const dir = tempDir();
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'tmux'),
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *display-message*) echo "80 24" ;;',
+        '  *"-e -p -J"*) printf "api_key=\\033[31mcanary-value\\033[0m\\n" ;;',
+        '  *"-p -J -t"*) echo "nothing here" ;;',
+        'esac',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(join(bin, 'tmux'), 0o755);
+    process.env.PATH = `${bin}${process.platform === 'win32' ? ';' : ':'}${savedPath ?? ''}`;
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ pane: '%1', out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('canary-value');
     }
   });
 

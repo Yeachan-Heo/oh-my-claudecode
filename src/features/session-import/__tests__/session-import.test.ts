@@ -183,6 +183,54 @@ describe('session import: Codex rollout', () => {
     }
   });
 
+  it('keeps repeated mirrored turns in their original order', () => {
+    const source = join(root, 'repeated-turns.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', 'continue'),
+        mirror('user_message', 'continue'),
+        responseMessage('assistant', 'answer 1'),
+        mirror('agent_message', 'answer 1'),
+        responseMessage('user', 'continue'),
+        mirror('user_message', 'continue'),
+        responseMessage('assistant', 'answer 2'),
+        mirror('agent_message', 'answer 2'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    const turns = [...document.matchAll(/^### (User|Assistant)\n\n(.+)$/gm)].map((match) => `${match[1]}:${match[2]}`);
+    expect(turns).toEqual(['User:continue', 'Assistant:answer 1', 'User:continue', 'Assistant:answer 2']);
+  });
+
+  it('strips ANSI escapes before masking a coloured Authorization credential', () => {
+    const source = join(root, 'coloured-auth.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'show the header'),
+        {
+          type: 'response_item',
+          payload: { type: 'function_call_output', output: 'Authorization: \x1b[31mBasic dXNlcjpwYXNz\x1b[0m' },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('dXNlcjpwYXNz');
+    expect(document).not.toContain('\x1b');
+    expect(result.redactions).toBeGreaterThanOrEqual(1);
+  });
+
   it('matches response items to event mirrors per message within the same role', () => {
     const source = join(root, 'mixed-mirror.jsonl');
     writeFileSync(

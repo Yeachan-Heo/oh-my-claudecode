@@ -12,6 +12,7 @@
  */
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { redactTokens } from '../../notifications/redact.js';
+import { stripAnsi } from '../../utils/string-width.js';
 
 const MARKER = /\*\*\*/g;
 
@@ -24,6 +25,7 @@ function markerCount(text: string): number {
  * already held is not counted.
  */
 export function redactImportedText(text: string): { value: string; redactions: number } {
-  const masked = maskSecrets(redactTokens(text, { prose: true }), { keepGitHashes: true });
-  return { value: masked, redactions: Math.max(0, markerCount(masked) - markerCount(text)) };
+  const visible = stripAnsi(text);
+  const masked = maskSecrets(redactTokens(visible, { prose: true }), { keepGitHashes: true });
+  return { value: masked, redactions: Math.max(0, markerCount(masked) - markerCount(visible)) };
 }

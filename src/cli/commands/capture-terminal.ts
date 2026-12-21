@@ -16,9 +16,10 @@
  *   a 32-character hash, a long mixed identifier) as `***`. Such an id is gone from the evidence unless `--no-mask` is given.
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { captureTeamPane, isCmuxSurfaceTarget, isHerdrPaneId } from '../../team/tmux-session.js';
 import { stripAnsi } from '../../utils/string-width.js';
 import { tmuxExec } from '../tmux-utils.js';
@@ -235,9 +236,9 @@ function readFixture(file: string, cols: number, rows: number): TerminalCapture 
 
 function writeEvidence(out: string, capture: TerminalCapture): void {
   mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, 'terminal.txt'), capture.plain);
-  writeFileSync(join(out, 'terminal-ansi.txt'), capture.ansi);
-  writeFileSync(join(out, 'terminal.html'), htmlDocument(sgrToHtml(capture.ansi)));
+  atomicWriteFileSync(join(out, 'terminal.txt'), capture.plain);
+  atomicWriteFileSync(join(out, 'terminal-ansi.txt'), capture.ansi);
+  atomicWriteFileSync(join(out, 'terminal.html'), htmlDocument(sgrToHtml(capture.ansi)));
   const metadata = {
     cols: capture.cols,
     rows: capture.rows,
@@ -246,7 +247,7 @@ function writeEvidence(out: string, capture: TerminalCapture): void {
     source: capture.source,
     ansi: capture.ansiPreserved,
   };
-  writeFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
+  atomicWriteFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
 }
 
 /** The escape sequences stripAnsi removes: they are not text for the masking. */
@@ -298,10 +299,13 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
     if (options.mask === false) {
       writeEvidence(out, capture);
     } else {
-      // An escape sequence inside a secret splits it for the masking patterns, so colour is kept only when masking leaves the
-      // plain text as it was. Otherwise the ANSI file and the HTML carry the masked plain text, with no colour.
-      const plain = maskSecrets(capture.plain);
-      const colourSafe = plain === capture.plain;
+      // A live pane can change between the plain and ANSI reads, so derive the plain text from the ANSI snapshot that
+      // will be written. An escape sequence inside a secret also splits it for the masking patterns, so colour is kept
+      // only when masking leaves that plain text as it was. Otherwise the ANSI file and the HTML carry the masked plain
+      // text, with no colour.
+      const sourcePlain = stripAnsi(capture.ansi);
+      const plain = maskSecrets(sourcePlain);
+      const colourSafe = plain === sourcePlain;
       writeEvidence(out, {
         ...capture,
         plain,

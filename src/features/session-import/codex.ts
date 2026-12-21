@@ -95,37 +95,48 @@ function eventMessage(payload: Record<string, unknown>): RolloutMessage | undefi
   };
 }
 
+function messageKey(message: RolloutMessage): string {
+  return `${message.role}\u0000${message.text.trim()}`;
+}
+
 /**
  * Some Codex versions write each message twice, as a response item and as an event_msg mirror; a file can also mix
- * mirrored turns with turns recorded in only one family. The two copies of a message carry the same role and text, so
- * count each family per role and trimmed text and keep as many occurrences as the larger count. Reading the first
- * occurrence keeps unmirrored turns from either family while importing each mirrored message once.
+ * mirrored turns with turns recorded in only one family. Pair the i-th response item and the i-th event message that
+ * share a role and trimmed text, and mark the later line of each pair as a duplicate. Keeping the earlier copy leaves
+ * unmirrored turns from either family in place and keeps repeated identical turns in their original order.
  */
-function messageQuotas(rows: RolloutLine[]): Map<string, number> {
-  const responseCounts = new Map<string, number>();
-  const eventCounts = new Map<string, number>();
-  const add = (counts: Map<string, number>, message: RolloutMessage): void => {
-    const key = `${message.role}\u0000${message.text.trim()}`;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+function duplicateMessageLines(rows: RolloutLine[]): Set<number> {
+  const responseLines = new Map<string, number[]>();
+  const eventLines = new Map<string, number[]>();
+  const add = (lines: Map<string, number[]>, message: RolloutMessage, lineNumber: number): void => {
+    const key = messageKey(message);
+    const list = lines.get(key);
+    if (list) list.push(lineNumber);
+    else lines.set(key, [lineNumber]);
   };
-  for (const { record } of rows) {
+  for (const { number: lineNumber, record } of rows) {
     if (!record) continue;
     if (record.type === 'response_item') {
       const message = responseMessage(record);
-      if (message) add(responseCounts, message);
+      if (message) add(responseLines, message, lineNumber);
     } else if (record.type === 'event_msg' && isRecord(record.payload)) {
       const message = eventMessage(record.payload);
-      if (message) add(eventCounts, message);
+      if (message) add(eventLines, message, lineNumber);
     }
   }
-  const quotas = new Map<string, number>();
-  for (const key of new Set([...responseCounts.keys(), ...eventCounts.keys()])) {
-    quotas.set(key, Math.max(responseCounts.get(key) ?? 0, eventCounts.get(key) ?? 0));
+  const duplicates = new Set<number>();
+  for (const [key, responses] of responseLines) {
+    const events = eventLines.get(key);
+    if (!events) continue;
+    const paired = Math.min(responses.length, events.length);
+    for (let i = 0; i < paired; i++) {
+      duplicates.add(Math.max(responses[i]!, events[i]!));
+    }
   }
-  return quotas;
+  return duplicates;
 }
 
-/** Parse a Codex rollout JSONL transcript. See `messageQuotas` for how response items and event_msg mirrors are joined. */
+/** Parse a Codex rollout JSONL transcript. See `duplicateMessageLines` for how response items and event_msg mirrors are joined. */
 export function parseCodexRollout(text: string): ParsedImport {
   const builder = new ConversationBuilder();
   let sourceSessionId: string | undefined;
@@ -133,14 +144,7 @@ export function parseCodexRollout(text: string): ParsedImport {
   let cwd: string | undefined;
 
   const rows = readRolloutLines(text);
-  const quotas = messageQuotas(rows);
-  const claimMessage = (message: RolloutMessage): boolean => {
-    const key = `${message.role}\u0000${message.text.trim()}`;
-    const remaining = quotas.get(key) ?? 0;
-    if (remaining <= 0) return false;
-    quotas.set(key, remaining - 1);
-    return true;
-  };
+  const duplicates = duplicateMessageLines(rows);
 
   for (const { number: recordNumber, line, record } of rows) {
     if (!record) {
@@ -174,7 +178,7 @@ export function parseCodexRollout(text: string): ParsedImport {
             // Developer and system prompts are provider framing, not conversation. A mirrored message is emitted once,
             // and a response item with no event_msg counterpart still contributes its turn.
             const message = responseMessage(record);
-            if (message && claimMessage(message)) builder.pushMessage(message.role, message.text);
+            if (message && !duplicates.has(recordNumber)) builder.pushMessage(message.role, message.text);
             break;
           }
           case 'reasoning':
@@ -230,7 +234,7 @@ export function parseCodexRollout(text: string): ParsedImport {
           case 'agent_message': {
             builder.mapped++;
             const message = eventMessage(payload);
-            if (message && claimMessage(message)) builder.pushMessage(message.role, message.text);
+            if (message && !duplicates.has(recordNumber)) builder.pushMessage(message.role, message.text);
             break;
           }
           case 'agent_reasoning':
