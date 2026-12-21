@@ -17,6 +17,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
+import { escalationStartContext } from './lib/escalation-start.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -1065,6 +1066,7 @@ function buildSessionStartAdditionalContext(messages) {
     /\[PROJECT MEMORY\]/,
     /\[NOTEPAD - Priority Context\]/,
     /\[PENDING TASKS DETECTED\]/,
+    /\[ESCALATIONS\]/,
     /<handoff-context/,
     /<session-restore kind="plan"/,
     /<model-overlay/,
@@ -1698,6 +1700,8 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 // The beads hint comes last and is opt-in (OMC_BEADS_DETECT=1), so under a tight budget it is the first advisory cut.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
+  // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
+  const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
   const [wiki, summary, tree, beads] = await Promise.all([
@@ -1706,7 +1710,16 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
-  return { advisories: [wiki, summary, ...(await runs), beads].filter(Boolean), tree };
+  return { advisories: [wiki, summary, escalation, ...(await runs), beads].filter(Boolean), tree };
+}
+
+// The [ESCALATIONS] block, or null. A failure of the escalation store never breaks session start.
+function openEscalationsMessage(omcRoot) {
+  try {
+    return escalationStartContext({ stateRoot: omcRoot });
+  } catch {
+    return null;
+  }
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.

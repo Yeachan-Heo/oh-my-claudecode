@@ -498,6 +498,71 @@ describe('install() standalone hook reconciliation', () => {
       rmSync(packageDir, { recursive: true, force: true });
     }
   });
+
+  it('installs the standalone escalation bridge and template delivers open escalations plus stale re-escalation', async () => {
+    const { install, provisionStandaloneEscalationStartBridge } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    expect(result.success).toBe(true);
+    expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'escalation-start.mjs'))).toBe(true);
+
+    const packageRoot = mkdtempSync(join(tmpdir(), 'omc-escalation-package-'));
+    try {
+      mkdirSync(join(packageRoot, 'scripts', 'lib'), { recursive: true });
+      const repoManifest = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf-8')) as { name: string; version: string };
+      writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: repoManifest.name, version: repoManifest.version, type: 'module' }));
+      for (const filename of ['state-lock.mjs', 'escalation-start.mjs', 'config-dir.mjs']) {
+        writeFileSync(
+          join(packageRoot, 'scripts', 'lib', filename),
+          readFileSync(join(process.cwd(), 'scripts', 'lib', filename), 'utf-8'),
+        );
+      }
+      const marker = join(packageRoot, 'reescalated.txt');
+      mkdirSync(join(packageRoot, 'dist', 'notifications'), { recursive: true });
+      writeFileSync(
+        join(packageRoot, 'dist', 'notifications', 'index.js'),
+        'import { writeFileSync } from "node:fs";\nexport async function reescalateStale(file) { writeFileSync(process.env.OMC_TEST_REESCALATE_MARKER, file); return []; }\n',
+      );
+      provisionStandaloneEscalationStartBridge(packageRoot, join(testClaudeDir, 'hooks', 'lib', 'escalation-start.mjs'));
+
+      const projectDir = join(packageRoot, 'project');
+      mkdirSync(join(projectDir, '.git'), { recursive: true });
+      const stateDir = join(projectDir, '.omc', 'state');
+      mkdirSync(stateDir, { recursive: true });
+      const raisedAt = new Date(Date.now() - 300 * 60_000).toISOString();
+      writeFileSync(join(stateDir, 'escalations.json'), JSON.stringify({
+        escalations: [{
+          id: 'esc-standalone', severity: 'HIGH', original_severity: 'HIGH', source: 'test', message: 'standalone escalation',
+          created_at: raisedAt, last_escalated_at: raisedAt, acked_at: null, reescalation_count: 0, closed_at: null,
+        }],
+      }));
+
+      const output = spawnSync(process.execPath, [join(testClaudeDir, 'hooks', 'session-start.mjs')], {
+        cwd: projectDir,
+        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'esc-standalone', cwd: projectDir, source: 'startup' }),
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CLAUDE_CONFIG_DIR: testClaudeDir,
+          OMC_ESCALATION: '1',
+          OMC_TEST_REESCALATE_MARKER: marker,
+        },
+        timeout: 30_000,
+      });
+      const parsed = JSON.parse(output.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
+      const context = parsed.hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('[ESCALATIONS]');
+      expect(context).toContain('esc-standalone');
+
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(marker) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(existsSync(marker)).toBe(true);
+      expect(readFileSync(marker, 'utf8')).toMatch(/[\\/]\.omc[\\/]state[\\/]escalations\.json$/);
+    } finally {
+      rmSync(packageRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 // ── Plugin-provided hooks: duplicate prevention (#2252) ─────────────────────

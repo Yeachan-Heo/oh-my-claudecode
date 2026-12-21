@@ -1231,6 +1231,17 @@ ${notepadContext}
 `);
     }
 
+    // Opt-in (OMC_ESCALATION=1): open escalations on the inbox route, plus stale re-escalation in the background.
+    if (process.env.OMC_ESCALATION === '1') {
+      try {
+        const { escalationStartContext } = await import(pathToFileURL(join(__dirname, 'lib', 'escalation-start.mjs')).href);
+        const escalation = escalationStartContext({ stateRoot: omcRoot });
+        if (escalation) messages.push(escalation);
+      } catch {
+        // A failure of the escalation store never breaks session start.
+      }
+    }
+
     // Load root AGENTS.md if it exists (deepinit output - issue #613)
     // This ensures AI-readable directory documentation is available from session start
     const agentsMdPath = join(directory, 'AGENTS.md');
