@@ -21,7 +21,7 @@ import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { admitRequest } from '../../scripts/lib/jev-breaker.mjs';
 import { parseJevEnv, resolveExcerptChars, serializeQuestions } from '../../scripts/jev-resolve.mjs';
-import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig } from '../hooks/jev/config.ts';
+import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig, parseJevCore, pointState } from '../hooks/jev/config.ts';
 import { JUDGMENT_POINTS } from '../hooks/jev/points.ts';
 import { apiOf, assistantRow, frozen, hostUsage, jevAnswers, ownerRow, para, pastedTag, until, withRows, conversation as tailConversation } from './jev-compaction-tail-harness.mjs';
 import { JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS } from '../../scripts/lib/jev-points.mjs';
@@ -2979,15 +2979,34 @@ describe('jev-compaction module: shared breaker and request limit (OMC_JEV_BREAK
 });
 
 describe('jev-compaction module: mirrors and mods API', () => {
-  it('pointMode matches parseJevEnv for the named-only point', () => {
-    for (const value of [undefined, '', 'off', 'all', 'all:active', 'compaction', 'compaction:active', 'all:active,compaction', 'compaction:active,all', 'compaction:off', 'compaction: OFF', 'compaction:active,compaction:off', 'compaction:off,compaction', 'model-routing,compaction:shadow', ' compaction:active ', 'compaction:active,compaction:shadow', 'compaction:shadow,compaction:active', 'all:active,compaction:shadow', 'compaction:shadow,compaction:off,compaction']) {
-      for (const key of [undefined, 'k']) {
-        expect(pointMode(value, key), `${value} / ${key}`).toBe(parseJevEnv('compaction', { OMC_JEV: value, TYPESAFE_API_KEY: key }));
+  it('pointMode matches parseJevEnv and the TS config for the named-only point, in both readings of OMC_JEV_SESSION_STRICT', () => {
+    const values = [undefined, '', 'off', 'OFF', 'Off', ' off ', 'all', 'all:active', 'compaction', 'compaction:active', 'compaction:ACTIVE', 'compaction:Shadow', 'compaction:SHADOW', 'compaction:Off', 'compaction:disabled', 'compaction:abc', 'compaction: OFF', 'compaction:active,compaction', 'compaction:active,compaction:abc', 'all:active,compaction', 'compaction:active,all', 'compaction:off', 'compaction:active,compaction:off', 'compaction:off,compaction', 'model-routing,compaction:shadow', ' compaction:active ', 'compaction:active,compaction:shadow', 'compaction:shadow,compaction:active', 'all:active,compaction:shadow', 'compaction:shadow,compaction:off,compaction', 'OFF,compaction:active'];
+    // The hook copy, parseJevEnv and the TS config (parseJevCore through pointState) agree for every value, in the released reading and with OMC_JEV_SESSION_STRICT=1.
+    for (const strict of [false, true]) {
+      const reading = strict ? { OMC_JEV_SESSION_STRICT: '1' } : {};
+      for (const value of values) {
+        for (const key of [undefined, 'k']) {
+          const env = { OMC_JEV: value, TYPESAFE_API_KEY: key, ...reading };
+          const want = parseJevEnv('compaction', env);
+          expect(pointMode(value, key, undefined, strict), `${value} / ${key} / strict ${strict}`).toBe(want);
+          expect(pointState('compaction', parseJevCore(env)), `${value} / ${key} / strict ${strict}`).toBe(want);
+        }
       }
     }
     expect(pointMode('compaction:off', 'k')).toBe('off');
     expect(pointMode('compaction:active,compaction:off', 'k')).toBe('off');
     expect(pointMode('compaction:off,compaction:active', 'k')).toBe('active');
+    expect(pointMode('compaction:ACTIVE', 'k')).toBe('active');
+    expect(pointMode('compaction:abc', 'k')).toBe('shadow');
+    expect(pointMode('compaction:abc', 'k', undefined, true)).toBe('off');
+    expect(pointMode('compaction:active,compaction:abc', 'k')).toBe('active');
+    expect(pointMode('compaction:active,compaction:abc', 'k', undefined, true)).toBe('active');
+    expect(pointMode('compaction:active,compaction', 'k')).toBe('active');
+    expect(pointMode('compaction:active,compaction', 'k', undefined, true)).toBe('shadow');
+    expect(pointMode('compaction:Shadow', 'k', undefined, true)).toBe('shadow');
+    expect(pointMode('OFF', 'k', undefined, true)).toBe('off');
+    expect(pointMode('OFF,compaction:active', 'k')).toBe('active');
+    expect(pointMode('OFF,compaction:active', 'k', undefined, true)).toBe('active');
   });
 
   it('pointMode with an endpoint matches parseJevEnv: a literal loopback endpoint enables the point without a key', () => {

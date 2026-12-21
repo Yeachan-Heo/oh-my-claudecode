@@ -244,6 +244,10 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     for (const [input, expected] of cases) {
       expect(settings.jevWithoutCompaction(input), input).toBe(expected);
     }
+    // OFF in any case is the master switch only with OMC_JEV_SESSION_STRICT=1: then it stays as it is; released it is a named entry.
+    expect(settings.jevWithoutCompaction('OFF', true), 'OFF strict').toBe('OFF');
+    expect(settings.jevWithoutCompaction('Off', true), 'Off strict').toBe('Off');
+    expect(settings.jevWithoutCompaction('OFF'), 'OFF released').toBe('OFF,compaction:off');
   });
 
   it('(22b) workerArgs: appends the git rule to an existing --append-system-prompt (both forms), adds its own when absent, drops --dangerously-skip-permissions, leaves arguments after -- untouched', () => {

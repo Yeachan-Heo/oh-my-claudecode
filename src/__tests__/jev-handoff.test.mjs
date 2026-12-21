@@ -194,6 +194,8 @@ describe('handoff module', () => {
     const repeated = `jev-session --role worker --brief ${registered} --brief /etc/hostname --name "s (successor)"`;
     assert.equal(isLauncherCommand(repeated, { PATH: LAUNCHER_BIN }), true, 'the launcher check itself is the released one');
     assert.equal(handoffModeTools('Bash', { command: repeated }, context), false, 'a second --brief: the gate would read the first value, the launcher the last');
+    assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} "--brief" /etc/hostname --name "s (successor)"` }, context), false, 'a second --brief in double quotes is refused as well');
+    assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} '--brief' /etc/hostname --name "s (successor)"` }, context), false, 'a second --brief in single quotes is refused as well');
     assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --brief=/etc/hostname --name "s (successor)"` }, context), false, 'a second --brief in the = form');
     assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --name "s (successor)"` }, context), true, 'the registered call passes');
     assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --name "s (successor)"` }, { ...context, env: { PATH: `${delimiter}${LAUNCHER_BIN}` } }), true, 'an empty PATH entry in front passes as released');
