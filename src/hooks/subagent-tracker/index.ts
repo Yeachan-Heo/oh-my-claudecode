@@ -24,7 +24,7 @@ import {
   readdirSync,
 } from "fs";
 import { dirname, join } from "path";
-import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
 import { recordAgentStart, recordAgentStop, type AgentStopReplayMetadata } from './session-replay.js';
@@ -404,7 +404,7 @@ export function readDiskState(directory: string, sessionId?: string): SubagentTr
   // Legacy file absent — scan session-scoped files and merge them all.
   // This handles the backward-compat case where a hook wrote to session-scoped paths
   // but the caller reads without a session ID (e.g. after flushPendingWrites).
-  const sessionsDir = join(getOmcRoot(directory), 'state', 'sessions');
+  const sessionsDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'sessions');
   if (!existsSync(sessionsDir)) return empty();
 
   let merged = empty();
@@ -646,7 +646,7 @@ export function flushPendingWrites(): void {
  * Detect the current parent mode from state files
  */
 function detectParentMode(directory: string): string {
-  const stateDir = join(getOmcRoot(directory), "state");
+  const stateDir = join(getOmcRoot(resolveSessionStateAnchor(directory)), "state");
 
   if (!existsSync(stateDir)) {
     return "none";
@@ -711,8 +711,9 @@ export function getStaleAgents(state: SubagentTrackingState): SubagentInfo[] {
  * Process SubagentStart event
  */
 export function processSubagentStart(input: SubagentStartInput): HookOutput {
+  const stateDirectory = resolveSessionStateAnchor(input.cwd);
   const sessionId = resolveSessionId({ context: 'hook', hookPayload: input });
-  const writePath = resolveWritePath(input.cwd, sessionId);
+  const writePath = resolveWritePath(stateDirectory, sessionId);
   ensureParentDir(writePath);
   const lockPath = lockPathFor(writePath);
   // The tree a reviewer starts on: the stop compares it with the tree it ends on. Read outside the lock.
@@ -722,8 +723,8 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
 
   try {
     return withFileLockSync(lockPath, () => {
-      const state = readTrackingState(input.cwd, sessionId);
-      const parentMode = detectParentMode(input.cwd);
+      const state = readTrackingState(stateDirectory, sessionId);
+      const parentMode = detectParentMode(stateDirectory);
       const startedAt = new Date().toISOString();
       const taskDescription = input.prompt?.substring(0, 200); // Truncate for storage
       // Agent-tool name/description (may be absent for legacy hook payloads).
@@ -782,16 +783,16 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
       }
 
       // Write updated state (debounced; outside lock scope intentionally — flush is fine)
-      writeTrackingState(input.cwd, state, sessionId);
+      writeTrackingState(stateDirectory, state, sessionId);
 
       if (!isDuplicateRunningStart) {
         // Record to session replay JSONL for /trace
         try {
-          recordAgentStart(input.cwd, input.session_id, input.agent_id, input.agent_type, input.prompt, parentMode, input.model, input.description, input.name);
+          recordAgentStart(stateDirectory, input.session_id, input.agent_id, input.agent_type, input.prompt, parentMode, input.model, input.description, input.name);
         } catch { /* best-effort */ }
 
         try {
-          recordMissionAgentStart(input.cwd, {
+          recordMissionAgentStart(stateDirectory, {
             sessionId: input.session_id,
             agentId: input.agent_id,
             agentType: input.agent_type,
@@ -809,7 +810,7 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
       let overlayContext = "";
       if (isModelOverlayEnabled() && sessionId) {
         try {
-          const sessionDir = dirname(resolveSessionStatePaths(STATE_NAME, sessionId, input.cwd).sessionScoped);
+          const sessionDir = dirname(resolveSessionStatePaths(STATE_NAME, sessionId, stateDirectory).sessionScoped);
           const overlay = subagentOverlay({ sessionDir, agentType: input.agent_type, now: Date.now() });
           if (overlay) overlayContext = `\n\n${overlay.full}`;
         } catch { /* advisory: the start context stays as it is */ }
@@ -1025,8 +1026,9 @@ export function processSubagentStop(
   // Deadline of the stages before the state lock; every such stage gets the
   // smaller of its own limit and what is left of this budget.
   const preLockDeadline = now() + SUBAGENT_STOP_PRE_LOCK_BUDGET_MS;
+  const stateDirectory = resolveSessionStateAnchor(input.cwd);
   const sessionId = resolveSessionId({ context: 'hook', hookPayload: input });
-  const writePath = resolveWritePath(input.cwd, sessionId);
+  const writePath = resolveWritePath(stateDirectory, sessionId);
   ensureParentDir(writePath);
   const lockPath = lockPathFor(writePath);
 
@@ -1067,7 +1069,7 @@ export function processSubagentStop(
 
   try {
     return withFileLockSync(lockPath, () => {
-      const state = readTrackingState(input.cwd, sessionId);
+      const state = readTrackingState(stateDirectory, sessionId);
 
       // B2 (#3663): lifecycle success derives consistently from the abnormal
       // classification — never from the unreliable SDK `success` field (which
@@ -1097,7 +1099,7 @@ export function processSubagentStop(
       // stop without a tracked entry is not gated: it could never reach the reminder limit.
       if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1") {
         const gated = state.agents[agentIndex];
-        const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+        const report = resolveSubagentReport(getOmcRoot(stateDirectory), sessionId, input.agent_id, input);
         const verdict = evaluateStopGate({
           report: report.text,
           agentType: gated.agent_type || input.agent_type,
@@ -1107,7 +1109,7 @@ export function processSubagentStop(
         });
         if (verdict.decision === "remind") {
           gated.stop_gate_attempts = (gated.stop_gate_attempts ?? 0) + 1;
-          writeTrackingStateLocked(input.cwd, state, sessionId);
+          writeTrackingStateLocked(stateDirectory, state, sessionId);
           return { continue: true, decision: "block", reason: verdict.reason };
         }
       }
@@ -1143,7 +1145,7 @@ export function processSubagentStop(
           agent_id: input.agent_id,
           agent_type: input.agent_type || UNTRACKED_NATIVE_FORK_AGENT_TYPE,
           started_at: nowIso,
-          parent_mode: detectParentMode(input.cwd),
+          parent_mode: detectParentMode(stateDirectory),
           status: succeeded ? "completed" : "failed",
           completed_at: nowIso,
           output_summary: input.output ? input.output.substring(0, 500) : undefined,
@@ -1225,7 +1227,7 @@ export function processSubagentStop(
       // writeTrackingStateLocked does the identical disk re-read + merge +
       // atomic write under the lock this frame already holds, so the state is
       // durable and merged with no reacquisition and no fallback path.
-      writeTrackingStateLocked(input.cwd, state, sessionId);
+      writeTrackingStateLocked(stateDirectory, state, sessionId);
 
       // Review record for the strict final gate, written after the durable state and only for a stop that
       // was not held back. A record without a tree binding is kept and marked invalid.
@@ -1233,11 +1235,11 @@ export function processSubagentStop(
       const reviewRole = verdictRoleOf(reviewType);
       if (input.agent_id && stopBinding !== undefined && reviewType && reviewRole !== undefined) {
         try {
-          const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+          const report = resolveSubagentReport(getOmcRoot(stateDirectory), sessionId, input.agent_id, input);
           const startDirtyHash = stoppedAgent?.startBinding?.dirtyHash ?? null;
           const dirtyHash = stopBinding.dirtyHash;
           const valid = startDirtyHash !== null && dirtyHash !== null && startDirtyHash === dirtyHash;
-          appendReviewRecord(input.cwd, {
+          appendReviewRecord(stateDirectory, {
             ts: nowIso,
             session_id: input.session_id,
             agent_id: input.agent_id,
@@ -1280,11 +1282,11 @@ export function processSubagentStop(
               }
             : undefined;
           const stopMetadata = { ...(baseStopMetadata ?? {}), ...dirtyMetadata, ...tokenMetadata };
-          recordAgentStop(input.cwd, input.session_id, input.agent_id, agentType, succeeded, stoppedAgent?.duration_ms, stopMetadata);
+          recordAgentStop(stateDirectory, input.session_id, input.agent_id, agentType, succeeded, stoppedAgent?.duration_ms, stopMetadata);
         } catch { /* best-effort */ }
 
         try {
-          recordMissionAgentStop(input.cwd, {
+          recordMissionAgentStop(stateDirectory, {
             sessionId: input.session_id,
             agentId: input.agent_id,
             success: succeeded,

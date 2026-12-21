@@ -6,7 +6,7 @@
  */
 
 import { readWorkContextMode, writeWorkContextMode, type WorkContextMode } from '../../../scripts/lib/work-context.mjs';
-import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 
 export type KmAction = 'on' | 'off' | 'auto' | 'status';
 
@@ -20,15 +20,9 @@ function knowledgeSwitchOn(env: NodeJS.ProcessEnv): boolean {
   return env.OMC_KNOWLEDGE_MODE === '1';
 }
 
-/**
- * Resolve the state root the hook reads: with centralized state the literal Git toplevel supplies the project identity;
- * otherwise the state anchor is the worktree root, so running from a subdirectory shares the hook's .omc directory.
- */
+/** Resolve the state root the hook reads, normalizing a subdirectory to the shared project state anchor. */
 function knowledgeStateRoot(cwd: string, env: NodeJS.ProcessEnv): string {
-  const anchor = env.OMC_STATE_DIR
-    ? getGitTopLevel(cwd) ?? cwd
-    : getWorktreeRoot(cwd) ?? cwd;
-  return getOmcRoot(anchor, env);
+  return getOmcRoot(resolveSessionStateAnchor(cwd, env), env);
 }
 
 /** Runs one `omc km` action. Returns the exit code: 1 only when the state file cannot be written. */

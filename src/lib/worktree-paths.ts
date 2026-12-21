@@ -974,6 +974,20 @@ export function getWorktreeRoot(cwd?: string): string | null {
 }
 
 /**
+ * Resolve the directory that anchors project state for a cwd. Under centralized
+ * state the literal Git toplevel preserves submodule identity; otherwise the
+ * worktree root keeps hooks, CLI commands, and native hooks on the same .omc.
+ */
+export function resolveSessionStateAnchor(
+  directory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return env.OMC_STATE_DIR
+    ? getGitTopLevel(directory) ?? directory
+    : getWorktreeRoot(directory) ?? directory;
+}
+
+/**
  * Validate that a path is safe (no traversal attacks).
  *
  * @throws Error if path contains traversal sequences
@@ -1665,9 +1679,10 @@ export function resolveSessionStatePaths(
   ) {
     throw new Error(`Invalid session state filename: ${fileName}`);
   }
+  const anchor = worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
   const legacy = opts?.fileName
-    ? resolveOmcPath(`state/${fileName}`, worktreeRoot)
-    : resolveStatePath(stateName, worktreeRoot);
+    ? resolveOmcPath(`state/${fileName}`, anchor)
+    : resolveStatePath(stateName, anchor);
   if (!sessionId) {
     return {
       sessionScoped: '',
@@ -1677,7 +1692,7 @@ export function resolveSessionStatePaths(
     };
   }
   validateSessionId(sessionId);
-  const sessionScoped = resolveOmcPath(`state/sessions/${sessionId}/${fileName}`, worktreeRoot);
+  const sessionScoped = resolveOmcPath(`state/sessions/${sessionId}/${fileName}`, anchor);
   // effectiveRead probes session-scoped first; fall back to legacy when the
   // session-scoped file does not yet exist (first-read back-compat).
   const effectiveRead = (existsSync(sessionScoped) ? sessionScoped : legacy) as ReadPath;

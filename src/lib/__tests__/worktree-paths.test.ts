@@ -1072,6 +1072,20 @@ describe('worktree-paths', () => {
       expect(paths.sessionScoped).toBe(expectedSession);
     });
 
+    it('anchors a git subdirectory at the worktree root', () => {
+      const repo = mkdtempSync(join(homedir(), 'omc-ssp-repo-'));
+      try {
+        execSync('git init -q', { cwd: repo, stdio: 'ignore' });
+        const subdir = join(repo, 'docs');
+        mkdirSync(subdir, { recursive: true });
+        clearWorktreeCache();
+        const paths = resolveSessionStatePaths('ralph', 'sub-session', subdir);
+        expect(paths.effectiveWrite).toBe(join(repo, '.omc', 'state', 'sessions', 'sub-session', 'ralph-state.json'));
+      } finally {
+        rmSync(repo, { recursive: true, force: true });
+      }
+    });
+
     it('resolves a validated custom filename for transient state files', () => {
       const sessionId = 'hud-cache-session';
       const fileName = 'hud-stdin-cache.json';

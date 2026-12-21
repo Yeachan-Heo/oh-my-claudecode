@@ -81,13 +81,13 @@ describe('state-root resolver git probe', () => {
     writeFileSync(
       join(pluginRoot, 'dist', 'lib', 'worktree-paths.js'),
       [
-        `export function getGitTopLevel(cwd) { return ${JSON.stringify(repo)}; }`,
-        `export function getWorktreeRoot(cwd) { return ${JSON.stringify(repo)}; }`,
+        `export function resolveSessionStateAnchor(directory) { return ${JSON.stringify(repo)}; }`,
         'export function getOmcRoot(root) { return `${root}/.omc`; }',
         'export function resolveSessionStatePaths(stateName, sessionId, directory, options) {',
+        '  const anchor = resolveSessionStateAnchor(directory);',
         '  const file = options?.fileName ?? `${stateName}-state.json`;',
-        '  const legacy = `${directory}/.omc/state/${file}`;',
-        '  const sessionScoped = `${directory}/.omc/state/sessions/${sessionId}/${file}`;',
+        '  const legacy = `${anchor}/.omc/state/${file}`;',
+        '  const sessionScoped = `${anchor}/.omc/state/sessions/${sessionId}/${file}`;',
         '  return { effectiveRead: sessionScoped, effectiveWrite: sessionScoped, sessionScoped, legacy };',
         '}',
         '',

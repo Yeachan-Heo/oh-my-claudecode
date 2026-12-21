@@ -10,7 +10,7 @@ import type { TodoItem } from '../hud/types.js';
 import { readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import type { TaskListItem, TaskListRecord } from '../../scripts/lib/jev-task-list.mjs';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
-import { getOmcRoot } from './worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from './worktree-paths.js';
 
 /** The key of the main thread's list (MAIN in the library). */
 const MAIN_KEY = 'main';
@@ -60,7 +60,9 @@ export function taskListEnv(
     const value = block[name];
     if (!env[name] && (typeof value === 'string' || typeof value === 'number')) env[name] = String(value);
   }
-  if (!env.OMC_TASK_LIST_LOG_DIR) env.OMC_TASK_LIST_LOG_DIR = join(getOmcRoot(cwd, env), 'state', 'task-list');
+  if (!env.OMC_TASK_LIST_LOG_DIR) {
+    env.OMC_TASK_LIST_LOG_DIR = join(getOmcRoot(resolveSessionStateAnchor(cwd, env), env), 'state', 'task-list');
+  }
   return env;
 }
 

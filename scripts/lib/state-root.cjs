@@ -104,11 +104,8 @@ async function resolveOmcStateRoot(directory) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
       const { pathToFileURL } = require('url');
-      const { getGitTopLevel, getOmcRoot, getWorktreeRoot } = await import(pathToFileURL(distPath).href);
-      const anchor = process.env.OMC_STATE_DIR
-        ? getGitTopLevel(directory) ?? directory
-        : getWorktreeRoot(directory) ?? directory;
-      return getOmcRoot(anchor);
+      const { getOmcRoot, resolveSessionStateAnchor } = await import(pathToFileURL(distPath).href);
+      return getOmcRoot(resolveSessionStateAnchor(directory, process.env));
     }
   }
 
@@ -149,13 +146,10 @@ async function resolveSessionStatePathsForHook(directory, stateName, sessionId, 
   if (pluginRoot) {
     try {
       const { pathToFileURL } = require('url');
-      const { getGitTopLevel, getWorktreeRoot, resolveSessionStatePaths } = await import(
+      const { resolveSessionStatePaths } = await import(
         pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
       );
-      const anchor = process.env.OMC_STATE_DIR
-        ? getGitTopLevel(directory) ?? directory
-        : getWorktreeRoot(directory) ?? directory;
-      const result = resolveSessionStatePaths(stateName, sessionId, anchor, options);
+      const result = resolveSessionStatePaths(stateName, sessionId, directory, options);
       return {
         readPath: result.effectiveRead,
         writePath: result.effectiveWrite,
