@@ -634,6 +634,15 @@ jobs:
           git clean -fdX dist
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
 
+      - name: Rebuild release artifacts after clean-tree assertion
+        run: |
+          # The assertion above resets git-tracked dist/ and bridge/, which may
+          # be stale relative to source. Rebuild from source so the archive
+          # ships fresh build output instead of the tracked snapshot.
+          npm run build
+          # Building may only modify the packaged build output closure.
+          test -z "$(git status --porcelain=v1 --untracked-files=all -- . ':(exclude)dist' ':(exclude)bridge')"
+
       - name: Create staged release archive
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
