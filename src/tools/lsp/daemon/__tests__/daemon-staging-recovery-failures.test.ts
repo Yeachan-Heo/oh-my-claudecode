@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
-import { startLspDaemonServer } from '../server.js';
+import { startLspDaemonServer, LSP_DAEMON_IDLE_MS, LSP_DAEMON_STOP_RETRY_MS } from '../server.js';
 import { createDaemonTestHarness } from './daemon-test-helpers.js';
 
 const cryptoControl = vi.hoisted(() => ({ bytes: [] as number[] }));
@@ -88,10 +88,11 @@ vi.mock('../../../../team/process-identity-lock.js', async (importOriginal) => {
 });
 
 const harness = createDaemonTestHarness();
-const { pathsIn, hoverTool, serve, connect } = harness;
+const { pathsIn, hoverTool, serve, connect, until } = harness;
 
 async function createStaleSocket(entryPath: string): Promise<{ dev: number; ino: number }> {
-  const tempPath = path.join(path.dirname(entryPath), `.stale-tmp-${process.pid}`);
+  // entryPath already fits the Unix pathname limit, so a short fixture name keeps this temporary bind inside it too.
+  const tempPath = path.join(path.dirname(entryPath), '.s');
   fs.rmSync(tempPath, { force: true });
   const server = net.createServer();
   await new Promise<void>((resolve, reject) => {
@@ -273,5 +274,33 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
 
     await server.close();
     expect(onExit).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries an idle shutdown that failed on the directory lock', async () => {
+    const paths = pathsIn('idle-lock-failure');
+    const onExit = vi.fn();
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const server = await serve(paths, [hoverTool()], onExit);
+    const connection = await connect(paths);
+    await until(() => server.leaseCount() === 1);
+    lockControl.failShutdown = 1;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    connection.close();
+    await until(() => server.leaseCount() === 0);
+    vi.advanceTimersByTime(LSP_DAEMON_IDLE_MS);
+    await until(() => errorLog.mock.calls.length > 0);
+
+    expect(onExit).not.toHaveBeenCalled();
+    expect(fs.existsSync(paths.pidPath)).toBe(true);
+    expect(fs.existsSync(paths.socketPath)).toBe(true);
+
+    vi.advanceTimersByTime(LSP_DAEMON_STOP_RETRY_MS);
+    await until(() => onExit.mock.calls.length === 1);
+
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
+    expect(fs.existsSync(paths.socketPath)).toBe(false);
+    expect(onExit).toHaveBeenCalledTimes(1);
+    errorLog.mockRestore();
   });
 });

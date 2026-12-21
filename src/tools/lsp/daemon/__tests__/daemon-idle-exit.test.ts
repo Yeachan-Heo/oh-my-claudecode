@@ -88,6 +88,21 @@ describe('LSP daemon idle shutdown', () => {
     }
   });
 
+  it('a retried close does not invoke onExit twice after an onExit rejection', async () => {
+    const paths = pathsIn('close-retry-onexit-reject');
+    const onExit = vi.fn(async () => {
+      throw new Error('exit failed');
+    });
+    const server = await serve(paths, [hoverTool()], onExit);
+
+    await expect(server.close()).rejects.toThrow('exit failed');
+    expect(fs.existsSync(paths.socketPath)).toBe(false);
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
+
+    await expect(server.close()).resolves.toBeUndefined();
+    expect(onExit).toHaveBeenCalledTimes(1);
+  });
+
   it('the daemon keeps running past 30 minutes while one lease is open', async () => {
     const paths = pathsIn('held');
     const onExit = vi.fn();

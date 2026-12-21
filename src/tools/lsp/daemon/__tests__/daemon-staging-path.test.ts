@@ -96,7 +96,8 @@ const harness = createDaemonTestHarness();
 const { pathsIn, hoverTool, serve, connect, rawConnect } = harness;
 
 async function createStaleSocket(entryPath: string): Promise<{ dev: number; ino: number }> {
-  const tempPath = path.join(path.dirname(entryPath), `.stale-tmp-${process.pid}`);
+  // entryPath already fits the Unix pathname limit, so a short fixture name keeps this temporary bind inside it too.
+  const tempPath = path.join(path.dirname(entryPath), '.s');
   fs.rmSync(tempPath, { force: true });
   const server = net.createServer();
   await new Promise<void>((resolve, reject) => {

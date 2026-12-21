@@ -22,6 +22,9 @@ import {
 /** A daemon with no attached connection stops after this long. */
 export const LSP_DAEMON_IDLE_MS = 30 * 60 * 1000;
 
+/** Delay before an automatic stop whose teardown failed is retried. */
+export const LSP_DAEMON_STOP_RETRY_MS = 1_000;
+
 export interface LspDaemonTool {
   name: string;
   handler: (args: Record<string, unknown>) => Promise<LspToolResult>;
@@ -273,6 +276,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   const sockets = new Set<net.Socket>();
   const leases = new Set<net.Socket>();
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let stopRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   let closePromise: Promise<void> | undefined;
   let exitNotified = false;
@@ -289,7 +293,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     if (stopped) return;
     idleTimer = setTimeout(() => {
       idleTimer = undefined;
-      close().catch((error: unknown) => console.error(`LSP daemon stop failed: ${errorMessage(error)}`));
+      stop();
     }, LSP_DAEMON_IDLE_MS);
   };
 
@@ -433,6 +437,10 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   }
 
   const teardown = async (): Promise<void> => {
+    if (stopRetryTimer !== undefined) {
+      clearTimeout(stopRetryTimer);
+      stopRetryTimer = undefined;
+    }
     clearIdle();
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -466,6 +474,19 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       });
     }
     return closePromise;
+  };
+
+  /** Stops the daemon, and keeps retrying a teardown that failed so its files cannot outlive an idle shutdown. */
+  const stop = (): void => {
+    close().catch((error: unknown) => {
+      console.error(`LSP daemon stop failed: ${errorMessage(error)}`);
+      if (stopRetryTimer === undefined) {
+        stopRetryTimer = setTimeout(() => {
+          stopRetryTimer = undefined;
+          stop();
+        }, LSP_DAEMON_STOP_RETRY_MS);
+      }
+    });
   };
 
   scheduleIdle();
