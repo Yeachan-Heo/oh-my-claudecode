@@ -20,6 +20,8 @@ import { sqliteTools } from './sqlite-tools.js';
 import { telegramTools } from './telegram-tools.js';
 import { sshTools } from './ssh-tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
+import { sandboxTools as worktreeSandboxTools } from './sandbox-tools.js';
+import { effectTools } from './effect-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { memTools } from './mem-tools.js';
@@ -61,6 +63,10 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(archiveTools as unknown as ToolDef[], TOOL_CATEGORIES.ARCHIVE) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(binaryTools as unknown as ToolDef[], TOOL_CATEGORIES.BINARY) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(worktreeSandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? (tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) as ToolDef[]) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
       : []),

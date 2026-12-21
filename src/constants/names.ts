@@ -44,6 +44,7 @@ export const TOOL_CATEGORIES = {
   ARTIFACT: 'artifact',
   MEM: 'mem',
   SANDBOX: 'sandbox',
+  EFFECT: 'effect',
   REVIEW: 'review',
   SECRETS: 'secrets',
   A2A: 'a2a',

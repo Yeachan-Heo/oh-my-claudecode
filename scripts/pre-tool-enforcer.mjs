@@ -26,6 +26,13 @@ import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-prefl
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import {
+  EFFECT_ACCEPT_RULES_FILE,
+  findProtectedRule,
+  isEffectRulesWrite,
+  isGuardedToolName,
+  loadEffectAcceptRules,
+} from './lib/effect-accept.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
@@ -3810,6 +3817,28 @@ async function evaluateSecretSubagentCall(toolName, data) {
   };
 }
 
+// Opt-in effect acceptance (OMC_EFFECT_ACCEPT=1). A call that performs a protected effect is refused with a pointer to
+// effect_commit, which sends the effect to the provider. The model cannot edit the rules file. With an invalid rules file,
+// shell and MCP calls are refused, because their effects cannot be checked.
+function evaluateEffectAccept(toolName, data, omcRoot) {
+  const toolInput = data?.tool_input ?? data?.toolInput ?? {};
+  const refuse = (reason) => ({
+    continue: true,
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+  });
+  if (isEffectRulesWrite(toolName, toolInput)) {
+    return refuse('[EFFECT ACCEPT] The effect rules file is not writable by the model; the owner edits it.');
+  }
+  const loaded = loadEffectAcceptRules(join(omcRoot, EFFECT_ACCEPT_RULES_FILE));
+  if (loaded.error) {
+    if (!isGuardedToolName(toolName)) return null;
+    return refuse(`[EFFECT ACCEPT] The effect rules file is invalid (${loaded.error}); shell and MCP calls are refused until the owner fixes it.`);
+  }
+  const rule = findProtectedRule(loaded.rules, toolName, toolInput);
+  if (!rule) return null;
+  return refuse(`[EFFECT ACCEPT] ${toolName} performs the protected effect "${rule.effect_kind}" directly. Call effect_commit with effect_kind "${rule.effect_kind}", a unique effect_id and the arguments of the effect instead.`);
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3925,6 +3954,15 @@ async function main() {
       if (planPhaseDeny) {
         planPhaseDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('plan-phase-write-guard', planPhaseDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
         emitPreToolUseOutput(planPhaseDeny, data);
+        return;
+      }
+    }
+
+    if (process.env.OMC_EFFECT_ACCEPT === '1') {
+      const effectDeny = evaluateEffectAccept(toolName, data, omcRoot);
+      if (effectDeny) {
+        effectDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('effect-accept', effectDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(effectDeny, data);
         return;
       }
     }

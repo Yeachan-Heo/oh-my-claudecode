@@ -95,7 +95,9 @@ const BUDGET_BYTES: Record<string, number> = {
   'memory-directives': 700,
   artifact: 1800,
   mem: 2400,
-  sandbox: 2400,
+  // Two tool sets share the group: sandbox_run/batch/store_add and the sandbox worktree tools.
+  sandbox: 4400,
+  effect: 1300,
   review: 3000,
   secrets: 1100,
   a2a: 1000,

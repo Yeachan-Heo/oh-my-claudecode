@@ -3,6 +3,7 @@ import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
+import { SandboxError } from '../spi.js';
 import { codeOf, git, initRepo, withFixedCommitClock } from './local-worktree-fixtures.js';
 
 describe('local_worktree sandbox provider', () => {
@@ -199,6 +200,35 @@ describe('local_worktree sandbox provider', () => {
 
     expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);
     expect(provider.list().branches).toEqual([]);
+  });
+  it('bounds a stalled git command and removes the checkout when a checkout hook never returns', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    // A hook that never returns must not hold the git call (and the process) forever.
+    const hook = join(repo, '.git', 'hooks', 'post-checkout');
+    mkdirSync(dirname(hook), { recursive: true });
+    writeFileSync(hook, '#!/bin/sh\nsleep 10\n');
+    chmodSync(hook, 0o755);
+    const saved = process.env.OMC_SANDBOX_GIT_TIMEOUT_MS;
+    process.env.OMC_SANDBOX_GIT_TIMEOUT_MS = '2000';
+    try {
+      let error: unknown;
+      try {
+        provider.fork(snapshot.snapshot_id);
+      } catch (thrown) {
+        error = thrown;
+      }
+      expect(error).toBeInstanceOf(SandboxError);
+      expect((error as SandboxError).code).toBe('git_failed');
+      expect((error as SandboxError).message).toContain('timed out after 2000 ms');
+    } finally {
+      if (saved === undefined) delete process.env.OMC_SANDBOX_GIT_TIMEOUT_MS;
+      else process.env.OMC_SANDBOX_GIT_TIMEOUT_MS = saved;
+      rmSync(hook, { force: true });
+    }
+
+    expect(provider.list().branches).toEqual([]);
+    expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);
   });
   it('refuses to destroy a branch whose location is a link to another checkout', () => {
     const provider = createLocalWorktreeProvider(repo);

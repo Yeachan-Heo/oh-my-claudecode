@@ -46,6 +46,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'artifact': 'artifact',
   'mem': 'mem',
   'sandbox': 'sandbox',
+  'effect': 'effect',
   'secrets': 'secrets',
   'a2a': 'a2a',
 };
@@ -70,6 +71,7 @@ const OPT_IN_GROUPS = [
   'artifact',
   'mem',
   'sandbox',
+  'effect',
   'review',
   'secrets',
   'a2a',
