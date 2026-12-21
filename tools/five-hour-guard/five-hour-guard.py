@@ -518,8 +518,8 @@ def command_word(words, functions=()):
                 time_option_seen = False
             wrapped = True
             options_done = False
-        elif wrapped and word == '--' and not options_done:
-            options_done = True   # `command -- -p`: after `--` every word is a command operand, no wrapper option
+        elif wrapped and word == '--' and not options_done and not (active_wrapper == 'time' and isinstance(word, QuotedWord)):
+            options_done = True   # `command -- -p`: after `--` every word is a command operand, no wrapper option (`time "--"` is a command word)
         elif wrapped and word.startswith('-') and not options_done:
             if active_wrapper == 'time':
                 if isinstance(word, QuotedWord) or word != '-p' or time_option_seen:   # `time -pp`, `time -p -p` and quoted `time "-p"` make the option the command operand
@@ -1974,6 +1974,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     clean = cd_text_words(command)   # the words and operators that stand in the text before the first character that CD_TEXT does not match: a cd whose operand is among them is read as it stands
     found = []
     assigned = {n: [own_value(n, x) for x in v] for n, v in (values or {}).items()}   # the NAME=value words of the whole command (and of the command it is quoted in)
+    if depth == 0 and os.environ.get('BASH_ENV'):   # BASH_ENV inherited through the process environment is a startup candidate of every child Bash too
+        inherited_bash_env = own_value('BASH_ENV', os.environ['BASH_ENV'])
+        if inherited_bash_env not in assigned.setdefault('BASH_ENV', []):
+            assigned['BASH_ENV'].append(inherited_bash_env)
     given_path = [os.path.expanduser(os.path.expandvars(d)) for v in assigned.get('PATH', []) for variant in parameter_variants(v, assigned) for d in path_entries(variant)]   # the PATH that settings.json gives the hook processes: the guard does not have it, the shell of the hook looks a bare word up there
     if any(mode in v for v in assigned.get('BASHOPTS', []) for mode in GLOB_MODES):   # the `env` of settings.json (and a BASHOPTS= word) gives the shell an option that changes what a pattern matches, whatever the text of the command says
         raise ScanIncomplete('BASHOPTS gives a shell option that changes what a glob pattern matches, which the scan does not model')
