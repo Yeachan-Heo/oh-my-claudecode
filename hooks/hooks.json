@@ -23,6 +23,16 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/skill-injector.mjs"
             ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 30,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "prompt"
+            ]
           }
         ]
       }
@@ -258,7 +268,7 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 3,
+            "timeout": 10,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/workflow-drift-guard.mjs"
@@ -298,6 +308,33 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/stop-dispatch.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "stop"
+            ]
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "failure"
             ]
           }
         ]

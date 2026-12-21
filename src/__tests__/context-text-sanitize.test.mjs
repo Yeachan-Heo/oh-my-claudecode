@@ -383,8 +383,8 @@ function withFixture(fn) {
   try {
     return fn(fixture);
   } finally {
-    // A detached child that the hook started can still write into the fixture for a moment: retry the removal.
-    rmSync(fixture.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    // A background socket writer can still be removing entries on loaded runners.
+    rmSync(fixture.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 

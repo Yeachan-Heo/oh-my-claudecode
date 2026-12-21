@@ -1168,6 +1168,8 @@ export interface HookInput {
   toolOutput?: unknown;
   /** Working directory */
   directory?: string;
+  /** agent_id of the subagent that made this tool call; absent in the main thread */
+  agent_id?: string;
 }
 
 /**
@@ -3266,6 +3268,8 @@ async function processHookImpl(
           stop_hook_active: normalizedStop.stop_hook_active as boolean | undefined,
           last_assistant_message: normalizedStop.last_assistant_message as string | undefined,
         };
+        // The background-job and agent_yield holds need the owned jobs and the yield flag, which only the script route
+        // (scripts/subagent-tracker.mjs) passes to handleSubagentStop. This route holds report criteria only.
         // recordAgentStop is already called inside processSubagentStop,
         // so we don't call it here to avoid duplicate session replay entries.
         return handleSubagentStop(stopInput);
