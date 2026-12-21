@@ -828,6 +828,44 @@ describe('PR fleet record', () => {
     }
   });
 
+  it('preserves a newer repair created while first enrollment finishes', () => {
+    const at = Date.now();
+    mkdirSync(stateDir, { recursive: true });
+    const fake = fakeGh();
+    let raced = false;
+    const gh: GhRunner = (args) => {
+      const addTakeover = args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label')
+        && args.includes(FLEET_TAKEOVER_LABEL);
+      if (!raced && addTakeover) {
+        raced = true;
+        const state = readFleetState(stateDir);
+        const entry = state.prs['o/r#12'];
+        state.prs['o/r#12'] = {
+          ...entry,
+          rounds: 3,
+          consecutiveFailures: 3,
+          rearmPending: true,
+        };
+        delete state.prs['o/r#12'].enrollmentPendingToken;
+        writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+        fake.labels.set(12, new Set([FLEET_NEEDS_HUMAN_LABEL]));
+      }
+      return fake.runner(args);
+    };
+    const ctx = { stateDir, gh, settings: { maxRounds: 8, autoReleaseDays: 3 }, now: at, enabled: true };
+
+    const entry = recordFleetRound(ctx, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+
+    expect(raced).toBe(true);
+    expect(entry.rearmPending).toBe(true);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+
+    recordFleetRound({ ...ctx, gh: fake.runner, now: at + 1000 }, { repo: 'o/r', pr: 12, round: 4, verdict: 'progress' });
+    expect(readFleetState(stateDir).prs['o/r#12'].rearmPending).toBeUndefined();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
   it('gives every rearm a distinct generation when ctx.now is reused', () => {
     const at = Date.now();
     const fake = fakeGh();
@@ -1890,6 +1928,28 @@ describe('PR fleet sweep', () => {
     expect(recovered.releasePending).toBeUndefined();
     expect(recovered.releasePendingToken).toBeUndefined();
     expect(live.get(89)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('reclaims a same-PID release lease whose stored process start is stale', () => {
+    if (process.platform !== 'linux') return;
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#87': {
+        repo: 'o/r', pr: 87, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: new Date(NOW + 1000).toISOString(), armToken: 'arm-reused-pid',
+        needsHumanAt: null, releasedAt: null, releasePending: true, releasePendingToken: 'reused-pid-sweep',
+      },
+    } }));
+    writeFileSync(join(stateDir, '.pr-fleet-release-reused-pid-sweep.lease'), `${process.pid}\n0\n`);
+    const live = new Map([[87, new Set<string>()]]);
+    const healthy = sweepRunner(new Map(), live, []);
+
+    sweepFleetPrs({ stateDir, gh: healthy, settings: SETTINGS, now: NOW + 2000, enabled: true }, 'o/r');
+
+    const recovered = readFleetState(stateDir).prs['o/r#87'];
+    expect(recovered.releasePending).toBeUndefined();
+    expect(recovered.releasePendingToken).toBeUndefined();
+    expect(live.get(87)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
   it('refuses to overwrite another active sweep release claim', () => {

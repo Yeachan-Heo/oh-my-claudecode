@@ -34,6 +34,7 @@ export const AUTO_RELEASE_LIMIT = 3;
 const DAY_MS = 24 * 3600_000;
 const STATE_LOCK_TIMEOUT_MS = 10_000;
 const ACTIVE_ESCALATION_TOKENS = new Set<string>();
+const ACTIVE_RELEASE_TOKENS = new Set<string>();
 
 function readProcessStartId(pid: number): string | undefined {
   if (process.platform !== 'linux') return undefined;
@@ -114,6 +115,8 @@ export interface FleetEntry {
   releasePending?: boolean;
   /** Operation token pairing releasePending with its liveness lease. */
   releasePendingToken?: string;
+  /** Token identifying this entry's own initial-enrollment repair claim. */
+  enrollmentPendingToken?: string;
   /** True while an escalation is in flight; needsHumanAt stays null until its label and comment complete. */
   escalationPending?: boolean;
   /** PID of the process holding the pending escalation, so a crashed recorder can be recovered safely. */
@@ -146,6 +149,7 @@ const FleetEntrySchema = z.object({
   rearmPending: z.boolean().optional(),
   releasePending: z.boolean().optional(),
   releasePendingToken: z.string().optional(),
+  enrollmentPendingToken: z.string().optional(),
   escalationPending: z.boolean().optional(),
   escalationOwnerPid: z.number().int().optional(),
   escalationOwnerToken: z.string().optional(),
@@ -305,24 +309,31 @@ function releaseLeasePath(stateDir: string, token: string): string {
 
 function createReleaseLease(stateDir: string, token: string): void {
   mkdirSync(stateDir, { recursive: true });
-  writeFileSync(releaseLeasePath(stateDir, token), `${process.pid}\n${PROCESS_START_ID ?? ''}\n`);
+  ACTIVE_RELEASE_TOKENS.add(token);
+  try {
+    writeFileSync(releaseLeasePath(stateDir, token), `${process.pid}\n${PROCESS_START_ID ?? ''}\n`);
+  } catch (error) {
+    ACTIVE_RELEASE_TOKENS.delete(token);
+    throw error;
+  }
 }
 
 function releaseReleaseLease(stateDir: string, token: string): void {
+  ACTIVE_RELEASE_TOKENS.delete(token);
   rmSync(releaseLeasePath(stateDir, token), { force: true });
 }
 
-function leaseFileOwnerAlive(path: string): boolean {
+function leaseFileOwnerAlive(path: string, token: string): boolean {
   try {
     const lines = readFileSync(path, 'utf8').trim().split('\n');
     const pid = Number(lines[0]);
     if (!Number.isInteger(pid) || pid <= 0) return false;
-    if (pid === process.pid) return true;
     const start = lines[1] || undefined;
     if (process.platform === 'linux') {
       const liveStart = readProcessStartId(pid);
       return start !== undefined && liveStart !== undefined && liveStart === start;
     }
+    if (pid === process.pid) return ACTIVE_RELEASE_TOKENS.has(token);
     return isProcessAlive(pid);
   } catch {
     return false;
@@ -331,7 +342,7 @@ function leaseFileOwnerAlive(path: string): boolean {
 
 function releaseClaimActive(stateDir: string, entry: FleetEntry): boolean {
   return entry.releasePending === true && entry.releasePendingToken !== undefined
-    && leaseFileOwnerAlive(releaseLeasePath(stateDir, entry.releasePendingToken));
+    && leaseFileOwnerAlive(releaseLeasePath(stateDir, entry.releasePendingToken), entry.releasePendingToken);
 }
 
 function escalationOwnerAlive(stateDir: string, entry: FleetEntry): boolean {
@@ -356,6 +367,7 @@ function markRearmPending(ctx: FleetContext, key: string): string | undefined {
     const current = state.prs[key];
     if (!current || current.rearmPending) return undefined;
     current.rearmPending = true;
+    delete current.enrollmentPendingToken;
     writeFleetState(ctx.stateDir, state);
     return armIdentity(current);
   });
@@ -649,6 +661,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
           needsHumanAt: null,
           releasedAt: null,
           rearmPending: true,
+          enrollmentPendingToken: armToken,
         };
       }
       return state.prs[key];
@@ -656,11 +669,12 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
     const current = readFleetState(ctx.stateDir).prs[key];
     if (current) {
-      if (enrolledArm !== undefined && current.armToken === enrolledArm && current.takeover === true && current.rearmPending === true) {
+      if (enrolledArm !== undefined && current.armToken === enrolledArm && current.takeover === true
+        && current.rearmPending === true && current.enrollmentPendingToken === enrolledArm) {
         clearRearmPending(ctx, key, enrolledArm);
-      } else if (current.takeover === false || current.rearmPending === true) {
+      } else if (current.takeover === false) {
         reconcilePendingRearm(ctx, input.repo, input.pr, key);
-      } else {
+      } else if (!current.rearmPending) {
         reconcileTakeoverLabel(ctx, input.repo, input.pr, key);
       }
     }
@@ -1109,6 +1123,7 @@ function clearRearmPending(ctx: FleetContext, key: string, arm?: string): void {
     if (!current?.rearmPending) return;
     if (arm !== undefined && armIdentity(current) !== arm) return;
     delete current.rearmPending;
+    delete current.enrollmentPendingToken;
     writeFleetState(ctx.stateDir, state);
   });
 }
