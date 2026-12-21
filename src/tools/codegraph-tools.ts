@@ -4,11 +4,12 @@
  * never edits files. Opt-in group `codegraph` (OMC_ENABLE_TOOLS). Ported from gajae-code docs/codegraph-custom-tool.md (MIT).
  */
 
-import { execFile } from 'child_process';
+import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import { statSync } from 'fs';
-import { isAbsolute } from 'path';
+import { isAbsolute, resolve } from 'path';
 import { z } from 'zod';
-import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { getGitTopLevel, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 const CODEGRAPH_TIMEOUT_MS = 60_000;
@@ -68,6 +69,111 @@ interface CodeNode extends CodeRef {
   isExported?: unknown;
 }
 
+/** Children of running queries, so the MCP shutdown can kill them instead of orphaning them. */
+const activeChildren = new Set<ChildProcess>();
+let lifecycleHooksRegistered = false;
+const HANDLED_SIGNALS = ['SIGINT', 'SIGTERM'] as const;
+const signalHandlers: Record<(typeof HANDLED_SIGNALS)[number], () => void> = {
+  SIGINT: () => onSignal('SIGINT'),
+  SIGTERM: () => onSignal('SIGTERM'),
+};
+
+/**
+ * Kills the child and its descendants. On POSIX the CLI runs in its own process group (detached), so the group is
+ * killed: a launcher that spawns the CLI instead of replacing itself with it must not leave the CLI behind.
+ */
+function killChildTree(child: ChildProcess, platform: NodeJS.Platform = process.platform): void {
+  const pid = child.pid;
+  if (pid === undefined) return;
+  if (platform === 'win32') {
+    // Windows has no process groups: taskkill ends the tree. It finishes before tracking is cleared, so a host
+    // exiting right after cleanup cannot drop a still-running kill helper.
+    let failed = false;
+    try {
+      const result = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 2_000 });
+      // spawnSync reports a missing taskkill, timeout or nonzero exit in the result instead of throwing.
+      failed = Boolean(result.error) || result.status !== 0;
+    } catch {
+      failed = true;
+    }
+    if (failed) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Best effort when the child is already gone.
+      }
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    // The group may already be gone; kill the direct child anyway.
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // Best effort while the process is exiting.
+    }
+  }
+}
+
+function killActiveChildrenSync(): void {
+  for (const child of activeChildren) killChildTree(child, process.platform);
+  activeChildren.clear();
+}
+
+function unregisterLifecycleHooks(): void {
+  if (!lifecycleHooksRegistered) return;
+  lifecycleHooksRegistered = false;
+  process.off('exit', onProcessExit);
+  for (const signal of HANDLED_SIGNALS) process.off(signal, signalHandlers[signal]);
+}
+
+function registerLifecycleHooks(): void {
+  if (lifecycleHooksRegistered) return;
+  lifecycleHooksRegistered = true;
+  process.on('exit', onProcessExit);
+  // Prepend so a once-only host handler has not removed itself before listenerCount is checked.
+  for (const signal of HANDLED_SIGNALS) process.prependListener(signal, signalHandlers[signal]);
+}
+
+function onProcessExit(): void {
+  // process.exit() in an in-process SDK host drops the deadline timer with the host; kill the detached group synchronously.
+  killActiveChildrenSync();
+  lifecycleHooksRegistered = false;
+}
+
+function onSignal(signal: (typeof HANDLED_SIGNALS)[number]): void {
+  // Adding a signal listener replaces Node's default termination; keep it when no host handler exists.
+  const soleHandler = process.listenerCount(signal) <= 1;
+  killActiveChildrenSync();
+  unregisterLifecycleHooks();
+  if (soleHandler) {
+    try {
+      process.kill(process.pid, signal);
+    } catch {
+      process.exit(signal === 'SIGINT' ? 130 : 143);
+    }
+  }
+}
+
+function trackChild(child: ChildProcess): void {
+  activeChildren.add(child);
+  registerLifecycleHooks();
+}
+
+function untrackChild(child: ChildProcess): void {
+  activeChildren.delete(child);
+  if (activeChildren.size === 0) unregisterLifecycleHooks();
+}
+
+/** Kills the children of running queries; the standalone MCP server calls this on shutdown. */
+export function killActiveCodegraphChildren(platform: NodeJS.Platform = process.platform): void {
+  for (const child of activeChildren) killChildTree(child, platform);
+  activeChildren.clear();
+  unregisterLifecycleHooks();
+}
+
 export interface CodegraphRun {
   code: number;
   stdout: string;
@@ -89,7 +195,8 @@ function codegraphExecutable(): string {
 
 /**
  * Runs the CLI without a shell and resolves with its exit code and output. Rejects when it cannot be started (for
- * example ENOENT), when it runs past `timeoutMs`, or when its output is too large.
+ * example ENOENT), when the hard deadline `timeoutMs` passes (the CLI is killed with SIGKILL), or when its output is too
+ * large.
  */
 export function runCodegraphCli(
   file: string,
@@ -97,31 +204,77 @@ export function runCodegraphCli(
   cwd: string,
   timeoutMs = CODEGRAPH_TIMEOUT_MS,
 ): Promise<CodegraphRun> {
+  // Bare `codegraph` (and taskkill) lookups on Windows must not search the project directory first.
+  hardenWindowsExeSearch();
   return new Promise((resolve, reject) => {
-    execFile(
-      file,
-      args,
-      { cwd, timeout: timeoutMs, maxBuffer: CLI_STDOUT_MAX_BYTES, encoding: 'utf8', windowsHide: true },
-      (error, stdout, stderr) => {
-        if (!error) {
-          resolve({ code: 0, stdout, stderr });
+    let settled = false;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    // A process group of its own (POSIX), so the deadline settles even when the CLI is a launcher with descendants.
+    const child = spawn(file, args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+    });
+    const settle = (finish: () => void): void => {
+      if (settled) return;
+      settled = true;
+      untrackChild(child);
+      clearTimeout(deadline);
+      finish();
+    };
+    const outputTooLarge = (): void =>
+      settle(() => {
+        killChildTree(child);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        reject(new Error('codegraph output is too large.'));
+      });
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > CLI_STDOUT_MAX_BYTES) outputTooLarge();
+      else stdoutChunks.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      stderrBytes += chunk.length;
+      if (stderrBytes > CLI_STDOUT_MAX_BYTES) outputTooLarge();
+      else stderrChunks.push(chunk);
+    });
+    // A spawn failure (ENOENT, EACCES) has no exit code; reject it so the handler's install advice still applies.
+    child.on('error', (error) => settle(() => reject(error)));
+    child.on('close', (code, signal) => {
+      // A launcher can exit while its descendants still run: clean the group before dropping the tracking and deadline.
+      killChildTree(child);
+      settle(() => {
+        const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+        const stderr = Buffer.concat(stderrChunks).toString('utf8');
+        // A signal termination carries its diagnostics in the error message, so it is routed through the same bounded,
+        // untrusted diagnostic path as a nonzero exit (a crash must not escape the frame or the output cap).
+        if (signal) {
+          const signalNote = `codegraph was terminated by signal ${signal}.`;
+          // The signal note comes first, so the cap cannot cut it away from the diagnostics.
+          resolve({ code: 1, stdout, stderr: [signalNote, stderr.trim()].filter(Boolean).join('\n') });
           return;
         }
-        if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-          reject(new Error('codegraph output is too large.'));
-          return;
-        }
-        if (error.killed) {
-          reject(new Error(`codegraph timed out after ${Math.round(timeoutMs / 1000)} s.`));
-          return;
-        }
-        if (typeof error.code === 'number') {
-          resolve({ code: error.code, stdout, stderr });
-          return;
-        }
-        reject(error);
-      },
-    );
+        resolve({ code: code ?? 1, stdout, stderr });
+      });
+    });
+    trackChild(child);
+    // The deadline is enforced here: SIGKILL cannot be ignored, and the promise settles on time even when a launcher
+    // keeps running.
+    const deadline = setTimeout(() => {
+      settle(() => {
+        killChildTree(child);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        reject(new Error(`codegraph timed out after ${Math.round(timeoutMs / 1000)} s.`));
+      });
+    }, timeoutMs);
   });
 }
 
@@ -253,33 +406,46 @@ function fail(text: string): CodegraphResult {
   return { content: [{ type: 'text', text }], isError: true };
 }
 
-async function codegraphHandler(args: unknown): Promise<CodegraphResult> {
-  const parsed = inputSchema.safeParse(args ?? {});
-  if (!parsed.success) {
-    return fail(`Invalid input: ${parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`);
+function sessionProjectRoot(projectRoot: string): string {
+  const resolved = resolve(projectRoot);
+  if (!statSync(resolved, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`workingDirectory '${projectRoot}' does not exist or is not accessible.`);
   }
-  const input = parsed.data;
-  const op = input.op;
-  const target = input.target?.trim() ?? '';
-  if (op !== 'status' && target === '') return fail(`${op} needs a non-empty target.`);
-  if (target.startsWith('-')) return fail('target cannot start with "-".');
-  try {
-    const executable = codegraphExecutable();
-    const cwd = validateWorkingDirectory();
-    const run = await runCodegraphCli(executable, buildArgs(op, target, input, cwd), cwd);
-    if (run.code !== 0) {
-      const stderr = run.stderr.toLowerCase();
-      if (stderr.includes('not initialized') || stderr.includes('no index')) {
-        return fail(INIT_ADVICE);
-      }
-      const diagnostic = run.stderr.trim() || 'no diagnostic output';
-      return fail(`codegraph ${op} exited with code ${run.code}.\n${framed(diagnostic, op)}`);
+  return getGitTopLevel(resolved) ?? resolved;
+}
+
+function createCodegraphHandler(boundProjectRoot?: string): (args: unknown) => Promise<CodegraphResult> {
+  return async (args: unknown): Promise<CodegraphResult> => {
+    // sessionProjectRoot() runs git, so harden Windows executable lookup before it as well as before spawning.
+    hardenWindowsExeSearch();
+    const parsed = inputSchema.safeParse(args ?? {});
+    if (!parsed.success) {
+      return fail(`Invalid input: ${parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`);
     }
-    return { content: [{ type: 'text', text: framed(render(op, target, run.stdout, input.limit), op) }] };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail(INSTALL_ADVICE);
-    return fail(error instanceof Error ? error.message : String(error));
-  }
+    const input = parsed.data;
+    const op = input.op;
+    const target = input.target?.trim() ?? '';
+    if (op !== 'status' && target === '') return fail(`${op} needs a non-empty target.`);
+    if (target.startsWith('-')) return fail('target cannot start with "-".');
+    try {
+      const executable = codegraphExecutable();
+      const cwd = boundProjectRoot === undefined ? validateWorkingDirectory() : sessionProjectRoot(boundProjectRoot);
+      const run = await runCodegraphCli(executable, buildArgs(op, target, input, cwd), cwd);
+      if (run.code !== 0) {
+        const stderr = run.stderr.toLowerCase();
+        if (stderr.includes('not initialized') || stderr.includes('no index')) {
+          return fail(INIT_ADVICE);
+        }
+        const diagnostic = run.stderr.trim() || 'no diagnostic output';
+        // The prefix goes inside the frame, so the whole error stays under the output cap.
+        return fail(framed(`codegraph ${op} exited with code ${run.code}.\n${diagnostic}`, op));
+      }
+      return { content: [{ type: 'text', text: framed(render(op, target, run.stdout, input.limit), op) }] };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail(INSTALL_ADVICE);
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  };
 }
 
 export const codegraphTool = {
@@ -288,5 +454,10 @@ export const codegraphTool = {
     'Project code graph via the local CodeGraph CLI: explore context for a question, search symbols, callers, callees, impact of a symbol, index status. Read-only; needs codegraph init.',
   annotations: { readOnlyHint: true },
   schema: codegraphSchema,
-  handler: codegraphHandler,
+  handler: createCodegraphHandler(),
 };
+
+/** The same tool with its project root bound to an SDK session's working directory. */
+export function bindCodegraphTool(projectRoot: string) {
+  return { ...codegraphTool, handler: createCodegraphHandler(projectRoot) };
+}
