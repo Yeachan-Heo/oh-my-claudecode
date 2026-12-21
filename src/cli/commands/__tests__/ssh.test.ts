@@ -318,6 +318,44 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     expect(readRegistry(userRegistryPath())).toEqual([{ name: 'loop', host: '[::1]' }]);
   });
 
+  it('does not turn a bracketed non-IPv6 host into an ssh-keyscan option', async () => {
+    installFake(
+      'ssh-keyscan',
+      `printf "%s\\n" "$*" > "${join(root, 'scan-args')}"\nprintf '[-fhosts] ssh-ed25519 AAAAFAKE\\n'`,
+    );
+    await run(['add', 'odd', '[-fhosts]', '--trust-host'], async () => true);
+    expect(process.exitCode).toBeUndefined();
+    const scanArgs = readFileSync(join(root, 'scan-args'), 'utf8');
+    expect(scanArgs.trim()).toBe('-T 10 -t ed25519,ecdsa,rsa [-fhosts]');
+    expect(scanArgs).not.toMatch(/(^| )-fhosts( |$)/);
+  });
+
+  it('writes nothing and does not prompt when ssh-keygen fails', async () => {
+    installFake('ssh-keygen', 'exit 1');
+    const confirm = vi.fn(async () => true);
+    await run(['add', 'prod', 'example.com', '--trust-host'], confirm);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('ssh-keygen failed');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(existsSync(knownHostsPath())).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('rolls back the registry entry when writing known_hosts fails and allows a retry', async () => {
+    mkdirSync(join(root, 'home', '.ssh', 'known_hosts'), { recursive: true });
+    const confirm = vi.fn(async () => true);
+    await run(['add', 'prod', 'example.com', '--trust-host'], confirm);
+    expect(process.exitCode).toBe(1);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(readRegistry(userRegistryPath())).toEqual([]);
+    process.exitCode = undefined;
+    rmSync(join(root, 'home', '.ssh', 'known_hosts'), { recursive: true, force: true });
+    await run(['add', 'prod', 'example.com', '--trust-host'], confirm);
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com' }]);
+    expect(readFileSync(knownHostsPath(), 'utf8')).toBe('example.com ssh-ed25519 AAAAFAKE\n');
+  });
+
   it('refuses without a prompt when stdin is not a terminal and no confirm is given', async () => {
     const savedTty = process.stdin.isTTY;
     Object.defineProperty(process.stdin, 'isTTY', { value: undefined, configurable: true });

@@ -17,7 +17,8 @@ import { resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
 // A registry file is small; a larger one is refused before it is read or written.
 export const MAX_REGISTRY_BYTES = 65_536;
 
-export type SshHostScope = 'user' | 'project';
+export const sshHostScopeSchema = z.enum(['user', 'project']);
+export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
 
 /** A registry entry as written in a registry file. */
 export interface SshHostEntry {

@@ -7,6 +7,7 @@
 import { Command } from 'commander';
 import { spawn } from 'child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { isIPv6 } from 'net';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { createInterface } from 'readline/promises';
@@ -17,6 +18,7 @@ import {
   MAX_REGISTRY_BYTES,
   projectSshHostsPath,
   readSshHostFileEntries,
+  sshHostScopeSchema,
   userSshHostsPath,
   validateSshHostEntry,
   type SshHostEntry,
@@ -49,7 +51,8 @@ const COMMAND_TIMEOUT_MS = 30_000;
 const REGISTRY_LOCK_TIMEOUT_MS = 5_000;
 
 function parseScope(value: string | undefined): SshHostScope | undefined {
-  return value === 'user' || value === 'project' ? value : undefined;
+  const parsed = sshHostScopeSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
 }
 
 function registryPathFor(scope: SshHostScope): string {
@@ -104,7 +107,9 @@ function runCapture(command: string, args: string[], input = ''): Promise<{ ok: 
 
 /** ssh-keyscan expects a bare IPv6 address, not the bracketed form used in ssh targets. */
 function scanHost(host: string): string {
-  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (!host.startsWith('[') || !host.endsWith(']')) return host;
+  const inner = host.slice(1, -1);
+  return isIPv6(inner) ? inner : host;
 }
 
 /** The host key line that ssh-keyscan returns for the preferred key type. */
@@ -250,6 +255,18 @@ function isEntryNamed(entry: unknown, name: string): boolean {
   return typeof entry === 'object' && entry !== null && (entry as { name?: unknown }).name === name;
 }
 
+function isSameEntry(entry: unknown, expected: SshHostEntry): boolean {
+  if (typeof entry !== 'object' || entry === null) return false;
+  const raw = entry as Record<string, unknown>;
+  return (
+    raw.name === expected.name &&
+    raw.host === expected.host &&
+    raw.user === expected.user &&
+    raw.port === expected.port &&
+    raw.key === expected.key
+  );
+}
+
 async function addHost(name: string, host: string, options: AddOptions, confirm: ConfirmTrust): Promise<number> {
   const scope = parseScope(options.scope);
   if (scope === undefined) {
@@ -292,7 +309,18 @@ async function addHost(name: string, host: string, options: AddOptions, confirm:
     return true;
   });
   if (!added) return refuseTaken();
-  if (trustedLine !== undefined) addKnownHostLine(trustedLine);
+  if (trustedLine !== undefined) {
+    try {
+      addKnownHostLine(trustedLine);
+    } catch (error) {
+      await withRegistryLock(path, () => {
+        const entries = readSshHostFileEntries(path);
+        const remaining = entries.filter((entry) => !isSameEntry(entry, check.entry));
+        if (remaining.length !== entries.length) writeRegistryEntries(path, remaining);
+      });
+      throw error;
+    }
+  }
   console.log(`added ${name} to the ${scope} registry`);
   return 0;
 }
