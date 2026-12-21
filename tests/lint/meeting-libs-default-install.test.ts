@@ -24,6 +24,14 @@ describe('meeting libraries are not part of the default install', () => {
     }
   });
 
+  it('leaves them external in the CLI bundle', () => {
+    const buildCli = readFileSync(join(import.meta.dirname, '../../scripts/build-cli.mjs'), 'utf-8');
+    const external = buildCli.slice(buildCli.indexOf('const sharedExternal'), buildCli.indexOf('const cliConfig'));
+    for (const name of MEETING_LIBS) {
+      expect(external, `${name} in sharedExternal`).toContain(`'${name}'`);
+    }
+  });
+
   it('keeps them in devDependencies', () => {
     for (const name of MEETING_LIBS) {
       expect(pkg.devDependencies?.[name], `${name} in devDependencies`).toBeDefined();
