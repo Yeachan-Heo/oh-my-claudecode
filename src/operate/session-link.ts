@@ -97,17 +97,19 @@ export function sessionMarkerForPane(omcRoot: string, paneId: string): { session
 
 /**
  * Checks a saved link before a key is sent: the newest marker for the pane still names the linked session and,
- * unless `checkPid` is false (a respawned pane gets a new pid), the pane pid is the saved one.
+ * unless `checkPid` is false, the pane pid is the saved one. With `checkPid` false tmux is not asked at all: a respawned
+ * pane gets a new pid, and a dead pane may not be reported by pid.
  */
 export function verifySessionLink(omcRoot: string, link: SessionLink, options: { checkPid?: boolean } = {}): LinkCheck {
-  const found = findSessionForPane(omcRoot, link.paneId);
-  if (!found.ok) return { ok: false, reason: found.reason };
-  if (found.link.sessionId !== link.sessionId) {
-    return { ok: false, reason: `pane ${link.paneId} now belongs to session ${found.link.sessionId}, not ${link.sessionId}` };
+  const marker = newestMarkerForPane(omcRoot, link.paneId);
+  if (!marker) return { ok: false, reason: `no session start marker names pane ${link.paneId}` };
+  if (marker.sessionId !== link.sessionId) {
+    return { ok: false, reason: `pane ${link.paneId} now belongs to session ${marker.sessionId}, not ${link.sessionId}` };
   }
-  if ((options.checkPid ?? true) && found.link.panePid !== link.panePid) {
-    return { ok: false, reason: `pane pid changed from ${link.panePid} to ${found.link.panePid}` };
-  }
+  if (options.checkPid === false) return { ok: true };
+  const pid = panePid(link.paneId);
+  if (pid === null) return { ok: false, reason: `tmux does not report pane ${link.paneId}` };
+  if (pid !== link.panePid) return { ok: false, reason: `pane pid changed from ${link.panePid} to ${pid}` };
   return { ok: true };
 }
 
@@ -168,6 +170,12 @@ export async function startClaudeSession(options: StartSessionOptions): Promise<
     return { ok: false, reason: `could not start claude in a new pane: ${error instanceof Error ? error.message : String(error)}` };
   }
   if (!PANE_ID_PATTERN.test(paneId)) return { ok: false, reason: `tmux returned no pane id for ${command}` };
+  // Keep the pane when claude exits: a restart respawns this pane, and tmux would otherwise close it.
+  try {
+    tmuxExec(['set-option', '-w', '-t', paneId, 'remain-on-exit', 'on'], { stripTmux: true, stdio: 'pipe', timeout: 5000 });
+  } catch (error) {
+    return { ok: false, reason: `could not keep pane ${paneId} after its process exits: ${error instanceof Error ? error.message : String(error)}` };
+  }
 
   const deadline = now() + timeoutMs;
   for (;;) {

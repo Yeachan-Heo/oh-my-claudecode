@@ -141,6 +141,7 @@ describe('session link', () => {
         writeMarker(omcRoot, sessionId, { tmux_pane: '%9', transcript_path: '/t/new.jsonl' });
         return '%9\n';
       }
+      if (args[0] === 'set-option') return '';
       throw new Error(`unexpected tmux call: ${args.join(' ')}`);
     });
     const started = await startClaudeSession({
@@ -167,6 +168,7 @@ describe('session link', () => {
         writeMarker(omcRoot, 'sess-flagless', { tmux_pane: '%9' });
         return '%9\n';
       }
+      if (args[0] === 'set-option') return '';
       throw new Error(`unexpected tmux call: ${args.join(' ')}`);
     });
     const started = await startClaudeSession({
@@ -184,6 +186,7 @@ describe('session link', () => {
     tmuxExecMock.mockImplementation((args: string[]) => {
       if (args[0] === 'display-message') return '4242\n';
       if (args[0] === 'new-window') return '%9\n';
+      if (args[0] === 'set-option') return '';
       throw new Error(`unexpected tmux call: ${args.join(' ')}`);
     });
     const clock = fakeClock();

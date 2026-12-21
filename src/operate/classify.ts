@@ -23,6 +23,9 @@ export type PaneClass = (typeof PANE_CLASSES)[number];
 /** A pane and its transcript count as quiet after this long without a change. */
 export const QUIET_AFTER_MS = 120_000;
 
+/** The last non-empty lines of a screen: where the live prompt and the latest error or question are drawn. */
+export const SCREEN_TAIL_LINES = 12;
+
 /** The provider reports a failed request on screen. */
 export const API_ERROR_PATTERN = /API Error: ?\d{3}|overloaded_error|api_error/i;
 
@@ -48,20 +51,28 @@ export interface PaneObservation {
   lastEntry: TranscriptEntry;
 }
 
+function screenTail(content: string): string {
+  return content.split('\n').filter((line) => line.trim() !== '').slice(-SCREEN_TAIL_LINES).join('\n');
+}
+
 /**
- * One class for the observation. The order decides when several apply: a dead pane first, then a limit screen,
- * then a provider error, then a question on screen, then the quiet rules. Anything not decided yet is working.
+ * One class for the observation. The order decides when several apply: a dead pane first, then a limit screen, then,
+ * once the pane and its transcript are quiet, a provider error, a full context, a question on the last lines of the
+ * screen, and the quiet rules. Anything not decided yet is working. Earlier output and a working pane carry the same
+ * words, so the error and question patterns only count on a quiet screen.
  */
 export function classify(observation: PaneObservation): PaneClass {
   if (!observation.paneAlive) return 'pane_dead';
   if (observation.analysis.isBlocked) return 'rate_limited';
-  if (API_ERROR_PATTERN.test(observation.content)) return 'api_error';
-  if (CONTEXT_FULL_PATTERN.test(observation.content)) return 'context_full';
-  if (observation.state.kind === 'trust' || ASKS_FOR_INPUT_PATTERNS.some((pattern) => pattern.test(observation.content))) {
-    return 'awaiting_input';
-  }
   const transcriptQuiet = observation.transcriptUnchangedMs === null || observation.transcriptUnchangedMs >= QUIET_AFTER_MS;
-  if (observation.paneUnchangedMs >= QUIET_AFTER_MS && transcriptQuiet) {
+  const quiet = observation.paneUnchangedMs >= QUIET_AFTER_MS && transcriptQuiet;
+  if (quiet) {
+    const screen = screenTail(observation.content);
+    if (API_ERROR_PATTERN.test(screen)) return 'api_error';
+    if (CONTEXT_FULL_PATTERN.test(screen)) return 'context_full';
+    if (observation.state.kind === 'trust' || ASKS_FOR_INPUT_PATTERNS.some((pattern) => pattern.test(screen))) {
+      return 'awaiting_input';
+    }
     return observation.lastEntry === 'assistant_text' ? 'completed' : 'stalled';
   }
   return 'working';

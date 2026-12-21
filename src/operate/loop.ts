@@ -126,7 +126,6 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
   const clock = options.clock ?? realClock;
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
   const state = initial;
-  const link = linkOf(state);
 
   const finish = (status: OperateStatus, reason: string | null = null): OperateState => {
     state.status = status;
@@ -139,7 +138,7 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
   state.reason = null;
 
   if (!state.promptSent) {
-    const check = verifySessionLink(options.omcRoot, link);
+    const check = verifySessionLink(options.omcRoot, linkOf(state));
     if (!check.ok) return finish('blocked', check.reason);
     const outcome = sendToPaneOutcome(state.paneId, startPrompt(state.goal));
     state.lastSend = outcome;
@@ -167,7 +166,7 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
     }
 
     if (cls === 'rate_limited') {
-      const check = verifySessionLink(options.omcRoot, link);
+      const check = verifySessionLink(options.omcRoot, linkOf(state));
       if (!check.ok) return finish('blocked', check.reason);
       // The rate-limit daemon of `omc wait` resumes panes it finds blocked. Without it, the loop resumes once per limit screen.
       if (isDaemonRunning()) {
@@ -191,8 +190,9 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
       if (used >= state.maxRepairsPerClass || state.repairs.total >= state.maxRepairs) {
         return finish('budget_exhausted', `restarts of the pane: ${used} of ${state.maxRepairsPerClass}; in total: ${state.repairs.total} of ${state.maxRepairs}`);
       }
-      // The pid of a respawned pane changes, so only the marker is checked here.
-      const check = verifySessionLink(options.omcRoot, link, { checkPid: false });
+      // The pid of a respawned pane changes, and tmux may not report a dead pane by pid: only the marker is checked here.
+      // A restart needs the pane to outlive its process: path B keeps it with remain-on-exit, and path A keeps the shell.
+      const check = verifySessionLink(options.omcRoot, linkOf(state), { checkPid: false });
       if (!check.ok) return finish('blocked', check.reason);
       // The receipt comes first: a restart replaces the process, and nothing is restarted without a receipt that reads back.
       const receipt = writeRestartReceipt(options.omcRoot, buildRestartReceipt(state, options.cwd));
@@ -240,7 +240,7 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
       );
     }
 
-    const check = verifySessionLink(options.omcRoot, link);
+    const check = verifySessionLink(options.omcRoot, linkOf(state));
     if (!check.ok) return finish('blocked', check.reason);
     const outcome = sendToPaneOutcome(state.paneId, singleLine(text));
     state.lastSend = outcome;

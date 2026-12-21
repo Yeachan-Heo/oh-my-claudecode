@@ -139,9 +139,13 @@ export function saveOperateState(omcRoot: string, state: OperateState): void {
   writeOperateState(omcRoot, state);
 }
 
-/** Stores a state as it is, with its stop request cleared. For `omc operate resume`. */
+/**
+ * Stores a state for a new observation window: the stop request is cleared and the window counts from zero again, so a
+ * run that closed its window gets a full window. Repairs and their budgets carry over. For `omc operate resume`.
+ */
 export function resumeOperateState(omcRoot: string, state: OperateState): void {
   state.stopRequested = false;
+  state.iteration = 0;
   writeOperateState(omcRoot, state);
 }
 
