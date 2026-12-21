@@ -9,9 +9,10 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { stripPrivate } from './private-tags.mjs';
+import { providerLib } from './provider-lib.mjs';
 
 const require = createRequire(import.meta.url);
-const { mask } = require('../provider/lib/redact.cjs');
+const { mask } = providerLib('redact.cjs');
 
 export const EVENTS_FILE = 'events.db';
 export const DEFAULT_MAX_CALLS = 10;

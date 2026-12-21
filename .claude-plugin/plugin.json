@@ -63,6 +63,7 @@
     "./skills/interrogate/",
     "./skills/ketchup/",
     "./skills/ketchup-video/",
+    "./skills/knowledge-agent/",
     "./skills/launch/",
     "./skills/loft/",
     "./skills/maintain-formal-verification-skill/",

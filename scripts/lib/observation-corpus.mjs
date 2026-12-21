@@ -6,13 +6,12 @@
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { modelText } from './observer.mjs';
 import { closeEvents, observationRows, observationStoreUnavailableReason, openEvents } from './observation-store.mjs';
+import { providerLib } from './provider-lib.mjs';
 
-const require = createRequire(import.meta.url);
-const { childBinary, childEnv, startChild } = require('../provider/lib/claude-child.cjs');
+const { childBinary, childEnv, startChild } = providerLib('claude-child.cjs');
 
 export const CORPUS_MODEL = 'sonnet';
 export const CORPUS_DEFAULT_LIMIT = 50;

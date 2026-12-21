@@ -5,11 +5,11 @@
  * data: only the XML elements named below are read from it.
  */
 import { appendFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { acquireLease, newLeaseOwner, releaseLease } from './auto-memory-store.mjs';
 import { closeStore, openStore, upsert } from './fts-store.mjs';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
+import { providerLib } from './provider-lib.mjs';
 import {
   addCall,
   BATCH_EVENTS,
@@ -32,8 +32,7 @@ import {
   summaryRows,
 } from './observation-store.mjs';
 
-const require = createRequire(import.meta.url);
-const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
+const { runClaudeChild } = providerLib('claude-child.cjs');
 
 export const OBSERVER_MODEL = 'haiku';
 const TITLE_CHARS = 200;

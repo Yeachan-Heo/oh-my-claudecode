@@ -1009,6 +1009,14 @@ function grepContextPreCheck(targetPath, env = process.env) {
   return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
 }
 
+// observation-capture.mjs and memory-bridge-pretool.mjs are off unless OMC_OBSERVATIONS=1. They are registered for every tool call,
+// so with the switch off run.cjs exits here and starts no child for them. Returns 0 to exit, or null to run the hook.
+const OBSERVATION_HOOKS = new Set(['observation-capture.mjs', 'memory-bridge-pretool.mjs']);
+function observationsPreCheck(targetPath, env = process.env) {
+  if (!OBSERVATION_HOOKS.has(basename(targetPath))) return null;
+  return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
+}
+
 async function runWorker(targetPath, manifestHook, timeoutMs) {
   let worker;
   let terminal = false;
@@ -1169,7 +1177,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || observationsPreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1246,6 +1254,7 @@ module.exports = {
   disableOmcPreCheck,
   grepContextPreCheck,
   accountsNoticePreCheck,
+  observationsPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,
