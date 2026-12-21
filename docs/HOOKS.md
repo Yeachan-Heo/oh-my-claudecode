@@ -725,6 +725,7 @@ Opt-in rules for `Bash` calls, default off. `OMC_BASH_INTERCEPT` is a comma-sepa
 |----------|---------|-------------|
 | `OMC_BASH_INTERCEPT` | unset (off) | `cat`, `sed`, `tail`, `tail-strip`, `head`, `search`. The suggested starting set is `cat,sed,tail`. |
 | `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `bash-intercept.jsonl`. |
+| `OMC_RTK` | unset (off) | Set to `1` to rewrite a `Bash` command through rtk (`rtk rewrite`), so the output the model reads is shorter. Needs rtk 0.25.0 or newer on `PATH`. **Not safe with ask rules on an older rtk:** an rtk that does not read `RTK_REWRITE_HOST` (rtk-ai/rtk#4646, still open) rewrites a command past the user's `ask` rule, so an `allow` rule for `rtk` lets it run without the prompt. Off in auto permission mode, on the Codex path, and for a command that carries a secret placeholder. `RTK_DISABLED` set to any value turns it off. Every rtk call runs with `RTK_REWRITE_HOST=claude`; an rtk release that reads it leaves a command that an ask rule decides unrewritten. |
 
 Both kinds of rule read the same words as the role bash guard (`splitSimpleCommands`). A `$'...'` word is matched on its decoded value, so `$'\x63at' f.txt` is a `cat` read. A text with a `$'...'` word that does not decode is left alone, as any text the splitter cannot read is (see the role bash guard for the escapes); `producer $'x\ty' | tail -5` is not rewritten.
 
