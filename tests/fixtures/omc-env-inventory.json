@@ -742,11 +742,11 @@
       "class": "public"
     },
     {
-      "name": "OMC_RULES_NATIVE_DEDUPE",
+      "name": "OMC_RTK_CHECK",
       "class": "public"
     },
     {
-      "name": "OMC_RTK_CHECK",
+      "name": "OMC_RULES_NATIVE_DEDUPE",
       "class": "public"
     },
     {
