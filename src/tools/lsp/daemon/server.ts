@@ -107,12 +107,20 @@ interface SocketIdentity {
   ino: number;
 }
 
-/** The address to bind: a bare relative name such as `.0` is a port number to listen(), so give only that case a path prefix. */
+/** The address to bind: listen() reads any numeric string as a port, so give a bare numeric name a path prefix. */
 function stagingBindPath(stagingPath: string): string {
   if (path.isAbsolute(stagingPath) || path.dirname(stagingPath) !== '.') return stagingPath;
-  const numeric = Number(stagingPath);
-  if (Number.isNaN(numeric) || numeric % 1 !== 0) return stagingPath;
+  if (!Number.isFinite(Number(stagingPath))) return stagingPath;
   return `.${path.sep}${stagingPath}`;
+}
+
+function lstatIfExists(entryPath: string): fs.Stats | undefined {
+  try {
+    return fs.lstatSync(entryPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
 }
 
 function lstatIdentity(entryPath: string): SocketIdentity {
@@ -166,6 +174,8 @@ interface PidRecord {
   startTime?: number;
   protocol?: number;
   staging?: StagingRecord;
+  /** Set when a failed start kept this record so a later start can reclaim the staging entry it could not remove. */
+  failed?: boolean;
 }
 
 function readStagingRecord(value: unknown): StagingRecord | undefined {
@@ -185,6 +195,7 @@ function readPidRecord(pidPath: string): PidRecord | null {
       startTime?: unknown;
       protocol?: unknown;
       staging?: unknown;
+      failed?: unknown;
     };
     if (typeof value.pid !== 'number') return null;
     return {
@@ -192,6 +203,7 @@ function readPidRecord(pidPath: string): PidRecord | null {
       startTime: typeof value.startTime === 'number' ? value.startTime : undefined,
       protocol: typeof value.protocol === 'number' ? value.protocol : undefined,
       staging: readStagingRecord(value.staging),
+      failed: value.failed === true ? true : undefined,
     };
   } catch {
     return null;
@@ -217,8 +229,15 @@ function writePidRecord(pidPath: string, record: PidRecord): void {
     if (!stat.isSocket()) return;
     if (typeof staging.dev === 'number' && typeof staging.ino === 'number') {
       if (stat.dev !== staging.dev || stat.ino !== staging.ino) return;
-    } else if (await socketAnswers(staging.path)) {
-      return;
+    } else {
+      let answers: boolean;
+      try {
+        answers = await socketAnswers(staging.path);
+      } catch {
+        // The retained absolute path can exceed the Unix limit for a daemon that bound a relative address; keep the entry.
+        return;
+      }
+      if (answers) return;
     }
     fs.rmSync(staging.path, { force: true });
   } catch (error) {
@@ -241,7 +260,7 @@ async function claimPidFile(pidPath: string, record: PidRecord): Promise<PidReco
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
     const stale = readPidRecord(pidPath);
-    if (stale && (await isProcessAlive(stale.pid, stale.startTime))) {
+    if (stale && !stale.failed && (await isProcessAlive(stale.pid, stale.startTime))) {
       throw new Error(`an LSP daemon is already running as pid ${stale.pid}`);
     }
     // Carry the dead daemon's staging socket into this claim. If this process dies before the stale socket is reclaimed, the
@@ -407,6 +426,11 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     if (await socketAnswers(options.socketPath)) {
       throw new Error(`an LSP daemon already answers at ${options.socketPath}`);
     }
+    const endpoint = lstatIfExists(options.socketPath);
+    if (endpoint && !endpoint.isSocket()) {
+      // A refused connect also happens for a regular file, which must never be deleted as if it were a stale socket.
+      throw new Error(`refusing to replace a non-socket entry at ${options.socketPath}`);
+    }
     fs.rmSync(options.socketPath, { force: true });
     // Node unlinks the pathname passed to listen() when the server closes. Bind a private staging name and publish it only
     // after setup, so closing this listener can never remove a replacement socket that another daemon published. Bind the
@@ -448,9 +472,11 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
         rollbackCleanupFailed = true;
       }
     }
-    // A claim that names a staging entry this rollback could not remove is the only record of it, so it is kept.
-    if (ownsPidFile(options.pidPath) && !rollbackCleanupFailed) {
-      if (!reclaimedStale && stalePid?.staging) writePidRecord(options.pidPath, stalePid);
+    // A claim that names a staging entry this rollback could not remove is the only record of it, so it is kept in a failed
+    // state that the next start can take over even while this process lives.
+    if (ownsPidFile(options.pidPath)) {
+      if (rollbackCleanupFailed) writePidRecord(options.pidPath, { ...pidRecord, failed: true });
+      else if (!reclaimedStale && stalePid?.staging) writePidRecord(options.pidPath, stalePid);
       else fs.rmSync(options.pidPath, { force: true });
     }
     throw error;
@@ -475,9 +501,9 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   const teardown = async (): Promise<void> => {
     clearIdle();
     for (const socket of sockets) socket.destroy();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (!filesRemoved) {
-      const removeOwnedFiles = (): void => {
+    const closeAndRemove = async (): Promise<void> => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (!filesRemoved) {
         // Only the files that this daemon wrote are removed: a daemon that replaced this one's pid file is left alone.
         if (ownsPidFile(options.pidPath)) {
           if (process.platform !== 'win32') {
@@ -487,16 +513,17 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
           }
           fs.rmSync(options.pidPath, { force: true });
         }
-      };
-      if (process.platform === 'win32') {
-        removeOwnedFiles();
-      } else {
-        const lockPath = startupLockPath(options.socketPath);
-        if (lockPath) await withProcessIdentityFileLock(lockPath, removeOwnedFiles);
-        else removeOwnedFiles();
+        // Cleanup is final before onExit runs, so a later retry cannot remove a replacement daemon's files.
+        filesRemoved = true;
       }
-      // Cleanup is final before onExit runs, so a later retry cannot remove a replacement daemon's files.
-      filesRemoved = true;
+    };
+    if (process.platform === 'win32') {
+      await closeAndRemove();
+    } else {
+      const lockPath = startupLockPath(options.socketPath);
+      // The lock is taken before the listener closes so a replacement cannot rebind the freed staging inode before cleanup.
+      if (lockPath) await withProcessIdentityFileLock(lockPath, closeAndRemove);
+      else await closeAndRemove();
     }
     clearStopRetry();
     if (!exitNotified) {

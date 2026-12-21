@@ -411,9 +411,8 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
     lockControl.failShutdown = 1;
     await expect(server.close()).rejects.toThrow('process_identity_lock_timeout');
     expect(fs.existsSync(paths.pidPath)).toBe(true);
-
-    // A failed unlink while the listener closed leaves the staging pathname behind; recreate that state with the listener inode.
-    fs.linkSync(paths.socketPath, stagingPath);
+    // The listener and its staging entry survive a lock failure, so a retry has to clean both up.
+    expect(fs.existsSync(stagingPath)).toBe(true);
 
     await server.close();
 
@@ -434,17 +433,16 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
 
     lockControl.failShutdown = 1;
     await expect(server.close()).rejects.toThrow('process_identity_lock_timeout');
-    // The listener already unlinked its staging name; restore that retained entry so teardown has to remove it.
-    fs.linkSync(paths.socketPath, stagingPath);
+    // The listener still owns its staging entry; fail the removal of the public link on the retry.
     fsControl.failRm.set(
-      stagingPath,
+      paths.socketPath,
       Object.assign(new Error('staging removal failed'), { code: 'EIO' }),
     );
 
     await expect(server.close()).rejects.toThrow('staging removal failed');
     expect(onExit).not.toHaveBeenCalled();
     expect(fs.existsSync(paths.pidPath)).toBe(true);
-    expect(fs.existsSync(stagingPath)).toBe(true);
+    expect(fs.existsSync(paths.socketPath)).toBe(true);
 
     await server.close();
 
@@ -522,6 +520,61 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
     expect(record.staging?.path).toBe(path.resolve(stagingPath));
     expect(typeof record.staging?.dev).toBe('number');
     expect(typeof record.staging?.ino).toBe('number');
+
+    // The retained failed claim must not block the next start from reclaiming the entry it recorded.
+    fsControl.failLstat.clear();
+    fsControl.failLink.clear();
+    cryptoControl.bytes = [0];
+    await serve(paths, [hoverTool()]);
+    const retried = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as {
+      pid?: unknown;
+      failed?: unknown;
+    };
+    expect(retried.pid).toBe(process.pid);
+    expect(retried.failed).toBeUndefined();
+    const entries = fs.readdirSync(paths.dir).sort();
+    expect(entries.filter((name) => !name.startsWith('.'))).toEqual([
+      path.basename(paths.pidPath),
+      'd.sock',
+    ]);
+    expect(entries.filter((name) => name.startsWith('.'))).toHaveLength(1);
+  });
+
+  it.each([
+    ['.0', 0x00],
+    ['.1', 0x10],
+    ['.f', 0xf0],
+  ])('binds the bare relative staging name %s as a socket path', async (name, byte) => {
+    const paths = pathsIn(`relative-staging-${name.slice(1)}`);
+    const previousCwd = process.cwd();
+    cryptoControl.bytes = [byte];
+    process.chdir(paths.dir);
+    try {
+      const server = await serve({ dir: paths.dir, socketPath: 'ss', pidPath: paths.pidPath }, [hoverTool()]);
+      const record = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as { staging?: { path?: string } };
+      expect(record.staging?.path).toBe(path.join(paths.dir, name));
+      const connection = await connect({ dir: paths.dir, socketPath: 'ss', pidPath: paths.pidPath });
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+        content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+      });
+      await server.close();
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('refuses to replace a regular file at the socket path', async () => {
+    const paths = pathsIn('non-socket-endpoint');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const endpoint = path.join(paths.dir, 'ss');
+    fs.writeFileSync(endpoint, 'keep me');
+
+    await expect(
+      startLspDaemonServer({ socketPath: endpoint, pidPath: paths.pidPath, tools: [hoverTool()] }),
+    ).rejects.toThrow('refusing to replace a non-socket entry');
+
+    expect(fs.readFileSync(endpoint, 'utf8')).toBe('keep me');
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
   });
 
   it('keeps a directory-qualified relative staging bind within the pathname limit', async () => {

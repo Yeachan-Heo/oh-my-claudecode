@@ -28,6 +28,19 @@ vi.mock('fs', async (importOriginal) => {
 const harness = createDaemonTestHarness();
 const { servers, connections, pathsIn, listenWith, hoverTool, serve, connect, rawConnect } = harness;
 
+/** Leaves a socket file at entryPath that no listener serves, as a daemon killed after binding would. */
+async function createStaleSocket(entryPath: string): Promise<void> {
+  const tempPath = path.join(path.dirname(entryPath), '.s');
+  fs.rmSync(tempPath, { force: true });
+  const server = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(tempPath, resolve);
+  });
+  fs.renameSync(tempPath, entryPath);
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
 beforeEach(() => {
   harness.setup();
 });
@@ -55,7 +68,7 @@ describe('LSP daemon start and attach failures', () => {
     const paths = pathsIn('crashed');
     // No process has this pid: the files are what a daemon killed with SIGKILL leaves behind.
     fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1 }), { mode: 0o600 });
-    if (process.platform !== 'win32') fs.writeFileSync(paths.socketPath, '');
+    if (process.platform !== 'win32') await createStaleSocket(paths.socketPath);
 
     await serve(paths, [hoverTool()]);
 
@@ -85,7 +98,7 @@ describe('LSP daemon start and attach failures', () => {
   it('concurrent starts after a crash leave one daemon and its pid file', async () => {
     const paths = pathsIn('concurrent-recovery');
     fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1 }), { mode: 0o600 });
-    if (process.platform !== 'win32') fs.writeFileSync(paths.socketPath, '');
+    if (process.platform !== 'win32') await createStaleSocket(paths.socketPath);
     const options = { socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] };
 
     const results = await Promise.allSettled([startLspDaemonServer(options), startLspDaemonServer(options)]);
