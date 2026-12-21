@@ -256,18 +256,6 @@ function isEntryNamed(entry: unknown, name: string): boolean {
   return typeof entry === 'object' && entry !== null && (entry as { name?: unknown }).name === name;
 }
 
-function isSameEntry(entry: unknown, expected: SshHostEntry): boolean {
-  if (typeof entry !== 'object' || entry === null) return false;
-  const raw = entry as Record<string, unknown>;
-  return (
-    raw.name === expected.name &&
-    raw.host === expected.host &&
-    raw.user === expected.user &&
-    raw.port === expected.port &&
-    raw.key === expected.key
-  );
-}
-
 async function addHost(
   name: string,
   host: string,
@@ -299,7 +287,8 @@ async function addHost(
   if (nameTaken(readSshHostFileEntries(path))) return refuseTaken();
 
   // The key is confirmed before anything is written. The registry is read again after the prompt, which can wait for
-  // a long time, so an entry added meanwhile is kept. known_hosts changes only after the registry is written.
+  // a long time, so an entry added meanwhile is kept. known_hosts changes only after the registry is written, under
+  // the same lock, so a failed known_hosts write restores the previous entries without racing another writer.
   let trustedLine: string | undefined;
   if (options.trustHost === true) {
     trustedLine = await confirmHostKey(check.entry, confirm, commandTimeoutMs);
@@ -313,21 +302,17 @@ async function addHost(
     const entries = readSshHostFileEntries(path);
     if (nameTaken(entries)) return false;
     writeRegistryEntries(path, [...entries, check.entry]);
+    if (trustedLine !== undefined) {
+      try {
+        addKnownHostLine(trustedLine);
+      } catch (error) {
+        writeRegistryEntries(path, entries);
+        throw error;
+      }
+    }
     return true;
   });
   if (!added) return refuseTaken();
-  if (trustedLine !== undefined) {
-    try {
-      addKnownHostLine(trustedLine);
-    } catch (error) {
-      await withRegistryLock(path, () => {
-        const entries = readSshHostFileEntries(path);
-        const remaining = entries.filter((entry) => !isSameEntry(entry, check.entry));
-        if (remaining.length !== entries.length) writeRegistryEntries(path, remaining);
-      });
-      throw error;
-    }
-  }
   console.log(`added ${name} to the ${scope} registry`);
   return 0;
 }

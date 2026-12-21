@@ -10,6 +10,47 @@ import { delimiter, join } from 'path';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
 import { sshCommand } from '../ssh.js';
 
+const readlineMock = vi.hoisted(() => ({
+  answers: [] as Array<string | Error>,
+  questions: [] as string[],
+  closeCount: 0,
+}));
+
+vi.mock('readline/promises', () => ({
+  createInterface: () => ({
+    question: async (question: string) => {
+      readlineMock.questions.push(question);
+      const next = readlineMock.answers.shift();
+      if (next instanceof Error) throw next;
+      if (next === undefined) throw new Error('no fake readline answer');
+      return next;
+    },
+    close: () => {
+      readlineMock.closeCount += 1;
+    },
+  }),
+}));
+
+const fsMock = vi.hoisted(() => ({
+  onKnownHostsRead: null as (() => void) | null,
+}));
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    readFileSync: ((...args: unknown[]) => {
+      const target = args[0];
+      if (typeof target === 'string' && target.endsWith('known_hosts') && fsMock.onKnownHostsRead) {
+        const hook = fsMock.onKnownHostsRead;
+        fsMock.onKnownHostsRead = null;
+        hook();
+      }
+      return (actual.readFileSync as (...readArgs: unknown[]) => unknown)(...args);
+    }) as typeof actual.readFileSync,
+  };
+});
+
 const posix = process.platform !== 'win32';
 
 let root: string;
@@ -45,6 +86,17 @@ async function run(args: string[], confirm?: (question: string) => Promise<boole
   await sshCommand({ confirm }).parseAsync(args, { from: 'user' });
 }
 
+async function runWithTty(args: string[], answers: Array<string | Error>): Promise<void> {
+  const savedTty = process.stdin.isTTY;
+  Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+  readlineMock.answers.push(...answers);
+  try {
+    await sshCommand().parseAsync(args, { from: 'user' });
+  } finally {
+    Object.defineProperty(process.stdin, 'isTTY', { value: savedTty, configurable: true });
+  }
+}
+
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-ssh-cli-'));
   repo = join(root, 'repo');
@@ -61,6 +113,10 @@ beforeEach(() => {
   logs = [];
   errors = [];
   process.exitCode = undefined;
+  readlineMock.answers.length = 0;
+  readlineMock.questions.length = 0;
+  readlineMock.closeCount = 0;
+  fsMock.onKnownHostsRead = null;
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
     logs.push(args.map(String).join(' '));
   });
@@ -416,6 +472,88 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     expect(errors.join('\n')).toContain('host key not trusted');
     expect(existsSync(knownHostsPath())).toBe(false);
     expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('adds the host after a yes from the production TTY prompt', async () => {
+    await runWithTty(['add', 'prod', 'example.com', '--trust-host'], ['yes']);
+    expect(process.exitCode).toBeUndefined();
+    expect(readlineMock.questions).toHaveLength(1);
+    expect(readlineMock.questions[0]).toContain('SHA256:fakefingerprint');
+    expect(readlineMock.questions[0]).toContain('Add it to known_hosts?');
+    expect(readlineMock.closeCount).toBe(1);
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com' }]);
+    expect(readFileSync(knownHostsPath(), 'utf8')).toBe('example.com ssh-ed25519 AAAAFAKE\n');
+  });
+
+  it('refuses after a no from the production TTY prompt and closes the interface', async () => {
+    await runWithTty(['add', 'prod', 'example.com', '--trust-host'], ['no']);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('host key not trusted');
+    expect(readlineMock.closeCount).toBe(1);
+    expect(existsSync(knownHostsPath())).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('closes the TTY interface and writes nothing when the prompt rejects', async () => {
+    await runWithTty(['add', 'prod', 'example.com', '--trust-host'], [new Error('prompt failed')]);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('prompt failed');
+    expect(readlineMock.closeCount).toBe(1);
+    expect(existsSync(knownHostsPath())).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('writes nothing when ssh-keyscan cannot be spawned', async () => {
+    rmSync(join(bin, 'ssh-keyscan'));
+    process.env.PATH = bin;
+    const confirm = vi.fn(async () => true);
+    const started = Date.now();
+    await sshCommand({ confirm, commandTimeoutMs: 30_000 }).parseAsync(
+      ['add', 'prod', 'example.com', '--trust-host'],
+      { from: 'user' },
+    );
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('ssh-keyscan failed');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(existsSync(knownHostsPath())).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('writes nothing when ssh-keygen cannot be spawned', async () => {
+    rmSync(join(bin, 'ssh-keygen'));
+    process.env.PATH = bin;
+    const confirm = vi.fn(async () => true);
+    const started = Date.now();
+    await sshCommand({ confirm, commandTimeoutMs: 30_000 }).parseAsync(
+      ['add', 'prod', 'example.com', '--trust-host'],
+      { from: 'user' },
+    );
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('ssh-keygen failed');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(existsSync(knownHostsPath())).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('holds the registry lock while updating known_hosts', async () => {
+    mkdirSync(join(root, 'home', '.ssh'), { recursive: true });
+    writeFileSync(knownHostsPath(), 'other.example ssh-ed25519 OLDKEY\n');
+    let lockHeld = false;
+    fsMock.onKnownHostsRead = () => {
+      const lock = acquireFileLockSync(lockPathFor(userRegistryPath()), { timeoutMs: 0 });
+      lockHeld = lock === null;
+      if (lock) releaseFileLockSync(lock);
+    };
+    try {
+      await run(['add', 'prod', 'example.com', '--trust-host'], async () => true);
+    } finally {
+      fsMock.onKnownHostsRead = null;
+    }
+    expect(lockHeld).toBe(true);
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com' }]);
   });
 });
 
