@@ -14,8 +14,8 @@
  * Chromium values are read on Linux only. Their encryption is decrypted with the v10 key (fixed) or
  * the v11 key (keyring); from cookie database schema version 24 the plaintext starts with the SHA-256 of
  * the host key, which is checked and removed. A value that does not decrypt to printable ASCII is refused, not guessed.
- * The live-profile guard covers the common Linux locations of Firefox, Chromium, Chrome, Brave, Edge and Vivaldi
- * (after resolving links); a profile elsewhere is not checked.
+ * The live-profile guard covers the common locations of Firefox on Linux, macOS and Windows, and of Chromium, Chrome,
+ * Brave, Edge and Vivaldi on Linux (after resolving links); a profile elsewhere is not checked.
  * Exit codes: 0 written, 2 usage error, 3 refused, 1 other failure.
  */
 import { spawnSync } from 'node:child_process';
@@ -90,6 +90,8 @@ function liveRoots(env) {
     join(home, '.mozilla', 'firefox'),
     join(home, 'snap', 'firefox', 'common', '.mozilla', 'firefox'),
     join(home, '.var', 'app', 'org.mozilla.firefox', '.mozilla', 'firefox'),
+    join(home, 'Library', 'Application Support', 'Firefox'),
+    join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'Mozilla', 'Firefox'),
     join(home, 'snap', 'chromium', 'common', 'chromium'),
     ...configs.flatMap((config) => CHROMIUM_CONFIG_NAMES.map((name) => join(config, name))),
   ];
