@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { redactTokens } from '../notifications/redact.js';
+import { redactReplyTokens } from '../notifications/redact.js';
 import {
   discoverTeamMissionBoardState,
   listMissionBoardSessionIds,
@@ -55,7 +55,7 @@ export function collectMissionBoardSnapshot(directory: string, sessionIds: strin
  * tokens) are masked too.
  */
 function redactStrings<T>(value: T): T {
-  if (typeof value === 'string') return redactTokens(value, { tokenShapedAuthorization: true }) as T;
+  if (typeof value === 'string') return redactReplyTokens(value) as T;
   if (Array.isArray(value)) return value.map((item) => redactStrings(item)) as T;
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactStrings(item)])) as T;
