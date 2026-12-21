@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 
 import { makeCase, checkCase, seededRandom } from './jev-state-mask-cases.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
-import { JevStateFieldOmittedError, JevStateMaskError, KEY_OMITTED, LINE_EXTENSION, MAX_STATE_CHARS, MAX_STATE_DEPTH, MAX_STATE_NODES, PATH_TAIL, RUN_EXTENSION, SECRET_PATH, TOKEN_CHAR, WINDOW_MARGIN, maskJevState, normalizeKey, treatment } from '../../scripts/lib/jev-state-mask.mjs';
+import { COMPACTION_SECRET_PATH, JevStateFieldOmittedError, JevStateMaskError, KEY_OMITTED, LINE_EXTENSION, MAX_STATE_CHARS, MAX_STATE_DEPTH, MAX_STATE_NODES, PATH_TAIL, RUN_EXTENSION, SECRET_PATH, TOKEN_CHAR, WINDOW_MARGIN, maskJevState, normalizeKey, treatment } from '../../scripts/lib/jev-state-mask.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const GHP = 'ghp_' + 'A'.repeat(36);
@@ -1488,5 +1488,46 @@ describe('SECRET_PATH', () => {
       }
     }
     expect(caught).toBeGreaterThan(15);
+  });
+
+  it('matches the compaction expression exactly on its part of SECRET_PATH, both ways, for a corpus and random strings', () => {
+    const original = compactionPath();
+    const tests = readFileSync(join(root, 'src', '__tests__', 'jev-compaction-module.test.mjs'), 'utf8');
+    const corpus = [...tests.matchAll(/'([^'\n]{3,120})'/g)].map((m) => m[1]);
+    // fragments that reach every alternative of the compaction expression, joined by random separators
+    const parts = ['/', '\\', ' ', '"', "'", '`', '=', ';', ',', ':', '.', '-', '_', '*', '~', '!', '#', '?', '1', '0',
+      'a', 'B', 'x', '.ssh', 'ssh', '.aws', 'id_rsa', 'id_ed25519', 'id_rsa.pub', 'known_hosts', 'config', 'config.d', 'keys',
+      '.bak', 'bak', 'old', 'prod', 'secrets', 'app', 'netrc', '.netrc', '_netrc', 'credentials', '.env', '.envrc', '.env.example',
+      'example', 'prod.env', 'my-app', 'env', 'ctx', '.git-credentials', '.config', 'gh', 'hosts.yml', '.credentials.json', 'x'.repeat(90)];
+    const next = seededRandom(20261219);
+    const random = Array.from({ length: 3000 }, () => {
+      let s = '';
+      const n = 1 + Math.floor(next() * 8);
+      for (let i = 0; i < n; i++) s += parts[Math.floor(next() * parts.length)];
+      return s;
+    });
+    let agree = 0;
+    let caught = 0;
+    for (const text of [...corpus, ...random]) {
+      const want = original.test(text);
+      expect(COMPACTION_SECRET_PATH.test(text), JSON.stringify(text)).toBe(want);
+      agree++;
+      if (want) caught++;
+    }
+    expect(agree).toBeGreaterThan(3000);
+    expect(caught).toBeGreaterThan(20);
+  });
+
+  it('stays fast on a long run of digits and dashes, which every anchor-first alternative starts on', () => {
+    const runs = ['1'.repeat(1_000_000), '1-'.repeat(500_000), '0_-'.repeat(333_333)];
+    for (const text of runs) {
+      const times = [];
+      for (let i = 0; i < 3; i++) {
+        const started = performance.now();
+        expect(SECRET_PATH.test(text)).toBe(false);
+        times.push(performance.now() - started);
+      }
+      expect(Math.min(...times)).toBeLessThan(1000);
+    }
   });
 });
