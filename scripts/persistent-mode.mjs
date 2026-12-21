@@ -2167,6 +2167,11 @@ async function main() {
       );
       childRalphRelease = null;
     };
+    // A release (continue: true) of this Stop writes the deferred child Ralph row; a block or a halt does not.
+    const emitStop = (output) => {
+      if (output.continue === true) writeChildRalphRelease();
+      emit(output);
+    };
 
     // Priority 1: Ralph Loop (explicit persistence mode)
     // Skip if state is stale (older than 2 hours) - prevents blocking new sessions
@@ -2347,7 +2352,7 @@ async function main() {
           // and the block counter and the progress state are left as they are.
           if (stopBackgroundWaitEnabled() && waitsOnBackgroundWork(data)) {
             writeStopReleaseRow({ action: "stop-background-wait", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
-            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the session waits on its own background work (background_tasks/session_crons); the block counter is not spent." });
+            emitStop({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the session waits on its own background work (background_tasks/session_crons); the block counter is not spent." });
             return;
           }
 
@@ -2358,7 +2363,7 @@ async function main() {
           if (isAcknowledgedBlockedExit(lastMessage)) {
             writeStopReleaseRow({ action: "stop-acknowledged-exit", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
             writeStopEndRow("blocked-with-reason", progressState.totalBlocks, sessionId, stateDir);
-            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: acknowledged blocked exit; the block counter is not spent." });
+            emitStop({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: acknowledged blocked exit; the block counter is not spent." });
             return;
           }
 
@@ -2382,12 +2387,12 @@ async function main() {
               if (newCountProvider > maxReinforcements) {
                 writeStopReleaseRow({ action: "stop-step-limit", totalBlocks: totalBlocksAfter, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
                 writeStopEndRow("step-budget", totalBlocksAfter, sessionId, stateDir);
-                emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the limit of " + maxReinforcements + " ultragoal reinforcements is exhausted (block " + newCountProvider + ")." });
+                emitStop({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the limit of " + maxReinforcements + " ultragoal reinforcements is exhausted (block " + newCountProvider + ")." });
                 return;
               }
               ultragoal.state.reinforcement_count = newCountProvider; // the blocked path counts toward the ceiling
               if (!shouldWriteStateBack(ultragoal.path)) {
-                emit(SAFE_CONTINUE);
+                emitStop(SAFE_CONTINUE);
                 return;
               }
               writeJsonFile(ultragoal.path, ultragoal.state);
@@ -2396,7 +2401,7 @@ async function main() {
             }
             writeStopReleaseRow({ action: "stop-progress-release", blocksWithoutProgress: blocksAfter, totalBlocks: totalBlocksAfter, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
             writeStopEndRow("step-budget", totalBlocksAfter, sessionId, stateDir);
-            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released after " + blocksAfter + " Stop blocks without progress (threshold " + (MAX_BLOCKS_WITHOUT_PROGRESS + 1) + " blocks; progress condition: work-state hash and the calls between blocks)." });
+            emitStop({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released after " + blocksAfter + " Stop blocks without progress (threshold " + (MAX_BLOCKS_WITHOUT_PROGRESS + 1) + " blocks; progress condition: work-state hash and the calls between blocks)." });
             return;
           }
 
@@ -2404,7 +2409,7 @@ async function main() {
           if (newCount > maxReinforcements) {
             writeStopReleaseRow({ action: "stop-step-limit", totalBlocks: progressState.totalBlocks, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
             writeStopEndRow("step-budget", progressState.totalBlocks, sessionId, stateDir);
-            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the limit of " + maxReinforcements + " ultragoal reinforcements is exhausted (block " + newCount + ")." });
+            emitStop({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the limit of " + maxReinforcements + " ultragoal reinforcements is exhausted (block " + newCount + ")." });
             return;
           }
 
@@ -2415,7 +2420,7 @@ async function main() {
           ultragoal.state.last_checked_at = new Date().toISOString();
           ultragoal.state.stopProgress = { hash: newHash, blocks: progressObserved ? 0 : progressState.blocks + 1, ts: Date.now(), progress: progressState.progress.state(), totalBlocks: progressState.totalBlocks + 1, parts: stateHash.parts };
           if (!shouldWriteStateBack(ultragoal.path)) {
-            emit({ continue: true, suppressOutput: true });
+            emitStop({ continue: true, suppressOutput: true });
             return;
           }
           writeJsonFile(ultragoal.path, ultragoal.state);
@@ -2435,7 +2440,7 @@ async function main() {
         const maxReinforcements = ultragoal.state.max_reinforcements || 50;
 
         if (newCount > maxReinforcements) {
-          emit({ continue: true, suppressOutput: true });
+          emitStop({ continue: true, suppressOutput: true });
           return;
         }
 
@@ -2445,7 +2450,7 @@ async function main() {
         ultragoal.state.reinforcement_count = newCount;
         ultragoal.state.last_checked_at = new Date().toISOString();
         if (!shouldWriteStateBack(ultragoal.path)) {
-          emit({ continue: true, suppressOutput: true });
+          emitStop({ continue: true, suppressOutput: true });
           return;
         }
         writeJsonFile(ultragoal.path, ultragoal.state);
@@ -2500,7 +2505,7 @@ async function main() {
           return;
         }
         if (hasNamedWorkflowMarkers(autopilot.state) && !isWorkflowRuntimeSupported()) {
-          emit(SAFE_CONTINUE);
+          emitStop(SAFE_CONTINUE);
           return;
         }
         const workflowAdvance = advanceWorkflowOnStop(autopilot.state, data, sessionId);
@@ -2517,7 +2522,7 @@ async function main() {
           } else if (hasNamedWorkflowMarkers(commit.state) && (!isValidWorkflowDescriptor(commit.state.workflow) || !isValidWorkflowTrackingState(commit.state, sessionId))) {
             emit({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." });
           } else {
-            emit(hasNamedWorkflowMarkers(commit.state) ? workflowStopResponse(commit.state) : SAFE_CONTINUE);
+            emitStop(hasNamedWorkflowMarkers(commit.state) ? workflowStopResponse(commit.state) : SAFE_CONTINUE);
           }
           return;
         }
@@ -2543,7 +2548,7 @@ async function main() {
           if (refresh.integrityFailed || (hasNamedWorkflowMarkers(refresh.state) && (!isValidWorkflowDescriptor(refresh.state.workflow) || !isValidWorkflowTrackingState(refresh.state, sessionId)))) {
             emit({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." });
           } else {
-            emit(refresh.committed ? workflowStopResponse(refresh.state) : SAFE_CONTINUE);
+            emitStop(refresh.committed ? workflowStopResponse(refresh.state) : SAFE_CONTINUE);
           }
           return;
         }
@@ -2569,7 +2574,7 @@ async function main() {
               });
               if (!locked.acquired || !committed) {
                 if (!locked.acquired) reportLockFailure('Autopilot state reinforcement');
-                emit(SAFE_CONTINUE);
+                emitStop(SAFE_CONTINUE);
                 return;
               }
               autopilot.state = reinforced;
@@ -2636,7 +2641,7 @@ async function main() {
     // Priority 2.5: Autoresearch (stateful single-mission runtime)
     const autoresearch = await checkAutoresearch(directory, stateSessionId, data);
     if (autoresearch) {
-      emit(autoresearch);
+      emitStop(autoresearch);
       return;
     }
 

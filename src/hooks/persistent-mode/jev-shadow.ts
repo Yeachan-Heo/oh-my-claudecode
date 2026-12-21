@@ -68,11 +68,12 @@ export async function applyLoopContinuationShadow(args: LoopContinuationShadowAr
   const mapTaskCompletionAnswer = (answer: JevAnswer): PersistentModeResult => {
     // Jev Noul answer: noul is the probability of "yes" (0-1); "yes" means the task is complete
     const taskComplete = noulAnswerIsYes(answer);
-    if (taskComplete) {
-      // Task is complete, exit the loop
-      return { ...result, shouldBlock: false, message: '[jev-completion] task complete; exiting loop' };
+    // A twin that already released the Stop keeps its own message (circuit breaker, max runtime notices).
+    if (taskComplete && result.shouldBlock) {
+      // This Stop is released once; the mode is not completed here, so it stays active until /cancel.
+      return { ...result, shouldBlock: false, message: `[jev-completion] task complete; this Stop is released and ${result.mode} mode stays active. Run /oh-my-claudecode:cancel to end it.` };
     } else {
-      // Task is not complete, continue the loop  
+      // Task is not complete (or the twin already released the Stop): keep the twin decision
       return result;
     }
   };

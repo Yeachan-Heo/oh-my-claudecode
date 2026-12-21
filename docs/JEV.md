@@ -694,9 +694,11 @@ The `slop-warning` answer replaces the heuristic in both directions: it can add 
 | < 0.5 | `fresh` | no message |
 | 0.5 to < 1.5 | `recent` | no message |
 | 1.5 to < 2.5 | `aging` | `[OMC WARNING]` |
-| 2.5 to 3 | `stale` | `[OMC CRITICAL]` |
+| 2.5 to 3 | `stale` | `[OMC CRITICAL]` at or above the critical threshold, otherwise `[OMC WARNING]` |
 
 - Jev changes the level only below the critical threshold (default 90%). At or above it the hook always emits `[OMC CRITICAL]` and asks for `/compact`, whatever Jev answers, subject to the usual warning cooldown.
+- Below the critical threshold a `stale` answer gives `[OMC WARNING]` and writes a warning cooldown, so it never suppresses a critical message that follows.
+- A `fresh` or `recent` answer removes the warning in the 70 to 90% band, so in active mode that band shows a message only for `aging` and `stale` answers.
 - A score outside 0-3, a non-numeric score, or an answer of another type is ignored and the heuristic action stays, even when that answer carries a `choice`. In a score answer, a string `choice` that names one of the four labels, matched case-insensitively, takes precedence over the score.
 
 ### Task size: heavy-mode suppression

@@ -632,12 +632,13 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
     questions: CONTEXT_PRUNING_QUESTIONS,
     heuristic: action,
     permissionMode: data.permission_mode,
+    // At or above the critical threshold Jev cannot change the action, so the hook does not wait for it;
+    // the call still runs in shadow mode and logs the comparison.
+    waitForAnswer: percentUsed < criticalThreshold,
   });
   
   // In active mode, use Jev's action instead of heuristic, but only below the
   // critical threshold: at or above it the hook always asks for /compact.
-  // The Jev call above still runs there so the shadow log keeps the
-  // comparison; it is the rare case and is bounded by OMC_JEV_TIMEOUT_MS.
   // OMC_JEV_APPLIED_LOG: the action Jev changed, written with the message it led to.
   let appliedPruning;
   if (jevResult && jevResult.mode === 'active' && jevResult.answer && percentUsed < criticalThreshold) {
@@ -665,7 +666,8 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
 
   const now = Date.now();
   const sessionId = data.session_id || data.sessionId || 'unknown';
-  const severity = action === 'compact' ? 'critical' : 'warning';
+  // Critical is reserved for the critical threshold: a Jev "stale" answer below it stays a warning.
+  const severity = percentUsed >= criticalThreshold ? 'critical' : 'warning';
 
   if (shouldSuppressPreemptiveWarning(directory, sessionId, severity, now)) {
     if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: 'suppressed' });
