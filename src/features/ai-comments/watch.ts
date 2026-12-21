@@ -255,7 +255,7 @@ function isUnder(rel: string, dir: string): boolean {
 }
 
 function isGitIgnored(root: string, rel: string): boolean {
-  const result = spawnSync('git', ['check-ignore', '-q', '--', rel], { cwd: root, stdio: 'ignore' });
+  const result = spawnSync('git', ['check-ignore', '-q', '--', rel], { cwd: root, stdio: 'ignore', windowsHide: true });
   return result.status === 0;
 }
 

@@ -121,24 +121,24 @@ describe('proposeTools', () => {
 
   it('reads only the five newest sessions: a use in the sixth, oldest one does not withdraw a candidate', () => {
     const project = '/work/p';
-    const counts = usageExcept(['NotebookEdit', SESSION_SEARCH]);
+    const counts = usageExcept(['NotebookEdit', LSP_RENAME]);
     // The third argument is the age in seconds: 600 is the oldest of the six sessions.
     const stats = statsOf([
       session(project, { ...counts, NotebookEdit: 1, Read: 30 }, 600),
       ...[1, 2, 3, 4, 5].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
     ]);
-    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', SESSION_SEARCH]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_RENAME]);
   });
 
   it('withdraws a candidate that one of the five newest sessions used', () => {
     const project = '/work/p';
-    const counts = usageExcept(['NotebookEdit', SESSION_SEARCH]);
+    const counts = usageExcept(['NotebookEdit', LSP_RENAME]);
     // Age 100 seconds: the newest of the six sessions.
     const stats = statsOf([
       session(project, { ...counts, NotebookEdit: 1, Read: 30 }, 100),
       ...[2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
     ]);
-    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual([SESSION_SEARCH]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual([LSP_RENAME]);
   });
 
   it('proposes nothing with four qualifying sessions', () => {
