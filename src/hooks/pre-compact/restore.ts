@@ -640,21 +640,26 @@ export function findLatestCheckpointForRestore(directory: string, sessionId: str
     const checkpoint = parseCheckpoint(omcRoot, candidate, context);
     if (checkpoint?.session_id === sessionId) {
       const raw = readBoundedCheckpoint(candidate.verified.path, candidate.verified);
-      if (raw !== null) {
-        try {
-          if (JSON.stringify(JSON.parse(raw)) !== JSON.stringify(checkpoint)) continue;
-        } catch {
-          continue;
-        }
-        scored.push({ ...candidate, checkpoint, contentSha256: createHash('sha256').update(raw).digest('hex') });
+      let stable = false;
+      try {
+        stable = raw !== null && JSON.stringify(JSON.parse(raw)) === JSON.stringify(checkpoint);
+      } catch {
+        stable = false;
       }
-    } else if (!newestUnparseable || candidate.mtimeMs > newestUnparseable.mtimeMs) {
+      if (raw !== null && stable) {
+        scored.push({ ...candidate, checkpoint, contentSha256: createHash('sha256').update(raw).digest('hex') });
+      } else if (!newestUnparseable || candidate.mtimeMs > newestUnparseable.mtimeMs) {
+        // requested session, but the re-read or the compare failed: report it as unparseable
+        newestUnparseable = candidate;
+      }
+    } else if (checkpoint === null && (!newestUnparseable || candidate.mtimeMs > newestUnparseable.mtimeMs)) {
       newestUnparseable = candidate;
     }
   }
   if (scored.length === 0) {
     const candidate = newestUnparseable;
-    return { ok: false, reason: 'malformed', path: candidate?.path, detail: candidate ? `could not parse ${candidate.name} (or it exceeds ${CHECKPOINT_MAX_BYTES} bytes)` : undefined };
+    if (!candidate) return { ok: false, reason: 'no_checkpoints' };
+    return { ok: false, reason: 'malformed', path: candidate.path, detail: `could not parse ${candidate.name} (or it exceeds ${CHECKPOINT_MAX_BYTES} bytes)` };
   }
   sortNewestFirst(scored);
   const newestOverall = scored[0];
