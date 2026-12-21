@@ -174,6 +174,7 @@ describe('LspClient disk-backed document refresh', () => {
       const waiting = client.waitForDiagnostics(importer, 5_000).then(() => {
         settled = true;
       });
+      await vi.advanceTimersByTimeAsync(100);
       await Promise.resolve();
       expect(settled).toBe(false);
 
@@ -191,6 +192,83 @@ describe('LspClient disk-backed document refresh', () => {
 
       expect(settled).toBe(true);
       expect(client.getDiagnostics(importer)).toEqual([diagnostic]);
+    } finally {
+      vi.useRealTimers();
+      rmSync(workspace, { recursive: true });
+    }
+  });
+
+  it('republishes diagnostics when querying an unchanged document invalidated by another refresh', async () => {
+    vi.useFakeTimers();
+    const workspace = tempWorkspace();
+    const hovered = join(workspace, 'a.ts');
+    const changed = join(workspace, 'b.ts');
+    const bad = join(workspace, 'bad.ts');
+    writeFileSync(hovered, "import { value } from './b';\nexport const probe = value;\n");
+    writeFileSync(changed, "export const value = 'old';\n");
+    writeFileSync(bad, 'const error: string = 1;\n');
+    const writes: Array<Record<string, unknown>> = [];
+    const stdin = Object.assign(new EventEmitter(), {
+      write: vi.fn((message: string) => {
+        writes.push(JSON.parse(message.slice(message.indexOf('\r\n\r\n') + 4)) as Record<string, unknown>);
+        return true;
+      }),
+    });
+    const client = new LspClient(workspace, SERVER_CONFIG);
+    (client as unknown as { process: { stdin: typeof stdin } }).process = { stdin };
+    const state = client as unknown as {
+      diagnostics: Map<string, unknown[]>;
+      handleNotification: (notification: Record<string, unknown>) => void;
+    };
+    const badUri = pathToFileURL(bad).href;
+    const errorDiagnostic = {
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+      severity: 1,
+      message: 'type error',
+    };
+
+    try {
+      for (const file of [hovered, changed, bad]) {
+        const opening = client.openDocument(file);
+        await vi.advanceTimersByTimeAsync(100);
+        await opening;
+      }
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri: badUri, version: 1, diagnostics: [errorDiagnostic] },
+      });
+      expect(client.getDiagnostics(bad)).toEqual([errorDiagnostic]);
+
+      writeFileSync(changed, "export const value = 'fresh';\n");
+      await client.openDocument(hovered);
+      expect(client.getDiagnostics(bad)).toEqual([]);
+
+      let settled = false;
+      const waiting = client.waitForDiagnostics(bad, 5_000).then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      expect(writes.some((message) =>
+        message.method === 'textDocument/didClose'
+        && (message.params as { textDocument?: { uri?: string } } | undefined)?.textDocument?.uri === badUri
+      )).toBe(true);
+      expect(writes.filter((message) =>
+        message.method === 'textDocument/didOpen'
+        && (message.params as { textDocument?: { uri?: string } } | undefined)?.textDocument?.uri === badUri
+      )).toHaveLength(2);
+
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri: badUri, version: 1, diagnostics: [errorDiagnostic] },
+      });
+      await waiting;
+
+      expect(settled).toBe(true);
+      expect(client.getDiagnostics(bad)).toEqual([errorDiagnostic]);
     } finally {
       vi.useRealTimers();
       rmSync(workspace, { recursive: true });

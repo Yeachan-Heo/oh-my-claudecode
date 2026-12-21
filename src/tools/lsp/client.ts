@@ -286,8 +286,11 @@ export class LspClient {
   private openVersions = new Map<string, number>();
   private documentOpenPromises = new Map<string, Promise<void>>();
   private documentOperationTails = new Map<string, Promise<void>>();
+  private activeDocumentOperations = new Set<string>();
   private documentQueueCancellation = createCancellationSignal();
   private diagnostics = new Map<string, Diagnostic[]>();
+  // Diagnostic keys whose cached entries were invalidated by another document's refresh and need a fresh didOpen publish.
+  private invalidatedDiagnostics = new Set<string>();
   private diagnosticWaiters = new Map<string, Array<(error?: Error) => void>>();
   private workspaceRoot: string;
   private serverConfig: LspServerConfig;
@@ -323,6 +326,8 @@ export class LspClient {
     this.openTexts.clear();
     this.openVersions.clear();
     this.pendingOpenTexts.clear();
+    this.activeDocumentOperations.clear();
+    this.invalidatedDiagnostics.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
@@ -449,6 +454,8 @@ export class LspClient {
     this.openTexts.clear();
     this.openVersions.clear();
     this.pendingOpenTexts.clear();
+    this.activeDocumentOperations.clear();
+    this.invalidatedDiagnostics.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
@@ -502,6 +509,8 @@ export class LspClient {
         this.openTexts.clear();
         this.openVersions.clear();
         this.pendingOpenTexts.clear();
+        this.activeDocumentOperations.clear();
+        this.invalidatedDiagnostics.clear();
         this.documentOpenPromises.clear();
         this.documentOperationTails.clear();
         this.diagnostics.clear();
@@ -546,6 +555,8 @@ export class LspClient {
     this.openTexts.clear();
     this.openVersions.clear();
     this.pendingOpenTexts.clear();
+    this.activeDocumentOperations.clear();
+    this.invalidatedDiagnostics.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
@@ -697,6 +708,7 @@ export class LspClient {
         }
       }
       this.diagnostics.set(key, params.diagnostics);
+      this.invalidatedDiagnostics.delete(key);
       // Wake any waiters registered via waitForDiagnostics()
       const waiters = this.diagnosticWaiters.get(key);
       if (waiters && waiters.length > 0) {
@@ -969,6 +981,7 @@ export class LspClient {
       // A reopened document needs fresh diagnostics rather than a cached result
       // from its previous didOpen/didClose lifecycle.
       this.diagnostics.delete(uriKey(hostUri));
+      this.invalidatedDiagnostics.delete(uriKey(hostUri));
 
       await this.notifyWithBackpressure('textDocument/didOpen', {
         textDocument: {
@@ -1026,6 +1039,7 @@ export class LspClient {
     // updated before the write is queued so a concurrent request snapshot and outbound write order agree with them.
     onBeforeNotification?.();
     this.diagnostics.delete(uriKey(hostUri));
+    this.invalidatedDiagnostics.delete(uriKey(hostUri));
     this.openTexts.set(key, content);
     this.openVersions.set(key, version);
 
@@ -1076,6 +1090,7 @@ export class LspClient {
         this.openDocuments.delete(key);
         this.openTexts.delete(key);
         this.openVersions.delete(key);
+        if (hostUri !== undefined) this.invalidatedDiagnostics.delete(uriKey(hostUri));
       }
     }
   }
@@ -1098,6 +1113,7 @@ export class LspClient {
       for (const [key, cached] of staleDiagnostics) {
         if (this.diagnostics.get(key) === cached) {
           this.diagnostics.delete(key);
+          this.invalidatedDiagnostics.add(key);
         }
       }
     };
@@ -1172,7 +1188,12 @@ export class LspClient {
         throw this.terminalError ?? new Error('LSP connection was replaced');
       }
       this.throwIfTerminal();
-      return await operation();
+      this.activeDocumentOperations.add(key);
+      try {
+        return await operation();
+      } finally {
+        this.activeDocumentOperations.delete(key);
+      }
     } finally {
       release();
       if (this.documentOperationTails.get(key) === tail) {
@@ -1339,24 +1360,49 @@ export class LspClient {
     }));
   }
 
+  private async reopenInvalidatedDocument(filePath: string, key: string): Promise<void> {
+    const hostUri = this.openDocuments.get(key);
+    if (hostUri === undefined || !this.invalidatedDiagnostics.has(uriKey(hostUri))) return;
+    await this.closeTransientDocument(filePath);
+    if (existsSync(filePath)) {
+      await this.ensureDocumentOpen(filePath);
+    }
+  }
+
+  /** Reopen an open document whose cached push diagnostics were invalidated so the server republishes them. */
+  async ensureFreshDiagnostics(filePath: string): Promise<void> {
+    const key = documentKey(filePath);
+    const hostUri = this.openDocuments.get(key);
+    if (hostUri === undefined || !this.invalidatedDiagnostics.has(uriKey(hostUri))) return;
+    await this.queueDocumentOperation(key, async () => {
+      await this.reopenInvalidatedDocument(filePath, key);
+    });
+  }
+
   /**
    * Wait for the server to publish diagnostics for a file.
    * Resolves as soon as textDocument/publishDiagnostics fires for the URI,
    * or after `timeoutMs` milliseconds (whichever comes first).
    * This replaces fixed-delay sleeps with a notification-driven approach.
    */
-  waitForDiagnostics(filePath: string, timeoutMs = 2000): Promise<void> {
+  async waitForDiagnostics(filePath: string, timeoutMs = 2000): Promise<void> {
+    this.throwIfTerminal();
+    const documentKeyValue = documentKey(filePath);
+    const openUri = this.openDocuments.get(documentKeyValue);
+    if (openUri !== undefined && this.invalidatedDiagnostics.has(uriKey(openUri))) {
+      if (this.activeDocumentOperations.has(documentKeyValue)) {
+        await this.reopenInvalidatedDocument(filePath, documentKeyValue);
+      } else {
+        await this.ensureFreshDiagnostics(filePath);
+      }
+    }
     const uri = this.openedUri(filePath);
     const key = uriKey(uri);
-    try {
-      this.throwIfTerminal();
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    this.throwIfTerminal();
 
     // If diagnostics are already present, resolve immediately.
     if (this.diagnostics.has(key)) {
-      return Promise.resolve();
+      return;
     }
 
     return new Promise<void>((resolve, reject) => {
