@@ -216,6 +216,19 @@ const ownedState = (dir, subject) => {
 };
 // Names of the team states of one task: the predicted name and the suffixed names the runtime resolves for it.
 const taskTeamPattern = (id) => new RegExp(`^ptask-${id}(?:-|$)`);
+// Names under the state root that may hold a team of this task, other than the recorded one: the task pattern, and a
+// state whose task text proves another task is no state of this task (a foreign team can take the predicted name). An
+// undecided state counts only while the record carries the predicted name, as before the suffixed-name check.
+const taskStateNames = (z, states) => {
+  const re = taskTeamPattern(z.id);
+  const subject = taskSubject(z.id);
+  const predicted = typeof z.text === 'string' && z.team === slugifyTask(z.text);
+  return states.entries.filter((w) => {
+    if (w === z.team || !re.test(w)) return false;
+    const owner = ownedState(join(states.root, w), subject);
+    return owner === true || (owner === null && predicted);
+  });
+};
 // Why a shutdown by the recorded name would hit the wrong team, or null when it would not: the state under that
 // name provably belongs to another task, or the record still carries the predicted name, its state does not prove
 // this task's ownership (absent, or undecided) and a state of this task exists under another name (the runtime
@@ -242,8 +255,7 @@ async function suffixedTeamState(z, own) {
   if (own === true || typeof z.text !== 'string') return null;
   const states = await listTeamStates(z);
   if (states.unknown) return { unknown: true };
-  const re = taskTeamPattern(z.id);
-  const names = states.entries.filter((w) => w !== z.team && re.test(w));
+  const names = taskStateNames(z, states);
   return names.length > 0 ? { root: states.root, names } : null;
 }
 
@@ -1356,8 +1368,7 @@ async function teamStateGone(z) {
   // out (an unknown is never a removal).
   const states = await listTeamStates(z);
   if (states.unknown) return false;
-  const re = taskTeamPattern(z.id);
-  return !states.entries.some((w) => re.test(w));
+  return taskStateNames(z, states).length === 0;
 }
 // Removal of one team. A shutdown whose team state is gone afterwards stamps the task file `cleaned`; anything else
 // (preserved worktrees, unconfirmed panes, a failed cleanup, a zero exit with the state still there) leaves the record
