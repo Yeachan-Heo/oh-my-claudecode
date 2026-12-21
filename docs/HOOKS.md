@@ -102,7 +102,7 @@ Separate hook names with commas to skip only those hooks.
 With `OMC_OFF_RECORD=1` (default off), a prompt whose first line is one of these commands is handled by the hooks:
 
 - `omc: off-record` / `omc: on-record`: an off-record session sends nothing out (notifications, Jev) and writes no `<remember>` entry or wiki capture. The state is kept per session.
-- `omc: no-recall <prompt>`: this prompt gets no learned skill, and the hook adds a note that it runs without memory recall. The rest of the prompt is handled as usual.
+- `omc: no-recall <prompt>`: this prompt gets no learned skills, and the hook adds a note saying so. Project memory, the wiki index, auto-memory and CLAUDE.md still load for it. The rest of the prompt is handled as usual.
 - `omc: help`: blocks the prompt with the list of these forms and the session's state. The host keeps the prompt in its transcript.
 
 ## Five-hour limit guard (opt-in, not part of the plugin hook set)
@@ -141,10 +141,11 @@ Fires when a new session begins.
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `session-start.mjs` | `*` | Session initialization, state restoration, project memory rescan and summary, wiki index, run advisories | 5s |
+| `session-archive.mjs` | `*` | Copies transcripts that the host is about to clean up into the OMC archive (opt-in `OMC_SESSION_ARCHIVE=1`, async). With the switch off, `DISABLE_OMC=1` or `OMC_SKIP_HOOKS=session-archive` it exits before loading anything | 30s |
 | `setup-init.mjs` | `init` | Initial setup wizard | 30s |
 | `setup-maintenance.mjs` | `maintenance` | Maintenance tasks | 60s |
 
-The `init` and `maintenance` matchers only run in special cases. For normal session starts, only `session-start.mjs` (matcher `*`) executes.
+The `init` and `maintenance` matchers only run in special cases. For normal session starts, `session-start.mjs` (matcher `*`) executes, and `session-archive.mjs` too, as a process that does nothing unless its switch is on.
 
 ### PreToolUse
 
@@ -311,7 +312,7 @@ Without this registration the overlay still applies from SessionStart, and a mod
 
 ### Tool pruning (`scripts/lib/toolprune.mjs`)
 
-Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root (`cwd`) with each session's tool counts in the session statistics file; with it off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
+Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root with each session's tool counts in the session statistics file; with it off, no project path is written. The project root is taken from `CLAUDE_PROJECT_DIR`, else from the working directory of the Claude Code process (`CLAUDE_PID`, Linux only; the Bash tool has no `CLAUDE_PROJECT_DIR`), else from the directory of the call, so a `cd` does not move it. Of that directory it is the workspace root (the directory with `.omc-workspace`), else the git top level, else the directory itself. SessionStart, the verifier and `omc toolprune` all resolve it the same way, so a session run from a subdirectory of a repository counts for that repository. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
 
 A candidate is proposed when none of the last `OMC_TOOLPRUNE_SESSIONS` sessions of the project, each with at least `OMC_TOOLPRUNE_MIN_CALLS` calls, used it. Fewer qualifying sessions propose nothing.
 
@@ -332,7 +333,7 @@ The thresholds come from the TokenEconomizer README (MIT). The probe of the toke
 
 ### Temp file tracking (`OMC_TEMP_CLEANUP`)
 
-Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier records a file when a `Write` call created it (the response is of type `create`; an overwrite is not tracked) or when a `Bash` `mktemp` call printed its path, and the file lies under `os.tmpdir()` and is named like a test (`test_*`, `*.test.*`) or a temp file (`tmp_*`, `*.tmp`, `scratch_*`). A default `mktemp` name (`tmp.XXXXXXXXXX`) matches none of these names, so it is not tracked; a template with a `tmp_` prefix (`mktemp /tmp/tmp_name.XXXX`) is. Never tracked: a file in the project (the hook's `cwd`, or a directory with a `.git` entry on the way up to the temp directory), in the scratchpad, under a `claude-*` directory, or a symlink. The tracking state is `<project>/.omc/state/sessions/<session>/temp-tracked.json`; decisions are appended to `temp-cleanup.log` in the same directory.
+Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier records a file when a `Write` call created it (the response is of type `create`; an overwrite is not tracked) or when a `Bash` `mktemp` call printed its path, and the file lies under `os.tmpdir()` and is named like a test (`test_*`, `*.test.*`) or a temp file (`tmp_*`, `*.tmp`, `scratch_*`). A default `mktemp` name (`tmp.XXXXXXXXXX`) matches none of these names, so it is not tracked; a template with a `tmp_` prefix (`mktemp /tmp/tmp_name.XXXX`) is. Never tracked: a file in the project (the hook's `cwd`, or a directory with a `.git` entry on the way up to the temp directory), under a `claude-*` directory (the session scratchpad is one), or a symlink. The tracking state is `<project>/.omc/state/sessions/<session>/temp-tracked.json`; decisions are appended to `temp-cleanup.log` in the same directory.
 
 - `track` only records.
 - `clean` also deletes at `SessionEnd`: the tracked test files of the ending session, the test files of sessions that ended with files left, and the tracked temp files older than seven days (at most 200 per run).
@@ -440,7 +441,7 @@ Two more places read the context percentage. Both are silent when they find no v
 
 Opt-in with `OMC_PLAN_TURN_GUARD=1` (off by default; with it unset nothing is recorded and the Stop output is unchanged). A plan-mode turn of the main thread should end with a question through AskUserQuestion or with a plan through ExitPlanMode. `keyword-detector.mjs` records the prompt id and whether the prompt ends with `?`, `pre-tool-enforcer.mjs` records the last main-thread tool call of each plan-mode turn, and `workflow-drift-guard.mjs` blocks a Stop that follows neither. Subagent tool calls are not recorded. A Stop with `stop_hook_active: true` is never blocked and does not count. Each prompt is blocked at most twice; the count is kept per prompt id, not per run of consecutive Stops.
 
-The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, so the guard does not block with them.
+The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, and a standalone install never runs `workflow-drift-guard.mjs`, so the guard never blocks there.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -459,6 +460,10 @@ Saves agent activity, token usage, and other session data to `.omc/sessions/`. I
 #### Last reply in session-idle notifications (`OMC_NOTIFY_LAST_REPLY`)
 
 Opt-in. Set `OMC_NOTIFY_LAST_REPLY=1` to send the first 1500 characters of the last assistant reply in the `session-idle` notification, token-redacted, and in the `{{lastAssistantMessage}}` template variable. The reply is sent only at a verbosity that shows the tmux pane tail (every level except `minimal`); it then replaces the tail. The reply is shown in a code block, so its Markdown does not break the message (a ``` inside the reply is written as `'''`). The reply leaves the machine with the message, so it stays off by default. With the variable unset, the payload and the message are the same as before the switch existed: the pane tail is sent and no reply is sent. The template variable renders empty while the switch is off.
+
+#### `omc notify send --file` path check (`OMC_NOTIFY_SEND_FILE_IN_PROJECT`)
+
+Opt-in. By default `omc notify send --file <path>` reads the path as given. Set `OMC_NOTIFY_SEND_FILE_IN_PROJECT=1` to read the file only under the upload-file rules: the path must be inside the project, and key and credential files are refused. The command itself stays off unless `OMC_NOTIFY_SEND=1` is set.
 
 #### Key-shape redaction (`src/notifications/redact.ts`)
 
@@ -499,7 +504,7 @@ See the [Magic Keywords](#magic-keywords) section for the full keyword list.
 
 #### workflow-drift-guard
 
-Blocks only deterministic recurring workflow drift at the Claude Code `Stop` lifecycle point. The boundary follows the official Claude Code [hooks reference](https://code.claude.com/docs/en/hooks): Stop hooks receive `last_assistant_message`, may return `decision: "block"` with a `reason`, and must account for `stop_hook_active` to avoid self-reinforcing loops. Plugin/Hookify installs follow the official Claude Code [plugins reference](https://code.claude.com/docs/en/plugins-reference): plugin hooks can live in `hooks/hooks.json` at the plugin root and respond to the same lifecycle events as user hooks.
+Plugin-only: the standalone install (`omc install`) registers no drift guard and ships no copy of it, so a standalone install never blocks on this rule. Blocks only deterministic recurring workflow drift at the Claude Code `Stop` lifecycle point. The boundary follows the official Claude Code [hooks reference](https://code.claude.com/docs/en/hooks): Stop hooks receive `last_assistant_message`, may return `decision: "block"` with a `reason`, and must account for `stop_hook_active` to avoid self-reinforcing loops. Plugin/Hookify installs follow the official Claude Code [plugins reference](https://code.claude.com/docs/en/plugins-reference): plugin hooks can live in `hooks/hooks.json` at the plugin root and respond to the same lifecycle events as user hooks.
 
 - **Event**: Stop
 - **Behavior**: Blocks only a supported, local selection fork in the final assistant message. The block reason directs Claude to use `AskUserQuestion` with 2–4 options and `allowOther` unless free-form input is unsafe.
@@ -817,6 +822,25 @@ The rules are found from the working directory up to the git root (outside git, 
 
 The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text. Reasons: `host-loaded-dir`, `invalid-field`, `invalid-condition`, `unsafe-condition`, `unreadable`, `timeout`, `call-budget`, `text-truncated` and `dist-missing`.
 
+#### Session Guard (`pre-tool-enforcer.mjs`, `session-guard-cli.mjs`)
+
+Opt-in guard for one Claude Code session, set with the `guard` skill (`/oh-my-claudecode:guard`), which runs `scripts/session-guard-cli.mjs`. With `OMC_SESSION_GUARD=1` and a state for the session, the hook applies two rules:
+
+- Freeze. A `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call whose target the kernel does not reach inside the frozen directory is denied. Links are followed the way the kernel follows them, and a path that cannot be resolved is denied. The reason names the frozen directory.
+- Careful mode. A `Bash` call that runs a destructive command gets `ask`, and the user decides. The commands: `rm` with a recursive flag; `git push` with `--force`, `--force-with-lease` or a short option cluster that holds `f` (`-f`, `-uf`); `git reset --hard`; `git clean` with `-f`; and SQL `DROP TABLE|DATABASE|SCHEMA`, `TRUNCATE` or `DELETE FROM` without `WHERE` in the same statement (statements are split at `;`), in the arguments or here-document of `psql`, `mysql`, `mariadb` or `sqlite3`. The same commands are checked inside a `sh -c` or `bash -c` text and inside a command substitution, and after the reserved words that lead a command (`do`, `then`, `else`, `{`, `!`, and the others of the shell's list), so a loop or a conditional does not hide them. A command the tokenizer cannot read, or whose name holds an expansion (`$RM -rf x`), gets `ask` too. Other Bash text, such as `echo "rm -rf x"`, is not a command.
+
+The state is `<state dir>/guard/<session id>.json` with `careful`, `freeze` and `since`, where the state dir is `<OMC_STATE_DIR or ~/.omc>/state`: the same folder whatever the working directory, so a `cd` into another repository keeps the state. The session id is `CLAUDE_CODE_SESSION_ID`, the `session_id` of the hook input. A call of another session, or a session without a state, is not judged.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_SESSION_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. It is read from the environment that starts Claude Code, so it is set before the session starts. |
+
+The CLI (`scripts/session-guard-cli.mjs`, run as `node scripts/session-guard-cli.mjs <command>`): `guard <dir>` turns on careful mode and freezes `<dir>` (a bare `<dir>` is the same); `careful`; `freeze <dir>`; `unfreeze` (lifts the freeze, keeps careful mode); `off`; `status`. It prints the resolved directory. When `OMC_SESSION_GUARD` is not `1` in its environment, it prints a `WARNING:` line, because the hook enforces nothing then. Without `CLAUDE_CODE_SESSION_ID`, or with a missing directory, it exits 2 and leaves the state as it was.
+
+Probe: whether the `ask` reaches the user under `bypassPermissions` and in a background subagent. Not run yet; it needs a logged-in Claude Code session. `scripts/session-guard-probe.sh` starts that session. Until the outcome is recorded, `ask` is the variant in both places. If the probe shows no prompt in a background subagent, the variant changes to `deny` there.
+
+Limits, by design. The guard protects against mistakes, not against the model: a model that runs the CLI can call `off` itself. The careful `ask` comes after the other PreToolUse guards of this hook that can refuse a call (planner, role Bash, content rules, shell checks), so their deny wins; a call they allow gets the `ask`. The freeze covers the four write tools only: a `Bash` command can still write outside the directory. Not read by the careful mode: SQL that reaches a client through a pipe or a file (`echo 'DROP TABLE t' | psql`, `psql -f x.sql`, `psql < x.sql`), a command run by `eval`, and a command run by `find -exec` or `find -delete`. A statement that reaches `psql` through a heredoc is read; one that comes from another command's output is not.
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
@@ -1056,6 +1080,13 @@ A PostToolUse hook on Bash and Grep results. For each search hit it adds the fun
 - State: `last.json` and one file per session, in `omc-grep-context-<uid>` under the OS temp directory. The directory is private to the user (mode 0700); files older than a day are removed.
 - `omc doctor grep-context` reports the two switches, whether CodeGraph runs, the index age and the status of the last search.
 
+## Channel stream hook (`channel-stream-hook.mjs`)
+
+Registered under `Interrupt` and `StopFailure` in `hooks/hooks.json`. It records the interrupt row or the error row of the channel stream, which the reply daemon reads to remove or keep the progress draft. It writes nothing to stdout.
+
+- Switch: `OMC_CHANNEL_STREAM`, empty by default. It names the parts of the stream to turn on, separated by commas: `progress`, `blocks`, `typing`.
+- Default off: `scripts/run.cjs` exits before it starts the script when the variable is unset or empty. Each event then starts only the runner's node process, with no child, no input read and no state written. With the switch set, the script runs as a child of the runner (two node processes per event on Linux, three on Windows).
+
 ## Magic Keywords
 
 Magic keywords automatically activate OMC skills or execution modes when specific words or patterns are detected in the user's natural language prompt. No slash command is needed — include a keyword in your prompt and the feature activates automatically.
@@ -1233,7 +1264,7 @@ Five opt-in additions around the Jev hooks; each is off unless its variable is s
 | `OMC_JEV_LOOP_WARNING_STATE_DAYS` | `2` | Age in days after which a state file in `OMC_JEV_LOOP_WARNING_STATE_DIR` is swept (every 100th call; the session state files are not swept). |
 | `OMC_JEV_LOOP_WARNING_MCP_SUFFIXES` | `__state_list_active,__state_get_status,__state_read` | Comma-separated name suffixes of MCP tools treated as status polling. |
 | `OMC_JEV_LOOP_WARNING_STATE_DIR` | (unset) | Directory for the state files, named by the digest of the context, instead of the session state path; the warnings journal `tool-loop-warnings.jsonl` sits in its parent (with the variable unset, in `~/.omc/state`). Unset, each context's state is `<state root>/state/sessions/<session>/tool-loop-<main or agent id>.json`, resolved by the canonical session path helper like the other session files, and stays in the session directory (it is not swept); a session id the helper does not accept has no state (the hook passes and writes an error row). |
-| `OMC_JEV_STOP_FAILURE` | (unset) | Set to `1` to make `scripts/stop-failure-record.mjs` record the error code and class of a session's last API failure (an `error.json` in the session's state directory, `<state root>/state/sessions/<session>/error.json` from the canonical session path helper, and a line in `errors.jsonl`). `StopFailure` is registered in `hooks/hooks.json`, where it runs `accounts-notice.mjs` (see the accounts-notice section). The script `stop-failure-record.mjs` is **not registered** by default: register it yourself under `StopFailure` only if you want this record; it then runs next to the plugin's `StopFailure` hook. |
+| `OMC_JEV_STOP_FAILURE` | (unset) | Set to `1` to make `scripts/stop-failure-record.mjs` record the error code and class of a session's last API failure (an `error.json` in the session's state directory, `<state root>/state/sessions/<session>/error.json` from the canonical session path helper, and a line in `errors.jsonl`). `StopFailure` is registered in `hooks/hooks.json`, where it runs `accounts-notice.mjs` (see the accounts-notice section) and `channel-stream-hook.mjs` (see the channel stream section). The script `stop-failure-record.mjs` is **not registered** by default: register it yourself under `StopFailure` only if you want this record; it then runs next to the plugin's `StopFailure` hook. |
 | `OMC_JEV_STOP_FAILURE_DIR` | (unset) | Directory for both records, the files `<session>.error.json` and `errors.jsonl`, instead of the session state path and the Jev log directory. |
 | `OMC_JEV_STOP_FAILURE_MAX_B` | `1048576` | Size at which `errors.jsonl` is rotated to `errors.jsonl.1`. |
 | `OMC_JEV_BREAKER_TIMEOUT_LOW` | (unset) | Set to `1` (with `OMC_JEV_BREAKER=1`) to count requests without a response by the priority of their point: three within a minute of medium- or high-priority points hold back every point as before, three within a minute of any points hold back only the low-priority points (the breaker file then carries `scope: "low"`), every opening of the breaker is logged as a file in `<breaker dir>/openings/`, and the one-time outage notice is shown for a no-response outage only when it holds back every point and lasts more than 10 minutes (an outage of low-priority points only never shows it). |

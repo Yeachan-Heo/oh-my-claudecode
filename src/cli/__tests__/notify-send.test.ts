@@ -45,6 +45,11 @@ const config: NotificationConfig = {
   telegram: { enabled: true, botToken: "123456:ABC", chatId: "-1001" },
 };
 
+const withSlack: NotificationConfig = {
+  ...config,
+  slack: { enabled: true, webhookUrl: "https://hooks.slack.com/services/T000/B000/XXXX" },
+};
+
 function deps(overrides: Partial<NotifySendDeps> = {}): NotifySendDeps {
   return {
     config,
@@ -59,7 +64,7 @@ function deps(overrides: Partial<NotifySendDeps> = {}): NotifySendDeps {
   };
 }
 
-const ENV_KEYS = ["OMC_NOTIFY_SEND", "OMC_TELEGRAM", "OMC_SLACK"] as const;
+const ENV_KEYS = ["OMC_NOTIFY_SEND", "OMC_NOTIFY_SEND_FILE_IN_PROJECT", "OMC_TELEGRAM", "OMC_SLACK"] as const;
 let saved: Record<string, string | undefined>;
 
 beforeEach(() => {
@@ -67,6 +72,7 @@ beforeEach(() => {
   process.env.OMC_NOTIFY_SEND = "1";
   process.env.OMC_TELEGRAM = "1";
   delete process.env.OMC_SLACK;
+  delete process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT;
   telegram.requests.length = 0;
   telegram.status = 200;
   telegram.responseBody = JSON.stringify({ ok: true, result: { message_id: 7 } });
@@ -157,6 +163,33 @@ describe("runNotifySend", () => {
     expect(sentText()).toBe("from file");
   });
 
+  it("reads a --file outside the project as given when OMC_NOTIFY_SEND_FILE_IN_PROJECT is off", async () => {
+    const checkFile = vi.fn((path: string) => {
+      throw new Error(`File refused: ${path} is outside the project`);
+    });
+    const outcome = await runNotifySend(
+      { to: "telegram", file: "/tmp/notes.txt" },
+      deps({ checkFile, readFile: (path) => (path === "/tmp/notes.txt" ? "from tmp\n" : "") }),
+    );
+
+    expect(outcome.code).toBe(0);
+    expect(checkFile).not.toHaveBeenCalled();
+    expect(sentText()).toBe("from tmp");
+  });
+
+  it("reads the path that the file check returns when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1", async () => {
+    process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT = "1";
+    const checkFile = vi.fn((path: string) => `/project/${path}`);
+    const outcome = await runNotifySend(
+      { to: "telegram", file: "notes.txt" },
+      deps({ checkFile, readFile: (path) => (path === "/project/notes.txt" ? "from project\n" : "") }),
+    );
+
+    expect(outcome.code).toBe(0);
+    expect(checkFile).toHaveBeenCalledWith("notes.txt");
+    expect(sentText()).toBe("from project");
+  });
+
   it("prefers the message argument over stdin", async () => {
     const outcome = await runNotifySend(
       { to: "telegram", message: "argument" },
@@ -195,5 +228,92 @@ describe("runNotifySend", () => {
 
     const json = await runNotifySend({ list: true, json: true }, deps());
     expect(json.stdout).toEqual(['["telegram"]']);
+  });
+
+  it("posts only to the platform named in --to when another platform is enabled", async () => {
+    process.env.OMC_SLACK = "1";
+    const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const outcome = await runNotifySend({ to: "telegram", message: "hello" }, deps({ config: withSlack }));
+
+      expect(outcome.code).toBe(0);
+      expect(telegram.requests).toHaveLength(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("exits 1 and names the failed platform when one of two targets fails", async () => {
+    process.env.OMC_SLACK = "1";
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      throw new Error("network down");
+    }));
+    try {
+      const outcome = await runNotifySend({ to: "telegram,slack", message: "hello" }, deps({ config: withSlack }));
+
+      expect(outcome.code).toBe(1);
+      expect(outcome.stdout).toEqual(["telegram: sent"]);
+      expect(outcome.stderr).toHaveLength(1);
+      expect(outcome.stderr[0].startsWith("slack:")).toBe(true);
+      expect(telegram.requests).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reports a target that the handoff gate held, names it on stderr and exits 1", async () => {
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_NTFY_HANDOFF_IDLE_SECONDS = "60";
+    process.env.OMC_NTFY_HANDOFF_PRESENCE_CMD = "false";
+    const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const outcome = await runNotifySend({ to: "ntfy", message: "hello" }, deps());
+
+      expect(outcome.code).toBe(1);
+      expect(outcome.stdout).toEqual([]);
+      expect(outcome.stderr.join("\n")).toContain("ntfy: no result");
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env.OMC_NTFY;
+      delete process.env.OMC_NTFY_TOPIC;
+      delete process.env.OMC_NTFY_HANDOFF_IDLE_SECONDS;
+      delete process.env.OMC_NTFY_HANDOFF_PRESENCE_CMD;
+    }
+  });
+
+  it("refuses a --file that the file check rejects, and reads nothing, when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1", async () => {
+    process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT = "1";
+    let read = false;
+    const outcome = await runNotifySend(
+      { to: "telegram", file: "~/.ssh/id_rsa" },
+      deps({
+        checkFile: () => {
+          throw new Error("File refused: a key file");
+        },
+        readFile: () => {
+          read = true;
+          return "secret";
+        },
+      }),
+    );
+
+    expect(outcome.code).toBe(2);
+    expect(outcome.stderr.join("\n")).toContain("a key file");
+    expect(read).toBe(false);
+    expect(telegram.requests).toHaveLength(0);
+  });
+
+  it("prints the per-platform results as JSON with --json", async () => {
+    const outcome = await runNotifySend({ to: "telegram", message: "hello", json: true }, deps());
+
+    expect(outcome.code).toBe(0);
+    expect(outcome.stdout).toHaveLength(1);
+    const parsed = JSON.parse(outcome.stdout[0]) as { results: Array<{ platform: string; success: boolean }> };
+    expect(parsed.results.map((result) => [result.platform, result.success])).toEqual([["telegram", true]]);
   });
 });

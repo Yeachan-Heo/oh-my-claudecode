@@ -8,7 +8,7 @@
  */
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { readTranscriptEntries, textOf } from '../features/session-history-search/slim.js';
+import { textOf } from '../features/session-history-search/slim.js';
 import { getGlobalOmcStateRoot } from '../utils/paths.js';
 import {
   type ChannelDestination,
@@ -34,6 +34,8 @@ export const DRAFT_SILENCE_MS = 20000;
 export const TYPING_INTERVAL_MS = 4000;
 /** A turn's typing stops after this many failed actions in a row. */
 const TYPING_FAILURES_MAX = 5;
+/** Typing stops after this long without a row of its turn, so a turn whose session died never shows typing for ever. */
+const TYPING_SILENCE_MS = 10 * 60 * 1000;
 /** The transcript is read at most this often while a turn runs. */
 const TRANSCRIPT_POLL_MS = 1000;
 /** Completed text blocks wait this long for the next one, then go out together. */
@@ -62,6 +64,8 @@ export interface ChannelStreamOptions {
   destinations: readonly ChannelDestination[];
   /** Called once per draft that was sent, with the id the chat gave it. */
   onDraftSent?: (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null) => void;
+  /** Called once per text block that was sent, with the id the chat gave it. */
+  onBlockSent?: (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null) => void;
   /** Directory of the pointers; default: the channel-stream directory under the global OMC state root. */
   pointerDir?: string;
   /** Repeat interval of the typing action; default TYPING_INTERVAL_MS. */
@@ -104,6 +108,8 @@ interface Turn {
   typingNextAt: number | null;
   typingFailures: number;
   transcriptPath: string | null;
+  /** Bytes of the transcript read so far; only complete lines count. */
+  transcriptOffset: number;
   nextTranscriptAt: number;
   /** Completed text blocks not sent yet; the newest one waits for the end row, which may be the last block. */
   queue: string[];
@@ -141,6 +147,16 @@ function startOffset(path: string): number {
     position = end;
   }
   return offset;
+}
+
+/** True when the turn's progress file has not been written for TYPING_SILENCE_MS: the turn is left over from a dead session. */
+function progressIdle(turn: Turn): boolean {
+  try {
+    // The file's mtime is wall-clock time, so the comparison uses the wall clock, not the time passed to tick().
+    return Date.now() - statSync(turn.pointer.progressPath).mtimeMs >= TYPING_SILENCE_MS;
+  } catch {
+    return false;
+  }
 }
 
 /** The rows written since the turn's last read, complete lines only. */
@@ -181,11 +197,37 @@ function readNewRows(turn: Turn): ProgressRow[] {
   return rows;
 }
 
-/** The assistant's text entries of the transcript written at or after `since`, main thread only. */
-async function readAssistantTexts(path: string, since: string): Promise<Array<{ id: string; text: string }>> {
+/**
+ * The assistant's text entries written to the transcript since the turn's last read, main thread only. The turn keeps
+ * a byte offset, so each second reads only the new complete lines, not the whole transcript.
+ */
+function readNewAssistantTexts(turn: Turn, path: string, since: string): Array<{ id: string; text: string }> {
+  const size = statSync(path).size;
+  if (size < turn.transcriptOffset) turn.transcriptOffset = 0; // the transcript was rewritten
+  if (size === turn.transcriptOffset) return [];
+
+  const chunk = Buffer.alloc(size - turn.transcriptOffset);
+  const fd = openSync(path, 'r');
+  let read: number;
+  try {
+    read = readSync(fd, chunk, 0, chunk.length, turn.transcriptOffset);
+  } finally {
+    closeSync(fd);
+  }
+  const lastNewline = chunk.subarray(0, read).lastIndexOf(0x0a);
+  if (lastNewline === -1) return [];
+  turn.transcriptOffset += lastNewline + 1;
+
   const sinceMs = Date.parse(since);
   const texts: Array<{ id: string; text: string }> = [];
-  for await (const entry of readTranscriptEntries(path)) {
+  for (const line of chunk.subarray(0, lastNewline).toString('utf8').split('\n')) {
+    if (!line) continue;
+    let entry: Parameters<typeof textOf>[0];
+    try {
+      entry = JSON.parse(line) as Parameters<typeof textOf>[0];
+    } catch {
+      continue;
+    }
     if (entry.type !== 'assistant' || entry.isSidechain === true || entry.isMeta === true) continue;
     if (typeof entry.timestamp !== 'string' || !(Date.parse(entry.timestamp) >= sinceMs)) continue;
     const text = textOf(entry).trim();
@@ -262,6 +304,7 @@ export class ChannelStream {
         typingNextAt: null,
         typingFailures: 0,
         transcriptPath: pointer.transcriptPath ?? null,
+        transcriptOffset: 0,
         nextTranscriptAt: now,
         queue: [],
         queuedAt: now,
@@ -284,6 +327,7 @@ export class ChannelStream {
       await this.closeDrafts(turn);
     }
     for (const row of rows) this.apply(turn, row, now);
+    if (first && progressIdle(turn)) turn.typingNextAt = null;
 
     if (turn.ended === null) {
       await this.syncDrafts(turn, now);
@@ -317,6 +361,18 @@ export class ChannelStream {
         turn.rows.push(row);
         if (turn.rows.length > TURN_ROWS_MAX) turn.rows.splice(0, turn.rows.length - TURN_ROWS_MAX);
         turn.firstToolAt ??= now;
+        if (turn.ended === null) {
+          // A tool row after the ten-minute stop or after a silence delete brings the typing action and the draft back.
+          if (turn.typingNextAt === null && turn.typingFailures < TYPING_FAILURES_MAX) turn.typingNextAt = now;
+          for (const draft of turn.drafts.values()) {
+            if (!draft.closed) continue;
+            draft.messageId = null;
+            draft.text = '';
+            draft.editedAt = 0;
+            draft.retryAt = 0;
+            draft.closed = false;
+          }
+        }
         break;
       case 'end':
         turn.ended = 'end';
@@ -347,7 +403,7 @@ export class ChannelStream {
       if (draft.messageId === null) {
         if (text === '' || turn.firstToolAt === null || now - turn.firstToolAt < DRAFT_DELAY_MS || now < draft.retryAt) continue;
         try {
-          draft.messageId = await destination.sendText(text);
+          draft.messageId = await destination.sendText(text, true);
           draft.text = text;
           draft.editedAt = now;
           this.options.onDraftSent?.(destination.platform, draft.messageId, turn.sessionId, turn.pointer.tmuxPaneId);
@@ -374,6 +430,10 @@ export class ChannelStream {
   /** Sends the typing action when it is due, while the turn runs and the platform has the action. */
   private async syncTyping(turn: Turn, now: number): Promise<void> {
     if (!this.options.flags.has('typing') || turn.typingNextAt === null || now < turn.typingNextAt) return;
+    if (now - turn.lastRowAt >= TYPING_SILENCE_MS) {
+      turn.typingNextAt = null;
+      return;
+    }
     turn.typingNextAt = now + this.typingInterval;
     for (const destination of this.options.destinations) {
       if (!destination.typing) continue;
@@ -397,14 +457,14 @@ export class ChannelStream {
     if (!this.options.flags.has('blocks')) return;
     if (now >= turn.nextTranscriptAt) {
       turn.nextTranscriptAt = now + TRANSCRIPT_POLL_MS;
-      await this.readBlocks(turn, now);
+      this.readBlocks(turn, now);
     }
     const ready = turn.queue.slice(0, -1);
     if (ready.length === 0) return;
     const joined = ready.join(BLOCK_JOIN);
     if (now - turn.queuedAt < BLOCK_MERGE_MS && joined.length < BLOCK_MAX_CHARS) return;
     turn.queue = turn.queue.slice(-1);
-    await this.sendBlock(joined);
+    await this.sendBlock(turn, joined);
   }
 
   /**
@@ -414,7 +474,7 @@ export class ChannelStream {
    */
   private async finishBlocks(turn: Turn, now: number): Promise<void> {
     if (!this.options.flags.has('blocks')) return;
-    await this.readBlocks(turn, now);
+    this.readBlocks(turn, now);
     let finalText: string | undefined;
     if (turn.ended === 'end') {
       const endText = turn.endText?.trim() ?? '';
@@ -428,17 +488,17 @@ export class ChannelStream {
     if (turn.queue.length > 0) {
       const rest = turn.queue.join(BLOCK_JOIN);
       turn.queue = [];
-      await this.sendBlock(rest);
+      await this.sendBlock(turn, rest);
     }
-    if (finalText) await this.sendBlock(finalText);
+    if (finalText) await this.sendBlock(turn, finalText);
   }
 
   /** Adds the transcript's new assistant text blocks to the queue. A missing or unreadable transcript adds none. */
-  private async readBlocks(turn: Turn, now: number): Promise<void> {
+  private readBlocks(turn: Turn, now: number): void {
     if (turn.transcriptPath === null || !existsSync(turn.transcriptPath)) return;
     let texts: Array<{ id: string; text: string }>;
     try {
-      texts = await readAssistantTexts(turn.transcriptPath, turn.pointer.turnStartedAt);
+      texts = readNewAssistantTexts(turn, turn.transcriptPath, turn.pointer.turnStartedAt);
     } catch {
       return;
     }
@@ -450,14 +510,20 @@ export class ChannelStream {
     }
   }
 
-  /** Sends one text block to each destination, cut to the platform's limit. */
-  private async sendBlock(text: string): Promise<void> {
+  /**
+   * Sends one text block to each destination, cut to the platform's limit. A chunk the chat refuses is not retried
+   * (the other destinations may already have it); the log says how many characters of the block did not go out.
+   */
+  private async sendBlock(turn: Turn, text: string): Promise<void> {
     for (const destination of this.options.destinations) {
-      for (const chunk of chunkBlock(text, destination.textLimit)) {
+      const chunks = chunkBlock(text, destination.textLimit);
+      for (const [index, chunk] of chunks.entries()) {
         try {
-          await destination.sendText(chunk);
+          const messageId = await destination.sendText(chunk, false);
+          this.options.onBlockSent?.(destination.platform, messageId, turn.sessionId, turn.pointer.tmuxPaneId);
         } catch (error) {
-          this.log(`channel block ${destination.platform}: ${reasonOf(error)}`);
+          const unsent = chunks.slice(index).join('').length;
+          this.log(`channel block ${destination.platform}: ${reasonOf(error)}; ${unsent} characters not sent`);
           break;
         }
       }
@@ -493,6 +559,23 @@ export class ChannelStream {
   }
 }
 
+/** Registers a message the stream sent, so a chat reply to it reaches the pane of its turn. */
+function registerChannelMessage(event: 'channel-draft' | 'channel-block') {
+  return (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null): void => {
+    // Only a message shown in a pane can take replies; without a pane there is nowhere to route them.
+    if (!tmuxPaneId) return;
+    registerMessage({
+      platform,
+      messageId,
+      sessionId,
+      tmuxPaneId,
+      tmuxSessionName: '',
+      event,
+      createdAt: new Date().toISOString(),
+    });
+  };
+}
+
 /** The stream the reply daemon runs, or null when no flag is set or no chat is configured. */
 export function createDaemonChannelStream(
   config: ChannelStreamConfig,
@@ -516,19 +599,8 @@ export function createDaemonChannelStream(
     flags,
     destinations,
     typingIntervalMs: typingIntervalMs(env),
-    onDraftSent: (platform, messageId, sessionId, tmuxPaneId) => {
-      // Only a draft shown in a pane can take replies; without a pane there is nowhere to route them.
-      if (!tmuxPaneId) return;
-      registerMessage({
-        platform,
-        messageId,
-        sessionId,
-        tmuxPaneId,
-        tmuxSessionName: '',
-        event: 'channel-draft',
-        createdAt: new Date().toISOString(),
-      });
-    },
+    onDraftSent: registerChannelMessage('channel-draft'),
+    onBlockSent: registerChannelMessage('channel-block'),
     log,
   });
 }

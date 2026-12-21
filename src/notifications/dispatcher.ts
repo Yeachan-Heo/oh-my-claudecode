@@ -235,8 +235,10 @@ function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
   timeoutMs: number = SEND_TIMEOUT_MS,
+  method: "sendMessage" | "sendDocument" = "sendMessage",
+  contentType = "application/json",
 ): RequestOptions {
-  return telegramApiRequestOptions(`/bot${botToken}/sendMessage`, bodyLength, "application/json", timeoutMs);
+  return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
 }
 
 /**
@@ -625,9 +627,11 @@ export async function sendTelegramDocument(
 
   return new Promise<NotificationResult>((resolve) => {
     const req = httpsRequest(
-      telegramApiRequestOptions(
-        `/bot${config.botToken}/sendDocument`,
+      telegramRequestOptions(
         head.length + size + tail.length,
+        config.botToken,
+        SEND_TIMEOUT_MS,
+        "sendDocument",
         `multipart/form-data; boundary=${boundary}`,
       ),
       (res) => {
@@ -1086,9 +1090,10 @@ export async function dispatchNotifications(
   }
 
   // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload, unless its handoff gate
-  // holds it (the screen is unlocked, or locked for less than the idle time).
+  // holds it (the screen is unlocked, or locked for less than the idle time), or the event has notifications off.
+  const eventOff = config.events?.[event]?.enabled === false;
   for (const adapter of platformAdapters()) {
-    if (!allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    if (eventOff || !allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
     promises.push(adapter.send(payloadFor(adapter.id)));
   }
 

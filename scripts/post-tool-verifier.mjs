@@ -31,8 +31,8 @@ import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
-import { toolPruneMode } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
 
@@ -295,7 +295,8 @@ function updateStats(toolName, sessionId, projectRoot) {
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
-  if (typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
+  // Set once: a later call that ran after a `cd` must not move the session to another project.
+  if (!session.project && typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
 
   const sessionEntries = Object.entries(stats.sessions);
   if (sessionEntries.length > MAX_SESSION_STATS) {
@@ -1391,7 +1392,8 @@ async function main() {
     const toolOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
-    clearDeckEntry(data.session_id || data.sessionId); // the tool ran, so its permission request or question is answered (Stream Deck entry)
+    // The finished tool answers its own pending permission or question only; a parallel call leaves another entry in place.
+    clearDeckEntry(data.session_id || data.sessionId, { toolUseId: data.tool_use_id || data.toolUseId || null, toolName: data.tool_name || data.toolName || null });
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
@@ -1476,7 +1478,7 @@ async function main() {
         if (temp.tempCleanupMode() !== 'off') {
           const stateDir = join(await resolveOmcStateRoot(directory), 'state');
           for (const filePath of temp.tempPathsOfToolCall(toolName, toolInput, data.tool_response)) {
-            temp.trackTempFile({ stateDir, sessionId, filePath, scratchpadDir: data.scratchpad_dir, projectDir: directory });
+            temp.trackTempFile({ stateDir, sessionId, filePath, projectDir: directory });
           }
         }
       } catch { /* never breaks the hook */ }
@@ -1489,8 +1491,9 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
-    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
+    // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -1504,7 +1507,7 @@ async function main() {
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
-      // An off-record session (OMC_OFF_RECORD=1) writes no memory.
+      // An off-record session (OMC_OFF_RECORD=1) writes no <remember> entry.
       if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory);
     }
 

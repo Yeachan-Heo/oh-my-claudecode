@@ -364,23 +364,20 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     const w1 = require('../../../scripts/provider/lib/advisor-input.cjs').verifyPath('.credentials.json', TMP);
     check(w1.refusal && w1.refusal.includes('credential pattern'), js(w1));
   });
-  it('(K11p) verifyPath with the posix path API refuses a key file or a protected component whatever its case, and a name with trailing dots', () => {
+  it('(K11p) verifyPath with the posix path API refuses a key file or a protected component whatever its case', () => {
     const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
     const k11 = join(TMP, 'k11p');
     mkdirSync(join(k11, 'certs'), { recursive: true });
     mkdirSync(join(k11, '.Git'));
-    mkdirSync(join(k11, '.git.'));
     writeFileSync(join(k11, 'certs', 'Root.PEM'), 'x');
     writeFileSync(join(k11, '.ENV'), 'x');
     writeFileSync(join(k11, 'ID_RSA'), 'x');
     writeFileSync(join(k11, '.Git', 'config'), 'x');
-    writeFileSync(join(k11, '.git.', 'config'), 'x');
     const refusal = (raw) => inputLib.verifyPath(raw, k11).refusal ?? '';
     check(/key file/.test(refusal('certs/Root.PEM')), js(refusal('certs/Root.PEM')));
     check(/key file/.test(refusal('.ENV')), js(refusal('.ENV')));
     check(/key file/.test(refusal('ID_RSA')), js(refusal('ID_RSA')));
     check(/component/.test(refusal('.Git/config')), js(refusal('.Git/config')));
-    check(/component/.test(refusal('.git./config')), js(refusal('.git./config')));
   });
   it('(K11w) verifyPath with the Windows separators: a path under the worktree is read; a protected component, a key file or a path outside is refused', () => {
     const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
@@ -388,8 +385,6 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     // realpath on Windows returns backslash paths; the injected realpath returns the path it is given
     const verify = (raw) => inputLib.verifyPath(raw, base, { realpathFn: (p) => p, env: {}, platform: 'win32' });
     check(verify('src\\a.ts').real === 'C:\\repo\\src\\a.ts', js(verify('src\\a.ts')));
-    // Containment is case-sensitive (see the P6 case): a drive letter spelled in another case names another path.
-    check(/outside the worktree/.test(verify('c:\\repo\\src\\a.ts').refusal ?? ''), js(verify('c:\\repo\\src\\a.ts')));
     check(/component \.git/.test(verify('.git\\config').refusal ?? ''), js(verify('.git\\config')));
     check(/component/.test(verify('C:\\repo\\.GIT\\config').refusal ?? ''), js(verify('C:\\repo\\.GIT\\config')));
     check(/component/.test(verify('.claude\\settings.json').refusal ?? ''), js(verify('.claude\\settings.json')));

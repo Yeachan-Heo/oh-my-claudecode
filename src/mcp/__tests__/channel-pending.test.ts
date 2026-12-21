@@ -18,7 +18,7 @@ beforeAll(() => {
     (ctx) => {
       if (emitOnStart) void ctx.emit({ content: 'deploy finished', eventId: 'e1' });
     },
-    { durable: true, trusted: true },
+    { durable: true, singleton: true, trusted: true },
   );
 });
 
@@ -67,42 +67,42 @@ describe('durable channel source', () => {
   it('replays an unacknowledged event with redelivery=1, and sends nothing after channel_ack', async () => {
     const first = await session(omcRoot, true);
     await waitFor(() => first.received.length === 1);
-    expect(metaOf(first.received[0])).toEqual({ event_id: 'e1' });
-    expect(readFileSync(join(pendingDir, 'pending.jsonl'), 'utf8')).toContain('"eventId":"e1"');
-    first.runtime.close();
+    expect(metaOf(first.received[0])).toEqual({ event_id: 'durable-fake:e1' });
+    expect(readFileSync(join(pendingDir, 'pending.jsonl'), 'utf8')).toContain('"eventId":"durable-fake:e1"');
+    await first.runtime.close();
 
     const second = await session(omcRoot, false);
     await waitFor(() => second.received.length === 1);
-    expect(metaOf(second.received[0])).toEqual({ event_id: 'e1', redelivery: '1' });
+    expect(metaOf(second.received[0])).toEqual({ event_id: 'durable-fake:e1', redelivery: '1' });
     expect(second.client.getInstructions()).toContain('channel_ack');
 
-    const ack = await second.client.callTool({ name: 'channel_ack', arguments: { event_id: 'e1' } });
+    const ack = await second.client.callTool({ name: 'channel_ack', arguments: { event_id: 'durable-fake:e1' } });
     expect((ack.content as { text: string }[])[0].text).toBe('acknowledged');
-    second.runtime.close();
+    await second.runtime.close();
 
     const third = await session(omcRoot, false);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(third.received).toHaveLength(0);
-    third.runtime.close();
+    await third.runtime.close();
   });
 
   it('moves an event that was redelivered three times to dead.jsonl instead of sending it again', async () => {
     const first = await session(omcRoot, true);
     await waitFor(() => first.received.length === 1);
-    first.runtime.close();
+    await first.runtime.close();
 
     for (let restart = 1; restart <= 3; restart += 1) {
       const next = await session(omcRoot, false);
       await waitFor(() => next.received.length === 1);
-      expect(metaOf(next.received[0])).toEqual({ event_id: 'e1', redelivery: String(restart) });
-      next.runtime.close();
+      expect(metaOf(next.received[0])).toEqual({ event_id: 'durable-fake:e1', redelivery: String(restart) });
+      await next.runtime.close();
     }
 
     const last = await session(omcRoot, false);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(last.received).toHaveLength(0);
     expect(readFileSync(join(pendingDir, 'pending.jsonl'), 'utf8')).toBe('');
-    expect(readFileSync(join(pendingDir, 'dead.jsonl'), 'utf8')).toContain('"eventId":"e1"');
-    last.runtime.close();
+    expect(readFileSync(join(pendingDir, 'dead.jsonl'), 'utf8')).toContain('"eventId":"durable-fake:e1"');
+    await last.runtime.close();
   });
 });

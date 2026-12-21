@@ -114,10 +114,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_CODEGRAPH_BIN",
-      "class": "public"
-    },
-    {
       "name": "OMC_AUTO_CHECKPOINT_DAYS",
       "class": "public"
     },
@@ -168,6 +164,10 @@
     {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CODEGRAPH_BIN",
+      "class": "public"
     },
     {
       "name": "OMC_CODEX_DEFAULT_MODEL",
@@ -550,10 +550,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_POOL_SESSION_COUNTER",
-      "class": "public"
-    },
-    {
       "name": "OMC_JEV_ONNX",
       "class": "public"
     },
@@ -567,6 +563,10 @@
     },
     {
       "name": "OMC_JEV_ONNX_THREADS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_POOL_SESSION_COUNTER",
       "class": "public"
     },
     {
@@ -743,6 +743,10 @@
     },
     {
       "name": "OMC_NOTIFY_SEND",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTIFY_SEND_FILE_IN_PROJECT",
       "class": "public"
     },
     {
@@ -1410,6 +1414,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_VOICE_TTS_CMD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_WATCH",
       "class": "public"
     },
@@ -1428,10 +1436,6 @@
     {
       "name": "OMC_WEBCHAT_PASTE_CMD",
       "class": "public"
-    },
-    {
-      "name": "OMC_VOICE_TTS_CMD",
-      "class": "internal"
     },
     {
       "name": "OMC_WEBHOOK",

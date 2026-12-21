@@ -692,6 +692,8 @@ function parseTomlStringArrayFallback(value: string): string[] | undefined {
   i++;
 
   const result: string[] = [];
+  // TOML allows one trailing comma before ']'.
+  let afterComma = false;
 
   for (;;) {
     // Skip horizontal whitespace between tokens.
@@ -703,8 +705,8 @@ function parseTomlStringArrayFallback(value: string): string[] | undefined {
       return undefined; // Unterminated: EOF before ']'.
     }
 
-    // Empty array.
-    if (value[i] === ']' && result.length === 0) {
+    // Empty array, or the closing bracket after a trailing comma.
+    if (value[i] === ']' && (result.length === 0 || afterComma)) {
       i++;
       // After ']', allow only horizontal whitespace through EOF.
       while (i < value.length) {
@@ -769,6 +771,7 @@ function parseTomlStringArrayFallback(value: string): string[] | undefined {
     }
 
     result.push(member);
+    afterComma = false;
 
     // After member: skip whitespace, require ',' or ']'.
     while (i < value.length && (value[i] === ' ' || value[i] === '\t')) {
@@ -792,6 +795,7 @@ function parseTomlStringArrayFallback(value: string): string[] | undefined {
       return undefined; // Missing separator.
     }
     i++; // Consume comma.
+    afterComma = true;
 
     // After comma, allow a closing ']' (TOML v1.0 trailing comma) or another quoted member.
     while (i < value.length && (value[i] === ' ' || value[i] === '\t')) {
@@ -1212,6 +1216,13 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
       }
     }
 
+    if (currentSection === 'server' && key === 'args' && value.startsWith('[')) {
+      // A TOML array may span lines: join the lines up to the closing bracket, or up to the next table header.
+      while (!value.includes(']') && lineIndex + 1 < lines.length && !lines[lineIndex + 1].trim().startsWith('[')) {
+        value += `\n${lines[++lineIndex]}`;
+      }
+    }
+
     if (currentSection === 'headers') {
       const parsed = parseTomlQuotedString(value);
       if (parsed !== undefined) {
@@ -1228,8 +1239,14 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
       const parsed = parseTomlQuotedString(value);
       if (parsed) currentEntry.command = parsed;
     } else if (key === 'args') {
-      const parsed = parseTomlStringArray(value);
-      if (parsed) currentEntry.args = parsed;
+      // Line breaks between elements are whitespace in a TOML array; a string cannot hold one.
+      const parsed = parseTomlStringArray(value.replace(/\r?\n/g, ' '));
+      if (parsed) {
+        currentEntry.args = parsed;
+      } else {
+        // An args value that cannot be read is reported, so the server is not imported without it.
+        dropField(currentName, key);
+      }
     } else if (key === 'url') {
       const parsed = parseTomlQuotedString(value);
       if (parsed) currentEntry.url = parsed;
@@ -1387,7 +1404,12 @@ export function readUnifiedMcpRegistry(): UnifiedMcpRegistry {
 export function readUnifiedMcpRegistryStrict(): UnifiedMcpRegistry {
   for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
     if (existsSync(registryPath)) {
-      return normalizeRegistry(JSON.parse(readFileSync(registryPath, 'utf-8')));
+      const parsed: unknown = JSON.parse(readFileSync(registryPath, 'utf-8'));
+      // Valid JSON that is not an object (`[]`, `null`) is as much a bad registry file as invalid JSON.
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`Expected a JSON object in ${registryPath}`);
+      }
+      return normalizeRegistry(parsed);
     }
   }
   return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));

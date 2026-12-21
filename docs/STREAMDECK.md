@@ -28,15 +28,25 @@ for these kinds, so the two answer paths do not compete for the same prompt.
 
 ## Hooks and entries
 
-The entry of a session is one file, `deck/<session_id>.json` under the OMC global state directory. It holds the id of the
-event, the kind, the tool name, the question with secrets masked, the `CMUX_*` variables of the hook environment, the PID of
-the owning host and the time.
+The entry of a session is one file, `deck/<session_id>.json` under the OMC global state directory, with mode 0600. It holds
+the id of the event, the kind, the tool name and the tool-call id when the host gives one, the question with secrets
+masked, the `CMUX_SURFACE_ID` and `CMUX_WORKSPACE_ID` of the hook environment (no other variable is stored), the PID of the
+owning host and the time. One file holds one pending action per session: a second request in the same session replaces
+the first, so two parallel permission prompts of one session cannot both be listed.
 
 - A PermissionRequest hook writes a `permission` entry at once, with the tool name.
 - An AskUserQuestion call writes a `question` entry from the pre-tool hook, before the question is shown.
 - A Notification hook with the `idle_prompt` matcher writes an `idle` entry. Claude Code sends that Notification after a
   delay of the host (hooks.md:2687, hooks.md:2712), so an idle row can appear later than the prompt it describes.
-- The PostToolUse hook, the UserPromptSubmit hook and a Stop hook without a block remove the entry.
+- A PostToolUse or PostToolUseFailure hook removes the entry only when the finished tool call answers it: the same
+  `tool_use_id`, or the same tool name when either side has no id. A parallel call leaves the entry in place.
+- The UserPromptSubmit hook, every Stop hook (blocked or not) and the SessionEnd hook remove the entry.
+- `omc deck status` removes an entry whose host process is gone, and skips a file that is not an entry. `omc deck reply`
+  refuses such an entry (check 3) and leaves it in place.
+- A successful `omc deck reply` removes the entry it answered.
+
+The hooks write nothing and the commands list and send nothing while `deck.enabled` is off. The PermissionRequest and
+Notification hooks are registered as `async`, so a permission dialog does not wait for them.
 
 ## Reply checks
 
@@ -46,11 +56,20 @@ exits with code 1.
 1. The `--id` matches the current entry of the session. A stale id is refused.
 2. The entry names `CMUX_SURFACE_ID` and `CMUX_WORKSPACE_ID`. A missing one is refused and the refusal names it.
 3. The host process of the entry is alive.
-4. `claude agents --json` shows the session waiting for this kind of action. When the host shows no such wait, the entry is
-   removed and the command is refused.
+4. `claude agents --json` shows the session waiting for this kind of action. A blocked session has `state` `blocked` and a
+   `waitingFor` text `permission: <tool>` or `question: <text>` (the shape in src/coordinator/turns.ts); an idle session has
+   `status` `idle`. When the host shows no such wait at all, the entry is removed and the command is refused. When the host
+   waits for another kind, or with a text of another shape, the command is refused and the entry stays.
 5. `cmuxCaptureSurface` reads the screen of the surface and checks that it shows this session's action: the idle prompt
-   for `idle` (`paneLooksReady`), the tool name or the first 40 characters of the question for `permission` and `question`.
-   Only then does `cmuxSendSurfaceKey` send the key. `shift+tab` is sent as one key event.
+   for `idle` (`paneLooksReady`); the first line of the question for `question`, compared after secret masking and
+   whitespace normalisation; the tool name for `permission`, searched in the last 12 non-empty lines of the screen.
+   Only then does `cmuxSendSurfaceKey` send the key. `shift+tab` is sent as one key event. A second reply with the same
+   id finds no entry and sends nothing.
+
+The screen checks for a permission and a question are verified only against test fakes; they have not been checked on a live
+cmux (see the probe below). A permission check finds the raw tool name only. For an MCP tool, whose dialog may show another
+name, or for an Edit or Write dialog whose long diff pushes the tool name above the last 12 lines, the reply is refused at check
+5 with exit code 2 and nothing is sent. Until the probe records those dialogs, this is a known limit, not a verified behaviour.
 
 ## Probe status
 
@@ -70,6 +89,6 @@ Procedure for the owner, in a cmux surface that runs a Claude Code session:
 Record in this file: the dialect that delivered the key, whether `--workspace` is accepted, whether `CMUX_SURFACE_ID`
 is accepted by `--surface`, and whether the hook environment carries `CMUX_*`.
 
-Until the probe is recorded, the implementation uses the default: every `CMUX_*` variable of the hook environment is
-stored, the surface and workspace are passed as `--surface` and `--workspace`, and the command syntax follows the
+Until the probe is recorded, the implementation uses the default: `CMUX_SURFACE_ID` and `CMUX_WORKSPACE_ID` of the hook
+environment are stored, the surface and workspace are passed as `--surface` and `--workspace`, and the command syntax follows the
 cmux layer in `src/team/tmux-session.ts:1044-1170` (now `src/team/cmux.ts`). That syntax has not been checked on a live cmux.

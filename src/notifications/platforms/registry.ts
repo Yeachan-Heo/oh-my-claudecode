@@ -18,6 +18,8 @@ export interface PlatformAdapter {
   send(payload: NotificationPayload): Promise<NotificationResult>;
   /** Receive messages until `signal` aborts. Only adapters that take input implement it. */
   startInbound?(onMessage: InboundHandler, signal: AbortSignal, log: (message: string) => void): Promise<void>;
+  /** False when a pairing code must not be issued for this adapter, because its sender is not a single person. */
+  readonly allowsPairing?: boolean;
 }
 
 const adapters = new Map<string, PlatformAdapter>();

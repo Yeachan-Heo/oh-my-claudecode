@@ -88,4 +88,31 @@ describe("script-message dispatch", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(result).toEqual({ event: "script-message", results: [], anySuccess: false });
   });
+
+  it("keeps a chat adapter out of an event that has notifications disabled", async () => {
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    try {
+      const disabled: NotificationConfig = { ...config, events: { "script-message": { enabled: false } } };
+      const result = await dispatchNotifications(disabled, "script-message", payload, undefined, ["ntfy"]);
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(result.results).toEqual([]);
+    } finally {
+      delete process.env.OMC_NTFY;
+      delete process.env.OMC_NTFY_TOPIC;
+    }
+  });
+
+  it("keeps Feishu out of a send limited to other platforms", async () => {
+    const withFeishu: NotificationConfig = {
+      ...config,
+      feishu: { enabled: true, appId: "cli_test", appSecret: "secret", chatId: "oc_test" },
+    };
+    const result = await dispatchNotifications(withFeishu, "script-message", payload, undefined, ["telegram"]);
+
+    expect(telegram.requests).toHaveLength(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.results.map((r) => r.platform)).toEqual(["telegram"]);
+  });
 });

@@ -104,7 +104,7 @@ export function runHimalaya(args: readonly string[], stdin?: string): Promise<st
         resolve(stdout);
       },
     );
-    // A CLI that exits before it reads its stdin gives EPIPE here. Its exit status reaches the callback above.
+    // A helper that exits before it reads stdin must not raise an uncaught EPIPE; its exit status reaches the callback.
     child.stdin?.on('error', () => undefined);
     child.stdin?.end(stdin ?? '');
   });

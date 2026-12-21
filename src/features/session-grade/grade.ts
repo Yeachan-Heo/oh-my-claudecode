@@ -72,8 +72,16 @@ function recordPath(gradesDir: string, sessionId: string): string {
 export function readGradeRecord(gradesDir: string, sessionId: string): GradeRecord {
   assertSessionId(sessionId);
   const file = recordPath(gradesDir, sessionId);
-  if (!existsSync(file)) return { sessionId, graders: null, external: null };
-  return JSON.parse(readFileSync(file, 'utf-8')) as GradeRecord;
+  const empty: GradeRecord = { sessionId, graders: null, external: null };
+  if (!existsSync(file)) return empty;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf-8'));
+    // A damaged or foreign file counts as no record: the session is graded again and the file is replaced.
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return empty;
+    return { ...(parsed as GradeRecord), sessionId };
+  } catch {
+    return empty;
+  }
 }
 
 function writeGradeRecord(gradesDir: string, record: GradeRecord): void {
@@ -101,11 +109,12 @@ export async function gradeWithGraders(
   timing: GradeTiming,
 ): Promise<SessionGradeResult> {
   const { sessionId, file } = ref;
-  if (isActive(file, timing)) return { sessionId, status: 'skipped_active' };
 
   let transcript: TranscriptRead;
   let raw: Buffer;
   try {
+    // The file can disappear between the listing and this check (a cleanup of the host): that is unreadable, not a crash.
+    if (isActive(file, timing)) return { sessionId, status: 'skipped_active' };
     transcript = await readTranscript(file);
     raw = readFileSync(file);
   } catch (error) {
@@ -119,7 +128,13 @@ export async function gradeWithGraders(
     return { sessionId, status: 'unchanged', passed: stored.passed, graders: stored.results };
   }
 
-  const results = runGraders(graders, transcript);
+  let results: GraderOutcome[];
+  try {
+    results = runGraders(graders, transcript);
+  } catch (error) {
+    // A grader that could not run leaves no record: the session stays ungraded and the next run tries again.
+    return { sessionId, status: 'unreadable', message: messageOf(error) };
+  }
   const passed = results.every((result) => result.passed);
   writeGradeRecord(gradesDir, {
     ...record,
@@ -143,7 +158,13 @@ export function recordExternalGrade(
   timing: GradeTiming,
 ): SessionGradeResult {
   const { sessionId, file } = ref;
-  if (isActive(file, timing)) return { sessionId, status: 'skipped_active' };
+  let active: boolean;
+  try {
+    active = isActive(file, timing);
+  } catch (error) {
+    return { sessionId, status: 'unreadable', message: messageOf(error) };
+  }
+  if (active) return { sessionId, status: 'skipped_active' };
 
   const record = readGradeRecord(gradesDir, sessionId);
   const stored = record.external;

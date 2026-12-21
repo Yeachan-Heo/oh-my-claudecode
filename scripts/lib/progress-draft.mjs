@@ -29,6 +29,15 @@ const TOOL_NAME_MAX = 64;
 const ERROR_MAX = 120;
 const TEXT_MAX = 1500;
 const FIELD_MAX = { tool: TOOL_NAME_MAX, arg: TOOL_ARG_MAX, text: TEXT_MAX, error: ERROR_MAX };
+// Secrets in a tool argument that the token rules do not match: a password in a URL, the user:password of curl -u, a
+// password flag, and a KEY=value assignment whose name says it holds a secret. The name stays; the value is masked.
+const ARG_SECRET_RULES = [
+  [/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1****@'],
+  [/(\s-u\s+)(?=\S*:)\S+/g, '$1****'],
+  [/(\s--?(?:password|passwd|token|secret|api-key)[= ]?)\S+/gi, '$1****'],
+  [/(\s-p)(?=\S)\S+/g, '$1****'],
+  [/\b([A-Za-z_][A-Za-z0-9_]*(?:PASSWORD|PASS|SECRET|TOKEN|API_?KEY|PW)[A-Za-z0-9_]*=)\S+/gi, '$1****'],
+];
 const TARGET_KEYS = ['command', 'file_path', 'path', 'notebook_path', 'pattern', 'url', 'description'];
 const ROW_KINDS = new Map([
   ['UserPromptSubmit', 'start'],
@@ -64,12 +73,17 @@ function fieldsFor(kind, data) {
   return {};
 }
 
+/** A tool argument with the secrets of ARG_SECRET_RULES masked. */
+function maskToolArgSecrets(value) {
+  return ARG_SECRET_RULES.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), value);
+}
+
 /** A row as one JSON object: redacted, cut per field, and shortened until it fits PROGRESS_ROW_MAX_BYTES. */
 function buildRow(kind, data) {
   const row = { ts: new Date().toISOString(), kind };
   for (const [key, value] of Object.entries(fieldsFor(kind, data))) {
     if (typeof value !== 'string' || value === '') continue;
-    const masked = Array.from(redactTokens(value));
+    const masked = Array.from(redactTokens(key === 'arg' ? maskToolArgSecrets(value) : value));
     row[key] = masked.slice(0, FIELD_MAX[key]).join('');
     if (masked.length > FIELD_MAX[key]) row.cut = true;
   }

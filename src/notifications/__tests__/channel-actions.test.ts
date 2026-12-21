@@ -111,20 +111,20 @@ afterEach(() => {
 
 describe("runChannelAction: send, react and the target check", () => {
   it("reacts to a Discord message with the emoji in the URL", async () => {
-    const result = await act({ action: "react", channel: "discord-bot", target: "C1", messageId: "m1", emoji: "👍" });
+    const result = await act({ action: "react", channel: "discord-bot", target: "C1", messageId: "1001", emoji: "👍" });
 
     expect(result).toBe("reacted");
     expect(calls).toHaveLength(1);
     expect(calls[0].method).toBe("PUT");
-    expect(calls[0].url).toBe("https://discord.com/api/v10/channels/C1/messages/m1/reactions/%F0%9F%91%8D/@me");
+    expect(calls[0].url).toBe("https://discord.com/api/v10/channels/C1/messages/1001/reactions/%F0%9F%91%8D/@me");
     expect(calls[0].headers.Authorization).toBe("Bot dtoken");
   });
 
   it("removes a Discord reaction with DELETE on the same path", async () => {
-    await act({ action: "react", channel: "discord-bot", target: "C1", messageId: "m1", emoji: "👍", remove: true });
+    await act({ action: "react", channel: "discord-bot", target: "C1", messageId: "1001", emoji: "👍", remove: true });
 
     expect(calls[0].method).toBe("DELETE");
-    expect(calls[0].url).toBe("https://discord.com/api/v10/channels/C1/messages/m1/reactions/%F0%9F%91%8D/@me");
+    expect(calls[0].url).toBe("https://discord.com/api/v10/channels/C1/messages/1001/reactions/%F0%9F%91%8D/@me");
   });
 
   it("sends a Telegram message as a reply with reply_to_message_id", async () => {
@@ -183,6 +183,21 @@ describe("runChannelAction: send, react and the target check", () => {
     );
   });
 
+  it("refuses a Discord messageId that is not digits, without a network call", async () => {
+    await expect(
+      act({ action: "react", channel: "discord-bot", target: "C1", messageId: "../../C2/messages/1", emoji: "x" }),
+    ).rejects.toThrow(/digits only/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a send to a chat adapter that is not switched on, without a send", async () => {
+    const send = vi.fn(async () => ({ platform: "fake-chat" as const, success: true }));
+    registerPlatform({ id: "fake-chat", send });
+
+    await expect(act({ action: "send", channel: "fake-chat", message: "x" })).rejects.toThrow(/fake-chat is not enabled/);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("requires exactly one of chat_id and target", async () => {
     await expect(act({ action: "send", channel: "telegram", message: "x" })).rejects.toThrow(/exactly one/);
     await expect(
@@ -225,12 +240,16 @@ describe("runChannelAction: send, react and the target check", () => {
         return { platform: "fake-chat", success: true, messageId: "a1" };
       },
     });
+    process.env.OMC_FAKE_CHAT = "1";
+    try {
+      const result = await act({ action: "send", channel: "fake-chat", message: "hi" });
 
-    const result = await act({ action: "send", channel: "fake-chat", message: "hi" });
-
-    expect(result).toBe("sent a1");
-    expect(sent).toEqual(["hi"]);
-    expect(calls).toHaveLength(0);
+      expect(result).toBe("sent a1");
+      expect(sent).toEqual(["hi"]);
+      expect(calls).toHaveLength(0);
+    } finally {
+      delete process.env.OMC_FAKE_CHAT;
+    }
   });
 
   it("refuses react on a chat adapter, which only supports send", async () => {
@@ -361,14 +380,32 @@ describe("messageChannelTool", () => {
     expect(tool.name).toBe("message_channel");
     expect(tool.inputSchema.required).toEqual(["action", "channel"]);
     expect(Object.keys(tool.inputSchema.properties)).toEqual(
-      expect.arrayContaining(["action", "channel", "chat_id", "target", "message", "replyTo", "messageId", "emoji"]),
+      expect.arrayContaining(["action", "channel", "target", "message", "replyTo", "messageId", "emoji"]),
     );
+  });
+
+  it("refuses a message id sent as a number above 2^53, instead of rounding it", async () => {
+    const tool = messageChannelTool({ config: () => config, http });
+
+    await expect(
+      tool.handler({ action: "react", channel: "discord-bot", target: "C1", messageId: Number("1234567890123456789"), emoji: "x" }),
+    ).rejects.toThrow(/messageId must be a string/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a remove value that is not a boolean", async () => {
+    const tool = messageChannelTool({ config: () => config, http });
+
+    await expect(
+      tool.handler({ action: "react", channel: "discord-bot", target: "C1", messageId: "5", emoji: "x", remove: "true" }),
+    ).rejects.toThrow(/remove must be a boolean/);
+    expect(calls).toHaveLength(0);
   });
 
   it("runs the action with the configured platforms", async () => {
     const tool = messageChannelTool({ config: () => config, http });
 
-    const result = await tool.handler({ action: "react", channel: "discord-bot", target: "C1", messageId: "m1", emoji: "👍" });
+    const result = await tool.handler({ action: "react", channel: "discord-bot", target: "C1", messageId: "1001", emoji: "👍" });
 
     expect(result).toBe("reacted");
     expect(calls).toHaveLength(1);

@@ -702,12 +702,14 @@ export async function deliverRoutedMessages(
   if (!routing) return;
   for (const batch of routing.batcher.flush()) {
     const { route, paneId } = batch.match;
+    // The limit is checked before consider(): consider() takes the batch out of the activation state, so a message dropped
+    // here could not be seen again.
+    if (!rateLimiter.canProceed()) {
+      log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
+      state.errors++;
+      continue;
+    }
     for (const text of routing.activation.consider(batch.match, batch.messages)) {
-      if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
-        state.errors++;
-        continue;
-      }
       const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform, {
         ...config,
         maxMessageLength: route.maxInjectChars,
@@ -1233,7 +1235,7 @@ function enqueueInjection(payload: IngressPayload): void {
 /** Confirmation reaction and channel notice after a Discord reply was injected (non-critical). */
 async function acknowledgeDiscordInjection(
   config: ReplyListenerDaemonConfig,
-  msg: { id: string },
+  msg: { id: string; content: string },
 ): Promise<void> {
   // Send confirmation reaction (non-critical)
   try {
@@ -1264,7 +1266,7 @@ async function acknowledgeDiscordInjection(
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          content: `${mentionPrefix}Injected into Claude Code session.`,
+          content: `${mentionPrefix}${replyConfirmationText(msg.content)}`,
           message_reference: { message_id: msg.id },
           allowed_mentions: feedbackAllowedMentions,
         }),
@@ -1280,11 +1282,12 @@ async function acknowledgeDiscordInjection(
 async function acknowledgeTelegramInjection(
   config: ReplyListenerDaemonConfig,
   messageId: number,
+  text: string,
 ): Promise<void> {
   try {
     const replyBody = JSON.stringify({
       chat_id: config.telegramChatId,
-      text: "Injected into Claude Code session.",
+      text: replyConfirmationText(text),
       reply_to_message_id: messageId,
     });
 
@@ -1340,9 +1343,9 @@ async function acknowledgeIngress(
   payload: IngressPayload,
 ): Promise<void> {
   if (payload.platform === "discord") {
-    await acknowledgeDiscordInjection(config, { id: payload.messageRef });
+    await acknowledgeDiscordInjection(config, { id: payload.messageRef, content: payload.text });
   } else if (payload.platform === "telegram") {
-    await acknowledgeTelegramInjection(config, Number(payload.messageRef));
+    await acknowledgeTelegramInjection(config, Number(payload.messageRef), payload.text);
   } else if (config.slackBotToken && config.slackChannelId) {
     await acknowledgeSlackInjection(
       config.slackBotToken,
@@ -1870,7 +1873,7 @@ export async function pollTelegram(
       );
       if (success) {
         state.messagesInjected++;
-        await acknowledgeTelegramInjection(config, msg.message_id);
+        await acknowledgeTelegramInjection(config, msg.message_id, text);
       } else {
         state.errors++;
       }

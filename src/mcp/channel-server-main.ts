@@ -6,8 +6,13 @@ import { messageChannelTool } from './channel-message-tool.js';
 import { defaultChannelHttp } from '../notifications/channel-transports.js';
 import { getNotificationConfig } from '../notifications/config.js';
 import { parseAllowedSenders } from './channel-gate.js';
-import { type ChannelRuntime, planChannelSources, sourceInstructions, startChannelSources } from './channel-runtime.js';
-import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
+import {
+  type ChannelRuntime,
+  planChannelSourcesFromEnv,
+  sourceInstructions,
+  startChannelSources,
+} from './channel-runtime.js';
+import { registerChannelSource } from './channel-sources.js';
 import { createChannelServer, pollChannelInbox, registerChannelTool, runChannelServer } from './channel-server.js';
 import './sources/homeassistant.js';
 // Registers the msgraph source; it starts only when OMC_CHANNEL_SOURCES names it.
@@ -19,13 +24,14 @@ hardenWindowsExeSearch();
 // The mailbox source is registered only with OMC_EMAIL=1; without the switch, `email` in OMC_CHANNEL_SOURCES is unknown.
 if (emailSourceEnabled(process.env)) registerEmailSource();
 
-// The inbox is the file queue that `omc watch comments --sink channel` writes. It runs only when listed in OMC_CHANNEL_SOURCES.
+// The inbox is the file queue that `omc watch comments --sink channel` writes. It starts unless OMC_CHANNEL_SOURCES is set without it. It is delivered directly, not through emit, so the sender gate does not see its events.
 registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
 
 async function main(): Promise<void> {
-  const plan = planChannelSources(parseChannelSourceList(process.env.OMC_CHANNEL_SOURCES), {
-    omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()),
-  });
+  const plan = planChannelSourcesFromEnv(
+    { OMC_CHANNEL_SOURCES: process.env.OMC_CHANNEL_SOURCES },
+    { omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()) },
+  );
   for (const name of plan.unknown) {
     console.error(`[omc-channel] unknown channel source: ${name}`);
   }

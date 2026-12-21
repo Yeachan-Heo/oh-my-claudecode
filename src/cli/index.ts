@@ -126,14 +126,14 @@ import { rtkCheckCommand } from './commands/rtk-check.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { observeCommand } from './commands/observe.js';
 import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
-import { observeCommand } from './commands/observe.js';
+import { registerTermCommand } from './commands/term.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { channelCommand } from './commands/channel.js';
 import { msgraphCommand } from './commands/msgraph.js';
-import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -283,6 +283,17 @@ program
     await askCommand(args || []);
   });
 
+/**
+ * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
+ */
+program
+  .command('aside [args...]')
+  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .action(async (args: string[]) => {
+    process.exitCode = await asideCommand(args || []);
+  });
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -300,17 +311,6 @@ docsCmd
     process.exit(docsExportCommand(file, options));
   });
 
-/**
- * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
- */
-program
-  .command('aside [args...]')
-  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
-  .helpOption(false)
-  .allowUnknownOption()
-  .action(async (args: string[]) => {
-    process.exitCode = await asideCommand(args || []);
-  });
 
 /**
  * Config command - Show or validate configuration
@@ -1473,20 +1473,6 @@ sessionCmd
     });
   });
 
-/**
- * Skill curator command - status, curation, locks, archive and restore of learned skills
- */
-program
-  .command('skill-curator')
-  .description('Inspect and curate learned skills (see omc skill-curator help)')
-  .helpOption(false)
-  .allowUnknownOption(true)
-  .allowExcessArguments(true)
-  .argument('[args...]', 'skill-curator subcommand arguments')
-  .action((args: string[]) => {
-    process.exitCode = skillCuratorCommand(args ?? []);
-  });
-
 sessionCmd
   .command('timeline <id>')
   .description('List a session\'s prompts, tool calls, compactions and subagent calls in time order')
@@ -1779,6 +1765,20 @@ sessionCmd
   .action((options) => {
     const code = sessionPruneCommand({ keepDays: options.keepDays, maxEntries: options.maxEntries, dryRun: options.dryRun, yes: options.yes });
     if (code !== 0) process.exit(code);
+  });
+
+/**
+ * Skill curator command - status, curation, locks, archive and restore of learned skills
+ */
+program
+  .command('skill-curator')
+  .description('Inspect and curate learned skills (see omc skill-curator help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skill-curator subcommand arguments')
+  .action((args: string[]) => {
+    process.exitCode = skillCuratorCommand(args ?? []);
   });
 
 /**
@@ -2596,12 +2596,12 @@ program.addCommand(sshCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(mcpCommand());
-program.addCommand(serveCommand());
-program.addCommand(observeCommand());
 program.addCommand(webchatCommand());
 program.addCommand(notifyCommand());
 program.addCommand(watchCommand());
 program.addCommand(channelCommand());
+program.addCommand(serveCommand());
+program.addCommand(observeCommand());
 program.addCommand(msgraphCommand());
 
 /**

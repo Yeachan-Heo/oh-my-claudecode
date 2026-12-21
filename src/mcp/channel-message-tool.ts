@@ -60,18 +60,29 @@ function parseRequest(args: Record<string, unknown>): ChannelActionRequest {
     replyTo: text(args, 'replyTo'),
     messageId: text(args, 'messageId'),
     emoji: text(args, 'emoji'),
-    remove: args.remove === true,
+    remove: flag(args, 'remove'),
     media: text(args, 'media'),
     filename: text(args, 'filename'),
     title: text(args, 'title'),
   };
 }
 
-/** An optional argument as a string. Numbers are accepted, since models send ids as numbers. */
+/**
+ * An optional argument as a string. Integers within the safe range are accepted, since models send ids as numbers;
+ * a larger number is already rounded by JSON, so it is refused rather than sent as a different id.
+ */
 function text(args: Record<string, unknown>, key: string): string | undefined {
   const value = args[key];
   if (value === undefined || value === null) return undefined;
   if (typeof value === 'string') return value;
-  if (typeof value === 'number') return String(value);
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value);
   throw new Error(`${key} must be a string`);
+}
+
+/** An optional flag. Only a real boolean counts: the string "true" is refused, not read as false. */
+function flag(args: Record<string, unknown>, key: string): boolean {
+  const value = args[key];
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'boolean') return value;
+  throw new Error(`${key} must be a boolean`);
 }

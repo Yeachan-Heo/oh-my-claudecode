@@ -42,16 +42,16 @@ const TOKEN_SHAPED_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: 
   rule === BEARER_RULE ? TOKEN_BEARER_RULE : rule === BOT_RULE ? TOKEN_BOT_RULE : rule,
 );
 
-// Prose mode (redactTokens with prose: true, for conversation text): the Bot and Bearer scheme words are a value only after
-// an Authorization header names them (`Authorization: Bot <token>`). Elsewhere `bot comment` or `robot arm` in text is not a
-// credential. The standalone Bearer and Bot rules are not run in prose mode; a caller that also runs maskSecrets still has
-// `bearer <8+ chars>` masked anywhere (see features/session-import/redact.ts).
-const PROSE_AUTH_RULE: readonly [pattern: RegExp, replacement: string] = [
+// Prose mode: the Bot and Bearer scheme words are a value only after an Authorization header names them
+// (`Authorization: Bot <token>`). Elsewhere `bot comment` or `robot arm` in text is not a credential. The standalone
+// Bearer rule is not run in prose mode; a caller that also runs maskSecrets still has `bearer <8+ chars>` masked anywhere
+// (see features/session-import/redact.ts).
+const PROSE_SCHEME_RULE: readonly [pattern: RegExp, replacement: string] = [
   /(authorization["']?\s*[:=]\s*["']?(?:bearer|bot)\s+)\S+/gi,
   '$1****',
 ];
 const PROSE_TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = TOKEN_RULES.flatMap((rule) =>
-  rule === BEARER_RULE ? [PROSE_AUTH_RULE] : rule === BOT_RULE ? [] : [rule],
+  rule === BEARER_RULE ? [PROSE_SCHEME_RULE] : rule === BOT_RULE ? [] : [rule],
 );
 
 const MASK = '****';
@@ -73,34 +73,23 @@ type MaskRange = [start: number, end: number, mask: string];
  * - Slack user/workspace tokens: xoxp-..., xoxa-...
  * - Telegram bot tokens in URL paths: /bot123456:ABC.../method
  * - Telegram bot tokens standalone: 123456789:AAF-abc123...
- * - Bearer and Bot authorization values: any word after them; in prose mode only after an Authorization header; in a
- *   reply (redactReplyTokens) only a token-shaped value
+ * - Bearer and Bot authorization values: any word after them, or with tokenShapedAuthorization only a token-shaped value
  * - With OMC_REDACT_KEY_SHAPES=1 (opt-in): key shapes and NAME=value assignments
  *   (see keyShapeRanges). `options.keyShapes` sets it for one call (true or false) instead of the switch.
+ *   `options.prose` matches the Bearer and Bot scheme words only inside an Authorization header, for conversation text.
  *
  * Without the switch the regex rules run one after the other on the text, as they always did. With it, the
  * rules and the key-shape scan all look at the ORIGINAL text: a rule that has masked a part of it cannot
  * take the name, the quote or the separator of an assignment away from the scan (`ghp_PASSWORD=canary` is
  * an assignment whatever the `ghp_` rule does to its name). Every range they find is masked in one pass.
  */
-export function redactTokens(input: string, options: { keyShapes?: boolean; prose?: boolean } = {}): string {
-  return redactWithRules(input, options.prose ? PROSE_TOKEN_RULES : TOKEN_RULES, options);
-}
-
-/**
- * Redact a reply of the assistant for a notification: the same rules as redactTokens, except that the Bearer and Bot
- * values must have the shape of a token (20 or more token characters). The always-on rules of the text outside a reply keep
- * their loose Bearer/Bot form.
- */
-export function redactReplyTokens(input: string, options: { keyShapes?: boolean } = {}): string {
-  return redactWithRules(input, TOKEN_SHAPED_RULES, options);
-}
-
-function redactWithRules(
+export function redactTokens(
   input: string,
-  rules: ReadonlyArray<readonly [pattern: RegExp, replacement: string]>,
-  options: { keyShapes?: boolean },
+  options: { keyShapes?: boolean; tokenShapedAuthorization?: boolean; prose?: boolean } = {},
 ): string {
+  // The Bearer and Bot rules mask any word after the word "bot" or "bearer", ordinary prose included. A caller whose text
+  // is prose as well as error strings (mission text) passes tokenShapedAuthorization: only a token-shaped value is masked.
+  const rules = options.prose ? PROSE_TOKEN_RULES : options.tokenShapedAuthorization ? TOKEN_SHAPED_RULES : TOKEN_RULES;
   if (!(options.keyShapes ?? keyShapesEnabled())) {
     return rules.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
   }

@@ -146,7 +146,7 @@ describe('msgraph source, end to end on fakes', () => {
     await waitFor(() => received.length === 1);
 
     const params = received[0].params as { content: string; meta: Record<string, string> };
-    expect(params.meta).toMatchObject({ meeting_id: 'MEET-1', event_id: 'note-1' });
+    expect(params.meta).toMatchObject({ meeting_id: 'MEET-1', event_id: 'msgraph:note-1' });
     expect(params.meta.transcript_path).toBe(join(dir, 'msgraph', 'MEET-1', 'TR-1', 'transcript.vtt'));
     expect(params.content).toContain('hello team');
     expect(readFileSync(join(dir, 'msgraph', 'MEET-1', 'TR-1', 'transcript.vtt'), 'utf8')).toBe(VTT);
@@ -160,7 +160,7 @@ describe('msgraph source, end to end on fakes', () => {
     expect(graphCalls.filter((call) => call.includes('/transcripts/TR-1/content'))).toHaveLength(1);
 
     // The model acknowledges the event; the pending file no longer holds it.
-    const ack = await client.callTool({ name: 'channel_ack', arguments: { event_id: 'note-1' } });
+    const ack = await client.callTool({ name: 'channel_ack', arguments: { event_id: 'msgraph:note-1' } });
     expect(JSON.stringify(ack)).toContain('acknowledged');
     expect(readFileSync(join(dir, 'state', 'channel', 'msgraph', 'pending.jsonl'), 'utf8').trim()).toBe('');
     expect(existsSync(join(dir, 'msgraph', 'MEET-1'))).toBe(true);

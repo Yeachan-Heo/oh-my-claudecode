@@ -36,6 +36,7 @@ export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
+const WATCH_INTERVAL_MS = 2000;
 
 function addressSchema(message: string) {
   return z
@@ -257,7 +258,6 @@ export function loadSshHosts(): SshHost[] {
   return [...hosts.values()];
 }
 
-const WATCH_INTERVAL_MS = 2000;
 const changeListeners = new Set<() => void>();
 
 /** Calls `listener` after a registry file or a host-info file changed. Returns the function that removes it. */

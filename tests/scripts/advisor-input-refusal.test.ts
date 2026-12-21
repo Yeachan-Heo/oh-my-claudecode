@@ -7,7 +7,7 @@ const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const requireCjs = createRequire(import.meta.url);
 const { writeRefusal, verifyPath } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-input.cjs')) as {
   writeRefusal: (raw: string, rel: string, env?: NodeJS.ProcessEnv) => string | null;
-  verifyPath: (raw: string, base: string, options: { realpathFn?: (p: string) => string; env?: NodeJS.ProcessEnv }) => { refusal?: string; real?: string };
+  verifyPath: (raw: string, base: string, options: { realpathFn?: (p: string) => string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform }) => { refusal?: string; real?: string };
 };
 
 describe('advisor input: the name rules of a write', () => {
@@ -35,7 +35,7 @@ describe('advisor input: the name rules of a write', () => {
   });
 
   it('refuses a named file with a trailing dot after its real path resolves, through verifyPath too', () => {
-    const verdict = verifyPath('.omc./x.json', '/repo', { realpathFn: (p) => p });
+    const verdict = verifyPath('.omc./x.json', 'C:\\repo', { realpathFn: (p) => p, platform: 'win32' });
 
     expect(verdict.refusal).toMatch(/component/);
   });

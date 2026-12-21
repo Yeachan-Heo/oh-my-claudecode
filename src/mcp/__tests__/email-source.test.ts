@@ -282,7 +282,7 @@ describe('email source in the omc-channel runtime', () => {
     const params = received[0].params as { content: string; meta: Record<string, unknown> };
     expect(params.content).toContain('Hello from alice');
     expect(params.meta.chat_id).toBe('<msg2@example.com>');
-    expect(params.meta.event_id).toBe('email-2');
+    expect(params.meta.event_id).toBe('email:email-2');
     expect(received).toHaveLength(1);
   });
 

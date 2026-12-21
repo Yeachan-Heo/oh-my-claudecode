@@ -54,6 +54,23 @@ function waitForWorker(worker: Worker, label: string, timeoutMs: number): Promis
 }
 
 /**
+ * Runs `task` with `payload` in a worker and resolves with its result. A run that is still going after `timeoutMs` is
+ * stopped (the worker is terminated) and the promise rejects; the next call starts a new worker.
+ */
+export async function runInWorker(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
+  const script = toolWorkerScriptPath();
+  return waitForWorker(new Worker(script, { workerData: { task, payload } }), task, timeoutMs);
+}
+
+/**
+ * Runs inline module source in a worker with the same message protocol and time limit as runInWorker. The source
+ * answers `workerData` with `{ ok: true, value }` or `{ ok: false, error }` on its parent port.
+ */
+export async function runInEvalWorker(source: string, workerData: unknown, label: string, timeoutMs: number): Promise<unknown> {
+  return waitForWorker(new Worker(source, { eval: true, workerData }), label, timeoutMs);
+}
+
+/**
  * Runs `task` with `payload` in a child process of the tool worker bundle and resolves with its result. The payload and
  * the result travel as JSON. A run still going after `timeoutMs` is killed (SIGKILL), and the promise rejects only once
  * the child has exited, so a task that cannot be interrupted in-process (a synchronous native call) cannot outlive its
@@ -115,21 +132,4 @@ export async function runInChildProcess(task: string, payload: unknown, timeoutM
       else reject(new Error(message.error));
     });
   });
-}
-
-/**
- * Runs `task` with `payload` in a worker and resolves with its result. A run that is still going after `timeoutMs` is
- * stopped (the worker is terminated) and the promise rejects; the next call starts a new worker.
- */
-export async function runInWorker(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
-  const script = toolWorkerScriptPath();
-  return waitForWorker(new Worker(script, { workerData: { task, payload } }), task, timeoutMs);
-}
-
-/**
- * Runs inline module source in a worker with the same message protocol and time limit as runInWorker. The source
- * answers `workerData` with `{ ok: true, value }` or `{ ok: false, error }` on its parent port.
- */
-export async function runInEvalWorker(source: string, workerData: unknown, label: string, timeoutMs: number): Promise<unknown> {
-  return waitForWorker(new Worker(source, { eval: true, workerData }), label, timeoutMs);
 }

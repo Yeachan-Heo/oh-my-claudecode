@@ -8,11 +8,15 @@ import { randomInt } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationResult } from "../types.js";
-import { allowFilePath } from "./inbound.js";
+import { allowFilePath, readAllowFile } from "./inbound.js";
 import type { PlatformAdapter } from "./registry.js";
 import { writeSecureJson } from "./secure-json.js";
 
 export const PAIRING_CODE_LENGTH = 6;
+/** A pending code is valid for one hour; an older one is refused and dropped. */
+export const PENDING_TTL_MS = 60 * 60 * 1000;
+/** Most pending codes kept per platform; the oldest goes first. Bounds the pending file and the owner's messages. */
+export const PENDING_LIMIT = 100;
 /** Upper-case letters and digits without the look-alikes 0, O, 1, I and L. */
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
@@ -30,18 +34,27 @@ export function pairingPaths(platform: string): PairingPaths {
 
 interface PendingEntry {
   senderId: string;
+  createdAt: number;
 }
 
 interface PendingFile {
   codes: Record<string, PendingEntry>;
 }
 
-function readPending(file: string): PendingFile {
+/** The pending codes still valid at `now`. An entry without a string sender or a creation time is dropped. */
+function readPending(file: string, now: number): PendingFile {
   if (!existsSync(file)) return { codes: {} };
   try {
     const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
     const codes = typeof parsed === "object" && parsed !== null ? (parsed as { codes?: unknown }).codes : undefined;
-    return typeof codes === "object" && codes !== null ? { codes: codes as Record<string, PendingEntry> } : { codes: {} };
+    if (typeof codes !== "object" || codes === null) return { codes: {} };
+    const kept: Record<string, PendingEntry> = {};
+    for (const [code, entry] of Object.entries(codes as Record<string, Partial<PendingEntry> | null>)) {
+      if (typeof entry?.senderId !== "string" || typeof entry.createdAt !== "number") continue;
+      if (now - entry.createdAt > PENDING_TTL_MS) continue;
+      kept[code] = { senderId: entry.senderId, createdAt: entry.createdAt };
+    }
+    return { codes: kept };
   } catch {
     return { codes: {} };
   }
@@ -60,14 +73,19 @@ export function issuePairingCode(
   platform: string,
   senderId: string,
   paths: PairingPaths = pairingPaths(platform),
+  now: number = Date.now(),
 ): { code: string; created: boolean } {
-  const pending = readPending(paths.pendingFile);
+  const pending = readPending(paths.pendingFile, now);
   const existing = Object.entries(pending.codes).find(([, entry]) => entry.senderId === senderId);
   if (existing) return { code: existing[0], created: false };
 
   let code = randomCode();
   while (pending.codes[code] !== undefined) code = randomCode();
-  pending.codes[code] = { senderId };
+  pending.codes[code] = { senderId, createdAt: now };
+  const oldestFirst = Object.entries(pending.codes).sort(([, a], [, b]) => a.createdAt - b.createdAt);
+  for (const [oldCode] of oldestFirst.slice(0, Math.max(0, oldestFirst.length - PENDING_LIMIT))) {
+    delete pending.codes[oldCode];
+  }
   writeSecureJson(paths.pendingFile, pending);
   return { code, created: true };
 }
@@ -79,30 +97,20 @@ export function approvePairing(
   platform: string,
   code: string,
   paths: PairingPaths = pairingPaths(platform),
+  now: number = Date.now(),
 ): ApprovalResult {
   const key = code.trim().toUpperCase();
-  const pending = readPending(paths.pendingFile);
+  const pending = readPending(paths.pendingFile, now);
   const entry = pending.codes[key];
   if (entry === undefined) return { ok: false, error: `no pending pairing code ${key} for ${platform}` };
 
-  const allowed = readAllowedSenders(paths.allowFile);
+  const allowed = readAllowFile(paths.allowFile);
   if (!allowed.includes(entry.senderId)) allowed.push(entry.senderId);
   writeSecureJson(paths.allowFile, { senders: allowed });
 
   delete pending.codes[key];
   writeSecureJson(paths.pendingFile, pending);
   return { ok: true, senderId: entry.senderId };
-}
-
-function readAllowedSenders(file: string): string[] {
-  if (!existsSync(file)) return [];
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
-    const senders = typeof parsed === "object" && parsed !== null ? (parsed as { senders?: unknown }).senders : undefined;
-    return Array.isArray(senders) ? senders.filter((item): item is string => typeof item === "string") : [];
-  } catch {
-    return [];
-  }
 }
 
 /**
@@ -114,6 +122,7 @@ export async function requestPairing(
   senderId: string,
   paths: PairingPaths = pairingPaths(adapter.id),
 ): Promise<NotificationResult | null> {
+  if (adapter.allowsPairing === false) return null;
   const { code, created } = issuePairingCode(adapter.id, senderId, paths);
   if (!created) return null;
   return adapter.send({

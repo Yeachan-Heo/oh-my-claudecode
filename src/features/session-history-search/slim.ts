@@ -11,12 +11,26 @@ function compactWhitespace(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-/** Parsed entries of a JSONL transcript, read line by line. Malformed lines are skipped. */
-export async function* readTranscriptEntries(filePath: string): AsyncGenerator<TranscriptEntry> {
+/**
+ * Redaction for a session's text: the known token shapes and the key shapes (API keys, JWTs, NAME=value assignments
+ * with a secret-like name). Other secrets are not caught.
+ */
+export function redactSessionText(text: string): string {
+  return redactTokens(text, { keyShapes: true });
+}
+
+/**
+ * Parsed entries of a JSONL transcript, read line by line. Malformed lines are skipped. With `maxChars` set, reading
+ * stops before the first line that would take the lines read so far past that many characters.
+ */
+export async function* readTranscriptEntries(filePath: string, maxChars = Infinity): AsyncGenerator<TranscriptEntry> {
   const stream = createReadStream(filePath, { encoding: 'utf-8' });
   const reader = createInterface({ input: stream, crlfDelay: Infinity });
+  let read = 0;
   try {
     for await (const line of reader) {
+      read += line.length;
+      if (read > maxChars) break;
       if (!line.trim()) continue;
       let parsed: unknown;
       try {
@@ -51,7 +65,8 @@ function toolLine(block: Record<string, unknown>): string {
   const name = typeof block.name === 'string' ? block.name : 'tool';
   const input = block.input && typeof block.input === 'object' ? (block.input as Record<string, unknown>) : {};
   const first = Object.values(input).find((value): value is string => typeof value === 'string');
-  const argument = compactWhitespace(first ?? JSON.stringify(input)).slice(0, TOOL_ARGUMENT_CHARS);
+  // Redacted before the cut, so a secret that the cut would split is still masked whole.
+  const argument = redactSessionText(compactWhitespace(first ?? JSON.stringify(input))).slice(0, TOOL_ARGUMENT_CHARS);
   return `[tool] ${name}: ${argument}`;
 }
 
@@ -80,16 +95,17 @@ function omittedMarker(omitted: number): string {
 }
 
 /**
- * The newest turns that fit in `budget` characters, marker included. The turn that does not
- * fit is kept only as its tail when no turn is kept yet.
+ * The newest turns that fit in `budget` characters, marker included. `turns` is the window of the newest turns
+ * still held; `dropped` counts the older turns that were dropped before it. The turn that does not fit is kept
+ * only as its tail when no turn is kept yet.
  */
-function keepTail(turns: string[], budget: number): string {
+function keepTail(turns: string[], budget: number, dropped: number): string {
   const kept: string[] = [];
   let size = 0;
   for (let i = turns.length - 1; i >= 0; i--) {
-    // Including turn i means turns 0..i-1 are omitted, so the marker is the one for i.
+    // Including turn i means the turns before it in the session are omitted, so the marker is the one for i.
     const joiner = kept.length > 0 ? 2 : 0;
-    const room = budget - omittedMarker(i).length - size - joiner;
+    const room = budget - omittedMarker(dropped + i).length - size - joiner;
     if (turns[i].length <= room) {
       kept.unshift(turns[i]);
       size += joiner + turns[i].length;
@@ -98,7 +114,7 @@ function keepTail(turns: string[], budget: number): string {
     if (kept.length === 0 && room > 0) kept.unshift(turns[i].slice(-room));
     break;
   }
-  const omitted = turns.length - kept.length;
+  const omitted = dropped + turns.length - kept.length;
   return omittedMarker(omitted) + kept.join('\n\n');
 }
 
@@ -106,14 +122,32 @@ function keepTail(turns: string[], budget: number): string {
  * The text of a session for a reader that has to fit `budget` characters: user and assistant text,
  * one line per tool call, no thinking, tool results or side threads. Secrets are redacted per turn
  * before the budget is applied, so a cut never leaves a key that was whole before it.
+ *
+ * Only the newest turns are held: while the file is read, a turn is dropped once the turns after it
+ * already fill the budget, which the kept tail never reaches. The result is the same as keeping every turn.
  */
 export async function slimSession(filePath: string, budget: number): Promise<string> {
   const turns: string[] = [];
+  let start = 0;
+  let size = 0;
+  let dropped = 0;
   for await (const entry of readTranscriptEntries(filePath)) {
     const turn = turnText(entry);
-    if (turn) turns.push(redactTokens(turn));
+    if (!turn) continue;
+    const text = redactSessionText(turn);
+    turns.push(text);
+    size += text.length;
+    while (turns.length - start > 1 && size - turns[start].length >= budget) {
+      size -= turns[start].length;
+      start++;
+      dropped++;
+    }
+    if (start > 1024 && start * 2 > turns.length) {
+      turns.splice(0, start);
+      start = 0;
+    }
   }
-  return keepTail(turns, budget);
+  return keepTail(turns.slice(start), budget, dropped);
 }
 
 /** The text blocks of an entry, joined; thinking, tool calls and tool results are left out. */
@@ -127,7 +161,7 @@ export function textOf(entry: TranscriptEntry): string {
     .trim();
 }
 
-/** The text of the last assistant turn that has text, redacted. */
+/** The text of the last assistant turn that has text, redacted as session text. */
 export async function lastAssistantText(filePath: string): Promise<string | undefined> {
   let last: string | undefined;
   for await (const entry of readTranscriptEntries(filePath)) {
@@ -135,5 +169,5 @@ export async function lastAssistantText(filePath: string): Promise<string | unde
     const text = textOf(entry);
     if (text) last = text;
   }
-  return last === undefined ? undefined : redactTokens(last);
+  return last === undefined ? undefined : redactSessionText(last);
 }
