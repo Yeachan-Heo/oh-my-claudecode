@@ -95,8 +95,16 @@ const BLOCKER_PATTERNS = [
 // boundary; \b is ASCII-only in JS anyway.
 const KOREAN_COMPLETION_CLAIM_RE = /(?<!미)(?<!(?<![\p{L}\p{N}])(?:안|못|덜)[*_~]*\s+[*_~]*)(?<!(?<![\p{L}\p{N}])(?:거의|일부분|일부|부분적으로|부분|절반|반쯤|반만|대부분)(?:만|을|를|은|는|의|이|가)?[*_~]*\s+(?:[*_~]*[\p{L}\p{N}-]+[*_~]*\s+){0,2}[*_~]*[\p{L}\p{N}]{0,6})(?:(?:완료|완성|구현|해결|마무리)(?:했|하였|됐|되었)(?:습니다|어요|다|음)|(?:완료|완성|구현|해결|마무리)됨|(?:끝났|끝냈|마쳤|고쳤)(?:습니다|어요|다|음)|(?<![\p{L}\p{N}])다\s+(?:됐|되었)(?:습니다|어요|다|음)|(?:(?:리뷰|검토|QA)\s*|(?:병합|머지|배포|릴리스|출시)\s*(?:할\s+)?)준비가?\s*(?:됐|되었|끝났)(?:습니다|어요|다|음)|완료(?:입니다)?(?=(?:[\s*_~]|\p{Extended_Pictographic}|️)*(?:[.!]|$)))(?!_*[\p{L}\p{N}])(?![*_~]*["'”’」』]\s*(?:이)?라[고는])(?![\s.…*_~]*[?？])/imu;
 
+// The question exemption is off unless OMC_DRIFT_GUARD_QUESTION_EXEMPT=1. Off, an
+// English completion word anywhere in the message is a claim, as on dev.
+function questionExemptionOn() {
+  return process.env.OMC_DRIFT_GUARD_QUESTION_EXEMPT === '1';
+}
+
 function claimsCompletion(message) {
+  const exempt = questionExemptionOn();
   if (KOREAN_COMPLETION_CLAIM_RE.test(message)) return true;
+  if (!exempt && ENGLISH_COMPLETION_RE.test(message)) return true;
   // Fold soft wraps before stripping emphasis. Preserve paragraph breaks,
   // explicit hard breaks and new Markdown blocks as clause boundaries.
   const folded = message.replace(/\r\n?/g, '\n')
@@ -109,7 +117,7 @@ function claimsCompletion(message) {
   // A sentence ends at . ! ? ; (and any closing brackets or quotes after it) only
   // before a space or the end, so `index.ts` stays whole.
   for (const clause of plain.split(/[\r\n]|(?<=[.!?;]+[)\]"'”’]*)(?=\s|$)/u)) {
-    if (ENGLISH_COMPLETION_RE.test(clause) && !isEnglishQuestion(clause)) return true;
+    if (exempt && ENGLISH_COMPLETION_RE.test(clause) && !isEnglishQuestion(clause)) return true;
     if (!QUESTION_END_RE.test(clause) && RUSSIAN_COMPLETION_RE.test(clause)) return true;
   }
   return false;
@@ -120,6 +128,7 @@ function claimsCompletion(message) {
 // question after it, such as "Done, want me to push?", still counts as a claim.
 // A declaration in the same clause keeps it a claim: "Should be fixed now, can you
 // retry?" and "Have implemented all of it, want me to push?" are claims.
+// Consulted only with OMC_DRIFT_GUARD_QUESTION_EXEMPT=1.
 function isEnglishQuestion(clause) {
   if (!QUESTION_END_RE.test(clause)) return false;
   const [first = '', second = ''] = clause.replace(/^[\s("'“‘\[*_~]+/u, '').split(/[\s?]/u);

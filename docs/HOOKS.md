@@ -472,6 +472,7 @@ Blocks only deterministic recurring workflow drift at the Claude Code `Stop` lif
 - **Event**: Stop
 - **Behavior**: Blocks only a supported, local selection fork in the final assistant message. The block reason directs Claude to use `AskUserQuestion` with 2–4 options and `allowOther` unless free-form input is unsafe.
 - **Fake completion guard**: Unchanged. It blocks only when the final assistant message claims completion and changed code adds deterministic blockers (`test.skip`/`.only`, placeholder TODOs, unimplemented throws, placeholder returns, or explicit stub/placeholder implementations).
+- **Question exemption switch**: `OMC_DRIFT_GUARD_QUESTION_EXEMPT=1` turns on the English question exemption (off by default; only the value `1` turns it on). Off, an English completion word anywhere in the final message counts as a claim, as on dev: `Should I say it's fixed, can you retry?`, `Should now be fixed, can you retry?`, `Can confirm it's fixed, want me to push?` and `Is it done?!` block when the diff has a TODO. On, a question clause that opens with an auxiliary such as `Should`, `Is` or `Can` is not a claim, unless `be`, `been`, `have` or a completion word follows the auxiliary; `Done, want me to push?` still counts.
 
 ##### Closed selection evidence
 
