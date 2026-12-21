@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, 
 import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { makeTmp, runNode } from './_helpers.mjs';
+import { makeTmp, runNode, stubProxyProcess } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
@@ -354,6 +354,17 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       } finally {
         for (const spy of spies) spy.mockRestore();
       }
+    }
+
+    // A live gateway for the profile: a stub process with the proxy marker, its port and the client token in the proxy directory.
+    async function gateway(c) {
+      const stub = stubProxyProcess(join(c.dir, 'gateway-stub'));
+      const dir = join(c.dir, 'state', 'proxy');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'proxy.pid'), `${stub.pid}\n`);
+      writeFileSync(join(dir, 'proxy.port'), `${PORT}\n`);
+      writeFileSync(join(dir, 'client-token'), `${TOKEN}\n`);
+      return stub;
     }
 
     it('closing result (default): enable writes nothing and prints the command that resumes the session through the launcher', () => {
