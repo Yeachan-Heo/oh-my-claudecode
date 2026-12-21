@@ -38,7 +38,7 @@ const SQL_DROP = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b/i;
 // expansion, or an ANSI-C text: $RM, $'\x72m', a back quote). Asked, not run.
 const UNREADABLE_LABEL = 'a command the guard cannot read';
 // The word kinds of the tokenizer whose value is only known when the command runs (ansi: its escapes are not decoded by wordValue).
-const OPAQUE_KINDS = new Set(['param', 'cmdsub', 'procsub', 'arith', 'backtick', 'ansi']);
+const OPAQUE_KINDS = new Set(['param', 'cmdsub', 'procsub', 'arith', 'backtick', 'ansi', 'group']);
 
 // The OMC root of the session states: $OMC_STATE_DIR or ~/.omc. It is the same for every working directory, so a `cd` into
 // another repository does not lose the state of a session (the state root of a repository depends on the directory).
@@ -128,6 +128,10 @@ const EXPANDED_ARGUMENT = /[*?[]|\{[^{}\u0000]*(,|\.\.)[^{}\u0000]*\}/;
 function hasExpandedArgument(token) {
   let pattern = '';
   for (const part of token.parts) {
+    if (part.kind === 'group') {
+      pattern += '*'; // extglob pattern (or array assignment): a runtime expansion
+      continue;
+    }
     if (part.kind !== 'lit') {
       pattern += 'x'; // quoted and expanded parts contribute content, not expansion syntax
       continue;
@@ -419,13 +423,9 @@ function sqlCode(text, options) {
       index += 2;
       while (index < text.length && /[A-Za-z0-9_:]/.test(text[index])) index += 1;
       if (text[index] === '(') {
-        let depth = 1;
         index += 1;
-        while (index < text.length && depth > 0) {
-          if (text[index] === '(') depth += 1;
-          else if (text[index] === ')') depth -= 1;
-          index += 1;
-        }
+        while (index < text.length && text[index] !== ')') index += 1;
+        if (index < text.length) index += 1;
       }
       continue;
     }

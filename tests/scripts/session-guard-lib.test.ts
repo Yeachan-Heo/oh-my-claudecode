@@ -268,6 +268,8 @@ describe('carefulLabel', () => {
     'env -u || rm -rf build',
     'git --attr-source HEAD reset --hard',
     "sqlite3 test.db <<'EOF'\nSELECT $author(O'Reilly); DROP TABLE users;\nEOF\n",
+    "bash -O extglob -c '/usr/bin/@(rm) -rf build'",
+    "sqlite3 test.db <<'EOF'\nSELECT $p((); DROP TABLE users; -- )\nEOF\n",
     "env -S 'sqlite3 db' <<EOF\nDROP TABLE users;\nEOF\n",
     "bash -c 'sqlite3 db' <<EOF\nDROP TABLE users;\nEOF\n",
     "psql db <<EOF\nSELECT 1 # 1; DROP TABLE users;\nEOF\n",
