@@ -47,6 +47,7 @@ export interface ViewResult {
 interface StoredView {
   fetchedAt: number;
   fetchStartedAt?: number;
+  fetchOrder?: string;
   text: string;
 }
 
@@ -201,6 +202,79 @@ function yamlTopLevelKey(line: string): string | undefined {
   return key;
 }
 
+function jsonTopLevelKeys(text: string): string[] | undefined {
+  let index = 0;
+  const skipSpace = (): void => {
+    while (/\s/.test(text[index] ?? '')) index += 1;
+  };
+  const scanString = (): string | undefined => {
+    const start = index;
+    if (text[index] !== '"') return undefined;
+    index += 1;
+    while (index < text.length) {
+      if (text[index] === '\\') {
+        index += 2;
+        continue;
+      }
+      if (text[index] === '"') {
+        index += 1;
+        try {
+          const value: unknown = JSON.parse(text.slice(start, index));
+          return typeof value === 'string' ? value : undefined;
+        } catch {
+          return undefined;
+        }
+      }
+      index += 1;
+    }
+    return undefined;
+  };
+  skipSpace();
+  if (text[index] !== '{') return undefined;
+  index += 1;
+  const keys: string[] = [];
+  skipSpace();
+  if (text[index] === '}') return keys;
+  for (;;) {
+    skipSpace();
+    const key = scanString();
+    if (key === undefined) return undefined;
+    keys.push(key);
+    skipSpace();
+    if (text[index] !== ':') return undefined;
+    index += 1;
+    let depth = 0;
+    for (;;) {
+      skipSpace();
+      const ch = text[index];
+      if (ch === undefined) return undefined;
+      if (ch === '"') {
+        if (scanString() === undefined) return undefined;
+        continue;
+      }
+      if (ch === '{' || ch === '[') {
+        depth += 1;
+        index += 1;
+        continue;
+      }
+      if (ch === '}' || ch === ']') {
+        if (depth === 0) {
+          if (ch === '}') return keys;
+          return undefined;
+        }
+        depth -= 1;
+        index += 1;
+        continue;
+      }
+      if (ch === ',' && depth === 0) {
+        index += 1;
+        break;
+      }
+      index += 1;
+    }
+  }
+}
+
 /**
  * The top-level host names of a gh hosts.yml document. A compact JSON root mapping is supported; any other
  * unsupported YAML form returns undefined so that credential reuse is disabled rather than guessed.
@@ -215,7 +289,9 @@ function configuredHosts(hosts: string): string[] | undefined {
     try {
       const parsed: unknown = JSON.parse(flowText);
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return Object.keys(parsed).map(normalizeGhHost);
+        const keys = jsonTopLevelKeys(flowText);
+        if (keys === undefined || new Set(keys).size !== keys.length) return undefined;
+        return keys.map(normalizeGhHost);
       }
     } catch {
       // unsupported flow-style YAML: fall through to disable reuse
@@ -347,6 +423,7 @@ function isStoredView(value: unknown): value is StoredView {
     view !== null &&
     typeof view.fetchedAt === 'number' &&
     (view.fetchStartedAt === undefined || typeof view.fetchStartedAt === 'number') &&
+    (view.fetchOrder === undefined || (typeof view.fetchOrder === 'string' && /^\d+$/.test(view.fetchOrder))) &&
     typeof view.text === 'string'
   );
 }
@@ -399,13 +476,15 @@ function sweepIfDue(dir: string, hardMs: number, now: number): void {
 interface FetchClaim {
   seq: number;
   startedAt: number;
+  order: string;
 }
 
 function claimFetch(file: string): FetchClaim {
   const seq = ++nextFetchSeq;
   const startedAt = Date.now();
+  const order = process.hrtime.bigint().toString();
   latestFetch.set(file, seq);
-  return { seq, startedAt };
+  return { seq, startedAt, order };
 }
 
 function releaseFetch(file: string, seq: number): void {
@@ -529,8 +608,17 @@ async function publishIfLatest(dir: string, file: string, claim: FetchClaim, tex
       // Another process may have published a later-started fetch while this one was running; never roll it back.
       const existing = readStoredView(dir, file);
       const existingStarted = existing?.fetchStartedAt ?? existing?.fetchedAt;
-      if (existingStarted !== undefined && existingStarted > claim.startedAt) return false;
-      writeStoredView(dir, file, { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, text });
+      if (existingStarted !== undefined) {
+        if (existingStarted > claim.startedAt) return false;
+        if (
+          existingStarted === claim.startedAt &&
+          existing?.fetchOrder !== undefined &&
+          BigInt(existing.fetchOrder) > BigInt(claim.order)
+        ) {
+          return false;
+        }
+      }
+      writeStoredView(dir, file, { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, fetchOrder: claim.order, text });
       return true;
     });
   } catch (error) {

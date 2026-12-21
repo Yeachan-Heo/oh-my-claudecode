@@ -156,6 +156,24 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
   });
 
+  it('disables reuse for duplicate JSON host keys instead of redirecting to Enterprise', async () => {
+    writeFileSync(
+      join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'),
+      '{"ghe.example.com":{},"ghe.example.com":{}}',
+    );
+    process.env.GH_TOKEN = 'public-token';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token';
+    process.env.FAKE_GH_REPORT_TOKEN = '1';
+    const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;
+    const first = await tool.handler(unqualified);
+    expect(firstLine(first)).toBe('Cache disabled; fetched live');
+    expect(textOf(first)).toContain('token=public-token');
+    expect(textOf(first)).not.toContain('enterprise-token');
+    expect(textOf(first)).not.toContain('ghe.example.com');
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cache disabled; fetched live');
+    expect(cachedFiles()).toEqual([]);
+  });
+
   it('disables the cache for a multi-document hosts.yml', async () => {
     writeFileSync(
       join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'),
@@ -212,6 +230,99 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
     process.env.GH_TOKEN = 'public-token-two';
     expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+  });
+
+  it('completes after reaper-lock contention is released', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const lock = join(cacheDir, `${file}.lock`);
+    const reap = `${lock}.reap`;
+    rmSync(join(cacheDir, file));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    writeFileSync(reap, 'other-writer', { mode: 0o600 });
+    const pending = tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    await vi.waitFor(() => expect(existsSync(lock)).toBe(true));
+    rmSync(reap, { force: true });
+    const result = await pending;
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(reap)).toBe(false);
+  });
+
+  it('bounds storage wait and preserves the live result when a reaper lock stays held', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const lock = join(cacheDir, `${file}.lock`);
+    const reap = `${lock}.reap`;
+    rmSync(join(cacheDir, file));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    writeFileSync(reap, 'held-reaper', { mode: 0o600 });
+    const started = performance.now();
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const elapsed = performance.now() - started;
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(elapsed).toBeGreaterThan(1_500);
+    expect(elapsed).toBeLessThan(4_000);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('timed out waiting for the view cache reaper lock'));
+  });
+
+  it.each(['stale', 'symlink'])('rejects a %s reaper lock promptly without losing the live result', async (kind) => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const lock = join(cacheDir, `${file}.lock`);
+    const reap = `${lock}.reap`;
+    rmSync(join(cacheDir, file));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    if (kind === 'stale') {
+      writeFileSync(reap, 'stale-reaper', { mode: 0o600 });
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(reap, old, old);
+    } else {
+      symlinkSync(join(cacheDir, 'missing-reaper'), reap);
+    }
+    const started = performance.now();
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const elapsed = performance.now() - started;
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(elapsed).toBeLessThan(1_000);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringMatching(kind === 'stale' ? /stale view cache reaper lock/ : /view cache lock is a symlink/),
+    );
+  });
+
+  it('uses monotonic fetch order to break equal-millisecond cross-process races', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const orderSpy = vi.spyOn(process.hrtime, 'bigint').mockReturnValue(100n);
+    try {
+      vi.setSystemTime(T0 + 301_000);
+      process.env.FAKE_GH_ISSUE_BODY = 'older equal-ms fetch';
+      process.env.FAKE_GH_ISSUE_DELAY_MS = '300';
+      const stale = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+      expect(firstLine(stale)).toBe('Cached: 5m ago (refreshing in background)');
+      await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(2));
+      writeFileSync(
+        path,
+        JSON.stringify({
+          fetchedAt: T0 + 301_000,
+          fetchStartedAt: T0 + 301_000,
+          fetchOrder: '200',
+          text: 'newer same-ms fetch',
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
+      expect(stored.text).toContain('newer same-ms fetch');
+      expect(stored.text).not.toContain('older equal-ms fetch');
+    } finally {
+      orderSpy.mockRestore();
+    }
   });
 
   it('waits for the interprocess lock before publishing a background refresh', async () => {
