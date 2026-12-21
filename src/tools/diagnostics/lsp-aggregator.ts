@@ -119,6 +119,7 @@ export async function runLspAggregatedDiagnostics(
 
     try {
       const diagnostics = await lspClientManager.runWithClientLease(file, async (client) => {
+        await client.refreshOpenDocuments?.();
         return client.withOpenDocument(file, async () => {
           if (client.supportsPullDiagnostics) {
             return client.pullDiagnostics(file);

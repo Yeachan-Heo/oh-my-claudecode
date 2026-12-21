@@ -714,6 +714,68 @@ describe('LspClient disk-backed document refresh', () => {
       rmSync(workspace, { recursive: true });
     }
   });
+
+  it('refreshes retained dependency buffers before a cross-file request on another file', async () => {
+    vi.useFakeTimers();
+    const workspace = tempWorkspace();
+    const importer = join(workspace, 'a.ts');
+    const dependency = join(workspace, 'b.ts');
+    writeFileSync(importer, "import { value } from './b';\nconst probe: string = value;\n");
+    writeFileSync(dependency, "export const value = 'old';\n");
+    const writes: Array<Record<string, unknown>> = [];
+    const stdin = Object.assign(new EventEmitter(), {
+      write: vi.fn((message: string) => {
+        writes.push(JSON.parse(message.slice(message.indexOf('\r\n\r\n') + 4)) as Record<string, unknown>);
+        return true;
+      }),
+    });
+    const client = new LspClient(workspace, SERVER_CONFIG);
+    (client as unknown as { process: { stdin: typeof stdin } }).process = { stdin };
+    const request = vi.spyOn(
+      client as unknown as { request: (...args: unknown[]) => Promise<unknown> },
+      'request'
+    );
+    const dependencyUri = pathToFileURL(dependency).href;
+    let dependencyRefreshedBeforeRequest = false;
+    request.mockImplementation(async () => {
+      dependencyRefreshedBeforeRequest = writes.some((message) =>
+        message.method === 'textDocument/didChange'
+        && (message.params as { textDocument?: { uri?: string }; contentChanges?: Array<{ text?: string }> } | undefined)
+          ?.textDocument?.uri === dependencyUri
+        && (message.params as { contentChanges?: Array<{ text?: string }> } | undefined)
+          ?.contentChanges?.[0]?.text === "export const value = 'fresh';\n"
+      );
+      return null;
+    });
+
+    try {
+      const openDependency = client.openDocument(dependency);
+      await vi.advanceTimersByTimeAsync(100);
+      await openDependency;
+      writeFileSync(dependency, "export const value = 'fresh';\n");
+
+      const result = client.definition(importer, 1, 20);
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(result).resolves.toBeNull();
+
+      expect(writes.map((message) => message.method)).toEqual([
+        'textDocument/didOpen',
+        'textDocument/didOpen',
+        'textDocument/didChange',
+      ]);
+      expect(writes[2]).toMatchObject({
+        params: {
+          textDocument: { uri: dependencyUri, version: 2 },
+          contentChanges: [{ text: "export const value = 'fresh';\n" }],
+        },
+      });
+      expect(dependencyRefreshedBeforeRequest).toBe(true);
+      expect(client.getOpenDocumentText(dependency)).toBe("export const value = 'fresh';\n");
+    } finally {
+      vi.useRealTimers();
+      rmSync(workspace, { recursive: true });
+    }
+  });
 });
 
 describe('LspClient diagnostic versions', () => {

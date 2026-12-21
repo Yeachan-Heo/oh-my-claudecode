@@ -917,6 +917,7 @@ export class LspClient {
       await this.ensureDocumentOpen(filePath);
       this.persistentDocuments.add(key);
     });
+    await this.refreshOpenDocuments(filePath);
   }
 
   private async ensureDocumentOpen(filePath: string): Promise<void> {
@@ -1053,6 +1054,27 @@ export class LspClient {
         this.openTexts.delete(key);
         this.openVersions.delete(key);
       }
+    }
+  }
+
+  /**
+   * Bring every retained document up to date with the file on disk. A shared daemon keeps documents opened by other
+   * sessions open in the same language server, and an answer for one file can depend on those buffers.
+   */
+  async refreshOpenDocuments(skipFilePath?: string): Promise<void> {
+    const skipKey = skipFilePath === undefined ? undefined : documentKey(skipFilePath);
+    for (const key of [...this.openDocuments.keys()]) {
+      if (key === skipKey) continue;
+      await this.queueDocumentOperation(key, async () => {
+        const hostUri = this.openDocuments.get(key);
+        if (hostUri === undefined) return;
+        const filePath = fileURLToPath(hostUri);
+        if (!existsSync(filePath)) {
+          await this.closeTransientDocument(filePath);
+          return;
+        }
+        await this.refreshOpenDocument(filePath, key);
+      });
     }
   }
 
@@ -1235,6 +1257,7 @@ export class LspClient {
    * Search workspace symbols
    */
   async workspaceSymbols(query: string): Promise<SymbolInformation[] | null> {
+    await this.refreshOpenDocuments();
     const result = await this.request<SymbolInformation[] | null>('workspace/symbol', { query });
     return this.translateIncomingPayload(result) as SymbolInformation[] | null;
   }
@@ -1263,6 +1286,7 @@ export class LspClient {
    * Only call when supportsPullDiagnostics is true.
    */
   async pullDiagnostics(filePath: string): Promise<Diagnostic[]> {
+    await this.refreshOpenDocuments(filePath);
     const uri = this.toServerUri(this.openedUri(filePath));
     const result = await this.request<{ kind?: string; items?: Array<Record<string, unknown>> }>(
       'textDocument/diagnostic',
@@ -1522,7 +1546,7 @@ export class LspClientManager {
       return null;
     }
 
-    const devContainerContext = resolveDevContainerContext(workspaceRoot);
+    const devContainerContext = await resolveDevContainerContext(workspaceRoot);
     const key = `${workspaceRoot}:${serverConfig.command}:${devContainerContext?.containerId ?? 'host'}`;
 
     while (true) {
@@ -1545,7 +1569,7 @@ export class LspClientManager {
       throw new Error(`No language server available for: ${filePath}`);
     }
 
-    const devContainerContext = resolveDevContainerContext(workspaceRoot);
+    const devContainerContext = await resolveDevContainerContext(workspaceRoot);
     const key = `${workspaceRoot}:${serverConfig.command}:${devContainerContext?.containerId ?? 'host'}`;
 
     const client = await this.acquireClientLease(key, workspaceRoot, serverConfig, devContainerContext);

@@ -3,13 +3,27 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { pathToFileURL } from 'url';
 import { tmpdir } from 'os';
-import { spawnSync } from 'child_process';
+import { execFile } from 'child_process';
 
 vi.mock('child_process', () => ({
-  spawnSync: vi.fn()
+  execFile: vi.fn()
 }));
 
-const mockSpawnSync = vi.mocked(spawnSync);
+const mockExecFile = vi.mocked(execFile);
+
+function mockDocker(handler: (args: string[]) => string | Error): void {
+  mockExecFile.mockImplementation((command, args, _options, callback) => {
+    expect(command).toBe('docker');
+    const result = handler(args as string[]);
+    const done = callback as (error: Error | null, stdout: string, stderr: string) => void;
+    if (result instanceof Error) {
+      done(result, '', '');
+    } else {
+      done(null, result, '');
+    }
+    return { kill: vi.fn() } as never;
+  });
+}
 const DEFAULT_WORKSPACE_FOLDER = '/workspaces/app';
 
 function dockerInspectResult(payload: unknown): string {
@@ -29,6 +43,7 @@ describe('devcontainer LSP helpers', () => {
   beforeEach(() => {
     workspaceRoot = mkdtempSync(join(tmpdir(), 'omc-devcontainer-'));
     delete process.env.OMC_LSP_CONTAINER_ID;
+    mockExecFile.mockReset();
     vi.resetModules();
   });
 
@@ -42,25 +57,21 @@ describe('devcontainer LSP helpers', () => {
     const configFilePath = writeDevContainerConfig(workspaceRoot, '.devcontainer/devcontainer.json');
     process.env.OMC_LSP_CONTAINER_ID = 'forced-container';
 
-    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
-      expect(command).toBe('docker');
+    mockDocker((args) => {
       if (args?.[0] === 'inspect') {
-        return {
-          status: 0,
-          stdout: dockerInspectResult({
+        return dockerInspectResult({
             Id: 'forced-container',
             State: { Running: true },
             Config: { Labels: {} },
             Mounts: [{ Source: workspaceRoot, Destination: DEFAULT_WORKSPACE_FOLDER }]
-          })
-        } as ReturnType<typeof spawnSync>;
+          });
       }
 
       throw new Error(`Unexpected docker args: ${args}`);
     });
 
     const mod = await import('../devcontainer.js');
-    const context = mod.resolveDevContainerContext(workspaceRoot);
+    const context = await mod.resolveDevContainerContext(workspaceRoot);
 
     expect(context).toEqual({
       containerId: 'forced-container',
@@ -89,16 +100,13 @@ describe('devcontainer LSP helpers', () => {
     const configFilePath = writeDevContainerConfig(workspaceRoot, '.devcontainer/devcontainer.json');
     const mountedParent = join(workspaceRoot, '..');
 
-    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
-      expect(command).toBe('docker');
+    mockDocker((args) => {
       if (args?.[0] === 'ps') {
-        return { status: 0, stdout: 'abc123\n' } as ReturnType<typeof spawnSync>;
+        return 'abc123\n';
       }
 
       if (args?.[0] === 'inspect') {
-        return {
-          status: 0,
-          stdout: dockerInspectResult({
+        return dockerInspectResult({
             Id: 'abc123',
             State: { Running: true },
             Config: {
@@ -108,15 +116,14 @@ describe('devcontainer LSP helpers', () => {
               }
             },
             Mounts: [{ Source: mountedParent, Destination: '/workspaces' }]
-          })
-        } as ReturnType<typeof spawnSync>;
+          });
       }
 
       throw new Error(`Unexpected docker args: ${args}`);
     });
 
     const mod = await import('../devcontainer.js');
-    const context = mod.resolveDevContainerContext(workspaceRoot);
+    const context = await mod.resolveDevContainerContext(workspaceRoot);
 
     expect(context?.containerId).toBe('abc123');
     expect(context?.containerWorkspaceRoot).toBe(`/workspaces/${basename(workspaceRoot)}`);
@@ -127,16 +134,13 @@ describe('devcontainer LSP helpers', () => {
     const configFilePath = writeDevContainerConfig(workspaceRoot, '.devcontainer/devcontainer.json');
     const lowerDrive = (path: string) => path.replace(/^[A-Z]:/, drive => drive.toLowerCase());
 
-    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
-      expect(command).toBe('docker');
+    mockDocker((args) => {
       if (args?.[0] === 'ps') {
-        return { status: 0, stdout: 'abc123\n' } as ReturnType<typeof spawnSync>;
+        return 'abc123\n';
       }
 
       if (args?.[0] === 'inspect') {
-        return {
-          status: 0,
-          stdout: dockerInspectResult({
+        return dockerInspectResult({
             Id: 'abc123',
             State: { Running: true },
             Config: {
@@ -146,15 +150,14 @@ describe('devcontainer LSP helpers', () => {
               }
             },
             Mounts: []
-          })
-        } as ReturnType<typeof spawnSync>;
+          });
       }
 
       throw new Error(`Unexpected docker args: ${args}`);
     });
 
     const mod = await import('../devcontainer.js');
-    const context = mod.resolveDevContainerContext(workspaceRoot);
+    const context = await mod.resolveDevContainerContext(workspaceRoot);
 
     expect(context?.containerId).toBe('abc123');
     expect(context?.containerWorkspaceRoot).toBe(DEFAULT_WORKSPACE_FOLDER);
@@ -165,16 +168,13 @@ describe('devcontainer LSP helpers', () => {
     const nestedWorkspaceRoot = join(workspaceRoot, 'packages', 'app');
     mkdirSync(nestedWorkspaceRoot, { recursive: true });
 
-    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
-      expect(command).toBe('docker');
+    mockDocker((args) => {
       if (args?.[0] === 'ps') {
-        return { status: 0, stdout: 'nested123\n' } as ReturnType<typeof spawnSync>;
+        return 'nested123\n';
       }
 
       if (args?.[0] === 'inspect') {
-        return {
-          status: 0,
-          stdout: dockerInspectResult({
+        return dockerInspectResult({
             Id: 'nested123',
             State: { Running: true },
             Config: {
@@ -184,15 +184,14 @@ describe('devcontainer LSP helpers', () => {
               }
             },
             Mounts: [{ Source: workspaceRoot, Destination: DEFAULT_WORKSPACE_FOLDER }]
-          })
-        } as ReturnType<typeof spawnSync>;
+          });
       }
 
       throw new Error(`Unexpected docker args: ${args}`);
     });
 
     const mod = await import('../devcontainer.js');
-    const context = mod.resolveDevContainerContext(nestedWorkspaceRoot);
+    const context = await mod.resolveDevContainerContext(nestedWorkspaceRoot);
 
     expect(context).toEqual({
       containerId: 'nested123',
@@ -205,16 +204,13 @@ describe('devcontainer LSP helpers', () => {
   it('supports .devcontainer.json at the workspace root', async () => {
     const configFilePath = writeDevContainerConfig(workspaceRoot, '.devcontainer.json');
 
-    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
-      expect(command).toBe('docker');
+    mockDocker((args) => {
       if (args?.[0] === 'ps') {
-        return { status: 0, stdout: 'dotfile123\n' } as ReturnType<typeof spawnSync>;
+        return 'dotfile123\n';
       }
 
       if (args?.[0] === 'inspect') {
-        return {
-          status: 0,
-          stdout: dockerInspectResult({
+        return dockerInspectResult({
             Id: 'dotfile123',
             State: { Running: true },
             Config: {
@@ -224,15 +220,14 @@ describe('devcontainer LSP helpers', () => {
               }
             },
             Mounts: [{ Source: workspaceRoot, Destination: DEFAULT_WORKSPACE_FOLDER }]
-          })
-        } as ReturnType<typeof spawnSync>;
+          });
       }
 
       throw new Error(`Unexpected docker args: ${args}`);
     });
 
     const mod = await import('../devcontainer.js');
-    const context = mod.resolveDevContainerContext(workspaceRoot);
+    const context = await mod.resolveDevContainerContext(workspaceRoot);
 
     expect(context).toEqual({
       containerId: 'dotfile123',
@@ -245,16 +240,13 @@ describe('devcontainer LSP helpers', () => {
   it('supports nested .devcontainer/<name>/devcontainer.json layouts', async () => {
     const configFilePath = writeDevContainerConfig(workspaceRoot, '.devcontainer/custom/devcontainer.json');
 
-    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
-      expect(command).toBe('docker');
+    mockDocker((args) => {
       if (args?.[0] === 'ps') {
-        return { status: 0, stdout: 'nested-layout\n' } as ReturnType<typeof spawnSync>;
+        return 'nested-layout\n';
       }
 
       if (args?.[0] === 'inspect') {
-        return {
-          status: 0,
-          stdout: dockerInspectResult({
+        return dockerInspectResult({
             Id: 'nested-layout',
             State: { Running: true },
             Config: {
@@ -264,15 +256,14 @@ describe('devcontainer LSP helpers', () => {
               }
             },
             Mounts: [{ Source: workspaceRoot, Destination: DEFAULT_WORKSPACE_FOLDER }]
-          })
-        } as ReturnType<typeof spawnSync>;
+          });
       }
 
       throw new Error(`Unexpected docker args: ${args}`);
     });
 
     const mod = await import('../devcontainer.js');
-    const context = mod.resolveDevContainerContext(workspaceRoot);
+    const context = await mod.resolveDevContainerContext(workspaceRoot);
 
     expect(context).toEqual({
       containerId: 'nested-layout',
@@ -287,16 +278,13 @@ describe('devcontainer LSP helpers', () => {
     const nestedWorkspaceRoot = join(workspaceRoot, 'packages', 'app');
     mkdirSync(nestedWorkspaceRoot, { recursive: true });
 
-    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
-      expect(command).toBe('docker');
+    mockDocker((args) => {
       if (args?.[0] === 'ps') {
-        return { status: 0, stdout: 'nested-dotfile\n' } as ReturnType<typeof spawnSync>;
+        return 'nested-dotfile\n';
       }
 
       if (args?.[0] === 'inspect') {
-        return {
-          status: 0,
-          stdout: dockerInspectResult({
+        return dockerInspectResult({
             Id: 'nested-dotfile',
             State: { Running: true },
             Config: {
@@ -306,15 +294,14 @@ describe('devcontainer LSP helpers', () => {
               }
             },
             Mounts: [{ Source: workspaceRoot, Destination: DEFAULT_WORKSPACE_FOLDER }]
-          })
-        } as ReturnType<typeof spawnSync>;
+          });
       }
 
       throw new Error(`Unexpected docker args: ${args}`);
     });
 
     const mod = await import('../devcontainer.js');
-    const context = mod.resolveDevContainerContext(nestedWorkspaceRoot);
+    const context = await mod.resolveDevContainerContext(nestedWorkspaceRoot);
 
     expect(context).toEqual({
       containerId: 'nested-dotfile',
@@ -333,16 +320,13 @@ describe('devcontainer LSP helpers', () => {
     let expectedConfigPath = primaryConfigPath;
     let expectedWorkspaceFolder = '/workspaces/primary';
 
-    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
-      expect(command).toBe('docker');
+    mockDocker((args) => {
       if (args?.[0] === 'ps') {
-        return { status: 0, stdout: 'precedence123\n' } as ReturnType<typeof spawnSync>;
+        return 'precedence123\n';
       }
 
       if (args?.[0] === 'inspect') {
-        return {
-          status: 0,
-          stdout: dockerInspectResult({
+        return dockerInspectResult({
             Id: 'precedence123',
             State: { Running: true },
             Config: {
@@ -352,8 +336,7 @@ describe('devcontainer LSP helpers', () => {
               }
             },
             Mounts: [{ Source: workspaceRoot, Destination: expectedWorkspaceFolder }]
-          })
-        } as ReturnType<typeof spawnSync>;
+          });
       }
 
       throw new Error(`Unexpected docker args: ${args}`);
@@ -361,7 +344,7 @@ describe('devcontainer LSP helpers', () => {
 
     const mod = await import('../devcontainer.js');
 
-    let context = mod.resolveDevContainerContext(workspaceRoot);
+    let context = await mod.resolveDevContainerContext(workspaceRoot);
     expect(context?.configFilePath).toBe(primaryConfigPath);
     expect(context?.containerWorkspaceRoot).toBe('/workspaces/primary');
 
@@ -370,7 +353,7 @@ describe('devcontainer LSP helpers', () => {
     expectedWorkspaceFolder = '/workspaces/dotfile';
     vi.resetModules();
     const dotfileMod = await import('../devcontainer.js');
-    context = dotfileMod.resolveDevContainerContext(workspaceRoot);
+    context = await dotfileMod.resolveDevContainerContext(workspaceRoot);
     expect(context?.configFilePath).toBe(dotfileConfigPath);
     expect(context?.containerWorkspaceRoot).toBe('/workspaces/dotfile');
 
@@ -379,34 +362,60 @@ describe('devcontainer LSP helpers', () => {
     expectedWorkspaceFolder = '/workspaces/alpha';
     vi.resetModules();
     const nestedMod = await import('../devcontainer.js');
-    context = nestedMod.resolveDevContainerContext(workspaceRoot);
+    context = await nestedMod.resolveDevContainerContext(workspaceRoot);
     expect(context?.configFilePath).toBe(alphaNestedConfigPath);
     expect(context?.containerWorkspaceRoot).toBe('/workspaces/alpha');
   });
 
   it('returns null when no matching running devcontainer exists', async () => {
-    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
-      expect(command).toBe('docker');
+    mockDocker((args) => {
       if (args?.[0] === 'ps') {
-        return { status: 0, stdout: 'abc123\n' } as ReturnType<typeof spawnSync>;
+        return 'abc123\n';
       }
 
       if (args?.[0] === 'inspect') {
-        return {
-          status: 0,
-          stdout: dockerInspectResult({
+        return dockerInspectResult({
             Id: 'abc123',
             State: { Running: true },
             Config: { Labels: {} },
             Mounts: [{ Source: '/tmp/other', Destination: '/workspaces/other' }]
-          })
-        } as ReturnType<typeof spawnSync>;
+          });
       }
 
       throw new Error(`Unexpected docker args: ${args}`);
     });
 
     const mod = await import('../devcontainer.js');
-    expect(mod.resolveDevContainerContext(workspaceRoot)).toBeNull();
+    expect(await mod.resolveDevContainerContext(workspaceRoot)).toBeNull();
+  });
+
+  it('keeps docker discovery off the event loop and bounds hung docker commands', async () => {
+    vi.useFakeTimers();
+    try {
+      const kill = vi.fn();
+      mockExecFile.mockImplementation(() => ({ kill }) as never);
+      const mod = await import('../devcontainer.js');
+      const resolving = mod.resolveDevContainerContext(workspaceRoot);
+
+      let timerFired = false;
+      setTimeout(() => {
+        timerFired = true;
+      }, 0);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(timerFired).toBe(true);
+      expect(mockExecFile).toHaveBeenCalledWith(
+        'docker',
+        ['ps', '-q'],
+        expect.objectContaining({ windowsHide: true }),
+        expect.any(Function)
+      );
+
+      await vi.advanceTimersByTimeAsync(mod.DEVCONTAINER_DOCKER_TIMEOUT_MS);
+      await expect(resolving).resolves.toBeNull();
+      expect(kill).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
