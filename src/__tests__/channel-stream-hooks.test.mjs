@@ -187,6 +187,24 @@ describe('channel stream hook entry', () => {
     expect(empty.status).toBe(0);
     expect(existsSync(join(globalRoot, 'channel-stream'))).toBe(false);
   });
+
+  it('starts no child through run.cjs while the switch is off, and one when it is on', () => {
+    const timing = join(base, 'jev');
+    const viaRunner = (extraEnv) => spawnSync(process.execPath, [join(ROOT, 'scripts', 'run.cjs'), HOOK], {
+      input: JSON.stringify({ hook_event_name: 'Interrupt', session_id: 's-runner', cwd: proj }),
+      encoding: 'utf8',
+      env: { ...process.env, OMC_HOOK_TIMING: '1', OMC_JEV_LOG_DIR: timing, ...extraEnv },
+    });
+    const timingRows = () => (existsSync(join(timing, 'hook-timing.jsonl'))
+      ? readFileSync(join(timing, 'hook-timing.jsonl'), 'utf8').trimEnd().split('\n')
+      : []);
+
+    expect(viaRunner({}).status).toBe(0);
+    expect(timingRows()).toEqual([]);
+
+    expect(viaRunner({ OMC_CHANNEL_STREAM: 'progress' }).status).toBe(0);
+    expect(timingRows().filter((line) => line.includes('channel-stream-hook.mjs'))).toHaveLength(1);
+  });
 });
 
 describe('channel stream hook registration', () => {
