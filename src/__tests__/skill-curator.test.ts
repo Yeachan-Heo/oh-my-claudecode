@@ -4,6 +4,7 @@
  */
 
 import { createHash } from 'crypto';
+import { spawn } from 'child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
@@ -548,6 +549,97 @@ describe('restore and archive (review fix)', () => {
     const archive = archiveSkill(path, NOW);
     expect(existsSync(archive)).toBe(true);
     expect(existsSync(path)).toBe(false);
+  });
+
+  it('preserves a replacement skill written during a failed archive rollback', async () => {
+    const path = writeUserSkill('archive-replacement', 'extracted', NOW - 60 * DAY);
+    const original = skillBody('archive-replacement', 'extracted');
+    const replacement = `${original}\n<!-- replaced by another session -->\n`;
+    const { usageFile } = skillCuratorPaths();
+    writeUsage({ [path]: usageRecord({ lastInjected: NOW - 31 * DAY }) });
+    const usageLock = acquireFileLockSync(lockPathFor(usageFile));
+    expect(usageLock).not.toBeNull();
+    const child = spawn(process.execPath, ['-e', `
+      const fs = require('fs');
+      const path = ${JSON.stringify(path)};
+      const replacement = ${JSON.stringify(replacement)};
+      const deadline = Date.now() + 5000;
+      const timer = setInterval(() => {
+        if (!fs.existsSync(path)) {
+          clearInterval(timer);
+          fs.writeFileSync(path, replacement);
+          process.exit(0);
+        }
+        if (Date.now() > deadline) { clearInterval(timer); process.exit(2); }
+      }, 5);
+    `], { stdio: 'ignore' });
+    const childDone = new Promise<number>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code) => resolve(code ?? 1));
+    });
+    try {
+      expect(() => archiveSkill(path, NOW)).toThrow(/lock/i);
+    } finally {
+      if (usageLock) releaseFileLockSync(usageLock);
+    }
+    expect(await childDone).toBe(0);
+    expect(readFileSync(path, 'utf8')).toBe(replacement);
+    expect(listArchived()).toHaveLength(1);
+    const retained = join(skillCuratorPaths().archiveDir, listArchived()[0]);
+    expect(readFileSync(retained, 'utf8')).toBe(original);
+    expect(readLedger().filter((row) => row.action === 'archive')).toEqual([]);
+    expect(readSkillUsage()[path].state).toBe('active');
+  });
+
+  it('uses the EXDEV copy-and-unlink fallback and preserves the source when copying fails', async () => {
+    const actualFs = await vi.importActual<typeof import('fs')>('fs');
+    const copyFileSync = vi.fn((...args: Parameters<typeof actualFs.copyFileSync>) => actualFs.copyFileSync(...args));
+    const renameSync = vi.fn(() => {
+      const error = new Error('EXDEV: cross-device link not permitted') as NodeJS.ErrnoException;
+      error.code = 'EXDEV';
+      throw error;
+    });
+    vi.doMock('fs', () => ({ ...actualFs, copyFileSync, renameSync }));
+    vi.resetModules();
+    try {
+      const curator = await import('../hooks/learner/curator.js');
+      const source = join(tmp, 'exdev-source.md');
+      const destination = join(tmp, 'exdev-destination.md');
+      writeFileSync(source, 'CROSS-DEVICE');
+      curator.moveFile(source, destination);
+      expect(existsSync(source)).toBe(false);
+      expect(readFileSync(destination, 'utf8')).toBe('CROSS-DEVICE');
+
+      const kept = join(tmp, 'exdev-kept.md');
+      const failedDestination = join(tmp, 'exdev-failed.md');
+      writeFileSync(kept, 'KEEP-SOURCE');
+      copyFileSync.mockImplementationOnce(() => {
+        const error = new Error('ENOSPC: no space left on device') as NodeJS.ErrnoException;
+        error.code = 'ENOSPC';
+        throw error;
+      });
+      expect(() => curator.moveFile(kept, failedDestination)).toThrow(/ENOSPC/);
+      expect(readFileSync(kept, 'utf8')).toBe('KEEP-SOURCE');
+      expect(existsSync(failedDestination)).toBe(false);
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
+  });
+
+  it('rolls back a policy flag when the ledger append fails', () => {
+    const path = writeUserSkill('flag-rollback', 'manual', NOW - 40 * DAY);
+    writeUsage({ [path]: usageRecord({ adopted: false, pinned: true, locked: true }) });
+    const { ledgerFile } = skillCuratorPaths();
+    rmSync(ledgerFile, { force: true });
+    mkdirSync(ledgerFile);
+    try {
+      expect(() => setSkillFlag(path, 'adopted', true, NOW)).toThrow();
+      expect(readSkillUsage()[path]).toMatchObject({ adopted: false, pinned: true, locked: true });
+      expect(planCuration(NOW, [{ path, scope: 'user', source: 'manual', mtimeMs: NOW - 40 * DAY }], readSkillUsage(), TRACKING_STARTED_AT)[0].decision).toBe('report');
+    } finally {
+      rmSync(ledgerFile, { recursive: true, force: true });
+    }
   });
 
   it('restores the compat entry when an archive rolls back after a usage update failure', async () => {

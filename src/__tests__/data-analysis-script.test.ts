@@ -40,6 +40,26 @@ def connect(*args, **kwargs):
 
 const BROKEN_DUCKDB = 'raise ImportError("no module named duckdb")\n';
 
+const QUERY_FAIL_DUCKDB = `import os
+
+
+class _Connection:
+    def execute(self, sql):
+        with open(os.environ["QUERY_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(sql + "\\n")
+        if sql.startswith("SELECT"):
+            raise RuntimeError("syntax error near broken")
+        return self
+
+    def close(self):
+        with open(os.environ["QUERY_LOG"], "a", encoding="utf-8") as fh:
+            fh.write("close\\n")
+
+
+def connect(*args, **kwargs):
+    return _Connection()
+`;
+
 const hasPython3 = spawnSync('python3', ['--version']).status === 0;
 const hasDuckdb = hasPython3 && spawnSync('python3', ['-c', 'import duckdb']).status === 0;
 const itPython = it.skipIf(!hasPython3);
@@ -47,6 +67,7 @@ const itPython = it.skipIf(!hasPython3);
 let root = '';
 let fakeDir = '';
 let brokenDir = '';
+let queryFailDir = '';
 let dataDir = '';
 let logCount = 0;
 
@@ -55,12 +76,15 @@ beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-data-analysis-'));
   fakeDir = join(root, 'fake');
   brokenDir = join(root, 'broken');
+  queryFailDir = join(root, 'query-fail');
   dataDir = join(root, 'data');
   mkdirSync(fakeDir);
   mkdirSync(brokenDir);
+  mkdirSync(queryFailDir);
   mkdirSync(dataDir);
   writeFileSync(join(fakeDir, 'duckdb.py'), FAKE_DUCKDB);
   writeFileSync(join(brokenDir, 'duckdb.py'), BROKEN_DUCKDB);
+  writeFileSync(join(queryFailDir, 'duckdb.py'), QUERY_FAIL_DUCKDB);
   writeFileSync(join(dataDir, 'd.csv'), 'a,b\n1,2\n3,4\n');
 });
 
@@ -150,6 +174,15 @@ describe('data-analysis quick_query.py', () => {
     const result = runQuery([dataFile('d.csv')], brokenDir);
     expect(result.status).toBe(3);
     expect(result.stderr).toContain('duckdb not installed');
+  });
+
+  itPython('exits 1 on query failure, reports the diagnostic, closes the connection, and omits a rows= summary', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT broken'], queryFailDir);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('query failed: syntax error near broken');
+    expect(result.stdout).not.toContain('rows=');
+    expect(result.queries.some((query) => query === 'SELECT broken')).toBe(true);
+    expect(result.queries).toContain('close');
   });
 
   itPython('caps printed rows at --limit and says so before the summary', () => {

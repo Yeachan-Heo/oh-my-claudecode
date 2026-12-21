@@ -401,8 +401,9 @@ export function archiveSkill(path: string, now: number): string {
       usageUpdated = true;
       appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
     } catch (error) {
-      // An archive that failed mid-way must leave a usable, retryable source skill.
-      try { moveFile(target, path); } catch { /* best-effort rollback */ }
+      // An archive that failed mid-way must leave a usable, retryable source skill without
+      // overwriting a replacement another session may have saved at the same path.
+      try { moveFileExclusive(target, path); } catch { /* best-effort rollback; keep target when path is occupied */ }
       if (compatRemoved && compatName !== null) {
         try { ensureClaudeCodeUserSkillCompat(compatName, path); } catch { /* best-effort rollback */ }
       }
@@ -455,12 +456,24 @@ export function setSkillFlag(
   value: boolean,
   now: number,
 ): void {
+  let previousRecord: SkillUsageRecord | undefined;
   updateUsage((usage) => {
+    previousRecord = usage[path] ? { ...usage[path] } : undefined;
     const record = usage[path] ?? newUsageRecord(now);
     record[flag] = value;
     usage[path] = record;
   });
-  appendLedger({ action: 'flag', path, at: now, flag, value });
+  try {
+    appendLedger({ action: 'flag', path, at: now, flag, value });
+  } catch (error) {
+    try {
+      updateUsage((usage) => {
+        if (previousRecord) usage[path] = previousRecord;
+        else delete usage[path];
+      });
+    } catch { /* best-effort rollback */ }
+    throw error;
+  }
 }
 
 export function isSkillLocked(path: string): boolean {
