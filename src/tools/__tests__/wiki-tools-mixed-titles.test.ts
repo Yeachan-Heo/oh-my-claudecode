@@ -75,6 +75,18 @@ describe('wiki tools with titles that mix ASCII and other letters', () => {
     expect(readFileSync(wikiPath(pages()[0]), 'utf-8')).toContain(ROTATION);
   });
 
+  it('wiki_read and wiki_delete take the slug of a page titled Schema', async () => {
+    expect((await add('Schema', 'Schema content.')).isError).toBeUndefined();
+
+    const read = await wikiReadTool.handler({ page: 'schema', workingDirectory: root });
+    expect(read.isError).toBeUndefined();
+    expect(read.content[0].text).toContain('Schema content.');
+
+    const deleted = await wikiDeleteTool.handler({ page: 'schema', workingDirectory: root });
+    expect(deleted.isError).toBeUndefined();
+    expect(pages()).toEqual([]);
+  });
+
   it('wiki_read shows the current name of a link stored under its legacy name', async () => {
     await add('Source', `See [[${EXPIRY}]].`);
     const [linked] = readFileSync(wikiPath('source.md'), 'utf-8').match(/jwt-[0-9a-f]+\.md/)!;

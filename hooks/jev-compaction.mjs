@@ -671,15 +671,15 @@ const PRELUDES_MAX = 4;
 // .env name ends before such a delimiter, a glob or backup mark (* ~ #) or a dot that ends a sentence
 // (`/repo/.env:2:` of grep, "edit .env, then", "in `.env`."), not before a slash (a `.env/` directory). Every prefix
 // and suffix is bounded, so the check stays linear.
+// The match starts at the anchor; the bounded prefix before it is checked with a lookbehind, so an input with
+// millions of boundary characters and no secret path does not scan 80 characters from each of them.
 const SECRET_START = String.raw`(?:^|[\s"'\x60\\/=;|&<>()[\]{},:@*])`;
 const SECRET_BOUNDARY = String.raw`[\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
-// `SECRET_START` + a bounded prefix before an anchor: the same match read from the anchor itself, so the scan finds the
-// anchor first and only checks the bounded prefix there instead of backtracking the prefix from every boundary in the text.
-const boundedBefore = (anchor, prefix) =>
-  `${anchor}(?:(?<=${SECRET_BOUNDARY}${prefix}${anchor})|(?<=^${prefix}${anchor}))`;
+const boundedBefore = (anchor, prefix, next = '') =>
+  `${anchor}${next ? `(?=${next})` : ''}(?:(?<=${SECRET_BOUNDARY}${prefix}${anchor})|(?<=^${prefix}${anchor}))`;
 const PATH_PREFIX = String.raw`[^\s"'\\/]{0,80}`;
 const SSH_ANCHOR = String.raw`\.ssh`;
 const AWS_ANCHOR = String.raw`\.aws`;
@@ -696,7 +696,7 @@ const SECRET_PATH = new RegExp([
   `${boundedBefore('netrc', `${SECRET_NAME}{0,80}[._]`)}${String.raw`\b`}`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
-  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX)}${SECRET_ENV}`,
+  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX, String.raw`\.env`)}${SECRET_ENV}`,
 ].join('|'), 'i');
 // Fields that name a path or run a command, in any tool (built-in or MCP).
 const PATH_FIELDS = ['file_path', 'notebook_path', 'path', 'command'];
@@ -1599,7 +1599,15 @@ async function admitRequest($, cfg, deadline) {
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
   session.requests++;
   const admission = {};
-  const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
+  let outcome = {};
+  if (cfg.shared) {
+    const remaining = deadline - Date.now();
+    const expired = { expired: true };
+    const step = await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), expired, Math.min(SHARED_OP_MS, remaining));
+    // A step bounded by the decision deadline that expires reached that deadline even when its timer fires a millisecond
+    // early: no request may go out without its admission. A step that used its full SHARED_OP_MS budget still fails open.
+    outcome = step === expired ? (remaining <= SHARED_OP_MS ? { skip: { mode: 'deadline' } } : {}) : step;
+  }
   // The deadline comes first: a refusal of the shared step that is answered after the deadline has passed is a deadline, so decide falls back to the timeout.
   const skip = Date.now() >= deadline ? { mode: 'deadline' } : outcome.skip;
   if (skip) {
