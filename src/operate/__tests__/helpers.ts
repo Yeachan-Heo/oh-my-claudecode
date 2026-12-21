@@ -25,7 +25,7 @@ export function makeRepo(name: string): string {
 export function writeMarker(
   omcRoot: string,
   sessionId: string,
-  fields: { tmux_pane?: string; transcript_path?: string; started_at?: string },
+  fields: { tmux_pane?: string; tmux_socket?: string; transcript_path?: string; started_at?: string; boot_id?: string },
 ): void {
   const dir = join(omcRoot, 'state', 'sessions', sessionId);
   mkdirSync(dir, { recursive: true });
