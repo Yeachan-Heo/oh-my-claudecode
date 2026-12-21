@@ -181,6 +181,7 @@ describe('Builtin Skills', () => {
         'ketchup',
         'ketchup-video',
         'km',
+        'knowledge-agent',
         'launch',
         'learn-codebase',
         'loft',
