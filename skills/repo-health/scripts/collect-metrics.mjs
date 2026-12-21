@@ -163,7 +163,12 @@ function canonicalGitRemote(value) {
     }
   }
   const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(.+)$/.exec(trimmed);
-  return scp ? canonicalFromParts(scp[1], scp[2]) : '';
+  if (!scp) return '';
+  try {
+    return canonicalFromParts(scp[1], decodeURIComponent(scp[2]));
+  } catch {
+    return '';
+  }
 }
 
 function identifierFromCanonical(canonical) {
