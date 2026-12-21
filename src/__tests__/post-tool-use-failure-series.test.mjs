@@ -20,8 +20,8 @@ import { errorSeriesKey, failureSignature, hashSignature } from '../../scripts/l
 const NODE = process.execPath;
 const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const SCRIPT_PATH = join(REPO_ROOT, 'scripts', 'post-tool-use-failure.mjs');
-// Repo-local temp root: the hook resolves the state root under its own cwd, so the input cwd has
-// to stay contained within the repository (same pattern as post-tool-use-failure.test.ts).
+// Repo-local temp root: each case is its own Git worktree root so the hook's normalized state
+// root stays at the case cwd (same pattern as post-tool-use-failure.test.ts).
 const TEST_TMP_ROOT = join(REPO_ROOT, '.tmp-post-tool-use-failure-series-tests');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -39,6 +39,7 @@ const tempDirs = [];
 function makeTempDir() {
   mkdirSync(TEST_TMP_ROOT, { recursive: true });
   const dir = mkdtempSync(join(TEST_TMP_ROOT, 'case-'));
+  execFileSync('git', ['init', '--quiet'], { cwd: dir, stdio: 'pipe' });
   tempDirs.push(dir);
   return dir;
 }

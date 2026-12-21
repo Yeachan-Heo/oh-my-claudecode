@@ -199,6 +199,10 @@ describe('HUD watch mode initialization', () => {
       resolveToWorktreeRoot: vi.fn((cwd?: string) => cwd ?? '/tmp/worktree'),
       resolveTranscriptPath: vi.fn((transcriptPath?: string) => transcriptPath),
       getOmcRoot: vi.fn(() => '/tmp/worktree/.omc'),
+      findWorkspaceRoot: vi.fn(() => null),
+      getGitTopLevel: vi.fn(() => null),
+      getWorktreeRoot: vi.fn((cwd?: string) => cwd ?? '/tmp/worktree'),
+      isSensitiveStateLocation: vi.fn(() => false),
       resolveSessionStatePaths: vi.fn(
         (_name: string, sessionId: string | undefined, root: string, options: { fileName: string }) => ({
           effectiveWrite: `${root}/.omc/state/${sessionId ? `sessions/${sessionId}/` : ''}${options.fileName}`,
