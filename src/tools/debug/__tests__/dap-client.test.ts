@@ -102,6 +102,20 @@ function socketDirs(): string[] {
   return readdirSync(tmpdir()).filter((name) => name.startsWith('omc-dap-'));
 }
 
+/** True when the pid is gone or is a zombie that this container's init has not reaped yet. */
+function processGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return true;
+  }
+  try {
+    return /^\d+ \(.*\) Z /s.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+  } catch {
+    return true;
+  }
+}
+
 describe('DAP client over stdio', () => {
   it('sends a request and resolves with the response body', async () => {
     const client = await startFake();
@@ -191,6 +205,14 @@ describe('DAP client over stdio', () => {
     await expect(client.request('initialize', {})).rejects.toThrow(/exited \(code 3\).*missing module/);
   });
 
+  it('reports a stdio adapter that could not start', async () => {
+    const client = await spawnDapClient({ name: 'unstartable', command: work, args: [], cwd: work, connectMode: 'stdio' });
+    clients.push(client);
+
+    await expect(client.request('initialize', {})).rejects.toThrow(/could not start/);
+    expect(client.isClosed).toBe(true);
+  });
+
   it('closes a connection when the adapter exits but a descendant keeps stdout open', async () => {
     const orphanPidFile = join(work, 'orphan.pid');
     const client = await start(
@@ -204,7 +226,7 @@ describe('DAP client over stdio', () => {
 
     client.dispose();
 
-    await vi.waitFor(() => expect(() => process.kill(orphanPid, 0)).toThrow(), { timeout: 2_000 });
+    await vi.waitFor(() => expect(processGone(orphanPid)).toBe(true), { timeout: 2_000 });
   });
 
   it('keeps delivering events when the handler throws', async () => {
