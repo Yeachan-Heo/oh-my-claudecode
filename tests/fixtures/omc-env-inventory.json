@@ -834,6 +834,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REVIEW_NOTIFY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -923,6 +927,7 @@
     },
     {
       "name": "OMC_SMITHERY_API_KEY",
+      "name": "OMC_STANDING_CONSENTS",
       "class": "public"
     },
     {
@@ -1078,6 +1083,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEMP_CLEANUP",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
       "class": "internal"
     },
@@ -1167,10 +1176,6 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {
