@@ -81,32 +81,27 @@ const signalHandlers: Record<(typeof HANDLED_SIGNALS)[number], () => void> = {
  * Kills the child and its descendants. On POSIX the CLI runs in its own process group (detached), so the group is
  * killed: a launcher that spawns the CLI instead of replacing itself with it must not leave the CLI behind.
  */
-function killChildTree(child: ChildProcess, platform: NodeJS.Platform = process.platform, sync = false): void {
+function killChildTree(child: ChildProcess, platform: NodeJS.Platform = process.platform): void {
   const pid = child.pid;
   if (pid === undefined) return;
   if (platform === 'win32') {
-    // Windows has no process groups: taskkill ends the tree.
-    if (sync) {
-      // An exit listener cannot await a child process, so the kill must finish synchronously.
-      let failed = false;
-      try {
-        const result = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 2_000 });
-        // spawnSync reports a missing taskkill or timeout in the result instead of throwing.
-        failed = Boolean(result.error) || result.status !== 0;
-      } catch {
-        failed = true;
-      }
-      if (failed) {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Best effort while the process is exiting.
-        }
-      }
-      return;
+    // Windows has no process groups: taskkill ends the tree. It finishes before tracking is cleared, so a host
+    // exiting right after cleanup cannot drop a still-running kill helper.
+    let failed = false;
+    try {
+      const result = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 2_000 });
+      // spawnSync reports a missing taskkill, timeout or nonzero exit in the result instead of throwing.
+      failed = Boolean(result.error) || result.status !== 0;
+    } catch {
+      failed = true;
     }
-    const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    killer.on('error', () => child.kill('SIGKILL'));
+    if (failed) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Best effort when the child is already gone.
+      }
+    }
     return;
   }
   try {
@@ -122,7 +117,7 @@ function killChildTree(child: ChildProcess, platform: NodeJS.Platform = process.
 }
 
 function killActiveChildrenSync(): void {
-  for (const child of activeChildren) killChildTree(child, process.platform, true);
+  for (const child of activeChildren) killChildTree(child, process.platform);
   activeChildren.clear();
 }
 

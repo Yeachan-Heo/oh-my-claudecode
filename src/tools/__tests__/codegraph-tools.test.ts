@@ -913,6 +913,39 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     }
   }, 30_000);
 
+  it('falls back when the asynchronous Windows taskkill exits nonzero without killing the child', async () => {
+    const binDir = join(dir, 'taskkill-exit1');
+    mkdirSync(binDir);
+    const taskkill = join(binDir, 'taskkill');
+    writeFileSync(taskkill, `#!${process.execPath}\nprocess.exit(1);\n`);
+    chmodSync(taskkill, 0o755);
+    process.env.PATH = binDir;
+    const pidFile = join(dir, 'win-taskkill-exit1.pid');
+    const file = join(dir, 'win-taskkill-exit1-cli');
+    writeFileSync(
+      file,
+      `#!${process.execPath}\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nprocess.on('SIGTERM', () => {});\nsetInterval(() => {}, 1000);\n`,
+    );
+    chmodSync(file, 0o755);
+    const running = runCodegraphCli(file, [], dir);
+    let pid: number | undefined;
+    try {
+      await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 3000 });
+      pid = Number(readFileSync(pidFile, 'utf8'));
+      killActiveCodegraphChildren('win32');
+      await vi.waitFor(() => expect(() => process.kill(pid!, 0)).toThrow(), { timeout: 3000 });
+    } finally {
+      if (pid !== undefined) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+      await running.catch(() => undefined);
+    }
+  });
+
   it('kills a running query on MCP shutdown, so no CLI is orphaned', async () => {
     if (!POSIX) return;
     const pidFile = join(dir, 'active-cli.pid');
