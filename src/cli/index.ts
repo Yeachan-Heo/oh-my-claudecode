@@ -1619,7 +1619,7 @@ consentCmd
 const reviewNotifyCmd = program
   .command('review-notify')
   .description('Send a verified Lark/Feishu mention to the reviewer that GitHub has just been asked')
-  .addHelpText('after', `\nExamples:\n  $ omc review-notify send --request-result result.json --reviewer-summary "Checks the parser"\n  $ omc review-notify drain\n  $ omc review-notify status`);
+  .addHelpText('after', `\nConfig: review-notify.json in the OMC state dir, mode 0600 (not run on Windows). Enable with OMC_REVIEW_NOTIFY=1.\n\nExamples:\n  $ omc review-notify send --request-result result.json --reviewer-summary "Checks the parser"\n  $ omc review-notify drain\n  $ omc review-notify status`);
 
 reviewNotifyCmd
   .command('send')
