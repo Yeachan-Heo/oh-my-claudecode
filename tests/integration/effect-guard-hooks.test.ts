@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -196,8 +196,35 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { language: 'json', dryRun: false } }).denied).toBe(true);
     expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { language: 'typescript', dryRun: false } }).denied).toBe(false);
     expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { language: 'json', dryRun: true } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'lsp_replace_symbol', tool_input: { file: target, new_body: '[]' } }).denied).toBe(true);
     expect(runHook({ tool_name: 'TaskCreate', tool_input: { subject: 'ordinary task' } }).denied).toBe(false);
     expect(runHook({ tool_name: 'TodoWrite', tool_input: { todos: [] } }).denied).toBe(false);
+  });
+
+  it('applies the guard through the standalone hook template', () => {
+    const hooks = join(dir, 'standalone-hooks');
+    cpSync(join(REPO, 'scripts', 'lib'), join(hooks, 'lib'), { recursive: true });
+    cpSync(join(REPO, 'templates', 'hooks', 'pre-tool-use.mjs'), join(hooks, 'pre-tool-use.mjs'));
+    writeRules([RELEASE_RULE]);
+
+    const run = spawnSync(process.execPath, [join(hooks, 'pre-tool-use.mjs')], {
+      cwd: REPO,
+      encoding: 'utf8',
+      input: JSON.stringify({ session_id: 'effect-guard', cwd: ws, ...BASH('gh release create v1') }),
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: ws,
+        USERPROFILE: ws,
+        XDG_CONFIG_HOME: join(ws, 'config'),
+        CLAUDE_CONFIG_DIR: join(ws, 'claude'),
+        NODE_NO_WARNINGS: '1',
+        OMC_DISABLE_MULTIREPO: '1',
+      },
+      timeout: CHILD_TIMEOUT_MS,
+    });
+    const output = JSON.parse(run.stdout.trim()) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+    expect(output.hookSpecificOutput?.permissionDecision, run.stderr).toBe('deny');
+    expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('"release"');
   });
 
   it('denies a model call that writes the rules file, by file tool or shell', () => {

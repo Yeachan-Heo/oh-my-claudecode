@@ -312,6 +312,8 @@ const STANDALONE_HOOK_LIB_FILES = [
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'config-dir.mjs',
+  'effect-accept.mjs',
+  'effect-guard.mjs',
   'model-routing-override-message.mjs',
   'plan-turn-guard.mjs',
   'precompact-publisher.mjs',

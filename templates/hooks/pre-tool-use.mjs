@@ -24,6 +24,7 @@ const __dirname = dirname(__filename);
 // Dynamic import for the shared stdin module
 const { readStdin } = await import(pathToFileURL(path.join(__dirname, 'lib', 'stdin.mjs')).href);
 const { resolveOmcStateRoot } = await import(pathToFileURL(path.join(__dirname, 'lib', 'state-root.mjs')).href);
+const { evaluateEffectGuard } = await import(pathToFileURL(path.join(__dirname, 'lib', 'effect-guard.mjs')).href);
 
 // ---------------------------------------------------------------------------
 // Skill Active State (issue #1033)
@@ -1733,6 +1734,21 @@ async function main() {
       }, data);
       return;
     }
+  }
+
+  // The effect acceptance guard runs before every tool: a covered call must go through effect_commit, never directly.
+  const omcRoot = await resolveOmcStateRoot(directory);
+  const effectGuard = evaluateEffectGuard(toolName, data.tool_input || data.toolInput || {}, omcRoot, directory);
+  if (effectGuard) {
+    emitPreToolUseOutput({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: effectGuard.reason,
+      },
+    }, data);
+    return;
   }
 
   // Handle Bash tool separately - check for file modification patterns

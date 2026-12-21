@@ -91,7 +91,7 @@ function isMutating(toolName, input) {
   if (input.dryRun === true || !MUTATING_TOOL.test(toolName)) return false;
   if (toolName.startsWith('mcp__')) {
     // An MCP name such as mcp__calendar__create is not a file write unless it names a path or asks for a dry run.
-    return ['file_path', 'notebook_path', 'path', 'target'].some((field) => typeof input[field] === 'string') || typeof input.dryRun === 'boolean';
+    return ['file_path', 'notebook_path', 'path', 'target', 'file'].some((field) => typeof input[field] === 'string') || typeof input.dryRun === 'boolean';
   }
   return true;
 }
@@ -104,7 +104,7 @@ function affectsJson(toolName, input) {
 /** The paths a mutating call can rewrite, or [] for a read-only tool. No path means the tool's working-directory default. */
 function mutationTargets(toolName, input, baseDir) {
   if (!isMutating(toolName, input)) return [];
-  const fields = ['file_path', 'notebook_path', 'path', 'target'].filter((field) => typeof input[field] === 'string');
+  const fields = ['file_path', 'notebook_path', 'path', 'target', 'file'].filter((field) => typeof input[field] === 'string');
   if (fields.length > 0) return fields.map((field) => input[field]);
   // Only a recursive file tool (ast_grep_replace, or one that declares dryRun) defaults to the working directory.
   // TaskCreate or TodoWrite also match a mutating verb but never touch project files.
