@@ -153,6 +153,36 @@ describe('state-root resolver git probe', () => {
     expect(existsSync(migrated)).toBe(false);
   });
 
+  it('migrates legacy subdirectory state through the CJS mirror and retires the source', async () => {
+    const { createRequire } = await import('node:module');
+    const require = createRequire(import.meta.url);
+    const { resolveOmcStateRoot } = require('../../scripts/lib/state-root.cjs') as {
+      resolveOmcStateRoot: (dir: string) => Promise<string>;
+    };
+    const repo = freshGitRepo();
+    const docs = join(repo, 'docs');
+    const sessionId = 'cjs-legacy-session';
+    const legacySession = join(docs, '.omc', 'state', 'sessions', sessionId);
+    mkdirSync(legacySession, { recursive: true });
+    const legacyFile = join(legacySession, 'ralph-state.json');
+    writeFileSync(legacyFile, JSON.stringify({ active: true, session_id: sessionId, project_path: docs, iteration: 1 }));
+    const savedPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.CLAUDE_PLUGIN_ROOT;
+    delete process.env.OMC_STATE_DIR;
+    try {
+      const resolved = await resolveOmcStateRoot(docs);
+      expect(resolved).toBe(join(repo, '.omc'));
+      expect(existsSync(join(repo, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'))).toBe(true);
+      expect(existsSync(legacyFile)).toBe(false);
+    } finally {
+      if (savedPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = savedPluginRoot;
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+
   it('does not retire state when legacy .omc is a symlink to the canonical root', async () => {
     const { resolveOmcStateRoot } = await import('../../scripts/lib/state-root.mjs');
     const repo = freshGitRepo();
