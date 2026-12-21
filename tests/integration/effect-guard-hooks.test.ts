@@ -157,6 +157,22 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(run.denied).toBe(false);
   });
 
+  it('denies removing the state directory that holds the journal', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of ['rm -rf .omc/state', 'mv .omc/state .omc/state.bak', 'rm -rf .omc/state/effects']) {
+      const run = runHook(BASH(command));
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
+  it('denies a mutating ast-grep call that targets the rules file', () => {
+    writeRules([RELEASE_RULE]);
+    const target = join(ws, '.omc', 'effect-accept.json');
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: target, dryRun: false } }).denied).toBe(true);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: target, dryRun: true } }).denied).toBe(false);
+  });
+
   it('denies a model call that writes the rules file, by file tool or shell', () => {
     writeRules([RELEASE_RULE]);
 

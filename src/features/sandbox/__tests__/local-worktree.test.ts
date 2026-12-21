@@ -330,6 +330,15 @@ describe('local_worktree sandbox provider', () => {
     expect(codeOf(() => provider.list())).toBe('registry_invalid');
   });
 
+  it.skipIf(process.platform === 'win32')('refuses a FIFO registry without waiting for a writer', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const registryPath = registryPathFor(repo);
+    mkdirSync(dirname(registryPath), { recursive: true });
+    rmSync(registryPath, { force: true });
+    execFileSync('mkfifo', [registryPath]);
+    expect(codeOf(() => provider.list())).toBe('registry_invalid');
+  });
+
   it('reports git_failed outside a git repository', () => {
     const outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-nongit-')));
     try {

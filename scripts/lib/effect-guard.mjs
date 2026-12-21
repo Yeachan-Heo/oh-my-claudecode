@@ -9,6 +9,10 @@ import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuar
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+/** A tool name that can rewrite a path, including ast_grep_replace and an MCP write tool. */
+const MUTATING_TOOL = /(write|edit|replace|patch|delete|remove|move|rename|apply|append|create)/i;
+/** A journal ancestor directory as a whole path token: `state`, `.omc/state`, `effects`. */
+const JOURNAL_ANCESTOR = /(^|[\s'"`;&|()<>/])(?:state|effects)\/?(?=$|[\s'"`;&|()<>])/i;
 /** A shell command that can replace, remove or redirect content. Used only together with a protected path. */
 const WRITE_OR_REMOVE =
   /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write)\b|>>?)/i;
@@ -31,6 +35,13 @@ function resolvedTarget(path, baseDir) {
   return isAbsolute(path) ? path : resolve(baseDir, path);
 }
 
+/** The path fields of a call that can rewrite them, or [] for a read-only tool or a dry-run preview. */
+function mutationTargets(toolName, input) {
+  const mutating = WRITE_TOOLS.has(toolName) || (MUTATING_TOOL.test(toolName) && input.dryRun !== true);
+  if (!mutating) return [];
+  return ['file_path', 'notebook_path', 'path', 'target'].filter((field) => typeof input[field] === 'string');
+}
+
 /**
  * The denial for a write to the effect journal, where a forged terminal record would be replayed without the provider.
  * @param {string} toolName
@@ -41,12 +52,11 @@ function resolvedTarget(path, baseDir) {
  */
 function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
-  if (WRITE_TOOLS.has(toolName)) {
+  const fields = mutationTargets(toolName, input);
+  if (fields.length > 0) {
     const effectsReal = canonicalPath(effectsDir) ?? effectsDir;
-    for (const field of ['file_path', 'notebook_path', 'path']) {
-      const value = input[field];
-      if (typeof value !== 'string') continue;
-      const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
+    for (const field of fields) {
+      const target = canonicalPath(resolvedTarget(input[field], baseDir)) ?? resolvedTarget(input[field], baseDir);
       if (isWithin(effectsReal, target)) {
         return `[EFFECT GUARD] ${toolName} writes an effect journal record under ${effectsDir}. The journal is written only by effect_commit; a model-written receipt would be replayed without the provider.`;
       }
@@ -54,7 +64,8 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
     return undefined;
   }
   if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string') {
-    const mentionsJournal = /state[\\/]effects|effects[\\/][0-9a-f]{8,}/i.test(input.command);
+    const mentionsJournal =
+      /state[\\/]effects|effects[\\/][0-9a-f]{8,}/i.test(input.command) || JOURNAL_ANCESTOR.test(input.command);
     if (mentionsJournal && WRITE_OR_REMOVE.test(input.command)) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
     }
@@ -75,11 +86,10 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const rulesReal = canonicalPath(rulesPath) ?? resolve(rulesPath);
   const targetName = basename(rulesReal).toLowerCase();
-  if (WRITE_TOOLS.has(toolName)) {
-    for (const field of ['file_path', 'notebook_path', 'path']) {
-      const value = input[field];
-      if (typeof value !== 'string') continue;
-      const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
+  const fields = mutationTargets(toolName, input);
+  if (fields.length > 0) {
+    for (const field of fields) {
+      const target = canonicalPath(resolvedTarget(input[field], baseDir)) ?? resolvedTarget(input[field], baseDir);
       if (target === rulesReal) {
         return `[EFFECT GUARD] ${toolName} writes the target of ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed: only the owner edits it.`;
       }
