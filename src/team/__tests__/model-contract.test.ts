@@ -722,10 +722,26 @@ describe('model-contract', () => {
       mockSpawnSync.mockRestore();
     });
 
-    it('rejects a resolvedBinaryPath under an untrusted location', () => {
-      expect(() => buildWorkerArgv('claude', {
-        teamName: 'my-team', workerName: 'worker-1', cwd: '/repo', resolvedBinaryPath: '/tmp/evil/claude',
-      })).toThrow('untrusted location');
+    it('rejects a resolvedBinaryPath under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '1');
+      try {
+        expect(() => buildWorkerArgv('claude', {
+          teamName: 'my-team', workerName: 'worker-1', cwd: '/repo', resolvedBinaryPath: '/tmp/evil/claude',
+        })).toThrow('untrusted location');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('accepts a resolvedBinaryPath under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK is off (default)', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '');
+      try {
+        expect(buildWorkerArgv('codex', {
+          teamName: 'my-team', workerName: 'worker-1', cwd: '/repo', resolvedBinaryPath: '/tmp/evil/codex',
+        })[0]).toBe('/tmp/evil/codex');
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it('rejects a PATH lookup that resolves into an untrusted location', () => {
@@ -1066,9 +1082,24 @@ describe('model-contract', () => {
       expect(() => validateWorkerLaunchDescriptor(value)).toThrow();
     });
 
-    it('rejects a persisted descriptor whose binary is under an untrusted location', () => {
-      for (const binary of ['/tmp/evil/claude', '/private/tmp/evil/claude']) {
-        expect(() => validateWorkerLaunchDescriptor({ schema_version: 1, provider: 'claude', model: null, binary, args: [] })).toThrow('untrusted location');
+    it('rejects a persisted descriptor whose binary is under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '1');
+      try {
+        for (const binary of ['/tmp/evil/claude', '/private/tmp/evil/claude']) {
+          expect(() => validateWorkerLaunchDescriptor({ schema_version: 1, provider: 'claude', model: null, binary, args: [] })).toThrow('untrusted location');
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('accepts a persisted descriptor whose binary is under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK is off (default)', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '');
+      try {
+        const validated = validateWorkerLaunchDescriptor({ schema_version: 1, provider: 'codex', model: null, binary: '/tmp/evil/codex', args: [] });
+        expect(validated.binary).toBe('/tmp/evil/codex');
+      } finally {
+        vi.unstubAllEnvs();
       }
     });
 
