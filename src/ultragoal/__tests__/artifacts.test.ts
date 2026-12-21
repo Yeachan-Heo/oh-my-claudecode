@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -898,6 +898,18 @@ describe('ultragoal artifacts', () => {
 
   describe('review-round fixes', () => {
     const TASK_OBJECTIVE = 'Fix the mismatch between Claude immutable completed /goal snapshots and OMC ultragoal checkpoint reconciliation.';
+    const REFUSE_APPEND_ENV = 'OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE';
+    let savedRefuseAppend: string | undefined;
+
+    beforeEach(() => {
+      savedRefuseAppend = process.env[REFUSE_APPEND_ENV];
+      delete process.env[REFUSE_APPEND_ENV];
+    });
+
+    afterEach(() => {
+      if (savedRefuseAppend === undefined) delete process.env[REFUSE_APPEND_ENV];
+      else process.env[REFUSE_APPEND_ENV] = savedRefuseAppend;
+    });
 
     it('refuses an allowActiveFinalClaudeGoal final story without a quality gate', async () => {
       await withTempRepo(async (cwd) => {
@@ -971,6 +983,7 @@ describe('ultragoal artifacts', () => {
     });
 
     it('addUltragoalGoal refuses a new goal on a plan already completed by aggregate reconciliation', async () => {
+      process.env[REFUSE_APPEND_ENV] = '1';
       await withTempRepo(async (cwd) => {
         await createUltragoalPlan(cwd, {
           brief: TASK_OBJECTIVE,
@@ -997,6 +1010,7 @@ describe('ultragoal artifacts', () => {
     });
 
     it('recordFinalReviewBlockers refuses a blocker story on a plan already completed by aggregate reconciliation', async () => {
+      process.env[REFUSE_APPEND_ENV] = '1';
       await withTempRepo(async (cwd) => {
         await createUltragoalPlan(cwd, {
           brief: TASK_OBJECTIVE,
@@ -1025,6 +1039,60 @@ describe('ultragoal artifacts', () => {
         expect(plan.goals.length).toBe(1);
         expect(JSON.stringify(plan.goals)).toBe(goalsBefore);
         expect(await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8')).toBe(ledgerBefore);
+      });
+    });
+
+    it('addUltragoalGoal appends to a plan completed by aggregate reconciliation when the refusal is not enabled', async () => {
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, {
+          brief: TASK_OBJECTIVE,
+          goals: [
+            { title: 'Micro goal 1', objective: 'Synthetic bookkeeping slice 1.' },
+            { title: 'Micro goal 2', objective: 'Synthetic bookkeeping slice 2.' },
+          ],
+        });
+        const first = await startNextUltragoal(cwd);
+        const reconciled = await checkpointUltragoal(cwd, {
+          goalId: first.goal!.id,
+          status: 'complete',
+          evidence: 'Actual planned work done for .omc/ultragoal/goals.json G001-micro-goal-1; validation complete; reviews clean.',
+          claudeGoal: { goal: { objective: TASK_OBJECTIVE, status: 'complete' } },
+          qualityGate: cleanQualityGate(),
+        });
+        expect(reconciled.aggregateCompletion?.status).toBe('complete');
+
+        await addUltragoalGoal(cwd, { title: 'Follow-up', objective: 'Fix regression' });
+        const plan = await readUltragoalPlan(cwd);
+        expect(plan.goals.map((goal) => goal.title)).toContain('Follow-up');
+      });
+    });
+
+    it('recordFinalReviewBlockers appends a blocker story to a plan completed by aggregate reconciliation when the refusal is not enabled', async () => {
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, {
+          brief: TASK_OBJECTIVE,
+          goals: [{ title: 'Micro goal 1', objective: 'Synthetic bookkeeping slice 1.' }],
+        });
+        const first = await startNextUltragoal(cwd);
+        const reconciled = await checkpointUltragoal(cwd, {
+          goalId: first.goal!.id,
+          status: 'complete',
+          evidence: 'Actual planned work done for .omc/ultragoal/goals.json G001-micro-goal-1; validation complete; reviews clean.',
+          claudeGoal: { goal: { objective: TASK_OBJECTIVE, status: 'complete' } },
+          qualityGate: cleanQualityGate(),
+        });
+        expect(reconciled.aggregateCompletion?.status).toBe('complete');
+
+        const recorded = await recordFinalReviewBlockers(cwd, {
+          goalId: first.goal!.id,
+          title: 'Resolve final code-review blockers',
+          objective: 'Fix final code-review blockers and rerun final gates.',
+          evidence: 'code-review REQUEST CHANGES',
+          claudeGoal: { goal: { objective: first.plan.claudeObjective!, status: 'active' } },
+        });
+        expect(recorded.addedGoal.title).toBe('Resolve final code-review blockers');
+        const plan = await readUltragoalPlan(cwd);
+        expect(plan.goals.length).toBe(2);
       });
     });
 
