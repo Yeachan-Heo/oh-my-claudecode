@@ -93,12 +93,18 @@ function isLearnedSkillPath(path) {
   return false;
 }
 
+// Mirrors getUserHomeDir() in src/utils/paths.ts: USERPROFILE first on Windows, then HOME. os.homedir() on Windows does
+// not read HOME, so using it here would look for the lock state in a different directory than the CLI wrote it to.
+function userHomeDir(env) {
+  if (process.platform === 'win32') return env.USERPROFILE || env.HOME || homedir();
+  return env.HOME || homedir();
+}
+
 function globalOmcStateRoot(env) {
   const explicitRoot = env.OMC_HOME?.trim();
   if (explicitRoot) return join(explicitRoot, 'state');
-  // homedir() reads USERPROFILE on Windows and HOME on macOS, the same variables this root used before.
-  if (process.platform === 'win32' || process.platform === 'darwin') return join(homedir(), '.omc', 'state');
-  return join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'omc');
+  if (process.platform === 'win32' || process.platform === 'darwin') return join(userHomeDir(env), '.omc', 'state');
+  return join(env.XDG_STATE_HOME || join(userHomeDir(env), '.local', 'state'), 'omc');
 }
 
 function readUsage(env) {

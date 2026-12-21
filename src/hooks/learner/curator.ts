@@ -316,27 +316,31 @@ export function setUsageState(path: string, state: SkillUsageRecord['state']): v
  */
 export function archiveSkill(path: string, now: number): string {
   const { archiveDir } = skillCuratorPaths();
-  const sha256 = sha256Hex(readFileSync(path));
-  let target = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
-  for (let suffix = 1; existsSync(target); suffix += 1) {
-    target = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
-  }
-  moveFile(path, target);
-  try {
-    appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
-  } catch (error) {
-    // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
-    moveFile(target, path);
-    throw error;
-  }
-  // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
-  const compatName = omcLearnedCompatName(path);
-  if (compatName !== null) {
-    removeClaudeCodeUserSkillCompat(compatName, path, target);
-    removeEmptyOmcLearnedSourceDir(path);
-  }
-  setUsageState(path, 'archived');
-  return target;
+  // Destination names repeat for nested skills with the same basename and the same millisecond. The lock spans the
+  // name choice, the move and the ledger row, so a second process cannot pick a name the first has not created yet.
+  return withFileLockSync(lockPathFor(join(archiveDir, 'archive')), () => {
+    const sha256 = sha256Hex(readFileSync(path));
+    let target = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
+    for (let suffix = 1; existsSync(target); suffix += 1) {
+      target = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
+    }
+    moveFile(path, target);
+    try {
+      appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
+    } catch (error) {
+      // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
+      moveFile(target, path);
+      throw error;
+    }
+    // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
+    const compatName = omcLearnedCompatName(path);
+    if (compatName !== null) {
+      removeClaudeCodeUserSkillCompat(compatName, path, target);
+      removeEmptyOmcLearnedSourceDir(path);
+    }
+    setUsageState(path, 'archived');
+    return target;
+  }, { timeoutMs: 5000 });
 }
 
 /** Applies a plan: archives the `archive` entries and updates the stale state of the others. */
@@ -401,6 +405,11 @@ export interface CuratorSchedule {
   /** Epoch milliseconds of the most recent session start. Only read in this PR; no code here writes it yet. */
   sessionStartAt: number | null;
   /**
+   * Epoch milliseconds of a skill injection seen while the switch was off. Usage is not recorded then, so the
+   * observation run is broken: the next session start with the switch on begins a new one.
+   */
+  activityWhileDisabledAt?: number | null;
+  /**
    * Epoch milliseconds where the current observation run starts. Usage is recorded only while the switch is on, so a
    * run ends at a gap (see isObservationGap), and the next session start with the switch on begins a new one.
    */
@@ -413,11 +422,28 @@ export function readSchedule(): CuratorSchedule {
     return {
       lastRunAt: typeof parsed.lastRunAt === 'number' ? parsed.lastRunAt : null,
       sessionStartAt: typeof parsed.sessionStartAt === 'number' ? parsed.sessionStartAt : null,
+      activityWhileDisabledAt:
+        typeof parsed.activityWhileDisabledAt === 'number' ? parsed.activityWhileDisabledAt : null,
       trackingStartedAt: typeof parsed.trackingStartedAt === 'number' ? parsed.trackingStartedAt : null,
     };
   } catch {
-    return { lastRunAt: null, sessionStartAt: null, trackingStartedAt: null };
+    return { lastRunAt: null, sessionStartAt: null, activityWhileDisabledAt: null, trackingStartedAt: null };
   }
+}
+
+/**
+ * Records that a skill was injected while the switch was off. Nothing is counted for curation then, so the observation
+ * run cannot be trusted after this point (see isObservationGap). Best-effort and once per timestamp; the injection
+ * hook must never fail because of it.
+ */
+export function noteActivityWhileDisabled(now: number): void {
+  const { stateFile } = skillCuratorPaths();
+  mkdirSync(dirname(stateFile), { recursive: true });
+  withFileLockSync(lockPathFor(stateFile), () => {
+    const schedule = readSchedule();
+    if (typeof schedule.activityWhileDisabledAt === 'number' && schedule.activityWhileDisabledAt >= now) return;
+    writeSchedule({ ...schedule, activityWhileDisabledAt: now });
+  }, { timeoutMs: 1000 });
 }
 
 /** A session start with the switch on older than this ends the observation run: the usage since then is not observed. */
@@ -428,7 +454,10 @@ export const OBSERVATION_GAP_MS = CURATION_INTERVAL_MS;
  * switch is on, so the time since such a gap must not count as idle time.
  */
 export function isObservationGap(schedule: CuratorSchedule, now: number): boolean {
-  return schedule.sessionStartAt === null || now - schedule.sessionStartAt > OBSERVATION_GAP_MS;
+  if (schedule.sessionStartAt === null || now - schedule.sessionStartAt > OBSERVATION_GAP_MS) return true;
+  // An injection while the switch was off was not counted. If it came after the last enabled session start, elapsed
+  // time no longer says anything about that skill's use, even when the two session starts are less than 7 days apart.
+  return typeof schedule.activityWhileDisabledAt === 'number' && schedule.activityWhileDisabledAt > schedule.sessionStartAt;
 }
 
 /**

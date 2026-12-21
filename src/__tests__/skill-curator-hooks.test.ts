@@ -23,6 +23,14 @@ async function gateFor(): Promise<SpawnGate> {
   return mod.shouldSpawnSkillCuratorChild;
 }
 
+const LOCK_GUARD_URL = pathToFileURL(join(process.cwd(), 'scripts', 'lib', 'skill-curator-lock.mjs')).href;
+type LockGuard = (
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+) => string | null;
+
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION_START_SCRIPT = join(process.cwd(), 'scripts', 'session-start.mjs');
 const SKILL_CURATOR_CHILD_FLAG = '--run-skill-curator';
@@ -217,6 +225,37 @@ describe('skill curator lock guard with unreadable usage state', () => {
     expect(denied.stdout).toMatch(/usage file cannot be read/);
     expect(decisionOf(allowed)).not.toBe('deny');
     expect(decisionOf(nativeAllowed)).not.toBe('deny');
+  });
+});
+
+describe('skill curator lock guard on Windows home resolution', () => {
+  it('reads the lock state from HOME when USERPROFILE and OMC_HOME are unset', async () => {
+    const home = join(tmp, 'win-home');
+    const claudeDir = join(home, '.claude');
+    const learned = join(claudeDir, 'skills', 'omc-learned', 'win.md');
+    mkdirSync(dirname(learned), { recursive: true });
+    writeFileSync(learned, '# learned\n');
+    const usageFile = join(home, '.omc', 'state', 'skill-curator', 'usage.json');
+    mkdirSync(dirname(usageFile), { recursive: true });
+    writeFileSync(usageFile, JSON.stringify({ [learned]: { locked: true } }));
+
+    const env: NodeJS.ProcessEnv = { ...hookEnv(), HOME: home, CLAUDE_CONFIG_DIR: claudeDir, OMC_SKILL_CURATOR: '1' };
+    delete env.USERPROFILE;
+    delete env.OMC_HOME;
+    delete env.XDG_STATE_HOME;
+    const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      const mod = (await import(/* @vite-ignore */ LOCK_GUARD_URL)) as { skillCuratorLockDeny: LockGuard };
+
+      expect(mod.skillCuratorLockDeny('Edit', { file_path: learned }, home, env)).toMatch(/locked learned skill/);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+    }
   });
 });
 
