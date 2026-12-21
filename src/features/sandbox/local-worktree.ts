@@ -166,7 +166,7 @@ function nestedSandboxRegistries(location: string): string[] {
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      if (entry.name === '.git') continue;
       pending.push(join(dir, entry.name));
     }
   }
@@ -275,6 +275,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const snapshot_id = found.record.descriptor.snapshot_id;
         try {
           git(root, ['worktree', 'add', '--detach', location, found.ref]);
+          // A linked worktree inherits sparse-checkout settings; disable them only in this checkout so every
+          // captured file is present in the branch.
+          git(location, ['sparse-checkout', 'disable']);
           found.record.holders.push(branchHolder(branchIsolationId));
           registry.branches[branchIsolationId] = {
             provider_id: 'local_worktree',
@@ -289,7 +292,8 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         } catch (error) {
           // The branch never reached the registry, so nothing else would ever remove its worktree, including one
           // that git registered before a checkout hook failed.
-          if (!locationExisted) {
+          const registered = isRegisteredWorktree(root, location);
+          if (!locationExisted || registered) {
             try {
               removeBranchWorktree(root, location);
             } catch {

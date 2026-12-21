@@ -2,7 +2,16 @@ import { execFileSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const cryptoState = vi.hoisted(() => ({ nextBranchBytes: null as Buffer | null }));
+vi.mock('crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('crypto')>();
+  return {
+    ...actual,
+    randomBytes: (size: number) => cryptoState.nextBranchBytes ?? actual.randomBytes(size),
+  };
+});
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
 
@@ -548,6 +557,65 @@ describe('local_worktree sandbox provider', () => {
       expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(first.snapshot_id);
       expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([first.snapshot_id]);
     });
+  });
+
+  it('materializes captured files outside the sparse-checkout cone in a fork', () => {
+    mkdirSync(join(repo, 'outside'));
+    writeFileSync(join(repo, 'outside', 'f.txt'), 'original\n');
+    git(repo, ['add', 'outside']);
+    git(repo, ['-c', 'user.name=owner', '-c', 'user.email=owner@example.invalid', 'commit', '-q', '-m', 'add outside']);
+    git(repo, ['sparse-checkout', 'init', '--cone']);
+    git(repo, ['sparse-checkout', 'set', '--cone']);
+    mkdirSync(join(repo, 'outside'));
+    writeFileSync(join(repo, 'outside', 'f.txt'), 'present\n');
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    const branch = provider.fork(snapshot.snapshot_id);
+    expect(readFileSync(join(branch.location, 'outside', 'f.txt'), 'utf8')).toBe('present\n');
+    provider.destroy(branch.branch_isolation_id);
+    provider.release(snapshot.snapshot_id);
+  });
+
+  it('refuses to destroy a branch holding a nested registry under node_modules', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(outer.location, 'node_modules', '.cache', 'omc');
+    try {
+      const nestedProvider = createLocalWorktreeProvider(outer.location);
+      const nestedSnapshot = nestedProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_sandboxes');
+      expect(nestedProvider.release(nestedSnapshot.snapshot_id)).toBe(true);
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+    }
+    expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+  });
+
+  it('removes a fork registered in a pre-existing empty directory when the registry cannot be saved', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branchId = 'abcdef010203';
+    cryptoState.nextBranchBytes = Buffer.from([0xab, 0xcd, 0xef, 0x01, 0x02, 0x03]);
+    const location = join(repo, '.omc', 'sandboxes', branchId);
+    mkdirSync(location, { recursive: true });
+    const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
+    mkdirSync(dirname(blocker), { recursive: true });
+    mkdirSync(blocker);
+    try {
+      expect(() => provider.fork(snapshot.snapshot_id)).toThrow();
+    } finally {
+      rmSync(blocker, { recursive: true, force: true });
+      cryptoState.nextBranchBytes = null;
+    }
+
+    expect(existsSync(location)).toBe(false);
+    expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);
+    expect(provider.list().branches).toEqual([]);
   });
 
   it('removes the new worktree when the registry cannot be saved after fork', () => {

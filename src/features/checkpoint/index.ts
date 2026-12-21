@@ -133,42 +133,48 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
         if (start < out.length) entries.push(out.subarray(start));
         return entries;
       };
-      const pathExists = (path: Buffer): boolean => {
+      const toplevelPrefix = Buffer.from(toplevel.endsWith("/") ? toplevel : `${toplevel}/`);
+      const pathForFs = (relative: Buffer): string | Buffer =>
+        process.platform === "win32" ? join(toplevel, relative.toString("utf8")) : Buffer.concat([toplevelPrefix, relative]);
+      const lstatRelative = (relative: Buffer): ReturnType<typeof lstatSync> | undefined => {
         try {
-          lstatSync(join(toplevel, path.toString("utf8")));
-          return true;
+          return lstatSync(pathForFs(relative));
         } catch {
-          return false;
+          return undefined;
         }
       };
+      const pathExists = (path: Buffer): boolean => lstatRelative(path) !== undefined;
       const tracked = splitNul(gitBytes(["ls-files", "-t", "-z"], { cwd: toplevel }))
         .filter((entry) => entry.length >= 2 && entry[1] === 0x20)
         // An absent skip-worktree entry stays as seeded from the real index; a present one is staged normally.
         .filter((entry) => entry[0] !== 0x53 || pathExists(entry.subarray(2)))
         .map((entry) => entry.subarray(2));
-      const symlinkCache = new Map<string, boolean>();
-      const hasSymlinkAncestor = (path: Buffer): boolean => {
-        const segments = path.toString("utf8").split("/");
-        let current = toplevel;
-        for (let index = 0; index < segments.length - 1; index += 1) {
-          current = join(current, segments[index]);
-          let isLink = symlinkCache.get(current);
-          if (isLink === undefined) {
-            try {
-              isLink = lstatSync(current).isSymbolicLink();
-            } catch {
-              isLink = false;
+      const blockingAncestorCache = new Map<string, boolean>();
+      const hasBlockingAncestor = (path: Buffer): boolean => {
+        let prefix: Buffer | null = null;
+        let segmentStart = 0;
+        for (let index = 0; index < path.length; index += 1) {
+          if (path[index] !== 0x2f) continue;
+          const segment = path.subarray(segmentStart, index);
+          if (segment.length > 0) {
+            prefix = prefix === null ? segment : Buffer.concat([prefix, Buffer.from("/"), segment]);
+            const key = prefix.toString("latin1");
+            let blocking = blockingAncestorCache.get(key);
+            if (blocking === undefined) {
+              const stat = lstatRelative(prefix);
+              blocking = stat !== undefined && !stat.isDirectory();
+              blockingAncestorCache.set(key, blocking);
             }
-            symlinkCache.set(current, isLink);
+            if (blocking) return true;
           }
-          if (isLink) return true;
+          segmentStart = index + 1;
         }
         return false;
       };
       const obsoleteTracked: Buffer[] = [];
       const stagedTracked = tracked.filter((path) => {
         if (isExcluded(path)) return false;
-        if (hasSymlinkAncestor(path)) {
+        if (hasBlockingAncestor(path)) {
           obsoleteTracked.push(path);
           return false;
         }
@@ -177,11 +183,11 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
       const paths = [
         ...stagedTracked,
         ...splitNul(gitBytes(["ls-files", "--others", "--exclude-standard", "-z"], { cwd: toplevel })).filter(
-          (path) => !isExcluded(path) && !hasSymlinkAncestor(path),
+          (path) => !isExcluded(path) && !hasBlockingAncestor(path),
         ),
       ];
       if (obsoleteTracked.length > 0) {
-        // A tracked path beneath a replacement symlink cannot be staged as a pathspec; remove its seeded entry.
+        // A tracked path beneath a replacement non-directory cannot be staged as a pathspec; remove its seeded entry.
         gitBytes(["update-index", "-z", "--force-remove", "--stdin"], {
           cwd: toplevel,
           env: tmpIndexEnv,

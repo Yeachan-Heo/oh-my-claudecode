@@ -290,6 +290,43 @@ describe("snapshots seeded from the real index", () => {
     expect(tree).not.toContain(".omc/sandboxes/.gitkeep");
   });
 
+  it("removes tracked descendants beneath an ignored replacement regular file", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "src"));
+    writeFileSync(join(dir, "src", "main.txt"), "main\n");
+    appendFileSync(join(dir, ".gitignore"), "src\n");
+    git(dir, ["add", "-f", "src/main.txt", ".gitignore"]);
+    commit(dir, "add ignored src");
+    rmSync(join(dir, "src"), { recursive: true, force: true });
+    writeFileSync(join(dir, "src"), "replacement\n");
+
+    const id = createCheckpoint(dir, "ignored file", { exclude: [".omc/sandboxes"] });
+    const listing = git(dir, ["ls-tree", "-r", id]);
+    expect(listing).not.toContain("src/main.txt");
+    expect(listing).not.toMatch(/\tsrc$/m);
+  });
+
+  it.skipIf(process.platform === "win32")("preserves non-UTF-8 pathname bytes for skip-worktree files", () => {
+    const dir = makeRepo();
+    const name = Buffer.from([0x62, 0x61, 0x64, 0xff, 0x2e, 0x74, 0x78, 0x74]);
+    const absolute = Buffer.concat([Buffer.from(dir.endsWith("/") ? dir : `${dir}/`), name]);
+    writeFileSync(absolute, "v1\n");
+    git(dir, ["add", "."]);
+    commit(dir, "add non-utf8");
+    execFileSync("git", ["update-index", "--skip-worktree", "-z", "--stdin"], {
+      cwd: dir,
+      input: Buffer.concat([name, Buffer.from([0])]),
+    });
+    writeFileSync(absolute, "v2\n");
+
+    const id = createCheckpoint(dir, "non-utf8", { exclude: [".omc/sandboxes"] });
+    const listing = execFileSync("git", ["ls-tree", "-r", "-z", id], { cwd: dir }).toString("latin1");
+    const entry = listing.split("\0").find((item) => item.endsWith(`\t${name.toString("latin1")}`));
+    expect(entry).toBeDefined();
+    const sha = (entry as string).split(/\s+/)[2];
+    expect(execFileSync("git", ["cat-file", "-p", sha], { cwd: dir, encoding: "utf8" })).toBe("v2\n");
+  });
+
   it.skipIf(process.platform === "win32")("removes tracked descendants beneath an ignored replacement symlink", () => {
     const dir = makeRepo();
     mkdirSync(join(dir, "src"));
