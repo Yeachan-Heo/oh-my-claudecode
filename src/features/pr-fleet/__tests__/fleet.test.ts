@@ -192,6 +192,33 @@ describe('PR fleet record', () => {
     expect(() => record(fake.runner, 2, 'progress')).toThrow(/unexpected shape/);
   });
 
+  it('writes a full failure streak together with its stop, even when the escalation write then fails', () => {
+    const fake = fakeGh();
+    record(fake.runner, 1, 'blocked');
+    record(fake.runner, 2, 'blocked');
+    let held: ReturnType<typeof acquireFileLockSync> = null;
+    const runner: GhRunner = (args) => {
+      const result = fake.runner(args);
+      // Hold the registry lock when the escalation starts its GitHub calls, so only its completion write fails.
+      if (!held && args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        held = acquireFileLockSync(lockPathFor(join(stateDir, 'pr-fleet.json')));
+      }
+      return result;
+    };
+    try {
+      expect(() => recordFleetRound({ ...ctxWith(runner), stateLockTimeoutMs: 20 }, { repo: 'o/r', pr: 12, round: 3, verdict: 'blocked' })).toThrow('Failed to acquire file lock');
+    } finally {
+      if (held) releaseFileLockSync(held);
+    }
+    // The count and the stop were one write: the full streak is stored and cannot be reset by the next round.
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 3, consecutiveFailures: 3 });
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+
+    const retried = record(fake.runner, 4, 'progress');
+    expect(retried.needsHumanAt).not.toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
   it('surfaces a failed gh call but keeps the escalation recorded, so the next round still stops', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');

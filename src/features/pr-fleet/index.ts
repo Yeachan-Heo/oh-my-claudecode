@@ -293,7 +293,8 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
     ensureFleetLabels(ctx, input.repo);
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
   }
-  let entry = updateFleetState(ctx, (state) => {
+  let escalatedNow = false;
+  const entry = updateFleetState(ctx, (state) => {
     const previous: FleetEntry = state.prs[key] ?? {
       repo: input.repo,
       pr: input.pr,
@@ -314,27 +315,23 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
       lastVerdict: input.verdict,
       consecutiveFailures: FAILURE_VERDICTS.has(input.verdict) ? previous.consecutiveFailures + 1 : 0,
     };
+    // The count and the stop land in one write: a failed write loses the round, and a later progress round can never
+    // reset a streak whose escalation was never recorded.
+    const stopped = next.rounds >= ctx.settings.maxRounds || next.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
+    if (stopped && next.needsHumanAt === null) {
+      escalatedNow = true;
+      next.needsHumanAt = iso(ctx.now);
+      next.escalationApplied = false;
+      next.generation = next.generation ?? randomUUID();
+    }
     state.prs[key] = next;
     return next;
   });
 
-  const stopped = entry.rounds >= ctx.settings.maxRounds || entry.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
-  if (stopped && entry.needsHumanAt === null) {
+  if (escalatedNow) {
     // The escalation is persisted before its gh calls: if the label edit or the comment fails, the registry still
     // says a person is needed, so a later progress round cannot reset the streak and leave the PR escalated on GitHub
     // but unrecorded here.
-    const recorded = entry;
-    entry = updateFleetState(ctx, (state) => {
-      const current = state.prs[key];
-      if (!current || current.needsHumanAt !== null) return current ?? recorded;
-      state.prs[key] = {
-        ...current,
-        needsHumanAt: iso(ctx.now),
-        escalationApplied: false,
-        generation: current.generation ?? randomUUID(),
-      };
-      return state.prs[key];
-    });
     return applyEscalation(ctx, key, entry);
   }
   if (entry.needsHumanAt !== null && entry.escalationApplied === false) {
