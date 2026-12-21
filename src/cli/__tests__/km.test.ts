@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -67,6 +68,17 @@ describe('omc km', () => {
     printed = [];
     expect(kmCommand('status', { cwd: dir, env: env() })).toBe(0);
     expect(printed).toEqual(['mode: knowledge', 'switch OMC_KNOWLEDGE_MODE: off']);
+  });
+
+  it('anchors the mode file at the git root when run from a subdirectory, like the standalone hook', () => {
+    execFileSync('git', ['init', '--quiet'], { cwd: dir, stdio: 'pipe' });
+    const subdir = join(dir, 'docs');
+    mkdirSync(subdir);
+    const localEnv = { OMC_KNOWLEDGE_MODE: '1' };
+
+    expect(kmCommand('on', { cwd: subdir, env: localEnv })).toBe(0);
+    expect(JSON.parse(readFileSync(join(dir, '.omc', 'state', 'work-context.json'), 'utf8')).mode).toBe('knowledge');
+    expect(existsSync(join(subdir, '.omc'))).toBe(false);
   });
 
   it('status reads a missing or broken state file as auto', () => {
