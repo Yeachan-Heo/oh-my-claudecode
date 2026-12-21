@@ -35,6 +35,7 @@ export const TOOL_CATEGORIES = {
   IMAGE: 'image',
   PATH: 'path',
   GEOIP: 'geoip',
+  REPORT_METRIC: 'report-metric',
   DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',
