@@ -157,6 +157,21 @@ describe('plugin shipping surface transaction', () => {
     );
   });
 
+  it('lets an absent optional bridge payload stay absent when a reachable module names it', async () => {
+    const fixture = createFixture();
+    writeFileSync(
+      join(fixture.root, 'bridge', 'mcp-server.cjs'),
+      "require('./mcp-helper.cjs');\nconst { join } = require('node:path');\njoin(__dirname, 'bridge', 'repo-map-refresh.cjs');\n",
+    );
+    const module = await shippingSurface;
+
+    expect(run(fixture.root, 'verify').status).toBe(0);
+    expect(module.inspectPluginShippingSurface(fixture.root).requiredPaths).not.toContain('bridge/repo-map-refresh.cjs');
+
+    writeFileSync(join(fixture.root, 'bridge', 'repo-map-refresh.cjs'), 'module.exports = true;\n');
+    expect(module.inspectPluginShippingSurface(fixture.root).requiredPaths).toContain('bridge/repo-map-refresh.cjs');
+  });
+
   it('discovers an ignored and untracked generated entrypoint after a build', async () => {
     const fixture = createFixture({ trackCli: false });
     const module = await shippingSurface;
