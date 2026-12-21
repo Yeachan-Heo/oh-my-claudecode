@@ -284,8 +284,12 @@ export function tddTaskOutputFailed(output, status) {
   return Boolean(nestedStatus && /^(?:fail(?:ed|ure)?|error)$/i.test(nestedStatus));
 }
 
-const GO_TEST_BOOLEAN_FLAGS = new Set([
-  '-v', '-short', '-race', '-failfast', '-benchmem', '-json', '-fullpath', '-cover', '-c', '-i', '-a', '-x', '-n',
+const GO_TEST_VALUE_FLAGS = new Set([
+  '-run', '-bench', '-benchtime', '-count', '-cpu', '-list', '-parallel', '-timeout', '-tags', '-vet', '-exec', '-o',
+  '-coverprofile', '-covermode', '-coverpkg', '-outputdir', '-shuffle', '-skip', '-trace', '-cpuprofile', '-memprofile',
+  '-memprofilerate', '-blockprofile', '-blockprofilerate', '-mutexprofile', '-mutexprofilefraction', '-fuzz', '-fuzztime',
+  '-fuzzminimizetime', '-gocoverdir', '-buildmode', '-compiler', '-gcflags', '-ldflags', '-asmflags', '-gccgoflags',
+  '-installsuffix', '-mod', '-modfile', '-overlay', '-p', '-pkgdir', '-toolexec', '-C',
 ]);
 
 function goTestTargets(command) {
@@ -303,9 +307,10 @@ function goTestTargets(command) {
     const word = args[i];
     if (afterSeparator) { targets.push(word); continue; }
     if (word === '--') { afterSeparator = true; continue; }
+    if (word === '-args') break;
     if (!word.startsWith('-')) { targets.push(word); continue; }
-    if (word.includes('=') || GO_TEST_BOOLEAN_FLAGS.has(word)) continue;
-    if (i + 1 < args.length && !args[i + 1].startsWith('-')) i += 1;
+    if (word.includes('=')) continue;
+    if (GO_TEST_VALUE_FLAGS.has(word) && i + 1 < args.length) i += 1;
   }
   return targets;
 }
@@ -407,7 +412,7 @@ function cargoTargetSelection(command) {
   const cargoIndex = words.indexOf('cargo');
   if (cargoIndex < 0 || words[cargoIndex + 1] !== 'test') return null;
   const args = words.slice(cargoIndex + 2);
-  const selection = { any: false, allTargets: false, lib: false, doc: false, bins: false, bin: [], tests: false, test: [], examples: false, example: [] };
+  const selection = { any: false, allTargets: false, workspace: false, lib: false, doc: false, bins: false, bin: [], tests: false, test: [], examples: false, example: [] };
   for (let i = 0; i < args.length; i += 1) {
     const word = args[i];
     const equals = word.startsWith('--') && word.includes('=') ? word.slice(word.indexOf('=') + 1) : null;
@@ -426,15 +431,12 @@ function cargoTargetSelection(command) {
     else if (flag === '--examples') { selection.any = true; selection.examples = true; }
     else if (flag === '--example') { selection.any = true; selection.example.push(takeValue()); }
     else if (flag === '--all-targets') { selection.any = true; selection.allTargets = true; }
+    else if (flag === '--workspace' || flag === '--all') { selection.workspace = true; }
   }
   return selection;
 }
 
-function expectedCargoSummaryCount(command, cwd) {
-  const root = cargoTestRoot(command, cwd);
-  if (!root) return 0;
-  const selection = cargoTargetSelection(command);
-  if (!selection) return 0;
+function expectedCargoPackageSummaryCount(root, selection) {
   const hasLib = existsSync(join(root, 'src', 'lib.rs'));
   const binDirCount = countCargoTargetsInDirectory(join(root, 'src', 'bin'), (name) => name.endsWith('.rs'));
   const mainBin = existsSync(join(root, 'src', 'main.rs')) ? 1 : 0;
@@ -456,6 +458,83 @@ function expectedCargoSummaryCount(command, cwd) {
   if (selection.examples) count += exampleCount;
   count += selection.example.length;
   return count;
+}
+
+function cargoWorkspaceManifest(root) {
+  let dir = root;
+  for (let i = 0; i < 12; i += 1) {
+    const manifest = join(dir, 'Cargo.toml');
+    try {
+      const text = readFileSync(manifest, 'utf8');
+      if (/^\s*\[workspace\]\s*$/m.test(text)) return { root: dir, text };
+    } catch { /* keep walking */ }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function expandCargoMemberPattern(root, pattern) {
+  const results = new Set();
+  const segments = pattern.split('/').filter(Boolean);
+  const walk = (base, index) => {
+    if (index >= segments.length) {
+      if (existsSync(join(base, 'Cargo.toml'))) results.add(resolve(base));
+      return;
+    }
+    const segment = segments[index];
+    if (!/[?*]/.test(segment)) {
+      const next = join(base, segment);
+      if (existsSync(next)) walk(next, index + 1);
+      return;
+    }
+    let entries;
+    try { entries = readdirSync(base, { withFileTypes: true }); } catch { return; }
+    const source = segment.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    const re = new RegExp(`^${source}$`);
+    for (const entry of entries) {
+      if (entry.isDirectory() && re.test(entry.name)) walk(join(base, entry.name), index + 1);
+    }
+  };
+  walk(root, 0);
+  return [...results];
+}
+
+function cargoWorkspacePackageRoots(root) {
+  const workspace = cargoWorkspaceManifest(root);
+  if (!workspace) return null;
+  const section = workspace.text.match(/\[workspace\]([\s\S]*?)(?:\n\[[^\]]+\]|$)/)?.[1] ?? '';
+  const membersMatch = section.match(/\bmembers\s*=\s*\[([\s\S]*?)\]/);
+  if (!membersMatch) return [];
+  const patterns = [...membersMatch[1].matchAll(/"([^"]+)"|'([^']+)'/g)].map((match) => match[1] ?? match[2]);
+  const roots = new Set();
+  for (const pattern of patterns) {
+    for (const dir of expandCargoMemberPattern(workspace.root, pattern)) roots.add(dir);
+  }
+  if (/^\s*\[package\]/m.test(workspace.text)) roots.add(workspace.root);
+  return [...roots];
+}
+
+function expectedCargoSummaryCount(command, cwd) {
+  const root = cargoTestRoot(command, cwd);
+  if (!root) return 0;
+  const selection = cargoTargetSelection(command);
+  if (!selection) return 0;
+  let packageRoots = [root];
+  if (selection.workspace) {
+    const members = cargoWorkspacePackageRoots(root);
+    if (members && members.length > 0) packageRoots = members;
+  } else {
+    try {
+      const rootManifest = readFileSync(join(root, 'Cargo.toml'), 'utf8');
+      if (!/^\s*\[package\]/m.test(rootManifest)) {
+        const members = cargoWorkspacePackageRoots(root);
+        if (members && members.length > 0) packageRoots = members;
+      }
+    } catch { /* keep root */ }
+  }
+  return packageRoots.reduce((sum, packageRoot) => sum + expectedCargoPackageSummaryCount(packageRoot, selection), 0);
 }
 
 /** Stores a background test command under its task id for a later TaskOutput or output-file read. */

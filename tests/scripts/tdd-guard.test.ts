@@ -551,6 +551,17 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the Go ok summary records green').toBe(true);
   });
 
+  it('preserves Go package targets after value-less build flags', () => {
+    editTest();
+    FAIL_BASH('go test -trimpath ./...', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('go test -trimpath ./...', 'bg-go-trimpath', STRICT);
+    READ_FILE('/tmp/bg-go-trimpath.output', 'ok  \texample.com/a\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'the first package does not record green').toBe(false);
+    READ_FILE('/tmp/bg-go-trimpath.output', 'ok  \texample.com/a\t0.002s\n--- FAIL: TestB (0.00s)\nFAIL\texample.com/b\t0.003s\n', STRICT);
+    expect(preEditSource().denied, 'the remaining package failure records red').toBe(false);
+  });
+
   it('excludes Go option values from expected package targets', () => {
     editTest();
     FAIL_BASH('go test -run TestA ./...', STRICT);
@@ -599,6 +610,27 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the library summary alone does not record green').toBe(false);
     READ_FILE('/tmp/bg-cargo-multi.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
     expect(preEditSource().denied, 'the integration failure still records red').toBe(false);
+  });
+
+  it('counts all workspace members for Cargo background completion', () => {
+    editTest();
+    writeFileSync(join(ws, 'Cargo.toml'), '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n');
+    for (const name of ['a', 'b', 'c']) {
+      mkdirSync(join(ws, 'crates', name, 'src'), { recursive: true });
+      writeFileSync(join(ws, 'crates', name, 'Cargo.toml'), `[package]\nname = "m${name}"\nversion = "0.1.0"\nedition = "2021"\n`);
+      writeFileSync(join(ws, 'crates', name, 'src', 'main.rs'), 'fn main() {}\n');
+    }
+    FAIL_BASH('cargo test --offline --workspace', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('cargo test --offline --workspace', 'bg-cargo-workspace', STRICT);
+    READ_FILE('/tmp/bg-cargo-workspace.output', [
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      '',
+    ].join('\n'), STRICT);
+    expect(preEditSource().denied, 'two workspace members are not all members').toBe(false);
+    READ_FILE('/tmp/bg-cargo-workspace.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
+    expect(preEditSource().denied, 'the final workspace member failure records red').toBe(false);
   });
 
   it('counts only selected Cargo targets with --lib', () => {
