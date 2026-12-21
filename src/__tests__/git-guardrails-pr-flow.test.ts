@@ -182,9 +182,18 @@ describe('git guardrails under the PR flow', () => {
   it('refuses a merge whatever flag stands between pr and merge, and a merge through gh api', () => {
     setBranch(WORKER_BRANCH);
     expect(runGuard('gh pr -R owner/repo merge 5', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('gh pr --repo owner/repo merge 5', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('gh api -X PUT repos/owner/repo/pulls/5/merge', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('gh api graphql -f query=mergePullRequest', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('gh pr view 5', PR_FLOW_WORKER)).toBe(0);
+  });
+
+  // Only the gh pr subcommand decides a merge: a create option value named merge is part of the command, not a subcommand.
+  it('reads the gh pr subcommand and skips option values named merge', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('gh pr create --fill --base merge', PR_FLOW_WORKER)).toBe(0);
+    expect(runGuard('gh pr create --fill --label merge', PR_FLOW_WORKER)).toBe(0);
+    expect(runGuard('gh -R owner/repo pr create --fill --base merge', PR_FLOW_WORKER)).toBe(0);
   });
 
   // Every member of the sets the guard reads is pinned, not only the first: a refactor that drops one makes its test fail.
@@ -254,6 +263,25 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard('git push origin', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('git push --repo origin main', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('git push --repo=origin HEAD', PR_FLOW_WORKER)).toBe(2);
+  });
+
+  // A push exemption sends only the worker branch: --follow-tags, or a configured push.followTags, would publish tags too.
+  it('refuses tag-following pushes and requires --no-follow-tags when push.followTags is configured', () => {
+    setBranch(WORKER_BRANCH);
+    const guard = { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' };
+    expect(runGuard('git push --follow-tags origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git push --follow-tags origin HEAD', guard)).toBe(2);
+    expect(runGuard('git push -u origin HEAD --follow-tags', PR_FLOW_WORKER)).toBe(2);
+    spawnSync('git', ['-C', repo, 'config', 'push.followTags', 'true'], { stdio: 'pipe' });
+    try {
+      expect(runGuard('git push -u origin HEAD', PR_FLOW_WORKER)).toBe(2);
+      expect(runGuard('git push -u origin HEAD', guard)).toBe(2);
+      expect(runGuard('git push --no-follow-tags -u origin HEAD', PR_FLOW_WORKER)).toBe(0);
+      expect(runGuard('git push --no-follow-tags -u origin HEAD', guard)).toBe(0);
+      expect(runGuard('git config push.followTags false && git push -u origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    } finally {
+      spawnSync('git', ['-C', repo, 'config', '--unset', 'push.followTags'], { stdio: 'pipe' });
+    }
   });
 
   it('refuses a push that depends on the directory or the repository environment', () => {

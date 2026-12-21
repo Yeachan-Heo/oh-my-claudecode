@@ -345,4 +345,17 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(r.status, r.stderr).toBe(0);
     expect(starts(f)).toHaveLength(2);
   }, 30000);
+
+  // The supervisor probes as soon as it starts: with readyTimeoutMs equal to one tick, a healthy service is marked ready before the
+  // first tick enforces the timeout, so it stays up instead of being stopped as not ready.
+  it('(14) a healthy service with readyTimeoutMs 1000 is marked ready before the first tick and stays running', async () => {
+    const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 1000 });
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(0);
+    await waitReady(f);
+    await new Promise((done) => setTimeout(done, 1500));
+    expect(processAlive(serverPid(f))).toBe(true);
+    expect(cli(f, 'logs').stdout).not.toContain('not ready at');
+    expect(processAlive(serverPid(f))).toBe(true);
+  }, 30000);
 });

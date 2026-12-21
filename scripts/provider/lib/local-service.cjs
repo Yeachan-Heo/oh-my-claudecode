@@ -397,18 +397,20 @@ function supervise(profile, env) {
   server.on('close', (code, signal) => finish(`server ended (${code ?? signal})`, code ?? signal));
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => control.stopServer(`signal ${signal}`));
 
-  // The health URL is probed every tick, one probe at a time.
+  // The health URL is probed every tick, one probe at a time; each tick runs after its probe answers, so a healthy service with a
+  // readyTimeoutMs of one tick or less is marked ready before the timeout check can stop it. The first probe starts at once.
   let probing = false;
-  timer = setInterval(() => {
-    if (!control.active()) return;
-    control.tick();
+  const poll = () => {
     if (probing || !control.active()) return;
     probing = true;
     probe(service.healthUrl).then((ok) => {
       probing = false;
       control.answered(ok);
+      control.tick();
     });
-  }, TICK_MS);
+  };
+  timer = setInterval(poll, TICK_MS);
+  poll();
 }
 
 // Ends the service: the supervisor first (it stops its server), then whatever of the record is still alive.
