@@ -614,6 +614,29 @@ describe('restore and archive (review fix)', () => {
     expect(readLedger().find((row) => row.action === 'purge')?.sha256)
       .toBe(createHash('sha256').update(skillBody('purge', 'extracted')).digest('hex'));
   });
+
+  it('keeps the archive and stays retryable when recording a purge in the ledger fails', () => {
+    const path = writeUserSkill('purge-failure', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    const original = readFileSync(archive, 'utf8');
+    const { ledgerFile, archiveDir } = skillCuratorPaths();
+    const savedLedger = readFileSync(ledgerFile, 'utf8');
+    rmSync(ledgerFile, { force: true });
+    mkdirSync(ledgerFile);
+    try {
+      expect(() => purgeArchived(archive, path, NOW + 1000)).toThrow();
+      expect(existsSync(archive)).toBe(true);
+      expect(readFileSync(archive, 'utf8')).toBe(original);
+      expect(readdirSync(archiveDir).some((name) => name.includes('.purging-'))).toBe(false);
+    } finally {
+      rmSync(ledgerFile, { recursive: true, force: true });
+      writeFileSync(ledgerFile, savedLedger);
+    }
+
+    purgeArchived(archive, path, NOW + 1000);
+    expect(existsSync(archive)).toBe(false);
+    expect(readLedger().some((row) => row.action === 'purge' && row.archive === archive)).toBe(true);
+  });
 });
 
 describe('run schedule helpers (review fix)', () => {

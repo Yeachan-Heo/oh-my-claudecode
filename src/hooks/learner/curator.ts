@@ -6,7 +6,7 @@
  */
 
 import { appendFileSync, constants as fsConstants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { basename, dirname, join } from 'path';
 
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -351,8 +351,15 @@ export function restoreSkill(archive: string, path: string, now: number): void {
 /** Removes an archived file for good. The only operation that deletes learned skill content. */
 export function purgeArchived(archive: string, path: string, now: number): void {
   const sha256 = sha256Hex(readFileSync(archive));
-  unlinkSync(archive);
-  appendLedger({ action: 'purge', path, archive, sha256, at: now });
+  const staged = `${archive}.purging-${process.pid}-${randomUUID()}`;
+  renameSync(archive, staged);
+  try {
+    appendLedger({ action: 'purge', path, archive, sha256, at: now });
+  } catch (error) {
+    try { renameSync(staged, archive); } catch { /* best-effort rollback */ }
+    throw error;
+  }
+  unlinkSync(staged);
 }
 
 export function setUsageState(path: string, state: SkillUsageRecord['state']): void {
