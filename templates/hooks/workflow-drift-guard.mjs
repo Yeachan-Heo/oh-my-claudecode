@@ -35,6 +35,7 @@ const WORD_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const NAME_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/+:-]*$/;
 const RESERVED_CANDIDATES = new Set(['this', 'that', 'it', 'something', 'yes', 'no', 'not']);
 const BARE_BINARY_REJECTED = new Set(['please', 'pick', 'choose', 'select', 'use', 'can', 'could', 'do', 'does', 'is', 'are', 'should', 'would', 'will', 'which', 'what', 'who', 'where', 'when', 'why', 'how']);
+const DECLARATION_AFTER_AUXILIARY = new Set(['be', 'been', 'have']);
 const ACTION_AUXILIARIES = new Set(['am', 'are', 'be', 'been', 'being', 'can', 'could', 'did', 'do', 'does', 'had', 'has', 'have', 'is', 'may', 'might', 'must', 'shall', 'should', 'was', 'were', 'will', 'would']);
 const LIVENESS_STATUSES = ['ruled out', 'eliminated', 'discarded', 'not viable', 'no longer an option', 'already chosen', 'already selected', 'already resolved'];
 const CARDINALITY_STATUSES = ['ruled out', 'eliminated', 'discarded', 'not viable', 'no longer an option', 'resolved', 'already chosen', 'already selected', 'already resolved'];
@@ -117,10 +118,13 @@ function claimsCompletion(message) {
 // A clause ending in ? (closing brackets, quotes and !? marks may follow) is a
 // question. An English question also opens with an auxiliary, so a claim with a
 // question after it, such as "Done, want me to push?", still counts as a claim.
+// A declaration in the same clause keeps it a claim: "Should be fixed now, can you
+// retry?" and "Have implemented all of it, want me to push?" are claims.
 function isEnglishQuestion(clause) {
   if (!QUESTION_END_RE.test(clause)) return false;
-  const [first = ''] = clause.replace(/^[\s("'“‘\[*_~]+/u, '').split(/[\s?]/u);
-  return ACTION_AUXILIARIES.has(first.toLowerCase());
+  const [first = '', second = ''] = clause.replace(/^[\s("'“‘\[*_~]+/u, '').split(/[\s?]/u);
+  if (!ACTION_AUXILIARIES.has(first.toLowerCase())) return false;
+  return !DECLARATION_AFTER_AUXILIARY.has(second.replace(/[^A-Za-z]/g, '').toLowerCase()) && !ENGLISH_COMPLETION_RE.test(second);
 }
 
 function skippedByEnv() {
