@@ -152,13 +152,17 @@ function parentChanged(path: string): PlannedFileChangedError {
   return new PlannedFileChangedError(`parent directory changed after the patch was planned: ${path}`);
 }
 
-function assertDirectorySnapshotUnchanged(path: string, snapshot: PlannedDirectorySnapshot): void {
+export function assertDirectorySnapshotUnchanged(
+  path: string,
+  snapshot: PlannedDirectorySnapshot,
+  changed: () => Error = () => parentChanged(path),
+): void {
   const stats = lstatOrNull(snapshot.path);
   let realPath: string;
   try {
     realPath = realpathSync(snapshot.path);
   } catch {
-    throw parentChanged(path);
+    throw changed();
   }
   if (
     stats === null ||
@@ -168,7 +172,7 @@ function assertDirectorySnapshotUnchanged(path: string, snapshot: PlannedDirecto
     stats.ino !== snapshot.ino ||
     realPath !== snapshot.realPath
   ) {
-    throw parentChanged(path);
+    throw changed();
   }
 }
 

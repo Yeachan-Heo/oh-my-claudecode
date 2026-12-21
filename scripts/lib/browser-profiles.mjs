@@ -33,7 +33,7 @@ const MAC_CHROME_APPS = [
 // A query key that names a secret: token, key, secret, password, auth, signature, credential, in any casing and with any
 // prefix or suffix (apiKey, api_key, access_token, X-Amz-Signature).
 const SECRET_QUERY = /([?&][^=&#\s]*(?:token|key|secret|pass(?:word)?|auth|sig(?:nature)?|credential)[^=&#\s]*=)[^&#\s]*/gi;
-const USERINFO = /\/\/([^/@\s]+)@/g;
+const USERINFO = /(\/\/)([^/?#\s]*@)/g;
 
 const USER_CONFIG = 'claude-omc/config.jsonc';
 
@@ -242,7 +242,7 @@ export function resolveExecutable({ env = process.env, platform = process.platfo
 
 /** Mask secrets in a URL or message before it reaches output: query values of token-like keys, and userinfo. */
 export function redactUrl(text) {
-  return String(text).replace(SECRET_QUERY, '$1***').replace(USERINFO, '//***@');
+  return String(text).replace(SECRET_QUERY, '$1***').replace(USERINFO, '$1***@');
 }
 
 /**

@@ -277,6 +277,41 @@ export function integrationUpstream(
   return { remote: remoteName, trackingRef, refspec: `+${sourceRef}:${trackingRef}` };
 }
 
+/** Resolve a remote-tracking ref back to its configured remote fetch refspec, including custom destinations. */
+export function resolveRemoteRefMapping(repo: string, ref: string): { remote: string; refspec: string } | null {
+  const symbolic = runGit(repo, ['rev-parse', '--symbolic-full-name', ref]);
+  const target = symbolic.stdout.trim();
+  if (symbolic.status !== 0 || target === '' || target.startsWith('refs/heads/')) return null;
+  const remotes = runGit(repo, ['remote']);
+  if (remotes.status !== 0) return null;
+  for (const remote of remotes.stdout.split('\n').map((name) => name.trim()).filter(Boolean).sort()) {
+    const fetch = runGit(repo, ['config', '--get-all', `remote.${remote}.fetch`]);
+    if (fetch.status !== 0) continue;
+    for (const line of fetch.stdout.split('\n')) {
+      const spec = line.trim();
+      if (spec === '' || spec.startsWith('^')) continue;
+      const body = spec.startsWith('+') ? spec.slice(1) : spec;
+      const colon = body.indexOf(':');
+      if (colon <= 0) continue;
+      const source = matchFetchSource(body.slice(0, colon), body.slice(colon + 1), target);
+      if (source !== null) return { remote, refspec: `+${source}:${target}` };
+    }
+  }
+  return null;
+}
+
+function matchFetchSource(from: string, to: string, target: string): string | null {
+  const star = to.indexOf('*');
+  if (star < 0) return to === target ? from : null;
+  const prefix = to.slice(0, star);
+  const suffix = to.slice(star + 1);
+  if (!target.startsWith(prefix) || !target.endsWith(suffix) || target.length < prefix.length + suffix.length) return null;
+  const fromStar = from.indexOf('*');
+  if (fromStar < 0) return null;
+  const middle = target.slice(prefix.length, target.length - suffix.length);
+  return `${from.slice(0, fromStar)}${middle}${from.slice(fromStar + 1)}`;
+}
+
 /** Resolve the upstream ref Git uses for this branch, including custom fetch-destination refspecs. */
 function resolveUpstreamTrackingRef(
   repo: string,

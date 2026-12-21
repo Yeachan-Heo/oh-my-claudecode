@@ -11,6 +11,7 @@ import { atomicReplaceUserFileSync, type UserFileSnapshot } from '../lib/atomic-
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { decodeTextFile, dominantNewline, encodeTextFile } from './encoding/detect.js';
 import { resolvePatchTarget } from './patch/paths.js';
+import { assertDirectorySnapshotUnchanged, snapshotParentDirectory } from './patch/project-files.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
 const TEXT_READ_MAX_LINES = 2000;
@@ -90,6 +91,7 @@ export const textEditTool = {
     try {
       // The same boundary as apply_patch: inside the project root, not inside .git, links resolved.
       const real = resolvePatchTarget(path, true).path;
+      const parent = snapshotParentDirectory(real);
       const info = statSync(real);
       if (!info.isFile()) return fail(`not a regular file: ${path}`);
       if (info.size > TEXT_FILE_MAX_BYTES) return fail(`file is larger than 16 MiB; text_edit edits at most 16 MiB: ${path}`);
@@ -130,7 +132,11 @@ export const textEditTool = {
         : file.text.slice(0, firstAt) + newText + file.text.slice(firstAt + oldText.length);
       // Refuses a new_string the encoding cannot hold before anything is written.
       const out = encodeTextFile(file, updated);
-      const { fallback } = atomicReplaceUserFileSync(real, out, snapshot);
+      const parentChanged = () => new Error(`parent directory changed after text_edit read the file: ${path}`);
+      assertDirectorySnapshotUnchanged(real, parent, parentChanged);
+      const { fallback } = atomicReplaceUserFileSync(real, out, snapshot, {
+        beforeTargetRecheck: () => assertDirectorySnapshotUnchanged(real, parent, parentChanged),
+      });
       const replaced = replace_all ? count : 1;
       const note = fallback ? ' The rename was refused, so the file was written in place.' : '';
       return {

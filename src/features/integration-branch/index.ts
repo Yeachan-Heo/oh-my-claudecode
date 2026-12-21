@@ -32,6 +32,7 @@ import {
   isSymbolicRef,
   planPathFor,
   readPlan,
+  resolveRemoteRefMapping,
   resolvedState,
   writePlan,
 } from './plan.js';
@@ -92,11 +93,6 @@ export interface StatusOptions {
  * is fetched.
  */
 function configuredRefspecs(repo: string, plan: IntegrationPlan): Map<string, string[]> {
-  const knownRemotes = git(repo, ['remote'])
-    .split('\n')
-    .map((name) => name.trim())
-    .filter((name) => name !== '')
-    .sort((a, b) => b.length - a.length);
   const refspecsByRemote = new Map<string, string[]>();
   const addRefspec = (remote: string, refspec: string): void => {
     const refspecs = refspecsByRemote.get(remote) ?? [];
@@ -107,18 +103,8 @@ function configuredRefspecs(repo: string, plan: IntegrationPlan): Map<string, st
   };
 
   for (const ref of [plan.base_ref, ...plan.source_refs]) {
-    const symbolic = git(repo, ['rev-parse', '--symbolic-full-name', ref]);
-    if (!symbolic.startsWith('refs/remotes/')) {
-      continue;
-    }
-    const link = runGit(repo, ['symbolic-ref', '--quiet', symbolic]);
-    const target = link.status === 0 && link.stdout.trim() !== '' ? link.stdout.trim() : symbolic;
-    const remote = knownRemotes.find((name) => target.startsWith(`refs/remotes/${name}/`));
-    if (remote === undefined) {
-      continue;
-    }
-    const branch = target.slice(`refs/remotes/${remote}/`.length);
-    addRefspec(remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`);
+    const mapping = resolveRemoteRefMapping(repo, ref);
+    if (mapping !== null) addRefspec(mapping.remote, mapping.refspec);
   }
 
   const upstream = integrationUpstream(repo, plan.integration_branch);

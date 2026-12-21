@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import chardet from 'chardet';
 import iconv from 'iconv-lite';
-import { mkdtempSync, mkdirSync, linkSync, readFileSync, realpathSync, rmSync, statSync, chmodSync, utimesSync, writeFileSync } from 'fs';
+import { mkdtempSync, mkdirSync, linkSync, readFileSync, realpathSync, renameSync, rmSync, statSync, chmodSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { encodingTools, textEditTool, textReadTool } from '../encoding-tools.js';
@@ -237,6 +237,31 @@ describe('text_edit', () => {
     const result = await edit({ path, old_string: 'abc', new_string: 'xyz', encoding: 'utf-8' });
     expect(result.isError).toBeFalsy();
     expect(statSync(path).mode & 0o777).toBe(0o640);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses an ancestor moved outside and symlinked back after reading', async () => {
+    const dir = join(sandbox.root, 'ancestor-swap');
+    mkdirSync(dir);
+    const target = join(dir, 'note.txt');
+    writeFileSync(target, 'abc\n');
+    const outside = join(base, 'outside-ancestor');
+    hooks.beforeEncode = () => {
+      renameSync(dir, outside);
+      symlinkSync(outside, dir);
+    };
+    try {
+      const result = await edit({ path: 'ancestor-swap/note.txt', old_string: 'abc', new_string: 'xyz', encoding: 'utf8' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('parent directory changed');
+      expect(readFileSync(join(outside, 'note.txt'), 'utf8')).toBe('abc\n');
+    } finally {
+      hooks.beforeEncode = null;
+      try {
+        unlinkSync(dir);
+      } catch {
+        // The symlink may not have been created if the edit failed earlier.
+      }
+    }
   });
 
   it('refuses a path outside the project and leaves that file unchanged', async () => {

@@ -401,6 +401,13 @@ describe('endpoint shapes and redaction', () => {
     expect(redactUrl('http://h:9222/json?token=SECRET&x=1')).toBe('http://h:9222/json?token=***&x=1');
   });
 
+  it('masks userinfo whose username contains an @ sign', () => {
+    const raw = 'http://alice@example.com:secret@127.0.0.1:9222';
+    expect(redactUrl(raw)).toBe('http://***@127.0.0.1:9222');
+    expect(redactUrl(`cannot connect to ${raw}/json?token=abc`)).not.toContain('secret');
+    expect(redactUrl(`cannot connect to ${raw}/json?token=abc`)).not.toContain('abc');
+  });
+
   it('masks apiKey, access_token and signature values, and every userinfo in one message', () => {
     expect(redactUrl('wss://connect.example.com/?apiKey=abc123')).not.toContain('abc123');
     expect(redactUrl('wss://connect.example.com/?access_token=abc123&x=1')).not.toContain('abc123');

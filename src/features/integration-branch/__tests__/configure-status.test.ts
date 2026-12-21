@@ -165,6 +165,37 @@ describe('status', () => {
     expect(git(bare, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(bareBefore);
   });
 
+  it('refresh-remotes resolves base and source refs through custom fetch destinations', () => {
+    const repo = scenarioRepo();
+    const bare = join(root, 'custom-inputs.git');
+    git(root, 'init', '-q', '--bare', '-b', 'main', bare);
+    git(repo, 'remote', 'add', 'origin', bare);
+    git(repo, 'config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/custom/*');
+    git(repo, 'push', '-q', 'origin', 'main', 'a', 'b');
+    git(repo, 'fetch', '-q', 'origin');
+    configureIntegrationBranch({
+      repoPath: repo,
+      baseRef: 'custom/main',
+      integrationBranch: 'integration',
+      sourceRefs: ['custom/a', 'custom/b'],
+    });
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    const other = join(root, 'other-custom-inputs');
+    git(root, 'clone', '-q', bare, other);
+    git(other, 'checkout', '-q', '-b', 'a', 'origin/a');
+    commitFile(other, 'a2.txt', 'a2\n', 'a2');
+    git(other, 'push', '-q', 'origin', 'a');
+
+    expect(integrationBranchStatus({ repoPath: repo }).status).toBe('in_sync');
+    const status = integrationBranchStatus({ repoPath: repo, refreshRemotes: true });
+    expect(status.remote_refresh.remotes).toEqual(['origin']);
+    expect(status.drift_reasons.map((reason) => reason.kind)).toEqual(['source_ref_moved']);
+    expect(status.resolved.sources[0].sha).toBe(git(other, 'rev-parse', 'HEAD'));
+    const synced = syncIntegrationBranch({ repoPath: repo, execute: true });
+    expect(synced.candidate_source).toBe('incremental');
+  });
+
   it('resolves and refreshes an upstream stored under a custom fetch destination', () => {
     const repo = scenarioRepo();
     const bare = join(root, 'custom-origin.git');
