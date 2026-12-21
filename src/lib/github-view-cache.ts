@@ -135,6 +135,11 @@ interface StoredOrder {
   order?: string;
 }
 
+type StoredOrderRead =
+  | { status: 'ok'; order: StoredOrder }
+  | { status: 'absent' }
+  | { status: 'unreadable' };
+
 function storedOrderPath(dir: string, file: string): string {
   return join(`${dir}-orders`, file);
 }
@@ -149,12 +154,14 @@ function isStoredOrder(value: unknown): value is StoredOrder {
   );
 }
 
-function readStoredOrder(dir: string, file: string): StoredOrder | undefined {
+function readStoredOrder(dir: string, file: string): StoredOrderRead {
   try {
     const value: unknown = JSON.parse(readFileSync(storedOrderPath(dir, file), 'utf8'));
-    return isStoredOrder(value) ? value : undefined;
-  } catch {
-    return undefined;
+    return isStoredOrder(value) ? { status: 'ok', order: value } : { status: 'unreadable' };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { status: 'absent' }
+      : { status: 'unreadable' };
   }
 }
 
@@ -196,6 +203,7 @@ async function sweepIfDue(dir: string, hardMs: number, now: number): Promise<voi
   }
   const sweepDeadline = performance.now() + LOCK_TIMEOUT_MS;
   for (const file of files) {
+    if (performance.now() > sweepDeadline) break;
     if (!VIEW_FILE.test(file)) continue;
     const stored = readStoredView(dir, file);
     if (stored !== undefined && now - stored.fetchedAt <= hardMs) continue;
@@ -382,19 +390,27 @@ async function withFileLock<T>(
   for (;;) {
     const token = newLockToken();
     if (createOwnedLock(lock, token)) {
-      const fence: LockFence = {
-        owned: () => {
-          try {
-            return readFileSync(lock, 'utf8') === token;
-          } catch {
-            return false;
-          }
-        },
-      };
+      let ownsPath = false;
       try {
-        return fn(fence);
-      } finally {
-        await releaseOwnedLock(lock, token, deadline);
+        ownsPath = readFileSync(lock, 'utf8') === token;
+      } catch {
+        // A reclaimer may have removed the lock between close and verification; retry instead of entering fn.
+      }
+      if (ownsPath) {
+        const fence: LockFence = {
+          owned: () => {
+            try {
+              return readFileSync(lock, 'utf8') === token;
+            } catch {
+              return false;
+            }
+          },
+        };
+        try {
+          return fn(fence);
+        } finally {
+          await releaseOwnedLock(lock, token, deadline);
+        }
       }
     }
     try {
@@ -417,12 +433,16 @@ async function publishIfLatest(dir: string, file: string, claim: FetchClaim, tex
       if (Date.now() - claim.startedAt > hardTtlMs()) return false;
       // Another process may have published a later-started fetch while this one was running; never roll it back.
       const existing = readStoredView(dir, file);
-      const storedOrder = readStoredOrder(dir, file);
+      const orderRead = readStoredOrder(dir, file);
+      if (orderRead.status === 'unreadable') {
+        console.error('github_view: the view ordering could not be read; the view was not stored');
+        return false;
+      }
       const fences: StoredOrder[] = [];
       if (existing !== undefined) {
         fences.push({ startedAt: existing.fetchStartedAt ?? existing.fetchedAt, order: existing.fetchOrder });
       }
-      if (storedOrder !== undefined) fences.push(storedOrder);
+      if (orderRead.status === 'ok') fences.push(orderRead.order);
       for (const known of fences) {
         if (known.startedAt > claim.startedAt) return false;
         if (known.startedAt === claim.startedAt && known.order !== undefined && BigInt(known.order) > BigInt(claim.order)) {

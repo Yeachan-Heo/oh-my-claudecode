@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AtomicWriteHooks, AtomicWriteOperations } from '../../lib/atomic-write.js';
 import {
   FAKE_GH,
   IS_WINDOWS,
@@ -247,6 +248,34 @@ describe.skipIf(IS_WINDOWS)('github_view cache lock, ordering and output handlin
     );
   });
 
+  it('stops sweeping remaining entries once the shared sweep deadline is exhausted', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const expiredNames: string[] = [];
+    for (let index = 1; index <= 3; index += 1) {
+      const name = `${String(index + 4).repeat(64)}.json`;
+      expiredNames.push(name);
+      writeFileSync(join(cacheDir, name), JSON.stringify({ fetchedAt: T0 - 5_000, text: `expired ${index}` }));
+    }
+    process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = '1';
+    vi.resetModules();
+    const { buildOptInTools } = await import('../opt-in-tools.js');
+    const sweepTool = buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view') as unknown as GithubTool;
+    vi.setSystemTime(T0 + 100);
+    const realNow = performance.now.bind(performance);
+    let calls = 0;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => {
+      calls += 1;
+      return calls <= 2 ? realNow() : realNow() + 10_000;
+    });
+    try {
+      const result = await sweepTool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+      expect(firstLine(result)).toBe('Cached: 0s ago');
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(expiredNames.some((name) => existsSync(join(cacheDir, name)))).toBe(true);
+  });
+
   it.each([
     ['main lock', 'zero'],
     ['main lock', 'throw'],
@@ -321,22 +350,98 @@ describe.skipIf(IS_WINDOWS)('github_view cache lock, ordering and output handlin
     expect(existsSync(reap)).toBe(false);
   });
 
+  it('does not publish when the retained ordering fence is unreadable', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const ordersFile = join(`${cacheDir}-orders`, file);
+    const before = readFileSync(path, 'utf8');
+    writeFileSync(ordersFile, '{broken');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    process.env.FAKE_GH_ISSUE_BODY = 'blocked by unreadable fence';
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(readFileSync(path, 'utf8')).toBe(before);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('the view ordering could not be read'));
+  });
+
   it('does not publish a newer payload when the ordering fence cannot be stored', async () => {
     await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
     const [file] = cachedFiles();
     expect(file).toBeDefined();
     const path = join(cacheDir, file);
     const before = readFileSync(path, 'utf8');
-    const ordersDir = `${cacheDir}-orders`;
-    rmSync(ordersDir, { recursive: true, force: true });
-    writeFileSync(ordersDir, 'not a directory');
+    rmSync(join(`${cacheDir}-orders`, file), { force: true });
+    const actualAtomic = await vi.importActual<typeof import('../../lib/atomic-write.js')>('../../lib/atomic-write.js');
+    vi.resetModules();
+    vi.doMock('../../lib/atomic-write.js', () => ({
+      ...actualAtomic,
+      atomicWriteJsonSync: (
+        filePath: string,
+        data: unknown,
+        hooks?: AtomicWriteHooks,
+        operations?: AtomicWriteOperations,
+      ): void => {
+        if (filePath.includes('-orders')) throw new Error('simulated orders write failure');
+        actualAtomic.atomicWriteJsonSync(filePath, data, hooks, operations);
+      },
+    }));
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    process.env.FAKE_GH_ISSUE_BODY = 'unfenced live update';
-    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
-    expect(firstLine(result)).toBe('Fetched live');
-    expect(textOf(result)).toContain('unfenced live update');
-    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('the view ordering was not stored'));
-    expect(readFileSync(path, 'utf8')).toBe(before);
+    try {
+      process.env.FAKE_GH_ISSUE_BODY = 'unfenced live update';
+      const { buildOptInTools } = await import('../opt-in-tools.js');
+      const loaded = buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view') as unknown as GithubTool;
+      const result = await loaded.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+      expect(firstLine(result)).toBe('Fetched live');
+      expect(textOf(result)).toContain('unfenced live update');
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('the view ordering was not stored'));
+      expect(readFileSync(path, 'utf8')).toBe(before);
+    } finally {
+      vi.doUnmock('../../lib/atomic-write.js');
+      vi.resetModules();
+    }
+  });
+
+  it('retries when the newly created lock pathname disappears before entering the critical section', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    vi.resetModules();
+    const actualFs = await vi.importActual<typeof import('fs')>('fs');
+    const fdPaths = new Map<number, string>();
+    let sabotaged = false;
+    vi.doMock('fs', () => ({
+      ...actualFs,
+      openSync: (target: Parameters<typeof actualFs.openSync>[0], ...rest: unknown[]) => {
+        const fd = (actualFs.openSync as (...args: unknown[]) => number)(target, ...rest);
+        fdPaths.set(fd, String(target));
+        return fd;
+      },
+      closeSync: (fd: number) => {
+        const target = fdPaths.get(fd);
+        actualFs.closeSync(fd);
+        if (!sabotaged && target === lock) {
+          sabotaged = true;
+          rmSync(lock, { force: true });
+        }
+      },
+    }));
+    try {
+      process.env.FAKE_GH_ISSUE_BODY = 'stored after retry';
+      const { buildOptInTools } = await import('../opt-in-tools.js');
+      const loaded = buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view') as unknown as GithubTool;
+      const result = await loaded.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+      expect(firstLine(result)).toBe('Fetched live');
+      expect(sabotaged).toBe(true);
+      expect(JSON.parse(readFileSync(path, 'utf8')).text).toContain('stored after retry');
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
   });
 
   it('retains publication ordering after a newer view is removed by an independent TTL sweep', async () => {
