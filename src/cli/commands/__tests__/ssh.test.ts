@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
@@ -709,6 +709,46 @@ describe('omc ssh scope and key options', () => {
     await run(['list', '--scope', 'project']);
     expect(logs.join('\n')).toContain('staging');
     expect(logs.join('\n')).not.toContain('home.example.com');
+  });
+
+  it('uses a marked non-git workspace for project scope without touching the user registry', async () => {
+    const workspace = join(root, 'workspace');
+    const child = join(workspace, 'child');
+    mkdirSync(child, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    const savedTmp = process.env.TMPDIR;
+    delete process.env.OMC_STATE_DIR;
+    process.env.TMPDIR = join(root, 'os-tmp');
+    process.chdir(child);
+    try {
+      await run(['add', 'home', 'home.example.com']);
+      await run(['add', 'staging', 'staging.example.com', '--scope', 'project']);
+      expect(process.exitCode).toBeUndefined();
+      expect(readRegistry(userRegistryPath())).toEqual([{ name: 'home', host: 'home.example.com' }]);
+      expect(readRegistry(join(workspace, '.omc', 'ssh-hosts.json'))).toEqual([
+        { name: 'staging', host: 'staging.example.com' },
+      ]);
+      await run(['remove', 'home', '--scope', 'project']);
+      expect(process.exitCode).toBe(1);
+      expect(readRegistry(userRegistryPath())).toEqual([{ name: 'home', host: 'home.example.com' }]);
+    } finally {
+      process.chdir(repo);
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      if (savedTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmp;
+    }
+  });
+
+  it('refuses project scope when .omc points at the user registry directory', async () => {
+    mkdirSync(join(root, 'omc-home'), { recursive: true });
+    symlinkSync(join(root, 'omc-home'), join(repo, '.omc'), process.platform === 'win32' ? 'junction' : 'dir');
+    await run(['add', 'prod', 'example.com']);
+    expect(process.exitCode).toBeUndefined();
+    await run(['remove', 'prod', '--scope', 'project']);
+    expect(process.exitCode).toBe(1);
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com' }]);
   });
 
   it('refuses project scope outside a git repository or workspace without touching the user registry', async () => {

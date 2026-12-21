@@ -7,9 +7,9 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readFileSync, statSync } from 'fs';
+import { closeSync, fstatSync, readFileSync, realpathSync, statSync } from 'fs';
 import { isIPv6 } from 'net';
-import { isAbsolute, join, resolve } from 'path';
+import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
@@ -117,6 +117,33 @@ export function userSshHostsPath(): string {
   return join(getGlobalOmcConfigRoot(), 'ssh-hosts.json');
 }
 
+/** Resolves symlinks in the existing prefix of a path without requiring the leaf to exist. */
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  let current = absolute;
+  const suffix: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return suffix.length === 0 ? real : join(real, ...suffix.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      suffix.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function sameCanonicalPath(left: string, right: string): boolean {
+  const leftCanonical = canonicalPath(left);
+  const rightCanonical = canonicalPath(right);
+  if (process.platform === 'win32') {
+    return leftCanonical.toLowerCase() === rightCanonical.toLowerCase();
+  }
+  return leftCanonical === rightCanonical;
+}
+
 /**
  * The project registry file, in the state root of the trusted project (the same gate as the other OMC state files).
  * Throws when there is no trusted project root.
@@ -129,7 +156,7 @@ export function projectSshHostsPath(): string {
     throw new Error('no project root: not in a git repository or workspace');
   }
   const path = resolveOmcPath('ssh-hosts.json', root);
-  if (resolve(path) === resolve(userSshHostsPath())) {
+  if (sameCanonicalPath(path, userSshHostsPath())) {
     throw new Error('the project ssh host registry resolves to the user registry');
   }
   return path;

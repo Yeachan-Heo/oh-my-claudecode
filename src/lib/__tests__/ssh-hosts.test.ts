@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { loadSshHosts, projectSshHostsPath, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
@@ -239,6 +239,51 @@ describe('projectSshHostsPath', () => {
       if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedStateDir;
     }
+  });
+
+  it('resolves a marked non-git workspace as the project anchor', () => {
+    const workspace = join(root, 'workspace');
+    const child = join(workspace, 'child');
+    mkdirSync(child, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    const savedTmp = process.env.TMPDIR;
+    delete process.env.OMC_STATE_DIR;
+    process.env.TMPDIR = join(root, 'os-tmp');
+    process.chdir(child);
+    try {
+      expect(projectSshHostsPath()).toBe(join(workspace, '.omc', 'ssh-hosts.json'));
+    } finally {
+      process.chdir(repo);
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      if (savedTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmp;
+    }
+  });
+
+  it('refuses a workspace marker in a sensitive location', () => {
+    const workspace = join(root, 'sensitive-workspace');
+    const child = join(workspace, 'child');
+    mkdirSync(child, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    process.chdir(child);
+    try {
+      expect(() => projectSshHostsPath()).toThrow('no project root');
+    } finally {
+      process.chdir(repo);
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+
+  it('rejects project scope when .omc is a symlink to the user registry directory', () => {
+    const home = process.env.OMC_HOME as string;
+    mkdirSync(home, { recursive: true });
+    symlinkSync(home, join(repo, '.omc'), process.platform === 'win32' ? 'junction' : 'dir');
+    expect(() => projectSshHostsPath()).toThrow('resolves to the user registry');
   });
 });
 
