@@ -1,5 +1,7 @@
 # Phase 4: rescore and accept
 
+`OMC_REFINE=1` registers `omc refine`; without it the command is unknown and the controller is not available (run steps 0-4 of the skill instead).
+
 Read this phase after phase 3 has written a copy under `round-N/`. The controller decides whether the copy is kept.
 You only supply the judges' assessments and the guards result.
 

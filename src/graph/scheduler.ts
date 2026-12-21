@@ -1246,6 +1246,12 @@ export function applyGateResult(
   input: ApplyGateResultInput,
 ): SchedulerApplyResult {
   fenceDescriptor(descriptor, projection);
+  if (
+    input.outcome !== "satisfied" &&
+    input.outcome !== "failed" &&
+    input.outcome !== "expired"
+  )
+    fail("invalid_input", "gate outcome must be satisfied, failed or expired");
   requireStableId(input.activation_id, "activation id");
   const activation = requireActivation(projection, input.activation_id);
   const node = requireNode(descriptor, activation.node_id);
@@ -1462,6 +1468,7 @@ export function listReadyGateActivations(
   descriptor: SealedGraphDescriptor,
   projection: GraphSchedulerProjection,
 ): readonly GraphActivation[] {
+  fenceDescriptor(descriptor, projection);
   return readyActivations(
     descriptor,
     projection,

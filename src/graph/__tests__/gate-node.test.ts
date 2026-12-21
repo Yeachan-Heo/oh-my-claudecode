@@ -205,7 +205,7 @@ describe("applyGateResult", () => {
     expect(replayed.transition).toEqual(first.transition);
   });
 
-  it("refuses an outcome for a node that is not a gate", () => {
+  it("refuses an outcome for an activation that does not exist", () => {
     const { sealed, projection } = setup();
     const code = schedulerCode(() =>
       applyGateResult(sealed, projection, {
@@ -216,6 +216,51 @@ describe("applyGateResult", () => {
     );
     expect(code).toBe("activation_not_found");
   });
+
+  it("refuses an outcome that is neither satisfied, failed nor expired", () => {
+    const { sealed, projection } = setup();
+    for (const outcome of ["open", undefined]) {
+      const code = schedulerCode(() =>
+        applyGateResult(sealed, projection, {
+          activation_id: "wait-act0",
+          transition_id: "t-gate-1",
+          outcome: outcome as never,
+          identities: { next_activation_ids: { "e-wait-next": "next-act0" } },
+        }),
+      );
+      expect(code).toBe("invalid_input");
+    }
+  });
+
+  it("refuses an outcome that is not satisfied, failed nor expired even without a gate_failed edge", () => {
+    const { sealed, projection } = setup({ withRecover: false });
+    const code = schedulerCode(() =>
+      applyGateResult(sealed, projection, {
+        activation_id: "wait-act0",
+        transition_id: "t-gate-1",
+        outcome: "open" as never,
+      }),
+    );
+    expect(code).toBe("invalid_input");
+  });
+
+  it("refuses an outcome for a ready activation of a node that is not a gate", () => {
+    const { sealed, projection } = setup();
+    const afterSatisfied = applyGateResult(sealed, projection, {
+      activation_id: "wait-act0",
+      transition_id: "t-gate-1",
+      outcome: "satisfied",
+      identities: { next_activation_ids: { "e-wait-next": "next-act0" } },
+    });
+    const code = schedulerCode(() =>
+      applyGateResult(sealed, afterSatisfied.projection, {
+        activation_id: "next-act0",
+        transition_id: "t-gate-2",
+        outcome: "satisfied",
+      }),
+    );
+    expect(code).toBe("unsupported_node_kind");
+  });
 });
 
 describe("listReadyGateActivations", () => {
@@ -224,5 +269,18 @@ describe("listReadyGateActivations", () => {
     expect(listReadyGateActivations(sealed, projection).map((activation) => activation.activation_id)).toEqual([
       "wait-act0",
     ]);
+  });
+
+  it("throws descriptor_mismatch when the projection belongs to another descriptor", () => {
+    const { projection } = setup();
+    const other = sealGraphDescriptor({ ...gateDescriptor(), goal: "Another goal" });
+    expect(schedulerCode(() => listReadyGateActivations(other, projection))).toBe("descriptor_mismatch");
+  });
+
+  it("throws invalid_input when the projection descriptor hash is malformed", () => {
+    const { sealed, projection } = setup();
+    expect(
+      schedulerCode(() => listReadyGateActivations(sealed, { ...projection, descriptor_hash: "not-a-hash" })),
+    ).toBe("invalid_input");
   });
 });

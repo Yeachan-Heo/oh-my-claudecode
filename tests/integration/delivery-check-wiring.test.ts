@@ -1,12 +1,12 @@
 // The wiring of the delivery check: the hooks.json entries reach the hook for the spellings of git and gh that the guard reads, the check runs in the
 // directory the push or merge targets, and the hook has no onFailure of its own (with the switch off a failing hook must not block).
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { commandLabels, deliveryTargets, MERGE_LABEL } from '../../scripts/git-guardrails.mjs';
-import { checkTimeoutMs, GIT_TIMEOUT_MS, MAX_TIMEOUT_S } from '../../scripts/lib/delivery-check.mjs';
+import { checkTimeoutMs, deliveryCheckTimeoutMs, GIT_TIMEOUT_MS, MAX_TIMEOUT_S, runDeliveryCheck } from '../../scripts/lib/delivery-check.mjs';
 
 const root = process.cwd();
 const hookScript = join(root, 'scripts', 'delivery-check-hook.mjs');
@@ -76,7 +76,8 @@ function runHook(command: string, cwd: string, env: Record<string, string>): num
   return result.status;
 }
 
-// The `if` rule of a Bash hook entry: `Bash(<pattern>)`, where each `*` matches any text and the rest is literal.
+// The `if` rule of a Bash hook entry: `Bash(<pattern>)`, where each `*` matches any text and the rest is literal. This is how this file
+// reads the rule, not Claude Code's own matcher, which is not in this repository; the rule strings themselves are pinned below.
 function matchesIf(rule: string, command: string): boolean {
   const match = /^Bash\((.*)\)$/.exec(rule);
   if (!match) return false;
@@ -106,8 +107,17 @@ describe('hooks.json delivery entries', () => {
     'command git push origin main',
     '/usr/bin/git push origin main',
     'echo ok && xargs git push',
+    'cd ../other && git push origin main',
+    'npm test && git push origin main',
+    'sudo git push origin main',
+    'GH_TOKEN=x gh pr merge 7 --squash',
+    'cd ../other && gh pr merge 7 --squash',
   ])('start the hook for %s', (command) => {
     expect(DELIVERY_ENTRIES.some((hook) => hook.if !== undefined && matchesIf(hook.if, command))).toBe(true);
+  });
+
+  it('pins the two `if` rules of the delivery entries as hooks.json writes them', () => {
+    expect(DELIVERY_ENTRIES.map((hook) => hook.if).sort()).toEqual(['Bash(*gh *)', 'Bash(*git *)']);
   });
 
   it('gives each entry a timeout that covers the whole check budget of one hook call', () => {
@@ -128,12 +138,48 @@ describe('the push and merge labels of the guard', () => {
     'gh --repo=owner/repo pr merge 7',
     'env GH_TOKEN=x gh pr merge 7',
     'sudo gh pr merge 7',
+    'gh pr -R owner/repo merge 7',
+    'gh pr --repo owner/repo merge 7',
+    'gh pr --repo=owner/repo merge 7 --squash',
+    'gh -R owner/repo pr -R owner/repo merge 7',
   ])('labels %s as a merge', (command) => {
     expect(commandLabels(command)).toContain(MERGE_LABEL);
   });
 });
 
 describe('deliveryTargets', () => {
+  it.each(['gh pr -R owner/repo merge 7', 'gh pr --repo owner/repo merge 7', 'gh pr --repo=owner/repo merge 7 --squash'])(
+    'finds the merge of %s, with gh options between pr and merge',
+    (command) => {
+      expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'merge', dir: '/here', targetUncertain: false }]);
+    },
+  );
+
+  it.each(['gh pr -R owner/repo view 7', 'gh pr --repo=owner/repo checkout 7', 'gh pr list --search merge'])(
+    'finds no merge in %s',
+    (command) => {
+      expect(deliveryTargets(command, '/here')).toEqual([]);
+      expect(commandLabels(command)).not.toContain(MERGE_LABEL);
+    },
+  );
+
+  it.each([
+    'git --work-tree=/other/repo push origin main',
+    'git --work-tree /other/repo push origin main',
+    'git -c core.worktree=/other/repo push origin main',
+  ])(
+    'keeps the directory of the shell for %s: --work-tree or core.worktree does not change the repository that is pushed',
+    (command) => {
+      expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: false }]);
+    },
+  );
+
+  it('reads -C and ignores --work-tree when both are given', () => {
+    expect(deliveryTargets('git -C /a --work-tree=/b push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/a', targetUncertain: false },
+    ]);
+  });
+
   it('reads the directory of git -C', () => {
     expect(deliveryTargets('git -C /other/repo push origin main', '/here')).toEqual([
       { stage: 'push', dir: '/other/repo', targetUncertain: false },
@@ -144,6 +190,14 @@ describe('deliveryTargets', () => {
     expect(deliveryTargets('cd /other/repo && git push origin main', '/here')).toEqual([
       { stage: 'push', dir: '/other/repo', targetUncertain: false },
     ]);
+  });
+
+  it.each([
+    'GIT_DIR=../B/.git gh pr merge 7 --squash',
+    'env GIT_WORK_TREE=../B gh pr merge 7',
+    'env GIT_DIR=../B/.git gh -R owner/repo pr merge 7',
+  ])('marks the merge of %s as uncertain: gh reads the repository the variable names', (command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'merge', dir: '/here', targetUncertain: true }]);
   });
 
   it('marks a push nested in a shell text as uncertain', () => {
@@ -176,6 +230,29 @@ describe('delivery check hook targets', () => {
     expect(request.head_revision).not.toBe(headOf(here));
   });
 
+  it.each(['git --work-tree=%OTHER% push origin main', 'git --work-tree %OTHER% push origin main'])(
+    'checks the repository of the working directory for %s, not the work tree it names',
+    (template) => {
+      const here = makeRepo('here');
+      const other = makeRepo('other');
+      const { script, record } = recordingCheck('accepted');
+      const status = runHook(template.replace('%OTHER%', other), here, { OMC_DELIVERY_CHECK_COMMAND: script });
+      expect(status).toBe(0);
+      const request = JSON.parse(readFileSync(record, 'utf8'));
+      expect(request.cwd).toBe(here);
+      expect(request.head_revision).toBe(headOf(here));
+    },
+  );
+
+  it.each(['gh pr -R owner/repo merge 7 --squash', 'gh pr --repo owner/repo merge 7', 'gh pr --repo=owner/repo merge 7'])(
+    'runs the merge check for %s and blocks a repair verdict',
+    (command) => {
+      const repo = makeRepo();
+      const { script } = recordingCheck('repair');
+      expect(runHook(command, repo, { OMC_DELIVERY_CHECK_COMMAND: script })).toBe(2);
+    },
+  );
+
   it('runs the merge check for gh -R owner/repo pr merge and blocks a repair verdict', () => {
     const repo = makeRepo();
     const { script } = recordingCheck('repair');
@@ -197,6 +274,75 @@ describe('delivery check budget', () => {
 
   it('refuses to start a check when less than the minimum is left of the hook budget', () => {
     expect(checkTimeoutMs({}, now + 5_000, now)).toBeNull();
+  });
+
+  it('refuses a check, and does not run it, when the hook budget has no time left', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck('accepted');
+    const result = runDeliveryCheck({
+      stage: 'push',
+      cwd: repo,
+      args: ['git push origin main'],
+      env: { OMC_DELIVERY_CHECK_COMMAND: script },
+      deadlineMs: Date.now() + 5_000,
+    });
+    expect(result).toEqual({ verdict: 'refused', reason: 'the hook budget has no time left for the check' });
+    expect(existsSync(record)).toBe(false);
+  });
+
+  it('creates the hook budget once, before the checks, and passes it to every check', () => {
+    const source = readFileSync(hookScript, 'utf8');
+    expect(source.match(/const deadlineMs = /g)).toHaveLength(1);
+    const loop = source.indexOf('for (const { stage, dir, targetUncertain } of checksFor(');
+    expect(loop).toBeGreaterThan(-1);
+    expect(source.indexOf('const deadlineMs = ')).toBeLessThan(loop);
+    expect(source).toMatch(/runDeliveryCheck\(\{[^}]*\bdeadlineMs\b[^}]*\}\)/);
+  });
+});
+
+describe('delivery check timeout in whole milliseconds', () => {
+  it.each(['16.1', '2.01', '32.2', '540'])('gives a whole number of milliseconds for OMC_DELIVERY_CHECK_TIMEOUT_S=%s', (seconds) => {
+    const ms = deliveryCheckTimeoutMs({ OMC_DELIVERY_CHECK_TIMEOUT_S: seconds });
+    expect(Number.isInteger(ms)).toBe(true);
+    expect(ms).toBeLessThanOrEqual(MAX_TIMEOUT_S * 1000);
+  });
+
+  it('never gives 0 ms, which spawnSync reads as no timeout, for a value below half a millisecond', () => {
+    expect(deliveryCheckTimeoutMs({ OMC_DELIVERY_CHECK_TIMEOUT_S: '0.0004' })).toBe(1);
+  });
+
+  it.each(['16.1', '2.01', '32.2'])('runs an accepting check when OMC_DELIVERY_CHECK_TIMEOUT_S=%s', (seconds) => {
+    const repo = makeRepo();
+    const { script } = recordingCheck('accepted');
+    const result = runDeliveryCheck({
+      stage: 'push',
+      cwd: repo,
+      args: ['git push origin main'],
+      env: { OMC_DELIVERY_CHECK_COMMAND: script, OMC_DELIVERY_CHECK_TIMEOUT_S: seconds },
+    });
+    expect(result).toEqual({ verdict: 'accepted', reason: '' });
+  });
+
+  it('runs an accepting check when the hook budget ends on a fraction of a millisecond', () => {
+    const repo = makeRepo();
+    const { script } = recordingCheck('accepted');
+    const result = runDeliveryCheck({
+      stage: 'push',
+      cwd: repo,
+      args: ['git push origin main'],
+      env: { OMC_DELIVERY_CHECK_COMMAND: script },
+      deadlineMs: Date.now() + 60_000.5,
+    });
+    expect(result.verdict).toBe('accepted');
+  });
+
+  it('lets the hook run the check and accept a push with OMC_DELIVERY_CHECK_TIMEOUT_S=16.1', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck('accepted');
+    expect(runHook('git push origin main', repo, { OMC_DELIVERY_CHECK_COMMAND: script, OMC_DELIVERY_CHECK_TIMEOUT_S: '16.1' })).toBe(0);
+    // Exit 0 also comes from a hook that skipped the check, so the record the check writes is the proof that it ran.
+    expect(existsSync(record)).toBe(true);
+    expect(JSON.parse(readFileSync(record, 'utf8')).cwd).toBe(repo);
   });
 });
 

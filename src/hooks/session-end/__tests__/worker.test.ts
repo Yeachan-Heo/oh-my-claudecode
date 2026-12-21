@@ -484,6 +484,13 @@ describe('SessionEnd durable worker', () => {
     expect(workerEnvironment()).not.toHaveProperty('UNRELATED_SESSION_END_SECRET');
   });
 
+  it('forwards OMC_TEMP_CLEANUP into the worker environment; the runner passes it on to the foreground cleanup only', () => {
+    vi.stubEnv('OMC_TEMP_CLEANUP', 'clean');
+    expect(workerEnvironment()).toHaveProperty('OMC_TEMP_CLEANUP', 'clean');
+    vi.stubEnv('OMC_TEMP_CLEANUP', 'track');
+    expect(workerEnvironment()).toHaveProperty('OMC_TEMP_CLEANUP', 'track');
+  });
+
   it('terminalizes a core-only manifest after three failed foreground cleanups without timer churn', async () => {
     vi.useFakeTimers();
     actionRunner.runSessionEndAction.mockResolvedValue({ code: 'foreground-cleanup-failed', completed: false });

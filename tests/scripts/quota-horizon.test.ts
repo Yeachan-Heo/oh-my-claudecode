@@ -170,12 +170,95 @@ describe('quota snapshot sources', () => {
     expect(snap?.fiveHourPct).toBe(78);
   });
 
-  it('falls back to the usage cache when the HUD cache is older than 15 minutes', () => {
-    const file = writeHudCache('s1', 95, 30, Math.floor(Date.now() / 1000) + 600);
+  it('prefers a fresh HUD cache over a fresh usage cache that holds different values', () => {
+    writeHudCache('s1', 95, 30, Math.floor(Date.now() / 1000) + 600);
+    writeUsageCache(10, 12, new Date(Date.now() + 42 * MINUTE).toISOString(), Date.now());
+    const snap = readUsageSnapshot({ omcRoot, sessionId: 's1' });
+    expect(snap?.source).toBe('hud');
+    expect(snap?.fiveHourPct).toBe(95);
+    expect(snap?.weekPct).toBe(30);
+  });
+
+  it('takes the usage cache, and only it, when the HUD cache is older than 15 minutes', () => {
+    const file = writeHudCache('s1', 95, 99, Math.floor(Date.now() / 1000) + 600);
     const old = new Date(Date.now() - 16 * MINUTE);
     utimesSync(file, old, old);
     writeUsageCache(78, 30, new Date(Date.now() + 42 * MINUTE).toISOString(), Date.now());
-    expect(readUsageSnapshot({ omcRoot, sessionId: 's1' })?.fiveHourPct).toBe(78);
+    const snap = readUsageSnapshot({ omcRoot, sessionId: 's1' });
+    expect(snap?.source).toBe('usage');
+    expect(snap?.fiveHourPct).toBe(78);
+    expect(snap?.weekPct).toBe(30);
+  });
+
+  it('keeps a HUD reading that has only the week percentage when no usage cache is fresh', () => {
+    const dir = join(omcRoot, 'state', 'sessions', 's1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'hud-stdin-cache.json'), JSON.stringify({ rate_limits: { seven_day: { used_percentage: 96 } } }));
+    const snap = readUsageSnapshot({ omcRoot, sessionId: 's1' });
+    expect(snap?.source).toBe('hud');
+    expect(snap?.weekPct).toBe(96);
+    expect(snap?.fiveHourPct).toBeNull();
+    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env: { OMC_QUOTA_HORIZON: '1' } })?.text).toContain('Quota: critical | week 96%');
+  });
+
+  it('takes the five-hour figure of a fresh usage cache over a HUD reading that has only the week percentage, and keeps the higher week', () => {
+    const dir = join(omcRoot, 'state', 'sessions', 's1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'hud-stdin-cache.json'), JSON.stringify({ rate_limits: { seven_day: { used_percentage: 40 } } }));
+    writeUsageCache(95, 12, new Date(Date.now() + 42 * MINUTE).toISOString(), Date.now());
+    const snap = readUsageSnapshot({ omcRoot, sessionId: 's1' });
+    expect(snap?.source).toBe('hud');
+    expect(snap?.fiveHourPct).toBe(95);
+    expect(snap?.weekPct).toBe(40);
+    expect(currentHorizon({ omcRoot, sessionId: 's1' })?.posture).toBe('critical');
+  });
+
+  it('keeps a critical week from a HUD reading that has only the week percentage beside a calm fresh usage cache', () => {
+    const dir = join(omcRoot, 'state', 'sessions', 's1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'hud-stdin-cache.json'), JSON.stringify({ rate_limits: { seven_day: { used_percentage: 96 } } }));
+    writeUsageCache(10, 12, new Date(Date.now() + 42 * MINUTE).toISOString(), Date.now());
+    const snap = readUsageSnapshot({ omcRoot, sessionId: 's1' });
+    expect(snap?.fiveHourPct).toBe(10);
+    expect(snap?.weekPct).toBe(96);
+    expect(currentHorizon({ omcRoot, sessionId: 's1' })?.posture).toBe('critical');
+  });
+
+  it('keeps the week of a fresher HUD reading when an older usage cache holds a lower week', () => {
+    const dir = join(omcRoot, 'state', 'sessions', 's1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'hud-stdin-cache.json'), JSON.stringify({ rate_limits: { seven_day: { used_percentage: 95 } } }));
+    writeUsageCache(10, 60, new Date(Date.now() + 42 * MINUTE).toISOString(), Date.now() - 14 * MINUTE);
+    const snap = readUsageSnapshot({ omcRoot, sessionId: 's1' });
+    expect(snap?.fiveHourPct).toBe(10);
+    expect(snap?.weekPct).toBe(95);
+    expect(currentHorizon({ omcRoot, sessionId: 's1' })?.posture).toBe('critical');
+  });
+
+  it('keeps a usage cache that has only the weekly percentage as a critical packet', () => {
+    const dir = join(configDir, 'plugins', 'oh-my-claudecode');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '.usage-cache-anthropic.json'), JSON.stringify({ timestamp: Date.now(), data: { weeklyPercent: 96 } }));
+    const horizon = currentHorizon({ omcRoot, sessionId: 's1' });
+    expect(horizon?.posture).toBe('critical');
+    expect(horizon?.text).not.toContain('5h');
+  });
+
+  it('returns no snapshot when neither percentage is a number', () => {
+    const dir = join(omcRoot, 'state', 'sessions', 's1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'hud-stdin-cache.json'), JSON.stringify({ rate_limits: { five_hour: { used_percentage: '95' }, seven_day: { used_percentage: null } } }));
+    expect(readUsageSnapshot({ omcRoot, sessionId: 's1' })).toBeNull();
+  });
+
+  it('falls through an empty HUD reading to a fresh usage cache', () => {
+    const dir = join(omcRoot, 'state', 'sessions', 's1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'hud-stdin-cache.json'), JSON.stringify({ rate_limits: { five_hour: {}, seven_day: {} } }));
+    writeUsageCache(78, 30, new Date(Date.now() + 42 * MINUTE).toISOString(), Date.now());
+    const snap = readUsageSnapshot({ omcRoot, sessionId: 's1' });
+    expect(snap?.source).toBe('usage');
+    expect(snap?.fiveHourPct).toBe(78);
   });
 
   it('returns no snapshot when both sources are older than 15 minutes', () => {

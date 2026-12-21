@@ -6,9 +6,10 @@
  *
  * Scoring: a criterion score is a number from 0 to 4 or null. Null means no tool or source could check the
  * criterion, so it is unverified; it adds 0 to the aggregate and is listed by name. The aggregate is the sum of
- * weight * score / 4 over the scored criteria, rounded to two decimals. The verdict is fail when a scored criterion
- * is below the minimum; otherwise unverified when any criterion is null; otherwise pass when the aggregate reaches
- * the target, and fail when it does not. A null never gives pass.
+ * weight * score / 4 over the scored criteria, rounded to two decimals. The verdict is unverified when any criterion
+ * is null, even beside a scored criterion below the minimum (that one is still listed in failingCriteria); otherwise
+ * fail when a scored criterion is below the minimum; otherwise pass when the aggregate reaches the target, and fail
+ * when it does not. A null never gives pass.
  *
  * Freezing: the first freezeRubric call in a run directory writes rubric.json and rubric.lock (the sha256 of
  * rubric.json). A later call with a different rubric throws RubricChangedError.
@@ -78,8 +79,9 @@ export function scoreRubric(rubric, scores) {
   });
   const aggregate = Math.round(total * 100) / 100;
   let verdict;
-  if (failingCriteria.length > 0) verdict = 'fail';
-  else if (unverifiedCriteria.length > 0) verdict = 'unverified';
+  // A null score is checked first: a criterion below the minimum must not hide a criterion that was never judged.
+  if (unverifiedCriteria.length > 0) verdict = 'unverified';
+  else if (failingCriteria.length > 0) verdict = 'fail';
   else verdict = aggregate >= aggregateTarget ? 'pass' : 'fail';
   return { aggregate, failingCriteria, unverifiedCriteria, verdict };
 }

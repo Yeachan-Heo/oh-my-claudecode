@@ -377,8 +377,9 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const goalId = positionalText(rest);
       if (goalId.split(/\s+/).filter(Boolean).length > 1) throw new UltragoalError('Expected at most one positional ultragoal id.');
-      // --basis is checked only with OMC_QUOTA_HORIZON=1; without the switch it is not read. A bare --basis is refused as a stale basis.
-      const basis = quotaHorizonEnabled() && hasFlag(rest, '--basis') ? readValue(rest, '--basis') ?? '' : undefined;
+      // --basis is checked only with OMC_QUOTA_HORIZON=1; without the switch it is not read. A bare --basis or --basis= is refused as a stale basis.
+      const basisGiven = rest.some((arg) => arg === '--basis' || arg.startsWith('--basis='));
+      const basis = quotaHorizonEnabled() && basisGiven ? readValue(rest, '--basis') ?? '' : undefined;
       const result = await startNextUltragoal(cwd, { retryFailed: hasFlag(rest, '--retry-failed'), goalId: goalId || undefined, planId, basis });
       recordSessionPlanId(cwd, planId);
       if (!result.goal) {

@@ -28,14 +28,15 @@ export function deliveryCheckTimeoutMs(env = process.env) {
   const raw = env.OMC_DELIVERY_CHECK_TIMEOUT_S;
   const seconds = raw === undefined || raw === '' ? NaN : Number(raw);
   if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_TIMEOUT_S * 1000;
-  return Math.min(seconds, MAX_TIMEOUT_S) * 1000;
+  // spawnSync accepts only a whole number of milliseconds, and 16.1 * 1000 is 16100.000000000002. At least 1 ms: spawnSync reads 0 as no timeout.
+  return Math.max(1, Math.round(Math.min(seconds, MAX_TIMEOUT_S) * 1000));
 }
 
 // The time one check may run: its configured timeout, cut to the time the hook's budget has left. Null when less than MIN_CHECK_MS is left.
 export function checkTimeoutMs(env, deadlineMs, now = Date.now()) {
   const left = deadlineMs - now;
   if (left < MIN_CHECK_MS) return null;
-  return Math.min(deliveryCheckTimeoutMs(env), left);
+  return Math.floor(Math.min(deliveryCheckTimeoutMs(env), left));
 }
 
 // Control characters are removed and the text is cut, so a check cannot write terminal sequences or long output into the log.
@@ -120,15 +121,20 @@ export function runDeliveryCheck({ stage, cwd, args = [], env = process.env, dea
   const timeoutMs = checkTimeoutMs(env, deadlineMs);
   if (timeoutMs === null) return refused('the hook budget has no time left for the check');
 
-  const result = spawnSync(scriptPath, [], {
-    cwd: top,
-    env: { LANG: 'C' },
-    input: JSON.stringify(request),
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    killSignal: 'SIGKILL',
-    maxBuffer: 1024 * 1024,
-  });
+  let result;
+  try {
+    result = spawnSync(scriptPath, [], {
+      cwd: top,
+      env: { LANG: 'C' },
+      input: JSON.stringify(request),
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+      maxBuffer: 1024 * 1024,
+    });
+  } catch {
+    return refused('the check did not run');
+  }
   if (result.error) {
     return refused(result.error.code === 'ETIMEDOUT' ? 'the check timed out' : 'the check did not run');
   }
