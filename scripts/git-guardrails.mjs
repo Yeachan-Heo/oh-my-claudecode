@@ -37,6 +37,23 @@ import {
   preserveModeFromEnv,
 } from './lib/preserve-worktree.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
+import {
+  commandName,
+  envSplitText,
+  EXPANDED_COMMAND,
+  GIT_GLOBAL_VALUE_OPTIONS,
+  INPUT_TEXT,
+  isDescriptorName,
+  isReplaced,
+  POSITIONAL,
+  POSIX_SHELL_OPTIONS,
+  readShellOptions,
+  replaceOption,
+  SHELL_NAMES,
+  SHELL_OPTIONS,
+  shellWord,
+  UNDECODED,
+} from './lib/shell-options.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
 const LABELS = {
@@ -69,15 +86,9 @@ function chargeScan(words) {
 // A shell text that exceeds MAX_SHELL_TEXT: refused rather than allocated unboundedly.
 const OVERSIZED = '\u0003';
 const OVERSIZED_LABEL = 'shell text too large to inspect';
-// The mark of a $'...' part whose escapes do not decode (ansiValue gives null): bash may read any text there, so the value of the word
-// is unknown. The checks that need such a word refuse it with UNDECODED_LABEL; a NUL in the source text is refused the same way.
-const UNDECODED = '\u0000';
-// A shell text that the input of xargs or parallel completes: the words of the text are not known, so it is refused.
-const INPUT_TEXT = '\u0001';
 // The executables of the wrappers whose words are scanned (SCANNED) or read by parallelLabel (PARALLEL): not names of commands.
 const SCANNED = '\u0002scan';
 const PARALLEL = '\u0002parallel';
-const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
 // The names of the omc command: the bin names of this package (package.json bin).
 const OMC_NAMES = new Set(['omc', 'oh-my-claudecode', 'omc-cli']);
 // The options of npx that take a value as the next word: the package to install (-p, --package) and the npm options of the run (registry, workspace,
@@ -91,45 +102,10 @@ const SCRIPT_RUNTIMES = new Set(['node', 'bun']);
 const RUNTIME_VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--input-type']);
 // The script of the omc command in a plugin-only install: the bridge (bridge/cli.cjs) and the bin (bin/oh-my-claudecode.js) of this package.
 const OMC_SCRIPT = /(^|[\\/])(bridge[\\/]cli\.cjs|bin[\\/]oh-my-claudecode\.js)$/i;
-// A positional parameter ($0, $1, $@, $*, ${1}, ${@}...): its value is a word after the shell text, or the input of xargs.
-const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
-// The options of the shells the guard reads (readShellOptions). script: the letter whose value is the shell text (-c). init: the letter whose value fish
-// runs before its script (fish -C), or null. textRest: the rest of a script or init word is its text too (fish -cTEXT, -CTEXT). value: the letters that take
-// a value: the rest of their word, or the next word when the rest is empty. valueRest: the letters whose value is only the rest of their word (csh -DFOO,
-// never the next word). readings: how a value letter is read. true: it takes the next word even when more letters follow in its word (bash, dash, sh and rbash:
-// -oc pipefail takes pipefail, and c is still read). false: it takes the rest of its word, as getopt does. The shells whose -o form is not checked on a live shell (ash, ksh,
-// mksh, zsh, yash) are read both ways. scriptLong and initLong: the long options whose value is shell text; valueLong: the long options whose value is not text. --command is
-// read as the script in every shell, bash does not take it: the conservative reading. optionsAfterScript: the options go on after the script (fish
-// reads every -c and -C up to the first word that is not an option); the POSIX shells stop at the script. None of these lists is checked on a live shell.
-// Narrowing against the earlier reading (d6d092d48), which read the word after -oc as the script and skipped the -o values of csh, tcsh and fish: bash and
-// dash reject -oc with an invalid option name, so the text after it does not run (-co is the same reading, not probed); the other shells and the value
-// options are listed in PR-OPIS.
-const POSIX_SHELL_OPTIONS = {
-  script: 'c', init: null, textRest: false, value: 'oO', valueRest: '', readings: [true], optionsAfterScript: false,
-  scriptLong: ['--command'], initLong: [], valueLong: ['--rcfile', '--init-file'],
-};
-const BOTH_FORMS_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, readings: [true, false] };
-// csh and tcsh: -o and -O are no value letters; -D takes the rest of its word (tcsh -DFOO -c TEXT), and no next word.
-const CSH_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, value: '', valueRest: 'D', readings: [false], valueLong: [] };
-// fish: -d, -D, -o, -p and -f take a value that is not text (-d, -o, -p, -f are on the manual page; -D and --debug-stack-frames are not, and are read as
-// value options: the conservative reading). fish also parses its options after -c: it reads every -c and -C text up to the first word that is not an option.
-const FISH_SHELL_OPTIONS = {
-  script: 'c', init: 'C', textRest: true, value: 'dDfop', valueRest: '', readings: [false], optionsAfterScript: true,
-  scriptLong: ['--command'], initLong: ['--init-command'],
-  valueLong: ['--debug', '--debug-output', '--debug-stack-frames', '--features', '--profile', '--profile-startup'],
-};
-const SHELL_OPTIONS = new Map([
-  ['ash', BOTH_FORMS_SHELL_OPTIONS], ['ksh', BOTH_FORMS_SHELL_OPTIONS], ['mksh', BOTH_FORMS_SHELL_OPTIONS], ['zsh', BOTH_FORMS_SHELL_OPTIONS],
-  ['yash', BOTH_FORMS_SHELL_OPTIONS], ['csh', CSH_SHELL_OPTIONS], ['tcsh', CSH_SHELL_OPTIONS], ['fish', FISH_SHELL_OPTIONS],
-]);
 // The command name of a word, as commandStart reads it: the last part of a path, in lower case.
-const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
 // A word that holds git as a word of its own: git, git.exe, a path that ends in one of them, or git between characters that are not word characters
 // (a column of a value that a split would make a word). A word that holds git as shell text is read as text (holdsGit).
 const GIT_WORD = /(^|[^A-Za-z0-9_])git(?![A-Za-z0-9_])/i;
-// The words a shell expands before parallel gets them (command words): a variable, a substitution, a glob, a tilde, a brace list. A replacement string such
-// as {} or {1} is not a brace list.
-const EXPANDED_COMMAND = /^~|[$`*?[]|\{[^{}]*(,|\.\.)[^{}]*\}/;
 // The same for a source value, where a brace is expanded too.
 const EXPANDED_VALUE = /^~|[$`*?[{}]/;
 // A source the guard does not read: the file form (::::), a file or a stream read as the input (-a in a short cluster, --arg-file, --pipe, --pipepart,
@@ -406,11 +382,7 @@ function wrapperOption(spec, a) {
 }
 
 const isAssignment = (word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
-const shellWord = (word) => `'${word.replace(/'/g, "'\\''")}'`;
 const joinTexts = (first, second) => (first === undefined ? second : `${first}\n${second}`);
-// The text env -S splits: a backslash and an underscore is a separator of arguments (the same reading as the /dev guard).
-const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
-
 // The shell text a text option runs: its value. For env -S the words after the option are the words env runs after the text, so they are
 // quoted and added to it, each one kept as one word.
 function wrapperText(name, tokens, i, option) {
@@ -418,23 +390,6 @@ function wrapperText(name, tokens, i, option) {
   if (name !== 'env') return value;
   const rest = tokens.slice(option.attached === null ? i + 2 : i + 1).map(shellWord);
   return ['env', envSplitText(value), ...rest].join(' ');
-}
-
-// The replace string of xargs for the option word a: -I STR (the rest of the word, or the next word: next), -i[STR] and --replace[=STR] (STR is {} when
-// none is given). An unambiguous prefix of --replace (--rep=@) is that option too, as getopt_long reads it. Undefined when a is not one of them.
-function replaceOption(spec, a, next) {
-  if (a.startsWith('--')) {
-    const eq = a.indexOf('=');
-    const name = eq === -1 ? a : a.slice(0, eq);
-    if (name.length < 3 || !'--replace'.startsWith(name)) return undefined;
-    return eq === -1 ? '{}' : a.slice(eq + 1);
-  }
-  for (let k = 1; k < a.length; k += 1) {
-    if (a[k] === 'I') return k < a.length - 1 ? a.slice(k + 1) : (next ?? '');
-    if (a[k] === 'i') return k < a.length - 1 ? a.slice(k + 1) : '{}';
-    if (spec.val.includes(`-${a[k]}`)) return undefined; // the letter takes a value: the rest of the word is that value
-  }
-  return undefined;
 }
 
 // True for an option word that makes the words after the options a shell text (sudo -s, -i, --login, --shell): sudo joins them for the shell.
@@ -447,9 +402,6 @@ function shellOption(spec, a) {
   }
   return false;
 }
-
-// A word that holds the replace string of xargs (the default {} too) is the input, not the command: what runs is not known.
-const isReplaced = (word, replace) => word.includes('{') || (replace !== undefined && word.includes(replace));
 
 // The wrapper at tokens[at] is skipped with its options and the operands before its command. The result: { index } of the word its command
 // starts at; { text } for the shell text it runs (a text option, the words of watch); { lookup } for command -v and -V, which run nothing;
@@ -610,21 +562,6 @@ function commandStart(tokens) {
   return text === undefined ? null : { executable: 'text', index: tokens.length, text };
 }
 
-// Git global options that take their value as the next word. Every other
-// word before the subcommand that starts with "-" is a global option too
-// (--no-pager, -P, --bare, --git-dir=<path>, -C<path>, ...), so it is
-// skipped rather than taken for the subcommand.
-const GIT_GLOBAL_VALUE_OPTIONS = new Set([
-  '-C',
-  '-c',
-  '--git-dir',
-  '--work-tree',
-  '--namespace',
-  '--config-env',
-  '--attr-source',
-  '--shallow-file',
-]);
-
 function gitInvocation(tokens) {
   const command = commandStart(tokens);
   if (!command) return null;
@@ -756,7 +693,7 @@ function shellHasScriptOption(command) {
   const index = command.findIndex((word) => SHELL_NAMES.has(commandName(word)));
   const executable = commandName(command[index]);
   const spec = SHELL_OPTIONS.get(executable) ?? POSIX_SHELL_OPTIONS;
-  return spec.readings.every((nextValue) => readShellOptions({ index, executable, xargs: false }, command, spec, nextValue).scripted);
+  return spec.readings.every((nextValue) => readShellOptions({ index, executable, xargs: false }, command, spec, nextValue, activeBudget ?? freshBudget()).scripted);
 }
 
 // parallel with the sources the guard reads (::: or :::+): each job is the command with one value of each source appended, or with the values substituted for
@@ -822,17 +759,6 @@ function shellLabel(tokens) {
   return text === null ? null : textLabel(text);
 }
 
-// The script of a shell's -c (the word after the option), or the text of its --command=TEXT: INPUT_TEXT when the input decides it. Under xargs, a
-// script that uses the positional parameters or the replace string, or a script that is missing (the input is the script); otherwise, a script that
-// uses the positional parameters while words follow it (followed: their values are those words). What runs is not known then, so it is refused.
-function shellScript(command, script, followed) {
-  if (script === undefined) return command.xargs ? INPUT_TEXT : null;
-  const fromInput = command.xargs
-    ? POSITIONAL.test(script) || (command.replace !== undefined && script.includes(command.replace))
-    : POSITIONAL.test(script) && followed;
-  return fromInput ? INPUT_TEXT : script;
-}
-
 // The shell text a command runs: the text of its wrappers (eval, env -S, a text option, watch) and the text of a shell's -c, joined with a
 // newline; null when it runs no text.
 function shellCommand(tokens) {
@@ -849,132 +775,6 @@ function shellCommand(tokens) {
     if (command.xargs && !readings.some((reading) => reading.scripted)) texts.push(INPUT_TEXT);
   }
   return texts.length > 0 ? texts.join('\n') : null;
-}
-
-// Reads the options of a shell command from the words after its name: the script (the value of -c or --command), the text fish runs first (the value
-// of -C or --init-command), and the values of the options that are skipped. nextValue: a value letter takes the next word even when more letters follow
-// in its word (-oc pipefail); otherwise it takes the rest of its word, or the next word when the rest is empty. Returns the texts it found and whether a script decided them.
-function readShellOptions(command, tokens, spec, nextValue, budget = activeBudget ?? freshBudget()) {
-  const texts = [];
-  let scripted = false; // the script has decided the text, or an undecoded word may stand for it
-  let afterScript = false; // the words are the options after a -c, so the first word that is no option is the script (bash -c -- 'git push')
-  const charge = (length) => {
-    if (budget.remaining < 0) return false;
-    if (length > budget.remaining || budget.texts <= 0) {
-      budget.remaining = -1;
-      return false;
-    }
-    budget.remaining -= length;
-    budget.texts -= 1;
-    return true;
-  };
-  const addScript = (raw, followed) => {
-    if (raw === undefined) {
-      const text = shellScript(command, undefined, followed);
-      if (text !== null && charge(0)) texts.push(text);
-      return;
-    }
-    // Charge the raw suffix before shellScript() scans it for positional parameters.
-    if (!charge(raw.length)) return;
-    const text = shellScript(command, raw, followed);
-    if (text !== null) texts.push(text);
-  };
-  for (let index = command.index + 1; index < tokens.length; index += 1) {
-    if (budget.remaining < 0) break;
-    const option = tokens[index];
-    if (option.includes(UNDECODED)) {
-      texts.push(UNDECODED); // this word may be -c, or the script: the text that runs is not known
-      scripted = true;
-      break;
-    }
-    if (option === '--' || option === '-') {
-      // -- (or a bare - in bash) ends the options: after a -c the next word is the script (bash -c -- --login), even when it starts with - or +, and
-      // a -c after it is its positional parameter. Before a -c the next word is the script file, which runs no text.
-      if (afterScript && index + 1 < tokens.length) {
-        addScript(tokens[index + 1], index + 2 < tokens.length);
-        scripted = true;
-      }
-      break;
-    }
-    if (option.startsWith('--')) {
-      // A long option takes its value after = or in the next word. The text of the script ends the options; the words after it are its positional
-      // parameters. The text of an init option (fish --init-command) is read, and the options go on.
-      const eq = option.indexOf('=');
-      const name = eq === -1 ? option : option.slice(0, eq);
-      const isScript = longOption(spec.scriptLong, name) !== undefined;
-      if (isScript || longOption(spec.initLong, name) !== undefined) {
-        const attached = eq === -1 ? undefined : option.slice(eq + 1);
-        const valueIndex = attached === undefined ? index + 1 : index;
-        addScript(attached ?? tokens[valueIndex], valueIndex + 1 < tokens.length);
-        if (attached === undefined) index += 1;
-        if (isScript) {
-          scripted = true;
-          if (!spec.optionsAfterScript) break;
-        }
-      } else if (eq === -1 && longOption(spec.valueLong, name) !== undefined) {
-        index += 1; // the value is the next word: bash --rcfile FILE -c TEXT
-      }
-      continue;
-    }
-    if (option[0] !== '-' && option[0] !== '+') {
-      // A word that is no option: the script file, or an argument of it; after a -c it is the script.
-      if (afterScript) {
-        addScript(option, index + 1 < tokens.length);
-        scripted = true;
-      }
-      break;
-    }
-    // A short option cluster. The script letter takes the rest of its word as text too where the shell does (fish), otherwise the next word is the
-    // script (bash -lc TEXT); a value letter follows nextValue.
-    let scriptNext = false; // the script is the next word after the values of this cluster
-    let ended = false; // a letter took the rest of the cluster as its value
-    const letters = option.slice(1);
-    for (let k = 0; k < letters.length && !ended; k += 1) {
-      if (budget.remaining < 0) {
-        ended = true;
-        break;
-      }
-      const letter = letters[k];
-      const rest = letters.slice(k + 1);
-      if (letter === spec.init || (spec.textRest && letter === spec.script)) {
-        // fish -C TEXT runs TEXT before its script; fish -cTEXT is the script in the rest of its word.
-        const valueIndex = rest === '' ? index + 1 : index;
-        addScript(rest === '' ? tokens[valueIndex] : rest, valueIndex + 1 < tokens.length);
-        if (rest === '') index += 1;
-        if (letter === spec.script) scripted = true;
-        ended = true;
-      } else if (letter === spec.script) {
-        // The rest of a -c word is read as text too (conservative: dash rejects -c'...'), and the script is the next word.
-        if (rest !== '') addScript(rest, true);
-        scriptNext = true;
-      } else if (spec.value.includes(letter)) {
-        if (nextValue) {
-          index += 1; // -oc pipefail: pipefail is the value, and the letters after o are still read
-        } else {
-          if (rest === '') index += 1;
-          ended = true;
-        }
-      } else if (spec.valueRest.includes(letter)) {
-        ended = true; // csh -DFOO: the rest of the word is the value, and no next word is taken
-      }
-    }
-    if (scripted && !spec.optionsAfterScript) break;
-    if (scriptNext) {
-      const valueIndex = index + 1;
-      // A POSIX shell reads options after -c too, and `--` ends them: `bash -c -- 'git push -f'`, `bash -c -e 'git push -f'`. The script is the first
-      // word after them that is no option, so read the tail as options in this loop (an iterative scan: a long tail of -c words must not recurse).
-      if (!spec.optionsAfterScript && valueIndex < tokens.length && (tokens[valueIndex][0] === '-' || tokens[valueIndex][0] === '+')) {
-        afterScript = true;
-        index = valueIndex - 1;
-        continue;
-      }
-      addScript(tokens[valueIndex], valueIndex + 1 < tokens.length);
-      index = valueIndex;
-      scripted = true;
-      break;
-    }
-  }
-  return { texts, scripted };
 }
 
 function optionsBeforeSeparator(args, valueOptions = []) {
@@ -1173,15 +973,6 @@ function moveLocation(location, tokens, grouped) {
   }
   if (tokens[0] === 'popd') return { dir: location.dir, uncertain: true };
   return location;
-}
-
-// A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
-function isDescriptorName(token) {
-  return (
-    token.parts.length === 1 &&
-    token.parts[0].kind === 'lit' &&
-    /^\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(token.parts[0].text)
-  );
 }
 
 // The value of a word as bash reads it: quote removal as wordValue does it, and each $'...' part decoded by ansiValue. A part that
