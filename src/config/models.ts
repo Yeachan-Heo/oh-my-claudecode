@@ -12,6 +12,22 @@ function loopbackProxyPort(): number | undefined {
   return port >= 1 && port <= 65535 ? port : undefined;
 }
 
+/**
+ * True when ANTHROPIC_BASE_URL is the loopback gateway of the account pool: OMC_ACCOUNT_POOL=anthropic, the port of
+ * OMC_ALLOW_LOOPBACK_PROXY_PORT, and http://127.0.0.1:<that port>. The account session starter sets the marker.
+ */
+function isAccountPoolGateway(baseUrl: string): boolean {
+  if (process.env.OMC_ACCOUNT_POOL !== 'anthropic') return false;
+  const port = loopbackProxyPort();
+  if (port === undefined) return false;
+  try {
+    const url = new URL(baseUrl);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
+  } catch {
+    return false;
+  }
+}
+
 export type ModelTier = 'LOW' | 'MEDIUM' | 'HIGH';
 export type ClaudeModelFamily = 'HAIKU' | 'SONNET' | 'OPUS' | 'FABLE';
 
@@ -440,7 +456,7 @@ export function isNonClaudeProvider(): boolean {
       // Treat invalid URLs as non-Claude to prevent potential SSRF
       return true;
     }
-    if (!baseUrl.includes('anthropic.com')) {
+    if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) {
       return true;
     }
   }
@@ -483,7 +499,7 @@ export function shouldAutoForceInherit(): boolean {
       console.error(`[SSRF Guard] Rejecting ANTHROPIC_BASE_URL: ${validation.reason}`);
       return true;
     }
-    if (!baseUrl.includes('anthropic.com')) {
+    if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) {
       return true;
     }
   }

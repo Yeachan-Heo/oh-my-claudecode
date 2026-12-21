@@ -24,6 +24,11 @@ import {
   validateWorkerLaunchDescriptor,
   type CliAgentType,
 } from "./model-contract.js";
+import {
+  assertWorkerBinaryAttested,
+  attestWorkerBinary,
+  type WorkerBinaryAttestation,
+} from "./binary-attestation.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
 import type { CanonicalTeamRole } from "../shared/types.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
@@ -1274,10 +1279,12 @@ export async function scaleUpOwned(
           }
 
           let launchBinary: string;
+          let launchAttestation: WorkerBinaryAttestation | undefined;
           try {
             assertHeadlessSupported(workerAgentType);
             clearResolvedPathCache();
             launchBinary = resolveValidatedBinaryPath(workerAgentType);
+            launchAttestation = attestWorkerBinary(workerAgentType, launchBinary);
           } catch (error) {
             return await rollbackScaleUp(
               `Failed strict provider preflight for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`,
@@ -1340,10 +1347,20 @@ export async function scaleUpOwned(
               model: workerModel ?? null,
               binary: launchBinary,
               args: [...launchArgs],
+              ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
             });
           } catch (error) {
             return await rollbackScaleUp(
               `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+          // Re-attest before the split allocates a pane, as startup does: a refusal then leaves no pane whose
+          // termination a failed scale-up would have to track without a launch receipt.
+          try {
+            assertWorkerBinaryAttested(workerAgentType, launchDescriptor.binary_attestation);
+          } catch (error) {
+            return await rollbackScaleUp(
+              `Failed worker binary re-attestation for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
             );
           }
           const workerTaskRoles = tasks

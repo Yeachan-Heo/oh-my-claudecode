@@ -16,8 +16,8 @@ type Task = (payload: unknown) => unknown;
 
 const TASKS: Record<string, Task> = {
   echo: (payload) => payload,
-  // Spins for payload.ms milliseconds: lets the time limit be checked. With payload.pidFile it first writes its process id
-  // there, so a test can see whether the process still exists.
+  // Spins for payload.ms milliseconds: lets the time limit of runInWorker and runInChildProcess be checked. With
+  // payload.pidFile it first writes its process id there, so a test can see whether the process still exists.
   busy: (payload) => {
     const { ms, pidFile } = payload as { ms: unknown; pidFile?: string };
     if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
@@ -26,6 +26,12 @@ const TASKS: Record<string, Task> = {
       // spin
     }
     return null;
+  },
+  // Renders Mermaid text with beautiful-mermaid. The package is imported here, so the bundle loads it on the first render.
+  mermaid: async (payload) => {
+    const { mermaid, options } = payload as { mermaid: string; options: Record<string, unknown> };
+    const { renderMermaidASCII } = await import('beautiful-mermaid');
+    return renderMermaidASCII(mermaid, options);
   },
 };
 
