@@ -1253,6 +1253,20 @@ describe('errorSeriesKey', () => {
     expect(exit(unquotedHeredocUnclosed)).not.toBe(exit("echo banner; cat <<EOF\n$(printf foobar\nEOF\nfalse"));
     const quotedHeredocSub = "echo banner; cat <<'EOF'\n$(printf x)\nEOF\nfalse";
     expect(exit(quotedHeredocSub)).not.toBe(exit("echo banner; cat <<'EOF'\n$(printf  x)\nEOF\nfalse"));
+    const unquotedHeredocContinuation = 'echo banner; cat <<EOF\nab\\\ncd\nEOF\nfalse';
+    expect(exit(unquotedHeredocContinuation)).toBe(exit('echo banner; cat <<EOF\nabcd\nEOF\nfalse'));
+    const unquotedHeredocJoined = 'echo banner; cat <<EOF\n$\\\n(printf foo  bar)\nEOF\nfalse';
+    expect(exit(unquotedHeredocJoined)).toBe(exit('echo banner; cat <<EOF\n$(printf foo bar)\nEOF\nfalse'));
+    const quotedHeredocContinuation = "echo banner; cat <<'EOF'\nab\\\ncd\nEOF\nfalse";
+    expect(exit(quotedHeredocContinuation)).not.toBe(exit("echo banner; cat <<'EOF'\nabcd\nEOF\nfalse"));
+    const backtickHeredocEscaped = 'echo banner; printf "%s\\n" "`cat <<EOF\n\\\\$(printf foo  bar)\nEOF\n`"; false';
+    expect(exit(backtickHeredocEscaped)).not.toBe(exit(backtickHeredocEscaped.replace('foo  bar', 'foo bar')));
+    const backtickHeredocExec = 'echo banner; printf "%s\\n" "`cat <<EOF\n$(printf foo  bar)\nEOF\n`"; false';
+    expect(exit(backtickHeredocExec)).toBe(exit(backtickHeredocExec.replace('foo  bar', 'foo bar')));
+    const heredocPatternLiteral = "echo banner; v='$(printf foo  bar)x'; cat <<EOF\n${v#'$(printf foo  bar)'}\nEOF\nfalse";
+    expect(exit(heredocPatternLiteral)).not.toBe(exit(heredocPatternLiteral.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
+    const heredocValueNormalized = "echo banner; v='$(printf foo  bar)x'; cat <<EOF\n${v:-$(printf foo  bar)}\nEOF\nfalse";
+    expect(exit(heredocValueNormalized)).toBe(exit(heredocValueNormalized.replace(':-$(printf foo  bar)', ':-$(printf foo bar)')));
   });
 
   it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {

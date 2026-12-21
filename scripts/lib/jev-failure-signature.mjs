@@ -43,6 +43,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const stack = [{ quote: 'none', paren: false, start: 0 }]; // `$(` opens a plain shell context until `)`
   const literalSpans = new Map();
   const unquotedHeredocSpans = new Map();
+  const backtickHeredocSpans = new Set();
   const globSpans = new Map();
   const commentSpans = new Map();
   const arrayAssignmentOpens = new Map();
@@ -584,23 +585,32 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         if (part.kind === 'backtick' && Array.isArray(part.tokens)) {
           const text = part.text ?? '';
           const map = new Array(text.length + 1);
+          const rawStarts = new Array(text.length + 1);
           let outLength = 0;
           for (let k = 0; k < text.length; k++) {
             if (text[k] === '\\' && k + 1 < text.length && '`\\$'.includes(text[k + 1])) {
-              map[outLength++] = toCommand(part.start + 1 + k + 1);
+              map[outLength] = toCommand(part.start + 1 + k + 1);
+              rawStarts[outLength] = toCommand(part.start + 1 + k);
+              outLength++;
               k++;
             } else {
-              map[outLength++] = toCommand(part.start + 1 + k);
+              map[outLength] = toCommand(part.start + 1 + k);
+              rawStarts[outLength] = map[outLength];
+              outLength++;
             }
           }
           map[outLength] = toCommand(part.start + 1 + text.length);
+          rawStarts[outLength] = map[outLength];
           const childToCommand = (pos) => map[Math.min(Math.max(pos, 0), outLength)];
           for (const heredoc of part.heredocs ?? []) {
             if (heredoc.end > heredoc.start) {
-              const hStart = childToCommand(heredoc.start);
-              const hEnd = childToCommand(heredoc.end);
+              const hStart = rawStarts[Math.min(heredoc.start, outLength)];
+              const hEnd = rawStarts[Math.min(heredoc.end, outLength)];
               literalSpans.set(hStart, hEnd);
-              if (!heredoc.quoted) unquotedHeredocSpans.set(hStart, hEnd);
+              if (!heredoc.quoted) {
+                unquotedHeredocSpans.set(hStart, hEnd);
+                backtickHeredocSpans.add(hStart);
+              }
             }
           }
           scanList(part.tokens, childToCommand);
@@ -1101,22 +1111,51 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     return command.length;
   };
-  const normalizeUnquotedHeredocBody = (start, end) => {
+  const normalizeUnquotedHeredocBody = (start, end, backtickContext = false) => {
     let result = '';
     for (let j = start; j < end; j++) {
       const c = command[j];
       if (c === '\\' && j + 1 < end) {
+        if (command[j + 1] === '\n') {
+          j++;
+          continue;
+        }
+        if (backtickContext) {
+          let runEnd = j;
+          while (runEnd < end && command[runEnd] === '\\') runEnd++;
+          const run = runEnd - j;
+          const next = runEnd < end ? command[runEnd] : '';
+          result += command.slice(j, runEnd);
+          if ((next === '$' || next === '`') && Math.floor(run / 2) % 2 === 1) {
+            result += next;
+            j = runEnd;
+          } else {
+            j = runEnd - 1;
+          }
+          continue;
+        }
         result += c + command[j + 1];
         j++;
         continue;
       }
-      if (c === '$' && command[j + 1] === '(') {
-        const close = findSubstitutionEnd(j + 1, '(');
-        if (close < end) {
-          const raw = command.slice(j + 2, close);
-          result += '$(' + (command[j + 2] === '(' ? normalizeArithmeticChild(raw) : normalizeChild(raw)) + ')';
-          j = close;
-          continue;
+      if (c === '$') {
+        let next = j + 1;
+        while (next + 1 < end && command[next] === '\\' && command[next + 1] === '\n') next += 2;
+        if (command[next] === '(') {
+          const close = findSubstitutionEnd(next, '(');
+          if (close < end) {
+            const raw = command.slice(next + 1, close);
+            result += '$(' + (command[next + 1] === '(' ? normalizeArithmeticChild(raw) : normalizeChild(raw)) + ')';
+            j = close;
+            continue;
+          }
+        } else if (command[next] === '{') {
+          const close = findSubstitutionEnd(next, '{');
+          if (close < end) {
+            result += '${' + normalizeParameterChildren(next + 1, close) + '}';
+            j = close;
+            continue;
+          }
         }
       }
       if (c === '`') {
@@ -1565,7 +1604,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         afterListOperator = false;
       } else {
         out += unquotedHeredocSpans.has(i)
-          ? normalizeUnquotedHeredocBody(i, end)
+          ? normalizeUnquotedHeredocBody(i, end, backtickHeredocSpans.has(i))
           : command.slice(i, end);
         i = end - 1;
         pendingSpace = false;
