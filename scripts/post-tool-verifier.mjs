@@ -1097,7 +1097,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
   let message = '';
   const normalizedToolName = isAgentDelegationTool(toolName)
     ? `${toolName[0].toUpperCase()}${toolName.slice(1).toLowerCase()}`
-    : toolName;
+    : (/^bash$/i.test(toolName) ? 'Bash' : toolName); // a lowercase "bash" name gets the same failure checks as "Bash"
 
   switch (normalizedToolName) {
     case 'Bash':
