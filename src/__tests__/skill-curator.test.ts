@@ -10,6 +10,7 @@ import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { markSkillsInjected } from '../hooks/learner/bridge.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../lib/file-lock.js';
 import {
   DEFAULT_CURATION_CONFIG,
   applyCuration,
@@ -19,6 +20,7 @@ import {
   latestArchiveOf,
   listArchived,
   markCurationRun,
+  moveFileExclusive,
   planCuration,
   purgeArchived,
   readLedger,
@@ -434,6 +436,84 @@ describe('restore and archive (review fix)', () => {
     expect(existsSync(path)).toBe(true);
     expect(existsSync(archive)).toBe(false);
     expect(readLedger().some((row) => row.action === 'restore' && row.path === path)).toBe(true);
+  });
+
+  it('rolls back a copy-style compat entry when the restore ledger append fails', async () => {
+    const claudeDir = join(tmp, 'claude-copy-rollback');
+    const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    vi.resetModules();
+    try {
+      const learnedDir = join(claudeDir, 'skills', 'omc-learned');
+      const learned = join(learnedDir, 'copy.md');
+      const compat = join(claudeDir, 'skills', 'copy', 'SKILL.md');
+      mkdirSync(learnedDir, { recursive: true });
+      writeFileSync(learned, skillBody('copy', 'extracted'));
+      const curator = await import('../hooks/learner/curator.js');
+      curator.recordSkillUsage([learned], NOW - DAY);
+      const archive = curator.archiveSkill(learned, NOW);
+      mkdirSync(dirname(compat), { recursive: true });
+      writeFileSync(compat, skillBody('copy', 'extracted'));
+      const { ledgerFile } = curator.skillCuratorPaths();
+      rmSync(ledgerFile, { force: true });
+      mkdirSync(ledgerFile);
+
+      expect(() => curator.restoreSkill(archive, learned, NOW)).toThrow();
+      expect(existsSync(learned)).toBe(false);
+      expect(existsSync(archive)).toBe(true);
+      expect(existsSync(compat)).toBe(false);
+      expect(curator.readSkillUsage()[learned]?.state).toBe('archived');
+    } finally {
+      if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+      vi.resetModules();
+    }
+  });
+
+  it('does not overwrite an existing destination when moving a file exclusively', () => {
+    const dir = join(tmp, 'exclusive-move');
+    mkdirSync(dir, { recursive: true });
+    const first = join(dir, 'first.md');
+    const second = join(dir, 'second.md');
+    const destination = join(dir, 'destination.md');
+    writeFileSync(first, 'FIRST');
+    writeFileSync(second, 'SECOND');
+
+    moveFileExclusive(first, destination);
+    expect(() => moveFileExclusive(second, destination)).toThrow();
+    expect(existsSync(first)).toBe(false);
+    expect(existsSync(second)).toBe(true);
+    expect(readFileSync(destination, 'utf8')).toBe('FIRST');
+  });
+
+  it('serializes archiveSkill under the archive-directory lock', () => {
+    const path = writeUserSkill('locked-archive', 'extracted', NOW);
+    const { archiveDir } = skillCuratorPaths();
+    const lock = acquireFileLockSync(lockPathFor(join(archiveDir, '.archive')));
+    expect(lock).not.toBeNull();
+    try {
+      expect(() => archiveSkill(path, NOW)).toThrow(/lock/i);
+    } finally {
+      if (lock) releaseFileLockSync(lock);
+    }
+    expect(existsSync(path)).toBe(true);
+    expect(listArchived()).toEqual([]);
+  });
+
+  it('keeps valid ledger rows before a torn append and appends new rows cleanly after it', () => {
+    const firstPath = writeUserSkill('torn-first', 'extracted', NOW - DAY);
+    const firstArchive = archiveSkill(firstPath, NOW);
+    const { ledgerFile } = skillCuratorPaths();
+    const existing = readFileSync(ledgerFile, 'utf8');
+    writeFileSync(ledgerFile, `${existing}{"action":"archive","path":"torn`);
+
+    expect(readLedger()).toHaveLength(1);
+    expect(latestArchiveOf(firstPath)?.archive).toBe(firstArchive);
+
+    const secondPath = writeUserSkill('torn-second', 'extracted', NOW - DAY);
+    const secondArchive = archiveSkill(secondPath, NOW + 1000);
+    expect(readLedger()).toHaveLength(2);
+    expect(latestArchiveOf(secondPath)?.archive).toBe(secondArchive);
   });
 
   it('finds the latest archive of a skill by its path when another nested skill has the same file name', () => {

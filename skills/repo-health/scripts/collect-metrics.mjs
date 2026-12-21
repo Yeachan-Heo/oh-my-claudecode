@@ -13,7 +13,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -25,6 +25,63 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const WINDOW_DAYS = 7;
 const GH_LIMIT = '1000';
+const LOCK_STALE_MS = 30_000;
+const LOCK_TIMEOUT_MS = 2_000;
+const LOCK_RETRY_MS = 50;
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* spin fallback */ }
+  }
+}
+
+function lockOwnerAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function isStaleLock(lockPath) {
+  try {
+    if (Date.now() - statSync(lockPath).mtimeMs < LOCK_STALE_MS) return false;
+    const payload = JSON.parse(readFileSync(lockPath, 'utf8'));
+    return !lockOwnerAlive(payload.pid);
+  } catch {
+    return false;
+  }
+}
+
+function acquireSeriesLock(lockPath) {
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (true) {
+    try {
+      const fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+      try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        try { unlinkSync(lockPath); } catch { /* lock already gone */ }
+      };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for series lock: ${lockPath}`);
+      if (isStaleLock(lockPath)) {
+        try { unlinkSync(lockPath); } catch { /* another process reaped it */ }
+        continue;
+      }
+      sleepSync(LOCK_RETRY_MS);
+    }
+  }
+}
 
 function utcToday() {
   return new Date().toISOString().slice(0, 10);
@@ -145,33 +202,38 @@ function buildRow(date) {
 
 function appendRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
-  const existing = existsSync(out) ? readFileSync(out, 'utf8') : '';
-  const lines = existing.trimEnd() === '' ? [] : existing.trimEnd().split('\n');
-  const hasHeader = lines[0] === HEADER;
-  const data = hasHeader ? lines.slice(1) : lines;
-  const date = row.split(',', 1)[0];
-  let replaced = false;
-  const rows = [];
-  for (const line of data) {
-    if (line.split(',', 1)[0] === date) {
-      if (!replaced) {
-        rows.push(row);
-        replaced = true;
-      }
-    } else {
-      rows.push(line);
-    }
-  }
-  if (!replaced) rows.push(row);
-  const header = hasHeader || lines.length === 0 ? `${HEADER}\n` : '';
-  const next = `${header}${rows.map((line) => `${line}\n`).join('')}`;
-  const temp = `${out}.tmp-${process.pid}-${Date.now()}`;
+  const release = acquireSeriesLock(`${out}.lock`);
   try {
-    writeFileSync(temp, next);
-    renameSync(temp, out);
-  } catch (error) {
-    try { unlinkSync(temp); } catch { /* no temp to remove */ }
-    throw error;
+    const existing = existsSync(out) ? readFileSync(out, 'utf8') : '';
+    const lines = existing.trimEnd() === '' ? [] : existing.trimEnd().split('\n');
+    const hasHeader = lines[0] === HEADER;
+    const data = hasHeader ? lines.slice(1) : lines;
+    const date = row.split(',', 1)[0];
+    let replaced = false;
+    const rows = [];
+    for (const line of data) {
+      if (line.split(',', 1)[0] === date) {
+        if (!replaced) {
+          rows.push(row);
+          replaced = true;
+        }
+      } else {
+        rows.push(line);
+      }
+    }
+    if (!replaced) rows.push(row);
+    const header = hasHeader || lines.length === 0 ? `${HEADER}\n` : '';
+    const next = `${header}${rows.map((line) => `${line}\n`).join('')}`;
+    const temp = `${out}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      writeFileSync(temp, next);
+      renameSync(temp, out);
+    } catch (error) {
+      try { unlinkSync(temp); } catch { /* no temp to remove */ }
+      throw error;
+    }
+  } finally {
+    release();
   }
 }
 

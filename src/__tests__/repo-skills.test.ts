@@ -371,6 +371,24 @@ esac
     }
   });
 
+  it('waits for the per-series lock and preserves the CSV when the lock is held', () => {
+    const seriesDir = join(root, 'locked-series');
+    mkdirSync(seriesDir, { recursive: true });
+    const out = join(seriesDir, 'metrics-timeseries.csv');
+    writeFileSync(out, `${CSV_HEADER}\n2026-12-15,1,1,0,,0\n`);
+    const before = readFileSync(out, 'utf8');
+    const lockPath = `${out}.lock`;
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+    try {
+      const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+      expect(result.status).toBe(2);
+      expect(result.stderr).toMatch(/timed out waiting for series lock/);
+      expect(readFileSync(out, 'utf8')).toBe(before);
+    } finally {
+      rmSync(lockPath, { force: true });
+    }
+  });
+
   it('exits 2 and preserves the existing CSV when the replacement cannot be written', () => {
     if (IS_ROOT) return;
     const lockedDir = join(root, 'read-only-series');

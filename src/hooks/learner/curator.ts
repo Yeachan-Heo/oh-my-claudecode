@@ -5,12 +5,13 @@
  * State lives under the global OMC state directory, outside every skill directory, so the skill finder never sees it.
  */
 
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
+import { appendFileSync, constants as fsConstants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { basename, dirname, join } from 'path';
 
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { parseJsonLines } from '../../lib/jsonl.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import {
   ensureClaudeCodeUserSkillCompat,
@@ -230,10 +231,7 @@ export interface LedgerRow {
 
 export function readLedger(): LedgerRow[] {
   try {
-    return readFileSync(skillCuratorPaths().ledgerFile, 'utf8')
-      .split('\n')
-      .filter((line) => line.trim() !== '')
-      .map((line) => JSON.parse(line) as LedgerRow);
+    return parseJsonLines<LedgerRow>(readFileSync(skillCuratorPaths().ledgerFile, 'utf8'));
   } catch {
     return [];
   }
@@ -242,7 +240,14 @@ export function readLedger(): LedgerRow[] {
 function appendLedger(row: LedgerRow): void {
   const { ledgerFile } = skillCuratorPaths();
   mkdirSync(dirname(ledgerFile), { recursive: true });
-  appendFileSync(ledgerFile, `${JSON.stringify(row)}\n`);
+  let prefix = '';
+  try {
+    const existing = readFileSync(ledgerFile, 'utf8');
+    if (existing.length > 0 && !existing.endsWith('\n')) prefix = '\n';
+  } catch {
+    // Missing ledger: start a new file.
+  }
+  appendFileSync(ledgerFile, `${prefix}${JSON.stringify(row)}\n`);
 }
 
 export function sha256Hex(bytes: Buffer): string {
@@ -258,6 +263,18 @@ export function moveFile(from: string, to: string): void {
     if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
     copyFileSync(from, to);
     unlinkSync(from);
+  }
+}
+
+/** Moves a file without overwriting the destination: the destination is reserved atomically and a competing move fails. */
+export function moveFileExclusive(from: string, to: string): void {
+  mkdirSync(dirname(to), { recursive: true });
+  copyFileSync(from, to, fsConstants.COPYFILE_EXCL);
+  try {
+    unlinkSync(from);
+  } catch (error) {
+    try { unlinkSync(to); } catch { /* best-effort rollback */ }
+    throw error;
   }
 }
 
@@ -297,7 +314,7 @@ export function restoreSkill(archive: string, path: string, now: number): void {
   if (existsSync(path)) throw new Error(`already exists: ${path}`);
   // Parse the usage file before consuming the archive, so a corrupt file cannot strand the restore.
   readSkillUsage();
-  moveFile(archive, path);
+  moveFileExclusive(archive, path);
   const compatName = omcLearnedCompatName(path);
   let compatCreated = false;
   let previousRecord: SkillUsageRecord | undefined;
@@ -314,10 +331,11 @@ export function restoreSkill(archive: string, path: string, now: number): void {
     if (compatName !== null) compatCreated = ensureClaudeCodeUserSkillCompat(compatName, path);
     appendLedger({ action: 'restore', path, archive, at: now });
   } catch (error) {
+    try { moveFileExclusive(path, archive); } catch { /* best-effort rollback */ }
     if (compatCreated && compatName !== null) {
-      try { removeClaudeCodeUserSkillCompat(compatName, path, archive); } catch { /* best-effort rollback */ }
+      const compatSource = existsSync(archive) ? archive : path;
+      try { removeClaudeCodeUserSkillCompat(compatName, path, compatSource); } catch { /* best-effort rollback */ }
     }
-    try { moveFile(path, archive); } catch { /* best-effort rollback */ }
     if (usageUpdated) {
       try {
         updateUsage((usage) => {
@@ -350,27 +368,30 @@ export function setUsageState(path: string, state: SkillUsageRecord['state']): v
  */
 export function archiveSkill(path: string, now: number): string {
   const { archiveDir } = skillCuratorPaths();
-  const sha256 = sha256Hex(readFileSync(path));
-  let target = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
-  for (let suffix = 1; existsSync(target); suffix += 1) {
-    target = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
-  }
-  moveFile(path, target);
-  try {
-    appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
-  } catch (error) {
-    // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
-    moveFile(target, path);
-    throw error;
-  }
-  // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
-  const compatName = omcLearnedCompatName(path);
-  if (compatName !== null) {
-    removeClaudeCodeUserSkillCompat(compatName, path, target);
-    removeEmptyOmcLearnedSourceDir(path);
-  }
-  setUsageState(path, 'archived');
-  return target;
+  // Serialize name selection and the move across processes so two archives cannot pick the same destination.
+  return withFileLockSync(lockPathFor(join(archiveDir, '.archive')), () => {
+    const sha256 = sha256Hex(readFileSync(path));
+    let target = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
+    for (let suffix = 1; existsSync(target); suffix += 1) {
+      target = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
+    }
+    moveFile(path, target);
+    try {
+      appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
+    } catch (error) {
+      // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
+      moveFile(target, path);
+      throw error;
+    }
+    // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
+    const compatName = omcLearnedCompatName(path);
+    if (compatName !== null) {
+      removeClaudeCodeUserSkillCompat(compatName, path, target);
+      removeEmptyOmcLearnedSourceDir(path);
+    }
+    setUsageState(path, 'archived');
+    return target;
+  }, { timeoutMs: 2000 });
 }
 
 /** Applies a plan: archives the `archive` entries and updates the stale state of the others. */
