@@ -143,9 +143,11 @@ describe('dap.json of the project and of the user', () => {
     expect(loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file')).adapters).not.toHaveProperty('rdbg');
   });
 
-  it('runs debugpy in isolated mode so a project cannot shadow the installed adapter', () => {
+  it('runs debugpy without the project cwd on sys.path and keeps user-site packages', () => {
     const { debugpy } = loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file')).adapters;
-    expect(debugpy.args).toEqual(['-I', '-m', 'debugpy.adapter']);
+    expect(debugpy.args.slice(0, 1)).toEqual(['-c']);
+    expect(debugpy.args[1]).toContain('p not in ("", ".")');
+    expect(debugpy.args[1]).toContain('run_module("debugpy.adapter"');
   });
 });
 

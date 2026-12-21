@@ -134,8 +134,11 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
   },
   debugpy: {
     command: 'python3',
-    // -I is isolated mode (Python 3.4+): no cwd on sys.path and no PYTHON* environment, so a project cannot shadow debugpy.
-    args: ['-I', '-m', 'debugpy.adapter'],
+    // A -c bootstrap, not -m: it drops the cwd that Python prepends while keeping user-site packages, which -I/-s would drop.
+    args: [
+      '-c',
+      'import runpy, sys; sys.path[:] = [p for p in sys.path if p not in ("", ".")]; runpy.run_module("debugpy.adapter", run_name="__main__", alter_sys=True)',
+    ],
     connectMode: 'stdio',
     fileTypes: ['.py'],
     rootMarkers: ['pyproject.toml', 'setup.py', 'requirements.txt', 'Pipfile'],
