@@ -10,7 +10,7 @@ import { homedir, userInfo } from 'os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { acquireFileLockSync, releaseFileLockSync, withFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
-import { resolveOmcPath } from '../../lib/worktree-paths.js';
+import { resolveOmcPath, getUserOmcPath } from '../../lib/worktree-paths.js';
 import {
   PARENT_HOLDER,
   branchHolder,
@@ -64,13 +64,14 @@ export function sandboxLockPathFor(registryPath: string): string {
       : createHash('sha256').update(process.env.USER ?? process.env.USERNAME ?? 'user').digest('hex').slice(0, 16);
   const candidates: string[] = [];
   try {
-    candidates.push(join(userInfo().homedir, '.omc', 'sandbox-locks', scope));
+    const accountHome = userInfo().homedir;
+    if (accountHome) candidates.push(getUserOmcPath(accountHome, 'sandbox-locks', scope));
   } catch {
     // Fall through to the environment home.
   }
   try {
     const home = homedir();
-    if (home) candidates.push(join(home, '.omc', 'sandbox-locks', scope));
+    if (home) candidates.push(getUserOmcPath(home, 'sandbox-locks', scope));
   } catch {
     // Fall through to the shared temporary root.
   }
