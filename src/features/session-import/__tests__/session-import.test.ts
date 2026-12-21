@@ -291,6 +291,32 @@ describe('session import: Codex rollout', () => {
     expect(readFileSync(tool.documentPath, 'utf8')).not.toContain('violet-canary-tool');
   });
 
+  it('redacts decoded fallback tool arguments before serializing them', () => {
+    const source = join(root, 'args-fallback.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'call the http tool'),
+        {
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'http',
+            arguments: JSON.stringify({ headers: { Authorization: 'Basic \x1b[31mdXNlcjpwYXNz\x1b[0m' } }),
+          },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('dXNlcjpwYXNz');
+    expect(document).not.toContain('\\u001b');
+  });
+
   it('strips ANSI escapes before masking a coloured Authorization credential', () => {
     const source = join(root, 'coloured-auth.jsonl');
     writeFileSync(

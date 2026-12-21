@@ -19,21 +19,22 @@ function textFromContent(content: unknown): string {
   return parts.join('\n');
 }
 
-function summarizeArguments(args: unknown): string {
+function summarizeArguments(args: unknown, redact: (text: string) => string): string {
   if (typeof args !== 'string' || args.length === 0) return '';
   const trimmed = args.trim();
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (isRecord(parsed)) {
       const { command, cmd, path, file_path: filePath, input, query } = parsed;
-      if (Array.isArray(command) && command.every((part) => typeof part === 'string')) return command.join(' ');
-      if (typeof command === 'string') return command;
-      for (const value of [cmd, path, filePath, input, query]) if (typeof value === 'string') return value;
+      if (Array.isArray(command) && command.every((part) => typeof part === 'string')) return redact(command.join(' '));
+      if (typeof command === 'string') return redact(command);
+      for (const value of [cmd, path, filePath, input, query]) if (typeof value === 'string') return redact(value);
     }
+    return redactJsonEvidence(parsed, redact);
   } catch {
     // Not JSON: the bounded raw form is the evidence.
   }
-  return trimmed;
+  return redact(trimmed);
 }
 
 /** Codex framing that a user-role response item carries ahead of the first turn: context the provider adds, not conversation. */
@@ -188,8 +189,10 @@ export function parseCodexRollout(text: string): ParsedImport {
           case 'function_call':
           case 'custom_tool_call': {
             const name = builder.redact(typeof payload.name === 'string' ? payload.name : 'tool');
-            const argsText = payload.type === 'function_call' ? summarizeArguments(payload.arguments) : String(payload.input ?? '');
-            const summary = boundEvidence(builder.redact(argsText));
+            const argsText = payload.type === 'function_call'
+              ? summarizeArguments(payload.arguments, (text) => builder.redact(text))
+              : builder.redact(String(payload.input ?? ''));
+            const summary = boundEvidence(argsText);
             builder.addEvidence(summary ? `$ ${name} ${summary}` : `$ ${name}`);
             break;
           }
