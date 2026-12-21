@@ -152,8 +152,8 @@ function dirtySubmodules(root: string, excludes: readonly string[], timeoutMs?: 
 }
 
 /**
- * Initialized submodules whose checked-out commit no remote-tracking ref contains. A fork initializes a submodule
- * from its remote, so a commit that exists only in the local clone cannot be fetched there.
+ * Initialized submodules whose checked-out commit no `origin` remote-tracking ref contains. A fork initializes a
+ * submodule from its configured remote (origin), so a commit that only a secondary remote has cannot be fetched there.
  */
 function unpublishedSubmodules(root: string, excludes: readonly string[], timeoutMs?: number): string[] {
   // A managed checkout staged as a gitlink has no .gitmodules mapping, which makes an unscoped submodule status
@@ -169,7 +169,7 @@ function unpublishedSubmodules(root: string, excludes: readonly string[], timeou
     const [, , sha, path] = match;
     const refs = git(
       root,
-      ['-C', join(root, path), 'for-each-ref', '--contains', sha, '--format=%(refname)', 'refs/remotes/'],
+      ['-C', join(root, path), 'for-each-ref', '--contains', sha, '--format=%(refname)', 'refs/remotes/origin/'],
       timeoutMs,
     );
     if (!refs) unpublished.push(path);
@@ -322,7 +322,7 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         if (unpublished.length > 0) {
           throw new SandboxError(
             'unpublished_submodule',
-            `submodule worktree is at a commit no remote ref contains: ${unpublished.join(', ')}; push or fetch it, then snapshot again`,
+            `submodule worktree is at a commit its origin remote refs do not contain: ${unpublished.join(', ')}; push or fetch it, then snapshot again`,
           );
         }
         const embedded = embeddedRepositories(root, gitTimeoutMs);

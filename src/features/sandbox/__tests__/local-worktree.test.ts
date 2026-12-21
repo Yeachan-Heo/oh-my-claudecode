@@ -150,6 +150,35 @@ describe('local_worktree sandbox provider', () => {
     }
   });
 
+  it('rejects a submodule commit only a secondary remote has', () => {
+    const subSource = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-sub-')));
+    const secondary = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-remote-')));
+    try {
+      for (const source of [subSource, secondary]) {
+        git(source, ['init', '-q']);
+        git(source, ['config', 'user.email', 'owner@example.invalid']);
+        git(source, ['config', 'user.name', 'owner']);
+        writeFileSync(join(source, 's.txt'), `${source}\n`);
+        git(source, ['add', 's.txt']);
+        git(source, ['commit', '-q', '-m', 'init']);
+      }
+      git(repo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', subSource, 'mod']);
+      git(repo, ['commit', '-q', '-m', 'add submodule']);
+      const mod = join(repo, 'mod');
+      git(mod, ['remote', 'add', 'secondary', secondary]);
+      git(mod, ['-c', 'protocol.file.allow=always', 'fetch', '-q', 'secondary']);
+      const secondaryHead = git(secondary, ['rev-parse', 'HEAD']);
+      git(mod, ['checkout', '-q', '--detach', secondaryHead]);
+      const provider = createLocalWorktreeProvider(repo);
+
+      // The fork fetches from origin, which does not contain the secondary remote's commit.
+      expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('unpublished_submodule');
+    } finally {
+      rmSync(subSource, { recursive: true, force: true });
+      rmSync(secondary, { recursive: true, force: true });
+    }
+  });
+
   it('snapshots a sparse checkout with the sandbox files outside its cone', () => {
     // The registry lock and the sandboxes directory sit under `.omc`, which is outside the cone and not ignored.
     git(repo, ['sparse-checkout', 'set', '--no-cone', '/a.txt']);
