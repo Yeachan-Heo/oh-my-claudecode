@@ -808,6 +808,11 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         rmSync(path.join(configDir, 'omc.md'));
+        // Removing the managed block deletes a fence opener inside it, making the retired import after it live again.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n~~~\n<!-- OMC:END -->\n@omc.md\n~~~\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
         // A blank line without the blockquote prefix ends the quote and its fence, so the next quote's import is live.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '> ```\n> code\n\n> **Rules** @omc.md\n');
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
@@ -854,6 +859,16 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // A raw HTML block opened in a list item ends with that item too, even when it opens on a continuation line.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  <pre>\n  open\n- # **Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A raw-text closer on a sibling item does not consume that sibling's heading import.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  <pre>\n  open\n- # **Rules** @omc.md </pre>\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
+        // A nested list item tracks its own content column, so a heading indented to it stays prose.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- outer\n    - inner\n\n      # **Rules** @omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
         // A block-tag HTML block follows its owning item the same way.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  <div>example</div>\n- # **Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
@@ -888,6 +903,11 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // A comment delimiter inside an inline HTML attribute opens no comment, so the import after it is live.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '<span title="<!--">Rules</span> @omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
+        // A backtick in an inline HTML attribute does not pair with a stray backtick and hide the import after the tag.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<span title="`">Rules</span> @omc.md `\n');
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         rmSync(path.join(configDir, 'omc.md'));

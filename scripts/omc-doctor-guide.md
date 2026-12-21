@@ -187,31 +187,50 @@ const stripCode = (text) => {
     const marker = body.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
     return Boolean(marker) && marker[1].length < fence.listColumn;
   };
+  const markerInfo = (line) => {
+    const body = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
+    const marker = body.match(/^([ \t]*)((?:[*+-])|(?:\d{1,9}[.)]))([ \t]+)/);
+    if (!marker) return null;
+    let indent = 0;
+    for (const character of marker[1]) indent += character == '\t' ? 4 : 1;
+    return { indent, contentCol: indent + marker[2].length + marker[3].length };
+  };
   const containerKey = (line) => {
     const quote = (line.match(/^(?: {0,3}>[ \t]?)+/) || [''])[0];
-    const marker = line.slice(quote.length).match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
-    return `${(quote.match(/>/g) || []).length}:${marker ? marker[1].length : -1}`;
+    const marker = markerInfo(line);
+    return `${(quote.match(/>/g) || []).length}:${marker ? marker.indent : -1}`;
   };
-  const listStartOf = (line) => /^(?: {0,3}>[ \t]?)*(?: {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/.test(line);
+  const listStartOf = (line) => markerInfo(line) != null;
   const headingLine = (line) => {
     const body = fenceSource(line);
     return /^ {0,3}#{1,6}(?:[ \t]|$)/.test(body) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|-+|=+) *$/.test(body);
   };
   const blankLine = (line) => /^[ \t]*$/.test(fenceSource(line));
   const itemMarkerIndent = (line) => {
-    const body = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
-    const marker = body.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
-    return marker ? marker[1].length : -1;
+    const marker = markerInfo(line);
+    return marker ? marker.indent : -1;
   };
   const itemContentColumn = (line) => {
-    const body = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
-    const marker = body.match(/^( {0,3}(?:[*+-]|\d{1,9}[.)]))([ \t]+)/);
-    return marker ? marker[1].length + marker[2].length : -1;
+    const marker = markerInfo(line);
+    return marker ? marker.contentCol : -1;
   };
   const indentWidth = (line) => {
     let width = 0;
     for (const character of line.match(/^[ \t]*/)[0]) width += character == '\t' ? 4 : 1;
     return width;
+  };
+  const deindentLine = (line) => {
+    if (currentItemCol <= 0) return line;
+    const quote = (line.match(/^(?: {0,3}>[ \t]?)+/) || [''])[0];
+    const rest = line.slice(quote.length);
+    let remove = 0, width = 0;
+    while (remove < rest.length && width < currentItemCol) {
+      if (rest[remove] === ' ') width += 1;
+      else if (rest[remove] === '\t') width += 4;
+      else break;
+      remove += 1;
+    }
+    return quote + rest.slice(remove);
   };
   const codeIndented = (line) => indentWidth(line) >= (currentItemCol >= 0 ? currentItemCol + 4 : 4);
   const itemEnded = (line) => {
@@ -258,6 +277,7 @@ const stripCode = (text) => {
   let code = 0;
   let rawTag = null;
   let rawTagItem = -1;
+  const itemStack = [];
   let currentItem = -1;
   let currentItemCol = -1;
   let rawUntil = null;
@@ -330,10 +350,12 @@ const stripCode = (text) => {
   };
   for (let line of lines) {
     if (rawTag) {
-      if (new RegExp(`</${rawTag}>`, 'i').test(line)) { rawTag = null; rawTagItem = -1; continue; }
       const indent = itemMarkerIndent(line);
       const sibling = rawTagItem >= 0 && indent >= 0 && indent <= rawTagItem;
-      if (!sibling && !itemEnded(line) && containerContinues(line)) continue;
+      if (!sibling && !itemEnded(line) && containerContinues(line)) {
+        if (new RegExp(`</${rawTag}>`, 'i').test(line)) { rawTag = null; rawTagItem = -1; }
+        continue;
+      }
       rawTag = null;
       rawTagItem = -1;
     }
@@ -372,19 +394,34 @@ const stripCode = (text) => {
       if (definition) continue;
     }
     // An inline-code span cannot continue across a blank line, a heading, a thematic break, a Setext underline, or a new container or list item.
-    const blockLine = headingLine(line);
+    const blockLine = headingLine(deindentLine(line));
     const key = containerKey(line);
     const depth = Number(key.split(':')[0]);
-    const newItem = listStartOf(line);
-    if (!/^[ \t]*$/.test(line)) {
+    const marker = markerInfo(line);
+    const rawBlankLine = /^[ \t]*$/.test(line);
+    let newItem = false;
+    if (!rawBlankLine) {
+      const bodyIndent = indentWidth(line.replace(/^(?: {0,3}>[ \t]?)+/, ''));
+      if (marker) {
+        while (itemStack.length && itemStack[itemStack.length - 1].contentCol > marker.indent) itemStack.pop();
+        const base = itemStack.length ? itemStack[itemStack.length - 1].contentCol : 0;
+        if (marker.indent - base <= 3) {
+          itemStack.push({ markerCol: marker.indent, contentCol: marker.contentCol });
+          newItem = true;
+        }
+      } else {
+        while (itemStack.length && itemStack[itemStack.length - 1].markerCol >= bodyIndent) itemStack.pop();
+      }
+      currentItem = itemStack.length ? itemStack[itemStack.length - 1].markerCol : -1;
+      currentItemCol = itemStack.length ? itemStack[itemStack.length - 1].contentCol : -1;
+    }
+    if (!rawBlankLine) {
       if (newItem && commentItem) { comment = false; commentItem = false; }
       if (depth < lastDepth) { comment = false; commentItem = false; code = 0; }
       else if (key != lastKey) code = 0;
       lastDepth = depth;
       lastKey = key;
     }
-    if (newItem) { currentItem = itemMarkerIndent(line); currentItemCol = itemContentColumn(line); }
-    else if (!/^[ \t]*$/.test(line) && currentItem >= 0 && line.length - line.trimStart().length <= currentItem) { currentItem = -1; currentItemCol = -1; }
     if (code && (/^[ \t]*$/.test(line) || blockLine || newItem)) code = 0;
     // A fenced code block interrupts a paragraph, so its opener is read before an open inline-code span suppresses blocks.
     if (openFence(line)) continue;
@@ -431,23 +468,24 @@ const stripCode = (text) => {
     const hadComment = comment;
     const stripped = withoutComments(line);
     if (!hadComment && comment && (newItem || currentItem >= 0)) commentItem = true;
+    const contentLine = deindentLine(stripped);
     const blank = /^[ \t]*$/.test(stripped);
     const indented = codeIndented(stripped);
     if (inIndented) {
       if (blank || indented) continue;
       inIndented = false;
       inParagraph = true;
-      active.push(stripped);
+      active.push(contentLine);
       continue;
     }
     if (indented) {
-      if (inParagraph) active.push(stripped);
+      if (inParagraph) active.push(contentLine);
       else inIndented = true;
       continue;
     }
     if (blank) { inParagraph = false; active.push(stripped); continue; }
-    active.push(stripped);
-    inParagraph = !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(stripped);
+    active.push(contentLine);
+    inParagraph = !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(contentLine);
     if (blockLine) code = 0;
   }
   const stripInlineCode = (text) => {
@@ -457,6 +495,26 @@ const stripCode = (text) => {
         out += text.slice(at, at + 2);
         at += 2;
         continue;
+      }
+      if (text[at] === '<') {
+        let end = -1;
+        if (text.startsWith('<!-->', at)) end = at + 5;
+        else if (text.startsWith('<!--->', at)) end = at + 6;
+        else if (text.startsWith('<!--', at)) { const close = text.indexOf('-->', at + 4); if (close >= 0) end = close + 3; }
+        else if (text.startsWith('<?', at)) { const close = text.indexOf('?>', at + 2); if (close >= 0) end = close + 2; }
+        else if (/^<!\[CDATA\[/i.test(text.slice(at))) { const close = text.indexOf(']]>', at + 9); if (close >= 0) end = close + 3; }
+        else if (/^<![A-Z]/i.test(text.slice(at))) { const close = text.indexOf('>', at + 2); if (close >= 0) end = close + 1; }
+        else if (/^<\/?[a-z][\w:-]*/i.test(text.slice(at))) {
+          let pos = at + 1, quote = '';
+          while (pos < text.length && !(text[pos] === '>' && !quote)) {
+            const character = text[pos];
+            if (quote) { if (character === quote) quote = ''; }
+            else if (character === '"' || character === "'") quote = character;
+            pos += 1;
+          }
+          if (text[pos] === '>') end = pos + 1;
+        }
+        if (end > at) { out += text.slice(at, end); at = end; continue; }
       }
       if (text[at] === '`') {
         let end = at;
@@ -524,9 +582,13 @@ while (queue.length) {
   } else if (path.resolve(item.file) != defaultCompanion && (/<!--\s*OMC:(?:START|END|VERSION)\b/i.test(text) || hasLegacy)) {
     refuse(IMPORT_REFUSAL);
   }
-  const prose = stripCode(text);
-  if (real === rootReal && endsHidden && lstatPresent(defaultCompanion)) refuse('its content ends inside an open code fence, HTML comment, or raw HTML block, and the companion layout appends the @CLAUDE-omc.md import after that block, where it would not load; close the block in CLAUDE.md, then retry.');
-  if (real === rootReal && lstatPresent(defaultCompanion)) {
+  let scannedText = text;
+  if (real === rootReal) {
+    const companionPresent = lstatPresent(defaultCompanion);
+    if (companionPresent) {
+      stripCode(text);
+      if (endsHidden) refuse('its content ends inside an open code fence, HTML comment, or raw HTML block, and the companion layout appends the @CLAUDE-omc.md import after that block, where it would not load; close the block in CLAUDE.md, then retry.');
+    }
     const drop = analysis.markers.managedRanges.map((range) => [range.start, range.end]);
     for (const match of analysis.exactMatches) drop.push([match.start, match.end]);
     const importBlocks = [...text.matchAll(/<!-- OMC:IMPORT:START -->\r?\n@CLAUDE-omc\.md\r?\n<!-- OMC:IMPORT:END -->[^\n]*\n?/g)].map((match) => [match.index, match.index + match[0].length]);
@@ -542,10 +604,15 @@ while (queue.length) {
       at = end;
     }
     rest += text.slice(at);
-    const projected = alreadyOwned ? text : `${rest}${rest.length ? '\n\n' : ''}<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n`;
-    const projectedImports = instructions.instructionImports(projected, baseDir, process.env.HOME || os.homedir(), process.platform, null);
-    if (!projectedImports.some((importPath) => path.resolve(baseDir, importPath) === defaultCompanion)) refuse('its companion layout removes the managed block and appends the @CLAUDE-omc.md import after content that keeps it from loading; close that block or repair CLAUDE.md by hand, then retry.');
+    if (companionPresent) {
+      scannedText = alreadyOwned ? text : `${rest}${rest.length ? '\n\n' : ''}<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n`;
+      const projectedImports = instructions.instructionImports(scannedText, baseDir, process.env.HOME || os.homedir(), process.platform, null);
+      if (!projectedImports.some((importPath) => path.resolve(baseDir, importPath) === defaultCompanion)) refuse('its companion layout removes the managed block and appends the @CLAUDE-omc.md import after content that keeps it from loading; close that block or repair CLAUDE.md by hand, then retry.');
+    } else {
+      scannedText = rest;
+    }
   }
+  const prose = stripCode(scannedText);
   for (const raw of prose.match(/\S+/g) || []) {
     const token = raw.replace(/^[([{]+/, '').replace(/[()[\]{}.,;:!?'"?]+$/, '');
     if (token.startsWith('@') || !/CLAUDE-.*\.md$/i.test(token)) continue;
@@ -554,7 +621,7 @@ while (queue.length) {
   }
   if (item.depth >= 4) continue;
   const notes = [];
-  const imports = instructions.instructionImports(text, baseDir, process.env.HOME || os.homedir(), process.platform, notes);
+  const imports = instructions.instructionImports(scannedText, baseDir, process.env.HOME || os.homedir(), process.platform, notes);
   if (notes.length) {
     if (!notes.every((note) => note.includes('inline markup'))) refuse(IMPORT_REFUSAL);
     const normalized = prose.split('\n').map((line) => line.replace(/^(?: {0,3}>[ \t]?)+/, '')).join('\n');
