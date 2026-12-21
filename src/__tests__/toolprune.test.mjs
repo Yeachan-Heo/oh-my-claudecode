@@ -1,13 +1,16 @@
+/* global process */
 /**
  * Tests for scripts/lib/toolprune.mjs: the proposal of tools a project never uses, the deny rules written to
  * .claude/settings.local.json, the quiet window before SessionStart writes them, and the refusals.
  */
 
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
+import { spawn } from 'child_process';
+import { once } from 'events';
 
 import {
   TOOLPRUNE_CANDIDATES,
@@ -19,6 +22,7 @@ import {
   applyToolPruneAtSessionStart,
   restoreTools,
   toolPruneMode,
+  toolPruneProjectKey,
   toolPruneThresholds,
 } from '../../scripts/lib/toolprune.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
@@ -237,6 +241,42 @@ describe('applyToolPruneAtSessionStart', () => {
       expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
       expect(existsSync(join(repo, '.claude'))).toBe(false);
     });
+  });
+
+  it('keys the quiet check by CLAUDE_PROJECT_DIR when the call comes from a subdirectory: a live session of the project blocks the write', () => {
+    withTempDir((repo) => {
+      const sub = join(repo, 'src');
+      const statsFile = join(repo, 'stats.json');
+      // The quiet sessions were recorded under the subdirectory; the live one under the project root.
+      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+      stats.sessions.live = session(repo, { Read: 1 }, 600);
+      writeFileSync(statsFile, JSON.stringify(stats));
+      expect(applyToolPruneAtSessionStart(sub, { env: { ...APPLY, CLAUDE_PROJECT_DIR: repo }, statsFile, nowSec: NOW })).toBeNull();
+      expect(existsSync(join(sub, '.claude'))).toBe(false);
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
+    });
+  });
+});
+
+describe('toolPruneProjectKey', () => {
+  it('names the project by CLAUDE_PROJECT_DIR, not by the directory of a call', () => {
+    expect(toolPruneProjectKey('/p/src', { CLAUDE_PROJECT_DIR: '/p' })).toBe('/p');
+    expect(toolPruneProjectKey('/p/src', {})).toBe('/p/src');
+  });
+
+  it.skipIf(process.platform !== 'linux')('names the project by the working directory of CLAUDE_PID when CLAUDE_PROJECT_DIR is unset', async () => {
+    // Claude Code exports CLAUDE_PID to the Bash tool but not CLAUDE_PROJECT_DIR; a `cd` moves the shell, not the session process.
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), 'toolprune-pid-')));
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { cwd: repo, stdio: 'ignore' });
+    try {
+      await once(child, 'spawn');
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: String(child.pid) })).toBe(repo);
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: String(child.pid), CLAUDE_PROJECT_DIR: '/p' })).toBe('/p');
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: 'abc' })).toBe(join(repo, 'src'));
+    } finally {
+      child.kill();
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });
 

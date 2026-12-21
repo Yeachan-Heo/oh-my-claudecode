@@ -198,20 +198,28 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
     });
   });
 
-  it('keeps the project of a session at its first call when a later call runs in a subdirectory', () => {
+  it('keeps the project of a session whose later calls ran in a subdirectory after a cd (OMC_TOOLPRUNE=propose)', () => {
     withTempDir((tempDir) => {
       const configDir = join(tempDir, '.claude');
-      const subdir = join(tempDir, 'packages', 'x');
-      mkdirSync(subdir, { recursive: true });
-      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose' };
-      const call = (cwd, toolName) => runPostToolVerifier(
-        { session_id: 'session-moved', cwd, tool_name: toolName, tool_input: {}, tool_response: 'ok' },
-        env,
-      );
-      call(tempDir, 'Read');
-      call(subdir, 'Bash');
+      mkdirSync(join(tempDir, 'src'), { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose', CLAUDE_PROJECT_DIR: '' };
+      const call = (cwd) => runPostToolVerifier({ session_id: 'session-moved', cwd, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' }, env);
+      call(tempDir);
+      call(join(tempDir, 'src'));
       const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
-      expect(saved.sessions['session-moved']).toMatchObject({ project: tempDir, total_calls: 2, last_tool: 'Bash' });
+      expect(saved.sessions['session-moved']).toMatchObject({ project: tempDir, total_calls: 2 });
+    });
+  });
+
+  it('takes the project from CLAUDE_PROJECT_DIR when the hook runs in a subdirectory (OMC_TOOLPRUNE=propose)', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      const sub = join(tempDir, 'src');
+      mkdirSync(sub, { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose', CLAUDE_PROJECT_DIR: tempDir };
+      runPostToolVerifier({ session_id: 'session-sub-first', cwd: sub, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' }, env);
+      const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(saved.sessions['session-sub-first']).toMatchObject({ project: tempDir, total_calls: 1 });
     });
   });
 

@@ -138,9 +138,9 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     expect(trackedEntries('hook-control').map((entry) => entry.path)).toEqual([realpathSync(control)]);
   });
 
-  it('does not track a test file that a Write call created outside the temp dir', () => {
-    // root is the parent of the temp dir (TMPDIR), so this file is outside it. The control under the temp dir is tracked.
-    const outside = file(join(root, 'outside'), 'test_outside.py');
+  it('does not track a test file that a Write call created outside the temp dir, with no git tree around it', () => {
+    // root/outside is outside the hook's TMPDIR and has no .git above it: only the containment rule refuses it.
+    const outside = file(join(root, 'outside'), 'test_o.py');
     created('hook-outside', outside);
     expect(trackedEntries('hook-outside')).toEqual([]);
 
