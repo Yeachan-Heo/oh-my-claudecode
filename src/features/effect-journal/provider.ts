@@ -36,7 +36,7 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
   return new Promise((resolve) => {
     let settled = false;
     let stdout = '';
-    let outputOverflow = false;
+    let invalidOutput = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (result: ProviderCall): void => {
       if (settled) return;
@@ -63,14 +63,21 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
       finish({ ok: false, failure: 'timeout' });
     }, timeoutMs);
 
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
-      if (outputOverflow) return;
-      if (stdout.length + chunk.length > MAX_OUTPUT_CHARS) {
-        outputOverflow = true;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (invalidOutput) return;
+      let text: string;
+      try {
+        text = decoder.decode(chunk, { stream: true });
+      } catch {
+        invalidOutput = true;
         return;
       }
-      stdout += chunk;
+      if (stdout.length + text.length > MAX_OUTPUT_CHARS) {
+        invalidOutput = true;
+        return;
+      }
+      stdout += text;
     });
     child.on('error', () => finish({ ok: false, failure: 'spawn_failed' }));
     child.on('close', (code) => {
@@ -78,11 +85,17 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
         finish({ ok: false, failure: 'exit_code' });
         return;
       }
-      if (outputOverflow) {
+      if (invalidOutput) {
         finish({ ok: false, failure: 'invalid_output' });
         return;
       }
       try {
+        const tail = decoder.decode();
+        if (stdout.length + tail.length > MAX_OUTPUT_CHARS) {
+          finish({ ok: false, failure: 'invalid_output' });
+          return;
+        }
+        stdout += tail;
         finish({ ok: true, value: JSON.parse(stdout) as unknown });
       } catch {
         finish({ ok: false, failure: 'invalid_output' });

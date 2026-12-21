@@ -530,6 +530,26 @@ describe('effect_commit', () => {
     expect(effectFileCount(c, 'release')).toBe(0);
   });
 
+  it('rejects an effect_id over the maximum length as invalid_input', async () => {
+    const c = freshCase();
+    await expect(
+      effectCommit({ ...RELEASE_INPUT, effect_id: 'x'.repeat(201) }, c.options()),
+    ).resolves.toMatchObject({ ok: false, error: 'invalid_input' });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+    expect(effectFileCount(c, 'release')).toBe(0);
+  });
+
+  it('records outcome_unknown when the provider emits invalid UTF-8', async () => {
+    const c = freshCase();
+    setMode(c, 'invalid_utf8');
+    const input = { effect_kind: 'release', effect_id: 'e39', args: { tag: 'v1' } };
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e39')?.state).toBe('outcome_unknown');
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
+  });
+
   it('replays a terminal decision settled during an unconfirmed reread', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e18', args: { tag: 'v1' } };

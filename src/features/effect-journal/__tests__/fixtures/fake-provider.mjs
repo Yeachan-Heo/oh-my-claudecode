@@ -10,7 +10,8 @@
 // deep_projection_array (accept and query answer a receipt whose projection is nested too deeply), nonfinite_projection
 // (accept and query answer a receipt whose projection contains 1e400), gated_describe (describe answers once the
 // describe-gate file exists), describe_mixed_shape (describe lists the strict guarantee with a non-string element),
-// describe_string_readback (describe declares readback as the string 'false').
+// describe_string_readback (describe declares readback as the string 'false'), invalid_utf8 (accept and query write
+// invalid UTF-8 inside the receipt_id string).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -42,6 +43,16 @@ function deepProjectionResponse(effectId, container = 'object') {
 
 function nonFiniteProjectionResponse(effectId) {
   return `{"decision":"accepted","receipt_id":"r-${effectId}","projection":{"amount":1e400}}`;
+}
+
+function writeInvalidUtf8Response() {
+  process.stdout.write(
+    Buffer.concat([
+      Buffer.from('{"decision":"accepted","receipt_id":"bad'),
+      Buffer.from([0xff]),
+      Buffer.from('id","projection":{}}\n'),
+    ]),
+  );
 }
 
 // The decision a mode settles on: rejected and no_change modes answer that decision, every other mode answers accepted.
@@ -83,6 +94,8 @@ if (request.op === 'describe') {
     process.stdout.write(`${deepProjectionResponse(request.effect_id, 'array')}\n`);
   } else if (mode === 'nonfinite_projection') {
     process.stdout.write(`${nonFiniteProjectionResponse(request.effect_id)}\n`);
+  } else if (mode === 'invalid_utf8') {
+    writeInvalidUtf8Response();
   } else if (mode === 'hang') {
     // Never answers: the caller's timeout ends the call.
     setTimeout(() => undefined, 5_000);
@@ -107,6 +120,8 @@ if (request.op === 'describe') {
     process.stdout.write(`${deepProjectionResponse(request.effect_id, 'array')}\n`);
   } else if (mode === 'nonfinite_projection') {
     process.stdout.write(`${nonFiniteProjectionResponse(request.effect_id)}\n`);
+  } else if (mode === 'invalid_utf8') {
+    writeInvalidUtf8Response();
   } else if (mode === 'slow_query') setTimeout(() => respond({ decision: 'unknown' }), 400);
   else if (existsSync(storedPath)) respond(stored());
   else respond({ decision: 'unknown' });

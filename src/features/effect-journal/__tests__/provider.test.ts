@@ -153,6 +153,15 @@ describe('readProviderDecision', () => {
     expect(readProviderDecision(value)).toBeUndefined();
   });
 
+  it('refuses provider output containing invalid UTF-8', async () => {
+    const code = `process.stdout.write(Buffer.concat([Buffer.from('{"receipt_id":"bad'), Buffer.from([0xff]), Buffer.from('"}')]))`;
+    const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
+    await expect(callProvider(command, { op: 'accept' }, 5_000)).resolves.toEqual({
+      ok: false,
+      failure: 'invalid_output',
+    });
+  });
+
   it.each([
     ['an unknown decision', { decision: 'unknown', receipt_id: 'r1', projection: {} }],
     ['a missing receipt', { decision: 'accepted', projection: {} }],
