@@ -1,9 +1,10 @@
-import { spawnSync } from 'child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { spawn, spawnSync } from 'child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { compactPluginSkillPayload } from '../installer/index.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
@@ -46,9 +47,12 @@ describe('repo-health skill', () => {
     expect(readSkill('repo-health')).toContain('gemini-cli/tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md');
   });
 
-  it('runs the collector through the host-substituted, quoted skill directory', () => {
+  it('runs the collector through the skill directory or the compacted plugin-root fallback', () => {
     const body = readSkill('repo-health');
-    expect(body).toContain('node "${CLAUDE_SKILL_DIR}/scripts/collect-metrics.mjs"');
+    expect(body).toContain('"${CLAUDE_SKILL_DIR}"');
+    expect(body).toContain('"${CLAUDE_PLUGIN_ROOT:-}/skill-bodies/repo-health"');
+    expect(body).toContain('"${OMC_PLUGIN_ROOT:-}/skill-bodies/repo-health"');
+    expect(body).toContain('node "$H/scripts/collect-metrics.mjs"');
     expect(body).not.toContain('{skill_dir}');
   });
 });
@@ -126,6 +130,56 @@ function runCollector(fakeDir: string, args: string[], env: NodeJS.ProcessEnv = 
 
 function readRows(path: string): string[] {
   return readFileSync(path, 'utf8').trimEnd().split('\n');
+}
+
+function runCollectorAsync(fakeDir: string, args: string[], env: NodeJS.ProcessEnv = {}) {
+  return new Promise<{ status: number; stderr: string }>((resolve) => {
+    const child = spawn(process.execPath, [COLLECTOR, ...args], {
+      env: { ...process.env, PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}`, ...env },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+    child.once('error', (error) => resolve({ status: 1, stderr: String(error) }));
+    child.once('close', (code) => resolve({ status: code ?? 1, stderr }));
+  });
+}
+
+function writeBarrierGh(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  const script = `#!${process.execPath}
+const fs = require('fs');
+const path = require('path');
+const args = process.argv.slice(2);
+const issues = ${JSON.stringify(ISSUES)};
+const open = ${JSON.stringify(THREE_OPEN_PRS)};
+if (args[0] === 'issue' && args[1] === 'list') {
+  process.stdout.write(JSON.stringify(issues));
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'list') {
+  const state = args.includes('--state') ? args[args.indexOf('--state') + 1] : '';
+  if (state === 'merged') {
+    const barrierDir = process.env.BARRIER_DIR;
+    const count = Number(process.env.BARRIER_COUNT);
+    fs.writeFileSync(path.join(barrierDir, process.pid + '.ready'), '1');
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (fs.readdirSync(barrierDir).filter((name) => name.endsWith('.ready')).length >= count) break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+    process.stdout.write(JSON.stringify([]));
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify(open));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const path = join(dir, 'gh');
+  writeFileSync(path, script);
+  chmodSync(path, 0o755);
 }
 
 function listFilesNamed(root: string, name: string): string[] {
@@ -347,6 +401,59 @@ esac
     const result = runCollector(windowDir, ['--out', out, '--date', '2026-12-16']);
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,2,17,2']);
+  });
+
+  it('recovers a stale series lock concurrently without losing snapshots', async () => {
+    const seriesDir = join(root, 'stale-recovery');
+    mkdirSync(seriesDir, { recursive: true });
+    const out = join(seriesDir, 'metrics-timeseries.csv');
+    const lockPath = `${out}.lock`;
+    writeFileSync(lockPath, JSON.stringify({ pid: -1, timestamp: 0 }));
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, old, old);
+    const ghDir = join(root, 'gh-stale-recovery');
+    writeBarrierGh(ghDir);
+    const barrierDir = join(root, 'stale-barrier');
+    mkdirSync(barrierDir, { recursive: true });
+    const dates = ['2026-12-16', '2026-12-17', '2026-12-18', '2026-12-19', '2026-12-20', '2026-12-21'];
+    const results = await Promise.all(dates.map((date) => runCollectorAsync(
+      ghDir,
+      ['--out', out, '--date', date],
+      { BARRIER_DIR: barrierDir, BARRIER_COUNT: String(dates.length) },
+    )));
+    for (const result of results) expect(result.status, result.stderr).toBe(0);
+    const rows = readRows(out);
+    expect(rows[0]).toBe(CSV_HEADER);
+    expect(rows.slice(1).sort()).toEqual(dates.map((date) => `${date},4,3,0,,2`).sort());
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  it('resolves the collector through the compacted plugin body when CLAUDE_SKILL_DIR is unset', () => {
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'omc-repo-health-plugin-'));
+    try {
+      mkdirSync(join(pluginRoot, 'skills'), { recursive: true });
+      cpSync(join(SKILLS_DIR, 'repo-health'), join(pluginRoot, 'skills', 'repo-health'), { recursive: true });
+      expect(compactPluginSkillPayload(pluginRoot).errors).toEqual([]);
+      const skill = readFileSync(join(SKILLS_DIR, 'repo-health', 'SKILL.md'), 'utf8');
+      const lookup = skill.match(/for H in .*?; done; \[ -n "\$H" \] \|\| exit 1/)?.[0];
+      expect(lookup).toBeDefined();
+      const out = join(root, 'plugin-route.csv');
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        CLAUDE_PLUGIN_ROOT: pluginRoot,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      };
+      delete env.CLAUDE_SKILL_DIR;
+      delete env.OMC_PLUGIN_ROOT;
+      const result = spawnSync('bash', ['-c', `${lookup}\nnode "$H/scripts/collect-metrics.mjs" --out "${out}" --date 2026-12-16`], {
+        encoding: 'utf8',
+        env,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    } finally {
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
   });
 
   it('runs from the standalone installed skill layout', () => {

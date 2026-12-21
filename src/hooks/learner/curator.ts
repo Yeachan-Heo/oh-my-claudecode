@@ -376,20 +376,39 @@ export function archiveSkill(path: string, now: number): string {
       target = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
     }
     moveFile(path, target);
+    const compatName = omcLearnedCompatName(path);
+    let compatRemoved = false;
+    let previousRecord: SkillUsageRecord | undefined;
+    let usageUpdated = false;
     try {
+      // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
+      if (compatName !== null) {
+        compatRemoved = removeClaudeCodeUserSkillCompat(compatName, path, target);
+        removeEmptyOmcLearnedSourceDir(path);
+      }
+      updateUsage((usage) => {
+        previousRecord = usage[path] ? { ...usage[path] } : undefined;
+        const record = usage[path];
+        if (record) record.state = 'archived';
+      });
+      usageUpdated = true;
       appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
     } catch (error) {
-      // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
-      moveFile(target, path);
+      // An archive that failed mid-way must leave a usable, retryable source skill.
+      try { moveFile(target, path); } catch { /* best-effort rollback */ }
+      if (compatRemoved && compatName !== null) {
+        try { ensureClaudeCodeUserSkillCompat(compatName, path); } catch { /* best-effort rollback */ }
+      }
+      if (usageUpdated) {
+        try {
+          updateUsage((usage) => {
+            if (previousRecord) usage[path] = previousRecord;
+            else delete usage[path];
+          });
+        } catch { /* best-effort rollback */ }
+      }
       throw error;
     }
-    // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
-    const compatName = omcLearnedCompatName(path);
-    if (compatName !== null) {
-      removeClaudeCodeUserSkillCompat(compatName, path, target);
-      removeEmptyOmcLearnedSourceDir(path);
-    }
-    setUsageState(path, 'archived');
     return target;
   }, { timeoutMs: 2000 });
 }

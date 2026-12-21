@@ -188,6 +188,18 @@ describe('curation plan and apply (sub-step b)', () => {
     });
   });
 
+  it('curates an adopted manual skill and reverts it to report-only when adoption is cleared', () => {
+    const path = writeUserSkill('adopted-manual', 'manual', NOW - 20 * DAY);
+    setSkillFlag(path, 'adopted', true, NOW);
+    const skill = (mtimeMs: number): CuratorSkill[] => [{ path, scope: 'user', source: 'manual', mtimeMs }];
+
+    expect(planCuration(NOW, skill(NOW - 20 * DAY), readSkillUsage(), TRACKING_STARTED_AT)[0].decision).toBe('stale');
+    expect(planCuration(NOW, skill(NOW - 40 * DAY), readSkillUsage(), TRACKING_STARTED_AT)[0].decision).toBe('archive');
+
+    setSkillFlag(path, 'adopted', false, NOW);
+    expect(planCuration(NOW, skill(NOW - 40 * DAY), readSkillUsage(), TRACKING_STARTED_AT)[0].decision).toBe('report');
+  });
+
   it('reports project skills and skips locked skills', () => {
     const skills: CuratorSkill[] = [
       { path: '/p/.omc/skills/P.md', scope: 'project', source: 'extracted', mtimeMs: NOW - 90 * DAY },
@@ -514,6 +526,63 @@ describe('restore and archive (review fix)', () => {
     const secondArchive = archiveSkill(secondPath, NOW + 1000);
     expect(readLedger()).toHaveLength(2);
     expect(latestArchiveOf(secondPath)?.archive).toBe(secondArchive);
+  });
+
+  it('rolls back a failed archive when usage state cannot be updated and leaves it retryable', () => {
+    const path = writeUserSkill('archive-rollback', 'extracted', NOW - 60 * DAY);
+    const { usageFile } = skillCuratorPaths();
+    writeUsage({ [path]: usageRecord({ lastInjected: NOW - 31 * DAY }) });
+    const usageLock = acquireFileLockSync(lockPathFor(usageFile));
+    expect(usageLock).not.toBeNull();
+    try {
+      expect(() => archiveSkill(path, NOW)).toThrow(/lock/i);
+    } finally {
+      if (usageLock) releaseFileLockSync(usageLock);
+    }
+    expect(existsSync(path)).toBe(true);
+    expect(readFileSync(path, 'utf8')).toBe(skillBody('archive-rollback', 'extracted'));
+    expect(listArchived()).toEqual([]);
+    expect(readLedger().filter((row) => row.action === 'archive')).toEqual([]);
+    expect(readSkillUsage()[path].state).toBe('active');
+
+    const archive = archiveSkill(path, NOW);
+    expect(existsSync(archive)).toBe(true);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('restores the compat entry when an archive rolls back after a usage update failure', async () => {
+    const claudeDir = join(tmp, 'claude-archive-rollback');
+    const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    vi.resetModules();
+    try {
+      const learnedDir = join(claudeDir, 'skills', 'omc-learned');
+      const learned = join(learnedDir, 'archived-rollback.md');
+      const compat = join(claudeDir, 'skills', 'archived-rollback', 'SKILL.md');
+      mkdirSync(learnedDir, { recursive: true });
+      writeFileSync(learned, skillBody('archived-rollback', 'extracted'));
+      const compatModule = await import('../utils/user-skill-compat.js');
+      expect(compatModule.ensureClaudeCodeUserSkillCompat('archived-rollback', learned)).toBe(true);
+      const curator = await import('../hooks/learner/curator.js');
+      curator.recordSkillUsage([learned], NOW - DAY);
+      const { usageFile } = curator.skillCuratorPaths();
+      const usageLock = acquireFileLockSync(lockPathFor(usageFile));
+      expect(usageLock).not.toBeNull();
+      try {
+        expect(() => curator.archiveSkill(learned, NOW)).toThrow(/lock/i);
+      } finally {
+        if (usageLock) releaseFileLockSync(usageLock);
+      }
+      expect(existsSync(learned)).toBe(true);
+      expect(existsSync(compat)).toBe(true);
+      expect(curator.listArchived()).toEqual([]);
+      expect(curator.readLedger().filter((row) => row.action === 'archive')).toEqual([]);
+      expect(curator.readSkillUsage()[learned].state).toBe('active');
+    } finally {
+      if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+      vi.resetModules();
+    }
   });
 
   it('finds the latest archive of a skill by its path when another nested skill has the same file name', () => {

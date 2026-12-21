@@ -48,17 +48,84 @@ function lockOwnerAlive(pid) {
   }
 }
 
-function isStaleLock(lockPath) {
+function lockIdentity(path) {
   try {
-    if (Date.now() - statSync(lockPath).mtimeMs < LOCK_STALE_MS) return false;
+    const stats = statSync(path, { bigint: true });
+    return stats.isFile() ? { dev: stats.dev, ino: stats.ino } : null;
   } catch {
+    return null;
+  }
+}
+
+function sameLockIdentity(a, b) {
+  if (!a || !b || a.ino !== b.ino) return false;
+  if (process.platform === 'win32' && (a.dev === 0n || b.dev === 0n)) return true;
+  return a.dev === b.dev;
+}
+
+function inspectLock(lockPath) {
+  const before = lockIdentity(lockPath);
+  if (!before) return null;
+  let raw;
+  try {
+    raw = readFileSync(lockPath, 'utf8');
+  } catch {
+    return null;
+  }
+  const after = lockIdentity(lockPath);
+  if (!after || !sameLockIdentity(before, after)) return null;
+  let owner = null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') owner = parsed;
+  } catch {
+    // An old lock may be malformed; it is stale once its age passes.
+  }
+  return { identity: after, raw, owner };
+}
+
+function readStaleLock(lockPath) {
+  const observed = inspectLock(lockPath);
+  if (!observed) return null;
+  try {
+    if (Date.now() - statSync(lockPath).mtimeMs < LOCK_STALE_MS) return null;
+  } catch {
+    return null;
+  }
+  if (observed.owner && lockOwnerAlive(observed.owner.pid)) return null;
+  return observed;
+}
+
+function tryReapStaleLock(lockPath) {
+  const guardPath = `${lockPath}.reap`;
+  let guardFd;
+  try {
+    guardFd = openSync(guardPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      try {
+        if (Date.now() - statSync(guardPath).mtimeMs > LOCK_STALE_MS) unlinkSync(guardPath);
+      } catch {
+        // Another process reaped or released the guard first.
+      }
+    }
     return false;
   }
   try {
-    const payload = JSON.parse(readFileSync(lockPath, 'utf8'));
-    return !lockOwnerAlive(payload.pid);
-  } catch {
-    return true;
+    writeSync(guardFd, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+    const observed = readStaleLock(lockPath);
+    if (!observed) return false;
+    const current = inspectLock(lockPath);
+    if (!current || !sameLockIdentity(current.identity, observed.identity) || current.raw !== observed.raw) return false;
+    try {
+      unlinkSync(lockPath);
+      return true;
+    } catch (error) {
+      return error?.code === 'ENOENT';
+    }
+  } finally {
+    try { closeSync(guardFd); } catch { /* already closed */ }
+    try { unlinkSync(guardPath); } catch { /* guard already gone */ }
   }
 }
 
@@ -77,11 +144,8 @@ function acquireSeriesLock(lockPath) {
       };
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
+      if (tryReapStaleLock(lockPath)) continue;
       if (Date.now() >= deadline) throw new Error(`timed out waiting for series lock: ${lockPath}`);
-      if (isStaleLock(lockPath)) {
-        try { unlinkSync(lockPath); } catch { /* another process reaped it */ }
-        continue;
-      }
       sleepSync(LOCK_RETRY_MS);
     }
   }

@@ -126,21 +126,22 @@ function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
  * only while it is still the one ensureClaudeCodeUserSkillCompat made: a symlink to the source, or a file with the
  * archived bytes (the copy fallback where symlinks are refused).
  */
-export function removeClaudeCodeUserSkillCompat(skillName: string, sourceSkillPath: string, archivedCopy: string): void {
+export function removeClaudeCodeUserSkillCompat(skillName: string, sourceSkillPath: string, archivedCopy: string): boolean {
   const targetDir = getCompatSkillDir(skillName);
   const targetSkillPath = getCompatSkillPath(skillName);
   const stats = lstatOrNull(targetSkillPath);
-  if (!stats) return;
+  if (!stats) return false;
   const isCompatEntry = stats.isSymbolicLink()
     ? resolve(dirname(targetSkillPath), readlinkSync(targetSkillPath)) === resolve(sourceSkillPath)
     : stats.isFile() && isSameSkillContent(archivedCopy, targetSkillPath);
-  if (!isCompatEntry) return;
+  if (!isCompatEntry) return false;
   rmSync(targetSkillPath, { force: true });
   try {
     if (readdirSync(targetDir).length === 0) rmdirSync(targetDir);
   } catch {
     // The directory stays when it cannot be read or still holds other files.
   }
+  return true;
 }
 
 export function listOmcLearnedUserSkills(): UserSkillCompatEntry[] {

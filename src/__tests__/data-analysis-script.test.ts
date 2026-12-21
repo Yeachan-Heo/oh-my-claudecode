@@ -1,9 +1,10 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compactPluginSkillPayload } from '../installer/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SKILL_DIR = resolve(__dirname, '..', '..', 'skills', 'data-analysis');
@@ -227,10 +228,45 @@ describe('data-analysis skill text', () => {
     }
   });
 
-  it('runs the script through the host-substituted, quoted skill directory', () => {
+  it('resolves the script through the skill directory or the compacted plugin-root fallback', () => {
     const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
-    expect(skill).toContain('python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py"');
+    expect(skill).toContain('"${CLAUDE_SKILL_DIR}"');
+    expect(skill).toContain('"${CLAUDE_PLUGIN_ROOT:-}/skill-bodies/data-analysis"');
+    expect(skill).toContain('"${OMC_PLUGIN_ROOT:-}/skill-bodies/data-analysis"');
+    expect(skill).toContain('python3 "$H/scripts/quick_query.py"');
     expect(skill).not.toContain('{skill_dir}');
+  });
+
+  itPython('resolves quick_query.py through the compacted plugin body when CLAUDE_SKILL_DIR is unset', () => {
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'omc-data-analysis-plugin-'));
+    try {
+      mkdirSync(join(pluginRoot, 'skills'), { recursive: true });
+      cpSync(SKILL_DIR, join(pluginRoot, 'skills', 'data-analysis'), { recursive: true });
+      expect(compactPluginSkillPayload(pluginRoot).errors).toEqual([]);
+      const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+      const lookup = skill.match(/for H in .*?; done; \[ -n "\$H" \] \|\| exit 1/)?.[0];
+      expect(lookup).toBeDefined();
+      const file = dataFile('plugin.csv');
+      logCount += 1;
+      const log = join(root, `log-${logCount}.txt`);
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        CLAUDE_PLUGIN_ROOT: pluginRoot,
+        PYTHONPATH: fakeDir,
+        QUERY_LOG: log,
+      };
+      delete env.CLAUDE_SKILL_DIR;
+      delete env.OMC_PLUGIN_ROOT;
+      const result = spawnSync('bash', ['-c', `${lookup}\npython3 "$H/scripts/quick_query.py" "${file}" --describe`], {
+        cwd: dataDir,
+        encoding: 'utf8',
+        env,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(log, 'utf8')).toContain('DESCRIBE t');
+    } finally {
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
   });
 
   it('sends converted Parquet files to a scratch path, not the checkout', () => {
