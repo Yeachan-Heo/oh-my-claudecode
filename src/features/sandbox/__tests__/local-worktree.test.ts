@@ -317,6 +317,72 @@ describe('local_worktree sandbox provider', () => {
     }
   });
 
+  it('rejects a dirty submodule that staging re-adds after git rm --cached', () => {
+    const subSource = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-sub-')));
+    try {
+      git(subSource, ['init', '-q']);
+      git(subSource, ['config', 'user.email', 'owner@example.invalid']);
+      git(subSource, ['config', 'user.name', 'owner']);
+      writeFileSync(join(subSource, 's.txt'), 'sub\n');
+      git(subSource, ['add', 's.txt']);
+      git(subSource, ['commit', '-q', '-m', 'init']);
+      git(repo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', subSource, 'mod']);
+      git(repo, ['commit', '-q', '-m', 'add submodule']);
+      git(repo, ['rm', '--cached', 'mod']);
+      writeFileSync(join(repo, 'mod', 's.txt'), 'edited\n');
+      const provider = createLocalWorktreeProvider(repo);
+
+      // The real index no longer names the submodule, so only the captured tree preflight can catch this.
+      expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('dirty_submodule');
+      expect(git(repo, ['for-each-ref', 'refs/omc/sandbox-checkpoints/'])).toBe('');
+    } finally {
+      rmSync(subSource, { recursive: true, force: true });
+    }
+  });
+
+  it('rolls back a failed worktree-config migration', () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-bare-')));
+    try {
+      const bare = join(base, 'bare.git');
+      git(base, ['init', '-q', '--bare', bare]);
+      const seed = join(base, 'seed');
+      mkdirSync(seed, { recursive: true });
+      initRepo(seed);
+      git(seed, ['remote', 'add', 'origin', bare]);
+      git(seed, ['push', '-q', 'origin', 'HEAD:main']);
+      const worktree = join(base, 'wt');
+      git(bare, ['worktree', 'add', '-q', '--detach', worktree, 'main']);
+      const gitDir = git(worktree, ['rev-parse', '--git-dir']);
+      mkdirSync(join(gitDir, 'info'), { recursive: true });
+      writeFileSync(join(gitDir, 'info', 'sparse-checkout'), '/a.txt\n');
+      git(worktree, ['config', 'core.sparseCheckout', 'true']);
+      git(worktree, ['config', 'core.sparseCheckoutCone', 'false']);
+      const provider = createLocalWorktreeProvider(worktree);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const lock = join(bare, 'config.worktree.lock');
+      writeFileSync(lock, '');
+
+      try {
+        expect(() => provider.fork(snapshot.snapshot_id)).toThrow();
+      } finally {
+        rmSync(lock, { force: true });
+      }
+
+      // The failed migration must leave the shared core.bare and the extension as they were.
+      expect(git(worktree, ['config', '--local', '--get', 'core.bare'])).toBe('true');
+      let extension: string | undefined;
+      try {
+        extension = git(worktree, ['config', '--local', '--get', 'extensions.worktreeConfig']);
+      } catch {
+        extension = undefined;
+      }
+      expect(extension).toBeUndefined();
+      expect(git(worktree, ['rev-parse', '--show-toplevel'])).toBe(worktree);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it('rejects a dirty submodule after it was renamed', () => {
     const subSource = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-sub-')));
     try {

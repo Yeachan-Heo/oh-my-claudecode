@@ -226,6 +226,44 @@ function unmappedGitlinks(root: string, ref: string, excludes: readonly string[]
   return unmapped;
 }
 
+interface CapturedSubmoduleProblem {
+  readonly path: string;
+  readonly reason: 'dirty' | 'unpublished';
+}
+
+/**
+ * Checks every mapped gitlink captured in the tree against its initialized worktree. The real-index preflights miss a
+ * submodule that staging re-adds (for example after `git rm --cached`), so the captured tree is inspected directly.
+ */
+function capturedSubmoduleProblems(
+  root: string,
+  ref: string,
+  excludes: readonly string[],
+  timeoutMs?: number,
+): CapturedSubmoduleProblem[] {
+  const mapped = new Set(mappedSubmodulePaths(root, timeoutMs));
+  const listing = git(root, ['ls-tree', '-r', '-z', ref], timeoutMs);
+  const problems: CapturedSubmoduleProblem[] = [];
+  for (const record of listing.split('\0')) {
+    const match = /^160000 commit [0-9a-f]+\t(.+)$/.exec(record);
+    if (!match) continue;
+    const path = match[1]!;
+    if (!mapped.has(path)) continue;
+    if (excludes.some((exclude) => path === exclude || path.startsWith(`${exclude}/`))) continue;
+    const location = join(root, path);
+    if (!existsSync(join(location, '.git'))) continue;
+    const status = git(location, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none'], timeoutMs);
+    if (status) {
+      problems.push({ path, reason: 'dirty' });
+      continue;
+    }
+    const sha = git(location, ['rev-parse', 'HEAD'], timeoutMs);
+    const refs = git(location, ['for-each-ref', '--contains', sha, '--format=%(refname)', 'refs/remotes/origin/'], timeoutMs);
+    if (!refs) problems.push({ path, reason: 'unpublished' });
+  }
+  return problems;
+}
+
 /** Keeps the shadow commit reachable only through holders: deleting its ref is what lets it go. */
 function removeShadowRef(root: string, nativeRef: string, timeoutMs?: number): void {
   git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`], timeoutMs);
@@ -298,11 +336,39 @@ function enableWorktreeConfig(root: string, timeoutMs?: number): void {
       .split('\n')
       .find((line) => line.startsWith('worktree '))
       ?.slice('worktree '.length) ?? root;
+  const wasWorktreeConfig = shared('extensions.worktreeConfig') === 'true';
   git(root, ['config', 'extensions.worktreeConfig', 'true'], timeoutMs);
-  for (const [key, value] of settings) {
-    if (value === undefined) continue;
-    git(main, ['config', '--worktree', key, value], timeoutMs);
-    git(root, ['config', '--local', '--unset', key], timeoutMs);
+  const migrated: Array<readonly [string, string]> = [];
+  try {
+    for (const [key, value] of settings) {
+      if (value === undefined) continue;
+      git(main, ['config', '--worktree', key, value], timeoutMs);
+      migrated.push([key, value]);
+      git(root, ['config', '--local', '--unset', key], timeoutMs);
+    }
+  } catch (error) {
+    // A failed migration must leave the shared settings usable: restore each moved value and drop the extension
+    // again when this call enabled it.
+    for (const [key, value] of migrated) {
+      try {
+        git(root, ['config', '--local', key, value], timeoutMs);
+      } catch {
+        // Keep rolling back the other setting.
+      }
+      try {
+        git(main, ['config', '--worktree', '--unset', key], timeoutMs);
+      } catch {
+        // Keep rolling back the other setting.
+      }
+    }
+    if (!wasWorktreeConfig) {
+      try {
+        git(root, ['config', '--local', '--unset', 'extensions.worktreeConfig'], timeoutMs);
+      } catch {
+        // The original failure is the one to report.
+      }
+    }
+    throw error;
   }
 }
 
@@ -417,6 +483,28 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
           throw new SandboxError(
             'embedded_repository',
             `Git repositories have no submodule mapping a fork could use: ${embedded.join(', ')}; add them as submodules or move them out of the worktree, then snapshot again`,
+          );
+        }
+        const captured = capturedSubmoduleProblems(root, nativeRef, ownPaths, gitTimeoutMs);
+        if (captured.length > 0) {
+          if (!existing) {
+            try {
+              removeShadowRef(root, nativeRef, gitTimeoutMs);
+            } catch {
+              // The preflight error is the one to report.
+            }
+          }
+          const dirty = captured.filter((problem) => problem.reason === 'dirty').map((problem) => problem.path);
+          if (dirty.length > 0) {
+            throw new SandboxError(
+              'dirty_submodule',
+              `submodule worktree has changes a snapshot cannot capture: ${dirty.join(', ')}; commit or stash them, then snapshot again`,
+            );
+          }
+          const unpublished = captured.filter((problem) => problem.reason === 'unpublished').map((problem) => problem.path);
+          throw new SandboxError(
+            'unpublished_submodule',
+            `submodule worktree is at a commit its origin remote refs do not contain: ${unpublished.join(', ')}; push or fetch it, then snapshot again`,
           );
         }
         if (existing) {
