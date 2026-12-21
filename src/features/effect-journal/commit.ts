@@ -5,14 +5,13 @@
  * unknown, is only ever queried: the provider is never asked to accept the same key twice. A record left in intent was
  * never sent (the creator marks it dispatched before it calls the provider), so the first retry claims it and sends the
  * accept; the claim is one locked transition, so two racing retries send one accept. A lost answer leaves the record as
- * outcome_unknown until the owner settles it.
+ * outcome_unknown; a retry only queries it, and only the provider's answer settles it.
  */
 
 import { EFFECT_KIND_PATTERN, type EffectRule } from '../../../scripts/lib/effect-accept.mjs';
 import { callProvider, PROVIDER_TIMEOUT_MS, readProviderDecision, readProviderDescription } from './provider.js';
 import {
   beginEffect,
-  findEffectRecordsByKey,
   isTerminalState,
   readEffectRecord,
   sha256Hex,
@@ -28,11 +27,7 @@ export type EffectErrorCode =
   | 'provider_not_configured'
   | 'provider_not_qualified'
   | 'binding_conflict'
-  | 'outcome_unknown'
-  | 'owner_decision_required'
-  | 'effect_not_found'
-  | 'effect_ambiguous'
-  | 'effect_already_settled';
+  | 'outcome_unknown';
 
 export interface EffectCommitInput {
   effect_kind: string;
@@ -51,8 +46,6 @@ export interface EffectCommitOptions {
 export type EffectCommitOutcome =
   | { ok: true; decision: EffectDecision; receipt_id: string | null; projection: Record<string, unknown> | null; replayed: boolean }
   | { ok: false; error: EffectErrorCode; message: string };
-
-export type OwnerResolution = { ok: true; record: EffectRecord } | { ok: false; error: EffectErrorCode; message: string };
 
 interface Locator {
   stateDir: string;
@@ -104,44 +97,6 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
 
 function providerNotConfigured(): EffectCommitOutcome {
   return { ok: false, error: 'provider_not_configured', message: 'OMC_EFFECT_PROVIDER_CMD is not set' };
-}
-
-/** Settle an unconfirmed effect with the owner's decision. Only an interactive terminal can do this. */
-export function resolveEffectByOwner(input: {
-  stateDir: string;
-  effectId: string;
-  decision: EffectDecision;
-  stdinIsTTY: boolean;
-}): OwnerResolution {
-  if (!input.stdinIsTTY) {
-    return { ok: false, error: 'owner_decision_required', message: 'run this command from a terminal: only the owner settles an effect' };
-  }
-  const found = findEffectRecordsByKey(input.stateDir, input.effectId);
-  if (found.length === 0) return { ok: false, error: 'effect_not_found', message: `no record for effect ${input.effectId}` };
-  if (found.length > 1) {
-    return { ok: false, error: 'effect_ambiguous', message: `effect ${input.effectId} exists in more than one scope` };
-  }
-  const [current] = found;
-  // Only an outcome the provider could not confirm is the owner's to settle. A dispatched record is still in flight: the
-  // provider's answer must settle it, or a later owner call can, so the journal cannot contradict the real effect.
-  if (current.state !== 'outcome_unknown') {
-    return {
-      ok: false,
-      error: 'effect_already_settled',
-      message: `effect ${input.effectId} is ${current.state}; only an outcome_unknown effect can be settled by the owner`,
-    };
-  }
-  const settled = transitionEffect({
-    stateDir: input.stateDir,
-    scope: current.scope,
-    key: current.key,
-    to: input.decision,
-    receipt: { decision: input.decision, receipt_id: null, projection: null, source: 'owner' },
-  });
-  if (settled.status !== 'updated') {
-    return { ok: false, error: 'effect_already_settled', message: `effect ${input.effectId} is already ${settled.record.state}` };
-  }
-  return { ok: true, record: settled.record };
 }
 
 /**
@@ -244,7 +199,7 @@ async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
 
 /**
  * The provider did not confirm the effect: a dispatched record becomes outcome_unknown. A record that is already
- * outcome_unknown keeps that state, and a record that the owner or a racing caller settled keeps its decision.
+ * outcome_unknown keeps that state, and a record that a racing caller settled keeps its decision.
  */
 function unconfirmed(locator: Locator): EffectCommitOutcome {
   let record: EffectRecord;

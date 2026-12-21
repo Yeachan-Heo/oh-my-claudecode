@@ -62,8 +62,6 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
-import { effectResolveCommand } from './commands/effect.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
@@ -1718,28 +1716,6 @@ program
   .addHelpText('after', `\n${ULTRAGOAL_HELP}`)
   .action(async (args: string[]) => {
     await ultragoalCommand(args);
-  });
-
-/**
- * Provider effects: the owner settles an effect that the provider did not confirm (outcome_unknown).
- */
-const effectCmd = program
-  .command('effect')
-  .description('Settle provider effects that the provider did not confirm');
-
-effectCmd
-  .command('resolve <effect_id>')
-  .description('Record the owner decision for an unconfirmed effect; run from a terminal')
-  .option('--accepted', 'The effect was performed')
-  .option('--rejected', 'The effect was not performed')
-  .action((effectId: string, options: { accepted?: boolean; rejected?: boolean }) => {
-    const flags = [options.accepted ? '--accepted' : '', options.rejected ? '--rejected' : ''].filter(Boolean);
-    const result = effectResolveCommand([effectId, ...flags], {
-      stateDir: join(getOmcRoot(process.cwd()), 'state'),
-      stdinIsTTY: process.stdin.isTTY === true,
-    });
-    console.log(result.message);
-    process.exitCode = result.exitCode;
   });
 
 /**
