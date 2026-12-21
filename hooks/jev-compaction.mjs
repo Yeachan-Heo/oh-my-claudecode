@@ -664,21 +664,32 @@ const PRELUDES_MAX = 4;
 // .env name ends before such a delimiter, a glob or backup mark (* ~ #) or a dot that ends a sentence
 // (`/repo/.env:2:` of grep, "edit .env, then", "in `.env`."), not before a slash (a `.env/` directory). Every prefix
 // and suffix is bounded, so the check stays linear.
+// The match starts at the anchor; the bounded prefix before it is checked with a lookbehind, so an input with
+// millions of boundary characters and no secret path does not scan 80 characters from each of them.
 const SECRET_START = String.raw`(?:^|[\s"'\x60\\/=;|&<>()[\]{},:@*])`;
+const SECRET_BOUNDARY = String.raw`[\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
+const boundedBefore = (anchor, prefix, next = '') =>
+  `${anchor}${next ? `(?=${next})` : ''}(?:(?<=${SECRET_BOUNDARY}${prefix}${anchor})|(?<=^${prefix}${anchor}))`;
+const PATH_PREFIX = String.raw`[^\s"'\\/]{0,80}`;
+const SSH_ANCHOR = String.raw`\.ssh`;
+const AWS_ANCHOR = String.raw`\.aws`;
+const ID_ANCHOR = String.raw`id_(?:rsa|dsa|ecdsa|ed25519)`;
+const ENV_NAME_ANCHOR = String.raw`(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])`;
+const ENV_NAME_PREFIX = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*.]{0,80}`;
 const SECRET_PATH = new RegExp([
-  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
-  `${SECRET_START}${SECRET_NAME}{0,80}id_(?:rsa|dsa|ecdsa|ed25519)(?![a-z])(?!${SECRET_NAME}{0,80}\\.pub(?!${SECRET_NAME}))`,
+  `${boundedBefore(SSH_ANCHOR, PATH_PREFIX)}${String.raw`(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`}`,
+  `${boundedBefore(ID_ANCHOR, `${SECRET_NAME}{0,80}`)}${String.raw`(?![a-z])(?!${SECRET_NAME}{0,80}\.pub(?!${SECRET_NAME}))`}`,
   String.raw`\.git-credentials\b`,
   String.raw`${SECRET_START}\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
   String.raw`\.credentials\.json\b`,
-  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
-  `${SECRET_START}${SECRET_NAME}{0,80}[._]netrc\\b`,
+  `${boundedBefore(AWS_ANCHOR, PATH_PREFIX)}${PATH_PREFIX}${String.raw`[\\/]+credentials\b`}`,
+  `${boundedBefore('netrc', `${SECRET_NAME}{0,80}[._]`)}${String.raw`\b`}`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
-  `${SECRET_START}[^\\s"'\\x60\\\\/=;|&<>()[\\]{},:@*.]{0,80}(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])${SECRET_ENV}`,
+  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX, String.raw`\.env`)}${SECRET_ENV}`,
 ].join('|'), 'i');
 // Fields that name a path or run a command, in any tool (built-in or MCP).
 const PATH_FIELDS = ['file_path', 'notebook_path', 'path', 'command'];
@@ -1582,7 +1593,15 @@ async function admitRequest($, cfg, deadline) {
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
   session.requests++;
   const admission = {};
-  const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
+  let outcome = {};
+  if (cfg.shared) {
+    const remaining = deadline - Date.now();
+    const expired = { expired: true };
+    const step = await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), expired, Math.min(SHARED_OP_MS, remaining));
+    // A step bounded by the decision deadline that expires reached that deadline even when its timer fires a millisecond
+    // early: no request may go out without its admission. A step that used its full SHARED_OP_MS budget still fails open.
+    outcome = step === expired ? (remaining <= SHARED_OP_MS ? { skip: { mode: 'deadline' } } : {}) : step;
+  }
   // The deadline comes first: a refusal of the shared step that is answered after the deadline has passed is a deadline, so decide falls back to the timeout.
   const skip = Date.now() >= deadline ? { mode: 'deadline' } : outcome.skip;
   if (skip) {

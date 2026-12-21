@@ -22,7 +22,8 @@
 const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
-const { join, posix: posixPath, relative, win32: win32Path } = require('node:path');
+const nodePath = require('node:path');
+const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
 const { ADVISOR_STATUSES } = require('./vocab.cjs');
@@ -54,13 +55,34 @@ const caseless = (re) => (re.flags.includes('i') ? re : new RegExp(re.source, `$
 // On Windows the native realpath expands 8.3 short-name aliases (ENVPRO~1.LOC) to the long on-disk name; the JS realpath
 // resolves symlinks but keeps the short spelling, so sensitive-name checks would miss the long name.
 const realpathFor = (platform) => (platform === 'win32' && typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync);
-// Components refused under the worktree (like the file guard); key files: .env and variants (.env, .env.name),
-// certificates and PEM keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name). Both compare without case on every platform.
+// Components refused under the worktree (like the file guard), compared without case on every platform: macOS and Windows
+// file systems treat .GIT and .git as one directory. Key files: .env and variants (.env, .env.name), certificates and PEM
+// keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name), also without case. This widens the refusal of the advisor input on
+// Linux too (a `Root.PEM` or a `.Claude` directory is refused there as well).
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
-// Windows drops trailing dots and spaces from a name (`.git.` and `.env ` are `.git` and `.env`), so they are dropped before
-// the comparison; the 8.3 short names (GIT~1) are expanded by the native realpath of win32, not here.
+// Windows drops trailing dots and spaces from a name (`.git.` and `.env ` are `.git` and `.env`), so they are dropped
+// before the comparison; the 8.3 short names (GIT~1) are expanded by the native realpath of win32, not here.
 const trimTrailing = (name) => name.replace(/[. ]+$/, '');
+const CREDENTIAL_REFUSAL = 'credential pattern (login of the host, copies of the session settings, provider key and profile files)';
+const COMPONENT_REFUSAL = 'component .git, .claude or .omc (shared repository state and session configuration)';
+const KEY_REFUSAL = 'key file (.env*, *.pem, id_rsa*)';
+const credentialRefusal = (raw, env) => (credentialPatterns(env).some((re) => caseless(re).test(raw)) ? CREDENTIAL_REFUSAL : null);
+// Fold a single path component for the name comparisons: without case on every platform, without trailing dots or spaces
+// everywhere (`.git.` and `.env ` name `.git` and `.env` on Windows, and the write rules refuse the same spelling on every
+// platform), and on Windows without a stream suffix (`.env::$DATA` and `.env:name` name `.env`).
+const foldName = (name, platform = process.platform) => {
+  const lower = trimTrailing(name.toLowerCase());
+  return platform === 'win32' ? lower.replace(/:.*/s, '') : lower;
+};
+// The refusal of a path relative to the worktree (slash-separated) by its components and file name; null when allowed.
+function locationRefusal(rel, platform = process.platform) {
+  if (rel.split('/').some((x) => FORBIDDEN_COMPONENTS.has(foldName(x, platform)))) return COMPONENT_REFUSAL;
+  if (KEY_NAME_PATTERN.test(foldName(basename(rel), platform))) return KEY_REFUSAL;
+  return null;
+}
+// The separators of the platform become `/`, so the rules above read one form.
+const slashed = (p, pathApi) => (pathApi.sep === '/' ? p : p.split(pathApi.sep).join('/'));
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
 
@@ -70,32 +92,38 @@ const MARKER_RESERVE = 64;
 // key names are refused without case (and without trailing dots or spaces on win32).
 // Fail-closed: a path that cannot be resolved, is inaccessible or is outside the base is a refusal. Returns { real } or
 // { refusal: reason }.
-function verifyPath(raw, base, { realpathFn, env = process.env, platform = process.platform } = {}) {
-  const pathApi = platform === 'win32' ? win32Path : posixPath;
+// pathApi is the path module of the platform (node:path by default; path.win32 in tests of the Windows rules); platform
+// selects the path syntax and file-name rules (process.platform by default), so a win32 path is judged on any host.
+function verifyPath(raw, base, options = {}) {
+  const { realpathFn, env = process.env } = options;
+  const platform = options.platform || (options.pathApi === win32Path ? 'win32' : process.platform);
+  const pathApi = options.pathApi || (platform === 'win32' ? win32Path : posixPath);
   const resolveReal = realpathFn || realpathFor(platform);
   const credentials = credentialPatterns(env);
-  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: CREDENTIAL_REFUSAL };
   const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
   let real;
   try { real = resolveReal(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
   let baseReal;
   try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
-  // Containment is separator-aware the way the platform names paths (native Windows realpath returns backslashes and
-  // the actual on-disk casing, so compare it case-sensitively: case-sensitive NTFS directories can hold distinct siblings).
-  if (!pathWithin(real, baseReal, platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
+  // Containment is separator-aware the way the platform names paths. Native Windows realpath returns the actual on-disk
+  // casing, so compare segments case-sensitively (case-sensitive NTFS directories can hold distinct siblings); only the
+  // drive letter compares without case, since c: and C: name the same volume.
+  const driveCase = (p) => (platform === 'win32' ? String(p).replace(/^([a-z]):/, (_, d) => `${d.toUpperCase()}:`) : p);
+  if (!pathWithin(driveCase(real), driveCase(baseReal), platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
   // The resolved path can spell a credential name that the raw form hid (a Windows 8.3 alias, a symlink target).
-  if (credentials.some((re) => caseless(re).test(real))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  if (credentials.some((re) => caseless(re).test(real))) return { refusal: CREDENTIAL_REFUSAL };
   const rel = pathApi.relative(baseReal, real);
-  // The names compare without case on every platform: Windows and macOS file systems open `.GIT` as `.git`, and realpath
-  // keeps the requested casing. Windows also drops trailing dots and spaces (`.git.` is `.git`, `.env ` is `.env`) and
-  // opens `.env::$DATA` and `.env:name` as `.env` while realpath keeps the stream suffix, so a Windows name cuts both.
-  const foldName = (name) => {
-    const lower = name.toLowerCase();
-    return platform === 'win32' ? trimTrailing(lower).replace(/:.*/s, '') : lower;
-  };
-  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(foldName(x)))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(foldName(pathApi.basename(rel)))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
+  const location = locationRefusal(slashed(rel, pathApi), platform);
+  if (location) return { refusal: location };
   return { real };
+}
+
+// The refusal of a path that an answer may write: the name rules of verifyPath, for a path that may not exist yet (so there
+// is no realpath). rel is the slash-separated path relative to the worktree; the caller refuses symbolic links and paths
+// outside it. Returns the refusal reason, or null when the path may be written.
+function writeRefusal(raw, rel, env = process.env) {
+  return credentialRefusal(raw, env) ?? locationRefusal(rel);
 }
 
 // Question fields: a line `NAME: text` starts a field only when NAME is one of the template fields (TEMPLATE); other
@@ -361,7 +389,7 @@ function buildInput({ env, question, planSection, context, token }) {
   let totalBytes = 0;
   let embeddedCount = 0;
   for (const { raw, real } of named) {
-    const rel = baseReal ? relative(baseReal, real) : real;
+    const rel = baseReal ? slashed(relative(baseReal, real), nodePath) : real;
     let st = null;
     try { st = statSync(real); } catch { st = null; }
     if (!st || !st.isFile()) return { refused: true, status: ADVISOR_STATUSES.REFUSED_PATH, message: `path ${raw} refused (not a regular file)` };
@@ -516,4 +544,4 @@ function compareDiffHash({ base, diffBase = 'HEAD', startHash, startHead = null,
   return false;
 }
 
-module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };
+module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };

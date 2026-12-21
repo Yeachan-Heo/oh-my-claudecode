@@ -133,6 +133,7 @@
     "./skills/verify/",
     "./skills/video-pipeline/",
     "./skills/visual-verdict/",
+    "./skills/webchat/",
     "./skills/what-did-i-get-done/",
     "./skills/whats-new/",
     "./skills/why/",
