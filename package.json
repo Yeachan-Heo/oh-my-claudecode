@@ -122,7 +122,6 @@
     "safe-regex": "^2.1.1",
     "tsx": "^4.19.2",
     "vscode-languageserver-protocol": "^3.17.5",
-    "ws": "^8.23.3",
     "zod": "^3.23.8"
   },
   "devDependencies": {
