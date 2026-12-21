@@ -519,13 +519,14 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             }
           } else if (token.type === 'op') {
             const opIndex = toCommand(token.start);
-            if (token.value === ')' && list[ti - 1]?.type === 'op' && list[ti - 1].value === '(') {
-              functionBodyStart = endAbs;
-            } else if (!(token.value === '\n' && functionBodyStart >= 0)) {
-              functionBodyStart = -1;
-            }
-            if (functionHeader && token.value === '(') functionHeader = false;
-            if (conditionalDepth > 0) {
+            if (opIndex > directAssignmentClose) {
+              if (token.value === ')' && list[ti - 1]?.type === 'op' && list[ti - 1].value === '(') {
+                functionBodyStart = endAbs;
+              } else if (!(token.value === '\n' && functionBodyStart >= 0)) {
+                functionBodyStart = -1;
+              }
+              if (functionHeader && token.value === '(') functionHeader = false;
+              if (conditionalDepth > 0) {
               if (conditionalRegexActive) {
                 if (token.value === '(') conditionalRegexDepth++;
                 else if (token.value === ')' && conditionalRegexDepth > 0) conditionalRegexDepth--;
@@ -546,10 +547,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             } else if (token.value === '(' && atCommandStart) {
               subshellOpens.add(opIndex);
               atCommandStart = true; // the subshell body starts a fresh command
-            } else if (separatorOps.has(token.value)) {
-              atCommandStart = true;
-            } else if (token.value === ';;' || token.value === ';&' || token.value === ';;&') {
-              atCommandStart = false;
+              } else if (separatorOps.has(token.value)) {
+                atCommandStart = true;
+              } else if (token.value === ';;' || token.value === ';&' || token.value === ';;&') {
+                atCommandStart = false;
+              }
             }
           } else {
             visitPart(token, toCommand, false);
@@ -877,6 +879,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       if (c === '`' && shell === 'Bash') {
         const close = findSubstitutionEnd(k, '`');
         result += '`' + normalizeBacktickChild(command.slice(k + 1, close)) + '`';
+        k = close + 1;
+        continue;
+      }
+      if (!outerDouble && shell === 'Bash' && (c === '<' || c === '>') && command[k + 1] === '(') {
+        const close = findSubstitutionEnd(k + 1, '(');
+        result += c + '(' + normalizeChild(command.slice(k + 2, close)) + ')';
         k = close + 1;
         continue;
       }
@@ -1604,6 +1612,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       } else if (ch === '`' && escapeChar === '\\') {
         stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
         backtickDepth++;
+        wordStart = true;
+      } else if (shell === 'Bash' && !top.paramEnclosingDouble && (ch === '<' || ch === '>') && command[i + 1] === '(') {
+        out += '(';
+        i++;
+        stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false });
         wordStart = true;
       } else if (ch === '}') {
         stack.pop();

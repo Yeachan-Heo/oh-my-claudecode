@@ -424,6 +424,9 @@ describe('errorSeriesKey', () => {
     const spacedPrefixAssignment = 'echo banner; declare -A a; a[first key]=x a[foo  bar]=y; declare -p a; false';
     expect(exit(spacedPrefixAssignment)).not.toBe(exit(spacedPrefixAssignment.replace('foo  bar', 'foo bar')));
     expect(exit(spacedPrefixAssignment)).toBe(exit(spacedPrefixAssignment.replace('; declare -p', ';   declare -p')));
+    const operatorTokenSubscriptPrefix = 'echo banner; declare -A a; a[x;;& y]=v a[foo  bar]=w; declare -p a; false';
+    expect(exit(operatorTokenSubscriptPrefix)).not.toBe(exit(operatorTokenSubscriptPrefix.replace('foo  bar', 'foo bar')));
+    expect(exit(operatorTokenSubscriptPrefix)).toBe(exit(operatorTokenSubscriptPrefix.replace('; declare -p', ';   declare -p')));
     const nonAssignmentSubscriptArgument = 'echo banner; >/dev/null echo a[foo  bar]=x';
     expect(exit(nonAssignmentSubscriptArgument)).toBe(exit(nonAssignmentSubscriptArgument.replace('foo  bar', 'foo bar')));
     expect(exit('echo banner; a[foo  bar')).toBe(exit('echo banner; a[foo bar'));
@@ -1083,11 +1086,22 @@ describe('errorSeriesKey', () => {
     const continuedParamPattern = "v='$(printf foo  bar)'; echo banner; printf '<%s>\\n' \"${v\\\n#'$(printf foo  bar)'}\"; false";
     expect(exit(continuedParamPattern)).not.toBe(exit(continuedParamPattern.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
     expect(exit(continuedParamPattern)).toBe(exit(continuedParamPattern.replace('; false', ';   false')));
+    const continuedParamPrefixPattern = "echo banner; echo ${#\\\n#'$(printf foo  bar)'}; false";
+    expect(exit(continuedParamPrefixPattern)).toBe(exit('echo banner; echo ${##\'$(printf foo  bar)\'}; false'));
+    expect(exit(continuedParamPrefixPattern)).not.toBe(exit(continuedParamPrefixPattern.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
+    expect(exit(continuedParamPrefixPattern)).toBe(exit(continuedParamPrefixPattern.replace('; false', ';   false')));
     const quotedParamAnsiChild = "unset v; echo banner; echo \"${v:-$'$(printf abc)'}\"; false";
     expect(exit(quotedParamAnsiChild)).toBe(exit(quotedParamAnsiChild.replace('printf abc', 'printf  abc')));
     expect(exit(quotedParamAnsiChild)).not.toBe(exit(quotedParamAnsiChild.replace('printf abc', 'printf abd')));
     const quotedParamAnsiPattern = "v='abc'; echo banner; printf '<%s>\\n' \"${v#$'a'}\"; false";
     expect(exit(quotedParamAnsiPattern)).not.toBe(exit(quotedParamAnsiPattern.replace("$'a'", "$'b'")));
+    const unquotedParamProcessSub = 'unset v; echo banner; cat ${v:-<(printf x)}; false';
+    expect(exit(unquotedParamProcessSub)).toBe(exit('unset v; echo banner; cat ${v:-<(printf  x)}; false'));
+    expect(exit(unquotedParamProcessSub)).not.toBe(exit('unset v; echo banner; cat ${v:-<(printf y)}; false'));
+    const unquotedParamProcessSubOut = 'unset v; echo banner; echo ${v:->(printf x)}; false';
+    expect(exit(unquotedParamProcessSubOut)).toBe(exit('unset v; echo banner; echo ${v:->(printf  x)}; false'));
+    const quotedParamProcessSub = 'unset v; echo banner; cat "${v:-<(printf x)}"; false';
+    expect(exit(quotedParamProcessSub)).not.toBe(exit('unset v; echo banner; cat "${v:-<(printf  x)}"; false'));
   });
 
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
