@@ -519,7 +519,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
   const addScope = (list, scope) => {
     if (!list.some((existing) => sameScope(existing, scope))) list.push(scope);
   };
-  const flush = (pipeNext = false) => {
+  const flush = (pipeNext = false, background = false) => {
     const tokensInCommand = commandTokens;
     commandTokens = [];
     if (tokensInCommand.length === 0) return null;
@@ -546,7 +546,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     const conditional = conditionalNext || blockDepth > 0 || braceStack.some((frame) => frame.conditional);
     const redirOnlyExec = redirectionOnlyExec(words, src);
     const execBaseStdin = currentShellStdin();
-    const shellStdin = piped ? true : currentShellStdin();
+    const shellStdin = piped ? true : background ? false : currentShellStdin();
     let execStdinResult = null;
     let execStdinChanged = false;
     let execStdinUncertain = conditional;
@@ -584,7 +584,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         }
       }
     }
-    if (redirOnlyExec && !pipelineStage && !pipeNext && execStdinChanged) {
+    if (redirOnlyExec && !pipelineStage && !pipeNext && !background && execStdinChanged) {
       const uncertain = execStdinUncertain || execStdinFailed;
       const nextStdin = uncertain ? execStdinResult && execBaseStdin : execStdinResult;
       if (groupPipes.length > 0) {
@@ -695,6 +695,33 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     groupPipes.push(entry);
     return entry;
   };
+  const pipelineIsBackground = (fromIndex) => {
+    let parens = 0;
+    let braces = 0;
+    for (let j = fromIndex; j < tokens.length; j += 1) {
+      const part = tokens[j];
+      if (part.type === 'op') {
+        if (part.value === '(') {
+          parens += 1;
+        } else if (part.value === ')') {
+          if (parens === 0) return false;
+          parens -= 1;
+        } else if (part.value === '|' || part.value === '|&') {
+          continue;
+        } else if (parens === 0 && braces === 0) {
+          return part.value === '&';
+        }
+      } else if (part.type === 'word') {
+        const raw = src.slice(part.start, part.end);
+        if (raw === '{') braces += 1;
+        else if (raw === '}') {
+          if (braces === 0) return false;
+          braces -= 1;
+        }
+      }
+    }
+    return false;
+  };
   for (let ti = 0; ti < tokens.length; ti += 1) {
     const token = tokens[ti];
     if (token.type === 'op') {
@@ -726,7 +753,8 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         conditionalNext = false;
       } else {
         const pipe = token.value === '|' || token.value === '|&';
-        const hit = flush(pipe);
+        const background = token.value === '&' || (pipe && pipelineIsBackground(ti));
+        const hit = flush(pipe, background);
         if (hit) return hit;
         piped = pipe;
         pipelineStage = pipe;
@@ -1037,7 +1065,13 @@ function grepLongOption(name) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-function normalizeGrepArgs(args) {
+function resolveLongOptionPrefix(name, options) {
+  if (name.length < 3 || !name.startsWith('--')) return null;
+  const matches = options.filter((option) => option === name || option.startsWith(name));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function normalizeLongArgs(args, options) {
   let ended = false;
   return args.map((arg) => {
     if (!ended && arg.text === '--') {
@@ -1047,12 +1081,25 @@ function normalizeGrepArgs(args) {
     if (ended || !arg.text.startsWith('--')) return arg;
     const eq = arg.text.indexOf('=');
     const name = eq === -1 ? arg.text : arg.text.slice(0, eq);
-    const normalized = grepLongOption(name);
+    const normalized = resolveLongOptionPrefix(name, options);
     if (normalized === null) return arg;
     const text = eq === -1 ? normalized : normalized + arg.text.slice(eq);
     return text === arg.text ? arg : { ...arg, text };
   });
 }
+
+function normalizeGrepArgs(args) {
+  return normalizeLongArgs(args, GREP_LONG_OPTIONS);
+}
+
+const LS_LONG_OPTIONS = [
+  '--all', '--almost-all', '--author', '--block-size', '--classify', '--color', '--context', '--dereference',
+  '--dereference-command-line', '--dereference-command-line-symlink-to-dir', '--directory', '--dired', '--escape',
+  '--file-type', '--format', '--full-time', '--group-directories-first', '--help', '--hide', '--hide-control-chars',
+  '--human-readable', '--hyperlink', '--ignore', '--ignore-backups', '--indicator-style', '--inode', '--kibibytes',
+  '--literal', '--no-group', '--numeric-uid-gid', '--quote-name', '--quoting-style', '--recursive', '--reverse',
+  '--show-control-chars', '--si', '--size', '--sort', '--tabsize', '--time', '--time-style', '--version', '--width',
+];
 
 // True when grep is recursive: -r/-R, or the directory action --directories=recurse / -d recurse. Values of options are skipped.
 function recursiveGrep(args, valued) {
@@ -1241,7 +1288,7 @@ function findExecOption(text) {
 const FIND_VALUE_PREDICATES = new Set([
   '-amin', '-anewer', '-atime', '-cmin', '-cnewer', '-ctime', '-fls', '-fprint', '-fprint0', '-fstype', '-gid', '-group',
   '-ilname', '-iname', '-inum', '-ipath', '-iregex', '-iwholename', '-links', '-lname', '-mmin', '-mtime', '-name', '-newer',
-  '-nogroup', '-nouser', '-path', '-perm', '-printf', '-regex', '-regextype', '-samefile', '-size', '-type', '-uid', '-used',
+  '-path', '-perm', '-printf', '-regex', '-regextype', '-samefile', '-size', '-type', '-uid', '-used',
   '-user', '-wholename', '-xtype',
 ]);
 const findValuePredicate = (text) => FIND_VALUE_PREDICATES.has(text) || (text.startsWith('-newer') && text.length > '-newer'.length);
@@ -1620,7 +1667,10 @@ function commandTarget(words, src, ctx, stdinInput) {
     }
     if (Object.hasOwn(SEARCHERS, name)) {
       const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
-      const searchArgs = name === 'grep' ? normalizeGrepArgs(args) : args;
+      const searchArgs =
+        name === 'grep' ? normalizeGrepArgs(args) :
+        name === 'ls' ? normalizeLongArgs(args, LS_LONG_OPTIONS) :
+        args;
       if (allowed || isInfoMode(name, searchArgs, VALUE_OPTIONS[name]) || isShallow(name, searchArgs)) return null;
       const operands = SEARCHERS[name](searchArgs, VALUE_OPTIONS[name]);
       if (operands === null) return null;
@@ -1653,6 +1703,34 @@ function isDirectoryPath(path) {
   } catch {
     return false;
   }
+}
+
+// Whether every pathname component of the original cd operand can actually be traversed. resolve() would otherwise erase a
+// missing directory before a following "..".
+function traversableDirectory(path) {
+  if (typeof path !== 'string' || !isAbsolute(path)) return false;
+  let current = parse(path).root;
+  const parts = path.slice(current.length).split(/[\\/]+/).filter((part) => part !== '' && part !== '.');
+  for (const part of parts) {
+    if (part === '..') {
+      current = dirname(current);
+      try {
+        if (!statSync(current).isDirectory()) return false;
+      } catch {
+        return false;
+      }
+      continue;
+    }
+    const real = realOf(joinPath(current, part));
+    if (real === null) return false;
+    try {
+      if (!statSync(real).isDirectory()) return false;
+    } catch {
+      return false;
+    }
+    current = real;
+  }
+  return true;
 }
 
 function afterCd(words, src, ctx) {
@@ -1739,10 +1817,12 @@ function afterCd(words, src, ctx) {
   }
   const rawTarget = bashOperand(args[0], ctx);
   if (typeof rawTarget !== 'string') return { ...ctx, oldpwd: ctx.cwd, cwd: null };
-  // Bash's cd defaults to logical resolution (-L): .. is processed before resolving symlinks. -P resolves physically.
+  // Bash's cd defaults to logical resolution (-L): .. is processed before resolving symlinks, but the original pathname must
+  // still be traversable before the normalized target is accepted. -P resolves physically.
   const target = physical ? realOf(rawTarget) : resolve(rawTarget);
   // A failed cd leaves the shell in its incoming directory.
   if (!isDirectoryPath(target)) return ctx;
+  if (!physical && !traversableDirectory(rawTarget)) return ctx;
   return { ...ctx, oldpwd: ctx.cwd, cwd: target };
 }
 

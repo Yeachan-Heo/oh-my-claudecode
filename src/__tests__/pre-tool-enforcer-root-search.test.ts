@@ -219,6 +219,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('grep --dir=skip needle "$HOME"', { cwd: projectDir }))).toBe('allow');
   });
 
+  it('normalizes accepted GNU ls recursive-option prefixes', () => {
+    expect(verdictOf(bash('ls --rec "$HOME"', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('ls --rec src', { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash('ls --rec --wid 20 "$HOME"', { cwd: projectDir }))).toBe('deny');
+  });
+
   it('normalizes valued GNU grep option prefixes before extracting roots', () => {
     expect(verdictOf(bash("grep -r --incl '*.txt' needle", { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash("grep -r --incl '*.txt' needle src", { cwd: projectDir }))).toBe('allow');
@@ -389,6 +395,11 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('fdfind --base-directory ~- needle src', { cwd: projectDir }))).toBe('deny');
   });
 
+  it('verifies the original cd pathname before normalizing components away', () => {
+    expect(verdictOf(bash('cd "$HOME/projekty/missing/.."; find -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('cd "$HOME/projekty/../projekty"; find -name needle', { cwd: homeDir }))).toBe('allow');
+  });
+
   it('keeps cwd when a redirection prevents cd from executing', () => {
     expect(verdictOf(bash('cd "$HOME/projekty" < missing; find -name needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('cd "$HOME/projekty" < input.txt; find -name needle', { cwd: homeDir }))).toBe('allow');
@@ -509,6 +520,13 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('exec < input.txt & wait; rg needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('{ exec < input.txt & wait; rg needle; }', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('exec < input.txt; exec < /dev/null & wait; rg needle', { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('accounts for implicit background stdin before flushing a search', () => {
+    expect(verdictOf(bash('exec < input.txt; rg needle & wait', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; rg needle | cat & wait', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf needle | rg needle & wait', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('exec < input.txt; rg needle < input.txt & wait', { cwd: homeDir }))).toBe('allow');
   });
 
   it('preserves inherited stdin across grouped command separators', () => {
@@ -663,7 +681,10 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('excludes find predicate values from depth-limit detection', () => {
     expect(verdictOf(bash('find "$HOME" -name -maxdepth1', { cwd: projectDir }))).toBe('deny');
     expect(verdictOf(bash('find "$HOME" -iname -maxdepth1', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('find "$HOME" -maxdepth 1 -nouser -maxdepth 9 -o -print', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('find "$HOME" -maxdepth 1 -nogroup -maxdepth 9 -o -print', { cwd: projectDir }))).toBe('deny');
     expect(verdictOf(bash('find src -name -maxdepth1', { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash('find src -maxdepth 1 -nouser -maxdepth 9 -o -print', { cwd: projectDir }))).toBe('allow');
   });
 
   it('excludes find execution-command arguments from depth-limit detection', () => {
