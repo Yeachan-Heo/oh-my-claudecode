@@ -50,7 +50,7 @@ function stopLimitsMs(pluginRoot) {
   return limits;
 }
 
-/** A hook answers with one JSON object on stdout; empty output is continue, anything else is an error. */
+/** A hook answers with one JSON object on stdout; empty output is continue, `continue: false` is stop, anything else is an error. */
 function parseHookOutput(text) {
   const trimmed = text.trim();
   if (trimmed === '') return { status: 'continue', output: null };
@@ -61,7 +61,10 @@ function parseHookOutput(text) {
     return { status: 'error', output: null };
   }
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return { status: 'error', output: null };
-  return { status: value.decision === 'block' ? 'block' : 'continue', output: value };
+  let status = 'continue';
+  if (value.continue === false) status = 'stop';
+  else if (value.decision === 'block') status = 'block';
+  return { status, output: value };
 }
 
 /** Signals run.cjs, which runs the hook in its own process group and reaps it on SIGTERM. */
@@ -151,13 +154,14 @@ async function recordDecision(data, results, output) {
   try {
     const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
     const dir = join(await resolveOmcStateRoot(cwd), 'state', 'sessions', sessionId);
-    const blocking = results.filter((result) => result.output?.decision === 'block').map((result) => result.source);
+    // The outcome follows the same order as combineStopOutputs: a stop wins over a block.
+    const blocking = results.filter((result) => result.status === 'block').map((result) => result.source);
     const row = {
       at: new Date().toISOString(),
-      outcome: output.decision === 'block' ? 'block' : 'continue',
+      outcome: output.continue === false ? 'stop' : output.decision === 'block' ? 'block' : 'continue',
       sources: Object.fromEntries(results.map((result) => [result.source, result.status])),
     };
-    if (blocking.length > 0) {
+    if (row.outcome === 'block' && blocking.length > 0) {
       row.winner = blocking[0];
       row.deferred = blocking.slice(1);
     }

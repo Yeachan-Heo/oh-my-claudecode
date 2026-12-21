@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { statSync } from "node:fs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { readProjectFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
@@ -10,7 +10,9 @@ import {
   createOperateState,
   listOperateStates,
   OPERATE_DEFAULTS,
+  operateLoopLive,
   readOperateState,
+  requestOperateStop,
   resumeOperateState,
   saveOperateState,
   TERMINAL_STATUSES,
@@ -42,12 +44,13 @@ export interface OperateObserveOptions {
  */
 export function operateObserve({ cwd, pane, json = false, out = console.log }: OperateObserveOptions): number {
   const marker = sessionMarkerForPane(getOmcRoot(cwd), pane);
-  const content = capturePaneContent(pane, 40);
+  const socket = marker?.tmuxSocket ?? undefined;
+  const content = capturePaneContent(pane, 40, socket);
   const observed = {
     pane,
     status: marker ? "observed" : "blocked",
     ...(marker ? {} : { reason: `no session start marker names pane ${pane}` }),
-    paneAlive: isPaneAlive(pane),
+    paneAlive: isPaneAlive(pane, socket),
     paneState: classifyPane(observePane(content, "claude")).kind,
     analysis: analyzePaneContent(content),
     sessionId: marker?.sessionId ?? null,
@@ -73,6 +76,24 @@ function finalizeConfigOf(cwd: string): FinalizeConfig | null {
 
 function describe(state: OperateState): string {
   return `operate ${state.id}: ${state.status}${state.reason ? ` - ${state.reason}` : ""}`;
+}
+
+/** How long a detached start may take to fail: a child that exits inside this window never ran its loop. */
+const DETACH_START_WINDOW_MS = 500;
+
+/** The exit of a child that ends within `windowMs`, or null when it is still running after that. */
+function earlyExit(child: ChildProcess, windowMs: number): Promise<{ code: number | null } | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), windowMs);
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      resolve({ code });
+    });
+    child.once("error", () => {
+      clearTimeout(timer);
+      resolve({ code: null });
+    });
+  });
 }
 
 export interface OperateStartOptions {
@@ -126,6 +147,7 @@ export async function operateStart(options: OperateStartOptions): Promise<number
       ...base,
       paneId: options.pane ?? "",
       panePid: "",
+      tmuxSocket: null,
       sessionId: "",
       transcriptPath: null,
     });
@@ -140,6 +162,7 @@ export async function operateStart(options: OperateStartOptions): Promise<number
     ...base,
     paneId: linked.link.paneId,
     panePid: linked.link.panePid,
+    tmuxSocket: linked.link.tmuxSocket,
     sessionId: linked.link.sessionId,
     transcriptPath: linked.link.transcriptPath,
   });
@@ -151,6 +174,21 @@ export async function operateStart(options: OperateStartOptions): Promise<number
       detached: true,
       stdio: "ignore",
     });
+    const exit = await earlyExit(child, DETACH_START_WINDOW_MS);
+    if (exit !== null) {
+      // The child records its own pid only once its loop runs, so a child that never got there leaves the run as it was:
+      // it is marked blocked here, unless the run has already moved on.
+      const current = readOperateState(omcRoot, state.id) ?? state;
+      if (current.status === "running") {
+        current.status = "blocked";
+        current.reason = `the detached loop exited at startup (${exit.code === null ? "no exit code" : `exit ${exit.code}`})`;
+        current.loopPid = null;
+        current.loopBootId = null;
+        saveOperateState(omcRoot, current);
+      }
+      out(describe(current));
+      return exitCodeFor(current);
+    }
     child.unref();
     out(`operate ${state.id}: started detached in pane ${state.paneId}; follow it with omc operate status ${state.id}`);
     return 0;
@@ -179,6 +217,10 @@ export async function operateResume({ cwd, id, out = console.log }: OperateResum
     out(describe(state));
     return exitCodeFor(state);
   }
+  if (operateLoopLive(state)) {
+    out(`omc operate resume: run ${id} is already driven by loop pid ${state.loopPid}; stop it with omc operate stop ${id} first.`);
+    return 1;
+  }
   resumeOperateState(omcRoot, state);
   const done = await runOperate(state, { cwd, omcRoot, finalizeConfig: finalizeConfigOf(cwd) });
   out(describe(done));
@@ -198,6 +240,8 @@ function summaryOf(state: OperateState): Record<string, unknown> {
     sessionId: state.sessionId,
     paneId: state.paneId,
     resumedBy: state.resumedBy,
+    loopPid: state.loopPid,
+    loopLive: operateLoopLive(state),
     updatedAt: state.updatedAt,
   };
 }
@@ -223,6 +267,9 @@ export function operateStatus({ cwd, id, json = false, out = console.log }: Oper
     } else {
       out(describe(state));
       out(`  iteration ${state.iteration} of ${state.maxIterations}; repairs ${state.repairs.total}; last class ${state.lastClass ?? "none"}; session ${state.sessionId}`);
+      if (state.status === "running" && state.loopPid !== null && !operateLoopLive(state)) {
+        out(`  stale: loop pid ${state.loopPid} is not running; omc operate resume ${state.id} continues the run`);
+      }
     }
     return 0;
   }
@@ -251,8 +298,7 @@ export function operateStop({ cwd, id, out = console.log }: OperateStopOptions):
     out(`omc operate stop: no run with id ${id}.`);
     return 1;
   }
-  state.stopRequested = true;
-  saveOperateState(omcRoot, state);
+  requestOperateStop(omcRoot, id);
   out(`operate ${id}: stop requested; the loop ends at its next observation.`);
   return 0;
 }

@@ -54,6 +54,9 @@ function runHook(script, dirs, extraEnv, input) {
     env: hookEnv(dirs.home, extraEnv),
     timeout: 60_000,
   });
+  if (result.error || result.status !== 0) {
+    throw new Error(`${script} exited ${result.status} (${result.error?.message ?? 'no error'}): ${String(result.stderr ?? '')}`);
+  }
   const stdout = String(result.stdout ?? '');
   return { stdout, out: stdout.trim() ? JSON.parse(stdout) : {} };
 }
@@ -179,6 +182,34 @@ describe('loop guard in PreToolUse (OMC_LOOP_GUARD)', () => {
     expect(refused(same)).toBe(true);
     expect(same.continue).toBe(false);
     expect(refused(pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm run build' } }))).toBe(false);
+  }, LONG);
+
+  it('stop mode after a failure series: a write lifts the refusal of the same call', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_JEV_FAILURE_SERIES: '1', OMC_JEV_FAILURE_SERIES_FINAL: '2' };
+    for (const index of [1, 2]) runHook(POST_FAILURE, dirs, env, failureInput(dirs, 's1', index));
+    expect(refused(pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm test' } }))).toBe(true);
+    pre(dirs, env, 's1', { tool: 'Edit', input: { file_path: '/a' } });
+    expect(refused(pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm test' } }))).toBe(false);
+  }, LONG);
+
+  it('stop mode after a failure series: a new prompt id lifts the refusal', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_JEV_FAILURE_SERIES: '1', OMC_JEV_FAILURE_SERIES_FINAL: '2' };
+    for (const index of [1, 2]) runHook(POST_FAILURE, dirs, env, failureInput(dirs, 's1', index));
+    expect(refused(pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm test' } }))).toBe(true);
+    expect(refused(pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm test' }, prompt: 'p2' }))).toBe(false);
+  }, LONG);
+
+  it('stop mode after a failure series: without prompt_id no refusal is stored', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_JEV_FAILURE_SERIES: '1', OMC_JEV_FAILURE_SERIES_FINAL: '2' };
+    for (const index of [1, 2]) {
+      const input = failureInput(dirs, 's1', index);
+      delete input.prompt_id;
+      runHook(POST_FAILURE, dirs, env, input);
+    }
+    expect(refused(pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npm test' }, prompt: null }))).toBe(false);
   }, LONG);
 
   it('stop mode: one read-streak reminder per series of reads, and a write starts a new series', () => {

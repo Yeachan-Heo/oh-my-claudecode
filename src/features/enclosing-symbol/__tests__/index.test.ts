@@ -54,6 +54,21 @@ describe('enclosingSymbols', () => {
     expect(result.symbols.get(2)).toEqual({ name: 'beta', kind: 'function', startLine: 1, endLine: 3 });
   });
 
+  it.each([
+    ['as expression', 'function outer() {\n  const f = (() => {\n    return 1;\n  }) as Foo;\n  return f;\n}\n', 3],
+    ['function expression with as', 'function outer() {\n  const f = function () {\n    return 1;\n  } as Foo;\n  return f;\n}\n', 3],
+    ['satisfies expression', 'function outer() {\n  const f = function () {\n    return 1;\n  } satisfies Foo;\n  return f;\n}\n', 3],
+    ['parentheses', 'function outer() {\n  const f = (() => {\n    return 1;\n  });\n  return f;\n}\n', 3],
+    ['non-null assertion', 'function outer() {\n  const f = function () {\n    return 1;\n  }!;\n  return f;\n}\n', 3],
+    ['as expression with no outer function', 'const f = (() => {\n  return 1;\n}) as Foo;\n', 2],
+  ])('names a bound function wrapped in %s by its variable, not by the outer function', (label, text, line) => {
+    const file = fixture(`wrapped-${label.replace(/\W+/g, '-')}.ts`, text);
+    const result = enclosingSymbols(file, [line]);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.symbols.get(line)).toEqual(expect.objectContaining({ name: 'f', kind: 'function' }));
+  });
+
   it('reads Python definitions', () => {
     const file = fixture('p.py', 'def f():\n    return 1\n');
     const result = enclosingSymbols(file, [2]);
@@ -87,6 +102,16 @@ describe('syntaxErrorLines', () => {
     if (result.status !== 'ok') return;
     expect(result.errors.length).toBeGreaterThan(0);
     expect(result.errors[0].line).toBe(1);
+  });
+
+  it.each([
+    ['clean.js', "const s = '';\nfunction f() {}\nclass C {}\n"],
+    ['clean.ts', "export const s: string = '';\ninterface I {}\n"],
+    ['clean.tsx', 'export const v = <div />;\n'],
+    ['clean.go', 'package main\n\nfunc f() {}\n'],
+    ['clean-empty-block.py', 'class C:\n    pass\n\n\n'],
+  ])('reports no error for %s with empty strings, empty blocks and a trailing newline', (name, text) => {
+    expect(syntaxErrorLines(fixture(name, text))).toEqual({ status: 'ok', errors: [] });
   });
 
   it('reports no error for code that parses', () => {

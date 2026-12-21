@@ -1,7 +1,9 @@
 // Tool policy packs: a directory, a .tar.gz archive or an http(s) URL holding manifest.json, the policy files and SHA256SUMS. `add`
 // checks every file against SHA256SUMS and the minOmcVersion of the manifest, installs the pack under ~/.omc/tool-policy-packs/<name>/
 // and enables the selected policies in the user switch file, where they are named pack/policy. The pack format follows failproofai
-// docs/policies/packs.mdx (MIT); no code is copied. A URL is downloaded only when OMC_TOOL_POLICY_NO_DOWNLOAD is not 1.
+// docs/policies/packs.mdx (MIT); no code is copied. A URL must be https and is downloaded only when OMC_TOOL_POLICY_NO_DOWNLOAD is not 1.
+// SHA256SUMS sits in the same archive, so it shows that the files match each other, not who sent them: an https origin or a pinned
+// digest (--sha256) does that.
 
 import { spawnSync } from 'child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
@@ -13,6 +15,9 @@ import { SCOPES, scopePath, setPolicyEnabled } from './tool-policy.mjs';
 
 const PACK_NAME = /^[a-z0-9][a-z0-9-]*$/;
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const DOWNLOAD_TIMEOUT_MS = 30000;
+const MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
 
 function omcVersion() {
   const pkg = readJsonObject(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json'));
@@ -132,10 +137,33 @@ function disablePackPolicies(name, { cwd, home }) {
   }
 }
 
+// The members of an archive, checked before anything is extracted: regular files and directories only, names that are relative and
+// have no '..', and a total size within the cap. The names and the types come from two listings in the same order.
+function checkArchive(archive) {
+  const names = spawnSync('tar', ['-tzf', archive]);
+  const entries = spawnSync('tar', ['-tvzf', archive]);
+  if (names.status !== 0 || entries.status !== 0) throw new Error(`cannot list ${basename(archive)}: ${String(names.stderr)}`);
+  const memberNames = String(names.stdout).split('\n').filter(Boolean);
+  for (const name of memberNames) {
+    if (name.startsWith('/') || name.split('/').includes('..')) {
+      throw new Error(`archive member ${name} is an absolute path or has ..; an archive may hold regular files and directories inside its root`);
+    }
+  }
+  let total = 0;
+  String(entries.stdout).split('\n').filter(Boolean).forEach((line, index) => {
+    if (line[0] !== '-' && line[0] !== 'd') {
+      throw new Error(`${memberNames[index] ?? line} is a link or a special file; an archive may hold regular files and directories only`);
+    }
+    total += Number(/^\S+\s+\S+\s+(\d+)\s/.exec(line)?.[1] ?? 0);
+  });
+  if (total > MAX_ARCHIVE_BYTES) throw new Error(`archive ${basename(archive)} unpacks to more than ${MAX_ARCHIVE_BYTES} bytes`);
+}
+
 function unpack(archive, into) {
+  checkArchive(archive);
   const extracted = join(into, 'extracted');
   mkdirSync(extracted);
-  const result = spawnSync('tar', ['-xzf', archive, '-C', extracted]);
+  const result = spawnSync('tar', ['-xzf', archive, '-C', extracted, '--no-same-owner']);
   if (result.status !== 0) throw new Error(`cannot extract ${basename(archive)}: ${String(result.stderr)}`);
   if (existsSync(join(extracted, 'manifest.json'))) return extracted;
   const dirs = readdirSync(extracted, { withFileTypes: true }).filter((entry) => entry.isDirectory());
@@ -143,19 +171,42 @@ function unpack(archive, into) {
   throw new Error('the archive has no manifest.json at its top level or in its one directory');
 }
 
+// The bytes of an https download, under a timeout that also covers the body and a cap on its size: a response over the cap is refused
+// while it is read, so a server cannot fill the memory.
+async function download(url) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+  if (!response.ok) throw new Error(`download failed: HTTP ${response.status} for ${url}`);
+  // fetch follows redirects, so the bytes may come from another origin: the final URL must be https too.
+  if (response.url && !response.url.startsWith('https://')) {
+    throw new Error(`download of ${url} ended at ${response.url}: only https:// responses are accepted`);
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength;
+    if (size > MAX_DOWNLOAD_BYTES) throw new Error(`download of ${url} is larger than ${MAX_DOWNLOAD_BYTES} bytes`);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
 // The directory that holds a pack for the source, with a cleanup for the temporary files that a download or an archive leaves.
-async function resolvePackSource(source, env) {
+// A pinned digest, when given, must match the downloaded archive.
+async function resolvePackSource(source, env, sha256Pin) {
   const into = mkdtempSync(join(tmpdir(), 'omc-tool-pack-'));
   const cleanup = () => rmSync(into, { recursive: true, force: true });
   try {
     if (/^https?:\/\//.test(source)) {
+      if (!source.startsWith('https://')) throw new Error(`${source} is not an https URL: only https:// downloads are accepted`);
       if (env.OMC_TOOL_POLICY_NO_DOWNLOAD === '1') {
         throw new Error('downloads are off (OMC_TOOL_POLICY_NO_DOWNLOAD=1): give a directory or a local archive');
       }
-      const response = await fetch(source);
-      if (!response.ok) throw new Error(`download failed: HTTP ${response.status} for ${source}`);
+      const bytes = await download(source);
+      if (sha256Pin !== undefined && sha256(bytes) !== sha256Pin.toLowerCase()) {
+        throw new Error(`the download of ${source} does not match the pinned --sha256`);
+      }
       const archive = join(into, 'pack.tar.gz');
-      writeFileSync(archive, Buffer.from(await response.arrayBuffer()));
+      writeFileSync(archive, bytes);
       return { dir: unpack(archive, into), cleanup };
     }
     if (existsSync(source) && statSync(source).isDirectory()) {
@@ -171,8 +222,21 @@ async function resolvePackSource(source, env) {
 }
 
 // `omc tool-policy add`: installs a pack and enables the selected policies in the user switch file. Resolves to { name, enabled }.
-export async function addPack({ source, home = homedir(), cwd = process.cwd(), env = process.env, all = false, policies = [], categories = [] }) {
-  const { dir, cleanup } = await resolvePackSource(source, env);
+// sha256Pin (--sha256) is a 64-digit hex digest of the archive and needs an https URL as the source.
+export async function addPack({
+  source,
+  home = homedir(),
+  cwd = process.cwd(),
+  env = process.env,
+  all = false,
+  policies = [],
+  categories = [],
+  sha256Pin,
+}) {
+  if (sha256Pin !== undefined && (!source.startsWith('https://') || !/^[0-9a-f]{64}$/i.test(sha256Pin))) {
+    throw new Error('--sha256 takes a 64-digit hex SHA-256 and applies to an https URL only');
+  }
+  const { dir, cleanup } = await resolvePackSource(source, env, sha256Pin);
   try {
     const manifest = readManifest(dir);
     verifyPack(dir, manifest);

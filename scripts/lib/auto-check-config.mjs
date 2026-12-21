@@ -1,14 +1,16 @@
 /**
  * Settings of the auto lint and test hook (scripts/auto-check.mjs): the `autoCheck` section of the OMC config.
  *
- * The files are the ones loadOmcConfig reads in scripts/pre-tool-enforcer.mjs: the user file in the Claude config
- * directory, then the project file. The first one that exists and parses is used; a file that does not parse is skipped.
+ * Only the user file in the Claude config directory is read. A project file never sets a command, so a cloned repository cannot
+ * choose the command that runs. The command still runs the repository's own code and configuration (a linter reads
+ * eslint.config.js, a test runner runs package.json scripts), so the hook is for repositories the user trusts. A file that
+ * does not parse is skipped.
  *
  * Commands are argv arrays run without a shell. `{file}` in an argument is replaced by the absolute path of the edited file.
  * The presets name the linter for a language; an explicit `lint` entry for the same extension wins over the preset.
  */
 
-import { existsSync, readFileSync } from 'fs';
+import { readFileSync } from 'fs';
 import { extname, join } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
@@ -19,7 +21,8 @@ export const MAX_TEST_TIMEOUT_MS = 120_000;
 // The lint step of one edit has a 30 s hook budget; the command gets 20 s of it.
 export const LINT_TIMEOUT_MS = 20_000;
 
-// Linter presets (the idea of tdd-guard's LINTER_TYPE). Each command takes the file as its last argument.
+// Linter presets (the idea of tdd-guard's LINTER_TYPE). Each command takes the file as its last argument. The linter reads the
+// configuration of the repository it runs in.
 const PRESETS = {
   eslint: {
     '.js': ['npx', '--no-install', 'eslint', '{file}'],
@@ -67,19 +70,13 @@ function normalize(raw) {
   };
 }
 
-/** The `autoCheck` settings of the project at `cwd`, with defaults for every missing or invalid field. */
-export function readAutoCheckConfig(cwd) {
-  // The user file is read first and the project file after it: an `autoCheck` key of the project file wins.
-  const candidates = [join(getClaudeConfigDir(), '.omc-config.json'), join(cwd, '.omc', 'config.json')];
+/** The `autoCheck` settings of the user config file, with defaults for every missing or invalid field. */
+export function readAutoCheckConfig() {
   let section;
-  for (const path of candidates) {
-    if (!existsSync(path)) continue;
-    try {
-      const parsed = JSON.parse(readFileSync(path, 'utf-8'));
-      if (parsed && Object.hasOwn(parsed, 'autoCheck')) section = parsed.autoCheck;
-    } catch {
-      // A file that does not parse is skipped, as loadOmcConfig skips it.
-    }
+  try {
+    section = JSON.parse(readFileSync(join(getClaudeConfigDir(), '.omc-config.json'), 'utf-8'))?.autoCheck;
+  } catch {
+    // A file that is missing or does not parse gives the defaults.
   }
   return normalize(section);
 }

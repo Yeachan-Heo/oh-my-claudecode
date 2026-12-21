@@ -128,13 +128,15 @@ export async function evaluateCustomPolicies({ call, cwd, home = homedir(), time
   for (const path of listCustomPolicyFiles(cwd, home)) {
     const file = basename(path);
     let bytes;
+    let real;
     try {
+      real = realpathSync(path);
       bytes = readFileSync(path);
     } catch (error) {
       outcomes.push({ policy: file, status: 'error', loaded: false, message: error.message });
       continue;
     }
-    if (trust[realpathSync(path)] !== sha256(bytes)) {
+    if (trust[real] !== sha256(bytes)) {
       outcomes.push({ policy: file, status: 'untrusted' });
       continue;
     }
@@ -158,9 +160,16 @@ export async function evaluatePackPolicies({ names, call, home = homedir(), time
     const dir = join(packsRoot(home), pack);
     const manifest = readJsonObject(join(dir, 'manifest.json'));
     const entry = Array.isArray(manifest?.policies) ? manifest.policies.find((item) => item?.name === local) : undefined;
-    const tools = Array.isArray(entry?.tools) ? entry.tools : [];
+    // A policy with no manifest entry has no declared tools: it is logged as missing and denies nothing.
+    if (entry === undefined) {
+      outcomes.push({ policy: name, status: 'missing' });
+      continue;
+    }
+    const tools = Array.isArray(entry.tools) ? entry.tools : [];
+    // The manifest declares the tools the policy covers, so the file is not started for any other tool.
+    if (!tools.includes(call.toolName)) continue;
     const unavailable = () => {
-      if (tools.includes(call.toolName)) outcomes.push({ policy: name, status: 'unavailable', decision: 'deny', reason: unavailableReason(name) });
+      outcomes.push({ policy: name, status: 'unavailable', decision: 'deny', reason: unavailableReason(name) });
     };
     const path = typeof entry?.file === 'string' ? packFilePath(dir, entry.file) : null;
     if (path === null) {
@@ -194,9 +203,8 @@ export async function evaluatePackPolicies({ names, call, home = homedir(), time
 export async function testPolicyFile({ file, call, timeoutMs }) {
   const policy = basename(file);
   const outcome = outcomeOf(await runPolicySource(readFileSync(file, 'utf8'), call, timeoutMs), policy);
-  if (outcome === null || outcome.status !== 'ok') {
-    const reason = outcome?.status === 'error' ? outcome.message : outcome?.status === 'timeout' ? 'the policy ran past the timeout' : '';
-    return { decision: 'allow', policy, reason };
-  }
-  return { decision: outcome.decision, policy, reason: outcome.reason };
+  if (outcome === null) return { decision: 'allow', policy, reason: '' };
+  if (outcome.status === 'ok') return { decision: outcome.decision, policy, reason: outcome.reason };
+  if (outcome.status === 'timeout') return { decision: 'timeout', policy, reason: 'the policy ran past the timeout' };
+  return { decision: 'error', policy, reason: outcome.message };
 }

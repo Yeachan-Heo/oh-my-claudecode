@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { rmSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { operateObserve, operateStart, operateStatus, operateStop } from '../../cli/commands/operate.js';
-import { capturePaneContent, isPaneAlive, sendResumeSequence, sendToPaneOutcome } from '../../features/rate-limit-wait/tmux-detector.js';
+import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from '../../cli/commands/operate.js';
+import { tmuxExec } from '../../cli/tmux-utils.js';
+import { capturePaneContent, isPaneAlive, providerRunningInPane, sendResumeSequence, sendToPaneOutcome } from '../../features/rate-limit-wait/tmux-detector.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { createOperateState, readOperateState, saveOperateState } from '../state.js';
+import { createOperateState, listOperateStates, readOperateState, saveOperateState, type OperateState } from '../state.js';
 import { ASSISTANT_TEXT_LINE, makeRepo, writeMarker, writeTranscript } from './helpers.js';
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
@@ -13,10 +16,53 @@ vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal
   capturePaneContent: vi.fn(() => 'Claude Code\n❯ \n'),
   sendToPaneOutcome: vi.fn(() => 'delivered'),
   sendResumeSequence: vi.fn(() => true),
+  providerRunningInPane: vi.fn(() => true),
+}));
+
+vi.mock('../../cli/tmux-utils.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../cli/tmux-utils.js')>()),
+  tmuxExec: vi.fn(() => '4242\n'),
+}));
+
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:child_process')>()),
+  spawn: vi.fn(),
 }));
 
 let repo: string;
 let omcRoot: string;
+
+/** A pid that no process has: a loop that is gone. */
+const DEAD_PID = '2147483646';
+
+function runState(id: string, sessionId: string, overrides: Partial<OperateState> = {}): OperateState {
+  const state = createOperateState(
+    {
+      goal: 'Ship the parser fix',
+      paneId: '%7',
+      panePid: '4242',
+      tmuxSocket: null,
+      sessionId,
+      transcriptPath: null,
+      maxIterations: 10,
+      maxRepairsPerClass: 3,
+      maxRepairs: 8,
+      noFinalize: false,
+      restart: false,
+    },
+    id,
+  );
+  Object.assign(state, overrides);
+  saveOperateState(omcRoot, state);
+  return state;
+}
+
+function fakeChild(pid: number): EventEmitter & { pid: number; unref: () => void } {
+  const child = new EventEmitter() as EventEmitter & { pid: number; unref: () => void };
+  child.pid = pid;
+  child.unref = vi.fn();
+  return child;
+}
 
 beforeEach(() => {
   repo = makeRepo('cli');
@@ -25,6 +71,9 @@ beforeEach(() => {
   vi.mocked(capturePaneContent).mockReset().mockReturnValue('Claude Code\n❯ \n');
   vi.mocked(sendToPaneOutcome).mockReset().mockReturnValue('delivered');
   vi.mocked(sendResumeSequence).mockReset().mockReturnValue(true);
+  vi.mocked(providerRunningInPane).mockReset().mockReturnValue(true);
+  vi.mocked(tmuxExec).mockReset().mockReturnValue('4242\n');
+  vi.mocked(spawn).mockReset();
 });
 
 afterEach(() => {
@@ -65,6 +114,97 @@ describe('omc operate observe', () => {
   });
 });
 
+describe('omc operate resume', () => {
+  it('opens a new observation window for a run that closed its window, and observes the pane', async () => {
+    writeMarker(omcRoot, 'sess-resume', { tmux_pane: '%7' });
+    const state = createOperateState(
+      {
+        goal: 'Ship the parser fix',
+        paneId: '%7',
+        panePid: '4242',
+        tmuxSocket: null,
+        sessionId: 'sess-resume',
+        transcriptPath: null,
+        maxIterations: 10,
+        maxRepairsPerClass: 3,
+        maxRepairs: 8,
+        noFinalize: false,
+        restart: false,
+      },
+      'd4e5f6a7',
+    );
+    state.promptSent = true;
+    state.iteration = 10;
+    state.status = 'window_closed';
+    state.reason = 'the observation window ended without a completion signal; resume to continue';
+    saveOperateState(omcRoot, state);
+    vi.mocked(isPaneAlive).mockReturnValue(false);
+
+    const lines: string[] = [];
+    const code = await operateResume({ cwd: repo, id: 'd4e5f6a7', out: (line) => lines.push(line) });
+
+    expect(lines.join('\n')).toContain('pane_dead');
+    expect(vi.mocked(isPaneAlive).mock.calls[0]?.[0]).toBe('%7');
+    expect(readOperateState(omcRoot, 'd4e5f6a7')?.status).toBe('pane_dead');
+    expect(code).toBe(1);
+  });
+
+  it('refuses to resume a run whose loop is still alive, so two loops never drive one pane', async () => {
+    writeMarker(omcRoot, 'sess-live', { tmux_pane: '%7' });
+    runState('e5f6a7b8', 'sess-live', { promptSent: true, status: 'running', loopPid: process.ppid, loopBootId: null });
+    vi.mocked(isPaneAlive).mockReturnValue(false);
+
+    const lines: string[] = [];
+    const code = await operateResume({ cwd: repo, id: 'e5f6a7b8', out: (line) => lines.push(line) });
+
+    expect(code).toBe(1);
+    expect(lines.join('\n')).toContain('already driven by loop pid');
+    expect(vi.mocked(isPaneAlive)).not.toHaveBeenCalled();
+    expect(readOperateState(omcRoot, 'e5f6a7b8')?.status).toBe('running');
+  });
+
+  it('resumes a run whose recorded loop pid is gone, since nothing drives it', async () => {
+    writeMarker(omcRoot, 'sess-stale-loop', { tmux_pane: '%7' });
+    runState('f6a7b8c9', 'sess-stale-loop', { promptSent: true, status: 'running', loopPid: Number(DEAD_PID), loopBootId: null });
+    vi.mocked(isPaneAlive).mockReturnValue(false);
+
+    const lines: string[] = [];
+    const code = await operateResume({ cwd: repo, id: 'f6a7b8c9', out: (line) => lines.push(line) });
+
+    expect(code).toBe(1);
+    expect(lines.join('\n')).toContain('pane_dead');
+  });
+
+  it('a stop request before the resume does not end the resumed run', async () => {
+    writeMarker(omcRoot, 'sess-stopped', { tmux_pane: '%7' });
+    runState('a7b8c9d0', 'sess-stopped', { promptSent: true, status: 'stopped', reason: 'stop requested' });
+    expect(operateStop({ cwd: repo, id: 'a7b8c9d0', out: () => undefined })).toBe(0);
+    vi.mocked(isPaneAlive).mockReturnValue(false);
+
+    const lines: string[] = [];
+    await operateResume({ cwd: repo, id: 'a7b8c9d0', out: (line) => lines.push(line) });
+
+    expect(lines.join('\n')).toContain('pane_dead');
+    expect(lines.join('\n')).not.toContain('stop requested');
+  });
+
+  it('does not resume a finished run and exits with its code', async () => {
+    runState('b8c9d0e1', 'sess-done', { promptSent: true, status: 'complete' });
+    const lines: string[] = [];
+    const code = await operateResume({ cwd: repo, id: 'b8c9d0e1', out: (line) => lines.push(line) });
+    expect(code).toBe(0);
+    expect(lines.join('\n')).toContain('complete');
+    expect(vi.mocked(isPaneAlive)).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unknown id', async () => {
+    const lines: string[] = [];
+    const code = await operateResume({ cwd: repo, id: '0badc0de', out: (line) => lines.push(line) });
+    expect(code).toBe(1);
+    expect(lines.join('\n')).toContain('no run with id 0badc0de');
+  });
+});
+
 describe('omc operate start and status', () => {
   it('refuses to start when the project has no finalize section, and names omc finalize init', async () => {
     const lines: string[] = [];
@@ -83,12 +223,125 @@ describe('omc operate start and status', () => {
     expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
   });
 
+  it('refuses an empty goal and a non-positive or non-integer iteration count before linking anything', async () => {
+    writeMarker(omcRoot, 'sess-args', { tmux_pane: '%7' });
+    const base = { cwd: repo, pane: '%7', maxIterations: 10, noFinalize: true, restart: false, detach: false };
+
+    const empty: string[] = [];
+    expect(await operateStart({ ...base, goal: '   ', out: (line) => empty.push(line) })).toBe(1);
+    expect(empty.join('\n')).toContain('--goal must say what to achieve');
+
+    for (const maxIterations of [0, Number.NaN, 2.5]) {
+      const lines: string[] = [];
+      expect(await operateStart({ ...base, goal: 'Ship', maxIterations, out: (line) => lines.push(line) })).toBe(1);
+      expect(lines.join('\n')).toContain('--max-iterations must be a positive whole number');
+    }
+    expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+  });
+
+  it('a pane without a start marker saves a blocked run with no pane and no session, and exits 1', async () => {
+    const lines: string[] = [];
+    const code = await operateStart({
+      cwd: repo,
+      goal: 'Ship the parser fix',
+      pane: '%8',
+      maxIterations: 10,
+      noFinalize: true,
+      restart: false,
+      detach: false,
+      out: (line) => lines.push(line),
+    });
+    expect(code).toBe(1);
+    const saved = listOperateStates(omcRoot).find((state) => state.goal === 'Ship the parser fix');
+    expect(saved).toMatchObject({ status: 'blocked', paneId: '%8', sessionId: '', panePid: '' });
+    expect(saved?.reason).toContain('no session start marker names pane %8');
+    expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+  });
+
+  it('detach starts the resume in a child process of this CLI and returns at once', async () => {
+    writeMarker(omcRoot, 'sess-detach', { tmux_pane: '%7' });
+    vi.mocked(spawn).mockImplementation(() => fakeChild(4321) as unknown as ChildProcess);
+    const lines: string[] = [];
+    const code = await operateStart({
+      cwd: repo,
+      goal: 'Ship the parser fix',
+      pane: '%7',
+      maxIterations: 10,
+      noFinalize: true,
+      restart: false,
+      detach: true,
+      out: (line) => lines.push(line),
+    });
+    expect(code).toBe(0);
+    const id = /operate ([a-f0-9]{8}): started detached/.exec(lines.join('\n'))?.[1];
+    expect(id).toBeDefined();
+    expect(vi.mocked(spawn)).toHaveBeenCalledWith(
+      process.execPath,
+      [process.argv[1], 'operate', 'resume', id],
+      expect.objectContaining({ cwd: repo, detached: true, stdio: 'ignore' }),
+    );
+  });
+
+  it('links a pane through its marker to the tmux socket the marker names, and keeps --no-finalize', async () => {
+    writeMarker(omcRoot, 'sess-path-a', { tmux_pane: '%7', tmux_socket: '/tmp/tmux-1000/work' });
+    vi.mocked(spawn).mockImplementation(() => fakeChild(4323) as unknown as ChildProcess);
+    const code = await operateStart({
+      cwd: repo,
+      goal: 'Ship the socket link',
+      pane: '%7',
+      maxIterations: 10,
+      noFinalize: true,
+      restart: false,
+      detach: true,
+      out: () => undefined,
+    });
+    expect(code).toBe(0);
+    const saved = listOperateStates(omcRoot).find((state) => state.goal === 'Ship the socket link');
+    expect(saved).toMatchObject({
+      status: 'running',
+      paneId: '%7',
+      panePid: '4242',
+      tmuxSocket: '/tmp/tmux-1000/work',
+      sessionId: 'sess-path-a',
+      noFinalize: true,
+    });
+    expect(vi.mocked(tmuxExec)).toHaveBeenCalledWith(
+      ['-S', '/tmp/tmux-1000/work', 'display-message', '-t', '%7', '-p', '#{pane_pid}'],
+      expect.anything(),
+    );
+  });
+
+  it('detach marks the run blocked when the child exits at startup', async () => {
+    writeMarker(omcRoot, 'sess-early', { tmux_pane: '%7' });
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = fakeChild(4322);
+      setImmediate(() => child.emit('exit', 1, null));
+      return child as unknown as ChildProcess;
+    });
+    const lines: string[] = [];
+    const code = await operateStart({
+      cwd: repo,
+      goal: 'Ship the parser fix',
+      pane: '%7',
+      maxIterations: 10,
+      noFinalize: true,
+      restart: false,
+      detach: true,
+      out: (line) => lines.push(line),
+    });
+    expect(code).toBe(1);
+    const saved = listOperateStates(omcRoot).find((state) => state.sessionId === 'sess-early');
+    expect(saved?.status).toBe('blocked');
+    expect(saved?.reason).toContain('exited at startup');
+  });
+
   it('status --json reports iterations, the spent budget, the last class and the session id', () => {
     const state = createOperateState(
       {
         goal: 'Ship the parser fix',
         paneId: '%7',
         panePid: '4242',
+        tmuxSocket: null,
         sessionId: 'sess-status',
         transcriptPath: null,
         maxIterations: 10,
@@ -118,12 +371,28 @@ describe('omc operate start and status', () => {
     });
   });
 
-  it('stop marks the state so the running loop ends at its next observation', () => {
+  it('status marks a running run whose loop pid is gone as stale', () => {
+    runState('c4d5e6f7', 'sess-gone', { promptSent: true, status: 'running', loopPid: Number(DEAD_PID), loopBootId: null });
+    const lines: string[] = [];
+    expect(operateStatus({ cwd: repo, id: 'c4d5e6f7', out: (line) => lines.push(line) })).toBe(0);
+    expect(lines.join('\n')).toContain('stale');
+  });
+
+  it('status refuses an unknown id', () => {
+    const lines: string[] = [];
+    expect(operateStatus({ cwd: repo, id: '0badc0de', out: (line) => lines.push(line) })).toBe(1);
+    expect(lines.join('\n')).toContain('no run with id 0badc0de');
+  });
+});
+
+describe('omc operate stop', () => {
+  it('leaves the run state as it is: the running loop reads the request from its own file', () => {
     const state = createOperateState(
       {
         goal: 'Ship the parser fix',
         paneId: '%7',
         panePid: '4242',
+        tmuxSocket: null,
         sessionId: 'sess-stop',
         transcriptPath: null,
         maxIterations: 10,
@@ -135,7 +404,18 @@ describe('omc operate start and status', () => {
       'c3d4e5f6',
     );
     saveOperateState(omcRoot, state);
+    const file = join(omcRoot, 'state', 'operate', 'c3d4e5f6.json');
+    const before = readFileSync(file, 'utf-8');
+
     expect(operateStop({ cwd: repo, id: 'c3d4e5f6', out: () => undefined })).toBe(0);
-    expect(readOperateState(omcRoot, 'c3d4e5f6')?.stopRequested).toBe(true);
+
+    expect(readFileSync(file, 'utf-8')).toBe(before);
+    expect(existsSync(join(omcRoot, 'state', 'operate', 'c3d4e5f6.stop'))).toBe(true);
+  });
+
+  it('refuses an unknown id', () => {
+    const lines: string[] = [];
+    expect(operateStop({ cwd: repo, id: '0badc0de', out: (line) => lines.push(line) })).toBe(1);
+    expect(lines.join('\n')).toContain('no run with id 0badc0de');
   });
 });

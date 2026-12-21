@@ -3,7 +3,11 @@
 // Usage: change-window-hook.mjs hook <hook name> <previous hooks directory> [git hook arguments...]
 //        change-window-hook.mjs ssh [ssh arguments...]
 import process from 'node:process';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { runClientHook, runSshRoute } from './lib/change-window.mjs';
+
+// The hook runs in the repository, so a `git` in its root must not shadow the one on PATH (Windows).
+hardenWindowsExeSearch();
 
 const [command, ...rest] = process.argv.slice(2);
 try {

@@ -60,6 +60,29 @@ describe('omc tool-policy test', () => {
     expect(await toolPolicyTest({ cwd: project, home, event: 'PostToolUse', tool: 'Bash', command: 'ls', expect: 'allow', out })).toBe(1);
   });
 
+  it('exits 2, not 0 or 1, when the policy file is missing or does not load', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    expect(await toolPolicyTest({ cwd: project, home, tool: 'Bash', command: 'ls', expect: 'allow', file: join(tmp, 'missing.mjs'), out })).toBe(2);
+    expect(lines.join('\n')).toContain('no such file');
+    const broken = join(tmp, 'broken.mjs');
+    writeFileSync(broken, 'export default { name: ');
+    expect(await toolPolicyTest({ cwd: project, home, tool: 'Bash', command: 'ls', expect: 'allow', file: broken, out })).toBe(2);
+    expect(lines.join('\n')).toContain('decision: error');
+  });
+
+  it('says when the switch is off for a call that is not a file test', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    process.env.OMC_TOOL_POLICIES = '0';
+    try {
+      expect(await toolPolicyTest({ cwd: project, home, tool: 'Bash', command: 'sudo ls', expect: 'allow', out })).toBe(0);
+    } finally {
+      delete process.env.OMC_TOOL_POLICIES;
+    }
+    expect(lines.join('\n')).toContain('OMC_TOOL_POLICIES=0');
+  });
+
   it('runs one policy file without trusting it and writes no trust file', async () => {
     const file = join(tmp, 'no-foo.mjs');
     writeFileSync(file, FOO_POLICY);
@@ -102,6 +125,22 @@ describe('omc tool-policy backtest', () => {
     const out = (line: string) => lines.push(line);
     expect(await toolPolicyBacktest('block-sudo', { cwd: project, days: 7, session: 'other', out })).toBe(0);
     expect(lines.join('\n')).toContain('0 hit(s) in 0 Bash call(s)');
+  });
+
+  it('exits 2 at the first call that the policy file fails on, and says so', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    const broken = join(tmp, 'broken-backtest.mjs');
+    writeFileSync(broken, 'export default { name: ');
+    expect(await toolPolicyBacktest(broken, { cwd: project, days: 7, out })).toBe(2);
+    expect(lines.join('\n')).toContain('failed on a Bash call');
+  });
+
+  it('exits 2 for a policy file that does not exist', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    expect(await toolPolicyBacktest(join(tmp, 'no-such.mjs'), { cwd: project, days: 7, out })).toBe(2);
+    expect(lines.join('\n')).toContain('no such file');
   });
 
   it('refuses a policy name that is not in the catalog', async () => {
