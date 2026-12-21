@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
@@ -583,6 +583,19 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     expect(errors.join('\n')).toContain('simulated atomic write failure');
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(readRegistry(userRegistryPath())).toEqual([{ name: 'existing', host: 'existing.example.com' }]);
+    expect(existsSync(knownHostsPath())).toBe(false);
+  });
+
+  it('revalidates project scope after approval so a symlink swap inside confirm cannot write the user registry', async () => {
+    mkdirSync(join(root, 'omc-home'), { recursive: true });
+    const confirm = vi.fn(async () => {
+      symlinkSync(join(root, 'omc-home'), join(repo, '.omc'), 'dir');
+      return true;
+    });
+    await run(['add', 'prod', 'example.com', '--scope', 'project', '--trust-host'], confirm);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('resolves to the user registry');
+    expect(existsSync(userRegistryPath())).toBe(false);
     expect(existsSync(knownHostsPath())).toBe(false);
   });
 

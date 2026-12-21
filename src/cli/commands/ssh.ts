@@ -244,6 +244,9 @@ export function sshCommand(options: SshCommandOptions = {}): Command {
         }
         const path = registryPathFor(scope);
         const removed = await withRegistryLock(path, () => {
+          if (registryPathFor(scope) !== path) {
+            throw new Error(`the ${scope} registry path changed during the operation`);
+          }
           const entries = readSshHostFileEntries(path);
           const remaining = entries.filter((entry) => !isEntryNamed(entry, name));
           if (remaining.length === entries.length) return false;
@@ -288,13 +291,13 @@ async function addHost(
     return 1;
   }
 
-  const path = registryPathFor(scope);
+  const initialPath = registryPathFor(scope);
   const nameTaken = (entries: unknown[]): boolean => entries.some((entry) => isEntryNamed(entry, name));
   const refuseTaken = (): number => {
     console.error(`"${name}" is already registered in the ${scope} registry; remove it first`);
     return 1;
   };
-  if (nameTaken(readSshHostFileEntries(path))) return refuseTaken();
+  if (nameTaken(readSshHostFileEntries(initialPath))) return refuseTaken();
 
   // The key is confirmed before anything is written. The registry is read again after the prompt, which can wait for
   // a long time, so an entry added meanwhile is kept. known_hosts changes only after the registry is written, under
@@ -308,7 +311,11 @@ async function addHost(
     }
   }
 
+  const path = registryPathFor(scope);
   const added = await withRegistryLock(path, () => {
+    if (registryPathFor(scope) !== path) {
+      throw new Error(`the ${scope} registry path changed during the operation`);
+    }
     const entries = readSshHostFileEntries(path);
     if (nameTaken(entries)) return false;
     writeRegistryEntries(path, [...entries, check.entry]);
