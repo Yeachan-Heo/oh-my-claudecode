@@ -175,7 +175,8 @@ function nestedSandboxRegistries(location: string): string[] {
 
 /** Refuses to remove a checkout that still holds snapshots or branches in a nested registry. */
 function assertNoNestedSandboxes(location: string): void {
-  for (const registryPath of nestedSandboxRegistries(location)) {
+  const inspect = (registryPath: string): void => {
+    if (!existsSync(registryPath)) return;
     const nested = readRegistry(registryPath);
     if (Object.keys(nested.snapshots).length > 0 || Object.keys(nested.branches).length > 0) {
       throw new SandboxError(
@@ -183,7 +184,15 @@ function assertNoNestedSandboxes(location: string): void {
         `branch at ${location} contains sandbox state at ${registryPath}; release or destroy the nested sandboxes first`,
       );
     }
-  }
+  };
+  const checked = new Set<string>();
+  const inspectOnce = (registryPath: string): void => {
+    if (checked.has(registryPath)) return;
+    checked.add(registryPath);
+    inspect(registryPath);
+  };
+  for (const registryPath of nestedSandboxRegistries(location)) inspectOnce(registryPath);
+  for (const rootPath of new Set([location, canonicalPath(location)])) inspectOnce(registryPathFor(rootPath));
 }
 
 function snapshotHasSubmodules(root: string, commitish: string): boolean {
@@ -199,10 +208,13 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   // Git root and still need distinct checkpoint refs for the same tree and commit second.
   const refNamespace = createHash('sha256').update(registryPath).digest('hex').slice(0, 16);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
-  // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch.
+  // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch. Resolve both
+  // the root and the state paths first, so a symlinked OMC_STATE_DIR inside the checkout is still excluded.
+  const canonicalRoot = canonicalPath(root);
   const ownPaths = [sandboxesRoot, dirname(registryPath)]
-    .filter((path) => isInside(root, path))
-    .map((path) => relative(root, path).split(sep).join('/'));
+    .map((path) => canonicalPath(path))
+    .filter((path) => isInside(canonicalRoot, path))
+    .map((path) => relative(canonicalRoot, path).split(sep).join('/'));
 
   const load = (): SandboxRegistry => readRegistry(registryPath);
   const save = (registry: SandboxRegistry): void => writeRegistry(registryPath, registry);

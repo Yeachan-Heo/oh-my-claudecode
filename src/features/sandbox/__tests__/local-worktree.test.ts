@@ -474,6 +474,45 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.release(snapshot.snapshot_id)).toBe(true);
   });
 
+  it('refuses to destroy a branch holding a centralized nested snapshot registry', () => {
+    const stateParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-central-'));
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateParent;
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const outer = provider.fork(snapshot.snapshot_id);
+      const nestedProvider = createLocalWorktreeProvider(outer.location);
+      const nestedSnapshot = nestedProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+      expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_sandboxes');
+      expect(nestedProvider.list().snapshots.map((item) => item.snapshot_id)).toEqual([nestedSnapshot.snapshot_id]);
+      expect(nestedProvider.release(nestedSnapshot.snapshot_id)).toBe(true);
+      expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+      expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      rmSync(stateParent, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('excludes state paths reached through a symlinked OMC_STATE_DIR', () => {
+    mkdirSync(join(repo, 'state'));
+    symlinkSync('state', join(repo, 'state-link'));
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(repo, 'state-link');
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const paths = git(repo, ['ls-tree', '-r', '--name-only', snapshot.rootfs_digest]).split('\n');
+      expect(paths.some((path) => path.startsWith('state/'))).toBe(false);
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+    }
+  });
+
   it('refuses to destroy a branch that contains a nested sandbox worktree', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
@@ -594,6 +633,26 @@ describe('local_worktree sandbox provider', () => {
     }
     expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
     expect(provider.release(snapshot.snapshot_id)).toBe(true);
+  });
+
+  it('preserves a populated pre-existing fork destination when fork fails', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branchId = 'abcdef010203';
+    cryptoState.nextBranchBytes = Buffer.from([0xab, 0xcd, 0xef, 0x01, 0x02, 0x03]);
+    const location = join(repo, '.omc', 'sandboxes', branchId);
+    mkdirSync(location, { recursive: true });
+    writeFileSync(join(location, 'sentinel.txt'), 'keep\n');
+    try {
+      expect(() => provider.fork(snapshot.snapshot_id)).toThrow();
+    } finally {
+      cryptoState.nextBranchBytes = null;
+    }
+
+    expect(readFileSync(join(location, 'sentinel.txt'), 'utf8')).toBe('keep\n');
+    expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);
+    expect(provider.list().branches).toEqual([]);
+    expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
   });
 
   it('removes a fork registered in a pre-existing empty directory when the registry cannot be saved', () => {
