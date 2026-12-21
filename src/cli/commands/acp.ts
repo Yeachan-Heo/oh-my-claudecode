@@ -6,7 +6,7 @@
  */
 import { resolve } from 'node:path';
 import { Command } from 'commander';
-import { type AcpAgentCommandOptions, runAcpAgentCommand } from '../../acp/agent/command.js';
+import type { AcpAgentCommandOptions } from '../../acp/agent/command.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { assertAcpEnabled, loadAcpConfig, resolveAgentSpec } from '../../acp/config.js';
 import { permissionContext } from '../../acp/permissions.js';
@@ -120,7 +120,11 @@ export function acpCommand(): Command {
     .option('--profile <name>', 'Model profile of the sessions: its main model, permissionMode and role')
     .option('--graph <file>', 'Graph descriptor (JSON): each prompt runs it once and answers with the output of its last node')
     .version(getRuntimePackageVersion(), '-V, --version', 'Print the OMC version and exit')
-    .action((options: AcpAgentCommandOptions) => runAcpAgentCommand(options));
+    .action(async (options: AcpAgentCommandOptions) => {
+      // Loaded here, not at the top: the SDK and the session factory must not load for every omc command.
+      const { runAcpAgentCommand } = await import('../../acp/agent/command.js');
+      await runAcpAgentCommand(options);
+    });
 
   command
     .command('sessions')

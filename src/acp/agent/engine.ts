@@ -55,6 +55,17 @@ export interface AgentSessionOptions {
   profile?: SessionProfile;
 }
 
+/** Built-in tools that only read. The SDK runs a tool in allowedTools without asking the client. */
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'TodoWrite']);
+
+/**
+ * Keeps the reads and the external MCP servers pre-approved. Bash, Edit, Write, Task and every OMC tool (several write
+ * files or run code) are left out, so they reach canUseTool and the client decides.
+ */
+function preApprovedTools(allowedTools: string[] = []): string[] {
+  return allowedTools.filter(tool => READ_TOOLS.has(tool) || (tool.startsWith('mcp__') && !tool.startsWith('mcp__t__')));
+}
+
 interface Turn {
   handlers: TurnHandlers;
   resolve(stopReason: StopReason): void;
@@ -70,6 +81,8 @@ export class AgentSession {
   private readonly onCommands: ((names: string[]) => void) | undefined;
   private turn: Turn | undefined;
   private cancelling = false;
+  /** User messages sent to the SDK whose result has not arrived: the prompt plus each steer. */
+  private pendingResults = 0;
   private ended: Error | undefined;
   private sdkSessionId: string | undefined;
 
@@ -81,6 +94,8 @@ export class AgentSession {
     const editor = options.readEditorFile === undefined ? {} : { [EDITOR_SERVER]: editorServer(options.readEditorFile) };
     const sdkOptions = {
       ...base,
+      allowedTools: preApprovedTools(base.allowedTools),
+      permissionMode: 'default' as const,
       includePartialMessages: true,
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
         this.permit(toolName, input, extra.toolUseID),
@@ -102,12 +117,19 @@ export class AgentSession {
     return this.turn !== undefined;
   }
 
+  /** True once the conversation has ended; every later prompt is refused. */
+  get finished(): boolean {
+    return this.ended !== undefined;
+  }
+
   /** Sends a prompt and resolves with its stop reason when the SDK reports the result. */
   prompt(text: string, handlers: TurnHandlers): Promise<StopReason> {
     if (this.ended) return Promise.reject(this.ended);
     if (this.turn) return Promise.reject(new AcpError('ACP_SESSION_BUSY', 'a prompt is already running in this session'));
     return new Promise<StopReason>((resolve, reject) => {
       this.turn = { handlers, resolve, reject };
+      this.cancelling = false;
+      this.pendingResults += 1;
       this.queue.push(this.userMessage(text));
     });
   }
@@ -115,6 +137,7 @@ export class AgentSession {
   /** Adds text to the running turn; the SDK reads it as the next user message. */
   steer(text: string): void {
     if (!this.turn) throw new AcpError('ACP_NOT_RUNNING', 'no prompt is running to steer');
+    this.pendingResults += 1;
     this.queue.push(this.userMessage(text));
   }
 
@@ -122,7 +145,12 @@ export class AgentSession {
   async cancel(): Promise<boolean> {
     if (!this.turn) return false;
     this.cancelling = true;
-    await this.query.interrupt();
+    try {
+      await this.query.interrupt();
+    } catch (error) {
+      this.cancelling = false;
+      throw error;
+    }
     return true;
   }
 
@@ -206,7 +234,9 @@ export class AgentSession {
         }
         return;
       case 'result':
-        this.finishTurn(message);
+        // One result comes per user message; an interrupted turn ends at its first result.
+        this.pendingResults = Math.max(0, this.pendingResults - 1);
+        if (this.pendingResults === 0 || this.cancelling) this.finishTurn(message);
         return;
     }
   }
@@ -215,6 +245,7 @@ export class AgentSession {
     const turn = this.turn;
     if (!turn) return;
     this.turn = undefined;
+    this.pendingResults = 0;
     const cancelled = this.cancelling;
     this.cancelling = false;
     if (cancelled) turn.resolve('cancelled');
@@ -225,6 +256,7 @@ export class AgentSession {
 
   private fail(error: Error): void {
     this.ended = error;
+    this.pendingResults = 0;
     const turn = this.turn;
     if (!turn) return;
     this.turn = undefined;

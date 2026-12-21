@@ -2,7 +2,7 @@
  * The sessions an editor can load again. The store lives in the working directory's OMC state and
  * is separate from the client registry of the ACP client, so the two never share a file.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
@@ -22,7 +22,13 @@ function storeFile(cwd: string): string {
 function readStore(cwd: string): Record<string, AgentSessionRecord> {
   const file = storeFile(cwd);
   if (!existsSync(file)) return {};
-  return JSON.parse(readFileSync(file, 'utf8')) as Record<string, AgentSessionRecord>;
+  try {
+    return JSON.parse(readFileSync(file, 'utf8')) as Record<string, AgentSessionRecord>;
+  } catch {
+    // A damaged store is kept as a .bad copy; the next save starts a new store.
+    copyFileSync(file, `${file}.bad`);
+    return {};
+  }
 }
 
 export function findAgentSession(cwd: string, id: string): AgentSessionRecord | undefined {

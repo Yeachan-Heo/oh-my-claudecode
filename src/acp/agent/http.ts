@@ -18,6 +18,7 @@ export interface ServeOptions {
 }
 
 export interface ServeHandle {
+  host: string;
   port: number;
   close(): Promise<void>;
 }
@@ -65,8 +66,8 @@ export async function startServe(options: ServeOptions): Promise<ServeHandle> {
     server.once('error', reject);
     server.listen(options.port, '127.0.0.1', () => resolve());
   });
-  const { port } = server.address() as AddressInfo;
-  return { port, close: () => app.close(server) };
+  const { address: host, port } = server.address() as AddressInfo;
+  return { host, port, close: () => app.close(server) };
 }
 
 class ServeApp {
@@ -113,6 +114,8 @@ class ServeApp {
 
   /** Ends the sessions and the listening socket, and drops the open connections. */
   async close(server: Server): Promise<void> {
+    // A running turn is interrupted first, so the SDK does not keep working after the server is gone.
+    for (const run of this.runs.values()) if (run.state === 'running') void run.session.cancel().catch(() => undefined);
     for (const session of this.named.values()) session.close();
     for (const run of this.runs.values()) if (run.ownsSession) run.session.close();
     await new Promise<void>((resolve) => {
@@ -139,7 +142,7 @@ class ServeApp {
 
   private namedSession(name: string): AgentSession {
     const existing = this.named.get(name);
-    if (existing) return existing;
+    if (existing && !existing.finished) return existing;
     const session = new AgentSession({ cwd: this.cwd });
     this.named.set(name, session);
     return session;
@@ -226,17 +229,26 @@ class ServeApp {
     const id = `chatcmpl-${randomUUID()}`;
     const created = Math.floor(Date.now() / 1000);
     const session = new AgentSession({ cwd: this.cwd });
+    // A client that goes away stops its turn: nobody reads the rest of it.
+    res.on('close', () => {
+      if (!res.writableFinished) void session.cancel().catch(() => undefined);
+    });
     try {
       if (body.stream === true) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-        await session.prompt(last.content as string, {
-          onEvent: (event) => {
-            if (event.type === 'text') res.write(`data: ${JSON.stringify(chunk(id, created, model, { content: event.text }, null))}\n\n`);
-          },
-          onPermission: () => Promise.resolve(false),
-        });
-        res.write(`data: ${JSON.stringify(chunk(id, created, model, {}, 'stop'))}\n\n`);
-        res.write('data: [DONE]\n\n');
+        try {
+          await session.prompt(last.content as string, {
+            onEvent: (event) => {
+              if (event.type === 'text') streamFrame(res, JSON.stringify(chunk(id, created, model, { content: event.text }, null)));
+            },
+            onPermission: () => Promise.resolve(false),
+          });
+          streamFrame(res, JSON.stringify(chunk(id, created, model, {}, 'stop')));
+        } catch (error) {
+          // The status line is already sent, so a failed turn ends the stream with an error frame.
+          streamFrame(res, JSON.stringify({ error: { message: errorMessage(error), type: 'turn_failed' } }));
+        }
+        streamFrame(res, '[DONE]');
         res.end();
         return;
       }
@@ -322,6 +334,11 @@ function capabilities(): Json {
     ],
     features: { streaming: true, approvals: true, steer: true, chat_completions: true },
   };
+}
+
+/** One SSE data frame of a streamed chat; nothing is written once the client has gone. */
+function streamFrame(res: ServerResponse, data: string): void {
+  if (!res.destroyed) res.write(`data: ${data}\n\n`);
 }
 
 function send(res: ServerResponse, status: number, body: unknown): void {
