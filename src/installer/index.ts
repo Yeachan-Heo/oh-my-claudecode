@@ -307,20 +307,29 @@ const OMC_HOOK_FILENAMES = new Set([
  * Shared helpers copied from scripts/lib/ into the standalone hooks/lib directory.
  * state-lock.mjs is not listed: the installer provisions it as a bridge.
  */
-const STANDALONE_HOOK_LIB_FILES = [
+export const STANDALONE_HOOK_LIB_FILES = [
   'atomic-write.mjs',
+  'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'config-dir.mjs',
+  'kernel-path.mjs',
   'model-routing-override-message.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
+  'session-guard.mjs',
+  'shell-options.mjs',
+  'shell-parse.mjs',
+  'shell-wrappers.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
+  'whats-new-manifest.mjs',
+  'whats-new-notice.mjs',
+  'work-context.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ] as const;
@@ -332,7 +341,7 @@ const STANDALONE_HOOK_LIB_FILES = [
 const RETIRED_STANDALONE_HOOK_LIB_FILES = ['plan-turn-guard.mjs'] as const;
 
 function listStandaloneHookLibPayloadFilenames(): Set<string> {
-  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, ...RETIRED_STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'state-lock.mjs']);
+  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, ...RETIRED_STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
 }
 
 const OMC_HOOK_EXTRA_FILENAMES = new Set([
@@ -900,14 +909,13 @@ export const isEmergencyOwnerLive = canonical.isEmergencyOwnerLive;
 `;
 }
 
-export function provisionStandaloneStateLockBridge(packageDir: string, targetPath: string): void {
-  readStandalonePackageIdentity(packageDir);
+function writeStandaloneHookModule(targetPath: string, content: string): void {
   mkdirSync(dirname(targetPath), { recursive: true });
   const tempPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
   const fd = openSync(tempPath, 'wx', 0o755);
   let closed = false;
   try {
-    writeFileSync(fd, standaloneStateLockBridge(packageDir));
+    writeFileSync(fd, content);
     closeSync(fd);
     closed = true;
     renameSync(tempPath, targetPath);
@@ -916,6 +924,28 @@ export function provisionStandaloneStateLockBridge(packageDir: string, targetPat
     if (existsSync(tempPath)) unlinkSync(tempPath);
     throw error;
   }
+}
+
+export function provisionStandaloneStateLockBridge(packageDir: string, targetPath: string): void {
+  writeStandaloneHookModule(targetPath, standaloneStateLockBridge(packageDir));
+}
+
+// The escalation helper is pinned to the package root so its detached re-escalation child can resolve dist/notifications/index.js
+// without CLAUDE_PLUGIN_ROOT, which standalone hook installs do not set.
+function standaloneEscalationStartBridge(packageDir: string): string {
+  const identity = readStandalonePackageIdentity(packageDir);
+  const helperPath = join(identity.root, 'scripts', 'lib', 'escalation-start.mjs');
+  if (!lstatSync(helperPath).isFile()) {
+    throw new Error('Standalone escalation-start provisioning requires scripts/lib/escalation-start.mjs');
+  }
+  return `import { pathToFileURL } from 'node:url';
+const canonical = await import(pathToFileURL(${JSON.stringify(helperPath)}).href);
+export const escalationStartContext = canonical.escalationStartContext;
+`;
+}
+
+export function provisionStandaloneEscalationStartBridge(packageDir: string, targetPath: string): void {
+  writeStandaloneHookModule(targetPath, standaloneEscalationStartBridge(packageDir));
 }
 
 function ensureStandaloneHookScripts(log: (msg: string) => void): void {
@@ -932,6 +962,9 @@ function ensureStandaloneHookScripts(log: (msg: string) => void): void {
   const stateLockDest = join(hooksLibDir, 'state-lock.mjs');
   provisionStandaloneStateLockBridge(packageDir, stateLockDest);
   if (!isWindows()) chmodSync(stateLockDest, 0o755);
+  const escalationStartDest = join(hooksLibDir, 'escalation-start.mjs');
+  provisionStandaloneEscalationStartBridge(packageDir, escalationStartDest);
+  if (!isWindows()) chmodSync(escalationStartDest, 0o755);
 
   // Hook entrypoints import ./lib/*.mjs at module load time. Reconcile the
   // helper payload before replacing entrypoints so an interrupted update cannot
@@ -2198,6 +2231,31 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
   return existsSync(getManagedSkillMarkerPath(skillDir));
 }
 
+// Skill scripts import shared helpers with `../../../scripts/lib/<file>.mjs`. In the plugin layout that resolves inside
+// the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
+// `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
+const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
+  'glob.mjs',
+  'regular-file.mjs',
+  'state-lock.mjs',
+  'state-root.mjs',
+  'windows-search.mjs',
+] as const;
+
+function ensureStandaloneSkillScriptHelpers(): void {
+  const packageLibDir = join(getPackageDir(), 'scripts', 'lib');
+  const targetDir = join(CLAUDE_CONFIG_DIR, 'scripts', 'lib');
+  mkdirSync(targetDir, { recursive: true });
+  for (const filename of STANDALONE_SKILL_SCRIPT_LIB_FILES) {
+    const sourcePath = join(packageLibDir, filename);
+    const targetPath = join(targetDir, filename);
+    if (lstatSync(targetPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      unlinkSync(targetPath);
+    }
+    copyFileSync(sourcePath, targetPath);
+  }
+}
+
 function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { safeStandaloneNames?: boolean }): string[] {
   const skillsDir = join(getPackageDir(), 'skills');
   const installedSkills: string[] = [];
@@ -2205,6 +2263,8 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
   if (!existsSync(skillsDir)) {
     return installedSkills;
   }
+
+  ensureStandaloneSkillScriptHelpers();
 
   const seenTargetDirs = new Set<string>();
 

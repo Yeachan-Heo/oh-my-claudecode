@@ -405,7 +405,8 @@ function acceptProviderHost(stateDir, id) {
   return host;
 }
 
-// Writes the entries and their metadata (the sha256 of the entries file, the source, the fetch time, the ETag). The document is
+// Writes the entries and their metadata (the sha256 of the entries file, recorded and not checked on read, the source, the fetch time,
+// the ETag). The document is
 // validated first, so a refused one leaves the stored files as they were. models.json is not touched.
 function storeProviderCatalog(stateDir, doc, { source, fetchedAt, etag = null }) {
   const valid = validateProviderCatalog(doc);
@@ -436,11 +437,13 @@ async function refreshProviderCatalog({ stateDir, url, fetchImpl = fetch, timeou
   const files = providerCatalogFiles(stateDir);
   const meta = readJson(files.meta);
   const stored = readProviderCatalog(stateDir) !== null;
-  if (!force && stored && meta && now - Date.parse(meta.fetchedAt) < REFRESH_INTERVAL_MS) return { status: 'fresh' };
+  // Only a catalog fetched from this address counts: a file install or another address is refreshed at once, and its ETag is not sent.
+  const fromThisSource = Boolean(meta) && meta.source === url;
+  if (!force && stored && fromThisSource && now - Date.parse(meta.fetchedAt) < REFRESH_INTERVAL_MS) return { status: 'fresh' };
   const fetchedAt = new Date(now).toISOString();
   try {
     if (!isHttpsUrl(url)) throw new CatalogError('the provider catalog address must be https');
-    const etag = stored && meta && typeof meta.etag === 'string' ? meta.etag : null;
+    const etag = stored && fromThisSource && typeof meta.etag === 'string' ? meta.etag : null;
     const got = await fetchBounded({ url, fetchImpl, timeoutMs, etag, limitBytes: PROVIDER_CATALOG_LIMIT_BYTES, redirect: 'manual', what: 'the provider catalog' });
     if (got.notModified) {
       writeFileAtomic(files.meta, `${JSON.stringify({ ...meta, fetchedAt }, null, 2)}\n`);

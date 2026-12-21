@@ -410,7 +410,7 @@ Exit codes:
         console.log(`  ${entry.prompt_text.replace(/\n/g, '\n  ')}`);
         console.log(
           entry.kind === 'answer'
-            ? `  answer: omc graph approvals answer ${entry.run_id} ${entry.activation_id} --input answer.json`
+            ? `  answer: ${answerCommand(entry, options.runsRoot)}`
             : `  decide: omc graph approvals decide ${entry.run_id} ${entry.activation_id} <approved|denied>`,
         );
       }

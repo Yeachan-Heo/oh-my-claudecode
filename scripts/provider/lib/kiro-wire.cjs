@@ -4,7 +4,8 @@
 // Ported from oh-my-pi (MIT, packages/ai/LICENSE): packages/ai/src/providers/kiro/transform.ts (request),
 // packages/ai/src/providers/kiro/stream.ts (event handling, exception status), packages/ai/src/providers/aws-eventstream.ts
 // (frame decoder), packages/catalog/src/wire/kiro.ts (credential prefix, runtime host) and
-// packages/catalog/src/wire/kiro-cli.ts (service headers). Pure functions and a stream translator: no I/O, no key, no timers.
+// packages/catalog/src/wire/kiro-cli.ts (service headers). Pure functions and a stream translator: no I/O, no key. The one timer is the
+// optional deadline that the caller passes to peekException.
 
 const { randomUUID } = require('node:crypto');
 const { PassThrough } = require('node:stream');
@@ -193,14 +194,16 @@ const isExceptionFrame = (frame) => frame.headers[':message-type'] === 'exceptio
 // request: the result carries its { status, message }, and the caller answers with that status so the retry loop sees it.
 // A stream that breaks before its first frame fails the same way with 502. Otherwise the result carries a relay (see
 // relayOf) that replays the bytes already read, followed by the rest of the provider response.
-function peekException(upstream) {
+function peekException(upstream, timeoutMs = 0) {
   return new Promise((done) => {
     const decoder = new EventStreamDecoder();
     const chunks = [];
     let settled = false;
+    let timer = null;
     const finish = (value) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       upstream.removeListener('data', onData);
       upstream.removeListener('end', onEnd);
       upstream.removeListener('error', onError);
@@ -223,6 +226,14 @@ function peekException(upstream) {
     };
     const onEnd = () => finish({ error: { status: 502, message: 'Kiro answered without events' } });
     const onError = () => finish({ error: { status: 502, message: 'Kiro stream failed before its first event' } });
+    // A stall before the first frame ends with 504 at the deadline, as a response-header timeout does.
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        finish({ error: { status: 504, message: 'Kiro answered no event before the response-header timeout' } });
+        upstream.on('error', () => {});
+        upstream.destroy();
+      }, timeoutMs);
+    }
     upstream.on('data', onData);
     upstream.once('end', onEnd);
     upstream.once('error', onError);
@@ -272,13 +283,22 @@ function imagesOf(content) {
   return out;
 }
 
+// The text of a tool result's content blocks: text as it is, an image as a placeholder (Kiro takes no images inside results).
+function resultTextOf(content) {
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((b) => (isObject(b) && b.type === 'image' ? '[image omitted]' : textOf([b])))
+    .filter((text) => text.length > 0)
+    .join('\n');
+}
+
 // Tool results of one user message. Their content is text or blocks; images inside results are sent as text placeholders.
 function toolResultsOf(content, ids) {
   if (!Array.isArray(content)) return [];
   return content
     .filter((b) => isObject(b) && b.type === 'tool_result')
     .map((b) => {
-      const text = typeof b.content === 'string' ? b.content : textOf(b.content);
+      const text = typeof b.content === 'string' ? b.content : resultTextOf(b.content);
       return {
         content: [{ text: text.length > 0 ? text : '(empty)' }],
         status: b.is_error === true ? 'error' : 'success',
@@ -415,6 +435,7 @@ class KiroStream extends wire.AnthropicEvents {
     this.decoder = new EventStreamDecoder();
     this.sawTool = false;
     this.failure = null;
+    this.failStatus = null;
     this.done = false;
   }
 
@@ -437,7 +458,9 @@ class KiroStream extends wire.AnthropicEvents {
 
   frame(frame) {
     if (isExceptionFrame(frame)) {
-      this.fail(exceptionOf(frame).message);
+      const { status, message } = exceptionOf(frame);
+      this.failStatus = status;
+      this.fail(message);
       this.done = true;
       return;
     }
@@ -497,26 +520,40 @@ function aggregate(buffer, model, ids) {
   const blocks = new Map();
   const partials = new Map();
   const parser = new wire.SseParser();
+  const blockAt = (index) => {
+    const block = blocks.get(index);
+    if (!block) throw new wire.WireError('Kiro answer has a block without a start', 502);
+    return block;
+  };
   for (const data of parser.push(text)) {
     const event = JSON.parse(data);
     if (event.type === 'message_start') message.id = event.message.id;
     else if (event.type === 'content_block_start') blocks.set(event.index, { ...event.content_block });
     else if (event.type === 'content_block_delta') {
-      const block = blocks.get(event.index);
+      const block = blockAt(event.index);
       if (event.delta.type === 'text_delta') block.text += event.delta.text;
       else if (event.delta.type === 'input_json_delta') partials.set(event.index, (partials.get(event.index) ?? '') + event.delta.partial_json);
     } else if (event.type === 'content_block_stop') {
-      const block = blocks.get(event.index);
-      if (block.type === 'tool_use') block.input = partials.has(event.index) ? JSON.parse(partials.get(event.index)) : {};
+      const block = blockAt(event.index);
+      if (block.type === 'tool_use') block.input = partials.has(event.index) ? toolInputOf(partials.get(event.index)) : {};
       message.content.push(block);
     } else if (event.type === 'message_delta') {
       message.stop_reason = event.delta.stop_reason;
       message.usage = { input_tokens: event.usage.input_tokens, output_tokens: event.usage.output_tokens };
     } else if (event.type === 'error') {
-      throw new wire.WireError(event.error.message, 502);
+      throw new wire.WireError(event.error.message, stream.failStatus ?? 502);
     }
   }
   return message;
+}
+
+// The input of a tool call as Kiro streamed it; text that is not JSON is a failed answer.
+function toolInputOf(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new wire.WireError('Kiro tool input is not JSON', 502);
+  }
 }
 
 module.exports = {
