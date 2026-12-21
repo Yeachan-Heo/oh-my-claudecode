@@ -1319,10 +1319,31 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('keeps a multiline subscript lookahead inside its assignment token', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `echo a[${newline}docker login --help >/dev/null${newline}command -p redis-cli -a ${SECRET}${newline}echo ]=b`,
+      `bash -c 'echo a[${newline}docker login --help >/dev/null${newline}command -p redis-cli -a ${SECRET}${newline}echo ]=b'`,
+      `curl $(x=1 a[1<<2${newline}]=4${newline}printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(x=1 a[1<<2${newline}]=4${newline}printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves comment line endings in flat script scanning', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `bash -c '# docker login ${slash}${newline}command -p redis-cli -a ${SECRET}'`,
+      `bash -c 'echo hi; # docker login ${slash}${newline}command -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('restores command position after an arithmetic for header', () => {
     for (const input of [
       `command $(for ((i=0;i<1;i++)) do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
       `bash -c 'command $(for ((i=0;i<1;i++)) do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+      `command $(for ((i=0;i<1;i++))do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(for ((i=0;i<1;i++))do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
@@ -1330,6 +1351,8 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     for (const input of [
       `curl $([[ a == <(printf a)]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}`,
       `bash -c 'curl $([[ a == <(printf a)]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}'`,
+      `curl $([[ a == <(case x in x) printf a;; esac)]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == <(case x in x) printf a;; esac)]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}'`,
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 

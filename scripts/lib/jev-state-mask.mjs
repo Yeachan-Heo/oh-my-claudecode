@@ -420,6 +420,7 @@ function lexShell(text) {
     }
     return p;
   };
+  const assignmentNameAt = (from, to) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(text.slice(from, to).replace(/\\(?:\r\n|\r|\n)/g, ''));
   const open = (kind, at) => {
     if (stack.length >= LEX_MAX_DEPTH) {
       tooDeep = at;
@@ -443,6 +444,7 @@ function lexShell(text) {
   // Parser state for each command region (the top and every $( ), ` ` and ( ) region).
   const makeShellState = (pendingHeredocs, arrayData = false) => ({
     commandStart: true, atWordStart: true, cases: [], timePrefix: false, pendingHeredocs, groupOpen: -1, functionPending: false, forPending: false, redirectionPending: false, redirectionWord: false, redirectionSaved: false, arrayData,
+    wordStartCommand: false, assignmentName: false, assignmentWord: false, wordStartIndex: -1,
   });
   const shellStates = [makeShellState([])];
   const shellState = () => shellStates[shellStates.length - 1];
@@ -812,7 +814,18 @@ function lexShell(text) {
       if (ch === '<' || ch === '>') {
         const p = skipContinuations(k + 1, limit);
         if (p < limit && text[p] === '(') {
-          k = skipRawParen(p + 1, limit, record);
+          // A process substitution runs shell commands: use the shell-aware bounds so a `case` arm's `)` is not its end.
+          const cache = record ? rawCloseCache() : null;
+          const cached = cache ? cache[p] : 0;
+          let closeParen;
+          if (cached > 0) {
+            const closeAt = cached - 1;
+            closeParen = closeAt < limit ? closeAt : limit;
+          } else {
+            closeParen = flatCloseParen(p, limit, false, false, cache);
+            if (cache && closeParen < limit && text[closeParen] === ')') cache[p] = closeParen + 1;
+          }
+          k = closeParen < limit && text[closeParen] === ')' ? closeParen + 1 : limit;
           expansionEnds.add(k);
           continue;
         }
@@ -1520,9 +1533,15 @@ function lexShell(text) {
           i = after;
         }
       } else {
+        // An assignment word leaves the next word in command position: `x=1 cmd`, `x=1 a[...]=2 cmd`.
+        if (state.assignmentWord) state.commandStart = true;
         state.atWordStart = true;
         i++;
       }
+      state.wordStartCommand = false;
+      state.assignmentName = false;
+      state.assignmentWord = false;
+      state.wordStartIndex = -1;
       continue;
     }
     if (state.functionPending) {
@@ -1544,12 +1563,16 @@ function lexShell(text) {
       }
     }
     const subscriptPrev = c === '[' ? previousLogicalIndex(0, i) : -1;
-    if (c === '[' && subscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[subscriptPrev])) {
+    const subscriptToken = c === '[' && state.wordStartCommand && state.wordStartIndex >= 0
+      && assignmentNameAt(state.wordStartIndex, i);
+    if (c === '[' && subscriptToken && subscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[subscriptPrev])) {
       const after = skipRawSubscript(i + 1, n, false);
       const assignAt = skipContinuations(after, n);
       const plusAt = assignAt < n && text[assignAt] === '+' ? skipContinuations(assignAt + 1, n) : assignAt;
       if (assignAt < n && (text[assignAt] === '=' || (text[assignAt] === '+' && plusAt < n && text[plusAt] === '='))) {
         state.atWordStart = false;
+        state.assignmentName = false;
+        state.assignmentWord = true;
         i = skipRawSubscript(i + 1);
         continue;
       }
@@ -1763,11 +1786,21 @@ function lexShell(text) {
     if (!state.arrayData && /[A-Za-z_]/.test(c) && isLogicalWordBoundary(0, i)) {
       const scanned = scanReservedToken(i);
       const k = scanned.end;
+      if (state.atWordStart) {
+        state.wordStartCommand = state.commandStart;
+        state.wordStartIndex = i;
+        state.assignmentName = state.commandStart;
+        state.assignmentWord = false;
+      }
       if (k < n && !/[\s;&|()<>]/.test(text[k])) {
         consumeWord(state);
         i = k;
         continue;
       }
+      state.wordStartCommand = false;
+      state.assignmentName = false;
+      state.assignmentWord = false;
+      state.wordStartIndex = -1;
       const token = scanned.token;
       if (state.cases.length > 0) {
         const top = state.cases[state.cases.length - 1];
@@ -1801,6 +1834,23 @@ function lexShell(text) {
       state.atWordStart = false;
       i = k;
       continue;
+    }
+    if (state.atWordStart) {
+      state.wordStartCommand = state.commandStart;
+      state.wordStartIndex = i;
+      state.assignmentName = state.commandStart && /[A-Za-z_]/.test(c);
+      state.assignmentWord = false;
+    }
+    if (state.assignmentName) {
+      if (c === '=') {
+        state.assignmentWord = true;
+        state.assignmentName = false;
+      } else if (c === '+' && text[i + 1] === '=') {
+        state.assignmentWord = true;
+        state.assignmentName = false;
+      } else if (!/[A-Za-z0-9_]/.test(c)) {
+        state.assignmentName = false;
+      }
     }
     if (c !== '<' && c !== '>') state.commandStart = false;
     state.atWordStart = false;
@@ -1887,6 +1937,10 @@ function lexShell(text) {
     let timePrefix = false;
     let functionPending = false;
     let forPending = false;
+    let wordStartCommand = false;
+    let assignmentName = false;
+    let assignmentWord = false;
+    let wordStartIndex = -1;
     let redirectionPending = false;
     let redirectionPendingDepth = 0;
     let redirectionWord = false;
@@ -2131,11 +2185,21 @@ function lexShell(text) {
           if (!inArrayData) commandStart = !(cases.length > 0 && cases[cases.length - 1].state === 'pattern' && cases[cases.length - 1].depth === depth);
           if (currentHeredocs().length > 0) {
             atWordStart = true;
+            wordStartCommand = false;
+            assignmentName = false;
+            assignmentWord = false;
+            wordStartIndex = -1;
             j = consumeHeredocs(j + 1, false);
             continue;
           }
+        } else if (assignmentWord) {
+          commandStart = true;
         }
         atWordStart = true;
+        wordStartCommand = false;
+        assignmentName = false;
+        assignmentWord = false;
+        wordStartIndex = -1;
         j++;
         continue;
       }
@@ -2158,13 +2222,17 @@ function lexShell(text) {
         }
       }
       const flatSubscriptPrev = c === '[' ? previousLogicalIndex(open + 1, j) : -1;
-      if (c === '[' && flatSubscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[flatSubscriptPrev])) {
+      const flatSubscriptToken = c === '[' && wordStartCommand && wordStartIndex >= 0
+        && assignmentNameAt(wordStartIndex, j);
+      if (c === '[' && flatSubscriptToken && flatSubscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[flatSubscriptPrev])) {
         const after = skipRawSubscript(j + 1, end, false);
         const assignAt = skipContinuations(after, end);
         const plusAt = assignAt < end && text[assignAt] === '+' ? skipContinuations(assignAt + 1, end) : assignAt;
         if (assignAt < end && (text[assignAt] === '=' || (text[assignAt] === '+' && plusAt < end && text[plusAt] === '='))) {
           atWordStart = false;
           commandStart = false;
+          assignmentName = false;
+          assignmentWord = true;
           j = Math.min(skipRawSubscript(j + 1, end, false), end);
           continue;
         }
@@ -2239,7 +2307,6 @@ function lexShell(text) {
           commandStart = forPending;
           forPending = false;
           j = skipArithmetic(p + 1, 2);
-          wordJoinAt[j] = 1;
           continue;
         }
       }
@@ -2479,6 +2546,12 @@ function lexShell(text) {
       if (/[A-Za-z_]/.test(c) && !inArrayData && isLogicalWordBoundary(open + 1, j)) {
         const scanned = scanReservedToken(j, end);
         const k = scanned.end;
+        if (atWordStart) {
+          wordStartCommand = commandStart;
+          wordStartIndex = j;
+          assignmentName = commandStart;
+          assignmentWord = false;
+        }
         if (k < end && !/[\s;&|()<>]/.test(text[k])) {
           // The run is only part of a shell word (`case-helper`, `in-x`): consume it as an ordinary word.
           commandStart = false;
@@ -2487,6 +2560,10 @@ function lexShell(text) {
           continue;
         }
         const token = scanned.token;
+        wordStartCommand = false;
+        assignmentName = false;
+        assignmentWord = false;
+        wordStartIndex = -1;
         if (cases.length > 0) {
           const top = cases[cases.length - 1];
           if (top.depth === depth) {
@@ -2567,12 +2644,16 @@ function lexShell(text) {
       if (c === '<' || c === '>') {
         const p = skipContinuations(j + 1, end);
         if (p < end && text[p] === '(') {
-          parenStates.push({ commandStart, atWordStart, substitution: true, openAt: p, parentArrayData: inArrayData });
+          parenStates.push({ commandStart, atWordStart, wordStartCommand, assignmentName, assignmentWord, wordStartIndex, substitution: true, openAt: p, parentArrayData: inArrayData });
           depth++;
           pendingHeredocs.push([]);
           inArrayData = false;
           commandStart = true;
           atWordStart = true;
+          wordStartCommand = false;
+          assignmentName = false;
+          assignmentWord = false;
+          wordStartIndex = -1;
           j = p + 1;
           continue;
         }
@@ -2602,8 +2683,12 @@ function lexShell(text) {
           const patternGroup = !substitution && !arrayEntry && cases.length > 0 && cases[cases.length - 1].state === 'pattern' && cases[cases.length - 1].depth === depth;
           const extglobGroup = !substitution && !arrayEntry && prevParen >= 0 && /[?*+@!]/.test(text[prevParen]);
           const dataGroup = patternGroup || extglobGroup;
-          parenStates.push({ commandStart, atWordStart, substitution, arrayEntry, dataGroup, openAt: substitution ? openParen : j, parentArrayData: inArrayData });
+          parenStates.push({ commandStart, atWordStart, wordStartCommand, assignmentName, assignmentWord, wordStartIndex, substitution, arrayEntry, dataGroup, openAt: substitution ? openParen : j, parentArrayData: inArrayData });
           depth++;
+          wordStartCommand = false;
+          assignmentName = false;
+          assignmentWord = false;
+          wordStartIndex = -1;
           // Only a command substitution opens its own heredoc parsing level; an ordinary `(` group consumes
           // pending heredocs at a newline in the enclosing level.
           if (substitution) pendingHeredocs.push([]);
@@ -2632,6 +2717,10 @@ function lexShell(text) {
         if (cache && saved?.substitution && saved.openAt >= 0) cache[saved.openAt] = j + 1;
         if (saved?.substitution || saved?.dataGroup) wordJoinAt[j + 1] = 1;
         inArrayData = saved ? Boolean(saved.parentArrayData) : false;
+        wordStartCommand = Boolean(saved?.wordStartCommand);
+        assignmentName = Boolean(saved?.assignmentName);
+        assignmentWord = Boolean(saved?.assignmentWord);
+        wordStartIndex = saved?.wordStartIndex ?? -1;
         if (saved?.substitution && pendingHeredocs.length > 1) pendingHeredocs.pop();
         if (depth === 0) return j;
         const isFunction = saved && !saved.substitution && !saved.arrayEntry && !saved.dataGroup && saved.openAt > 0 && blanksWithContinuations(saved.openAt + 1, j, /[ \t]/)
@@ -2674,8 +2763,29 @@ function lexShell(text) {
         }
         commandStart = true;
         atWordStart = true;
+        wordStartCommand = false;
+        assignmentName = false;
+        assignmentWord = false;
+        wordStartIndex = -1;
         j++;
         continue;
+      }
+      if (atWordStart) {
+        wordStartCommand = commandStart;
+        wordStartIndex = j;
+        assignmentName = commandStart && /[A-Za-z_]/.test(c);
+        assignmentWord = false;
+      }
+      if (assignmentName) {
+        if (c === '=') {
+          assignmentWord = true;
+          assignmentName = false;
+        } else if (c === '+' && text[j + 1] === '=') {
+          assignmentWord = true;
+          assignmentName = false;
+        } else if (!/[A-Za-z0-9_]/.test(c)) {
+          assignmentName = false;
+        }
       }
       if (c !== '<' && c !== '>') commandStart = false;
       atWordStart = false;
@@ -2719,36 +2829,55 @@ function lexShell(text) {
   }
   const scanContext = (start, end, flat, onWord, onBoundary, onQuote, onSub, serializedNewlines = false) => {
     let i = start;
+    let atWordStart = true;
     while (i < end) {
       const c = text[i];
       if (c === ';' || c === '&' || c === '|' || c === '\n') {
         onBoundary?.(i);
         i++;
+        atWordStart = true;
         continue;
       }
       if (WHITE.test(c) || c === '\r' || c === ')') {
         i++;
+        atWordStart = true;
+        continue;
+      }
+      if (c === '#' && atWordStart) {
+        // A comment runs to its line ending; a trailing backslash does not continue it, and the line ending is still a boundary.
+        i++;
+        while (i < end && text[i] !== '\n' && text[i] !== '\r'
+          && !(serializedNewlines && text[i] === '\\' && (text[i + 1] === 'n' || text[i + 1] === 'r'))) i++;
+        if (serializedNewlines && i < end && text[i] === '\\') {
+          onBoundary?.(i);
+          i += 2;
+        }
+        atWordStart = true;
         continue;
       }
       if (flat) {
         if (c === '$' && i + 1 < end && text[i + 1] === '(') {
           if (close[i + 1] !== 0) {
             i = afterRegion(i + 1, end);
+            atWordStart = false;
             continue;
           }
           const closeParen = flatCloseParen(i + 1, end, false, serializedNewlines);
           onSub?.(i + 1, i + 2, closeParen, closeParen);
           i = Math.min(closeParen + 1, end);
+          atWordStart = false;
           continue;
         }
         if (c === '`') {
           if (close[i] !== 0) {
             i = afterRegion(i, end);
+            atWordStart = false;
             continue;
           }
           const closeTick = flatCloseBacktick(i, end, false);
           onSub?.(i, i + 1, closeTick, closeTick);
           i = Math.min(closeTick + 1, end);
+          atWordStart = false;
           continue;
         }
         if (c === '<' || c === '>') {
@@ -2757,19 +2886,23 @@ function lexShell(text) {
             const closeParen = flatCloseParen(p, end, false, serializedNewlines);
             onSub?.(p, p + 1, closeParen, closeParen);
             i = Math.min(closeParen + 1, end);
+            atWordStart = false;
             continue;
           }
         }
       } else {
         if (c === '$' && i + 1 < end && text[i + 1] === '(' && close[i + 1] !== 0) {
           i = afterRegion(i + 1, end);
+          atWordStart = false;
           continue;
         }
         if ((c === '`' || c === '(') && close[i] !== 0) {
           i = afterRegion(i, end);
+          atWordStart = false;
           continue;
         }
       }
+      atWordStart = false;
       const wordStart = i;
       let value = '';
       let has = false;
@@ -2943,6 +3076,7 @@ function lexShell(text) {
             if (flat && serializedNewlines && (text[i + 1] === 'n' || text[i + 1] === 'r')) {
               onBoundary?.(i);
               i += 2;
+              atWordStart = true;
               break;
             }
             if (text[i + 1] !== '\n') value += text[i + 1];
