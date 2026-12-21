@@ -13,7 +13,7 @@
  *
  * `plan` reads the local checkout and ranks candidates; it assigns nothing.
  * `request` reads the pull request through gh and writes only with --execute.
- * Both are off unless OMC_PR_REVIEWERS=1.
+ * Both are off unless OMC_PR_REVIEWERS=1. OMC_PR_REVIEWERS_DEEP_HISTORY=1 raises the domain-history cap from 10 to 50.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -23,14 +23,17 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const ENABLE_ENV = 'OMC_PR_REVIEWERS';
+const DEEP_HISTORY_ENV = 'OMC_PR_REVIEWERS_DEEP_HISTORY';
 const RECOMMENDATION_SCHEMA = 'omc.reviewer_recommendation.v0';
 const REQUEST_SCHEMA = 'omc.reviewer_request.v0';
 const PATTERN_SUPPORT = 'common_subset';
 const CODEOWNERS_FILES = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS'];
 const HISTORY_LIMIT = 500;
-// Domain commits per author count up to this cap, so the domain evidence (12 each, at most 600) stays below
-// the declared primary contact (800) and the CODEOWNERS match (1000), however many commits an author has.
-const DOMAIN_HISTORY_CAP = 50;
+// Domain commits per author count up to this cap, so the domain evidence (12 each) stays below the declared
+// primary contact (800) and the CODEOWNERS match (1000), however many commits an author has. The default cap is 10
+// (at most 120); DEEP_HISTORY_ENV=1 raises it to 50 (at most 600).
+const DOMAIN_HISTORY_CAP = 10;
+const DEEP_DOMAIN_HISTORY_CAP = 50;
 // Line blame runs for at most this many changed files; the run reports the cap in its diagnostics.
 const LINE_BLAME_FILE_LIMIT = 50;
 // One git call stops after this long, so a very large history cannot hang the plan.
@@ -304,7 +307,7 @@ function excludedLogins(values) {
   );
 }
 
-function recommend({ repoPath, baseRef, excluded, identities, routes, domainFiles }) {
+function recommend({ repoPath, baseRef, excluded, identities, routes, domainFiles, domainHistoryCap }) {
   git(repoPath, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`]);
   if (currentBranch(repoPath) === baseRef) {
     throw new ReviewerPlanError(`the checkout is on the base branch ${baseRef}; check out the pull request branch first`);
@@ -326,7 +329,7 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
   const diagnostics = [...codeowners.diagnostics];
   if (mergeBase !== undefined) {
     for (const [login, commits] of domainCommitCounts(repoPath, mergeBase, domainFiles, identities, self)) {
-      add(login, 'domain_history', Math.min(commits, DOMAIN_HISTORY_CAP));
+      add(login, 'domain_history', Math.min(commits, domainHistoryCap));
     }
     if (files.length > LINE_BLAME_FILE_LIMIT) diagnostics.push({ code: 'line_blame_truncated', limit: LINE_BLAME_FILE_LIMIT });
   }
@@ -415,7 +418,7 @@ function fallbackCommentBody(login) {
   return `@${login} please review this pull request. A review request could not be added with the current account, so this comment asks for the review directly.`;
 }
 
-function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identities, routes, domainFiles }) {
+function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identities, routes, domainFiles, domainHistoryCap }) {
   const before = pullRequest(prUrl);
   const author = loginOf(before.author);
   const isOtherPerson = (login) => login !== null && login !== author && !login.endsWith('[bot]');
@@ -429,7 +432,7 @@ function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identiti
 
   const excludedAll = new Set(excluded);
   if (author !== null) excludedAll.add(author);
-  const plan = recommend({ repoPath, baseRef, excluded: excludedAll, identities, routes, domainFiles });
+  const plan = recommend({ repoPath, baseRef, excluded: excludedAll, identities, routes, domainFiles, domainHistoryCap });
   if (plan.candidates.length === 0) return { data: { schema: REQUEST_SCHEMA, status: 'no_candidates', pr: prUrl }, exitCode: 0 };
 
   const top = plan.candidates[0];
@@ -481,10 +484,11 @@ function run(argv, env) {
   const routes = loadMaintainerRoutes(values['maintainers-json']);
   const excluded = excludedLogins(values['exclude-reviewer'] ?? []);
   const domainFiles = loadDomainFiles(values['domain-files']);
+  const domainHistoryCap = env[DEEP_HISTORY_ENV] === '1' ? DEEP_DOMAIN_HISTORY_CAP : DOMAIN_HISTORY_CAP;
 
   if (command === 'plan') {
     if (values.pr !== undefined || values.execute) throw usage('plan takes no --pr and no --execute');
-    return { data: recommend({ repoPath, baseRef, excluded, identities, routes, domainFiles }), exitCode: 0 };
+    return { data: recommend({ repoPath, baseRef, excluded, identities, routes, domainFiles, domainHistoryCap }), exitCode: 0 };
   }
   if (values.pr === undefined) throw usage('request needs --pr <URL>');
   return requestReviewer({
@@ -496,6 +500,7 @@ function run(argv, env) {
     identities,
     routes,
     domainFiles,
+    domainHistoryCap,
   });
 }
 

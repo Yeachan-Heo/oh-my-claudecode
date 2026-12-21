@@ -1371,7 +1371,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:fix-ci`                               | Classify CI failures and fix the real ones                                                    |
 | `/oh-my-claudecode:fix-merge-conflicts`                  | Resolve conflicts preserving both sides' intent                                               |
 | `/oh-my-claudecode:get-pr-comments`                       | Fetch and triage review threads                                                               |
-| `/oh-my-claudecode:pr-reviewers [PR URL]`                 | Rank reviewers for a PR; request one only after the user agrees (needs `OMC_PR_REVIEWERS=1`) |
+| `/oh-my-claudecode:pr-reviewers [PR URL]`                 | Rank reviewers for a PR; request one only after the user agrees (needs `OMC_PR_REVIEWERS=1`; `OMC_PR_REVIEWERS_DEEP_HISTORY=1` raises the domain-history cap from 10 to 50 commits per author) |
 | `/oh-my-claudecode:issue-create [bug\|feature] [description]` | Draft a GitHub issue from the repository template; create it only after the user agrees |
 | `/oh-my-claudecode:effort [issue text]` | Estimate an issue as SMALL, MEDIUM or LARGE with OMC categories; intermittent bugs are never SMALL |
 | `/oh-my-claudecode:harbor [sweep\|look at #N\|what's ready?]` | Sweep external issues and PRs, verify claims, hand a signature docket                    |
