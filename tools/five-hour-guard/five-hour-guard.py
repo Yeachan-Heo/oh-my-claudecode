@@ -2511,6 +2511,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             builtins_disabled = True
         if defines_alias(words, assigned, functions, bash):
             alias_seen = True
+            settled.clear()   # what follows may run aliased code or skip settlement tracking, so no earlier value stays settled
+            exported_vars.clear()
+            unexported_declared.clear()
         if effective_run is not None:
             try:
                 run_names = program_names(words[effective_run], assigned)

@@ -8204,6 +8204,25 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(readText(audit), 'the script is intact').toBe(text);
   });
 
+  it('an alias definition clears earlier settlements, so a later unset is not ignored and the expansion stays unknown', () => {
+    const f = fixture('foreign-alias-clears-settled', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const project = join(f.dir, 'project');
+    const guardDir = join(f.dir, 'guard-cwd');
+    mkdirSync(project); mkdirSync(guardDir);
+    const text = '# the script the hook runs\n';
+    const audit = join(project, 'audit.py');
+    writeFileSync(audit, text, { mode: 0o755 });
+    const command = `bash -c ${shellQuote(`export A=/other; alias unused=:; unset A; /usr/bin/python3 "$A${audit}"`)}`;
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: audit, log_file: f.log, settings_file: f.settings }), 'utf8');
+    const r = runSync(GUARD, ['--config', f.cfg, '--once'], { cwd: guardDir });
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/not read to its end/);
+    expect(r.stderr).not.toMatch(/Traceback/);
+    expect(readText(audit), 'the script is intact').toBe(text);
+  });
+
   it.skipIf(IS_WINDOWS)('a PATH that the command or the settings give is the PATH of the hook only when no component of it holds a parameter that nothing gives a value to (PATH=$DIR:$PATH, DIR only in the session), and only in the simple command that has it (PATH=dir true; audit): the guard cannot tell which file a bare name runs, so it keeps the file; a PATH whose parameters the settings, the command or a default word fill in settles it as before', () => {
     const f = fixture('foreign-session-path-component', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // the directory that only the session has in FHG_DIR
