@@ -427,6 +427,8 @@ describe('errorSeriesKey', () => {
     const operatorTokenSubscriptPrefix = 'echo banner; declare -A a; a[x;;& y]=v a[foo  bar]=w; declare -p a; false';
     expect(exit(operatorTokenSubscriptPrefix)).not.toBe(exit(operatorTokenSubscriptPrefix.replace('foo  bar', 'foo bar')));
     expect(exit(operatorTokenSubscriptPrefix)).toBe(exit(operatorTokenSubscriptPrefix.replace('; declare -p', ';   declare -p')));
+    const manyUnmatchedBrackets = 'a=(x' + '['.repeat(64000) + '); false';
+    expect(exit(manyUnmatchedBrackets)).toBe(exit(manyUnmatchedBrackets.replace('; false', ';   false')));
     const nonAssignmentSubscriptArgument = 'echo banner; >/dev/null echo a[foo  bar]=x';
     expect(exit(nonAssignmentSubscriptArgument)).toBe(exit(nonAssignmentSubscriptArgument.replace('foo  bar', 'foo bar')));
     expect(exit('echo banner; a[foo  bar')).toBe(exit('echo banner; a[foo bar'));
@@ -1299,6 +1301,8 @@ describe('errorSeriesKey', () => {
     expect(exit(multiHeredoc)).not.toBe(exit(multiHeredoc.replace('baz  bar', 'baz bar')));
     const quotedDelimiter = 'echo banner; cat <<\'E"\'\nbody\nE"\nprintf "%s\\n" "foo  bar"\nfalse';
     expect(exit(quotedDelimiter)).not.toBe(exit(quotedDelimiter.replace('foo  bar', 'foo bar')));
+    const zeroLengthHeredoc = 'echo banner; [[ x =~ $(cat <<EOF\nEO\\\nF\n) ]]; false';
+    expect(exit(zeroLengthHeredoc)).toMatch(/^Bash\|809dc0fb4eff5fb8\|[0-9a-f]{16}$/);
   });
 
   it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {

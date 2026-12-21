@@ -268,8 +268,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     return j < limit && command[j] === ']' ? j : -1;
   };
-  const markAssignmentSubscripts = (start, end) => {
-    for (let k = start + 1; k < end - 1; k++) {
+  const collectBracketMatches = (from, outerEnd, limit) => {
+    const stack = [];
+    const matches = [];
+    for (let k = from; k < outerEnd; k++) {
       const c = command[k];
       if (c === '\\') {
         k++;
@@ -277,7 +279,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       }
       if (c === '$' && command[k + 1] === "'") {
         k += 2;
-        while (k < end) {
+        while (k < limit) {
           if (command[k] === '\\') {
             k += 2;
             continue;
@@ -288,12 +290,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         continue;
       }
       if (c === '`' || (c === '$' && (command[k + 1] === '(' || command[k + 1] === '{'))) {
-        k = skipSubstitution(k, end) - 1;
+        k = skipSubstitution(k, limit) - 1;
         continue;
       }
       if (c === "'" || c === '`') {
         k++;
-        while (k < end && command[k] !== c) {
+        while (k < limit && command[k] !== c) {
           if (command[k] === '\\') k++;
           k++;
         }
@@ -301,9 +303,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       }
       if (c === '"') {
         k++;
-        while (k < end) {
+        while (k < limit) {
           if (command[k] === '\\') {
             k += 2;
+            continue;
+          }
+          if (command[k] === '`' || (command[k] === '$' && (command[k + 1] === '(' || command[k + 1] === '{'))) {
+            k = skipSubstitution(k, limit);
             continue;
           }
           if (command[k] === '"') break;
@@ -311,17 +317,20 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         }
         continue;
       }
-      if (c !== '[') continue;
-      const j = findAssignmentSubscriptEnd(k, end);
-      if (j < 0) continue;
-      let after = skipAssignmentContinuations(j + 1);
+      if (c === '[') stack.push(k);
+      else if (c === ']' && stack.length > 0) matches.push([stack.pop(), k]);
+    }
+    matches.sort((a, b) => a[0] - b[0]);
+    return matches;
+  };
+  const markAssignmentSubscripts = (start, end) => {
+    let lastEnd = -1;
+    for (const [open, close] of collectBracketMatches(start + 1, end - 1, end)) {
+      if (open <= lastEnd) continue;
+      let after = skipAssignmentContinuations(close + 1);
       if (command[after] === '+') after = skipAssignmentContinuations(after + 1);
-      if (command[after] !== '=') {
-        k = j;
-        continue;
-      }
-      assignmentSubscripts.set(k, j);
-      k = j;
+      if (command[after] === '=') assignmentSubscripts.set(open, close);
+      lastEnd = close;
     }
   };
   const inAssignmentSubscript = (index) => {
@@ -377,6 +386,30 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         }
         return command.length;
       };
+      const closingHeredocLineEnd = (start, quoted) => {
+        if (quoted) {
+          const newline = command.indexOf('\n', start);
+          return newline === -1 ? command.length : newline + 1;
+        }
+        let pos = start;
+        while (pos < command.length) {
+          const ch = command[pos];
+          if (ch === '\\') {
+            let runEnd = pos;
+            while (runEnd < command.length && command[runEnd] === '\\') runEnd++;
+            const run = runEnd - pos;
+            if (run % 2 === 1 && command[runEnd] === '\n') {
+              pos = runEnd + 1;
+              continue;
+            }
+            pos = runEnd;
+            continue;
+          }
+          if (ch === '\n') return pos + 1;
+          pos++;
+        }
+        return command.length;
+      };
       let pendingHeredocStart = -1;
       for (const heredoc of parsed.heredocs) {
         if (heredoc.end > heredoc.start) {
@@ -384,10 +417,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             ? pendingHeredocStart
             : heredoc.start;
           const hEnd = logicalHeredocEnd(heredoc, hStart);
-          literalSpans.set(hStart, hEnd);
-          if (!heredoc.quoted) unquotedHeredocSpans.set(hStart, hEnd);
-          const delimiterLineEnd = command.indexOf('\n', hEnd);
-          const nextStart = delimiterLineEnd === -1 ? command.length : delimiterLineEnd + 1;
+          if (hEnd > hStart) {
+            literalSpans.set(hStart, hEnd);
+            if (!heredoc.quoted) unquotedHeredocSpans.set(hStart, hEnd);
+          }
+          const nextStart = closingHeredocLineEnd(hEnd, heredoc.quoted);
           if (hEnd < nextStart) heredocCloserSpans.set(hEnd, nextStart);
           pendingHeredocStart = nextStart;
         }
@@ -681,13 +715,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
   }
   for (const [spanStart, spanEnd] of arithmeticSpans) {
-    for (let k = spanStart; k < spanEnd; k++) {
-      if (command[k] !== '[') continue;
-      const close = findAssignmentSubscriptEnd(k, spanEnd);
-      if (close >= 0) {
-        assignmentSubscripts.set(k, close);
-        k = close;
-      }
+    const contentStart = spanStart + (command[spanStart] === '$' && command[spanStart + 1] === '(' ? 3 : 2);
+    const contentEnd = spanEnd - 2;
+    let lastEnd = -1;
+    for (const [open, close] of collectBracketMatches(contentStart, contentEnd, contentEnd)) {
+      if (open <= lastEnd) continue;
+      assignmentSubscripts.set(open, close);
+      lastEnd = close;
     }
   }
   const trimRegexPadding = (text) => {
@@ -1346,6 +1380,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       continue;
     }
     if (top.quote === 'regex') {
+      if (heredocCloserSpans.has(i)) {
+        const end = heredocCloserSpans.get(i);
+        top.buf += command.slice(i, end);
+        i = end - 1;
+        continue;
+      }
       if (literalSpans.has(i)) {
         const end = literalSpans.get(i);
         top.buf += command.slice(i, end);
