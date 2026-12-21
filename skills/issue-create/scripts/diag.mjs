@@ -29,16 +29,18 @@ const SECTIONS_BY_TYPE = {
   feature: ['Summary', 'Environment'],
 };
 // Fragments a draft may hold: a GitHub link to an issue, pull request (with its files) or release, an OMC slash command, the shell
-// path that the environment report prints, and a git commit hash (full 40 or 64 hex, as keepGitHashes keeps it). Each is replaced by a
-// plain word before the sanitizer runs, so only the rest of the text is checked. A fragment starts at a token boundary, so a host or
+// path that the environment report prints. Each is replaced by a plain word before the sanitizer runs, so only the rest of the text
+// is checked. A fragment starts at a token boundary, so a host or
 // a directory inside a longer path (http://host:8080, /srv/x/bin/y) is not cut out.
 const TOKEN_START = '(?<![\\w/:.@~-])';
 const ALLOWED_FRAGMENTS = [
   [/https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\/(?:issues|pull)\/\d+(?:\/files)?|\/releases\/(?:tag\/[\w.+-]+|latest))?(?![\w/-])/g, 'link'],
   [new RegExp(`${TOKEN_START}\\/[a-z][\\w-]*:[\\w-]+(?![\\w/-])`, 'gi'), 'command'],
   [new RegExp(`${TOKEN_START}\\/(?:usr\\/)?(?:local\\/)?s?bin\\/[\\w.+-]+(?![\\w/.+-])`, 'g'), 'shell'],
-  [/\b(?:[0-9a-f]{40}|[0-9a-f]{64})\b/g, 'hash'],
 ];
+
+// A full 40 or 64 character hex string is a secret. maskSecrets reads only a mixed letter-digit run, so a run of letters alone needs this check.
+const FULL_HEX_DIGEST = /\b(?:[0-9a-f]{40}|[0-9a-f]{64})\b/;
 
 function defaultRun(command, args) {
   const result = spawnSync(command, args, { encoding: 'utf-8', timeout: 5000, windowsHide: true });
@@ -129,7 +131,7 @@ function unredacted(text) {
   let masked = text;
   for (const [pattern, word] of ALLOWED_FRAGMENTS) masked = masked.replace(pattern, word);
   const clean = sanitizeCrashText(masked);
-  return clean.refused || clean.text !== masked || maskSecrets(text, { keepGitHashes: true }) !== text;
+  return clean.refused || clean.text !== masked || maskSecrets(text) !== text || FULL_HEX_DIGEST.test(text);
 }
 
 // The first line at which the draft, read up to that line, is no longer clean: the line that completes a fragment no single line holds.
@@ -140,7 +142,7 @@ function firstFlaggedLine(lines) {
 // The part of a flagged line that the problem names. A secret is shown masked, in the context of the lines above it, so a value
 // that starts on an earlier line is not printed.
 function shownFragment(lines, index) {
-  const masked = maskSecrets(lines.slice(0, index + 1).join('\n')).split('\n');
+  const masked = maskSecrets(lines.slice(0, index + 1).join('\n')).replace(new RegExp(FULL_HEX_DIGEST, 'g'), '***').split('\n');
   const line = masked.length === index + 1 ? masked[index] : '***';
   return line.split(/\s+/).find((part) => unredacted(part)) ?? line.trim();
 }

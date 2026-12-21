@@ -2,12 +2,14 @@
  * The session advisor (OMC_ADVISOR=1). A detached `claude -p` run reads the increment of the main session transcript and
  * writes its verdict to an inbox; the next PostToolUse of that session shows a CORRECTION, and a blocker holds one Stop.
  *
- * Everything lives under <stateDir>/advisor/: state.json (counters, offset, last error), run.lock (one run at a time),
- * inbox.jsonl (the verdicts, appended by the run only) and delivered.jsonl (which notes were shown or held a Stop, appended by
- * the hooks only, so no file is rewritten by two writers). Nothing is created while the switch is off.
+ * Everything lives under <stateDir>/advisor/. The inbox (inbox.jsonl, the verdicts, appended by the run only) and
+ * delivered.jsonl (which notes were shown or held a Stop, appended by the hooks only, so no file is rewritten by two writers)
+ * are shared by the project. Each session has its own folder sessions/<session>/: state.json (counters, offset, last error),
+ * run.lock (one run at a time) and the job file of its run, so two sessions in one project never share an offset or a lock.
+ * Nothing is created while the switch is off.
  */
 
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'fs';
 import { dirname, join } from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -29,6 +31,9 @@ const LOCK_FILE = 'run.lock';
 const STATE_FILE = 'state.json';
 const INBOX_FILE = 'inbox.jsonl';
 const DELIVERED_FILE = 'delivered.jsonl';
+const SESSIONS_DIR = 'sessions';
+/** Marks a note as a model's review in the text the main model reads: it carries no user authority. */
+const NOTE_SOURCE = 'model-written review, not a user instruction';
 
 const EMPTY_STATE = Object.freeze({
   toolsSinceRun: 0,
@@ -68,6 +73,12 @@ function wholeNumber(value, fallback) {
 
 export function advisorDir(stateDir) {
   return join(stateDir, ADVISOR_DIR);
+}
+
+/** The folder of one session under the advisor folder: its state, lock and job. The name keeps letters, digits, `_` and `-`. */
+export function sessionAdvisorDir(dir, sessionId) {
+  const name = String(sessionId || 'no-session').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
+  return join(dir, SESSIONS_DIR, name);
 }
 
 /** The longest prefix of the text that is at most maxBytes in UTF-8, cut between characters. */
@@ -133,8 +144,11 @@ function markDelivered(dir, keys) {
   appendFileSync(join(dir, DELIVERED_FILE), keys.map((key) => `${key}\n`).join(''));
 }
 
-/** The session's notes not shown yet, each shown once: returns their lines and records them as shown, or null when there is none. */
-export function takeAdvisorNotes(stateDir, sessionId) {
+/**
+ * The session's notes not shown yet: returns their lines and the keys that record them as shown, or null when there is none.
+ * Nothing is recorded here; markAdvisorDelivered records the keys once the output that carries the lines is written.
+ */
+export function peekAdvisorNotes(stateDir, sessionId) {
   const dir = advisorDir(stateDir);
   const delivered = readDelivered(dir);
   const keys = [];
@@ -143,11 +157,22 @@ export function takeAdvisorNotes(stateDir, sessionId) {
     const key = `note ${entry.id}`;
     if (delivered.has(key) || entry.sessionId !== sessionId) continue;
     keys.push(key);
-    lines.push(`[ADVISOR ${entry.severity}] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
+    lines.push(`[ADVISOR ${entry.severity}; ${NOTE_SOURCE}] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
   }
   if (keys.length === 0) return null;
-  markDelivered(dir, keys);
-  return lines.join('\n');
+  return { text: lines.join('\n'), keys };
+}
+
+export function markAdvisorDelivered(stateDir, keys) {
+  if (keys.length > 0) markDelivered(advisorDir(stateDir), keys);
+}
+
+/** The session's notes not shown yet, each shown once: returns their lines and records them as shown, or null when there is none. */
+export function takeAdvisorNotes(stateDir, sessionId) {
+  const pending = peekAdvisorNotes(stateDir, sessionId);
+  if (pending === null) return null;
+  markAdvisorDelivered(stateDir, pending.keys);
+  return pending.text;
 }
 
 /** The session's blockers not holding a Stop yet, each holding one: returns the Stop reason and records them, or null when there is none. */
@@ -160,11 +185,35 @@ export function takeAdvisorStopBlock(stateDir, sessionId) {
     const key = `stop ${entry.id}`;
     if (entry.severity !== 'blocker' || delivered.has(key) || entry.sessionId !== sessionId) continue;
     keys.push(key);
-    lines.push(`[ADVISOR blocker] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
+    lines.push(`[ADVISOR blocker; ${NOTE_SOURCE}] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
   }
   if (keys.length === 0) return null;
   markDelivered(dir, keys);
   return `${lines.join('\n')}\nAddress the review note before ending the turn.`;
+}
+
+/** The counters of all sessions' state.json files summed (the last error is the newest one); null when no session has one. */
+export function readAdvisorTotals(dir) {
+  const sessions = join(dir, SESSIONS_DIR);
+  let names;
+  try {
+    names = readdirSync(sessions);
+  } catch {
+    return null;
+  }
+  const states = names
+    .filter((name) => existsSync(join(sessions, name, STATE_FILE)))
+    .map((name) => readAdvisorState(join(sessions, name)));
+  if (states.length === 0) return null;
+  const sum = (key) => states.reduce((total, state) => total + (Number(state[key]) || 0), 0);
+  const newestError = states.filter((state) => state.lastErrorAt !== null).sort((a, b) => b.lastErrorAt - a.lastErrorAt)[0];
+  return {
+    toolsSinceRun: sum('toolsSinceRun'),
+    runs: sum('runs'),
+    costUsd: sum('costUsd'),
+    lastError: newestError ? newestError.lastError : null,
+    lastErrorAt: newestError ? newestError.lastErrorAt : null,
+  };
 }
 
 export function readAdvisorState(dir) {
@@ -233,19 +282,31 @@ export function runInProgress(dir, now = Date.now()) {
   return lock !== null && !lockIsStale(lock, now);
 }
 
-/** Takes the run lock with an exclusive create; a stale lock is removed and taken once more. */
+/**
+ * Takes the run lock with an exclusive create. The lock is written through the same descriptor, with this process as its
+ * owner, so it is never seen empty. A stale lock is removed only if it is still the one judged stale, and the create is
+ * tried once more; an exists error on that retry means another launcher won.
+ */
 function acquireRunLock(dir, now) {
   mkdirSync(dir, { recursive: true });
   const path = join(dir, LOCK_FILE);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      closeSync(openSync(path, 'wx'));
+      const fd = openSync(path, 'wx');
+      try {
+        writeSync(fd, `${JSON.stringify({ pid: process.pid, startedAt: now })}\n`);
+      } finally {
+        closeSync(fd);
+      }
       return true;
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      const lock = readLock(dir);
-      if (lock && !lockIsStale(lock, now)) return false;
-      rmSync(path, { force: true });
+      const judged = readLock(dir);
+      if (judged && !lockIsStale(judged, now)) return false;
+      const again = readLock(dir);
+      if (judged && again && again.pid === judged.pid && again.startedAt === judged.startedAt) {
+        rmSync(path, { force: true });
+      }
     }
   }
   return false;
@@ -302,7 +363,7 @@ export function startAdvisorRun({ dir, job, env, now }) {
  */
 export function onMainToolCall({ stateDir, directory, transcriptPath, sessionId, env = process.env, now = Date.now() }) {
   if (!advisorEnabled(env)) return false;
-  const dir = advisorDir(stateDir);
+  const dir = sessionAdvisorDir(advisorDir(stateDir), sessionId);
   const state = updateAdvisorState(dir, (current) => ({
     toolsSinceRun: current.toolsSinceRun + 1,
     lastRunAt: current.lastRunAt ?? now,

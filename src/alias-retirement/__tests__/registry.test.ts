@@ -107,15 +107,6 @@ describe('alias-retirement registry', () => {
     // shipped as real skill directories; additions, not alias retirements.
     // Raised 94 -> 95 canonical when goal-draft shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 89 -> 91 canonical when co-change and blue-green-deploy shipped as
-    // real skill directories; additions, not alias retirements.
-    // Raised 91 -> 92 canonical when pr-program shipped as a real skill
-    // directory; an addition, not an alias retirement.
-    // Raised 92 -> 93 canonical when agent-quality (manual skill) shipped as a real skill directory; an addition, not an alias retirement.
-    // Raised 93 -> 99 canonical when aside, ui-design-qa, import-session, migrate-config, guard, pr-reviewers shipped as real skill directories; additions, not alias retirements.
-    // Raised 99 -> 100 canonical when session-audit shipped as a real skill directory; an addition, not an alias retirement.
-    // Raised 100 -> 102 canonical when issue-create and effort shipped as real skill directories; additions, not alias retirements.
-    // Raised 102 -> 103 canonical when contribute-fix shipped as a real skill directory; an addition, not an alias retirement.
     // Raised 95 -> 97 canonical when agent-quality and actions-audit (manual
     // skills) shipped as real skill directories; additions, not alias retirements.
     // Raised 97 -> 100 canonical when repo-health, data-analysis and
@@ -125,9 +116,19 @@ describe('alias-retirement registry', () => {
     // learn-codebase, beads, doc-sync, release-watch, plan-clusters,
     // design-audit, pathfinder and screenpipe shipped as real skill
     // directories; additions, not alias retirements.
-    // Raised 111 -> 122 canonical when the skills of the plan chain (aside, ui-design-qa,
-    // import-session, migrate-config, guard, pr-reviewers, session-audit, issue-create,
-    // effort, contribute-fix) were merged onto the dev tree, and tracker-triage from the tracker step; additions, not alias retirements.
+    // Raised 111 -> 112 canonical when guard shipped as a real skill directory;
+    // an addition, not an alias retirement.
+    // Raised 112 -> 116 canonical when aside, ui-design-qa, import-session and
+    // migrate-config shipped as real skill directories; additions, not alias
+    // retirements.
+    // Raised 116 -> 117 canonical when pr-reviewers shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
+    // Raised 117 -> 120 canonical when session-audit, issue-create and effort
+    // shipped as real skill directories; additions, not alias retirements.
+    // Raised 120 -> 121 canonical when contribute-fix shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
+    // Raised 121 -> 122 canonical when tracker-triage shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(124);
     const canonical = all.filter((s) => !s.aliasOf);

@@ -195,10 +195,15 @@ describe('issue-create diagnostics: --lint-draft', () => {
     expect(problems.join('\n')).not.toContain('hunter2');
   });
 
-  it('accepts a commit hash in the text', async () => {
+  it('reports a full 40 or 64 character hex string as a secret, and does not print it', async () => {
     const { lintDraft } = await loadDiag();
-    const draft = `${FULL_DRAFT}Regression since 3f2a9c1d8e4b7a6051c2d3e4f5a6b7c8d9e0f1a2\n`;
-    expect(lintDraft(draft)).toEqual([]);
+    const sha = '3f2a9c1d8e4b7a6051c2d3e4f5a6b7c8d9e0f1a2';
+    const sha256 = 'ab'.repeat(32);
+    const problems = lintDraft(`${FULL_DRAFT}Regression since ${sha}\nDigest ${sha256}\n`);
+    expect(problems.some((p) => p.startsWith('unredacted: line 11: '))).toBe(true);
+    expect(problems.some((p) => p.startsWith('unredacted: line 12: '))).toBe(true);
+    expect(problems.join('\n')).not.toContain(sha);
+    expect(problems.join('\n')).not.toContain(sha256);
   });
 
   it('accepts a GitHub release tag link and a pull request file link', async () => {

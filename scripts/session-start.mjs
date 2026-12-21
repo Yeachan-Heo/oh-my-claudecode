@@ -601,6 +601,7 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
     const dir = sessionStateDir(omcRoot, sessionId);
     mkdirSync(dir, { recursive: true });
     const tmuxPane = process.env.TMUX_PANE ?? '';
+    const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
     writeFileSync(
       sessionStartedMarkerPath(omcRoot, sessionId),
       JSON.stringify({
@@ -615,7 +616,8 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
         boot_id: readLinuxBootId(),
         // Lets `omc operate` find the session behind a tmux pane and read its transcript.
         ...(typeof transcriptPath === 'string' && transcriptPath ? { transcript_path: transcriptPath } : {}),
-        ...(TMUX_PANE_PATTERN.test(tmuxPane) ? { tmux_pane: tmuxPane } : {}),
+        // A pane id repeats across tmux servers, so the pane is recorded with the server socket it lives on.
+        ...(TMUX_PANE_PATTERN.test(tmuxPane) && tmuxSocket ? { tmux_pane: tmuxPane, tmux_socket: tmuxSocket } : {}),
       }, null, 2),
       { encoding: 'utf-8', mode: 0o600 },
     );
@@ -919,6 +921,12 @@ function sessionStartOmissionNotice(budget) {
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const TMUX_PANE_PATTERN = /^%\d+$/;
+
+/** The tmux server socket from $TMUX (`<socket>,<server pid>,<session index>`), or null when it is not an absolute path. */
+function tmuxSocketFromEnv(value) {
+  const socket = String(value ?? '').split(',')[0] ?? '';
+  return socket.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(socket) ? socket : null;
+}
 const LINUX_BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
 const SESSION_END_MODE_STATE_FILES = [
   'autopilot-state.json',
@@ -1861,20 +1869,6 @@ function settledStep(step) {
   return step.catch(() => null);
 }
 
-// Notice that switches wait for a decision. dist/notifications/index.js exports an async wrapper that checks
-// OMC_WHATS_NEW_NOTICE before loading the whats-new feature, so the optional dependency graph stays lazy while the notice
-// is off. The env check comes first here too, so the module is not loaded while the notice is off. Importing the barrel does
-// not read the ledger, which the whats-new test pins. A failure adds nothing.
-async function whatsNewNoticeMessage() {
-  if (process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
-  try {
-    const mod = await import(pathToFileURL(join(__dirname, '..', 'dist', 'notifications', 'index.js')).href);
-    return typeof mod.whatsNewNotice === 'function' ? await mod.whatsNewNotice() : '';
-  } catch {
-    return '';
-  }
-}
-
 // Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
 // heuristic, so the block says so and asks for a check against the repository. The summary is model text distilled from
 // transcripts, which carry tool output and web text: with the untrusted-data envelope on it is framed as transcript text, always
@@ -1902,6 +1896,20 @@ ${body}
   } catch {
     // Auto memory is additive only; never break session start.
     return null;
+  }
+}
+
+// Notice that switches wait for a decision. dist/notifications/index.js exports an async wrapper that checks
+// OMC_WHATS_NEW_NOTICE before loading the whats-new feature, so the optional dependency graph stays lazy while the notice
+// is off. The env check comes first here too, so the module is not loaded while the notice is off. Importing the barrel does
+// not read the ledger, which the whats-new test pins. A failure adds nothing.
+async function whatsNewNoticeMessage() {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
+  try {
+    const mod = await import(pathToFileURL(join(__dirname, '..', 'dist', 'notifications', 'index.js')).href);
+    return typeof mod.whatsNewNotice === 'function' ? await mod.whatsNewNotice() : '';
+  } catch {
+    return '';
   }
 }
 

@@ -30,10 +30,10 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
-import { toolPruneMode } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
-import { advisorEnabled, onMainToolCall, takeAdvisorNotes } from './lib/advisor.mjs';
+import { advisorEnabled, markAdvisorDelivered, onMainToolCall, peekAdvisorNotes } from './lib/advisor.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -294,7 +294,8 @@ function updateStats(toolName, sessionId, projectRoot) {
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
-  if (typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
+  // Set once: a later call that ran after a `cd` must not move the session to another project.
+  if (!session.project && typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
 
   const sessionEntries = Object.entries(stats.sessions);
   if (sessionEntries.length > MAX_SESSION_STATS) {
@@ -1480,8 +1481,9 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
-    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
+    // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
 
     // Opt-in advisor (OMC_ADVISOR=1): a main-session tool call counts toward a detached review of the transcript, and the
     // session's unread review notes are shown with this call's output (scripts/lib/advisor.mjs).
@@ -1493,10 +1495,16 @@ async function main() {
         onMainToolCall({ stateDir: advisorStateDir, directory, transcriptPath: data.transcript_path, sessionId: advisorSessionId });
       } catch { /* the advisor never breaks the hook */ }
     }
+    // The notes are recorded as shown only after the output is written (see the end of main).
     let advisorNotes = null;
+    let advisorNoteKeys = [];
     if (advisorMainCall) {
       try {
-        advisorNotes = takeAdvisorNotes(advisorStateDir, advisorSessionId);
+        const pending = peekAdvisorNotes(advisorStateDir, advisorSessionId);
+        if (pending) {
+          advisorNotes = pending.text;
+          advisorNoteKeys = pending.keys;
+        }
       } catch { /* the advisor never breaks the hook */ }
     }
 
@@ -1603,10 +1611,10 @@ async function main() {
       data,
       combineMessages(
         baseMessage,
-        advisorNotes,
         process.env.OMC_SUBAGENT_QUESTIONS === '1'
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
           : '',
+        advisorNotes,
       ),
       { contentRules },
     );
@@ -1635,6 +1643,11 @@ async function main() {
 
     // With the text cleaning switch on the message is cleaned and bounded where it is emitted, whatever branch composed it.
     console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(response) : response, null, 2));
+    if (advisorNoteKeys.length > 0) {
+      try {
+        markAdvisorDelivered(advisorStateDir, advisorNoteKeys);
+      } catch { /* the advisor never breaks the hook */ }
+    }
   } catch (error) {
     // On error, always continue
     console.log(JSON.stringify({ continue: true }));

@@ -10,7 +10,7 @@ import { Command } from 'commander';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { advisorDir, advisorEnabled, readAdvisorInbox, readAdvisorState } from '../../../scripts/lib/advisor.mjs';
+import { advisorDir, advisorEnabled, readAdvisorInbox, readAdvisorTotals } from '../../../scripts/lib/advisor.mjs';
 
 export interface AdvisorNote {
   id?: string;
@@ -47,9 +47,14 @@ export function readAdvisorView(cwd: string, env: NodeJS.ProcessEnv = process.en
   const present = existsSync(dir);
   return {
     enabled: advisorEnabled(env),
-    state: present ? (readAdvisorState(dir) as AdvisorState) : null,
+    state: present ? (readAdvisorTotals(dir) as AdvisorState | null) : null,
     notes: present ? readAdvisorInbox(dir) : [],
   };
+}
+
+/** The dump of the view: one JSON object per note, oldest first. */
+export function renderAdvisorDump(view: AdvisorView): string[] {
+  return view.notes.map((note) => JSON.stringify(note));
 }
 
 /** A note as one terminal line: control characters are shown as spaces. */
@@ -92,7 +97,7 @@ export function advisorCommand(): Command {
     .command('dump')
     .description('Print every note of the inbox, one JSON object per line')
     .action(() => {
-      for (const note of readAdvisorView(process.cwd()).notes) console.log(JSON.stringify(note));
+      for (const line of renderAdvisorDump(readAdvisorView(process.cwd()))) console.log(line);
     });
 
   return cmd;

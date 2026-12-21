@@ -375,6 +375,31 @@ describe('omc session usage', () => {
     expect(parsed.sessions[0].models['model-b'].input_tokens).toBe(4);
   });
 
+  it('drops rows without a readable timestamp from a --since window', async () => {
+    const undated = (messageId: string): Row => ({
+      type: 'assistant', sessionId: SESSION, cwd: repoRoot, isSidechain: false,
+      message: { id: messageId, role: 'assistant', model: 'model-a', content: [text('undated')], usage: USAGE_A },
+    });
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      ...usageRows(),
+      undated('undated-1'),
+      { ...undated('undated-2'), timestamp: null },
+      { ...undated('undated-3'), timestamp: '' },
+      { ...undated('undated-4'), timestamp: 'not-a-date' },
+    ]);
+    const logger = newLogger();
+    // Every dated row is at or after this time, so the window must give the same model-a total as no --since (11).
+    expect(await sessionUsageCommand({ session: SESSION, since: '2026-03-09T10:00:00.000Z', workingDirectory: repoRoot, json: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions[0].models['model-a'].input_tokens).toBe(11);
+    // An epoch-0 window accepts every time that parses. An empty or unparseable time must still be left out,
+    // not read as 0 and counted.
+    const epochLogger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, since: '1970-01-01T00:00:00.000Z', workingDirectory: repoRoot, json: true }, epochLogger)).toBe(0);
+    const epochParsed = JSON.parse(String(epochLogger.log.mock.calls[0][0])) as UsageJson;
+    expect(epochParsed.sessions[0].models['model-a'].input_tokens).toBe(11);
+  });
+
   it('reads every project with --project all, and the default scope only the current project', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
     // A second project directory with its own session: only --project all may read it.

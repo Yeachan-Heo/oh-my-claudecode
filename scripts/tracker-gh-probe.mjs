@@ -7,6 +7,9 @@
  */
 
 import { execFileSync } from 'child_process';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const ISSUE_FIELDS = 'number,title,body,state,labels,url';
 const PULL_FIELDS = 'number,title,body,url';

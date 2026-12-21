@@ -52,6 +52,7 @@ import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
+import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
@@ -71,7 +72,6 @@ import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { advisorCommand } from './commands/advisor.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { publicCheckCommand } from './commands/public-check.js';
-import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
@@ -120,8 +120,8 @@ import { cronCommand } from './commands/cron.js';
 import { trackerCommand } from './commands/tracker.js';
 import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
-import { registerTermCommand } from './commands/term.js';
 import { mcpCommand } from './commands/mcp-registry.js';
+import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -271,6 +271,18 @@ program
     await askCommand(args || []);
   });
 
+/**
+ * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
+ */
+program
+  .command('aside [args...]')
+  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .action(async (args: string[]) => {
+    process.exitCode = await asideCommand(args || []);
+  });
+
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -288,17 +300,6 @@ docsCmd
     process.exit(docsExportCommand(file, options));
   });
 
-/**
- * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
- */
-program
-  .command('aside [args...]')
-  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
-  .helpOption(false)
-  .allowUnknownOption()
-  .action(async (args: string[]) => {
-    process.exitCode = await asideCommand(args || []);
-  });
 
 /**
  * Config command - Show or validate configuration
@@ -1752,24 +1753,6 @@ capabilitiesCmd
     process.exit(exitCode);
   });
 
-program
-  .command('public-check')
-  .description('Report private text (credentials, local paths, organization markers) in tracked, staged or ranged content')
-  .addHelpText('after', `
-Exit codes: 0 clean, 1 findings, 2 error.
-
-Examples:
-  $ omc public-check
-  $ omc public-check --staged --json
-  $ omc public-check --range origin/main`)
-  .option('--tracked', 'Scan tracked files (default)')
-  .option('--staged', 'Scan the added lines of the staged diff')
-  .option('--range <rev>', 'Scan the added lines of the diff against a revision')
-  .option('--json', 'Output as JSON')
-  .action((options) => {
-    process.exit(publicCheckCommand(options));
-  });
-
 /**
  * Temp file command - tracked temp files under OMC_TEMP_CLEANUP
  */
@@ -1792,6 +1775,24 @@ tmpCmd
   .description('Stop tracking a file without deleting it')
   .action((filePath: string) => {
     console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
+program
+  .command('public-check')
+  .description('Report private text (credentials, local paths, organization markers) in tracked, staged or ranged content')
+  .addHelpText('after', `
+Exit codes: 0 clean, 1 findings, 2 error.
+
+Examples:
+  $ omc public-check
+  $ omc public-check --staged --json
+  $ omc public-check --range origin/main`)
+  .option('--tracked', 'Scan tracked files (default)')
+  .option('--staged', 'Scan the added lines of the staged diff')
+  .option('--range <rev>', 'Scan the added lines of the diff against a revision')
+  .option('--json', 'Output as JSON')
+  .action((options) => {
+    process.exit(publicCheckCommand(options));
   });
 
 /**
@@ -2368,7 +2369,7 @@ const operateCmd = program
 
 operateCmd
   .command('observe')
-  .description('Print the class of a pane and the session linked to it; sends nothing')
+  .description('Print the pane state, rate-limit analysis and the session linked to a pane; sends nothing')
   .requiredOption('--pane <id>', 'tmux pane id, for example %7')
   .option('--json', 'print the observation as JSON')
   .action((options) => {
@@ -2541,9 +2542,9 @@ if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(trackerCommand());
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
+program.addCommand(mcpCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
-program.addCommand(mcpCommand());
 program.addCommand(advisorCommand());
 
 /**

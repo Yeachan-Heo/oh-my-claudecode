@@ -55,7 +55,7 @@ const buildSdkTools = (context?: OmcToolContext) =>
         : t;
     return tool(
       def.name,
-      def.description,
+      def.describe?.() ?? def.description,
       def.schema as Parameters<typeof tool>[2],
       async (args: unknown) => await def.handler(args, context)
     );
@@ -135,8 +135,8 @@ interface ToolNameFilterOptions {
   includeWiki?: boolean;
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
-  includeDesktop?: boolean;
   includeReportMetric?: boolean;
+  includeDesktop?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -155,8 +155,8 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeWiki = true,
     includeTaskList = true,
     includeAgentResult = true,
-    includeDesktop = true,
     includeReportMetric = true,
+    includeDesktop = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();
@@ -174,8 +174,8 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeWiki) excludedCategories.add(TOOL_CATEGORIES.WIKI);
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
-  if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
+  if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   return excludedCategories;
 }
 

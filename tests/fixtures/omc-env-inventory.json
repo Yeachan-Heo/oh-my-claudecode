@@ -902,11 +902,11 @@
       "class": "internal"
     },
     {
-      "name": "OMC_SMITHERY_API_KEY",
+      "name": "OMC_STANDING_CONSENTS",
       "class": "public"
     },
     {
-      "name": "OMC_STANDING_CONSENTS",
+      "name": "OMC_SMITHERY_API_KEY",
       "class": "public"
     },
     {
@@ -1062,6 +1062,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEMP_CLEANUP",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
       "class": "internal"
     },
@@ -1151,10 +1155,6 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {
