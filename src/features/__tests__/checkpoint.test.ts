@@ -89,6 +89,31 @@ describe("createCheckpoint", () => {
     expect(() => createCheckpoint(dir, "x", { refPrefix: "heads/main/" })).toThrow(CheckpointError);
   });
 
+  const posixIt = process.platform === "win32" ? it.skip : it;
+
+  posixIt("keeps a non-UTF-8 filename outside the sparse cone", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    writeFileSync(join(dir, "sub", "included.txt"), "in\n");
+    mkdirSync(join(dir, "other"), { recursive: true });
+    const rawName = Buffer.concat([Buffer.from("other/"), Buffer.from([0xff]), Buffer.from(".txt")]);
+    writeFileSync(Buffer.concat([Buffer.from(`${dir}/`), rawName]), "raw\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add raw name"]);
+    git(dir, ["sparse-checkout", "init", "--cone"]);
+    git(dir, ["sparse-checkout", "set", "sub"]);
+    mkdirSync(join(dir, ".omc"), { recursive: true });
+    writeFileSync(join(dir, ".omc", "x"), "");
+
+    const id = createCheckpoint(dir, "raw", { exclude: [".omc"] });
+    const tree = git(dir, ["rev-parse", `${id}^{tree}`]);
+    const names = execFileSync("git", ["ls-tree", "-r", "--name-only", "-z", tree], { cwd: dir });
+
+    // The path is restored byte for byte, not through a UTF-8 round trip that would replace 0xff with U+FFFD.
+    expect(names.includes(rawName)).toBe(true);
+    expect(names.includes(Buffer.from("other/\ufffd.txt", "utf8"))).toBe(false);
+  });
+
   it("snapshots a sparse checkout whose excluded path sits outside the cone", () => {
     const dir = makeRepo();
     mkdirSync(join(dir, "sub"), { recursive: true });

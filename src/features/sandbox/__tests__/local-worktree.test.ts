@@ -431,6 +431,22 @@ describe('local_worktree sandbox provider', () => {
     });
   });
 
+  it('snapshots a clone whose submodules are not initialized', () => {
+    withLocalSubmodule(repo, () => {
+      const clone = join(realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-clone-'))), 'clone');
+      git(dirname(clone), ['clone', '-q', repo, clone]);
+
+      try {
+        // The module directory is empty, and the provider's own `.omc` is untracked here: the superproject's status
+        // must not be read as the module's.
+        const provider = createLocalWorktreeProvider(clone);
+        expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
+      } finally {
+        rmSync(dirname(clone), { recursive: true, force: true });
+      }
+    });
+  });
+
   it('removes the retention ref a failed snapshot registration published', () => {
     const provider = createLocalWorktreeProvider(repo);
     // A directory where the temporary registry file goes makes the registration fail after the ref is published.

@@ -133,12 +133,15 @@ function dirtySubmodules(root: string): string[] {
   if (!listing) return [];
   const dirty: string[] = [];
   for (const line of listing.split('\n')) {
-    const match = /^[-+U ]?[0-9a-f]{40,64}\s+(.+?)(?:\s+\([^)]*\))?$/.exec(line);
-    const path = match?.[1];
+    const match = /^([-+U ])?[0-9a-f]{40,64}\s+(.+?)(?:\s+\([^)]*\))?$/.exec(line);
+    // `-` marks a submodule that is not initialized: it has no working tree of its own to capture.
+    if (match?.[1] === '-') continue;
+    const path = match?.[2];
     if (!path) continue;
     const location = join(root, path);
-    // A submodule that is not initialized has no working tree to capture.
-    if (!existsSync(location)) continue;
+    // Without its own git directory the module is not checked out, and `git status` there would report the
+    // superproject's tree instead.
+    if (!existsSync(join(location, '.git'))) continue;
     if (git(location, ['status', '--porcelain', '--untracked-files=all']).length > 0) dirty.push(path);
   }
   return dirty;

@@ -81,24 +81,39 @@ function isSparseCheckout(toplevel: string): boolean {
 /**
  * Re-applies the entries a sparse checkout keeps out of the working tree. The temporary index is seeded without the
  * skip-worktree flag, so `git add -A --sparse` reads those absent files as deletions; the snapshot keeps the content
- * the real index holds for them.
+ * the real index holds for them. Paths stay raw bytes: a name need not be UTF-8, and re-encoding it would change it.
  */
 function restoreSkippedEntries(toplevel: string, tmpIndexEnv: NodeJS.ProcessEnv): void {
-  const skipped = new Set<string>();
-  for (const entry of gitBytes(["ls-files", "-z", "-t"], { cwd: toplevel }).toString("utf8").split("\0")) {
-    if (entry.startsWith("S ")) skipped.add(entry.slice(2));
-  }
+  const skipped = new Set(
+    nulRecords(gitBytes(["ls-files", "-z", "-t"], { cwd: toplevel }))
+      // "S " marks a skip-worktree entry; the path follows the two-byte tag.
+      .filter((record) => record[0] === 0x53 && record[1] === 0x20)
+      .map((record) => record.subarray(2).toString("hex")),
+  );
   if (skipped.size === 0) return;
-  const entries = gitBytes(["ls-files", "--stage", "-z"], { cwd: toplevel })
-    .toString("utf8")
-    .split("\0")
-    .filter((entry) => entry.length > 0 && skipped.has(entry.slice(entry.indexOf("\t") + 1)));
+  const entries = nulRecords(gitBytes(["ls-files", "--stage", "-z"], { cwd: toplevel })).filter((record) => {
+    const tab = record.indexOf(0x09);
+    return tab >= 0 && skipped.has(record.subarray(tab + 1).toString("hex"));
+  });
   if (entries.length === 0) return;
   gitBytes(["update-index", "-z", "--index-info"], {
     cwd: toplevel,
     env: tmpIndexEnv,
-    input: Buffer.from(`${entries.join("\0")}\0`),
+    input: Buffer.concat(entries.map((record) => Buffer.concat([record, Buffer.from([0])]))),
   });
+}
+
+/** The NUL-separated records of a `git ... -z` output, kept as raw bytes. */
+function nulRecords(output: Buffer): Buffer[] {
+  const records: Buffer[] = [];
+  let start = 0;
+  for (let index = 0; index < output.length; index += 1) {
+    if (output[index] !== 0) continue;
+    records.push(output.subarray(start, index));
+    start = index + 1;
+  }
+  if (start < output.length) records.push(output.subarray(start));
+  return records;
 }
 
 /** Resolve the enclosing repository toplevel, failing closed outside git. */
