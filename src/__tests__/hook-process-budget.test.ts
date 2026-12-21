@@ -40,10 +40,15 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
+// PreToolUse counts the run budget gate (scripts/budget-gate.mjs) on top of its two Worker hooks: it is a separate process,
+// +2 on Linux and +3 on Windows. It reads its own stdin and writes its own decision, so it is not merged into
+// pre-tool-enforcer.mjs (a Worker that writes its PreToolUse output on several paths). The gate exits at once unless a run
+// budget (OMC_RUN_BUDGET_TOKENS, OMC_RUN_BUDGET_USD or OMC_BUDGET_ENFORCE=hard), OMC_AGENT_MAX_STEPS or OMC_LOOP_ACTION is
+// set, but the process still starts for every tool call.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 6,
-  PreToolUse: 2,
+  PreToolUse: 4,
   PermissionRequest: 1,
   PostToolUse: 3,
   PostToolUseFailure: 2,
@@ -59,7 +64,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 9,
-  PreToolUse: 2,
+  PreToolUse: 5,
   PermissionRequest: 1,
   PostToolUse: 3,
   PostToolUseFailure: 3,

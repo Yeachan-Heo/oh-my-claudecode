@@ -1817,6 +1817,131 @@ describe('omc ask agent-role read-only default (--allow-write)', () => {
   });
 });
 
+describe('omc ask copilot', () => {
+  function writeFakeCopilotBinary(dir: string, argvPath: string): string {
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const binPath = join(binDir, 'copilot');
+    writeFileSync(
+      binPath,
+      `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "fake"; exit 0; fi\nprintf '%s\\n' "$@" > "${argvPath}"\necho "COPILOT_OK"\nexit 0\n`,
+      'utf8',
+    );
+    chmodSync(binPath, 0o755);
+    return binDir;
+  }
+
+  function copilotEnv(wd: string, binDir: string, overrides: Record<string, string> = {}): Record<string, string> {
+    return {
+      OMC_ASK_ADVISOR_SCRIPT: ADVISOR_SCRIPT,
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+      OMC_STATE_DIR: join(wd, 'state'),
+      TMPDIR: wd,
+      OMC_COPILOT_CLI: '1',
+      OMC_COPILOT_DEFAULT_MODEL: '',
+      OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: '',
+      ...overrides,
+    };
+  }
+
+  it('accepts copilot as an omc ask provider', () => {
+    expect(parseAskArgs(['copilot', 'ping'])).toEqual({ provider: 'copilot', prompt: 'ping' });
+  });
+
+  it('runs copilot in programmatic mode with --no-ask-user when OMC_COPILOT_CLI=1', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-'));
+    try {
+      const argvPath = join(wd, 'copilot-argv.txt');
+      const binDir = writeFakeCopilotBinary(wd, argvPath);
+      const result = runCli(['ask', 'copilot', 'ping'], wd, copilotEnv(wd, binDir));
+
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).toEqual(['-p', 'ping', '--no-ask-user']);
+      const artifactPath = result.stdout.trim().split('\n').pop() ?? '';
+      expect(readFileSync(artifactPath, 'utf8')).toContain('COPILOT_OK');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.each<[Record<string, string>, string]>([
+    [{ OMC_COPILOT_DEFAULT_MODEL: 'gpt-x' }, 'gpt-x'],
+    [{ OMC_COPILOT_DEFAULT_MODEL: 'gpt-x', OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: 'm-ext' }, 'm-ext'],
+  ])('passes the configured copilot model %#', (overrides, model) => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-model-'));
+    try {
+      const argvPath = join(wd, 'copilot-argv.txt');
+      const binDir = writeFakeCopilotBinary(wd, argvPath);
+      const result = runCli(['ask', 'copilot', 'ping'], wd, copilotEnv(wd, binDir, overrides));
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).toEqual([
+        '-p', 'ping', '--no-ask-user', '--model', model,
+      ]);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses copilot without OMC_COPILOT_CLI and names the switch before launching it', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-off-'));
+    try {
+      const argvPath = join(wd, 'copilot-argv.txt');
+      const binDir = writeFakeCopilotBinary(wd, argvPath);
+      const result = runCli(['ask', 'copilot', 'ping'], wd, copilotEnv(wd, binDir, { OMC_COPILOT_CLI: '' }));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('OMC_COPILOT_CLI=1');
+      expect(existsSync(argvPath)).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('fails with the binary name when copilot is not on PATH', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-missing-'));
+    try {
+      const emptyDir = join(wd, 'empty');
+      mkdirSync(emptyDir, { recursive: true });
+      const result = runCli(['ask', 'copilot', 'ping'], wd, copilotEnv(wd, emptyDir, { PATH: emptyDir }));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('Missing required local CLI binary: copilot');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('the advisor script refuses copilot without OMC_COPILOT_CLI=1 before it starts the CLI', () => {
+    const result = spawnSync(process.execPath, [ADVISOR_SCRIPT, 'copilot', 'fix it'], {
+      encoding: 'utf8',
+      env: { ...process.env, OMC_COPILOT_CLI: '' },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('OMC_COPILOT_CLI=1');
+  });
+
+  it('refuses a read-only role on copilot because copilot has no read-only mode here', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-copilot-role-'));
+    try {
+      const argvPath = join(wd, 'copilot-argv.txt');
+      const binDir = writeFakeCopilotBinary(wd, argvPath);
+      const result = runCli(
+        ['ask', 'copilot', '--agent-prompt', 'explore', 'review this'],
+        wd,
+        copilotEnv(wd, binDir),
+      );
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('--read-only is not supported for copilot');
+      expect(existsSync(argvPath)).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('scripts/lib/provider-args.mjs', () => {
   it('keeps the argument lists of the seven providers unchanged without readOnly', () => {
     expect(buildProviderArgs('claude', 'p')).toEqual(['-p', 'p']);
@@ -1840,6 +1965,13 @@ describe('scripts/lib/provider-args.mjs', () => {
     ]);
   });
 
+  it('builds the copilot programmatic arguments and adds --model only when a model is set', () => {
+    expect(buildProviderArgs('copilot', 'p')).toEqual(['-p', 'p', '--no-ask-user']);
+    expect(buildProviderArgs('copilot', 'p', { model: 'gpt-x' })).toEqual([
+      '-p', 'p', '--no-ask-user', '--model', 'gpt-x',
+    ]);
+  });
+
   it('maps each provider to its CLI binary', () => {
     expect(PROVIDER_BINARIES).toEqual({
       claude: 'claude',
@@ -1849,6 +1981,7 @@ describe('scripts/lib/provider-args.mjs', () => {
       grok: 'grok',
       cursor: 'cursor-agent',
       muse: 'muse',
+      copilot: 'copilot',
     });
   });
 });

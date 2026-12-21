@@ -102,11 +102,23 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
     {
       "name": "OMC_BRIDGE_SCRIPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_BUDGET_ENFORCE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
       "class": "public"
     },
     {
@@ -139,6 +151,10 @@
     },
     {
       "name": "OMC_COORDINATOR_MCP_WEBHOOK_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COPILOT_CLI",
       "class": "public"
     },
     {
@@ -402,10 +418,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_ENDPOINT",
-      "class": "public"
-    },
-    {
       "name": "OMC_JEV_EXCERPT_CHARS",
       "class": "public"
     },
@@ -427,10 +439,6 @@
     },
     {
       "name": "OMC_JEV_MAX_RPM",
-      "class": "public"
-    },
-    {
-      "name": "OMC_JEV_MODEL",
       "class": "public"
     },
     {
@@ -582,6 +590,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_NOTIFY_LAST_REPLY",
+      "class": "public"
+    },
+    {
       "name": "OMC_NOTIFY_PROFILE",
       "class": "internal"
     },
@@ -682,6 +694,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PRICING_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
@@ -690,7 +706,15 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROVIDER_PROFILES_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROVIDER_PROXY_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_STATE_DIR",
       "class": "public"
     },
     {
@@ -1123,6 +1147,10 @@
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
     },
     {

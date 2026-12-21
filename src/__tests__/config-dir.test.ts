@@ -10,11 +10,21 @@ import { findRuleFiles } from '../hooks/rules-injector/finder.js';
 const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
 
 describe('getClaudeConfigDir', () => {
+  // The lead's OMC_CLAUDE_CONFIG_DIR may be inherited (a provider worker's child): the cases that expect ~/.claude must not see it.
+  const originalLeadConfigDir = process.env.OMC_CLAUDE_CONFIG_DIR;
+  beforeEach(() => {
+    delete process.env.OMC_CLAUDE_CONFIG_DIR;
+  });
   afterEach(() => {
     if (originalConfigDir === undefined) {
       delete process.env.CLAUDE_CONFIG_DIR;
     } else {
       process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    }
+    if (originalLeadConfigDir === undefined) {
+      delete process.env.OMC_CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.OMC_CLAUDE_CONFIG_DIR = originalLeadConfigDir;
     }
   });
 
@@ -26,6 +36,37 @@ describe('getClaudeConfigDir', () => {
   it('falls back to ~/.claude when CLAUDE_CONFIG_DIR is empty', () => {
     process.env.CLAUDE_CONFIG_DIR = '   ';
     expect(getClaudeConfigDir()).toBe(normalize(join(homedir(), '.claude')));
+  });
+
+  it('reads OMC_CLAUDE_CONFIG_DIR when CLAUDE_CONFIG_DIR is empty (a worker whose scrubbed environment dropped it)', () => {
+    process.env.CLAUDE_CONFIG_DIR = '';
+    process.env.OMC_CLAUDE_CONFIG_DIR = join(tmpdir(), 'lead-claude-config');
+    expect(getClaudeConfigDir()).toBe(normalize(join(tmpdir(), 'lead-claude-config')));
+  });
+
+  it('the script helper reads OMC_CLAUDE_CONFIG_DIR when CLAUDE_CONFIG_DIR is unset, as the TypeScript helper does', () => {
+    delete process.env.CLAUDE_CONFIG_DIR;
+    process.env.OMC_CLAUDE_CONFIG_DIR = '~/.omc-lead-alt';
+    const output = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        "import { getClaudeConfigDir } from './scripts/lib/config-dir.mjs'; process.stdout.write(getClaudeConfigDir());",
+      ],
+      { cwd: process.cwd(), env: process.env, encoding: 'utf-8' },
+    );
+    expect(output).toBe(normalize(join(homedir(), '.omc-lead-alt')));
+  });
+
+  it('CLAUDE_CONFIG_DIR wins over OMC_CLAUDE_CONFIG_DIR', () => {
+    process.env.CLAUDE_CONFIG_DIR = join(tmpdir(), 'own-claude-config');
+    process.env.OMC_CLAUDE_CONFIG_DIR = join(tmpdir(), 'lead-claude-config');
+    try {
+      expect(getClaudeConfigDir()).toBe(normalize(join(tmpdir(), 'own-claude-config')));
+    } finally {
+      delete process.env.OMC_CLAUDE_CONFIG_DIR;
+    }
   });
 
   it('returns an absolute custom path unchanged aside from normalization', () => {

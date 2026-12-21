@@ -7,16 +7,16 @@ import { fileURLToPath } from 'url';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 
 export const ASK_USAGE = [
-  'Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> <question or task>',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> -p "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --print "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --prompt "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt <role> "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt=<role> --prompt "<prompt>"',
+  'Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> <question or task>',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> -p "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> --print "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> --prompt "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> --agent-prompt <role> "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> --agent-prompt=<role> --prompt "<prompt>"',
   'Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; --allow-write gives write access.',
 ].join('\n');
 
-const ASK_PROVIDERS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse'] as const;
+const ASK_PROVIDERS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse', 'copilot'] as const;
 export type AskProvider = (typeof ASK_PROVIDERS)[number];
 const ASK_PROVIDER_SET = new Set<string>(ASK_PROVIDERS);
 
@@ -248,6 +248,12 @@ export async function askCommand(args: string[]): Promise<void> {
     throw new Error(
       `[ask] External LLM provider "${parsed.provider}" is blocked by security policy ` +
       `(disableExternalLLM). Only "claude" is allowed in the current security configuration.`,
+    );
+  }
+
+  if (parsed.provider === 'copilot' && process.env.OMC_COPILOT_CLI !== '1') {
+    throw new Error(
+      '[ask] provider "copilot" is off. Set OMC_COPILOT_CLI=1 to enable it; it needs the copilot CLI on PATH and a login.',
     );
   }
 

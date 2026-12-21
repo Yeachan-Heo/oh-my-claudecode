@@ -21,7 +21,7 @@ import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSess
 import { escalationStartContext } from './lib/escalation-start.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
-import { loadContextText } from './lib/context-text-loader.mjs';
+import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
@@ -32,7 +32,9 @@ import {
   STAR_REMINDER_MESSAGE,
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
+import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
+import { spendAlertMessage } from './lib/spend-alert.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -727,6 +729,7 @@ function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
   }
 }
 
+// Off by default; OMC_PROJECT_MEMORY_FRAME=1 or true turns it on.
 function projectMemoryFrameEnabled() {
   return ['1', 'true'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
 }
@@ -1049,7 +1052,7 @@ function compactBudgetedText(text, maxChars) {
 
 // Same cut as compactBudgetedText, by whole lines: a line that holds a path or a command stays whole or goes whole, and the
 // closing tag (with the lines after it) of an envelope stays, so the envelope is never left open. Returns null when not even
-// the first line fits, and the caller then writes the omission notice instead of a part of the section.
+// the first line fits (an oversized single line); the caller then cuts that section by characters (compactBudgetedText).
 function compactBudgetedLines(text, maxChars) {
   const notice = '...[truncated to preserve SessionStart context budget]';
   const lines = text.split('\n');
@@ -1085,11 +1088,16 @@ function buildSessionStartAdditionalContext(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
 
   const sections = messages.map((message, index) => ({ index, message }));
+  // Order of the SessionStart blocks that take part in the priority queue (one place; each step adds its own pattern here):
+  // model routing override, autopilot restore, ralph loop restore, project memory, auto memory (OMC_AUTO_MEMORY=1),
+  // session audit pointer, notepad priority context, pending tasks. The post-compaction restore is added before the queue.
   const priorityOrder = [
     /\[MODEL ROUTING OVERRIDE/,
     /\[AUTOPILOT MODE RESTORED\]/,
     /\[RALPH LOOP RESTORED\]/,
     /\[PROJECT MEMORY\]/,
+    /\[AUTO MEMORY\]/,
+    /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
     /\[PENDING TASKS DETECTED\]/,
     /\[ESCALATIONS\]/,
@@ -1119,8 +1127,13 @@ function buildSessionStartAdditionalContext(messages) {
         // With the text cleaning switch or the memory frame on, the section is cut by whole lines (see compactBudgetedLines);
         // otherwise by characters, as it always was.
         const omission = () => compactBudgetedText(sessionStartOmissionNotice(budget), remainingBudget);
-        if (remainingBudget <= 120) selected.push(omission());
-        else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? omission());
+        if (indivisibleMessages.has(message)) {
+          // An untrusted-data envelope is never cut: its start without its closing marker would leave the rest unframed.
+          // It is left out whole, with the omission notice when the notice fits.
+          const notice = sessionStartOmissionNotice(budget);
+          if (remainingBudget >= notice.length) selected.push(notice);
+        } else if (remainingBudget <= 120) selected.push(omission());
+        else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? compactBudgetedText(message, remainingBudget));
         else selected.push(compactBudgetedText(message, remainingBudget));
       }
       break;
@@ -1501,6 +1514,26 @@ async function runUpdateChecks(options = {}) {
 
 // Refresh the update caches in a detached child so a slow or unreachable
 // registry cannot delay the SessionStart response (the hook budget is 5s).
+// Autonomous memory (OMC_AUTO_MEMORY=1): the rebuild runs as a detached child and this hook does not wait for it. The child takes
+// the project lease itself, so a second session start while a rebuild runs only finds the lease taken.
+function startAutoMemoryInBackground(directory, sessionId) {
+  if (process.env.OMC_AUTO_MEMORY !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  const args = [join(__dirname, 'auto-memory.mjs'), '--rebuild', '--project', directory];
+  if (sessionId) args.push('--exclude-session', sessionId);
+  try {
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // Best-effort: a failed start leaves the stored summary as it was.
+  }
+}
+
 function refreshUpdateCacheInBackground() {
   if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   try {
@@ -1752,6 +1785,12 @@ async function absorbedAdvisoryMessages(location, sessionId) {
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
 }
 
+// Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true), loaded in main(). Only the wiki index is framed: the project
+// memory has its own frame (OMC_PROJECT_MEMORY_FRAME) and the notepad is the user's own words.
+let envelopeText = null;
+// Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
+const indivisibleMessages = new Set();
+
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
@@ -1764,13 +1803,17 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
-  const [wiki, summary, tree, beads] = await Promise.all([
+  const [wiki, summary, autoMemory, tree, beads] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
+    autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
-  return { advisories: [wiki, summary, escalation, ...(await runs), beads].filter(Boolean), tree };
+  const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
+  if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
+  if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
+  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads].filter(Boolean), tree };
 }
 
 // The [ESCALATIONS] block, or null. A failure of the escalation store never breaks session start.
@@ -1813,6 +1856,36 @@ function settledStep(step) {
   return step.catch(() => null);
 }
 
+// Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
+// heuristic, so the block says so and asks for a check against the repository. The summary is model text distilled from
+// transcripts, which carry tool output and web text: with the untrusted-data envelope on it is framed as transcript text, always
+// (the project memory frame covers only the project memory block). Its closing tag is escaped whatever the text cleaning switch
+// says, so the summary cannot end the block early.
+async function autoMemoryMessage(directory) {
+  if (process.env.OMC_AUTO_MEMORY !== '1') return null;
+  try {
+    const memoryRoot = projectMemoryRootOf(directory);
+    const summary = readSummary(autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot));
+    if (!summary) return null;
+    const escaped = summary.replace(/<(?=\/auto-memory-context\b)/gi, '<\\');
+    const body = envelopeText ? envelopeText.untrustedEnvelope(escaped, 'transcript-text') : cleanBlock(escaped);
+    return `<auto-memory-context>
+
+[AUTO MEMORY]
+Summary of earlier sessions (heuristic, verify against the repo before relying on it).
+
+${body}
+
+</auto-memory-context>
+
+---
+`;
+  } catch {
+    // Auto memory is additive only; never break session start.
+    return null;
+  }
+}
+
 // Notice that switches wait for a decision. dist/notifications/index.js exports an async wrapper that checks
 // OMC_WHATS_NEW_NOTICE before loading the whats-new feature, so the optional dependency graph stays lazy while the notice
 // is off. The env check comes first here too, so the module is not loaded while the notice is off. Importing the barrel does
@@ -1851,6 +1924,7 @@ async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
     contextText = await loadContextText();
+    envelopeText = await loadEnvelope();
     const input = await readStdin();
     let data = {};
     try { data = JSON.parse(input); } catch {}
@@ -1904,6 +1978,7 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    startAutoMemoryInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -1946,6 +2021,14 @@ async function main() {
     // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
     const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot);
     if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
+    // After /clear: the verdict of the last premise audit, shown once (session-audit-verdict.mjs writes the pointer).
+    if (data.source === 'clear') {
+      try {
+        const { takeAuditPointer } = await import(pathToFileURL(join(__dirname, 'lib', 'session-audit-pointer.mjs')).href);
+        const pointer = takeAuditPointer(omcRoot);
+        if (pointer) messages.push(`<session-restore>\n\n${cleanBlock(pointer)}\n\n</session-restore>\n\n---\n`);
+      } catch { /* advisory: a pointer that cannot be read or consumed does not cost the other session-start context */ }
+    }
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
     let listLineAdded = (compaction.context || '').includes('Open tasks: ');
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
@@ -1984,6 +2067,11 @@ async function main() {
     if (retiredIntent) userMessages.push(retiredIntent);
     const retiredPreflight = retiredAgentPreflightNotice();
     if (retiredPreflight) userMessages.push(retiredPreflight);
+    // Token spend over an alert limit (OMC_SPEND_ALERT_TOKENS_*). Advisory: a failed read drops only this message.
+    try {
+      const spendAlert = spendAlertMessage(omcRoot, Date.now());
+      if (spendAlert !== null) userMessages.push(spendAlert);
+    } catch { /* the spend alert is advisory */ }
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).

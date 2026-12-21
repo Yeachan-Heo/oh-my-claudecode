@@ -31,6 +31,12 @@
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
  *   a bearer token, except to a literal loopback address (no key is sent there).
+ * - OMC_JEV_ENDPOINT_PROFILE: name of a kind "jev" profile in the endpoint
+ *   registry (endpoints.jsonc, scripts/lib/endpoint-profiles.mjs); its address,
+ *   model and key slot replace OMC_JEV_ENDPOINT, OMC_JEV_MODEL and the key.
+ *   OMC_JEV_FALLBACK_PROFILE: the profile taken while the shared breaker of the
+ *   primary endpoint is open (the script and hook paths read that breaker; this
+ *   config reads the primary only). See scripts/lib/jev-profile.mjs.
  * - OMC_JEV_MODEL: model named in the request body, default the `jev-latest`
  *   alias. Surrounding whitespace is trimmed; absent or empty asks for the
  *   default. Pin a version instead of the alias when a threshold is tuned to
@@ -66,7 +72,7 @@ import { join } from 'node:path';
 import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
-import { JEV_MODEL } from './client.js';
+import { jevProfileSelection } from '../../../scripts/lib/jev-profile.mjs';
 
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 
@@ -179,8 +185,9 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
       }
     }
   }
+  const selected = jevProfileSelection(env);
   return {
-    apiKey: env.TYPESAFE_API_KEY || null,
+    apiKey: selected.key || null,
     masterOff,
     points,
     allPoints,
@@ -190,7 +197,7 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
     activateAll,
     profile,
     profileKnown: profileNames !== undefined,
-    endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
+    endpoint: selected.endpoint,
   };
 }
 
@@ -212,7 +219,7 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (mes
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
     pointExcerptChars,
-    model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
+    model: jevProfileSelection(env).model,
     logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),

@@ -127,6 +127,7 @@ import { dispatchNotifications } from "./dispatcher.js";
 import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
+import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 
@@ -181,6 +182,15 @@ export async function notify(
     // Get tmux pane ID
     const { getCurrentTmuxPaneId } = await import("./tmux.js");
 
+    // Opt-in (OMC_NOTIFY_LAST_REPLY=1): the last reply is sent only at a verbosity that shows the pane tail; it then
+    // replaces the tail. Off, the payload and the message are the same as without the switch.
+    // Redact before cutting: redactedPrefix masks key shapes only with OMC_REDACT_KEY_SHAPES=1, but the token
+    // rules must always apply to text that leaves the machine.
+    const lastAssistantMessage =
+      process.env.OMC_NOTIFY_LAST_REPLY === "1" && shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
+        ? redactTokens(data.lastAssistantMessage.trim(), { tokenShapedAuthorization: true }).slice(0, 1500) || undefined
+        : undefined;
+
     // Build the full payload
     const payload: NotificationPayload = {
       event,
@@ -195,6 +205,7 @@ export async function notify(
         (data.projectPath ? basename(data.projectPath) : undefined),
       modesUsed: data.modesUsed,
       contextSummary: data.contextSummary,
+      lastAssistantMessage,
       durationMs: data.durationMs,
       agentsSpawned: data.agentsSpawned,
       agentsCompleted: data.agentsCompleted,
@@ -219,6 +230,7 @@ export async function notify(
     if (
       shouldIncludeTmuxTail(verbosity) &&
       payload.tmuxPaneId &&
+      !payload.lastAssistantMessage &&
       (event === "session-idle" || event === "session-end")
     ) {
       try {

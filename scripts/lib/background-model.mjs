@@ -1,0 +1,114 @@
+/* global process */
+/**
+ * One model call for the background work: the autonomous memory pipeline and, later, the observer and the tuners.
+ *
+ * OMC_BACKGROUND_BACKEND=endpoint sends the call to the primary profile of the endpoint registry, through the chat client
+ * of scripts/lib/openai-compat-client.mjs. Without it (or with `claude`) the call goes to the claude child of
+ * scripts/provider/lib/claude-child.cjs, as before. The text of the messages is masked before it leaves this process.
+ */
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { EndpointProfileError, isLocalEndpoint, loadEndpointRegistry, poolOf } from './endpoint-profiles.mjs';
+import { ProviderCallError, complete } from './openai-compat-client.mjs';
+import { resolveOmcStateRoot } from './state-root.mjs';
+
+const require = createRequire(import.meta.url);
+const { mask } = require('../provider/lib/redact.cjs');
+const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
+
+const BACKENDS = ['claude', 'endpoint'];
+// The profiles whose first use this process has already printed (one notice per profile and process).
+const announced = new Set();
+
+/** The backend of the background calls: `claude` (default) or `endpoint`. Any other value is fatal. */
+export function backgroundBackendOf(env = process.env) {
+  const value = String(env.OMC_BACKGROUND_BACKEND ?? '').trim() || 'claude';
+  if (!BACKENDS.includes(value)) throw new ProviderCallError('fatal', 'OMC_BACKGROUND_BACKEND must be claude or endpoint');
+  return value;
+}
+
+/** The text and the cost of the answer of `claude --output-format json`, or null when the call failed or the answer is empty. */
+export function answerOf(result) {
+  if (!result || result.error || result.timedOut || result.code !== 0) return null;
+  const last = String(result.stdout || '').trim().split('\n').pop() ?? '';
+  let parsed;
+  try {
+    parsed = JSON.parse(last);
+  } catch {
+    return null;
+  }
+  if (!parsed || parsed.is_error || typeof parsed.result !== 'string' || !parsed.result.trim()) return null;
+  return { text: parsed.result.trim(), costUsd: typeof parsed.total_cost_usd === 'number' ? parsed.total_cost_usd : 0 };
+}
+
+/**
+ * The pool of the endpoint backend: [primary, fallback]. Throws a ProviderCallError: `fatal` when the registry is missing or
+ * broken, `refused` when a profile of the pool sends to a remote address without remoteOk (a summary of a session leaves the
+ * machine then, so the call does not start).
+ */
+export function endpointPoolOf(env = process.env, onWarning) {
+  let registry;
+  try {
+    registry = loadEndpointRegistry(env, { onWarning });
+  } catch (error) {
+    throw new ProviderCallError('fatal', error instanceof EndpointProfileError ? error.message : 'endpoint profiles file is broken');
+  }
+  if (!registry?.primary) throw new ProviderCallError('fatal', 'no endpoint profile: set OMC_ENDPOINT_PROFILES_FILE with a primary profile');
+  const pool = poolOf(registry, onWarning);
+  for (const profile of pool) {
+    if (!isLocalEndpoint(profile.baseUrl) && !profile.remoteOk) {
+      throw new ProviderCallError('refused', `endpoint profile "${profile.name}" sends to a remote address; set remoteOk to allow it`);
+    }
+  }
+  return pool;
+}
+
+/** Why the background calls cannot run with this environment (the endpoint backend only), or undefined when they can. */
+export function backgroundRefusal(env = process.env) {
+  try {
+    if (backgroundBackendOf(env) !== 'endpoint') return undefined;
+    endpointPoolOf(env, () => {});
+    return undefined;
+  } catch (error) {
+    return error.message;
+  }
+}
+
+/** Sessions per request of the endpoint backend (the primary profile's batchSize); the claude backend answers one call at a time. */
+export function backgroundBatchSize(env = process.env) {
+  if (backgroundBackendOf(env) !== 'endpoint') return 1;
+  return endpointPoolOf(env)[0].batchSize;
+}
+
+async function defaultHoldFile() {
+  return join(await resolveOmcStateRoot(process.cwd()), 'state', 'endpoint-hold.json');
+}
+
+// The first use of a remote profile in this process prints what may leave the machine: the masked messages.
+function announceFirstUse(profile, messages, purpose) {
+  if (isLocalEndpoint(profile.baseUrl) || announced.has(profile.name)) return;
+  announced.add(profile.name);
+  const text = messages.map((message) => `[${message.role}]\n${message.content}`).join('\n');
+  process.stderr.write(`[omc] ${purpose}: may send to endpoint profile "${profile.name}" (masked text follows)\n${text}\n`);
+}
+
+/**
+ * One background call. `messages` is [{role, content}]. For the claude backend the system messages form the role and the
+ * other messages the prompt. Resolves { text, costUsd, backend, profile? }; throws ProviderCallError (kind retriable,
+ * exhausted, fatal or refused).
+ */
+export async function completeInBackground({ purpose, messages, model, maxTurns = 1, env = process.env, holdFile, timeoutMs, onWarning }) {
+  const outgoing = messages.map(({ role, content }) => ({ role, content: mask(String(content ?? '')) }));
+  if (backgroundBackendOf(env) === 'claude') {
+    const role = outgoing.filter((message) => message.role === 'system').map((message) => message.content).join('\n');
+    const prompt = outgoing.filter((message) => message.role !== 'system').map((message) => message.content).join('\n');
+    const answer = answerOf(await runClaudeChild({ env, role, model, prompt, maxTurns }));
+    if (!answer) throw new ProviderCallError('fatal', `${purpose}: the claude call gave no answer`);
+    return { text: answer.text, costUsd: answer.costUsd, backend: 'claude' };
+  }
+  const pool = endpointPoolOf(env, onWarning);
+  // Every profile of the pool is named before the first call: a fallback may take the text after a hold or a 401.
+  for (const profile of pool) announceFirstUse(profile, outgoing, purpose);
+  const reply = await complete({ pool, messages: outgoing, env, holdFile: holdFile ?? (await defaultHoldFile()), timeoutMs });
+  return { text: reply.text, costUsd: 0, backend: 'endpoint', profile: reply.profile };
+}

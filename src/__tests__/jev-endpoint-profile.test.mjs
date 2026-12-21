@@ -1,0 +1,138 @@
+// Jev endpoint profiles: OMC_JEV_ENDPOINT_PROFILE picks a kind "jev" profile of the endpoint registry, OMC_JEV_FALLBACK_PROFILE takes over
+// while the shared breaker of the primary is open. The script side (scripts/lib/jev-profile.mjs, scripts/jev-resolve.mjs) and the
+// hook copy (hooks/jev-compaction.mjs) must give the same answer for the same inputs.
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { breakerSettings } from '../../scripts/lib/jev-breaker.mjs';
+import { jevEnvWithProfile, resolveJevProfile } from '../../scripts/lib/jev-profile.mjs';
+import { jevMayAsk, resolveRequest } from '../../scripts/jev-resolve.mjs';
+import { resolveJevProfile as hookResolveJevProfile } from '../../hooks/jev-compaction.mjs';
+import { parseJevCore } from '../hooks/jev/config.js';
+
+const boxes = [];
+afterAll(() => {
+  for (const root of boxes) rmSync(root, { recursive: true, force: true });
+});
+function box() {
+  const root = mkdtempSync(join(tmpdir(), 'jev-endpoint-profile-'));
+  boxes.push(root);
+  return root;
+}
+
+const DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
+const KEYS = { OMC_ENDPOINT_KEY_1: 'k1', OMC_ENDPOINT_KEY_2: 'k2' };
+const REGISTRY = JSON.stringify({
+  primary: 'fast',
+  fallback: 'slow',
+  profiles: {
+    fast: { kind: 'jev', baseUrl: 'http://localhost:9/fast/v1', model: 'm-fast', keySlots: [2] },
+    slow: { kind: 'jev', baseUrl: 'http://localhost:9/slow/v1', model: 'm-slow', keySlots: [1] },
+    other: { kind: 'openai-chat', baseUrl: 'http://127.0.0.1:9/v1', model: 'm' },
+    amb: { kind: 'jev', baseUrl: 'https://example.test/jev', model: 'm-amb' },
+  },
+});
+
+const QUESTIONS = { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } };
+
+describe('Jev profile resolution', () => {
+  it('without the profile variables the answer is the environment, as before', () => {
+    expect(resolveJevProfile({}, REGISTRY, false)).toEqual({ endpoint: DEFAULT_ENDPOINT, model: 'jev-latest', key: undefined });
+    expect(resolveJevProfile({ OMC_JEV_ENDPOINT: 'http://127.0.0.1:4015/x', OMC_JEV_MODEL: ' m ', TYPESAFE_API_KEY: 'tk' }, REGISTRY, false))
+      .toEqual({ endpoint: 'http://127.0.0.1:4015/x', model: 'm', key: 'tk' });
+    expect(resolveJevProfile({ TYPESAFE_API_KEY: 'tk' }, undefined, true)).toEqual({ endpoint: DEFAULT_ENDPOINT, model: 'jev-latest', key: 'tk' });
+  });
+
+  it('OMC_JEV_ENDPOINT_PROFILE takes the address, the model and the key slot of a kind jev profile', () => {
+    expect(resolveJevProfile({ OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS }, REGISTRY, false)).toEqual({ endpoint: 'http://localhost:9/fast/v1', model: 'm-fast', key: 'k2', profile: 'fast' });
+  });
+
+  it('the fallback is taken only while the primary breaker is open', () => {
+    const env = { OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_JEV_FALLBACK_PROFILE: 'slow', ...KEYS };
+    expect(resolveJevProfile(env, REGISTRY, false)).toMatchObject({ profile: 'fast' });
+    expect(resolveJevProfile(env, REGISTRY, true)).toEqual({ endpoint: 'http://localhost:9/slow/v1', model: 'm-slow', key: 'k1', profile: 'slow' });
+  });
+
+  it('a profile of another kind, a missing profile or a missing file leaves the default and says why', () => {
+    expect(resolveJevProfile({ OMC_JEV_ENDPOINT_PROFILE: 'other' }, REGISTRY, false)).toMatchObject({ endpoint: DEFAULT_ENDPOINT, reason: 'profile_kind' });
+    expect(resolveJevProfile({ OMC_JEV_ENDPOINT_PROFILE: 'nope' }, REGISTRY, false)).toMatchObject({ endpoint: DEFAULT_ENDPOINT, reason: 'profile_missing' });
+    expect(resolveJevProfile({ OMC_JEV_ENDPOINT_PROFILE: 'fast' }, undefined, false)).toMatchObject({ endpoint: DEFAULT_ENDPOINT, reason: 'no_registry' });
+  });
+
+  it('a remote profile without keySlots is refused as ambiguous when two keys are set: no key is used, the default endpoint stays', () => {
+    expect(resolveJevProfile({ OMC_JEV_ENDPOINT_PROFILE: 'amb', TYPESAFE_API_KEY: 'tk', ...KEYS }, REGISTRY, false))
+      .toMatchObject({ endpoint: DEFAULT_ENDPOINT, key: undefined, reason: 'key_pool_ambiguous' });
+  });
+
+  it('a named profile that cannot be used sends no TYPESAFE_API_KEY to the default endpoint, in the library and in the hook copy', () => {
+    const env = { OMC_JEV_ENDPOINT_PROFILE: 'nope', TYPESAFE_API_KEY: 'tk' };
+    expect(resolveJevProfile(env, REGISTRY, false)).toMatchObject({ endpoint: DEFAULT_ENDPOINT, key: undefined, reason: 'profile_missing' });
+    expect(hookResolveJevProfile(env, REGISTRY, false)).toMatchObject({ key: undefined, reason: 'profile_missing' });
+  });
+
+  it('the TypeScript configuration turns Jev off when a named profile cannot be used, even with TYPESAFE_API_KEY set', () => {
+    const root = box();
+    const file = join(root, 'endpoints.jsonc');
+    writeFileSync(file, REGISTRY);
+    expect(parseJevCore({ OMC_JEV_ENDPOINT_PROFILE: 'nope', TYPESAFE_API_KEY: 'tk', OMC_ENDPOINT_PROFILES_FILE: file }).apiKey).toBeNull();
+  });
+
+  it('a profile without a key on a loopback address keeps Jev open; jevMayAsk follows the chosen profile', () => {
+    const env = { OMC_JEV_ENDPOINT_PROFILE: 'loop' };
+    const text = JSON.stringify({ profiles: { loop: { kind: 'jev', baseUrl: 'http://127.0.0.1:9/jev', model: 'm' } } });
+    const chosen = resolveJevProfile(env, text, false);
+    expect(chosen).toMatchObject({ endpoint: 'http://127.0.0.1:9/jev', key: undefined, profile: 'loop' });
+    expect(jevMayAsk(jevEnvWithProfile(env, chosen))).toBe(true);
+    expect(jevMayAsk({ OMC_JEV_ENDPOINT: 'https://example.test/jev' })).toBe(false);
+  });
+
+  it('the hook copy gives the same answer as the library for the same inputs', () => {
+    const inputs = [
+      [{}, REGISTRY, false],
+      [{ OMC_JEV_ENDPOINT_PROFILE: 'fast', ...KEYS }, REGISTRY, false],
+      [{ OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_JEV_FALLBACK_PROFILE: 'slow', ...KEYS }, REGISTRY, true],
+      [{ OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_JEV_FALLBACK_PROFILE: 'slow', ...KEYS }, REGISTRY, false],
+      [{ OMC_JEV_ENDPOINT_PROFILE: 'nope' }, REGISTRY, false],
+      [{ OMC_JEV_ENDPOINT_PROFILE: 'amb', ...KEYS }, REGISTRY, false],
+    ];
+    for (const [env, text, open] of inputs) {
+      expect(hookResolveJevProfile(env, text, open)).toEqual(resolveJevProfile(env, text, open));
+    }
+  });
+
+  it('resolveRequest posts to the chosen profile with its model and key', async () => {
+    const dir = box();
+    const file = join(dir, 'endpoints.jsonc');
+    writeFileSync(file, REGISTRY);
+    const sent = [];
+    const fetchFn = async (url, init) => {
+      sent.push({ url, body: JSON.parse(init.body), auth: init.headers.Authorization ?? null });
+      return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } } }) };
+    };
+    const env = { OMC_JEV: 'model-routing:active', OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_ENDPOINT_PROFILES_FILE: file, OMC_JEV_LOG_DIR: dir, ...KEYS };
+    const result = await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions: QUESTIONS, heuristic: 'sonnet' }, env, fetchFn);
+    expect(result.mode).toBe('active');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ url: 'http://localhost:9/fast/v1', body: { model: 'm-fast' }, auth: 'Bearer k2' });
+  });
+
+  it('while the primary breaker is open the request goes to the fallback profile', async () => {
+    const dir = box();
+    const file = join(dir, 'endpoints.jsonc');
+    writeFileSync(file, REGISTRY);
+    const breakerDir = join(dir, 'breaker');
+    const env = { OMC_JEV: 'model-routing:active', OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_JEV_FALLBACK_PROFILE: 'slow', OMC_ENDPOINT_PROFILES_FILE: file, OMC_JEV_LOG_DIR: dir, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: breakerDir, ...KEYS };
+    const scope = breakerSettings(env, 'http://localhost:9/fast/v1', 'k2').dir;
+    mkdirSync(scope, { recursive: true });
+    writeFileSync(join(scope, 'breaker.json'), JSON.stringify({ until: Date.now() + 60_000, reason: 'http-503', since: Date.now() }));
+    const sent = [];
+    const fetchFn = async (url, init) => {
+      sent.push({ url, body: JSON.parse(init.body), auth: init.headers.Authorization ?? null });
+      return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } } }) };
+    };
+    await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions: QUESTIONS, heuristic: 'sonnet' }, env, fetchFn);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ url: 'http://localhost:9/slow/v1', body: { model: 'm-slow' }, auth: 'Bearer k1' });
+  });
+});

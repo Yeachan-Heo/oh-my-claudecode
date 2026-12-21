@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile, stubProxyProcess, waitProcessGone, PLACEHOLDER_KEY } from './_helpers.mjs';
 
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
+const PROBE = fileURLToPath(new URL('../../../scripts/provider/probe-model-window.sh', import.meta.url));
 const QUOTA_URL = 'https://quota.acme.example/api/monitor/usage/quota/limit';
 const limit5h = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage, nextResetTime: Date.now() + 3600_000 });
 const limitWeek = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage, nextResetTime: Date.now() + 3 * 86400_000 });
@@ -228,6 +229,22 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.status).toBe(0);
     expect(existsSync(old)).toBe(false);
     expect(existsSync(foreign)).toBe(true);
+  });
+
+  it('(N2) a main session refuses a profile with a model whose wireApi is not anthropic: exit 2, starter not called, the reason names wireApi', async () => {
+    const f = fixture({ models: { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, haiku: { id: 'acme-small[1m]', wireApi: 'chat-completions' } } });
+    const r = await f.run(bg(f, 'prompt'));
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toContain('wireApi');
+    expect(r.stderr).toContain('OMC_PROVIDER_TRANSLATED_MAIN');
+  });
+
+  it('(N3) the probe switch lets a main session start with a translated wire format: the starter is called', async () => {
+    const f = fixture({ models: { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, haiku: { id: 'acme-small[1m]', wireApi: 'chat-completions' } } });
+    const r = await f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
   });
 
   it('(11) the env allow-list of the session starter: sensitive variables do not pass; TERM, COLORTERM, SSH_AUTH_SOCK, CLAUDE_CONFIG_DIR, XDG_RUNTIME_DIR and the OMC_JEV prefix do; OTHER_VARIABLE does not', async () => {
@@ -484,10 +501,55 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     } finally { await stub.stop(); }
   });
 
+  it('the window probe: both levels get CLAUDE_CODE_MAX_CONTEXT_TOKENS=128000 in the env block of the settings the session reads, and the m-big window', () => {
+    const f = fixture();
+    const stub = join(f.dir, 'probe-claude');
+    writeFileSync(stub, `#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = "--settings" ]; then cp "$2" "${f.dir}/seen-$$.json"; fi; shift; done\n`, { mode: 0o755 });
+    const r = spawnSync('bash', [PROBE], { encoding: 'utf8', env: { PATH: process.env.PATH, OMC_PROVIDER_PROFILES_FILE: f.file, OMC_PROVIDER_CLAUDE_BIN: stub } });
+    expect(r.status, r.stderr).toBe(0);
+    const seen = readdirSync(f.dir).filter((n) => /^seen-\d+\.json$/.test(n)).map((n) => JSON.parse(readFileSync(join(f.dir, n), 'utf8')));
+    expect(seen).toHaveLength(2);
+    for (const copy of seen) {
+      expect(copy.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('128000');
+      expect(copy.modelSettings['m-big'].autoCompactWindow).toBe(150000);
+    }
+  });
+
+  it('(N4) with both model catalog switches on, a start goes on (exit 0, claude called, the refresh does not hold the start); a refused start (no key) with them on exits 3 and does not call claude', async () => {
+    const switches = { OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1' };
+    const f = fixture();
+    const started = await f.run(bg(f, 'p'), switches);
+    expect(started.status, started.stderr).toBe(0);
+    expect(started.called).toBe(true);
+    const refused = fixture({ apiKey: { file: '/nonexistent/provider.key' } });
+    const r = await refused.run(bg(refused, 'p'), switches);
+    expect(r.status).toBe(3);
+    expect(r.called).toBe(false);
+  });
+
   it('(N3) without a profile file the launcher exits with 2 and does not call claude', async () => {
     const f = fixture();
     const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_PROFILES_FILE: join(f.dir, 'missing.jsonc') });
     expect(r.status).toBe(2);
     expect(r.called).toBe(false);
+  });
+
+  it('(N4) a failing provider catalog refresh does not fail the start; its one line goes to the refresh log', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_CATALOG_URL: 'https://127.0.0.1:1/providers.json', OMC_PROVIDER_CATALOG_AUTO_UPDATE: '1' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    const log = join(f.dir, 'state', 'catalog', 'refresh.log');
+    for (let i = 0; i < 200 && !existsSync(log); i += 1) await wait(50);
+    expect(existsSync(log)).toBe(true);
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(1);
+  });
+
+  it('(N5) without the auto switch the start starts no catalog refresh within one second', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_CATALOG_URL: 'https://127.0.0.1:1/providers.json' });
+    expect(r.status, r.stderr).toBe(0);
+    await wait(1000);
+    expect(existsSync(join(f.dir, 'state', 'catalog'))).toBe(false);
   });
 });

@@ -19,6 +19,7 @@ const { EXIT } = require('./lib/vocab.cjs');
 const { mask } = require('./lib/redact.cjs');
 const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/profile.cjs');
 const accounts = require('./lib/accounts.cjs');
+const credits = require('./lib/kiro-credits.cjs');
 const { AccountsError, withAccountsLock } = accounts;
 const edit = require('./lib/accounts-edit.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -79,11 +80,36 @@ function table(rows, columns) {
   return [line(columns.map((c) => c.title)), ...rows.map((row) => line(columns.map((c) => cell(row, c.key))))].join('\n') + '\n';
 }
 
+// Kiro credits of the accounts for status: the rows, and the accounts whose credits could not be read. Null when the Kiro switch is
+// off or the profile has no Kiro model (no request is sent then).
+async function creditsOf(profile, env) {
+  const found = await credits.loadCredits(profile, env);
+  if (found === null) return null;
+  const rows = [];
+  const errors = [];
+  for (const entry of accountsOf(profile)) {
+    const result = found.get(entry.id);
+    if (result && result.usage) rows.push(...credits.creditRows(entry.id, result.usage));
+    else errors.push({ id: entry.id, error: result ? result.error : 'no answer' });
+  }
+  return { rows, errors };
+}
+
+const CREDIT_COLUMNS = [
+  { key: 'id', title: 'ID' },
+  { key: 'bucket', title: 'BUCKET' },
+  { key: 'used', title: 'USED' },
+  { key: 'limit', title: 'LIMIT' },
+  { key: 'until', title: 'UNTIL' },
+  { key: 'name', title: 'NAME' },
+];
+
 // The accounts with their state: free, or benched with the reset of the bench that lasts longest, and the last reason.
-function listing(command, flags, profile, env, inSession) {
+async function listing(command, flags, profile, env, inSession) {
   if (flags.labels && inSession) throw new UsageError('--labels is for a terminal; it is not shown inside a session');
   if (flags.labels && flags.json) throw new UsageError('--labels is for text output only');
   const status = accounts.status(profile, env, { now: Date.now() });
+  const kiroCredits = command === 'status' ? await creditsOf(profile, env) : null;
   const byId = new Map(status.accounts.map((a) => [a.id, a]));
   const rows = accountsOf(profile).map((entry) => {
     const found = byId.get(entry.id);
@@ -99,7 +125,8 @@ function listing(command, flags, profile, env, inSession) {
     return row;
   });
   if (flags.json) {
-    out(`${JSON.stringify(command === 'status' ? { accounts: rows, pins: status.pins, globalPin: status.globalPin, failures: status.failures } : { accounts: rows })}\n`);
+    const extra = kiroCredits === null ? {} : { credits: kiroCredits.rows, creditErrors: kiroCredits.errors };
+    out(`${JSON.stringify(command === 'status' ? { accounts: rows, pins: status.pins, globalPin: status.globalPin, failures: status.failures, ...extra } : { accounts: rows })}\n`);
     return EXIT.OK;
   }
   const columns = [
@@ -111,6 +138,10 @@ function listing(command, flags, profile, env, inSession) {
   ];
   if (flags.labels) columns.push({ key: 'label', title: 'LABEL' });
   out(table(rows, columns));
+  if (kiroCredits !== null) {
+    if (kiroCredits.rows.length > 0) out(`credits:\n${table(kiroCredits.rows, CREDIT_COLUMNS)}`);
+    for (const entry of kiroCredits.errors) out(`credits of ${entry.id} unavailable: ${entry.error}\n`);
+  }
   if (command === 'status') {
     const mode = (pin) => (pin.strict ? 'strict' : 'soft');
     const pins = status.pins.map((pin) => ({ session: pin.session, account: pin.account, mode: mode(pin) }));
@@ -210,7 +241,7 @@ function removeAccountKeys(profile, env, file) {
   });
 }
 
-function run(argv, env, options) {
+async function run(argv, env, options) {
   let parsed;
   try {
     parsed = parseArgs({
@@ -269,7 +300,7 @@ function run(argv, env, options) {
   switch (command) {
     case 'list':
     case 'status':
-      return listing(command, flags, profile, env, inSession);
+      return await listing(command, flags, profile, env, inSession);
     case 'pin': {
       const session = scopeOf(command, flags, inSession, selector);
       accounts.pin(profile, env, { session, account: id, strict: flags.strict === true, source: sourceOf('pin') });
@@ -346,9 +377,9 @@ function run(argv, env, options) {
   }
 }
 
-function main(argv, env, options = {}) {
+async function main(argv, env, options = {}) {
   try {
-    return run(argv, env, options);
+    return await run(argv, env, options);
   } catch (error) {
     const usage = error instanceof UsageError || error instanceof ProfileError || (error instanceof AccountsError && error.code === 'bad_argument');
     process.stderr.write(`${NAME}: ${mask(String(error && error.message ? error.message : error))}\n`);
@@ -356,6 +387,10 @@ function main(argv, env, options = {}) {
   }
 }
 
-if (require.main === module) process.exitCode = main(process.argv.slice(2), process.env);
+if (require.main === module) {
+  main(process.argv.slice(2), process.env).then((code) => {
+    process.exitCode = code;
+  });
+}
 
 module.exports = { main };
