@@ -46,8 +46,10 @@ export interface SandboxRegistry {
   /** Keyed by branch_isolation_id. */
   branches: Record<string, BranchRecord>;
   /**
-   * Retention refs whose last holder is gone and whose deletion has not succeeded yet. Removing the record and trying
-   * the deletion in one update keeps the removal retryable after a Git error (a stale ref lock, for instance).
+   * Native refs of snapshots whose last holder is gone and whose retention ref could not be deleted yet. Removing the
+   * record and queuing the deletion in one write keeps the removal retryable after a Git error (a stale ref lock, for
+   * instance). Only commit ids are stored; the provider rebuilds its own ref namespace, so a damaged file can never
+   * name another ref.
    */
   pending_ref_removals: string[];
 }
@@ -101,7 +103,7 @@ const registrySchema: z.ZodType<SandboxRegistry, z.ZodTypeDef, unknown> = z.obje
       'a snapshot record must be keyed by its native_ref',
     ),
   branches: z.record(z.string(), branchRecordSchema),
-  pending_ref_removals: z.array(z.string()).default([]),
+  pending_ref_removals: z.array(z.string().regex(/^[0-9a-f]{40,64}$/)).default([]),
 });
 
 /** Checks the fields the provider reads, so a damaged file fails with a clear error instead of a crash later. */

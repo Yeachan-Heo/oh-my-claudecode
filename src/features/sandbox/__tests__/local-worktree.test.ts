@@ -44,6 +44,38 @@ function withFixedCommitClock(fn: () => void): void {
   }
 }
 
+/** Adds a local submodule at `modsub`. Git only allows the file transport through the config environment. */
+function withLocalSubmodule(repo: string, run: () => void): void {
+  const saved = {
+    count: process.env.GIT_CONFIG_COUNT,
+    key: process.env.GIT_CONFIG_KEY_0,
+    value: process.env.GIT_CONFIG_VALUE_0,
+  };
+  process.env.GIT_CONFIG_COUNT = '1';
+  process.env.GIT_CONFIG_KEY_0 = 'protocol.file.allow';
+  process.env.GIT_CONFIG_VALUE_0 = 'always';
+  const source = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-submodule-')));
+  try {
+    git(source, ['init', '-q']);
+    git(source, ['config', 'user.email', 'owner@example.invalid']);
+    git(source, ['config', 'user.name', 'owner']);
+    writeFileSync(join(source, 's.txt'), 'submodule\n');
+    git(source, ['add', 's.txt']);
+    git(source, ['commit', '-q', '-m', 'init']);
+    git(repo, ['submodule', 'add', '-q', source, 'modsub']);
+    git(repo, ['commit', '-q', '-m', 'add submodule']);
+    run();
+  } finally {
+    if (saved.count === undefined) delete process.env.GIT_CONFIG_COUNT;
+    else process.env.GIT_CONFIG_COUNT = saved.count;
+    if (saved.key === undefined) delete process.env.GIT_CONFIG_KEY_0;
+    else process.env.GIT_CONFIG_KEY_0 = saved.key;
+    if (saved.value === undefined) delete process.env.GIT_CONFIG_VALUE_0;
+    else process.env.GIT_CONFIG_VALUE_0 = saved.value;
+    rmSync(source, { recursive: true, force: true });
+  }
+}
+
 describe('local_worktree sandbox provider', () => {
   let repo: string;
 
@@ -320,6 +352,10 @@ describe('local_worktree sandbox provider', () => {
     );
     expect(codeOf(() => provider.list())).toBe('registry_invalid');
     expect(codeOf(() => provider.fork('ffffff'))).toBe('registry_invalid');
+
+    // A queued removal may name only a commit id; the ref namespace is the provider's to build.
+    writeFileSync(registryPath, JSON.stringify({ snapshots: {}, branches: {}, pending_ref_removals: ['refs/heads/main'] }));
+    expect(codeOf(() => provider.list())).toBe('registry_invalid');
   });
 
   it('reports git_failed outside a git repository', () => {
@@ -374,41 +410,25 @@ describe('local_worktree sandbox provider', () => {
   });
 
   it('populates an initialized submodule in the fork', () => {
-    // A submodule added from a local path needs the file protocol allowed. Git ignores that setting when it comes from
-    // the repository config, so it is passed the way the provider's child git processes read it.
-    const saved = {
-      count: process.env.GIT_CONFIG_COUNT,
-      key: process.env.GIT_CONFIG_KEY_0,
-      value: process.env.GIT_CONFIG_VALUE_0,
-    };
-    process.env.GIT_CONFIG_COUNT = '1';
-    process.env.GIT_CONFIG_KEY_0 = 'protocol.file.allow';
-    process.env.GIT_CONFIG_VALUE_0 = 'always';
-    const submodule = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-submodule-')));
-    try {
-      git(submodule, ['init', '-q']);
-      git(submodule, ['config', 'user.email', 'owner@example.invalid']);
-      git(submodule, ['config', 'user.name', 'owner']);
-      writeFileSync(join(submodule, 's.txt'), 'submodule\n');
-      git(submodule, ['add', 's.txt']);
-      git(submodule, ['commit', '-q', '-m', 'init']);
-
-      git(repo, ['submodule', 'add', '-q', submodule, 'modsub']);
-      git(repo, ['commit', '-q', '-m', 'add submodule']);
+    withLocalSubmodule(repo, () => {
       const provider = createLocalWorktreeProvider(repo);
       const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
       const branch = provider.fork(snapshot.snapshot_id);
 
       expect(readFileSync(join(branch.location, 'modsub', 's.txt'), 'utf8')).toBe('submodule\n');
-    } finally {
-      if (saved.count === undefined) delete process.env.GIT_CONFIG_COUNT;
-      else process.env.GIT_CONFIG_COUNT = saved.count;
-      if (saved.key === undefined) delete process.env.GIT_CONFIG_KEY_0;
-      else process.env.GIT_CONFIG_KEY_0 = saved.key;
-      if (saved.value === undefined) delete process.env.GIT_CONFIG_VALUE_0;
-      else process.env.GIT_CONFIG_VALUE_0 = saved.value;
-      rmSync(submodule, { recursive: true, force: true });
-    }
+    });
+  });
+
+  it('refuses a snapshot while a submodule has uncommitted changes', () => {
+    withLocalSubmodule(repo, () => {
+      writeFileSync(join(repo, 'modsub', 'dirty.txt'), 'dirty\n');
+      const provider = createLocalWorktreeProvider(repo);
+
+      expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('submodule_dirty');
+
+      rmSync(join(repo, 'modsub', 'dirty.txt'), { force: true });
+      expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
+    });
   });
 
   it('removes the retention ref a failed snapshot registration published', () => {
@@ -446,5 +466,32 @@ describe('local_worktree sandbox provider', () => {
     } finally {
       rmSync(lockPath, { force: true });
     }
+  });
+
+  it('cancels a queued deletion when the same snapshot is taken again', () => {
+    // .omc is ignored here so the tree stays the same across both snapshots.
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), '.omc/\n');
+    withFixedCommitClock(() => {
+      const provider = createLocalWorktreeProvider(repo);
+      const first = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const [ref] = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/omc/sandboxes/']).split('\n');
+      const lockPath = resolve(repo, git(repo, ['rev-parse', '--git-path', `${ref}.lock`]));
+      mkdirSync(dirname(lockPath), { recursive: true });
+      writeFileSync(lockPath, '');
+
+      try {
+        provider.release(first.snapshot_id);
+        rmSync(lockPath, { force: true });
+        const again = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        expect(again.snapshot_id).toBe(first.snapshot_id);
+
+        // The snapshot is held again, so an unrelated command must not delete its ref through the old queue.
+        expect(provider.release('ffffff')).toBe(false);
+        expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).not.toBe('');
+        expect(provider.fork(again.snapshot_id).snapshot_id).toBe(again.snapshot_id);
+      } finally {
+        rmSync(lockPath, { force: true });
+      }
+    });
   });
 });

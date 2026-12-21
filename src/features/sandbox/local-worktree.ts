@@ -125,14 +125,37 @@ function materializeSubmodules(location: string): void {
 }
 
 /**
- * Deletes the queued retention refs of snapshots whose last holder is gone. A deletion that fails (a stale ref lock,
- * say) stays queued, so the next sandbox command retries it. Returns whether anything was deleted.
+ * Submodules whose working tree differs from their recorded commit. A filesystem-only snapshot keeps the gitlink, so a
+ * fork would restore the committed content and not these changes.
  */
-function flushPendingRefRemovals(root: string, registry: SandboxRegistry): boolean {
+function dirtySubmodules(root: string): string[] {
+  const listing = git(root, ['submodule', 'status', '--recursive']);
+  if (!listing) return [];
+  const dirty: string[] = [];
+  for (const line of listing.split('\n')) {
+    const match = /^[-+U ]?[0-9a-f]{40,64}\s+(.+?)(?:\s+\([^)]*\))?$/.exec(line);
+    const path = match?.[1];
+    if (!path) continue;
+    const location = join(root, path);
+    // A submodule that is not initialized has no working tree to capture.
+    if (!existsSync(location)) continue;
+    if (git(location, ['status', '--porcelain', '--untracked-files=all']).length > 0) dirty.push(path);
+  }
+  return dirty;
+}
+
+/**
+ * Deletes the queued retention refs of snapshots whose last holder is gone. A deletion that fails (a stale ref lock,
+ * say) stays queued, so the next sandbox command retries it; a ref a live record holds again is left alone. Returns
+ * whether anything was deleted.
+ */
+function flushPendingRefRemovals(root: string, registry: SandboxRegistry, refPrefix: string): boolean {
   let removed = false;
-  registry.pending_ref_removals = registry.pending_ref_removals.filter((ref) => {
+  registry.pending_ref_removals = registry.pending_ref_removals.filter((nativeRef) => {
+    // A snapshot taken again with the same tree holds this ref: its queued deletion is cancelled.
+    if (registry.snapshots[nativeRef]) return false;
     try {
-      git(root, ['update-ref', '-d', ref]);
+      git(root, ['update-ref', '-d', `${refPrefix}${nativeRef}`]);
       removed = true;
       return false;
     } catch {
@@ -201,6 +224,12 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       // the same shadow commit, so a release that ran between the two could delete that very ref, and the update would
       // then register a snapshot whose commit no longer exists.
       return update((registry) => {
+        // A fork restores only the committed gitlink of a submodule, so a snapshot of a submodule with local changes
+        // would report a filesystem it never captured.
+        const dirty = dirtySubmodules(root);
+        if (dirty.length > 0) {
+          throw new SandboxError('submodule_dirty', `submodule ${dirty[0]} has uncommitted changes, which a filesystem-only snapshot cannot capture`);
+        }
         const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths, refPrefix });
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
@@ -224,6 +253,8 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
               holders: [PARENT_HOLDER],
             };
           }
+          // A snapshot taken again holds this ref, so a deletion queued earlier is cancelled.
+          registry.pending_ref_removals = registry.pending_ref_removals.filter((ref) => ref !== nativeRef);
           save(registry);
           return descriptor;
         } catch (error) {
@@ -292,7 +323,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const branch = Object.hasOwn(registry.branches, branchIsolationId) ? registry.branches[branchIsolationId] : undefined;
         if (!branch) {
           // A removal that failed earlier is retried here, also when there is no branch left to remove.
-          if (flushPendingRefRemovals(root, registry)) save(registry);
+          if (flushPendingRefRemovals(root, registry, refPrefix)) save(registry);
           return false;
         }
         // The location comes from the registry file: never remove a path outside the sandboxes directory, and never
@@ -301,10 +332,10 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         removeBranchWorktree(root, branch.location);
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
-        if (gone) registry.pending_ref_removals.push(`${refPrefix}${gone.native_ref}`);
+        if (gone) registry.pending_ref_removals.push(gone.native_ref);
         // The record is gone before the ref is: a deletion git refuses stays queued for the next command.
         save(registry);
-        if (flushPendingRefRemovals(root, registry)) save(registry);
+        if (flushPendingRefRemovals(root, registry, refPrefix)) save(registry);
         return true;
       });
     },
@@ -314,9 +345,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const found = findSnapshot(registry, snapshotId);
         const released = found?.record.holders.includes(PARENT_HOLDER) ?? false;
         const gone = released && found ? dropHolder(registry, found.ref, PARENT_HOLDER) : undefined;
-        if (gone) registry.pending_ref_removals.push(`${refPrefix}${gone.native_ref}`);
+        if (gone) registry.pending_ref_removals.push(gone.native_ref);
         if (released) save(registry);
-        if (flushPendingRefRemovals(root, registry)) save(registry);
+        if (flushPendingRefRemovals(root, registry, refPrefix)) save(registry);
         return released;
       });
     },

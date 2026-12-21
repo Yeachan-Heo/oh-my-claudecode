@@ -92,7 +92,9 @@ describe("createCheckpoint", () => {
   it("snapshots a sparse checkout whose excluded path sits outside the cone", () => {
     const dir = makeRepo();
     mkdirSync(join(dir, "sub"), { recursive: true });
+    mkdirSync(join(dir, "other"), { recursive: true });
     writeFileSync(join(dir, "sub", "included.txt"), "in\n");
+    writeFileSync(join(dir, "other", "tracked.txt"), "out\n");
     git(dir, ["add", "."]);
     git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add sub"]);
     git(dir, ["sparse-checkout", "init", "--cone"]);
@@ -104,9 +106,11 @@ describe("createCheckpoint", () => {
     const id = createCheckpoint(dir, "sparse", { exclude: [".omc"] });
 
     const tree = git(dir, ["rev-parse", `${id}^{tree}`]);
+    // The tracked file outside the cone is absent from the working tree but still part of the snapshot.
     expect(git(dir, ["ls-tree", "-r", "--name-only", tree]).split("\n").sort()).toEqual([
       ".gitignore",
       "base.txt",
+      "other/tracked.txt",
       "sub/included.txt",
     ]);
   });

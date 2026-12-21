@@ -78,6 +78,29 @@ function isSparseCheckout(toplevel: string): boolean {
   }
 }
 
+/**
+ * Re-applies the entries a sparse checkout keeps out of the working tree. The temporary index is seeded without the
+ * skip-worktree flag, so `git add -A --sparse` reads those absent files as deletions; the snapshot keeps the content
+ * the real index holds for them.
+ */
+function restoreSkippedEntries(toplevel: string, tmpIndexEnv: NodeJS.ProcessEnv): void {
+  const skipped = new Set<string>();
+  for (const entry of gitBytes(["ls-files", "-z", "-t"], { cwd: toplevel }).toString("utf8").split("\0")) {
+    if (entry.startsWith("S ")) skipped.add(entry.slice(2));
+  }
+  if (skipped.size === 0) return;
+  const entries = gitBytes(["ls-files", "--stage", "-z"], { cwd: toplevel })
+    .toString("utf8")
+    .split("\0")
+    .filter((entry) => entry.length > 0 && skipped.has(entry.slice(entry.indexOf("\t") + 1)));
+  if (entries.length === 0) return;
+  gitBytes(["update-index", "-z", "--index-info"], {
+    cwd: toplevel,
+    env: tmpIndexEnv,
+    input: Buffer.from(`${entries.join("\0")}\0`),
+  });
+}
+
 /** Resolve the enclosing repository toplevel, failing closed outside git. */
 function repoToplevel(cwd: string): string {
   const toplevel = git(["rev-parse", "--show-toplevel"], { cwd });
@@ -133,9 +156,11 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
     });
     // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever
     // `.omc/` is not part of it. Staging with `--sparse` allows them, and the exclusion below drops them from the
-    // temporary index; on older Git a sparse repository keeps the old behavior and fails here.
-    const addArgs = isSparseCheckout(toplevel) ? ["add", "-A", "--sparse", "--"] : ["add", "-A", "--"];
-    git(addArgs, { cwd: toplevel, env: tmpIndexEnv });
+    // temporary index. The files the checkout leaves out are then put back from the real index: without their
+    // skip-worktree flag, staging would have recorded them as deletions.
+    const sparse = isSparseCheckout(toplevel);
+    git(["add", "-A", ...(sparse ? ["--sparse"] : []), "--"], { cwd: toplevel, env: tmpIndexEnv });
+    if (sparse) restoreSkippedEntries(toplevel, tmpIndexEnv);
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
     // by name.
