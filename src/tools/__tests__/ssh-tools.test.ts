@@ -14,7 +14,7 @@ import {
   type SshHostInfo,
 } from '../../lib/ssh-host-info.js';
 import { buildOptInTools } from '../opt-in-tools.js';
-import { resolveSshExecutable, sshTools } from '../ssh-tools.js';
+import { resolveSshExecutable, sshTools, terminateActiveSshProcesses } from '../ssh-tools.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 type SshTool = {
@@ -172,6 +172,26 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('could not connect');
     expect(result.content[0].text).toContain('Connection refused');
+  });
+
+  it('reports a connection failure on exit 255 with a user-prefixed authentication diagnostic', async () => {
+    installFakeSsh("echo 'deploy@example.com: Permission denied (publickey).' >&2; exit 255");
+    const result = await sshExec.handler({ host: 'prod', command: 'run' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('could not connect');
+    expect(result.content[0].text).toContain('Permission denied');
+  });
+
+  it('terminates a running ssh child on shutdown', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh('exec sleep 30');
+    const started = Date.now();
+    const pending = sshExec.handler({ host: 'prod', command: 'slow', timeout: 30 });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    terminateActiveSshProcesses();
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 
   it('caps the output at 32 KB and says how many bytes were cut', async () => {
@@ -382,7 +402,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     await sshExec.handler({ host: 'prod', command: 'dir' });
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: "C:\\my'dir" });
-    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir'; dir");
+    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir' -ErrorAction Stop; if (-not $?) { exit 1 }; dir");
   });
 
   it('does not send the PowerShell probe to a POSIX host that answers the first probe', async () => {
@@ -447,7 +467,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     storeHostInfo({ os: 'windows', shell: 'powershell' });
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: "C:\\my'dir" });
-    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir'; dir");
+    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir' -ErrorAction Stop; if (-not $?) { exit 1 }; dir");
   });
 
   it('quotes the remote working directory for cmd on a Windows host', async () => {

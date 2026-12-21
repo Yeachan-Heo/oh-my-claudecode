@@ -3,7 +3,7 @@
  * registry name, ssh starts without a local shell, and host keys are checked strictly.
  */
 
-import { execFile } from 'child_process';
+import { execFile, type ChildProcess } from 'child_process';
 import { existsSync } from 'fs';
 import { win32 as windowsPath } from 'path';
 import { z } from 'zod';
@@ -42,8 +42,8 @@ const SSH_FAILURE_PATTERN = new RegExp(
     '^banner exchange: ',
     '^Host key verification failed',
     '^REMOTE HOST IDENTIFICATION HAS CHANGED!',
-    '^Permission denied \\(.+\\)\\.$',
-    '^Permission denied, please try again\\.,?$',
+    '^(?:\\S+: )?Permission denied \\(.+\\)\\.$',
+    '^(?:\\S+: )?Permission denied, please try again\\.,?$',
     '^Connection closed by .* port \\d+',
     '^Connection to .* closed by remote host\\.',
     '^Connection reset by peer$',
@@ -110,7 +110,9 @@ function remoteCommand(entry: SshHostEntry, command: string, cwd: string | undef
   if (!cwd) return command;
   const info = readSshHostInfo(entry);
   if (info?.os === 'windows') {
-    if (info.shell === 'powershell') return `Set-Location -Path ${quotePowerShell(cwd)}; ${command}`;
+    if (info.shell === 'powershell') {
+      return `Set-Location -Path ${quotePowerShell(cwd)} -ErrorAction Stop; if (-not $?) { exit 1 }; ${command}`;
+    }
     if (info.shell !== 'bash' && info.shell !== 'zsh' && info.shell !== 'sh') {
       return `cd /d ${quoteCmd(cwd)} && ${command}`;
     }
@@ -161,6 +163,15 @@ function isSshConnectionFailure(stderr: string): boolean {
   return SSH_FAILURE_PATTERN.test(stderr);
 }
 
+const activeSshChildren = new Set<ChildProcess>();
+
+/** Stops every running ssh child. The standalone server calls this during shutdown. */
+export function terminateActiveSshProcesses(): void {
+  for (const child of activeSshChildren) {
+    if (child.exitCode === null && !child.killed) child.kill();
+  }
+}
+
 function runSsh(args: string[], timeoutMs: number): Promise<SshRun> {
   return new Promise((resolve) => {
     const child = execFile(
@@ -184,6 +195,9 @@ function runSsh(args: string[], timeoutMs: number): Promise<SshRun> {
         }
       },
     );
+    activeSshChildren.add(child);
+    child.once('close', () => activeSshChildren.delete(child));
+    child.once('error', () => activeSshChildren.delete(child));
     // The remote command gets end of file on stdin. An open pipe would make a command that reads stdin wait until the timeout.
     child.stdin?.end();
   });

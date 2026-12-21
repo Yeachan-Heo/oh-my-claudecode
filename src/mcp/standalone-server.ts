@@ -24,6 +24,7 @@ import { optInInstructions } from '../tools/opt-in-tools.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
+import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
 
 hardenWindowsExeSearch();
 
@@ -103,6 +104,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
 
   console.error(`OMC MCP Server: received ${signal}, disconnecting LSP servers...`);
 
+  try {
+    terminateActiveSshProcesses();
+  } catch {
+    // Best-effort — do not block exit
+  }
   try {
     await cleanupOwnedBridgeSessions();
   } catch {
