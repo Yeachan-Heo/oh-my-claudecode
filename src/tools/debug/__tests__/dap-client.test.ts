@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -93,8 +93,8 @@ beforeAll(() => {
   writeFileSync(join(work, 'many-big-events.mjs'), MANY_BIG_EVENTS);
 });
 
-afterEach(() => {
-  for (const client of clients.splice(0)) client.dispose();
+afterEach(async () => {
+  await Promise.all(clients.splice(0).map((client) => client.dispose()));
 });
 
 afterAll(() => {
@@ -117,6 +117,20 @@ function startFake(onEvent?: (event: DapEvent) => void): Promise<DapClient> {
 
 function socketDirs(): string[] {
   return readdirSync(tmpdir()).filter((name) => name.startsWith('omc-dap-'));
+}
+
+/** Whether the process is alive; signal 0 checks existence without sending a signal. */
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function adapterPid(pidFile: string): number {
+  return Number(readFileSync(pidFile, 'utf8'));
 }
 
 describe('DAP client over stdio', () => {
@@ -291,6 +305,39 @@ describe('DAP client over tcp', () => {
       await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
     },
     15_000,
+  );
+
+  it(
+    'stops the owned adapter when the transport closes before the process exits',
+    async () => {
+      const pidFile = join(work, 'dropped.pid');
+      const client = await start(
+        spec('dropped', [fakePath, '--port', PORT_PLACEHOLDER, '--close-connection', '--pid-file', pidFile], 'tcp'),
+      );
+      await client.request('initialize', {});
+      const pid = adapterPid(pidFile);
+
+      await vi.waitFor(() => expect(client.isClosed).toBe(true), { timeout: 5_000 });
+      await vi.waitFor(() => expect(isRunning(pid)).toBe(false), { timeout: 5_000 });
+    },
+    10_000,
+  );
+
+  it(
+    'waits for the adapter process and force-kills it when SIGTERM is ignored',
+    async () => {
+      const pidFile = join(work, 'stubborn.pid');
+      const client = await start(
+        spec('stubborn', [fakePath, '--port', PORT_PLACEHOLDER, '--ignore-sigterm', '--pid-file', pidFile], 'tcp'),
+      );
+      await client.request('initialize', {});
+      const pid = adapterPid(pidFile);
+
+      await client.dispose();
+
+      expect(isRunning(pid)).toBe(false);
+    },
+    10_000,
   );
 
   it('keeps retrying until an adapter that starts listening late accepts the connection', async () => {

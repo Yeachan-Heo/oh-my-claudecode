@@ -24,6 +24,8 @@ const MAX_QUEUED_EVENT_BYTES = 4 * 1024 * 1024;
 const STDERR_TAIL_CHARS = 4_096;
 /** Longest wait, once the adapter has exited or its output has ended, for the other one. A grandchild can keep a pipe open. */
 const EXIT_DRAIN_MS = 1_000;
+/** How long a stopped adapter gets to exit after SIGTERM before the client forces it with SIGKILL. */
+const CHILD_KILL_GRACE_MS = 1_000;
 /** Placeholders in adapter args, built from parts so the literal does not read as a template. */
 export const PORT_PLACEHOLDER = '$' + '{port}';
 export const SOCKET_PLACEHOLDER = '$' + '{socket}';
@@ -105,6 +107,8 @@ export class DapClient {
   private childClosed = false;
   private exitCode: number | null | undefined;
   private endTimer: ReturnType<typeof setTimeout> | null = null;
+  private stoppingChild: Promise<void> | null = null;
+  private disposing: Promise<void> | null = null;
 
   constructor(
     name: string,
@@ -213,13 +217,19 @@ export class DapClient {
     }
   }
 
-  /** Stop the adapter: the connection and the process. Safe to call more than once. */
-  dispose(): void {
-    this.close(`DAP adapter ${this.name} was disposed`);
-    if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill();
-    this.writer.destroy();
-    this.reader.destroy();
-    if (this.socketDir) rmSync(this.socketDir, { recursive: true, force: true });
+  /**
+   * Stop the adapter: the connection and the process. Safe to call more than once.
+   * The promise resolves once the adapter process has exited.
+   */
+  dispose(): Promise<void> {
+    this.disposing ??= (async () => {
+      this.close(`DAP adapter ${this.name} was disposed`);
+      this.writer.destroy();
+      this.reader.destroy();
+      if (this.socketDir) rmSync(this.socketDir, { recursive: true, force: true });
+      await this.stopChild();
+    })();
+    return this.disposing;
   }
 
   private write(message: Record<string, unknown>): void {
@@ -230,7 +240,7 @@ export class DapClient {
   private handleData(chunk: Buffer): void {
     this.buffer = Buffer.concat([this.buffer, chunk]);
     if (this.buffer.length > MAX_BUFFER_BYTES) {
-      this.dispose();
+      void this.dispose();
       return;
     }
     for (;;) {
@@ -323,6 +333,30 @@ export class DapClient {
     }
     this.pending.clear();
     for (const waiter of this.waiters.splice(0)) waiter.reject(new Error(reason));
+    // The client owns the adapter, so a closed transport must not leave a live child behind (a tcp or socket adapter
+    // can keep its server running after the connection ends).
+    void this.stopChild();
+  }
+
+  private stopChild(): Promise<void> {
+    this.stoppingChild ??= this.terminateChild();
+    return this.stoppingChild;
+  }
+
+  private terminateChild(): Promise<void> {
+    if (this.child.pid === undefined || this.child.exitCode !== null || this.child.signalCode !== null) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const force = setTimeout(() => this.child.kill('SIGKILL'), CHILD_KILL_GRACE_MS);
+      force.unref();
+      const onExit = (): void => {
+        clearTimeout(force);
+        resolve();
+      };
+      this.child.once('exit', onExit);
+      if (!this.child.kill() && (this.child.exitCode !== null || this.child.signalCode !== null)) onExit();
+    });
   }
 
   /** Ends the connection once the reader and the child are both done, or after EXIT_DRAIN_MS when they are not. */

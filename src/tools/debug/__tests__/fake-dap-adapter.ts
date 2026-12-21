@@ -7,9 +7,13 @@
 // answer). Any other request is answered with an error.
 
 export const FAKE_ADAPTER = String.raw`
-import { writeSync } from 'node:fs';
+import { writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 const args = process.argv.slice(2);
+// Stay alive on SIGTERM, as an adapter that has stopped answering DAP requests would: only SIGKILL ends it.
+if (args.includes('--ignore-sigterm')) process.on('SIGTERM', () => undefined);
+const pidFile = option('--pid-file');
+if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
 function option(name) {
   const at = args.indexOf(name);
   return at >= 0 ? args[at + 1] : undefined;
@@ -37,6 +41,12 @@ function serve(input, output) {
       case 'initialize':
         respond(request, { supportsConfigurationDoneRequest: true });
         emit('initialized');
+        if (args.includes('--close-connection')) {
+          setTimeout(() => {
+            input.destroy();
+            if (output !== input) output.destroy();
+          }, 50);
+        }
         return;
       case 'disconnect':
         respond(request, {});

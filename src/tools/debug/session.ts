@@ -103,10 +103,14 @@ export class DebugSession {
         this.stopReason = undefined;
         return;
       case 'terminated':
-      case 'exited':
         this.state = 'terminated';
         // The adapter can stay up until it is disconnected; dispose is idempotent and keeps the captured output.
         void disposeSession(this);
+        return;
+      case 'exited':
+        // The process ended, not the DAP session: output and a terminated event can still follow, so keep the client
+        // open until terminated (or the idle check or shutdown) closes it.
+        this.state = 'terminated';
         return;
       case 'output':
         if (typeof body.output === 'string') this.appendOutput(body.output);

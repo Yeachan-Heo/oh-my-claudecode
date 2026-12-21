@@ -121,6 +121,22 @@ describe('debug session', () => {
     expect(session.outputText()).toBe('kept\n');
   });
 
+  it('does not dispose on exited, so output that follows is still kept, and disposes on terminated', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+    const request = vi.spyOn(session.client, 'request');
+
+    session.handleEvent({ event: 'exited', body: { exitCode: 0 } });
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'after exit\n' } });
+
+    expect(request).not.toHaveBeenCalled();
+    expect(session.outputText()).toContain('after exit\n');
+
+    session.handleEvent({ event: 'terminated', body: {} });
+    await vi.waitFor(() => expect(session.client.isClosed).toBe(true));
+    expect(session.outputText()).toContain('after exit\n');
+  });
+
   it('shutdown waits for a disposal that the idle check started', async () => {
     vi.useFakeTimers();
     const session = await DebugSession.open(spec);
