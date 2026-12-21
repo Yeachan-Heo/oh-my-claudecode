@@ -9,6 +9,7 @@
  * answer leaves the record as outcome_unknown until the owner settles it.
  */
 
+import { z } from 'zod';
 import { EFFECT_KIND_PATTERN, type EffectRule } from '../../../scripts/lib/effect-accept.mjs';
 import { callProvider, PROVIDER_TIMEOUT_MS, readProviderDecision, readProviderDescription } from './provider.js';
 import { EffectKeySchema, EffectScopeSchema } from './schemas.js';
@@ -24,6 +25,7 @@ import type { EffectDecision, EffectRecord, TransitionResult } from './types.js'
 
 const EFFECT_ID_MAX_CHARS = 200;
 const ARGS_MAX_BYTES = 64 * 1024;
+const EffectArgsSchema = z.record(z.string(), z.unknown());
 
 export type EffectErrorCode =
   | 'invalid_input'
@@ -229,7 +231,9 @@ function validateInput(input: EffectCommitInput): ValidatedInput {
   if (Buffer.byteLength(text) > ARGS_MAX_BYTES) {
     return { ok: false, problem: `args must be at most ${ARGS_MAX_BYTES} bytes as JSON` };
   }
-  return { ok: true, args: JSON.parse(text) as Record<string, unknown> };
+  const parsed = EffectArgsSchema.safeParse(JSON.parse(text) as unknown);
+  if (!parsed.success) return { ok: false, problem: 'args must serialize to a JSON object' };
+  return { ok: true, args: parsed.data };
 }
 
 /**

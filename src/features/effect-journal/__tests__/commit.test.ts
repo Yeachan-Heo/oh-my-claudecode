@@ -413,6 +413,19 @@ describe('effect_commit', () => {
     expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
   });
 
+  it('rejects args whose serialization is not a JSON object', async () => {
+    const c = freshCase();
+    for (const value of [null, [], 'text', 1]) {
+      const args = { toJSON: () => value } as unknown as Record<string, unknown>;
+      await expect(effectCommit({ ...RELEASE_INPUT, effect_id: 'e21', args }, c.options())).resolves.toMatchObject({
+        ok: false,
+        error: 'invalid_input',
+      });
+    }
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+    expect(effectFileCount(c, 'release')).toBe(0);
+  });
+
   it('replays a terminal decision settled during an unconfirmed reread', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e18', args: { tag: 'v1' } };

@@ -54,6 +54,26 @@ describe('callProvider', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('kills a SIGTERM-ignoring process tree after the grace period', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'provider-term-ignore-'));
+    try {
+      const beat = join(dir, 'beat');
+      const code = `process.on('SIGTERM', () => {}); setInterval(() => require('fs').appendFileSync(${JSON.stringify(beat)}, '.'), 20)`;
+      const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)} && true`;
+
+      await expect(callProvider(command, { op: 'accept' }, 1_000)).resolves.toEqual({ ok: false, failure: 'timeout' });
+      const beforeGrace = readFileSync(beat, 'utf8').length;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(readFileSync(beat, 'utf8').length).toBeGreaterThan(beforeGrace);
+      await new Promise((resolve) => setTimeout(resolve, 2_200));
+      const settled = readFileSync(beat, 'utf8').length;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(readFileSync(beat, 'utf8').length).toBe(settled);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('reports spawn_failed when the process cannot be started', async () => {
     vi.mocked(spawn).mockImplementationOnce(() => {
       throw new Error('spawn EAGAIN');
