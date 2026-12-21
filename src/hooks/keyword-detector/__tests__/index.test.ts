@@ -385,9 +385,22 @@ Final draft.`);
         expect(detectKeywordsWithType('How do I use autopilot?')).toEqual([]);
       });
 
-      it('should NOT detect autopilot as the last word of a parenthesized question', () => {
-        expect(detectKeywordsWithType('One question (should I use autopilot)')
-          .find((r) => r.type === 'autopilot')).toBeUndefined();
+      describe('autopilot as the last word of a parenthesized question', () => {
+        afterEach(() => {
+          vi.unstubAllEnvs();
+        });
+
+        it('should NOT detect autopilot as the last word of a parenthesized question when OMC_KEYWORD_QUESTION_GATE=1', () => {
+          vi.stubEnv('OMC_KEYWORD_QUESTION_GATE', '1');
+          expect(detectKeywordsWithType('One question (should I use autopilot)')
+            .find((r) => r.type === 'autopilot')).toBeUndefined();
+        });
+
+        it('should detect autopilot as the last word of a parenthesized question when OMC_KEYWORD_QUESTION_GATE is off (dev behavior)', () => {
+          vi.stubEnv('OMC_KEYWORD_QUESTION_GATE', '0');
+          expect(detectKeywordsWithType('One question (should I use autopilot)')
+            .find((r) => r.type === 'autopilot')).toBeDefined();
+        });
       });
 
       it('should NOT detect what-is plus how-to-use phrasing for autopilot', () => {

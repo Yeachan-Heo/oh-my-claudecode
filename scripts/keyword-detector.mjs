@@ -1098,8 +1098,8 @@ function hasActionableKeyword(text, pattern) {
       continue;
     }
 
-    // A line-opening emergency stop is not dropped as informational context ("stopomc it keeps looping, why is it still running?").
-    if (!isLeadingEmergencyStop(searchText, match.index, match[0].length) &&
+    // With the question gate on, a line-opening emergency stop is not dropped as informational context ("stopomc it keeps looping, why is it still running?").
+    if (!(process.env.OMC_KEYWORD_QUESTION_GATE === '1' && isLeadingEmergencyStop(searchText, match.index, match[0].length)) &&
         isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
       continue;
     }

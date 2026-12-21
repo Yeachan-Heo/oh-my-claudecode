@@ -1024,7 +1024,9 @@ function hasExplicitAutopilotInvocationContext(
       // parenStart is the index within sentenceText (which starts at lineStart).
       const keywordStartInSentence = position - lineStart;
       const keywordEndInSentence = keywordStartInSentence + keywordLength;
-      const keywordInsideParens = keywordStartInSentence > parenStart && keywordEndInSentence <= sentenceText.length - 1;
+      // Under OMC_KEYWORD_QUESTION_GATE=1 a keyword ending right before the closing ")" counts as inside; otherwise as on dev.
+      const keywordEndLimit = process.env.OMC_KEYWORD_QUESTION_GATE === '1' ? sentenceText.length : sentenceText.length - 1;
+      const keywordInsideParens = keywordStartInSentence > parenStart && keywordEndInSentence < keywordEndLimit;
       
       if (keywordInsideParens) {
         // Preserve polite-request exemptions: AUTOPILOT_REQUEST_START already exempts "can/could/would/will you"

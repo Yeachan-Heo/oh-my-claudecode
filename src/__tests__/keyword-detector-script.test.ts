@@ -2246,6 +2246,39 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
 
     expect(context).toContain('<tdd-mode>');
   });
+
+  // With the gate off (unset or '0') each question path starts its mode, or drops the stop, as on dev. One case per path:
+  // ralph (hasActionableRalphKeyword), ralplan, ultragoal (explicit), and the line-opening emergency stop.
+  describe.each([
+    ['unset', undefined],
+    ['0', '0'],
+  ])('with OMC_KEYWORD_QUESTION_GATE %s (dev behavior)', (_label, value) => {
+    const env = { OMC_KEYWORD_QUESTION_GATE: value };
+
+    it('starts ralph for the question "should I use ralph to fix src/auth.ts?"', () => {
+      const { context } = detectInFreshCwd('should I use ralph to fix src/auth.ts?', 'session-review-question-gate-off-ralph', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    });
+
+    it('starts ralplan for the question "should I use ralplan for the migration?"', () => {
+      const { context } = detectInFreshCwd('should I use ralplan for the migration?', 'session-review-question-gate-off-ralplan', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
+    });
+
+    it('starts ultragoal for the question "should I use ultragoal for the migration?"', () => {
+      const { context } = detectInFreshCwd('should I use ultragoal for the migration?', 'session-review-question-gate-off-ultragoal', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: ULTRAGOAL]');
+    });
+
+    it('drops the line-opening stop "stopomc it keeps looping, why is it still running?" as on dev', () => {
+      const { context } = detectInFreshCwd('stopomc it keeps looping, why is it still running?', 'session-review-cancel-gate-off', SCRIPT_PATH, env);
+
+      expect(context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+    });
+  });
 });
 
 describe('Magic Keywords table in docs/REFERENCE.md', () => {
