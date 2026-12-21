@@ -353,7 +353,6 @@
             "type": "command",
             "command": "node",
             "timeout": 10,
-            "async": true,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"

@@ -4,7 +4,6 @@
  * Stop Hook: Memory Capture (OMC_MEMORY_CAPTURE=1)
  * Reads the user's words of the turns since the last run and writes the lines that match a trigger to the memory
  * inbox as candidates. Candidates wait there for `omc memory inbox`; nothing reaches a trusted store from this hook.
- * Registered async, so it never delays the turn.
  */
 
 import { readStdin } from './lib/stdin.mjs';

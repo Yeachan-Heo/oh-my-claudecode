@@ -30,7 +30,7 @@ import {
 import { WIKI_SCHEMA_VERSION, DEFAULT_WIKI_CONFIG } from './types.js';
 import type { WikiConfig } from './types.js';
 import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
-import { openConflicts } from '../../lib/memory-guard/conflicts.js';
+import { openConflicts } from '../../lib/memory-guard/open-conflicts.js';
 import { recallMode } from '../memory-recall/gate.js';
 import { capLabelIndex } from '../memory-recall/format.js';
 

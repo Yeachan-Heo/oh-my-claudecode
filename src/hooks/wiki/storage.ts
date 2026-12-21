@@ -517,7 +517,11 @@ export function updateIndexUnsafe(root: string): void {
 /** True for a page that is served by default: not superseded and not withdrawn. */
 export function isActivePage(page: WikiPage): boolean {
   // Without the history switch a page is always served; lifecycle values only count with it on.
-  if (!historyEnabled()) return true;
+  return !historyEnabled() || hasActiveLifecycle(page);
+}
+
+/** False for a superseded or withdrawn page, whatever the history switch says. */
+export function hasActiveLifecycle(page: WikiPage): boolean {
   return page.frontmatter.lifecycle === undefined || page.frontmatter.lifecycle === 'active';
 }
 

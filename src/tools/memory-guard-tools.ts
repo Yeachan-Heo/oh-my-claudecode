@@ -5,7 +5,8 @@
  */
 
 import { z } from 'zod';
-import { openConflicts, resolveConflict, type ConflictResolution } from '../lib/memory-guard/conflicts.js';
+import { resolveConflict, type ConflictResolution } from '../lib/memory-guard/conflicts.js';
+import { openConflicts } from '../lib/memory-guard/open-conflicts.js';
 import {
   addBlacklistEntry,
   blacklistMatches,
