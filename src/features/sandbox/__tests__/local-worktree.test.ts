@@ -116,7 +116,7 @@ describe('local_worktree sandbox provider', () => {
     }
   });
 
-  it('snapshots a clean submodule and a submodule checked out ahead of its gitlink', () => {
+  it('snapshots a submodule at a commit its remote has and rejects a local-only commit', () => {
     const subSource = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-sub-')));
     try {
       git(subSource, ['init', '-q']);
@@ -125,17 +125,25 @@ describe('local_worktree sandbox provider', () => {
       writeFileSync(join(subSource, 's.txt'), 'sub\n');
       git(subSource, ['add', 's.txt']);
       git(subSource, ['commit', '-q', '-m', 'init']);
+      const sourceBranch = git(subSource, ['rev-parse', '--abbrev-ref', 'HEAD']);
       git(repo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', subSource, 'mod']);
       git(repo, ['commit', '-q', '-m', 'add submodule']);
 
       const provider = createLocalWorktreeProvider(repo);
       expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
 
-      // A different checked-out commit is recorded by the gitlink `git add -A` writes, so it stays reproducible.
-      writeFileSync(join(repo, 'mod', 'next.txt'), 'next\n');
-      git(join(repo, 'mod'), ['add', 'next.txt']);
-      git(join(repo, 'mod'), ['-c', 'user.name=owner', '-c', 'user.email=owner@example.invalid', 'commit', '-q', '-m', 'next']);
+      // A different checked-out commit is recorded by the gitlink `git add -A` writes; it stays reproducible when
+      // a remote-tracking ref contains it.
+      writeFileSync(join(subSource, 'next.txt'), 'next\n');
+      git(subSource, ['add', 'next.txt']);
+      git(subSource, ['commit', '-q', '-m', 'next']);
+      git(join(repo, 'mod'), ['-c', 'protocol.file.allow=always', 'fetch', '-q', 'origin']);
+      git(join(repo, 'mod'), ['checkout', '-q', '--detach', `origin/${sourceBranch}`]);
       expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
+
+      // A commit only this clone has cannot be fetched by a fork from the submodule's remote.
+      git(join(repo, 'mod'), ['-c', 'user.name=owner', '-c', 'user.email=owner@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'local']);
+      expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('unpublished_submodule');
     } finally {
       rmSync(subSource, { recursive: true, force: true });
     }
@@ -169,6 +177,28 @@ describe('local_worktree sandbox provider', () => {
     expect(git(repo, ['worktree', 'list', '--porcelain'])).not.toContain(branch.location);
     expect(provider.list().branches).toEqual([]);
     expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+  });
+
+  it('does not prune another missing linked worktree when destroying a sandbox', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const otherParent = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-other-')));
+    const other = join(otherParent, 'wt');
+    git(repo, ['worktree', 'add', '--detach', other, 'HEAD']);
+    rmSync(branch.location, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+
+    try {
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+      const worktrees = git(repo, ['worktree', 'list', '--porcelain']);
+      expect(worktrees).not.toContain(branch.location);
+      // Only the sandbox registration is removed: a repository-wide prune would drop this one as well.
+      expect(worktrees).toContain(`worktree ${other}`);
+    } finally {
+      git(repo, ['worktree', 'prune']);
+      rmSync(otherParent, { recursive: true, force: true });
+    }
   });
 
   it('refuses to destroy a branch whose registry location is outside the sandboxes directory', () => {

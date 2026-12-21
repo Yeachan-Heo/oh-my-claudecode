@@ -135,27 +135,44 @@ function dirtySubmodules(root: string, timeoutMs?: number): string[] {
   return dirty;
 }
 
+/**
+ * Initialized submodules whose checked-out commit no remote-tracking ref contains. A fork initializes a submodule
+ * from its remote, so a commit that exists only in the local clone cannot be fetched there.
+ */
+function unpublishedSubmodules(root: string, timeoutMs?: number): string[] {
+  const listing = git(root, ['submodule', 'status', '--recursive'], timeoutMs);
+  const unpublished: string[] = [];
+  for (const line of listing.split('\n')) {
+    // " <sha> <path> (<describe>)" for an initialized submodule; a leading '-' means uninitialized.
+    const match = /^([ +U])([0-9a-f]+) (.+?)(?: \([^)]*\))?$/.exec(line);
+    if (!match) continue;
+    const [, , sha, path] = match;
+    const refs = git(
+      root,
+      ['-C', join(root, path), 'for-each-ref', '--contains', sha, '--format=%(refname)', 'refs/remotes/'],
+      timeoutMs,
+    );
+    if (!refs) unpublished.push(path);
+  }
+  return unpublished;
+}
+
 /** Keeps the shadow commit reachable only through holders: deleting its ref is what lets it go. */
 function removeShadowRef(root: string, nativeRef: string, timeoutMs?: number): void {
   git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`], timeoutMs);
 }
 
 /**
- * Removes a branch's worktree and its directory. A worktree already deleted by hand is pruned from git. A worktree
- * whose git-side removal fails is still removed from disk, then its registration is pruned; the error is rethrown.
+ * Removes a branch's worktree and its directory. Only that location is touched: a repository-wide prune could drop
+ * the Git administration of an unrelated linked worktree that is only temporarily unavailable. A worktree git no
+ * longer registers is a no-op; any other failure (a lock) stops the command before the directory is deleted.
  */
 function removeBranchWorktree(root: string, location: string, timeoutMs?: number): void {
-  if (existsSync(location)) {
-    try {
-      git(root, ['worktree', 'remove', '--force', location], timeoutMs);
-    } catch (error) {
-      // A half-created worktree can fail git's own removal; prune drops the registration once the directory is gone.
-      rmSync(location, { recursive: true, force: true });
-      git(root, ['worktree', 'prune'], timeoutMs);
-      throw error;
-    }
-  } else {
-    git(root, ['worktree', 'prune'], timeoutMs);
+  try {
+    git(root, ['worktree', 'remove', '--force', location], timeoutMs);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!message.includes('is not a working tree')) throw error;
   }
   rmSync(location, { recursive: true, force: true });
 }
@@ -197,6 +214,13 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
           throw new SandboxError(
             'dirty_submodule',
             `submodule worktree has changes a snapshot cannot capture: ${dirty.join(', ')}; commit or stash them, then snapshot again`,
+          );
+        }
+        const unpublished = unpublishedSubmodules(root, gitTimeoutMs);
+        if (unpublished.length > 0) {
+          throw new SandboxError(
+            'unpublished_submodule',
+            `submodule worktree is at a commit no remote ref contains: ${unpublished.join(', ')}; push or fetch it, then snapshot again`,
           );
         }
         // The label carries the worktree key: linked worktrees share refs/omc/checkpoints, and two of them can build

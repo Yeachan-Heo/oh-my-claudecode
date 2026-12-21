@@ -941,7 +941,7 @@ The sandbox tools snapshot the working tree and fork it into isolated detached w
 
 #### `sandbox_snapshot`
 
-Takes an OMC checkpoint of the working tree (tracked, modified and untracked files) and returns its snapshot id. A snapshot stays in the repository's checkpoint refs until `sandbox_release` drops the parent's hold. A submodule is captured as the commit its gitlink names, so a submodule worktree with modified or untracked files is refused as `dirty_submodule` before anything is captured: a fork could not reproduce those files.
+Takes an OMC checkpoint of the working tree (tracked, modified and untracked files) and returns its snapshot id. A snapshot stays in the repository's checkpoint refs until `sandbox_release` drops the parent's hold. A submodule is captured as the commit its gitlink names: a submodule worktree with modified or untracked files is refused as `dirty_submodule`, and an initialized submodule at a commit that no remote-tracking ref contains is refused as `unpublished_submodule`, because a fork could not reproduce either state.
 
 #### `sandbox_fork`
 

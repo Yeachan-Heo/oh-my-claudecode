@@ -54,6 +54,7 @@ export type SandboxErrorCode =
   | 'git_failed'
   | 'registry_invalid'
   | 'dirty_submodule'
+  | 'unpublished_submodule'
   | 'unsafe_branch_location';
 
 export class SandboxError extends Error {
