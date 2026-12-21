@@ -137,6 +137,11 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     expect(trackedEntries('hook-scratchpad')).toEqual([]);
     expect(trackedEntries('hook-outside')).toEqual([]);
 
+    // A test file outside the temp root (not under TMPDIR, not in the project): only the temp-root rule refuses it.
+    const outsideRoot = file(join(root, 'elsewhere'), 'test_outside.py');
+    created('hook-outside-root', outsideRoot);
+    expect(trackedEntries('hook-outside-root')).toEqual([]);
+
     const control = file(work, 'test_control.py');
     created('hook-control', control);
     expect(trackedEntries('hook-control').map((entry) => entry.path)).toEqual([realpathSync(control)]);

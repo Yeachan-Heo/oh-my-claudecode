@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, Buffer, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval */
 // Local loopback proxy for an Anthropic-compatible provider, and the command that controls it.
 //
 //   provider-proxy.mjs start  [options]   start the shared background server (idempotent)
@@ -10,7 +11,8 @@
 // with the provider key that only the server holds, retries throttling (429) and 5xx answers
 // before the client sees them, and streams every other answer without buffering. With the account
 // pool enabled in the profile, the key is that of the account chosen for the session, and an
-// exhausted pool answers locally (see "Account pool" in docs/PROVIDER-WORKERS.md).
+// exhausted pool answers locally (see "Account pool" in docs/PROVIDER-WORKERS.md). A profile model whose
+// wireApi is chat-completions or responses gets its requests and answers translated (lib/wire.cjs).
 //
 // Options (command line wins over OMC_PROVIDER_PROXY_<NAME> environment variables, which win
 // over the profile selected with --profile, which wins over the defaults below):
@@ -55,6 +57,7 @@ import https from 'node:https';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
@@ -65,6 +68,8 @@ const proxyState = require('./lib/proxy-state.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
+const wire = require('./lib/wire.cjs');
+const routerLib = require('./lib/router.cjs');
 const moa = require('./lib/moa.cjs');
 const { hasThinkingBlock, mapModel, parseBody, replaceModel } = require('./lib/fallback-route.cjs');
 
@@ -73,6 +78,9 @@ const SELF = fileURLToPath(import.meta.url);
 // Fixed unprivileged port: long-lived clients cache the proxy URL, so it must survive restarts.
 const DEFAULT_PORT = 33177;
 const MIB = 1024 * 1024;
+// Ping interval of a translated stream, and the number of client sessions whose tool id tables are kept.
+const PING_INTERVAL_MS = 1000;
+const MAX_TOOL_SESSIONS = 256;
 
 // name: [flag, environment suffix, minimum, maximum]; defaults in DEFAULTS.
 const INT_OPTIONS = {
@@ -758,6 +766,137 @@ function sendJson(res, status, body, headers = {}) {
 }
 
 const errorBody = (message) => ({ type: 'error', error: { type: 'proxy_error', message } });
+const wireErrorBody = (status, message) => ({ type: 'error', error: { type: status >= 500 ? 'api_error' : 'invalid_request_error', message } });
+
+// --- wire translation (profile models with wireApi other than anthropic) ------------------------------
+
+// The translation of one client request, or null when the request goes to the provider unchanged.
+function wireRoute(models, method, pathOnly, body, ids) {
+  if (method !== 'POST' || pathOnly !== '/v1/messages' || !wire.usesTranslation(models)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(body.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const wireApi = wire.wireApiFor(models, parsed.model);
+  if (wireApi === 'anthropic') return null;
+  const prepared = wire.prepareRequest(wireApi, parsed, ids);
+  return {
+    wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: prepared.body.stream === true, ids,
+  };
+}
+
+// Whole body of a provider answer, or null when it is larger than limit or breaks off before its end.
+function collectBody(stream, limit) {
+  return new Promise((done) => {
+    const chunks = [];
+    let size = 0;
+    stream.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        stream.destroy();
+        done(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.once('end', () => done(Buffer.concat(chunks)));
+    stream.once('error', () => done(null));
+    stream.once('close', () => {
+      if (!stream.complete) done(null);
+    });
+  });
+}
+
+// Sends a provider error answer in the Anthropic error envelope. The status and retry-after pass through; the text is decoded and redacted.
+function sendTranslatedError(res, upstreamRes, buffer, secrets) {
+  const text = decodeBody(buffer ?? Buffer.alloc(0), upstreamRes.headers['content-encoding']) ?? '';
+  const failure = wire.classifyUpstreamError(upstreamRes.statusCode, text);
+  failure.error.message = redactText(failure.error.message, secrets);
+  const retryAfter = upstreamRes.headers['retry-after'];
+  upstreamRes.destroy();
+  sendJson(res, failure.status, { type: 'error', error: failure.error }, retryAfter ? { 'retry-after': retryAfter } : {});
+}
+
+// Streams a translated answer event by event. A ping goes out after a second without output, and a full client
+// socket pauses the provider read until it drains.
+function streamTranslated(res, upstreamRes, translator) {
+  return new Promise((done) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    let last = Date.now();
+    let closed = false;
+    const write = (text) => {
+      if (!text || closed) return;
+      last = Date.now();
+      if (!res.write(text)) {
+        upstreamRes.pause();
+        res.once('drain', () => upstreamRes.resume());
+      }
+    };
+    const timer = setInterval(() => {
+      if (Date.now() - last >= PING_INTERVAL_MS) write(wire.PING_FRAME);
+    }, PING_INTERVAL_MS);
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(timer);
+      res.end();
+      done();
+    };
+    const decoder = new StringDecoder('utf8');
+    write(translator.start());
+    upstreamRes.on('data', (chunk) => write(translator.push(decoder.write(chunk))));
+    upstreamRes.once('end', () => {
+      write(translator.end(decoder.end()));
+      close();
+    });
+    upstreamRes.once('error', () => {
+      write(translator.fail('upstream stream failed'));
+      close();
+    });
+    upstreamRes.once('close', () => {
+      if (!upstreamRes.complete) {
+        write(translator.fail('upstream stream ended early'));
+        close();
+      }
+    });
+    res.once('close', () => {
+      upstreamRes.destroy();
+      close();
+    });
+  });
+}
+
+// Answers a provider response to a translated request that is not retried.
+async function answerTranslated(res, upstreamRes, route, opts, secrets) {
+  const code = upstreamRes.statusCode;
+  if (code < 200 || code > 299) {
+    sendTranslatedError(res, upstreamRes, await collectBody(upstreamRes, opts.maxBufferedBodyBytes), secrets);
+    return;
+  }
+  // A translated request asks for an unencoded answer. A stream is read as text, so an encoded one is refused.
+  if (route.stream) {
+    if (connectionTokens(upstreamRes.headers['content-encoding']).some((token) => token !== 'identity')) {
+      upstreamRes.destroy();
+      sendJson(res, 502, wireErrorBody(502, 'upstream stream is encoded'));
+      return;
+    }
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
+    return;
+  }
+  const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
+  try {
+    if (buffer === null) throw new wire.WireError('upstream answer is too large or broke off', 502);
+    const text = decodeBody(buffer, upstreamRes.headers['content-encoding']);
+    if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
+    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids));
+  } catch (error) {
+    const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
+    sendJson(res, 502, wireErrorBody(502, message));
+  }
+}
 
 function sameToken(given, expected) {
   const a = createHash('sha256').update(String(given)).digest();
@@ -895,6 +1034,40 @@ function forward(res, upstreamRes, heldChunks, complete) {
   });
 }
 
+// Answers a success of a routed request. The model the provider named is replaced by the virtual id the client asked for
+// (see lib/router.cjs). An uncompressed event stream is rewritten as it passes; other answers are read whole, decoded and sent
+// again, and an answer whose text cannot be rewritten is sent as it came.
+function forwardRouted(res, upstreamRes, virtualModel, maxBytes) {
+  const statusCode = upstreamRes.statusCode;
+  if (String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream') && !upstreamRes.headers['content-encoding']) {
+    return new Promise((done) => {
+      // The rewrite changes the byte count, so the provider's Content-Length is not forwarded.
+      res.writeHead(statusCode, upstreamRes.statusMessage, keptHeaders(upstreamRes.rawHeaders));
+      res.flushHeaders();
+      pipeline(upstreamRes, new routerLib.FirstEventRewriter(virtualModel), res, () => done());
+    });
+  }
+  return collectBody(upstreamRes, maxBytes).then((buffer) => {
+    if (buffer === null) {
+      sendJson(res, 502, errorBody('upstream answer is too large or broke off'));
+      return;
+    }
+    const decoded = decodeBody(buffer, upstreamRes.headers['content-encoding']);
+    const isStream = String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream');
+    const rewritten = decoded === null ? null : (isStream
+      ? routerLib.rewriteFirstEvent(decoded, virtualModel)
+      : routerLib.rewriteJsonModel(decoded, virtualModel));
+    if (rewritten === null) {
+      res.writeHead(statusCode, upstreamRes.statusMessage, filterResponseHeaders(upstreamRes.rawHeaders));
+      res.end(buffer);
+      return;
+    }
+    const out = Buffer.from(rewritten, 'utf8');
+    res.writeHead(statusCode, upstreamRes.statusMessage, [...keptHeaders(upstreamRes.rawHeaders), 'content-length', String(out.length)]);
+    res.end(out);
+  });
+}
+
 // auth: { key } for a single key source, or { pool, env } for the account pool (opts.pool).
 function startServer(opts, auth, clientToken, onReady) {
   const { stateDir } = opts;
@@ -904,6 +1077,11 @@ function startServer(opts, auth, clientToken, onReady) {
   // Every text the log may print is redacted against the keys of the pools in use and the client token.
   const secretsOf = () => (pool ? [...pool.secrets, ...(fallback ? fallback.pool.secrets : [])] : [key, clientToken]);
   const logger = createLogger(stateDir, opts.logMaxBytes, secretsOf);
+  // The router of the profile (router.enabled): answers the model of a virtual model request, see lib/router.cjs.
+  const router = opts.routerModule ? routerLib.createRouter({
+    stateDir, mod: opts.routerModule, virtualModels: opts.profile.router.virtualModels, timeoutMs: opts.profile.router.timeoutMs,
+    models: opts.profile.models, logger,
+  }) : null;
   // Pool: all accounts share one global limit (per-account limit times the accounts) and each account has its own limit.
   const gate = createGate(pool ? () => perAccount * Math.max(1, pool.accountCount()) : opts.maxConcurrency);
   // One gate per account of a pool, `limitPerAccount` requests at a time.
@@ -926,11 +1104,12 @@ function startServer(opts, auth, clientToken, onReady) {
     upstream: fallback.upstream,
     env: fallback.env,
     name: fallback.profile.name,
+    models: fallback.profile.models,
   } : null;
   // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
   const onFallback = new Set();
   if (pool) pool.setLog((line) => logger.line(line));
-  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0, moa_reference_calls: 0, moa_degraded: 0 };
+  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0, routes: 0, moa_reference_calls: 0, moa_degraded: 0 };
   const startedAt = new Date();
   let port = 0;
   let inflight = 0;
@@ -948,6 +1127,7 @@ function startServer(opts, auth, clientToken, onReady) {
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
     rotations: counters.rotations,
+    routes: counters.routes,
     moa_reference_calls: counters.moa_reference_calls,
     moa_degraded: counters.moa_degraded,
   });
@@ -962,6 +1142,7 @@ function startServer(opts, auth, clientToken, onReady) {
     status: 'ok',
     port,
     upstream: opts.upstream.target,
+    translation: translationOf(opts),
     limit,
     active: gate.active,
     queued: gate.queued,
@@ -971,6 +1152,7 @@ function startServer(opts, auth, clientToken, onReady) {
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
     rotations: counters.rotations,
+    routes: counters.routes,
   });
 
   function clearIdle() {
@@ -985,6 +1167,20 @@ function startServer(opts, auth, clientToken, onReady) {
       else armIdle();
     }, opts.idleTimeoutSeconds * 1000);
   }
+
+  // Tool id tables, one per Claude Code session (header x-claude-code-session-id), kept for MAX_TOOL_SESSIONS sessions.
+  const toolSessions = new Map();
+  const toolIdsFor = (headers) => {
+    const session = String(headers['x-claude-code-session-id'] ?? '');
+    let ids = toolSessions.get(session);
+    if (ids === undefined) {
+      if (toolSessions.size >= MAX_TOOL_SESSIONS) toolSessions.delete(toolSessions.keys().next().value);
+      ids = new wire.ToolIds();
+      toolSessions.set(session, ids);
+    }
+    return ids;
+  };
+  const models = opts.profile ? opts.profile.models : null;
 
   // Mixture of agents. A claude-moa-<preset> request asks the reference models (text only, no tools, no system) and gives
   // their answers to the aggregator as one advice block. Only the aggregator's request goes on to the upstream as the client's request.
@@ -1272,17 +1468,23 @@ function startServer(opts, auth, clientToken, onReady) {
       })();
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
-      const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method, target };
       const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
+      const pathOnly = target.split('?')[0];
+      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
+        status = 404;
+        sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
+        return;
+      }
       if (opts.moaEnabled && opts.profile && req.method === 'GET' && requestPath === '/v1/models') {
         const outside = keyOutsidePool(req);
+        const listCtx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method, target };
         // Rebuilding the list with the presets needs the full document; a conditional request could return 304 and lose
         // every upstream model. Fetch an unconditional list and return it as 200.
         const listHeaders = { ...req.headers };
         for (const name of ['if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since', 'if-range']) {
           delete listHeaders[name];
         }
-        const upstream = outside === null ? null : await upstreamModelList(ctx, buildUpstreamHeaders(listHeaders, opts.upstream.url.host, outside, 0, req.method), abort.signal);
+        const upstream = outside === null ? null : await upstreamModelList(listCtx, buildUpstreamHeaders(listHeaders, opts.upstream.url.host, outside, 0, req.method), abort.signal);
         status = 200;
         const presets = moa.presetModels(opts.profile);
         sendJson(res, 200, upstream === null ? { data: presets } : { ...upstream, data: [...upstream.data, ...presets] });
@@ -1307,22 +1509,58 @@ function startServer(opts, auth, clientToken, onReady) {
         }
         if (prepared) upstreamBody = prepared.body;
       }
+      // A mixture-of-agents request is rewritten first (the aggregator model plus the advice), then the router goes: the model it names
+      // decides the account route and the wire translation below.
+      let clientBody = upstreamBody;
+      let virtualModel = null;
+      if (router) {
+        let routed = null;
+        try {
+          routed = await router.route(upstreamBody, {
+            method: req.method, pathOnly, session: req.headers['x-claude-code-session-id'], agentId: req.headers['x-claude-code-agent-id'],
+          });
+        } catch (error) {
+          logger.line(`route refused: ${error.code ?? 'error'}`);
+          status = 502;
+          sendJson(res, 502, wireErrorBody(502, 'the request could not be routed'));
+          return;
+        }
+        if (routed) {
+          clientBody = routed.body;
+          virtualModel = routed.from;
+          counters.routes++;
+        }
+      }
+      let route = null;
+      try {
+        route = wireRoute(models, req.method, pathOnly, clientBody, toolIdsFor(req.headers));
+      } catch (error) {
+        if (!(error instanceof wire.WireError)) throw error;
+        status = error.status;
+        sendJson(res, error.status, wireErrorBody(error.status, error.message));
+        return;
+      }
+      if (route && virtualModel !== null) route.model = virtualModel;
+      const payload = route ? route.body : clientBody;
+      const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method, target };
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: upstreamBody, ctx, abort, session, route: mainRoute,
-          agent: req.headers['x-claude-code-agent-id'],
+          req, res, body: payload, xlate: route, route: mainRoute, ctx, abort, session,
+          agent: req.headers['x-claude-code-agent-id'], virtualModel,
         });
         status = outcome.status;
         attempts = outcome.attempts;
         return;
       }
-      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, upstreamBody.length, req.method);
+      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method);
+      // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
+      if (route || virtualModel !== null) headers['accept-encoding'] = 'identity';
 
       let retries = 0;
       let wasRetried = false;
       for (;;) {
         attempts++;
-        const result = await attemptOnce(ctx, headers, upstreamBody, abort.signal);
+        const result = await attemptOnce(ctx, headers, payload, abort.signal);
         if (result.aborted) return;
 
         let held = null;
@@ -1337,11 +1575,13 @@ function startServer(opts, auth, clientToken, onReady) {
           if (code !== 429 && !(code >= 500 && code <= 599)) {
             status = code;
             if (wasRetried) counters.retry_successes++;
-            await forward(res, upstreamRes, [], false);
+            if (route) await answerTranslated(res, upstreamRes, route, opts, secretsOf());
+            else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, opts.maxBufferedBodyBytes);
+            else await forward(res, upstreamRes, [], false);
             return;
           }
           heldStatus = code;
-          const read = await readHeld(upstreamRes, opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
+          const read = await readHeld(upstreamRes, route ? opts.maxBufferedBodyBytes : opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
           if (abort.signal.aborted) {
             upstreamRes.destroy();
             return;
@@ -1372,7 +1612,8 @@ function startServer(opts, auth, clientToken, onReady) {
         const exhausted = opts.retryMaxAttempts !== 0 && retries >= opts.retryMaxAttempts;
         if (permanent || exhausted) {
           status = heldStatus;
-          if (held) await forward(res, held.upstreamRes, held.chunks, held.complete);
+          if (held && route) sendTranslatedError(res, held.upstreamRes, heldBuffer, secretsOf());
+          else if (held) await forward(res, held.upstreamRes, held.chunks, held.complete);
           else sendJson(res, heldStatus, errorBody(timedOut ? 'upstream timed out' : 'upstream unavailable'));
           return;
         }
@@ -1412,9 +1653,11 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // One request to the provider with the key of `account`. Answers 2xx and 3xx are forwarded here, while the account slot
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
-  async function oneAttempt({ req, res, body, ctx, abort, key, account, session, pool, env }) {
+  async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env, virtualModel = null }) {
     const { opts: options } = ctx;
     const headers = buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method);
+    // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
+    if (xlate || virtualModel !== null) headers['accept-encoding'] = 'identity';
     const result = await attemptOnce(ctx, headers, body, abort.signal);
     if (result.aborted) return { kind: 'aborted' };
     if (!result.res) {
@@ -1430,11 +1673,13 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     if (code >= 200 && code < 400) {
       accountsLib.markSuccess(pool.view(), env, { session, account, now: Date.now() });
-      await forward(res, upstreamRes, [], false);
+      if (xlate) await answerTranslated(res, upstreamRes, xlate, options, secretsOf());
+      else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, options.maxBufferedBodyBytes);
+      else await forward(res, upstreamRes, [], false);
       return { kind: 'success', status: code };
     }
     if (code === 429) counters.rate_limit_429 += 1;
-    const read = await readHeld(upstreamRes, options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
+    const read = await readHeld(upstreamRes, xlate ? options.maxBufferedBodyBytes : options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
     if (abort.signal.aborted) {
       upstreamRes.destroy();
       return { kind: 'aborted' };
@@ -1467,9 +1712,12 @@ function startServer(opts, auth, clientToken, onReady) {
     return { ...answer, kind: 'other' };
   }
 
-  // Sends a held answer (or the proxy's own error when the provider gave none) to the client.
-  async function forwardAnswer(res, answer) {
-    if (answer.held) {
+  // Sends a held answer (or the proxy's own error when the provider gave none) to the client. A translated route sends the held
+  // answer in the Anthropic error envelope.
+  async function forwardAnswer(res, answer, xlate) {
+    if (answer.held && xlate) {
+      sendTranslatedError(res, answer.held.upstreamRes, Buffer.concat(answer.held.chunks), secretsOf());
+    } else if (answer.held) {
       await forward(res, answer.held.upstreamRes, answer.held.chunks, answer.held.complete);
     } else {
       sendJson(res, answer.status, errorBody(answer.timedOut ? 'upstream timed out' : 'upstream unavailable'));
@@ -1478,8 +1726,8 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // No free account: the last quota answer of the account whose bench ends first (the pinned account for a strict pin), with
   // retry-after counted from now. Without a kept answer a plain rate_limit_error. No provider request is made. Returns the
-  // status sent.
-  function answerExhausted(res, pick, pool, env) {
+  // status sent. `xlate` is the translation of the request, null when it goes to the provider unchanged.
+  function answerExhausted(res, pick, pool, env, xlate) {
     const seconds = retryAfterSecondsUntil(pick.resetAt, Date.now());
     const record = pick.account ? accountsLib.lastQuota(pool.view(), env, pick.account) : null;
     if (!record) {
@@ -1490,6 +1738,13 @@ function startServer(opts, auth, clientToken, onReady) {
       res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(seconds), 'content-length': Buffer.byteLength(text) });
       res.end(text);
       return 429;
+    }
+    if (xlate) {
+      // The kept answer is the provider's own; a translated request gets it in the Anthropic error envelope.
+      const failure = wire.classifyUpstreamError(record.status, record.body);
+      failure.error.message = redactText(failure.error.message, secretsOf());
+      sendJson(res, failure.status, { type: 'error', error: failure.error }, { 'retry-after': String(seconds) });
+      return failure.status;
     }
     const headers = [];
     for (let i = 0; i < record.headers.length; i += 2) {
@@ -1502,7 +1757,9 @@ function startServer(opts, auth, clientToken, onReady) {
     return record.status;
   }
 
-  function toFallback(pool, body, ctx, session) {
+  // The fallback request of an exhausted pool: the model is mapped to the fallback profile's, the body is translated when that model
+  // translates, and the request goes to the fallback upstream. Null when the fallback cannot take it.
+  function toFallback(pool, body, ctx, session, req, virtualModel) {
     if (!fallbackRoute) return null;
     const doc = parseBody(body);
     if (doc === null || typeof doc.model !== 'string') return null;
@@ -1510,6 +1767,15 @@ function startServer(opts, auth, clientToken, onReady) {
     if (model === null || hasThinkingBlock(doc)) return null;
     const rewritten = replaceModel(body, model);
     if (rewritten === null) return null;
+    let translated = null;
+    try {
+      translated = wireRoute(fallbackRoute.models, req.method, ctx.target.split('?')[0], rewritten, toolIdsFor(req.headers));
+    } catch (error) {
+      if (!(error instanceof wire.WireError)) throw error;
+      return null;
+    }
+    // As on the main route, the translated answer names the virtual id the client asked for, not the fallback model.
+    if (translated && virtualModel !== null) translated.model = virtualModel;
     const sessionKey = session ?? '';
     if (!onFallback.has(sessionKey)) {
       onFallback.add(sessionKey);
@@ -1523,8 +1789,9 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     return {
       route: fallbackRoute,
-      ctx: { ...ctx, upstream: fallbackRoute.upstream, path: fallbackRoute.upstream.basePath + ctx.target },
-      body: rewritten,
+      xlate: translated,
+      ctx: { ...ctx, upstream: fallbackRoute.upstream, path: fallbackRoute.upstream.basePath + (translated ? translated.path : ctx.target) },
+      body: translated ? translated.body : rewritten,
     };
   }
 
@@ -1534,9 +1801,9 @@ function startServer(opts, auth, clientToken, onReady) {
   // with a reset) benches it and resends at once; throttle (429) retries on the account until the refusals bench it; forbidden
   // (403) is answered to the client and benches the account after three in a row; infra (5xx, transport failure) is retried
   // twice on the account, then once on the next account without a bench, then answered. When no account is free, the request
-  // goes to the fallback profile (allowFallback, which is false for a request already there) or gets the local answer. Resolves
-  // { status, attempts }.
-  async function poolRequest({ req, res, body, ctx, abort, session, agent, route, allowFallback = true }) {
+  // goes to the fallback profile (allowFallback, which is false for a request already there) or gets the local answer. `xlate` is
+  // the translation of the request (null when it goes to the provider unchanged). Resolves { status, attempts }.
+  async function poolRequest({ req, res, body, xlate, ctx, abort, session, agent, virtualModel = null, route, allowFallback = true }) {
     // env is the environment of the route: the fallback profile's own when the request is on the fallback route.
     const { pool, gateOf, env } = route;
     const tries = new Map(); // account -> attempts of this request by answer kind
@@ -1556,18 +1823,18 @@ function startServer(opts, auth, clientToken, onReady) {
       const pick = byRole?.ok ? byRole : accountsLib.select(pool.view(), env, { session, avoid, now: Date.now() });
       if (!pick.ok) {
         if (final) {
-          await forwardAnswer(res, final);
+          await forwardAnswer(res, final, xlate);
           return { status: final.status, attempts };
         }
         // Only an exhausted pool goes to the fallback profile. A strict pin (pinned_exhausted) never moves: it gets its own answer.
-        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, body, ctx, session) : null;
+        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, body, ctx, session, req, virtualModel) : null;
         if (via) {
           const nested = await poolRequest({
-            req, res, body: via.body, ctx: via.ctx, abort, session, agent, route: via.route, allowFallback: false,
+            req, res, body: via.body, xlate: via.xlate, ctx: via.ctx, abort, session, agent, virtualModel, route: via.route, allowFallback: false,
           });
           return { ...nested, attempts: attempts + nested.attempts };
         }
-        return { status: answerExhausted(res, pick, pool, env), attempts };
+        return { status: answerExhausted(res, pick, pool, env, xlate), attempts };
       }
       if (route === mainRoute) onFallback.delete(session ?? '');
       const account = pick.account;
@@ -1581,7 +1848,7 @@ function startServer(opts, auth, clientToken, onReady) {
       attempts += 1;
       let outcome;
       try {
-        outcome = await oneAttempt({ req, res, body, ctx, abort, key: pool.key(account), account, session, pool, env });
+        outcome = await oneAttempt({ req, res, body, xlate, ctx, abort, key: pool.key(account), account, session, pool, env, virtualModel });
       } finally {
         slot();
       }
@@ -1594,12 +1861,12 @@ function startServer(opts, auth, clientToken, onReady) {
         return { status: outcome.status, attempts };
       }
       if (outcome.kind === 'other') {
-        await forwardAnswer(res, outcome);
+        await forwardAnswer(res, outcome, xlate);
         return { status: outcome.status, attempts };
       }
       if (outcome.kind === 'forbidden') {
         accountsLib.refuse(pool.view(), env, { session, account, reason: 'forbidden', now });
-        await forwardAnswer(res, outcome);
+        await forwardAnswer(res, outcome, xlate);
         return { status: outcome.status, attempts };
       }
       // The held answer is dropped unless it is the one sent to the client (the final infra answer).
@@ -1649,7 +1916,7 @@ function startServer(opts, auth, clientToken, onReady) {
         avoid.push(account);
         continue;
       }
-      await forwardAnswer(res, final);
+      await forwardAnswer(res, final, xlate);
       return { status: final.status, attempts };
     }
   }
@@ -1751,9 +2018,10 @@ function openFallback(opts, env, token) {
   return { pool, profile, upstream: parseUpstream(profile.baseUrl), env: fallbackEnv };
 }
 
-// The environment of the fallback profile. The gateway's state directory, key file and base URL are the profile of the gateway's
-// own: the fallback profile reads its own stateDir and key sources, so its pool never shares accounts/state.json with the main pool.
-const GATEWAY_ONLY_ENV = ['OMC_PROVIDER_STATE_DIR', 'OMC_PROVIDER_API_KEY_FILE', 'OMC_PROVIDER_BASE_URL'];
+// The environment of the fallback profile. The gateway's state directory, key file, base URL and router switch belong to the
+// gateway's own profile: the fallback profile reads its own stateDir and key sources, so its pool never shares accounts/state.json
+// with the main pool, and it never gets the router of the main profile (it has no router module).
+const GATEWAY_ONLY_ENV = ['OMC_PROVIDER_STATE_DIR', 'OMC_PROVIDER_API_KEY_FILE', 'OMC_PROVIDER_BASE_URL', 'OMC_PROVIDER_ROUTER'];
 function fallbackEnvOf(env) {
   const copy = { ...env };
   for (const name of GATEWAY_ONLY_ENV) delete copy[name];
@@ -1798,6 +2066,14 @@ function serve(opts, env) {
     }
   }
   mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  if (opts.profile && opts.profile.router.enabled) {
+    try {
+      opts.routerModule = routerLib.loadModule(opts.profile.router.module);
+    } catch (error) {
+      process.stderr.write(`provider-proxy: the router module cannot be loaded: ${error.code ?? 'error'}\n`);
+      return EXIT.CONFIG;
+    }
+  }
   if (opts.pool) {
     const pool = createAccountPool(opts.profile, env, token, (line) => process.stderr.write(`provider-proxy: ${line}\n`));
     if (pool.usableCount() === 0) {
@@ -1926,12 +2202,10 @@ function ensureClientToken(opts) {
 // The pool gets the profile name and the profile file, never a key: the server reads the keys itself.
 function serverArguments(opts, tokenFile) {
   const args = ['_serve', '--upstream', opts.upstream.target, '--state-dir', opts.stateDir];
+  // The server reads the same profile file as the control command, whether or not the pool is on.
+  if (opts.profile) args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
   for (const [name, [flag]] of Object.entries(INT_OPTIONS)) args.push(flag, String(opts[name]));
-  if (opts.pool) {
-    args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
-  } else {
-    // Without the pool the server reads the profile only for the mixture-of-agents section and its reference profiles.
-    if (opts.profile && opts.moaEnabled) args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
+  if (!opts.pool) {
     if (opts.keySources.command) args.push('--api-key-command', opts.keySources.command);
     if (opts.keySources.file) args.push('--api-key-file', opts.keySources.file);
     if (opts.keySources.env) args.push('--api-key-env', opts.keySources.env);
@@ -1962,6 +2236,16 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 // Concurrency limit of the server: per account with the pool, otherwise the global limit.
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
+// The translation the server applies: the model id and wireApi of each tier, when a tier translates. A running server keeps the models it
+// started with, so `start` replaces it when this value differs. Empty without translation, so a profile without it matches a server that
+// predates this field (its health document has no `translation`).
+const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
+const translationOf = (opts) => {
+  const models = opts.profile ? opts.profile.models : null;
+  if (!wire.usesTranslation(models)) return '';
+  return JSON.stringify(TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']));
+};
+
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
 // without a usable key are named by id and left out of the pool.
 function checkKeys(opts, env) {
@@ -1991,6 +2275,10 @@ async function commandStart(opts, env) {
       return false;
     }
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
+    if (health && (health.translation ?? '') !== translationOf(opts)) {
+      await stopServer(dir, state);
+      return false;
+    }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
     process.stdout.write(`already running pid=${state.pid} port=${state.port} limit=${limit}${note}\n`);

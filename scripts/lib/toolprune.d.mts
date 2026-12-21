@@ -51,6 +51,9 @@ export function applyTools(projectDir: string, tools: readonly string[]): ToolPr
 
 export function restoreTools(projectDir: string): ToolPruneRestore;
 
+/** The file that records the deny rules applied for one project (under the state root, one file per project). */
+export function toolPruneRecordPath(projectDir: string): string;
+
 /** SessionStart: the one-line notice when mode apply wrote the proposal, otherwise null. */
 export function applyToolPruneAtSessionStart(
   projectDir: string,

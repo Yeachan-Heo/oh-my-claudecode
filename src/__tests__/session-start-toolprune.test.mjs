@@ -3,14 +3,14 @@
  * .claude/settings.local.json and the session start names them in one line; in any other mode the hook writes nothing.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import process from 'node:process';
-import { TOOLPRUNE_CANDIDATES } from '../../scripts/lib/toolprune.mjs';
+import { TOOLPRUNE_CANDIDATES, toolPruneRecordPath } from '../../scripts/lib/toolprune.mjs';
 
 const SCRIPT_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'session-start.mjs');
 const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
@@ -66,6 +66,9 @@ function runSessionStart(fixture, env) {
     CLAUDE_CONFIG_DIR: claudeDir,
     OMC_STATE_DIR: join(sandbox, 'state'),
     OMC_NOTIFY: '0',
+    // No registry fetch and no detached children: this case tests the hook itself.
+    OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+    OMC_HOOK_BACKGROUND_CHILD: '1',
     ...env,
   });
   const result = spawnSync(process.execPath, [SCRIPT_PATH], {
@@ -77,7 +80,10 @@ function runSessionStart(fixture, env) {
   });
   expect(result.status, `stderr: ${result.stderr}`).toBe(0);
   const settingsPath = join(projectDir, '.claude', 'settings.local.json');
-  const statePath = join(projectDir, '.omc', 'state', 'toolprune.json');
+  // The record path depends on OMC_STATE_DIR, which the hook got from childEnv only.
+  vi.stubEnv('OMC_STATE_DIR', childEnv.OMC_STATE_DIR);
+  const statePath = toolPruneRecordPath(projectDir);
+  vi.unstubAllEnvs();
   return {
     context: String(JSON.parse(result.stdout.trim()).hookSpecificOutput?.additionalContext ?? ''),
     settings: existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null,
@@ -89,7 +95,7 @@ function withFixture(fixture, fn) {
   try {
     return fn(fixture);
   } finally {
-    rmSync(fixture.sandbox, { recursive: true, force: true });
+    rmSync(fixture.sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
