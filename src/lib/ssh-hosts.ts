@@ -12,6 +12,7 @@ import { isAbsolute, join, resolve } from 'path';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
 import { getGitTopLevel, resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
+import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 
 // A registry file is small; a larger one is refused before it is read.
 const MAX_REGISTRY_BYTES = 64 * 1024;
@@ -104,6 +105,8 @@ export function userSshHostsPath(): string {
  * here, so its project registry is read from that project instead of the process working directory.
  */
 export function projectSshHostsPath(workingDirectory?: string): string {
+  // Git is spawned by bare name below; harden the Windows lookup before any registry discovery can start it.
+  hardenWindowsExeSearch();
   if (workingDirectory === undefined) return resolveOmcPath('ssh-hosts.json', validateWorkingDirectory());
   const resolved = resolve(workingDirectory);
   return resolveOmcPath('ssh-hosts.json', getGitTopLevel(resolved) ?? resolved);

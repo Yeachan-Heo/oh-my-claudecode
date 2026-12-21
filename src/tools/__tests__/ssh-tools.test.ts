@@ -107,6 +107,25 @@ describe('ssh_exec registration', () => {
   });
 });
 
+describe('ssh_exec argument validation', () => {
+  it.each([
+    ['missing host', { command: 'uptime' }],
+    ['missing command', { host: 'prod' }],
+    ['wrong host type', { host: 1, command: 'uptime' }],
+    ['wrong command type', { host: 'prod', command: 42 }],
+    ['wrong cwd type', { host: 'prod', command: 'uptime', cwd: 5 }],
+    ['timeout below 1', { host: 'prod', command: 'uptime', timeout: 0 }],
+    ['timeout above 600', { host: 'prod', command: 'uptime', timeout: 601 }],
+    ['non-integer timeout', { host: 'prod', command: 'uptime', timeout: 1.5 }],
+    ['string timeout', { host: 'prod', command: 'uptime', timeout: '10' }],
+  ])('rejects %s with isError and starts no ssh', async (_label, args) => {
+    const result = await sshExec.handler(args);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('Invalid arguments');
+    expect(existsSync(log)).toBe(false);
+  });
+});
+
 describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
   it('passes BatchMode, ConnectTimeout, StrictHostKeyChecking=yes, the host options and -- before the target', async () => {
     installFakeSsh('printf "hello\\n"');
@@ -337,6 +356,16 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | linux/bash']);
     const stored = JSON.parse(readFileSync(join(process.env.OMC_HOME as string, 'state', 'ssh-host-info', hostInfoFiles()[0]), 'utf8'));
     expect(stored).toEqual({ os: 'linux', shell: 'bash' });
+  });
+
+  it('runs the command with the probed shell when the host-info cache cannot be written', async () => {
+    mkdirSync(process.env.OMC_HOME as string, { recursive: true });
+    writeFileSync(join(process.env.OMC_HOME as string, 'state'), 'not a directory');
+    installProbingSsh('OMC_HOSTINFO|%OS%|%COMSPEC%|');
+    const result = await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\work' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('hello');
+    expect(argv().at(-1)).toBe('cd /d "C:\\work" && dir');
   });
 
   it('stores the host info that follows a login banner, and nothing when the marker is missing', async () => {

@@ -53,7 +53,7 @@ function createServer(tools: ToolDef[]) {
   for (const t of tools) {
     const registered = server.instance.tool(
       t.name,
-      t.describe?.() ?? t.description,
+      t.description,
       t.schema as Parameters<typeof tool>[2],
       async (args: unknown) => await t.handler(args)
     );
