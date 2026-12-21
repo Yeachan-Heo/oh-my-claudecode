@@ -3,13 +3,14 @@
  * key advice, and the rule that the user registry decides the target of a name.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { delimiter, join } from 'path';
+import { delimiter, dirname, join } from 'path';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import {
   classifyHostInfo,
   classifyPowerShellProbe,
+  hostInfoPath,
   writeSshHostInfo,
   type SshHostInfo,
 } from '../../lib/ssh-host-info.js';
@@ -239,6 +240,16 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     expect(result.content[0].text).toContain('ssh could not connect');
   });
 
+  it('reports OpenSSH disconnect diagnostics at exit 255 as a connection failure', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh(
+      "printf 'Received disconnect from 127.0.0.1 port 22:2: Too many authentication failures\\nDisconnected from 127.0.0.1 port 22\\n' >&2; exit 255",
+    );
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ssh could not connect');
+  });
+
   it('reads the project host registry of the working directory given to createSshTools', async () => {
     const repoB = join(root, 'repo-b');
     mkdirSync(repoB);
@@ -388,6 +399,26 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | linux/bash']);
     const stored = JSON.parse(readFileSync(join(process.env.OMC_HOME as string, 'state', 'ssh-host-info', hostInfoFiles()[0]), 'utf8'));
     expect(stored).toEqual({ os: 'linux', shell: 'bash' });
+  });
+
+  it.each([
+    ['a null record', null],
+    ['a string record', 'invalid'],
+    ['a number record', 42],
+    ['an array record', ['linux']],
+    ['an empty object', {}],
+    ['an unknown os', { os: 'plan9', shell: 'bash' }],
+    ['an unknown shell', { os: 'linux', shell: 'fish' }],
+    ['a non-string os', { os: 1, shell: 'bash' }],
+    ['a non-string shell', { os: 'linux', shell: 1 }],
+  ])('ignores a cache record with %s and re-probes the host', async (_label, badRecord) => {
+    const file = hostInfoPath({ name: 'prod', host: 'example.com', user: 'deploy', port: 2222 });
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(badRecord));
+    installProbingSsh('OMC_HOSTINFO|linux-gnu|/bin/bash|5.2');
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ os: 'linux', shell: 'bash' });
   });
 
   it('runs the command with the probed shell when the host-info cache cannot be written', async () => {

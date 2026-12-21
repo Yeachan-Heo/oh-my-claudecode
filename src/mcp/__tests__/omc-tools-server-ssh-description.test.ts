@@ -102,4 +102,41 @@ describe('omcToolsServer ssh_exec description', () => {
       await server.instance.close();
     }
   }, 30_000);
+
+  it('keeps a same-directory session bound to its creation directory after process.chdir', async () => {
+    const repoA = join(root, 'same-a');
+    const repoB = join(root, 'same-b');
+    for (const repo of [repoA, repoB]) {
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+    }
+    writeFileSync(
+      join(repoA, '.omc', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'prod', host: 'a.example.com' }]),
+    );
+    writeFileSync(
+      join(repoB, '.omc', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'prod', host: 'b.example.com' }]),
+    );
+    process.chdir(repoA);
+
+    const { createOmcSession } = await import('../../index.js');
+    const session = createOmcSession({ skipConfigLoad: true, skipContextInjection: true });
+    process.chdir(repoB);
+    const server = (session.queryOptions.options.mcpServers as unknown as Record<
+      string,
+      { instance: typeof import('../../mcp/omc-tools-server.js').omcToolsServer.instance }
+    >).t;
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    await Promise.all([server.instance.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const description = (await client.listTools()).tools.find((tool) => tool.name === 'ssh_exec')?.description ?? '';
+      expect(description).toContain('- prod (a.example.com) | unknown');
+      expect(description).not.toContain('b.example.com');
+    } finally {
+      await client.close();
+      await server.instance.close();
+    }
+  }, 30_000);
 });

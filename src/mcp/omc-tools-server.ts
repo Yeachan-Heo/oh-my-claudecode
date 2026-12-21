@@ -7,7 +7,6 @@
  */
 
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
-import { resolve } from "path";
 import { getInteropTools } from "../interop/mcp-bridge.js";
 import { createSshTools } from "../tools/ssh-tools.js";
 import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
@@ -82,11 +81,10 @@ export const omcToolsServer = createServer(enabledTools);
  * for another project reads that project's ssh host registry instead of the process working directory's registry.
  */
 export function createOmcToolsServer(workingDirectory?: string) {
-  if (workingDirectory === undefined || resolve(workingDirectory) === resolve(process.cwd())) {
-    return omcToolsServer;
-  }
-  const ssh = createSshTools(workingDirectory) as unknown as ToolDef[];
-  const tools = enabledTools.map((t) => (t.name === 'ssh_exec' && ssh[0] ? { ...t, ...ssh[0] } : t));
+  if (workingDirectory === undefined) return omcToolsServer;
+  if (!enabledTools.some((t) => t.name === 'ssh_exec')) return omcToolsServer;
+  const ssh = createSshTools(workingDirectory)[0] as unknown as ToolDef;
+  const tools = enabledTools.map((t) => (t.name === 'ssh_exec' ? { ...t, ...ssh } : t));
   return createServer(tools);
 }
 
