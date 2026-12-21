@@ -990,6 +990,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_POLICY_SESSION_CHECK",
+      "class": "internal"
+    },
+    {
       "name": "OMC_PRECOMPACT_MODES",
       "class": "public"
     },
@@ -1166,6 +1170,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SECRETS_HELPER",
+      "class": "public"
+    },
+    {
       "name": "OMC_SECURITY",
       "class": "internal"
     },
@@ -1291,6 +1299,10 @@
     },
     {
       "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STANDING_CONSENTS",
       "class": "public"
     },
     {

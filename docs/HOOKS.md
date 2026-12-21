@@ -884,6 +884,73 @@ Strict mode (`strict`, `always-strict`): a source write passes when a red test r
 A test run is one test command with no shell operator: a pipe, `||`, `;`, `&` or a subshell records nothing. A leading `cd <dir> &&` is allowed. The accepted forms are `npm test`, `npm run test[:x]`, `pnpm`/`yarn`/`bun` `test` or `run test[:x]`, `npx`/`bunx` or `pnpm exec` with a runner (`vitest`, `jest`), `vitest`, `jest`, `pytest`, `python -m pytest`, `uv run pytest`, `go test`, `cargo test`, `make test`, `mvn test`, `./gradlew test`, `dotnet test`, `deno test`, `node --test`, `phpunit`, `rspec`. A failed run records red when the event is `PostToolUseFailure`, or when the output carries Claude Code's `Error: Exit code N` line (a text such as `exit code: 1` inside a passing run does not count). Other test runners are not recognized: their runs record nothing. A run without a failure marker records green. The test edits are the successful `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls to test files, the same tools that the guard refuses. The guard records the skill arming, the test edits and the runs per session in `tdd-guard.json`; a refused write is counted by the denial counter under the guard name `tdd-guard`.
 
 The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through, and a failure prints one `[tdd-guard] model check skipped` line on stderr. The child gets no provider credentials (`ANTHROPIC_*`, API keys and OAuth tokens are removed), so the check needs a claude login in its home directory; with an API key or token alone every call fails and the check never refuses a write.
+#### Public Boundary (`OMC_PUBLIC_BOUNDARY`)
+
+An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. The same check runs as the command `omc public-check` (see below).
+
+What it checks before a write that sends text out:
+
+- `gh issue`, `gh pr`, `gh release` and `gh gist` writes (`create`, `edit`, `comment`, `review`, `close`, `merge`, `reopen`): the values of `--body`, `--title`, `--notes`, `--comment` and `--desc`, in the long form, with `=`, or attached to a short flag (`-b=x`, `-bx`); the file of `--body-file` and `--notes-file`; and the files of `gh gist create`. A leading `~/` in a file path is the home directory. Each file is read up to 256 KiB. The name given with `gh gist create -f` is not read as a file.
+- A `gh` write is found behind environment assignments (`GH_TOKEN=x gh ...`), the wrappers `env`, `command`, `exec`, `nohup`, `nice`, `time` and `sudo`, and an absolute path to `gh`. The PowerShell tool is checked the same way. Not checked: `bash -c "..."` and `xargs` (the text they pass to `gh` is not read).
+- `git push`: the added lines of each commit in `@{push}..HEAD` and the commit messages, when the remote matches `publicBoundary.publicRemotes`. The git calls are bounded by 2000 ms and read up to 64 MiB of output. A push whose commits cannot be read in time, or whose output is larger than that, is refused, since its text cannot be checked. Not checked: a push with no upstream (a first push of a branch, which has no `@{push}`); a refspec that names another branch than the checked `HEAD`; and the subcommands other than `push` (`git stash push` is not a push). `git commit -m` is not checked: a local commit does not leave the machine, and `git push` checks its message.
+- GitHub MCP writes: every GitHub MCP tool (`mcp__<server>__<tool>` where the server name holds `github`) whose tool name does not start with `get`, `list`, `search`, `read`, `view`, `fetch` or `download`. Every string value of its input is checked, at any depth (a `files` array included).
+
+The categories, all from the text owner `scripts/lib/public-safe-text.mjs`:
+
+| Category | What it recognizes |
+|----------|--------------------|
+| `credential` | A credential label (`Bearer`, `token`, `password`, `secret`) with a value, an `Authorization` header or assignment, a `Basic` value, a provider token shape (a `gh_`, `sk-`, `AKIA` prefix and similar), URL userinfo, a `PRIVATE KEY` block. |
+| `local_path` | An absolute path under `/Users`, `/home`, `/private`, `/tmp`, `/var`, `/etc` and similar roots, a Windows drive path or a UNC share. A `/Users/` segment inside a repository path (`src/models/Users/x.ts`) is not one. A home-relative `~/` path and a `path:` locator are not recognized by default. Lines of one diff hunk are checked together, and lines of different hunks are not joined. |
+| `org_marker` | A configured expression from `publicBoundary.orgMarkers`. None by default. |
+| `remote_location` | An `https://` or `file://` address. Recognized by the owner, not part of the public-boundary policy. |
+| `credential_word` | A bare `Bearer`, `password` or `secret` word. Recognized by the owner, not part of the public-boundary policy. |
+
+The policy rejects the first three categories (`credential`, `local_path`, `org_marker`). A plain URL and a bare credential word are not private here, so a documentation link is not denied.
+
+The denial reason names the category and the line, for example `[PUBLIC BOUNDARY] pushed diff of notes.md holds local_path at line 3`. It never contains the matched text.
+
+Configuration (`.omc-config.json` in the Claude config directory, section `publicBoundary`):
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `orgMarkers` | `[]` | Regular expressions that mark organization-internal text. |
+| `allowPrivateDocUrls` | `[]` | Regular expressions of documentation URLs that are not private: a matching `http(s)` URL is not read by any rule. |
+| `publicRemotes` | `[]` | Address patterns (`*` matches any run of characters) of remotes that the `git push` check covers. An empty list covers every remote. |
+
+An invalid section (a key that is not a list of strings, or an expression that does not compile) makes every checked write deny with a reason that says so. `omc public-check` exits with code 2 instead.
+
+`omc public-check` reads the same rules without a write:
+
+- `omc public-check` (default `--tracked`): the tracked files of the repository, binary files skipped. A tracked file under `.omc/state/` is reported by its path, since OMC state is not meant to be committed.
+- `omc public-check --staged`: the added lines of the staged diff.
+- `omc public-check --range <rev>`: the added lines of the diff against a revision, including the working tree.
+- `--json` prints `{ ok, findings }` with the file, line, category and reason of each finding. Text output prints `file:line category`.
+
+Exit codes: `0` clean, `1` findings, `2` error (not a repository, unreadable file, invalid configuration, more than one source).
+
+Limits, all by design. The guard covers the commands above only; a private text sent by `curl`, another CLI or a plain `Bash` command is not checked. The `git push` check relies on the upstream (`@{push}`): a push without an upstream is not checked. The owner is pattern-based: a secret in a shape it does not know is not recognized. The guard does not depend on the other pre-tool switches.
+
+#### Standing Consents (`permission-handler`, `pre-tool-enforcer.mjs`, `omc consent`)
+
+Opt-in advance approval of one exact subject, for a `PermissionRequest` that the host would otherwise show the user. With `OMC_STANDING_CONSENTS=1`:
+
+- A `Bash` command whose full text equals a consent is allowed. Shell metacharacters or extra text make it a different command, so no consent covers it.
+- An `Edit`, `Write`, `MultiEdit` or `NotebookEdit` call whose resolved path equals an `edit` consent is allowed.
+- A `WebFetch` call whose URL host equals a `webfetch` consent is allowed.
+
+A consent is granted only from a terminal: `omc consent grant --bash <command> | --edit <path> | --webfetch <host>`, with `--max-uses N` (default 1), `--ttl 2h` (optional term) and `--global` (every project, not only the current one). With the switch on, the command refuses inside a Claude Code session (when `CLAUDECODE` is set) and needs an interactive stdin and a typed `yes`; in either case it exits 2 and records nothing. With the switch off the grant runs as before. `omc consent list` shows each grant with its status and use count. `omc consent revoke <id>` ends the scope of that grant (its project or global scope, with the given command, path or host), so the other grants of the same scope stop too, the older ones included.
+
+A use is recorded under the consent-log lock before the allow is returned, so a failed or interrupted call still spends one use. A log that cannot be locked within one second decides nothing, and the normal permission flow asks. Deny rules still apply: a `PermissionRequest` exists only when the host would ask.
+
+The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`), never in a project. With the same switch, `pre-tool-enforcer.mjs` denies a direct write to it by name: `Write`, `Edit`, `MultiEdit` and `NotebookEdit` to the log (links followed), and a `Bash`, `PowerShell` or `Monitor` command that names the log in any letter case or contains `consent grant` (also as text of another command, such as a `git commit -m` that mentions it, by design). These are name checks. A write that reaches the log without naming it (a glob, a variable, a script the model writes and runs) is not denied, so the log is not sealed against the model.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_STANDING_CONSENTS` | (unset) | Only `1` enables consent use and the log protection. Any other value leaves them off. |
+
+The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
+
+Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory and is not resolved through links, unlike the log protection.
 
 #### Team Runtime Variables
 

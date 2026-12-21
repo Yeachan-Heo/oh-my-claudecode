@@ -4,6 +4,7 @@ import * as readline from 'readline';
 import { runSessionEndDeferredAction } from './callbacks.js';
 import { getOMCConfig } from '../../features/auto-update.js';
 import { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
+import { secretsEnvironment } from '../../notifications/secrets-helper.js';
 import type { NotificationPlatform } from '../../notifications/types.js';
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
@@ -96,7 +97,7 @@ export function resolveSessionEndCleanupBudgetMs(env: NodeJS.ProcessEnv = proces
 }
 
 
-function hasExplicitNotificationConfig(profileName?: string): boolean {
+export function hasExplicitNotificationConfig(profileName?: string): boolean {
   const config = getOMCConfig();
 
   if (profileName) {
@@ -110,7 +111,7 @@ function hasExplicitNotificationConfig(profileName?: string): boolean {
     return true;
   }
 
-  return buildConfigFromEnv() !== null;
+  return buildConfigFromEnv(secretsEnvironment()) !== null;
 }
 
 function getLegacyPlatformsCoveredByNotifications(

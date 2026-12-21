@@ -54,6 +54,7 @@ import { serveCommand } from './commands/serve.js';
 import { notifyCommand } from './commands/notify.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
+import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
@@ -72,6 +73,9 @@ import {
 } from './commands/jev-onnx.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
+import { publicCheckCommand } from './commands/public-check.js';
+import { secretsCheckCommand } from './commands/secrets.js';
+import { buildPolicyCommand } from './commands/policy.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
@@ -1906,6 +1910,82 @@ tmpCmd
     console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
   });
 
+program
+  .command('public-check')
+  .description('Report private text (credentials, local paths, organization markers) in tracked, staged or ranged content')
+  .addHelpText('after', `
+Exit codes: 0 clean, 1 findings, 2 error.
+
+Examples:
+  $ omc public-check
+  $ omc public-check --staged --json
+  $ omc public-check --range origin/main`)
+  .option('--tracked', 'Scan tracked files (default)')
+  .option('--staged', 'Scan the added lines of the staged diff')
+  .option('--range <rev>', 'Scan the added lines of the diff against a revision')
+  .option('--json', 'Output as JSON')
+  .action((options) => {
+    process.exit(publicCheckCommand(options));
+  });
+
+const secretsCmd = program
+  .command('secrets')
+  .description('Notification secrets: check for plain-text tokens in the config file');
+
+secretsCmd
+  .command('check')
+  .description('Report plain-text notification tokens in the config file (values are not printed)')
+  .option('--json', 'Output as JSON')
+  .option('--helper', 'Also run the secrets helper once and fail unless it succeeds (needs OMC_SECRETS_HELPER=1)')
+  .addHelpText('after', `
+Exit codes: 0 clean, 1 plain text found, 2 error.
+
+Examples:
+  $ omc secrets check
+  $ omc secrets check --json --helper`)
+  .action((options) => {
+    process.exit(secretsCheckCommand(options));
+  });
+
+/**
+ * Consent command - standing consents, granted by the user in a terminal
+ */
+const consentCmd = program
+  .command('consent')
+  .description('Grant, list and revoke standing consents for exact Bash commands')
+  .addHelpText('after', `
+Examples:
+  $ omc consent grant --bash "git push origin dev" --max-uses 2 --ttl 2h
+  $ omc consent list
+  $ omc consent revoke <id>`);
+
+consentCmd
+  .command('grant')
+  .description('Grant a standing consent after typing yes in a terminal')
+  .option('--bash <command>', 'The exact Bash command to allow')
+  .option('--edit <path>', 'One file to allow an edit of')
+  .option('--webfetch <host>', 'One host to allow WebFetch of')
+  .option('--max-uses <n>', 'How many times the command may run (default: 1)')
+  .option('--ttl <duration>', 'How long the consent lasts, for example 2h, 30m or 1d')
+  .option('--global', 'Allow the command in every project, not only this one')
+  .action(async (options) => {
+    process.exit(await consentGrantCommand(options));
+  });
+
+consentCmd
+  .command('list')
+  .description('List the standing consents and their status')
+  .action(async () => {
+    process.exit(await consentListCommand());
+  });
+
+consentCmd
+  .command('revoke <id>')
+  .description('Revoke a standing consent by id')
+  .action(async (id: string) => {
+    process.exit(await consentRevokeCommand(id));
+  });
+
 /**
  * Doctor command - Diagnostic tools
  */
@@ -2603,6 +2683,7 @@ program.addCommand(channelCommand());
 program.addCommand(serveCommand());
 program.addCommand(observeCommand());
 program.addCommand(msgraphCommand());
+program.addCommand(buildPolicyCommand());
 
 /**
  * Returns the fully-configured commander program.

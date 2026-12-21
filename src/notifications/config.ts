@@ -27,6 +27,7 @@ import {
   getHookConfig,
   mergeHookConfigIntoNotificationConfig,
 } from "./hook-config.js";
+import { secretsEnvironment } from "./secrets-helper.js";
 
 const CONFIG_FILE = join(getClaudeConfigDir(), ".omc-config.json");
 const DEFAULT_TMUX_TAIL_LINES = 15;
@@ -194,15 +195,15 @@ function parseFeishuDomain(envValue: string | undefined): "feishu" | "lark" {
  * Build notification config from environment variables.
  * This enables zero-config notification setup - just set env vars in .zshrc.
  */
-export function buildConfigFromEnv(): NotificationConfig | null {
+export function buildConfigFromEnv(env: NodeJS.ProcessEnv = process.env): NotificationConfig | null {
   const config: NotificationConfig = { enabled: false };
   let hasAnyPlatform = false;
 
-  const discordMention = validateMention(process.env.OMC_DISCORD_MENTION);
+  const discordMention = validateMention(env.OMC_DISCORD_MENTION);
 
   // Discord Bot (token + channel)
-  const discordBotToken = process.env.OMC_DISCORD_NOTIFIER_BOT_TOKEN;
-  const discordChannel = process.env.OMC_DISCORD_NOTIFIER_CHANNEL;
+  const discordBotToken = env.OMC_DISCORD_NOTIFIER_BOT_TOKEN;
+  const discordChannel = env.OMC_DISCORD_NOTIFIER_CHANNEL;
   if (discordBotToken && discordChannel) {
     config["discord-bot"] = {
       enabled: true,
@@ -214,7 +215,7 @@ export function buildConfigFromEnv(): NotificationConfig | null {
   }
 
   // Discord Webhook
-  const discordWebhook = process.env.OMC_DISCORD_WEBHOOK_URL;
+  const discordWebhook = env.OMC_DISCORD_WEBHOOK_URL;
   if (discordWebhook) {
     config.discord = {
       enabled: true,
@@ -226,12 +227,12 @@ export function buildConfigFromEnv(): NotificationConfig | null {
 
   // Telegram (support both OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_NOTIFIER_BOT_TOKEN)
   const telegramToken =
-    process.env.OMC_TELEGRAM_BOT_TOKEN ||
-    process.env.OMC_TELEGRAM_NOTIFIER_BOT_TOKEN;
+    env.OMC_TELEGRAM_BOT_TOKEN ||
+    env.OMC_TELEGRAM_NOTIFIER_BOT_TOKEN;
   const telegramChatId =
-    process.env.OMC_TELEGRAM_CHAT_ID ||
-    process.env.OMC_TELEGRAM_NOTIFIER_CHAT_ID ||
-    process.env.OMC_TELEGRAM_NOTIFIER_UID;
+    env.OMC_TELEGRAM_CHAT_ID ||
+    env.OMC_TELEGRAM_NOTIFIER_CHAT_ID ||
+    env.OMC_TELEGRAM_NOTIFIER_UID;
   if (telegramToken && telegramChatId) {
     config.telegram = {
       enabled: true,
@@ -242,42 +243,42 @@ export function buildConfigFromEnv(): NotificationConfig | null {
   }
 
   // Slack Webhook
-  const slackWebhook = process.env.OMC_SLACK_WEBHOOK_URL;
+  const slackWebhook = env.OMC_SLACK_WEBHOOK_URL;
   if (slackWebhook) {
     config.slack = {
       enabled: true,
       webhookUrl: slackWebhook,
-      mention: validateSlackMention(process.env.OMC_SLACK_MENTION),
+      mention: validateSlackMention(env.OMC_SLACK_MENTION),
     };
     hasAnyPlatform = true;
   }
 
   // Slack Bot (app token + bot token + channel)
-  const slackBotToken = process.env.OMC_SLACK_BOT_TOKEN;
-  const slackBotChannel = process.env.OMC_SLACK_BOT_CHANNEL;
+  const slackBotToken = env.OMC_SLACK_BOT_TOKEN;
+  const slackBotChannel = env.OMC_SLACK_BOT_CHANNEL;
   if (slackBotToken && slackBotChannel) {
     config["slack-bot"] = {
       enabled: true,
-      appToken: process.env.OMC_SLACK_APP_TOKEN,
+      appToken: env.OMC_SLACK_APP_TOKEN,
       botToken: slackBotToken,
       channelId: slackBotChannel,
-      mention: validateSlackMention(process.env.OMC_SLACK_MENTION),
+      mention: validateSlackMention(env.OMC_SLACK_MENTION),
     };
     hasAnyPlatform = true;
   }
 
   // Feishu / Lark (app credentials + group chat). The switch is OMC_FEISHU=1, checked by isPlatformActivated.
-  const feishuAppId = process.env.OMC_FEISHU_APP_ID;
-  const feishuAppSecret = process.env.OMC_FEISHU_APP_SECRET;
-  const feishuChatId = process.env.OMC_FEISHU_CHAT_ID;
-  if (process.env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
+  const feishuAppId = env.OMC_FEISHU_APP_ID;
+  const feishuAppSecret = env.OMC_FEISHU_APP_SECRET;
+  const feishuChatId = env.OMC_FEISHU_CHAT_ID;
+  if (env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
     config.feishu = {
       enabled: true,
       appId: feishuAppId,
       appSecret: feishuAppSecret,
       chatId: feishuChatId,
-      domain: parseFeishuDomain(process.env.OMC_FEISHU_DOMAIN),
-      authorizedOpenIds: parseFeishuOpenIds(process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
+      domain: parseFeishuDomain(env.OMC_FEISHU_DOMAIN),
+      authorizedOpenIds: parseFeishuOpenIds(env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
     };
     hasAnyPlatform = true;
   }
@@ -399,23 +400,23 @@ function mergeEnvIntoFileConfig(
  * Hook config event flags override event enabled/disabled (Priority 1).
  * Env platforms fill missing blocks (Priority 3).
  */
-function applyHookAndEnvMerge(config: NotificationConfig): NotificationConfig {
+function applyHookAndEnvMerge(config: NotificationConfig, env: NodeJS.ProcessEnv): NotificationConfig {
   // Priority 1: Hook config event overrides
   const hookConfig = getHookConfig();
   let merged = config;
   if (hookConfig?.enabled && hookConfig.events) {
     merged = mergeHookConfigIntoNotificationConfig(hookConfig, merged);
   }
-  return applyEnvMerge(merged);
+  return applyEnvMerge(merged, env);
 }
 
 /**
  * Apply env-var mention patching and platform merge to a notification config.
  * Shared logic used by both profile and default config resolution paths.
  */
-function applyEnvMerge(config: NotificationConfig): NotificationConfig {
+function applyEnvMerge(config: NotificationConfig, env: NodeJS.ProcessEnv): NotificationConfig {
   // Deep-merge: env platforms fill missing blocks in file config
-  const envConfig = buildConfigFromEnv();
+  const envConfig = buildConfigFromEnv(env);
   let merged = envConfig ? mergeEnvIntoFileConfig(config, envConfig) : config;
 
   // Apply env mention to any Discord config that still lacks one.
@@ -579,6 +580,8 @@ export function shouldIncludeTmuxTail(verbosity: VerbosityLevel): boolean {
 export function getNotificationConfig(profileName?: string): NotificationConfig | null {
   const raw = readRawConfig();
   const effectiveProfile = profileName || process.env.OMC_NOTIFY_PROFILE;
+  // Platform secrets come from the process environment, plus the secrets helper when OMC_SECRETS_HELPER=1. The helper
+  // runs only once a path below needs the environment, so an invalid config returns before it.
 
   // Priority 0: Named profile from notificationProfiles
   if (effectiveProfile && raw) {
@@ -588,7 +591,7 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
       if (typeof profileConfig.enabled !== "boolean") {
         return null;
       }
-      return applyHookAndEnvMerge(profileConfig);
+      return applyHookAndEnvMerge(profileConfig, secretsEnvironment());
     }
     // Profile requested but not found — warn and fall through to default
     console.warn(
@@ -603,12 +606,12 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
       if (typeof notifications.enabled !== "boolean") {
         return null;
       }
-      return applyHookAndEnvMerge(notifications);
+      return applyHookAndEnvMerge(notifications, secretsEnvironment());
     }
   }
 
   // Priority 2: Environment variables (zero-config)
-  const envConfig = buildConfigFromEnv();
+  const envConfig = buildConfigFromEnv(secretsEnvironment());
   if (envConfig) return envConfig;
 
   // Priority 3: Legacy stopHookCallbacks migration
