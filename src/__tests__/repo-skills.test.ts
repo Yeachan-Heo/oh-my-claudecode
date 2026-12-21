@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -274,6 +274,28 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(repoDirs).toHaveLength(1);
     expect(readRows(join(seriesRoot, repoDirs[0], 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('honors a .omc-workspace marker in standalone resolution', () => {
+    const workspace = mkdtempSync(join(homedir(), 'omc-repo-health-ws-'));
+    try {
+      const repo = join(workspace, 'repo');
+      mkdirSync(repo, { recursive: true });
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+      expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+      const result = runCollector(okDir, ['--date', '2026-12-16'], repo);
+      expect(result.status, result.stderr).toBe(0);
+      const seriesRoot = join(workspace, '.omc', 'repo-health');
+      const repoDirs = readdirSync(seriesRoot);
+      expect(repoDirs).toHaveLength(1);
+      expect(readRows(join(seriesRoot, repoDirs[0], 'metrics-timeseries.csv'))).toEqual([
+        CSV_HEADER,
+        '2026-12-16,4,3,0,,2',
+      ]);
+      expect(existsSync(join(repo, '.omc'))).toBe(false);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 
   it('keeps separate default series for sibling repositories sharing a workspace state root', () => {

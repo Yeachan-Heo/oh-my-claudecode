@@ -34,6 +34,8 @@ class _Connection:
         if "NULL_QUERY" in sql:
             description = (("a", None, None, None, None, None, None), ("b", None, None, None, None, None, None))
             return _Cursor([(None, "x"), ("y", None)], description)
+        if "EMPTY_QUERY" in sql:
+            return _Cursor([])
         return _Cursor([(1,), (2,)])
 
     def close(self):
@@ -170,6 +172,16 @@ describe('data-analysis quick_query.py', () => {
     expect(result.stdout).toMatch(/^\s+\| x\s*$/m);
     expect(result.stdout).toMatch(/^y \|\s*$/m);
     expect(lastLine(result.stdout)).toMatch(/^rows=2 elapsed_ms=\d+$/);
+  });
+
+  itPython('renders an empty result set with a header and rows=0 summary', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT EMPTY_QUERY FROM t']);
+    expect(result.status, result.stderr).toBe(0);
+    const lines = result.stdout.trimEnd().split('\n');
+    expect(lines.slice(0, 2)).toEqual(['n', '-']);
+    expect(lines).toHaveLength(3);
+    expect(lastLine(result.stdout)).toMatch(/^rows=0 elapsed_ms=\d+$/);
+    expect(result.closed).toBe('closed');
   });
 
   itPython('exits 1 with a diagnostic and closes the connection when the query fails', () => {
