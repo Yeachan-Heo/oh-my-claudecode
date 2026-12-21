@@ -109,7 +109,11 @@ function isBinaryBlock(record: Record<string, unknown>): boolean {
   return record.type === 'image' || record.type === 'audio';
 }
 
-type MapContext = 'resourceContents' | null;
+type MapContext = 'resourceContents' | 'schema' | 'schemaMap' | 'schemaArray' | null;
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
 /** Base64 payloads are kept whole: a term match inside one would corrupt the bytes. */
 function isBinaryField(record: Record<string, unknown>, key: string, context: MapContext): boolean {
@@ -118,24 +122,69 @@ function isBinaryField(record: Record<string, unknown>, key: string, context: Ma
   return key === 'blob' && context === 'resourceContents' && typeof record.uri === 'string';
 }
 
+const SCHEMA_MAP_KEYS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
+const SCHEMA_ARRAY_KEYS = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
+const SCHEMA_KEYS = new Set([
+  'items', 'additionalProperties', 'additionalItems', 'contains', 'propertyNames', 'if', 'then', 'else', 'not',
+  'unevaluatedProperties', 'unevaluatedItems', 'contentSchema',
+]);
+const SCHEMA_ROOT_KEYS = new Set(['inputSchema', 'outputSchema', 'requestedSchema']);
+
+function childContextOf(record: Record<string, unknown>, key: string, item: unknown, context: MapContext): MapContext {
+  if (context === 'schema') {
+    if (SCHEMA_MAP_KEYS.has(key)) return isObject(item) ? 'schemaMap' : null;
+    if (SCHEMA_ARRAY_KEYS.has(key) || (key === 'items' && Array.isArray(item))) return 'schemaArray';
+    if (SCHEMA_KEYS.has(key)) return isObject(item) ? 'schema' : null;
+    return null;
+  }
+  if (context === 'schemaMap') return isObject(item) ? 'schema' : null;
+  if (context !== null) return null;
+  if (SCHEMA_ROOT_KEYS.has(key)) return isObject(item) ? 'schema' : null;
+  if (key === 'contents' && Array.isArray(item)) return 'resourceContents';
+  if (key === 'resource' && record.type === 'resource' && isObject(item)) return 'resourceContents';
+  return null;
+}
+
+function longestString(value: unknown, length = 0): number {
+  if (typeof value === 'string') return Math.max(length, value.length);
+  if (Array.isArray(value)) return value.reduce<number>((max, item) => longestString(item, max), length);
+  if (isObject(value)) return Object.values(value).reduce<number>((max, item) => longestString(item, max), length);
+  return length;
+}
+
+/** Keeps schema constraints satisfiable after string enum/const/default/example values grow into encoded tokens. */
+function adjustSchemaConstraints(record: Record<string, unknown>, out: Record<string, unknown>): void {
+  if (typeof record.maxLength !== 'number') return;
+  let needed = 0;
+  const outEnum = out.enum;
+  if (Array.isArray(outEnum)) needed = Math.max(needed, longestString(outEnum));
+  for (const key of ['const', 'default', 'examples'] as const) {
+    const value = out[key];
+    if (value !== undefined) needed = Math.max(needed, longestString(value));
+  }
+  if (needed <= record.maxLength) return;
+  // Keep the property a plain own data property, as every other decoded/encoded key.
+  Object.defineProperty(out, 'maxLength', { value: needed, enumerable: true, writable: true, configurable: true });
+}
+
 function mapValue(value: unknown, transform: (text: string) => string, context: MapContext = null): unknown {
   if (typeof value === 'string') return transform(value);
-  if (Array.isArray(value)) return value.map((item) => mapValue(item, transform, context));
-  if (value !== null && typeof value === 'object') {
-    const record = value as Record<string, unknown>;
+  if (Array.isArray(value)) {
+    const itemContext: MapContext = context === 'schemaArray' ? 'schema' : context;
+    return value.map((item) => mapValue(item, transform, itemContext));
+  }
+  if (isObject(value)) {
+    const record = value;
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(record)) {
       const outKey = PROTOCOL_KEYS.has(key) ? key : transform(key);
-      const childContext: MapContext = key === 'contents' && Array.isArray(item)
-        ? 'resourceContents'
-        : key === 'resource' && record.type === 'resource' && item !== null && typeof item === 'object' && !Array.isArray(item)
-          ? 'resourceContents'
-          : null;
+      const childContext = childContextOf(record, key, item, context);
       const keepWhole = typeof item === 'string' && (OPAQUE_VALUE_KEYS.has(key) || isBinaryField(record, key, context));
       const outValue = keepWhole ? item : mapValue(item, transform, childContext);
       // Define the key as an own data property so an own `__proto__` key stays a field instead of changing the prototype.
       Object.defineProperty(out, outKey, { value: outValue, enumerable: true, writable: true, configurable: true });
     }
+    if (context === 'schema') adjustSchemaConstraints(record, out);
     return out;
   }
   return value;

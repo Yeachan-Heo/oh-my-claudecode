@@ -209,7 +209,17 @@ export class DesktopRevisionEngine {
 
   /** Records one snapshot of a window and returns what the caller should receive. */
   observe(window: string, snapshot: WindowSnapshot): ObservationResult {
-    const base = this.windows.get(window);
+    let base = this.windows.get(window);
+    if (base === undefined) {
+      // A renamed window keeps its native identity: move its cache and tokens to the new title so rev checks still
+      // invalidate old tokens for elements that changed after the previous observation.
+      for (const [title, stored] of this.windows) {
+        if (!sameIdentity(stored.root, snapshot.root)) continue;
+        this.rekeyWindow(title, window);
+        base = stored;
+        break;
+      }
+    }
     const next: StoredNode[] = snapshot.nodes.map((node) => ({
       id: this.idOf(node.identity),
       parent: node.parent === null ? null : this.idOf(node.parent),
@@ -358,6 +368,24 @@ export class DesktopRevisionEngine {
   forget(window: string): void {
     this.windows.delete(window);
     this.dropTokens(window, new Set());
+  }
+
+  /** Moves a stored window and its tokens from an old title to a new title of the same native window. */
+  private rekeyWindow(from: string, to: string): void {
+    const stored = this.windows.get(from);
+    if (stored !== undefined) {
+      this.windows.delete(from);
+      this.windows.set(to, stored);
+    }
+    this.lost.delete(from);
+    const perWindow = this.tokensByWindow.get(from);
+    if (perWindow === undefined) return;
+    this.tokensByWindow.delete(from);
+    this.tokensByWindow.set(to, perWindow);
+    for (const token of perWindow.values()) {
+      const record = this.tokens.get(token);
+      if (record !== undefined) record.window = to;
+    }
   }
 
   /** Drops the tokens of the window whose element is not in `keep`. */

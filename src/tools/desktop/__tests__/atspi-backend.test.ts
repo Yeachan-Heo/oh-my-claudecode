@@ -169,6 +169,10 @@ class _FrozenApp(Accessible):
     def get_child_count(self):
         raise RuntimeError('application frozen')
 
+class _UnreadableTitle(Accessible):
+    def get_name(self):
+        raise RuntimeError('Timeout was reached')
+
 def _plain():
     # OMC_FAKE_PLAIN_NODES labels without text, after the rest of the window.
     return [Accessible('label', 'p') for _ in range(int(os.environ.get('OMC_FAKE_PLAIN_NODES', '0') or '0'))]
@@ -188,7 +192,7 @@ _desktop = Accessible('desktop frame', 'desktop', [
     Accessible('application', 'Notes', [
         Accessible('frame', 'Notes window', _WINDOW, component=True),
     ]),
-] + ([_FrozenApp('application', 'Broken')] if os.environ.get('OMC_FAKE_BROKEN_APP') else []), component=True)
+] + ([Accessible('application', 'Other', [_UnreadableTitle('frame', 'Other window', component=True)])] if os.environ.get('OMC_FAKE_UNREADABLE_WINDOW') else []) + ([_FrozenApp('application', 'Broken')] if os.environ.get('OMC_FAKE_BROKEN_APP') else []), component=True)
 
 def init():
     return None
@@ -530,6 +534,13 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     rmSync(log, { force: true });
     runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_TIMEOUT_LOG: log });
     expect(readFileSync(log, 'utf8')).toBe('2000 2000');
+  });
+
+  it.skipIf(process.platform === 'win32')('skips an unrelated window whose title cannot be read, and still dumps the healthy window', () => {
+    const { status, body } = runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_UNREADABLE_WINDOW: '1' });
+    expect(status).toBe(0);
+    expect(body.root).toEqual({ owner: 'Notes', path: '0/0' });
+    expect(body.complete).toBe(true);
   });
 
   it.skipIf(process.platform === 'win32')('skips an application whose children cannot be read, and still dumps the window', () => {

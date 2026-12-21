@@ -173,6 +173,27 @@ describe('encodeValue and decodeValue', () => {
     });
   });
 
+  it('keeps JSON Schema maxLength satisfiable when enum or const values are encoded', () => {
+    const encoded = encodeValue({
+      tools: [{
+        inputSchema: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', enum: ['Acme'], maxLength: 4 },
+            fixed: { type: 'string', const: 'Acme', maxLength: 4 },
+          },
+        },
+      }],
+    }, matcher) as { tools: Array<{ inputSchema: { properties: Record<string, { enum?: string[]; const?: string; maxLength?: number }> } }> };
+    const query = encoded.tools[0]!.inputSchema.properties.query!;
+    expect(query.enum).toEqual(['[[x:41636d65]]']);
+    expect(query.maxLength).toBe('[[x:41636d65]]'.length);
+    expect(query.enum!.every((value) => value.length <= query.maxLength!)).toBe(true);
+    const fixed = encoded.tools[0]!.inputSchema.properties.fixed!;
+    expect(fixed.const).toBe('[[x:41636d65]]');
+    expect(fixed.maxLength).toBe('[[x:41636d65]]'.length);
+  });
+
   it('decodes nested values and leaves non-string scalars alone', () => {
     expect(decodeValue({ app: '[[x:41636d65]] Notes', list: ['[[x:712d77656e]]'], count: 2, ok: true, none: null }, matcher)).toEqual({
       app: 'Acme Notes',

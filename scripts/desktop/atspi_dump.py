@@ -184,7 +184,14 @@ def _read_text(acc):
 
 
 def dump(request, Atspi):
-    matches = [entry for entry in _windows(Atspi) if entry[0].get_name() == request["window"]]
+    matches = []
+    for entry in _windows(Atspi):
+        try:
+            title = entry[0].get_name()
+        except Exception:  # an unrelated frozen or timed-out window must not hide a healthy one
+            continue
+        if title == request["window"]:
+            matches.append(entry)
     if len(matches) == 0:
         raise HelperError("backend_unavailable", "No window has that title.")
     if len(matches) > 1:

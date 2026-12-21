@@ -77,6 +77,20 @@ describe('DesktopRevisionEngine', () => {
     expect(engine.resolveToken(nameToken)).toMatchObject({ id: 'b2', name: 'Name', role: 'text' });
   });
 
+  it('moves a window cache and its tokens to a new title by native identity, invalidating changed elements', () => {
+    const engine = new DesktopRevisionEngine();
+    const first = engine.observe('Old title', snapshot(tree()));
+    const saveToken = tokenOf(first, 'b1');
+    const nameToken = tokenOf(first, 'b2');
+
+    const renamed = engine.observe('New title', snapshot(tree('Save as')));
+    expect(renamed).toMatchObject({ mode: 'diff', revision: 2, baseRevision: 1 });
+    expect(errorCode(() => engine.resolveToken(saveToken))).toBe('element_stale');
+    expect(engine.resolveToken(nameToken)).toMatchObject({ id: 'b2', name: 'Name' });
+    const fresh = tokenOf(renamed, 'b1');
+    expect(engine.resolveToken(fresh)).toMatchObject({ id: 'b1', name: 'Save as' });
+  });
+
   it('rejects the token of an element whose revision changed, and accepts the new one', () => {
     const engine = new DesktopRevisionEngine();
     const oldToken = tokenOf(engine.observe('W', snapshot(tree())), 'b1');
@@ -143,7 +157,7 @@ describe('DesktopRevisionEngine', () => {
   it('sends base_missing when the tree of a window was dropped to keep the store small', () => {
     const engine = new DesktopRevisionEngine({ maxWindows: 1 });
     expect(engine.observe('A', snapshot(tree()))).toMatchObject({ reason: 'first_observation' });
-    expect(engine.observe('B', snapshot(tree()))).toMatchObject({ reason: 'first_observation' });
+    expect(engine.observe('B', snapshot(tree(), { root: { owner: ':1.1', path: '/other' } }))).toMatchObject({ reason: 'first_observation' });
     expect(engine.observe('A', snapshot(tree()))).toMatchObject({ mode: 'full', reason: 'base_missing' });
   });
 
