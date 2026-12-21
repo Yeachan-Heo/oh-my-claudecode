@@ -21,9 +21,11 @@ import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
+import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
+import { checkApprovedSpec } from './lib/spec-approval.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -44,6 +46,10 @@ import { openContentRules, preToolContentDecision } from './lib/content-rules.mj
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { hookIntegrityMode } from './lib/hook-integrity.mjs';
+import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isTddSkill, isTddStatePath, readTddRules, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3375,6 +3381,87 @@ function planWriteTargets(data) {
     .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <omcRoot>/hook-integrity is written by the hooks and by
+// omc hook-integrity only. A write tool call, or a Bash command, whose target lies in that directory is refused. Fail-open: an error
+// gives no refusal.
+function evaluateHookIntegrityGuard(toolName, data, directory, omcRoot) {
+  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !PLAN_WRITE_TOOLS.has(toolName))) return null;
+  try {
+    const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const baselineDir = join(omcRoot, 'hook-integrity');
+    const inside = absoluteWriteTargets(toolName, data, cwd).some((path) => path === baselineDir || path.startsWith(baselineDir + sep));
+    if (!inside) return null;
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'hook-integrity: the baseline under the OMC state directory is written by the hooks and omc hook-integrity only.',
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
+// file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
+// Fail-open: an error gives no refusal.
+async function evaluateTddGuard(toolName, data, directory, stateDir) {
+  if (!tddStateOn(process.env)) return null;
+  const mode = tddGuardMode(process.env);
+  const model = tddModelOn(process.env);
+  try {
+    const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
+    const { readPath, writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, sessionId, { fileName: TDD_STATE_FILE });
+    if (toolName === 'Skill') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
+      return null;
+    }
+    // Hardening (OMC_TDD_GUARD_HARDEN=1): the state and the rules change only by the hooks and by omc tdd-guard. Reading them stays allowed.
+    if (process.env.OMC_TDD_GUARD_HARDEN === '1' && (toolName === 'Bash' || TDD_WRITE_TOOLS.has(toolName))) {
+      const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      const tddStateDir = dirname(readPath);
+      const target = absoluteWriteTargets(toolName, data, guardCwd).find((path) => isTddStatePath(path, { stateDir: tddStateDir, projectDir: directory }));
+      if (target !== undefined) {
+        return {
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `[TDD GUARD] tdd-guard state and rules are changed by hooks and by omc tdd-guard only: "${target.slice(0, 300)}" is refused. Reading it stays allowed.`,
+          },
+        };
+      }
+    }
+    if (toolName !== 'Bash' && !TDD_WRITE_TOOLS.has(toolName)) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const { rules, error: rulesError } = readTddRules(directory);
+    if (rulesError !== null) appendGuardLogRow(data, toolName, stateDir, 'tdd-guard', { decision: 'rules-default', reason: rulesError });
+    // A write tool names one path; a Bash command names every path its write targets name (the unread ones pass).
+    const toolInput = data.toolInput || data.tool_input || {};
+    const rels = toolName === 'Bash' ? bashWriteRels(toolInput.command, cwd) : [relativeWritePath(data, cwd)];
+    const guarded = rels.filter((rel) => rel !== null && isGuardedSource(rel, rules));
+    if (guarded.length === 0) return null;
+    const state = readTddState(readPath);
+    for (const rel of guarded) {
+      let refusal = mode === null ? null : tddWriteRefusal(mode, state);
+      if (refusal === null && model) {
+        // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on.
+        const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
+        refusal = await modelTddRefusal({ rel, data, state, projectDir: directory });
+      }
+      if (refusal !== null) {
+        return {
+          continue: true,
+          hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal },
+        };
+      }
+    }
+    return null;
+  } catch { return null; }
+}
+
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   if (process.env.OMC_PLANNER_WRITE_GUARD !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
   try {
@@ -3410,6 +3497,28 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       },
     };
   } catch { return null; }
+}
+
+// Sandbox guard (sandbox_run, sandbox_batch, always on): a python or node program that imports a module on the deny list is refused, and
+// a bash run is refused when the Bash intercept (OMC_BASH_INTERCEPT) would refuse the same command. The role profiles of a sandbox
+// bash run are in evaluateRoleBashGuard. Fail-open: an error here passes the call.
+function evaluateSandboxGuard(toolName, data, stateDir) {
+  if (!SANDBOX_TOOL_PATTERN.test(toolName)) return null;
+  const rules = bashInterceptRules().rules;
+  try {
+    for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
+      const reason = sandboxImportDenial(run.language, run.code) ?? (run.language === 'bash' ? denyBashCommand(run.code, rules)?.reason : null);
+      if (!reason) continue;
+      appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'deny', reason: reason.slice(0, 300) });
+      return {
+        continue: true,
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+      };
+    }
+  } catch (error) {
+    appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
+  }
+  return null;
 }
 
 // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
@@ -3740,6 +3849,28 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
+    const sandboxDeny = evaluateSandboxGuard(toolName, data, stateDir);
+    if (sandboxDeny) {
+      sandboxDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('sandbox-guard', sandboxDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(sandboxDeny, data);
+      return;
+    }
+
+    // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory is not written by the model.
+    const integrityDeny = evaluateHookIntegrityGuard(toolName, data, directory, omcRoot);
+    if (integrityDeny) {
+      integrityDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('hook-integrity', integrityDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(integrityDeny, data);
+      return;
+    }
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory, stateDir);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
+      return;
+    }
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -3772,6 +3903,15 @@ async function main() {
       if (skillName) {
         const sid = typeof data.session_id === 'string' ? data.session_id
           : typeof data.sessionId === 'string' ? data.sessionId : '';
+        // A crystallized spec approved in deep-interview: an execution skill is refused while the approved spec differs on disk.
+        const specApproval = checkApprovedSpec(omcRoot, sid, skillName);
+        if (!specApproval.allowed) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: specApproval.reason },
+          }, data);
+          return;
+        }
         // Pass rawSkillName to distinguish OMC skills from project custom skills (issue #1581)
         const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
         const rawSkillName = typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
@@ -4123,13 +4263,44 @@ async function main() {
     // existed as prose in agents/explore.md. A full-file Read of an oversized file
     // is warned once and denied afterwards; targeted reads, small files,
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
-    const readBudget = evaluateReadBudget({
+    let readBudget = evaluateReadBudget({
       toolName,
       toolInput: data.toolInput || data.tool_input || {},
       stateDir,
       loadOmcConfig,
       cwd: directory,
     });
+    // OMC_READ_SKELETON=1 (see read-budget-preflight.mjs): the read is redirected to the skeleton file. When no skeleton can be
+    // written, the read falls back to the warn-then-deny gate below.
+    if (readBudget?.decision === 'skeleton') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      const displayName = relative(directory, readBudget.path) || readBudget.path;
+      let skeletonPath = null;
+      try {
+        skeletonPath = writeReadSkeleton(readBudget.path, omcRoot, displayName);
+      } catch {
+        // An unreadable file or an unwritable state root leaves the read to the gate below.
+      }
+      if (skeletonPath) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            updatedInput: { ...toolInput, file_path: skeletonPath },
+            additionalContext: `[OMC READ SKELETON] ${displayName} is large, so this read shows its skeleton. Bodies longer than 5 lines are elided; each marker gives the original range and the Read offset/limit that shows it. Edit the original file.`,
+          },
+        }, data);
+        return;
+      }
+      readBudget = evaluateReadBudget({
+        toolName,
+        toolInput,
+        stateDir,
+        allowSkeleton: false,
+        loadOmcConfig,
+        cwd: directory,
+      });
+    }
     if (readBudget?.decision === 'block') {
       emitPreToolUseOutput({
         continue: true,
@@ -4195,6 +4366,14 @@ async function main() {
         updatedToolInput = { ...bashInput, command: rewrite.command };
         rewriteNote = rewrite.note;
       }
+    }
+
+    // Opt-in rtk rewrite (OMC_RTK, rtk-rewrite.mjs): rtk shortens the command text that the model reads. One updatedInput per call, so it
+    // is skipped after an intercept rewrite. Not in auto mode (a changed input may be rejected there) and not on the Codex path (its
+    // updatedInput gets an allow decision).
+    if (toolName === 'Bash' && !updatedToolInput && data.permission_mode !== 'auto' && !isCodexPreToolUse(data)) {
+      const rtkCommand = rtkRewriteBashCommand(bashCommand, { stateDir });
+      if (rtkCommand !== null) updatedToolInput = { ...bashInput, command: rtkCommand };
     }
 
     // Carry any per-agent model injection (issue #3242) even when the advisory

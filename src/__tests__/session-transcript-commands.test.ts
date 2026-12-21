@@ -1,0 +1,558 @@
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { execFileSync } from 'child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { dirname, join, resolve } from 'path';
+import { encodeProjectPath } from '../utils/encode-project-path.js';
+import { sessionTimelineCommand } from '../cli/commands/session-timeline.js';
+import { sessionTurnsCommand } from '../cli/commands/session-turns.js';
+import { sessionUsageCommand } from '../cli/commands/session-usage.js';
+import { sessionCompareCommand } from '../cli/commands/session-compare.js';
+import { sessionExportCommand } from '../cli/commands/session-export.js';
+
+const SESSION = 'session-a';
+const repoRoot = process.cwd();
+
+type LogFn = (message?: unknown) => void;
+
+interface Logger {
+  log: Mock<LogFn>;
+  error: Mock<LogFn>;
+}
+
+function newLogger(): Logger {
+  return { log: vi.fn<LogFn>(), error: vi.fn<LogFn>() };
+}
+
+let root: string;
+let projectDir: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-session-commands-'));
+  process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+  process.env.OMC_STATE_DIR = join(root, 'omc-state');
+  projectDir = join(root, 'claude', 'projects', encodeProjectPath(repoRoot));
+});
+
+afterEach(() => {
+  delete process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.OMC_STATE_DIR;
+  // Windows can throw ENOTEMPTY on rmdir while handles linger; retry as the other session suites do.
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+});
+
+type Row = Record<string, unknown>;
+
+function writeJsonl(filePath: string, rows: Array<Row | string>): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, rows.map((row) => (typeof row === 'string' ? row : JSON.stringify(row))).join('\n') + '\n', 'utf-8');
+}
+
+function prompt(sessionId: string, ts: string, value: string): Row {
+  return { type: 'user', sessionId, cwd: repoRoot, timestamp: ts, message: { role: 'user', content: value } };
+}
+
+interface AssistantOptions {
+  usage?: Record<string, number>;
+  model?: string;
+  isSidechain?: boolean;
+}
+
+function assistant(sessionId: string, ts: string, messageId: string, content: unknown[], options: AssistantOptions = {}): Row {
+  return {
+    type: 'assistant',
+    sessionId,
+    cwd: repoRoot,
+    timestamp: ts,
+    isSidechain: options.isSidechain ?? false,
+    message: { id: messageId, role: 'assistant', model: options.model ?? 'model-a', content, usage: options.usage },
+  };
+}
+
+function text(value: string): Record<string, unknown> {
+  return { type: 'text', text: value };
+}
+
+function toolUse(id: string, name: string, input: Record<string, unknown>): Record<string, unknown> {
+  return { type: 'tool_use', id, name, input };
+}
+
+function resultRow(sessionId: string, ts: string, toolUseId: string, body: string): Row {
+  return {
+    type: 'user',
+    sessionId,
+    cwd: repoRoot,
+    timestamp: ts,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: body }] },
+  };
+}
+
+function compactRow(sessionId: string, ts: string): Row {
+  return { type: 'system', subtype: 'compact_boundary', sessionId, cwd: repoRoot, timestamp: ts };
+}
+
+function timelineRows(sessionId = SESSION): Row[] {
+  return [
+    prompt(sessionId, '2026-03-09T10:00:00.000Z', 'first request'),
+    assistant(sessionId, '2026-03-09T10:00:01.000Z', 'm1', [toolUse('t1', 'Bash', { command: 'ls' })]),
+    resultRow(sessionId, '2026-03-09T10:00:02.000Z', 't1', 'a.ts'),
+    assistant(sessionId, '2026-03-09T10:00:03.000Z', 'm2', [toolUse('t2', 'Read', { file_path: 'a.ts' })]),
+    compactRow(sessionId, '2026-03-09T10:00:04.000Z'),
+    prompt(sessionId, '2026-03-09T10:00:05.000Z', 'second request'),
+    assistant(sessionId, '2026-03-09T10:00:06.000Z', 'm3', [toolUse('t3', 'Edit', { file_path: 'a.ts' })]),
+    assistant(sessionId, '2026-03-09T10:00:07.000Z', 'm4', [toolUse('t4', 'Agent', { description: 'scan', prompt: 'look' })]),
+  ];
+}
+
+interface TimelineJson {
+  ts: string | null;
+  kind: string;
+  agent: string | null;
+}
+
+describe('omc session timeline', () => {
+  it('lists prompts, tool calls, compaction and subagent calls in time order', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), timelineRows());
+    const logger = newLogger();
+
+    const code = await sessionTimelineCommand(SESSION, { workingDirectory: repoRoot, json: true }, logger);
+
+    expect(code).toBe(0);
+    const events = JSON.parse(String(logger.log.mock.calls[0][0])) as TimelineJson[];
+    expect(events).toHaveLength(7);
+    expect(events.map((event) => event.kind)).toEqual(['prompt', 'tool', 'tool', 'compaction', 'prompt', 'tool', 'subagent']);
+    const times = events.map((event) => event.ts);
+    expect(times).toEqual([...times].sort());
+  });
+
+  it('skips a malformed line, keeps the other entries and says so in text output', async () => {
+    const rows = timelineRows();
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [...rows.slice(0, 2), '{"type": "assistant", broken', ...rows.slice(2)]);
+
+    const logger = newLogger();
+    await sessionTimelineCommand(SESSION, { workingDirectory: repoRoot }, logger);
+    const output = String(logger.log.mock.calls[0][0]);
+    expect(output).toContain('Skipped 1 malformed transcript line');
+    expect(output.split('\n').filter((line) => line.includes('[prompt]'))).toHaveLength(2);
+  });
+
+  it('adds subagent transcripts by default and leaves them out with subagents: false', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), timelineRows());
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-scan1.jsonl'), [
+      {
+        type: 'user', isSidechain: true, sessionId: SESSION, cwd: repoRoot,
+        timestamp: '2026-03-09T10:00:06.500Z', message: { role: 'user', content: 'look around' },
+      },
+      assistant(SESSION, '2026-03-09T10:00:06.600Z', 's1', [toolUse('st1', 'Grep', { pattern: 'x' })], { isSidechain: true }),
+    ]);
+
+    const withSubagents = newLogger();
+    await sessionTimelineCommand(SESSION, { workingDirectory: repoRoot, json: true }, withSubagents);
+    const events = JSON.parse(String(withSubagents.log.mock.calls[0][0])) as TimelineJson[];
+    expect(events).toHaveLength(9);
+    expect(events.filter((event) => event.agent === 'agent-scan1')).toHaveLength(2);
+
+    const withoutSubagents = newLogger();
+    await sessionTimelineCommand(SESSION, { workingDirectory: repoRoot, json: true, subagents: false }, withoutSubagents);
+    expect(JSON.parse(String(withoutSubagents.log.mock.calls[0][0]))).toHaveLength(7);
+  });
+
+  it('exits 1 with session not found for an unknown id', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), timelineRows());
+    const logger = newLogger();
+
+    const code = await sessionTimelineCommand('missing-session', { workingDirectory: repoRoot }, logger);
+
+    expect(code).toBe(1);
+    expect(logger.error).toHaveBeenCalledWith('session not found: missing-session');
+    expect(logger.log).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unknown project scope with exit 1', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), timelineRows());
+    const logger = newLogger();
+
+    const code = await sessionTimelineCommand(SESSION, { workingDirectory: repoRoot, project: 'some-name' }, logger);
+
+    expect(code).toBe(1);
+    expect(logger.error.mock.calls[0][0]).toContain('Unknown project scope');
+  });
+});
+
+function turnRows(sessionId = SESSION): Row[] {
+  return [
+    prompt(sessionId, '2026-03-09T10:00:00.000Z', 'one'),
+    assistant(sessionId, '2026-03-09T10:00:01.000Z', 'm1', [text('checking'), toolUse('t1', 'Bash', { command: 'ls' })]),
+    resultRow(sessionId, '2026-03-09T10:00:02.000Z', 't1', 'a.ts'),
+    assistant(sessionId, '2026-03-09T10:00:03.000Z', 'm2', [toolUse('t2', 'Read', { file_path: 'a.ts' })]),
+    prompt(sessionId, '2026-03-09T10:00:04.000Z', 'two'),
+    assistant(sessionId, '2026-03-09T10:00:05.000Z', 'm3', [toolUse('t3', 'Edit', { file_path: 'a.ts' })]),
+    resultRow(sessionId, '2026-03-09T10:00:06.000Z', 't3', 'ok'),
+    assistant(sessionId, '2026-03-09T10:00:07.000Z', 'm4', [text('done')]),
+  ];
+}
+
+interface TurnJson {
+  index: number;
+  toolCalls: number;
+  responseChars: number;
+}
+
+describe('omc session turns', () => {
+  it('prints one line per user turn with tool calls and response characters', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), turnRows());
+    const logger = newLogger();
+
+    const code = await sessionTurnsCommand(SESSION, { workingDirectory: repoRoot, json: true }, logger);
+
+    expect(code).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { turns: TurnJson[]; subagents: unknown };
+    expect(parsed.turns).toEqual([
+      expect.objectContaining({ index: 1, toolCalls: 2, responseChars: 8 }),
+      expect.objectContaining({ index: 2, toolCalls: 1, responseChars: 4 }),
+    ]);
+    expect(parsed.subagents).toBeNull();
+  });
+
+  it('counts the same turns with a compaction boundary and rewritten rows after it', async () => {
+    const rows = turnRows();
+    const rewritten = [
+      compactRow(SESSION, '2026-03-09T10:00:03.500Z'),
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'one'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1-rewritten', [text('checking'), toolUse('t1', 'Bash', { command: 'ls' })]),
+    ];
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [...rows.slice(0, 4), ...rewritten, ...rows.slice(4)]);
+    const logger = newLogger();
+
+    await sessionTurnsCommand(SESSION, { workingDirectory: repoRoot, json: true }, logger);
+
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { turns: TurnJson[] };
+    expect(parsed.turns.map((turn) => [turn.toolCalls, turn.responseChars])).toEqual([[2, 8], [1, 4]]);
+  });
+
+  it('keeps an answer with the same text at another time after a compaction', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'one'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [text('Done.')]),
+      compactRow(SESSION, '2026-03-09T10:00:02.000Z'),
+      prompt(SESSION, '2026-03-09T10:00:03.000Z', 'two'),
+      assistant(SESSION, '2026-03-09T10:00:09.000Z', 'm9', [text('Done.')]),
+    ]);
+    const logger = newLogger();
+    await sessionTurnsCommand(SESSION, { workingDirectory: repoRoot, json: true }, logger);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { turns: TurnJson[] };
+    expect(parsed.turns.map((turn) => turn.responseChars)).toEqual([5, 5]);
+  });
+
+  it('drops a row replayed after a second compaction when it was written in the segment between the boundaries', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'one'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [text('Alpha')]),
+      compactRow(SESSION, '2026-03-09T10:00:02.000Z'),
+      assistant(SESSION, '2026-03-09T10:00:03.000Z', 'm2', [text('Beta')]),
+      compactRow(SESSION, '2026-03-09T10:00:04.000Z'),
+      assistant(SESSION, '2026-03-09T10:00:03.000Z', 'm2-again', [text('Beta')]),
+    ]);
+    const logger = newLogger();
+    await sessionTurnsCommand(SESSION, { workingDirectory: repoRoot, json: true }, logger);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { turns: TurnJson[] };
+    // Alpha (5) and Beta (4) once each: the replay after the second boundary adds nothing.
+    expect(parsed.turns.map((turn) => turn.responseChars)).toEqual([9]);
+  });
+
+  it('exits 1 with session not found for an unknown id', async () => {
+    const logger = newLogger();
+    expect(await sessionTurnsCommand('missing-session', { workingDirectory: repoRoot }, logger)).toBe(1);
+    expect(logger.error).toHaveBeenCalledWith('session not found: missing-session');
+  });
+});
+
+const USAGE_A = { input_tokens: 10, output_tokens: 5, cache_creation_input_tokens: 2, cache_read_input_tokens: 100 };
+
+function usageRows(sessionId = SESSION): Row[] {
+  return [
+    prompt(sessionId, '2026-03-09T10:00:00.000Z', 'count tokens'),
+    assistant(sessionId, '2026-03-09T10:00:01.000Z', 'msg-1', [toolUse('u1', 'Bash', { command: 'ls' })], { usage: USAGE_A }),
+    assistant(sessionId, '2026-03-09T10:00:02.000Z', 'msg-1', [text('listing')], { usage: USAGE_A }),
+    assistant(sessionId, '2026-03-09T10:00:03.000Z', 'msg-2', [text('ok')], {
+      usage: { input_tokens: 1, output_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: 3 },
+    }),
+    assistant(sessionId, '2026-03-09T10:00:04.000Z', 'msg-3', [text('switch')], {
+      model: 'model-b',
+      usage: { input_tokens: 4, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+    }),
+    assistant(sessionId, '2026-03-09T10:00:05.000Z', 'msg-4', [text('side')], {
+      isSidechain: true,
+      usage: { input_tokens: 1000, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+    }),
+    assistant(sessionId, '2026-03-09T10:00:06.000Z', 'msg-5', [text('no usage')]),
+  ];
+}
+
+interface UsageTotalsJson {
+  input_tokens: number;
+  output_tokens: number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens: number;
+}
+
+interface UsageJson {
+  sessions: Array<{ sessionId: string; models: Record<string, UsageTotalsJson>; subagents: UsageTotalsJson | null }>;
+}
+
+describe('omc session usage', () => {
+  it('sums usage per session and model, counting a repeated message id once', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+
+    const code = await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true }, logger);
+
+    expect(code).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions[0].sessionId).toBe(SESSION);
+    expect(parsed.sessions[0].models['model-a']).toEqual({
+      input_tokens: 11, output_tokens: 7, cache_creation_input_tokens: 2, cache_read_input_tokens: 103,
+    });
+    expect(parsed.sessions[0].models['model-b']).toEqual({
+      input_tokens: 4, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
+    });
+  });
+
+  it('adds a subagents position from subagent transcripts and drops it with subagents: false', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-scan1.jsonl'), [
+      {
+        type: 'assistant', isSidechain: true, sessionId: SESSION, cwd: repoRoot, timestamp: '2026-03-09T10:00:07.000Z',
+        message: {
+          id: 's1', role: 'assistant', model: 'model-c', content: [text('sub')],
+          usage: { input_tokens: 3, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+        },
+      },
+    ]);
+
+    const withSubagents = newLogger();
+    await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true }, withSubagents);
+    const parsed = JSON.parse(String(withSubagents.log.mock.calls[0][0])) as UsageJson;
+    // The sidechain row of the main file (1000) and the subagent file (3) make the subagents position.
+    expect(parsed.sessions[0].subagents).toEqual({
+      input_tokens: 1003, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
+    });
+    expect(parsed.sessions[0].models['model-a'].input_tokens).toBe(11);
+
+    const withoutSubagents = newLogger();
+    await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, subagents: false }, withoutSubagents);
+    const plain = JSON.parse(String(withoutSubagents.log.mock.calls[0][0])) as UsageJson;
+    expect(plain.sessions[0].subagents).toBeNull();
+    expect(plain.sessions[0].models['model-a'].input_tokens).toBe(11);
+  });
+
+  it('exits 1 with session not found for an unknown session', async () => {
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: 'missing-session', workingDirectory: repoRoot }, logger)).toBe(1);
+    expect(logger.error).toHaveBeenCalledWith('session not found: missing-session');
+  });
+
+  it('lists each session once: subagent and agent-* transcripts are read with their session, not listed as sessions', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-scan1.jsonl'), [
+      assistant(SESSION, '2026-03-09T10:00:07.000Z', 's1', [text('sub')], { isSidechain: true, usage: USAGE_A }),
+    ]);
+    writeJsonl(join(projectDir, 'agent-old.jsonl'), [assistant(SESSION, '2026-03-09T10:00:08.000Z', 'o1', [text('old')], { usage: USAGE_A })]);
+    const logger = newLogger();
+
+    expect(await sessionUsageCommand({ workingDirectory: repoRoot, json: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions.map((session) => session.sessionId)).toEqual([SESSION]);
+    expect(await sessionTimelineCommand('agent-scan1', { workingDirectory: repoRoot }, newLogger())).toBe(1);
+  });
+
+  it('counts only the rows at or after --since', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, since: '2026-03-09T10:00:04.000Z', workingDirectory: repoRoot, json: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions[0].models['model-a']?.input_tokens ?? 0).toBe(0);
+    expect(parsed.sessions[0].models['model-b'].input_tokens).toBe(4);
+  });
+
+  it('reads every project with --project all', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ project: 'all', workingDirectory: repoRoot, json: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions.map((session) => session.sessionId)).toContain(SESSION);
+  });
+
+  it('rejects an unreadable --since value with exit 1', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, since: 'soon', workingDirectory: repoRoot }, logger)).toBe(1);
+    expect(logger.error.mock.calls[0][0]).toContain('Invalid --since');
+  });
+});
+
+describe('omc session compare', () => {
+  it('reports the difference in turns, Bash calls and time between two sessions', async () => {
+    writeJsonl(join(projectDir, 'session-a.jsonl'), [
+      prompt('session-a', '2026-03-09T10:00:00.000Z', 'a one'),
+      assistant('session-a', '2026-03-09T10:00:01.000Z', 'a1', [toolUse('a-t1', 'Bash', { command: 'ls' })]),
+    ]);
+    writeJsonl(join(projectDir, 'session-b.jsonl'), [
+      prompt('session-b', '2026-03-09T10:00:00.000Z', 'b one'),
+      assistant('session-b', '2026-03-09T10:00:01.000Z', 'b1', [toolUse('b-t1', 'Bash', { command: 'ls' })]),
+      assistant('session-b', '2026-03-09T10:00:02.000Z', 'b2', [toolUse('b-t2', 'Bash', { command: 'pwd' })]),
+      assistant('session-b', '2026-03-09T10:00:03.000Z', 'b3', [toolUse('b-t3', 'Bash', { command: 'date' })]),
+      prompt('session-b', '2026-03-09T10:05:00.000Z', 'b two'),
+      assistant('session-b', '2026-03-09T10:05:01.000Z', 'b4', [text('ok')]),
+    ]);
+    const logger = newLogger();
+
+    const code = await sessionCompareCommand('session-a', 'session-b', { workingDirectory: repoRoot, json: true }, logger);
+
+    expect(code).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as {
+      rows: Array<{ metric: string; a: number | null; b: number | null; delta: number | null }>;
+    };
+    expect(parsed.rows.find((row) => row.metric === 'tool:Bash')).toEqual({ metric: 'tool:Bash', a: 1, b: 3, delta: 2 });
+    expect(parsed.rows.find((row) => row.metric === 'turns')).toEqual({ metric: 'turns', a: 1, b: 2, delta: 1 });
+  });
+
+  it('measures the duration from parsed timestamps only, so a row with an empty timestamp does not start the span at 1970', async () => {
+    writeJsonl(join(projectDir, 'session-a.jsonl'), [
+      prompt('session-a', '2026-03-09T10:00:00.000Z', 'a one'),
+      assistant('session-a', '2026-03-09T10:01:00.000Z', 'a1', [text('ok')]),
+      { type: 'user', sessionId: 'session-a', cwd: repoRoot, timestamp: '', message: { role: 'user', content: 'odd' } },
+    ]);
+    writeJsonl(join(projectDir, 'session-b.jsonl'), [prompt('session-b', '2026-03-09T10:00:00.000Z', 'b one')]);
+    const logger = newLogger();
+
+    expect(await sessionCompareCommand('session-a', 'session-b', { workingDirectory: repoRoot, json: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { rows: Array<{ metric: string; a: number }> };
+    expect(parsed.rows.find((row) => row.metric === 'duration_seconds')?.a).toBe(60);
+  });
+
+  it('exits 1 with session not found when either id is unknown', async () => {
+    writeJsonl(join(projectDir, 'session-a.jsonl'), timelineRows('session-a'));
+    const logger = newLogger();
+    expect(await sessionCompareCommand('session-a', 'missing-session', { workingDirectory: repoRoot }, logger)).toBe(1);
+    expect(logger.error).toHaveBeenCalledWith('session not found: missing-session');
+  });
+});
+
+function exportRows(sessionId = SESSION): Row[] {
+  return [
+    prompt(sessionId, '2026-03-09T10:00:00.000Z', 'explain'),
+    assistant(sessionId, '2026-03-09T10:00:01.000Z', 'e1', [
+      { type: 'thinking', thinking: 'SECRET-THINK', signature: 'sig' },
+      text('visible answer'),
+      toolUse('e-t1', 'Bash', { command: 'cat big' }),
+    ]),
+    resultRow(sessionId, '2026-03-09T10:00:02.000Z', 'e-t1', 'x'.repeat(3000)),
+    prompt(sessionId, '2026-03-09T10:01:00.000Z', 'second'),
+    assistant(sessionId, '2026-03-09T10:01:01.000Z', 'e2', [text('bye')]),
+  ];
+}
+
+describe('omc session export', () => {
+  it('writes markdown with one heading per turn, no thinking text and tool results cut at 2000 characters', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
+    const logger = newLogger();
+
+    const code = await sessionExportCommand(SESSION, { workingDirectory: repoRoot }, logger);
+
+    expect(code).toBe(0);
+    const markdown = String(logger.log.mock.calls[0][0]);
+    expect(markdown.match(/^## Turn /gm)).toHaveLength(2);
+    expect(markdown).toContain('visible answer');
+    expect(markdown).not.toContain('SECRET-THINK');
+    expect(markdown).toContain('x'.repeat(2000));
+    expect(markdown).not.toContain('x'.repeat(2001));
+  });
+
+  it('keeps full tool results with --full', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
+    const logger = newLogger();
+
+    await sessionExportCommand(SESSION, { workingDirectory: repoRoot, full: true }, logger);
+
+    expect(String(logger.log.mock.calls[0][0])).toContain('x'.repeat(3000));
+  });
+
+  it('exports JSON without thinking blocks', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
+    const logger = newLogger();
+
+    await sessionExportCommand(SESSION, { workingDirectory: repoRoot, format: 'json' }, logger);
+
+    const output = String(logger.log.mock.calls[0][0]);
+    expect(output).not.toContain('SECRET-THINK');
+    expect((JSON.parse(output) as { turns: unknown[] }).turns).toHaveLength(2);
+  });
+
+  it('refuses to overwrite --out without --force and overwrites with it', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
+    const out = join(root, 'export.md');
+    writeFileSync(out, 'previous\n', 'utf-8');
+    const logger = newLogger();
+
+    expect(await sessionExportCommand(SESSION, { workingDirectory: repoRoot, out }, logger)).toBe(1);
+    expect(logger.error.mock.calls[0][0]).toContain('already exists');
+    expect(readFileSync(out, 'utf-8')).toBe('previous\n');
+
+    expect(await sessionExportCommand(SESSION, { workingDirectory: repoRoot, out, force: true }, logger)).toBe(0);
+    expect(readFileSync(out, 'utf-8')).toContain('## Turn 1');
+  });
+
+  it('rejects an unknown format and an unknown id with exit 1', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
+    const logger = newLogger();
+
+    expect(await sessionExportCommand(SESSION, { workingDirectory: repoRoot, format: 'xml' }, logger)).toBe(1);
+    expect(logger.error.mock.calls[0][0]).toContain('Unknown format');
+    expect(await sessionExportCommand('missing-session', { workingDirectory: repoRoot }, logger)).toBe(1);
+    expect(logger.error).toHaveBeenCalledWith('session not found: missing-session');
+  });
+});
+
+describe('transcript reader probe', () => {
+  it('--stats counts usage rows, repeated message ids, sidechain rows and compaction rows', () => {
+    const file = join(projectDir, `${SESSION}.jsonl`);
+    writeJsonl(file, [
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [text('a')], { usage: USAGE_A }),
+      assistant(SESSION, '2026-03-09T10:00:02.000Z', 'm1', [text('b')], { usage: USAGE_A }),
+      assistant(SESSION, '2026-03-09T10:00:03.000Z', 'm2', [text('c')], { isSidechain: true }),
+      compactRow(SESSION, '2026-03-09T10:00:04.000Z'),
+    ]);
+
+    const output = execFileSync(process.execPath, [resolve(repoRoot, 'scripts/lib/transcript-reader.mjs'), '--stats', file], {
+      encoding: 'utf-8',
+    });
+
+    expect(JSON.parse(output)).toMatchObject({
+      lines: 4, skipped: 0, usageRows: 2, repeatedMessageIds: 1, sidechainRows: 1, compactBoundaries: 1,
+      usageKeys: expect.arrayContaining(['input_tokens', 'cache_read_input_tokens']),
+    });
+  });
+});
+
+describe('session history command surface', () => {
+  it('lists the nine session subcommands', async () => {
+    // Importing the CLI parses argv unless the skip flag is set at import time.
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    const { buildProgram } = await import('../cli/index.js');
+    vi.unstubAllEnvs();
+    const session = buildProgram().commands.find((command) => command.name() === 'session');
+    expect(session?.commands.map((command) => command.name()).sort()).toEqual(
+      ['compare', 'discover', 'export', 'friction', 'import', 'search', 'timeline', 'turns', 'usage'],
+    );
+  });
+
+  it('registers the memory subcommands', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    const { buildProgram } = await import('../cli/index.js');
+    vi.unstubAllEnvs();
+    const memory = buildProgram().commands.find((command) => command.name() === 'memory');
+    expect(memory?.commands.map((command) => command.name())).toEqual(expect.arrayContaining(['rebuild', 'view', 'clear', 'skills']));
+  });
+
+});

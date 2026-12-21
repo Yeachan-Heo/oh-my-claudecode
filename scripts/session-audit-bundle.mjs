@@ -1,0 +1,343 @@
+#!/usr/bin/env node
+// Session audit bundle: the evidence an independent critic reads to check the premises of a session.
+//
+//   node scripts/session-audit-bundle.mjs --session <id> [--cwd <dir>] [--focus <text>] [--child]
+//   node scripts/session-audit-bundle.mjs --transcript <file.jsonl> [...same options]
+//
+// The bundle holds the user requests, the tool calls with the start of their results, the subagent transcripts of the
+// session (each entry carries `agent`), the git state of the workspace and the files the session wrote. It holds no
+// assistant prose and no reasoning, so the critic judges the work and not the story told about it. Every string goes
+// through mask() (scripts/provider/lib/redact.cjs) before it is written. Long text is stored as an array of chunks, so
+// no line of the file is longer than about 1200 characters; the critic reads the file with Read, which cuts long lines.
+//
+// The script always writes the bundle to a file. stdout gets one JSON line with the path, the hash, the control token
+// and the counts. It also writes <state root>/audits/<id>/pending.json {sessionId, controlToken, bundlePath, ts}; the
+// verdict script (session-audit-verdict.mjs) checks the control token against it.
+// --child (variant C): the bundle is also sent to a fresh claude child and its answer is judged (session-audit-verdict.mjs).
+// Exit codes: 0 written (and judged ok with --child), 1 the child failed, 2 usage error or no transcript, 3 the child's
+// answer is invalid (nothing written).
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { createRequire } from 'node:module';
+import { basename, dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { readTranscript } from './lib/transcript-reader.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
+import { AUDIT_MODEL, AUDIT_ROLE, childPrompt } from './lib/session-audit-prompt.mjs';
+import { judgeAnswer } from './session-audit-verdict.mjs';
+
+hardenWindowsExeSearch();
+
+const require = createRequire(import.meta.url);
+const { mask } = require('./provider/lib/redact.cjs');
+const { controlToken } = require('./provider/lib/advisor-verdict.cjs');
+const { runClaudeChild } = require('./provider/lib/claude-child.cjs');
+
+// Limits of the bundle in characters (the total stays under 120 000 characters).
+export const LIMITS = Object.freeze({
+  requestChars: 8000,
+  requestsTotal: 24000,
+  traceEntries: 160,
+  traceChars: 60000,
+  toolResultChars: 1500,
+  targetChars: 200,
+  statusChars: 6000,
+  diffChars: 30000,
+  artifactPaths: 40,
+  focusChars: 2000,
+  totalChars: 120000,
+});
+
+// Edits of files by the session: their targets are the artifact paths of the bundle.
+const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+
+// Longest encoded text in one chunk (a chunk is one JSON string; the file keeps every line under 2000 characters).
+const CHUNK_CHARS = 1200;
+
+export class UsageError extends Error {}
+
+// The child claude call failed (start, time limit, exit code or an answer without a result).
+export class ChildError extends Error {}
+
+// Text split into chunks whose encoded length is at most CHUNK_CHARS. `<` and `>` are written as \u003c and \u003e
+// (6 characters each), see writeAuditBundle.
+export function chunks(text) {
+  const out = [];
+  let current = '';
+  let size = 0;
+  for (const ch of String(text ?? '')) {
+    const encoded = ch === '<' || ch === '>' ? 6 : JSON.stringify(ch).length - 2;
+    if (size + encoded > CHUNK_CHARS) {
+      out.push(current);
+      current = '';
+      size = 0;
+    }
+    current += ch;
+    size += encoded;
+  }
+  if (current) out.push(current);
+  return out;
+}
+
+// Text without its private blocks (OMC_PRIVATE_TAGS=1), masked, cut to max characters; the number of cut characters is reported.
+function capped(text, max) {
+  const shown = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(text ?? '') : (text ?? '');
+  const masked = mask(shown);
+  if (masked.length <= max) return { text: masked, truncatedChars: 0 };
+  return { text: masked.slice(0, max), truncatedChars: masked.length - max };
+}
+
+function gitOut(cwd, args) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000, env: { ...process.env, LC_ALL: 'C' } });
+  return r.status === 0 ? r.stdout : null;
+}
+
+// Git state of the workspace: `git status --porcelain` and `git diff HEAD`, both limited. Outside git: { kind: 'not_git' }.
+export function workspaceOf(cwd) {
+  if (gitOut(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return { kind: 'not_git' };
+  const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', LIMITS.statusChars);
+  const diff = capped(gitOut(cwd, ['diff', 'HEAD']) ?? '', LIMITS.diffChars);
+  return {
+    kind: 'git',
+    status: chunks(status.text),
+    statusTruncatedChars: status.truncatedChars,
+    diff: chunks(diff.text),
+    diffTruncatedChars: diff.truncatedChars,
+  };
+}
+
+// The user requests of the main session: text the user typed. Subagent entries, and meta text (isMeta, the compact summary
+// written by the assistant), are not requests of the user.
+function requestsOf(entries) {
+  const requests = [];
+  let used = 0;
+  let dropped = 0;
+  for (const entry of entries) {
+    if (entry.kind !== 'user' || entry.agent) continue;
+    const first = capped(entry.text, LIMITS.requestChars);
+    let text = first.text;
+    let cut = first.truncatedChars;
+    if (!text.trim()) continue;
+    const room = LIMITS.requestsTotal - used;
+    if (room <= 0) { dropped += 1; continue; }
+    if (text.length > room) { cut += text.length - room; text = text.slice(0, room); }
+    used += text.length;
+    requests.push({ ts: entry.ts, text: chunks(text), ...(cut ? { truncatedChars: cut } : {}) });
+  }
+  return { requests, dropped };
+}
+
+// Tool calls in time order, each with the result that answers it; compaction markers are kept as their own entries.
+function traceCandidates(entries) {
+  const results = new Map();
+  for (const entry of entries) if (entry.kind === 'tool_result' && entry.toolUseId) results.set(entry.toolUseId, entry);
+  const candidates = [];
+  for (const entry of entries) {
+    if (entry.kind === 'compaction') candidates.push({ ts: entry.ts, kind: 'compaction', tool: null, agent: entry.agent, target: null, result: null });
+    if (entry.kind !== 'tool_use') continue;
+    const answer = results.get(entry.toolUseId);
+    candidates.push({ ts: entry.ts, kind: 'tool', tool: entry.tool, agent: entry.agent, target: entry.target, result: answer ? answer.text : null });
+  }
+  return candidates
+    .map((candidate, index) => ({ candidate, index }))
+    .sort((a, b) => ((a.candidate.ts ?? '') < (b.candidate.ts ?? '') ? -1 : (a.candidate.ts ?? '') > (b.candidate.ts ?? '') ? 1 : a.index - b.index))
+    .map((item) => item.candidate);
+}
+
+// The newest trace entries that fit both the entry count and the character budget; the rest is counted as dropped.
+function traceOf(candidates, budget) {
+  const kept = [];
+  let used = 0;
+  for (let i = candidates.length - 1; i >= 0 && kept.length < LIMITS.traceEntries; i -= 1) {
+    const c = candidates[i];
+    const target = c.target ? capped(c.target, LIMITS.targetChars).text : null;
+    const shown = c.result === null || process.env.OMC_PRIVATE_TAGS !== '1' ? c.result : stripPrivate(c.result);
+    const masked = shown === null ? null : mask(shown);
+    const excerpt = masked ? masked.slice(0, LIMITS.toolResultChars) : '';
+    const cost = (target ?? '').length + excerpt.length;
+    if (used + cost > budget) break;
+    used += cost;
+    const entry = { ts: c.ts, kind: c.kind, tool: c.tool, agent: c.agent ?? null, target, resultChars: masked ? masked.length : 0 };
+    if (masked && masked.length > LIMITS.toolResultChars) entry.truncatedChars = masked.length - LIMITS.toolResultChars;
+    entry.result = chunks(excerpt);
+    kept.unshift(entry);
+  }
+  return { trace: kept, dropped: candidates.length - kept.length, chars: used };
+}
+
+// Files written by the session, unique, in order of first write.
+function artifactPathsOf(entries) {
+  const seen = new Set();
+  const paths = [];
+  for (const entry of entries) {
+    if (entry.kind !== 'tool_use' || !WRITE_TOOLS.has(entry.tool) || !entry.target) continue;
+    const path = capped(entry.target, LIMITS.targetChars).text;
+    if (seen.has(path)) continue;
+    seen.add(path);
+    paths.push(path);
+    if (paths.length >= LIMITS.artifactPaths) break;
+  }
+  return paths;
+}
+
+// The bundle object. entries: the entries of the main transcript and of its subagent transcripts.
+export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus = '', token = controlToken() }) {
+  const focusText = capped(focus, LIMITS.focusChars).text;
+  const { requests, dropped: droppedRequests } = requestsOf(entries);
+  const workspace = workspaceOf(cwd);
+  const artifactPaths = artifactPathsOf(entries);
+  const fixedChars = focusText.length
+    + requests.reduce((sum, r) => sum + r.text.join('').length, 0)
+    + (workspace.kind === 'git' ? workspace.status.join('').length + workspace.diff.join('').length : 0)
+    + artifactPaths.reduce((sum, p) => sum + p.length, 0);
+  const traceBudget = Math.max(0, Math.min(LIMITS.traceChars, LIMITS.totalChars - fixedChars));
+  const { trace, dropped: droppedEntries } = traceOf(traceCandidates(entries), traceBudget);
+  const body = {
+    schema: 'omc.session-audit.bundle/1',
+    sessionId,
+    focus: chunks(focusText),
+    userRequests: requests,
+    droppedRequests,
+    trace,
+    droppedEntries,
+    skippedLines,
+    workspace,
+    artifactPaths,
+    controlToken: token,
+  };
+  const bundleHash = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+  return { ...body, bundleHash };
+}
+
+function parseArgs(argv) {
+  const opts = { session: null, transcript: null, cwd: process.cwd(), focus: '', child: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const flag = argv[i];
+    const value = () => {
+      const v = argv[i + 1];
+      if (v === undefined) throw new UsageError(`${flag} needs a value`);
+      i += 1;
+      return v;
+    };
+    switch (flag) {
+      case '--session': opts.session = value(); break;
+      case '--transcript': opts.transcript = value(); break;
+      case '--cwd': opts.cwd = value(); break;
+      case '--focus': opts.focus = value(); break;
+      case '--child': opts.child = true; break;
+      default: throw new UsageError(`unknown argument: ${flag}`);
+    }
+  }
+  if (!opts.session && !opts.transcript) throw new UsageError('give --session <id> or --transcript <file>');
+  return opts;
+}
+
+function findTranscript(sessionId, env) {
+  const projects = join(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects');
+  if (!existsSync(projects)) return null;
+  for (const project of readdirSync(projects).sort()) {
+    const file = join(projects, project, `${sessionId}.jsonl`);
+    if (existsSync(file)) return file;
+  }
+  return null;
+}
+
+// Subagent transcripts of the session: <session dir>/<id>/subagents/agent-*.jsonl next to the main transcript.
+function subagentFiles(transcript, sessionId) {
+  const dir = join(dirname(transcript), sessionId, 'subagents');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((name) => /^agent-.+\.jsonl$/.test(name))
+    .sort()
+    .map((name) => ({ file: join(dir, name), agent: name.replace(/\.jsonl$/, '') }));
+}
+
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+// Writes the bundle and pending.json. Returns the one-line summary for stdout.
+export async function writeAuditBundle(opts, env = process.env) {
+  let transcript = opts.transcript ? resolve(opts.transcript) : null;
+  const sessionId = opts.session ?? basename(transcript).replace(/\.jsonl$/, '');
+  if (!SESSION_ID.test(sessionId)) throw new UsageError(`invalid session id: ${sessionId}`);
+  if (opts.session) transcript = findTranscript(sessionId, env);
+  if (!transcript || !existsSync(transcript)) throw new UsageError(`session audit: transcript not found for ${sessionId}`);
+
+  const main = await readTranscript(transcript);
+  const entries = [...main.entries];
+  let skippedLines = main.skipped;
+  for (const sub of subagentFiles(transcript, sessionId)) {
+    const part = await readTranscript(sub.file, { agent: sub.agent });
+    entries.push(...part.entries);
+    skippedLines += part.skipped;
+  }
+
+  const cwd = resolve(opts.cwd);
+  const auditDir = join(await resolveOmcStateRoot(cwd), 'audits', sessionId);
+  const bundlePath = join(auditDir, 'bundle.json');
+  const bundle = buildBundle({ entries, skippedLines, sessionId, cwd, focus: opts.focus });
+  // Angle brackets as JSON escapes: a bundle line cannot close a tag of the prompt that wraps it.
+  const text = `${JSON.stringify(bundle, null, 2).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')}\n`;
+  mkdirSync(auditDir, { recursive: true, mode: 0o700 });
+  writeFileSync(bundlePath, text, { mode: 0o600 });
+  writeFileSync(join(auditDir, 'pending.json'), `${JSON.stringify({ sessionId, controlToken: bundle.controlToken, bundlePath, ts: new Date().toISOString() })}\n`, { mode: 0o600 });
+
+  return {
+    sessionId,
+    bundlePath,
+    bundleHash: bundle.bundleHash,
+    controlToken: bundle.controlToken,
+    requests: bundle.userRequests.length,
+    trace: bundle.trace.length,
+    subagentEntries: bundle.trace.filter((e) => e.agent).length,
+    droppedEntries: bundle.droppedEntries,
+    skippedLines,
+    bytes: Buffer.byteLength(text),
+  };
+}
+
+// Variant C: the bundle goes to a fresh claude child through the shared launcher; its answer is checked by the verdict
+// script's judgeAnswer, the same check as the SubagentStop hook. The child has no tools and no session.
+async function askAuditChild(opts, summary, env) {
+  const child = await runClaudeChild({
+    env,
+    role: AUDIT_ROLE,
+    model: AUDIT_MODEL,
+    prompt: childPrompt({ token: summary.controlToken, bundleText: readFileSync(summary.bundlePath, 'utf8') }),
+  });
+  if (child.timedOut) throw new ChildError('claude child stopped at the time limit');
+  if (child.error || child.code !== 0) throw new ChildError(`claude child failed (${child.error || `exit ${child.code ?? child.signal}`})`);
+  let answer;
+  try { answer = JSON.parse(child.stdout); } catch { throw new ChildError('claude child gave no JSON answer'); }
+  if (!answer || typeof answer !== 'object' || answer.is_error || typeof answer.result !== 'string') {
+    throw new ChildError('claude child answered with an error');
+  }
+  return judgeAnswer({ sessionId: summary.sessionId, cwd: resolve(opts.cwd), answer: answer.result });
+}
+
+async function main(argv) {
+  try {
+    const opts = parseArgs(argv);
+    const summary = await writeAuditBundle(opts);
+    const out = opts.child ? { ...summary, ...(await askAuditChild(opts, summary, process.env)) } : summary;
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+    return out.status === 'invalid' ? 3 : 0;
+  } catch (error) {
+    if (error instanceof UsageError) {
+      process.stderr.write(`session audit: ${error.message}\n`);
+      return 2;
+    }
+    if (error instanceof ChildError) {
+      process.stderr.write(`session audit: ${error.message}\n`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
+}

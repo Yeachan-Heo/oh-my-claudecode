@@ -15,7 +15,7 @@
 
 import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
-import { devUnwrap, parseGetopt, perlInPlaceFiles, sedInPlaceFiles } from './dev-guard.mjs';
+import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
 import { tokenizeBash } from './shell-parse.mjs';
 
 export const BASH_INTERCEPT_RULES = Object.freeze(['cat', 'sed', 'tail', 'tail-strip', 'head', 'search']);
@@ -81,7 +81,7 @@ function catReason(segments) {
 
 // sed -i and perl -i, in any segment. A command fed by xargs gets the placeholder as its last operand, so that its file list is read from its input.
 function inPlaceReason(segment) {
-  const unwrapped = devUnwrap(segment.words);
+  const unwrapped = unwrapCommand(segment.words);
   if (!unwrapped) return null;
   const operands = unwrapped.xargs ? [...unwrapped.args, XARGS_INPUT] : unwrapped.args;
   if (unwrapped.name === 'sed' && sedInPlaceFiles(operands).length > 0) return `${PREFIX} sed -i edits files in place. Use the Edit tool for the change.`;
