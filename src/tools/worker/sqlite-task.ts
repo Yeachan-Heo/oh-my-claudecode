@@ -148,17 +148,6 @@ function coerceIntegerKey(key: string, label: string): number | bigint {
   return Number.isSafeInteger(asNumber) ? asNumber : BigInt(trimmed);
 }
 
-/** The key as the primary key column type expects it, so an integer key compares as an integer. */
-function coerceLookupValue(key: string, type: string): Binding {
-  const normalized = type.trim().toUpperCase();
-  if (normalized.includes('INT')) return coerceIntegerKey(key, `Primary key '${key}'`);
-  if (normalized.includes('REAL') || normalized.includes('FLOA') || normalized.includes('DOUB')) {
-    const parsed = Number(key);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return key;
-}
-
 /** SQLite integer values are signed 64-bit; a larger key can be bound only as text. */
 const INT64_MIN = -(2n ** 63n);
 const INT64_MAX = 2n ** 63n - 1n;
@@ -171,17 +160,17 @@ function isInt64Key(key: string): boolean {
 }
 
 /**
- * The values to try, in order, for a primary key lookup. A column with no declared type, a BLOB type, or `ANY` (a STRICT
- * table gives it no affinity) does not match an integer against the text '2'. So an integer-looking key within SQLite's
- * signed 64-bit range is tried as an integer first, then as text.
+ * The values to try, in order, for a primary key lookup. A column with a declared type (INTEGER, REAL, NUMERIC…) applies
+ * its affinity to a bound key, so the original string is bound and SQLite converts it; a JavaScript conversion would
+ * disagree with SQLite (Number('0x10') is 16, but SQLite keeps '0x10' as text) and would reject a legal text key such as
+ * 'abc' in an INT column. Only a column with no affinity (no declared type, a BLOB type, or `ANY` in a STRICT table) needs
+ * the integer candidate, because it does not convert the text '2' to the stored integer 2.
  */
 function lookupCandidates(key: string, type: string): Binding[] {
   const normalized = type.trim().toUpperCase();
   const noAffinity = normalized === '' || normalized === 'ANY' || normalized.includes('BLOB');
-  if (noAffinity && isInt64Key(key)) {
-    return [coerceIntegerKey(key, `Primary key '${key}'`), key];
-  }
-  return [coerceLookupValue(key, type)];
+  if (!noAffinity) return [key];
+  return isInt64Key(key) ? [coerceIntegerKey(key, `Primary key '${key}'`), key] : [key];
 }
 
 /**

@@ -235,6 +235,39 @@ describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
     }
   });
 
+  run('lets SQLite affinity convert a key instead of coercing it in JavaScript', () => {
+    const path = fixture(`affinity-${engine}.db`, (db) => {
+      db.exec(
+        'CREATE TABLE reals (k REAL PRIMARY KEY, v TEXT); ' +
+          "INSERT INTO reals VALUES (16, 'number sixteen'), ('0x10', 'text hex'); " +
+          'CREATE TABLE ints (k INT PRIMARY KEY, v TEXT); ' +
+          "INSERT INTO ints VALUES (2, 'number two'), ('abc', 'text abc');",
+      );
+    });
+    // Number('0x10') is 16, but SQLite keeps the text '0x10', so a numeric binding would return the wrong row.
+    expect(runSqliteOperation({ op: 'row', path, table: 'reals', key: '0x10' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['0x10', 'text hex'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'reals', key: '16' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['16', 'number sixteen'],
+    });
+    // An INT column can hold a text key, and an integer-only conversion would refuse to look it up.
+    expect(runSqliteOperation({ op: 'row', path, table: 'ints', key: 'abc' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['abc', 'text abc'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'ints', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['2', 'number two'],
+    });
+  });
+
   run('reads a WITHOUT ROWID table by its text primary key, and returns null for a missing key', () => {
     const path = fixture(`wr-${engine}.db`, (db) => {
       db.exec("CREATE TABLE wr (code TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO wr VALUES ('A1', 'alpha');");
