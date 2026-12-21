@@ -1807,6 +1807,53 @@ describe('PR fleet sweep', () => {
     expect(live.get(91)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
+  it('keeps a release claim active across an intervening rearm and record', () => {
+    writeStopped({ 90: 4 });
+    const live = new Map([[90, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[90, BOTH]]), live, []);
+    const healthy = sweepRunner(new Map(), live, []);
+    const path = join(stateDir, 'pr-fleet.json');
+    let held: ReturnType<typeof acquireFileLockSync> = null;
+    let raced = false;
+    const runner: GhRunner = (args) => {
+      const removeTakeover = args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_TAKEOVER_LABEL);
+      if (!raced && removeTakeover) {
+        raced = true;
+        rearmFleetPr({ stateDir, gh: base, settings: SETTINGS, now: NOW + 1000, enabled: true }, 'o/r', 90);
+        recordFleetRound(
+          { stateDir, gh: base, settings: { maxRounds: 1, autoReleaseDays: 3 }, now: NOW + 2000, enabled: true },
+          { repo: 'o/r', pr: 90, round: 1, verdict: 'progress' },
+        );
+        held = acquireFileLockSync(lockPathFor(path));
+      }
+      return base(args);
+    };
+
+    try {
+      expect(() => sweepFleetPrs(
+        { stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true, stateLockTimeoutMs: 50 }, 'o/r',
+      )).toThrow(/Failed to acquire file lock/);
+    } finally {
+      releaseFileLockSync(held!);
+    }
+    const racedEntry = readFleetState(stateDir).prs['o/r#90'];
+    expect(racedEntry).toMatchObject({ takeover: true, releasePending: true });
+    expect(racedEntry.releasePendingToken).toBeDefined();
+    expect(racedEntry.needsHumanAt).not.toBeNull();
+    expect(live.get(90)?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
+    expect(live.get(90)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+
+    sweepFleetPrs({ stateDir, gh: healthy, settings: SETTINGS, now: NOW + 5000, enabled: true }, 'o/r');
+    const recovered = readFleetState(stateDir).prs['o/r#90'];
+    expect(recovered.takeover).toBe(true);
+    expect(recovered.releasePending).toBeUndefined();
+    expect(recovered.releasePendingToken).toBeUndefined();
+    expect(recovered.rearmPending).toBeUndefined();
+    expect(live.get(90)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(live.get(90)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
   it('retains a repair after takeover-label loop exhaustion and recovers on a healthy sweep', () => {
     mkdirSync(stateDir, { recursive: true });
     const oldArm = new Date(NOW - 30 * DAY).toISOString();
