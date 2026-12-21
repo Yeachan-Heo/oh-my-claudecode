@@ -4,7 +4,8 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { spawn } from 'child_process';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,6 +25,7 @@ import {
   readLedger,
   readSchedule,
   readSkillUsage,
+  recordSessionStart,
   recordSkillUsage,
   restoreSkill,
   setSkillFlag,
@@ -422,6 +424,59 @@ describe('restore and archive (review fix)', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('refuses to restore over a dangling symlink and leaves both entries untouched', () => {
+    const path = writeUserSkill('dangling', 'extracted', NOW - 60 * DAY);
+    const bytes = readFileSync(path, 'utf8');
+    const archive = archiveSkill(path, NOW);
+    symlinkSync(join(tmp, 'missing-target'), path);
+
+    expect(() => restoreSkill(archive, path, NOW)).toThrow(/already exists/);
+    expect(lstatSync(path).isSymbolicLink()).toBe(true);
+    expect(readFileSync(archive, 'utf8')).toBe(bytes);
+  });
+
+  it('holds the archive allocation lock while choosing a target and moving the file', async () => {
+    const path = writeUserSkill('locked-archive', 'extracted', NOW - 60 * DAY);
+    const lockPath = join(skillCuratorPaths().archiveDir, 'archive-allocation.lock');
+    const holder = spawn(process.execPath, ['-e', `
+      const fs = require('fs');
+      const path = require('path');
+      const { lockPath, source } = JSON.parse(process.argv[1]);
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+      const fd = fs.openSync(lockPath, 'wx');
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+      setTimeout(() => {
+        const sourceStillThere = fs.existsSync(source);
+        fs.closeSync(fd);
+        fs.unlinkSync(lockPath);
+        process.stdout.write(JSON.stringify({ sourceStillThere }));
+      }, 150);
+    `, JSON.stringify({ lockPath, source: path })], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let holderOutput = '';
+    holder.stdout.setEncoding('utf8').on('data', (chunk: string) => { holderOutput += chunk; });
+    const holderExit = new Promise<void>((resolve, reject) => {
+      holder.once('error', reject);
+      holder.once('exit', () => resolve());
+    });
+    try {
+      const deadline = Date.now() + 2000;
+      while (!existsSync(lockPath) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(existsSync(lockPath)).toBe(true);
+
+      const archive = archiveSkill(path, NOW);
+
+      await holderExit;
+      expect(JSON.parse(holderOutput)).toEqual({ sourceStillThere: true });
+      expect(existsSync(archive)).toBe(true);
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      holder.kill('SIGKILL');
+      rmSync(lockPath, { force: true });
+    }
+  });
+
   it('finds the latest archive of a skill by its path when another nested skill has the same file name', () => {
     const a = join(userDir, 'a', 'SKILL.md');
     const b = join(userDir, 'b', 'SKILL.md');
@@ -450,6 +505,31 @@ describe('restore and archive (review fix)', () => {
     expect(listArchived()).toEqual([]);
     expect(readLedger().find((row) => row.action === 'purge')?.sha256)
       .toBe(createHash('sha256').update(skillBody('purge', 'extracted')).digest('hex'));
+  });
+});
+
+describe('session start observation (review fix)', () => {
+  it('starts observation on the first opted-in session and keeps it within the observation gap', () => {
+    recordSessionStart(NOW);
+
+    expect(readSchedule()).toEqual({ lastRunAt: null, sessionStartAt: NOW, trackingStartedAt: NOW });
+
+    recordSessionStart(NOW + 3 * DAY);
+
+    expect(readSchedule()).toEqual({ lastRunAt: null, sessionStartAt: NOW + 3 * DAY, trackingStartedAt: NOW });
+  });
+
+  it('starts a new observation run after a gap and ignores session starts while the switch is off', () => {
+    recordSessionStart(NOW);
+
+    recordSessionStart(NOW + 8 * DAY);
+
+    expect(readSchedule()).toEqual({ lastRunAt: null, sessionStartAt: NOW + 8 * DAY, trackingStartedAt: NOW + 8 * DAY });
+
+    delete process.env.OMC_SKILL_CURATOR;
+    recordSessionStart(NOW + 20 * DAY);
+
+    expect(readSchedule()).toEqual({ lastRunAt: null, sessionStartAt: NOW + 8 * DAY, trackingStartedAt: NOW + 8 * DAY });
   });
 });
 

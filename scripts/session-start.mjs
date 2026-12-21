@@ -8,6 +8,7 @@
 
 import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync, symlinkSync, lstatSync, readlinkSync, unlinkSync, renameSync, statSync } from 'fs';
 import { fork, spawn } from 'child_process';
+import { createRequire } from 'module';
 import { performance } from 'node:perf_hooks';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
@@ -1770,6 +1771,22 @@ ${cleanBlock(summary)}
   }
 }
 
+/**
+ * Skill curator (opt-in OMC_SKILL_CURATOR=1): a session start advances the observation clock kept in the global
+ * curator state, so the idle clock counts observed sessions. Best-effort: a missing bundle or state error never breaks
+ * session start.
+ */
+function recordSkillCuratorSessionStart() {
+  if (process.env.OMC_SKILL_CURATOR !== '1') return;
+  try {
+    const require = createRequire(import.meta.url);
+    const bridge = require('../dist/hooks/skill-bridge.cjs');
+    bridge.recordSessionStart(Date.now());
+  } catch {
+    // Curator tracking is best-effort; session start continues without it.
+  }
+}
+
 async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
@@ -1777,6 +1794,8 @@ async function main() {
     const input = await readStdin();
     let data = {};
     try { data = JSON.parse(input); } catch {}
+
+    recordSkillCuratorSessionStart();
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);

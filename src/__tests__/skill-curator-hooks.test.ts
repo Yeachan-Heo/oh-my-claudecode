@@ -3,7 +3,7 @@
  * own temporary home and OMC_HOME.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -16,6 +16,7 @@ import { spawnSync } from 'child_process';
 import { setSkillFlag } from '../hooks/learner/curator.js';
 
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
+const SESSION_START_SCRIPT = join(process.cwd(), 'scripts', 'session-start.mjs');
 
 let tmp = '';
 let homeDir = '';
@@ -133,6 +134,31 @@ describe('skill curator lock guard through a symlink', () => {
 
     expect(decisionOf(result)).toBe('deny');
     expect(result.stdout).toMatch(/omc skill-curator unlock/);
+  });
+});
+
+describe('session start observation (review fix)', () => {
+  it('records the observation run start on SessionStart when OMC_SKILL_CURATOR=1', () => {
+    const sessionProject = join(tmp, 'session-project');
+    mkdirSync(sessionProject, { recursive: true });
+    writeFileSync(join(sessionProject, '.omc-workspace'), '{}');
+    const statePath = join(omcHome, 'state', 'skill-curator', 'state.json');
+    rmSync(statePath, { force: true });
+    const startedAt = Date.now();
+
+    const result = spawnSync(process.execPath, [SESSION_START_SCRIPT], {
+      cwd: sessionProject,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'ses-curator-start', cwd: sessionProject }),
+      env: hookEnv({ OMC_SKILL_CURATOR: '1', OMC_NOTIFY: '0', OMC_HOOK_BACKGROUND_CHILD: '1', OMC_DISABLE_MULTIREPO: '1' }),
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: true,
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    const schedule = JSON.parse(readFileSync(statePath, 'utf8')) as { sessionStartAt: number; trackingStartedAt: number };
+    expect(schedule.sessionStartAt).toBeGreaterThanOrEqual(startedAt);
+    expect(schedule.trackingStartedAt).toBe(schedule.sessionStartAt);
   });
 });
 

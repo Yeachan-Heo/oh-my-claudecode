@@ -5,7 +5,7 @@
  * State lives under the global OMC state directory, outside every skill directory, so the skill finder never sees it.
  */
 
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { basename, dirname, join } from 'path';
 
@@ -257,6 +257,17 @@ export function archiveStamp(now: number): string {
 /** Archive file name: `<stamp>_<skill file name>`, with `-<n>` before the underscore when the stamp repeats. */
 const ARCHIVE_NAME = /^\d{4}-\d{2}-\d{2}T[\d-]+Z(?:-\d+)?_(.+\.md)$/;
 
+/** True when any path entry exists, including a symlink whose target is missing. */
+function pathEntryExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 export function listArchived(): string[] {
   const { archiveDir } = skillCuratorPaths();
   try {
@@ -283,7 +294,7 @@ export function latestArchiveOf(path: string): { path: string; archive: string }
 
 /** Moves an archived skill back to the path it was archived from. Never overwrites. */
 export function restoreSkill(archive: string, path: string, now: number): void {
-  if (existsSync(path)) throw new Error(`already exists: ${path}`);
+  if (pathEntryExists(path)) throw new Error(`already exists: ${path}`);
   moveFile(archive, path);
   updateUsage((usage) => {
     const record = usage[path] ?? newUsageRecord(now);
@@ -317,11 +328,15 @@ export function setUsageState(path: string, state: SkillUsageRecord['state']): v
 export function archiveSkill(path: string, now: number): string {
   const { archiveDir } = skillCuratorPaths();
   const sha256 = sha256Hex(readFileSync(path));
-  let target = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
-  for (let suffix = 1; existsSync(target); suffix += 1) {
-    target = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
-  }
-  moveFile(path, target);
+  // Serialize target allocation and the move, so two archives of the same file name never choose one target.
+  const target = withFileLockSync(lockPathFor(join(archiveDir, 'archive-allocation')), () => {
+    let candidate = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
+    for (let suffix = 1; pathEntryExists(candidate); suffix += 1) {
+      candidate = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
+    }
+    moveFile(path, candidate);
+    return candidate;
+  }, { timeoutMs: 2000 });
   try {
     appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
   } catch (error) {
@@ -398,7 +413,7 @@ export const SESSION_IDLE_MS = 2 * 60 * 60 * 1000;
 export interface CuratorSchedule {
   /** Epoch milliseconds of the last curation pass, or null before the first observation. */
   lastRunAt: number | null;
-  /** Epoch milliseconds of the most recent session start. Only read in this PR; no code here writes it yet. */
+  /** Epoch milliseconds of the most recent session start with the switch on. */
   sessionStartAt: number | null;
   /**
    * Epoch milliseconds where the current observation run starts. Usage is recorded only while the switch is on, so a
@@ -446,6 +461,21 @@ export function writeSchedule(schedule: CuratorSchedule): void {
   const { stateFile } = skillCuratorPaths();
   mkdirSync(dirname(stateFile), { recursive: true });
   atomicWriteJsonSync(stateFile, schedule);
+}
+
+/**
+ * Records a session start while the switch is on. Starts a new observation run when none is recorded or more than
+ * OBSERVATION_GAP_MS passed since the previous recorded start; otherwise the current run continues.
+ */
+export function recordSessionStart(now: number): void {
+  if (!isSkillCuratorEnabled()) return;
+  const schedule = readSchedule();
+  const startsNewRun = schedule.trackingStartedAt === null || isObservationGap(schedule, now);
+  writeSchedule({
+    ...schedule,
+    sessionStartAt: now,
+    trackingStartedAt: startsNewRun ? now : schedule.trackingStartedAt,
+  });
 }
 
 /**

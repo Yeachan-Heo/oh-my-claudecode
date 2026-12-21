@@ -23,7 +23,9 @@ import { parseYamlMetadata } from "./parser.js";
 import { expandTriggers } from "./transliteration-map.js";
 import { stripLeadingUtf8Bom } from "../../utils/frontmatter.js";
 import { getGlobalOmcConfigPath, getGlobalOmcConfigCandidates } from "../../utils/paths.js";
-import { isSkillCuratorEnabled, recordSkillUsage } from "./curator.js";
+import { isSkillCuratorEnabled, recordSessionStart, recordSkillUsage } from "./curator.js";
+
+export { recordSessionStart };
 
 // Re-export constants
 export const USER_SKILLS_DIR = join(
