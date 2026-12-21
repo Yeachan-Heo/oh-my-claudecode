@@ -44,8 +44,8 @@ function withFixedCommitClock(fn: () => void): void {
   }
 }
 
-/** Adds a local submodule at `modsub`. Git only allows the file transport through the config environment. */
-function withLocalSubmodule(repo: string, run: () => void): void {
+/** Runs `run` with the file transport allowed, which git only honors from the config environment. */
+function withFileProtocol(run: () => void): void {
   const saved = {
     count: process.env.GIT_CONFIG_COUNT,
     key: process.env.GIT_CONFIG_KEY_0,
@@ -54,16 +54,7 @@ function withLocalSubmodule(repo: string, run: () => void): void {
   process.env.GIT_CONFIG_COUNT = '1';
   process.env.GIT_CONFIG_KEY_0 = 'protocol.file.allow';
   process.env.GIT_CONFIG_VALUE_0 = 'always';
-  const source = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-submodule-')));
   try {
-    git(source, ['init', '-q']);
-    git(source, ['config', 'user.email', 'owner@example.invalid']);
-    git(source, ['config', 'user.name', 'owner']);
-    writeFileSync(join(source, 's.txt'), 'submodule\n');
-    git(source, ['add', 's.txt']);
-    git(source, ['commit', '-q', '-m', 'init']);
-    git(repo, ['submodule', 'add', '-q', source, 'modsub']);
-    git(repo, ['commit', '-q', '-m', 'add submodule']);
     run();
   } finally {
     if (saved.count === undefined) delete process.env.GIT_CONFIG_COUNT;
@@ -72,8 +63,27 @@ function withLocalSubmodule(repo: string, run: () => void): void {
     else process.env.GIT_CONFIG_KEY_0 = saved.key;
     if (saved.value === undefined) delete process.env.GIT_CONFIG_VALUE_0;
     else process.env.GIT_CONFIG_VALUE_0 = saved.value;
-    rmSync(source, { recursive: true, force: true });
   }
+}
+
+/** Adds a local submodule at `modsub`. */
+function withLocalSubmodule(repo: string, run: () => void): void {
+  withFileProtocol(() => {
+    const source = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-submodule-')));
+    try {
+      git(source, ['init', '-q']);
+      git(source, ['config', 'user.email', 'owner@example.invalid']);
+      git(source, ['config', 'user.name', 'owner']);
+      writeFileSync(join(source, 's.txt'), 'submodule\n');
+      git(source, ['add', 's.txt']);
+      git(source, ['commit', '-q', '-m', 'init']);
+      git(repo, ['submodule', 'add', '-q', source, 'modsub']);
+      git(repo, ['commit', '-q', '-m', 'add submodule']);
+      run();
+    } finally {
+      rmSync(source, { recursive: true, force: true });
+    }
+  });
 }
 
 describe('local_worktree sandbox provider', () => {
@@ -630,5 +640,83 @@ describe('local_worktree sandbox provider', () => {
     const branch = provider.fork(snapshot.snapshot_id);
 
     expect(readFileSync(join(branch.location, 'other', 'tracked.txt'), 'utf8')).toBe('edited\n');
+  });
+
+  const symlinkIt = process.platform === 'win32' ? it.skip : it;
+
+  symlinkIt('snapshots with a state directory that is a symlink', () => {
+    const store = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-store-')));
+    symlinkSync(store, join(repo, '.omc'));
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+      // The exclusion is applied at the symlink; a path below it is not a valid pathspec.
+      const names = git(repo, ['ls-tree', '-r', '--name-only', snapshot.rootfs_digest]).split('\n');
+      expect(names).not.toContain('.omc');
+      expect(names).toContain('a.txt');
+    } finally {
+      rmSync(join(repo, '.omc'), { force: true });
+      rmSync(store, { recursive: true, force: true });
+    }
+  });
+
+  symlinkIt('removes the registration of a branch under a symlinked sandboxes directory', () => {
+    const store = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-store-')));
+    mkdirSync(join(repo, '.omc'), { recursive: true });
+    symlinkSync(store, join(repo, '.omc', 'sandboxes'));
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+      const worktrees = git(repo, ['worktree', 'list', '--porcelain'])
+        .split('\n')
+        .filter((line) => line.startsWith('worktree '));
+      expect(worktrees).toHaveLength(1);
+      expect(existsSync(join(store, branch.branch_isolation_id))).toBe(false);
+    } finally {
+      rmSync(join(repo, '.omc'), { recursive: true, force: true });
+      rmSync(store, { recursive: true, force: true });
+    }
+  });
+
+  it('materializes a submodule at an unpushed local commit', () => {
+    withFileProtocol(() => {
+      const upstream = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-upstream-')));
+      const work = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-subwork-')));
+      try {
+        git(upstream, ['init', '-q', '--bare', join(upstream, 'origin.git')]);
+        git(work, ['clone', '-q', join(upstream, 'origin.git'), join(work, 'repo')]);
+        const source = join(work, 'repo');
+        git(source, ['config', 'user.email', 'owner@example.invalid']);
+        git(source, ['config', 'user.name', 'owner']);
+        writeFileSync(join(source, 's.txt'), 'pushed\n');
+        git(source, ['add', 's.txt']);
+        git(source, ['commit', '-q', '-m', 'init']);
+        git(source, ['push', '-q', 'origin', 'HEAD']);
+
+        // The module commits locally and the commit never reaches its origin.
+        git(repo, ['submodule', 'add', '-q', join(upstream, 'origin.git'), 'modsub']);
+        git(join(repo, 'modsub'), ['config', 'user.email', 'owner@example.invalid']);
+        git(join(repo, 'modsub'), ['config', 'user.name', 'owner']);
+        git(repo, ['commit', '-q', '-m', 'add submodule']);
+        writeFileSync(join(repo, 'modsub', 'local.txt'), 'unpushed\n');
+        git(join(repo, 'modsub'), ['add', 'local.txt']);
+        git(join(repo, 'modsub'), ['commit', '-q', '-m', 'local']);
+        git(repo, ['add', 'modsub']);
+        git(repo, ['commit', '-q', '-m', 'advance submodule']);
+
+        const provider = createLocalWorktreeProvider(repo);
+        const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        const branch = provider.fork(snapshot.snapshot_id);
+
+        expect(readFileSync(join(branch.location, 'modsub', 'local.txt'), 'utf8')).toBe('unpushed\n');
+      } finally {
+        rmSync(upstream, { recursive: true, force: true });
+        rmSync(work, { recursive: true, force: true });
+      }
+    });
   });
 });

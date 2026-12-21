@@ -95,17 +95,33 @@ function treeByteSize(root: string, tree: string): number {
   return total;
 }
 
+/** The path itself, or its topmost symlinked entry: git refuses a pathspec below a symlink. */
+function exclusionPath(root: string, path: string): string {
+  const segments = path.split('/');
+  for (let index = 1; index <= segments.length; index += 1) {
+    const candidate = segments.slice(0, index).join('/');
+    if (lstatSync(join(root, candidate), { throwIfNoEntry: false })?.isSymbolicLink()) return candidate;
+  }
+  return path;
+}
+
+/** The resolved form of a path, or its lexical form when it does not exist (yet). */
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 /** Whether git still has a worktree registered at `location`. */
 function isRegisteredWorktree(root: string, location: string): boolean {
-  const normalize = (path: string): string => {
-    const slashed = path.replace(/\\/g, '/');
-    return process.platform === 'win32' ? slashed.toLowerCase() : slashed;
-  };
-  const wanted = normalize(location);
+  // Git registers the resolved path, so a symlinked sandboxes directory would never match the recorded one lexically.
+  const wanted = canonicalPath(location);
   return git(root, ['worktree', 'list', '--porcelain'])
     .split('\n')
     .filter((line) => line.startsWith('worktree '))
-    .some((line) => normalize(line.slice('worktree '.length)) === wanted);
+    .some((line) => canonicalPath(line.slice('worktree '.length)) === wanted);
 }
 
 /**
@@ -140,11 +156,33 @@ function embeddedRepositories(root: string, tree: string): string[] {
     .filter((path) => !declared.has(path));
 }
 
-/** A worktree add leaves submodule directories empty, so a fork materializes them before it reports success. */
-function materializeSubmodules(location: string): void {
+/**
+ * A worktree add leaves submodule directories empty, so a fork materializes them before it reports success. The parent's
+ * checkout is lent to the clone as a reference repository, because a submodule at a locally committed, unpushed
+ * revision has no other object store to come from.
+ */
+function materializeSubmodules(root: string, location: string): void {
   if (!existsSync(join(location, '.gitmodules'))) return;
-  // `--checkout` overrides a `submodule.<name>.update` strategy such as `none`, which would skip the module silently.
+  for (const path of declaredSubmodulePaths(location)) {
+    const source = join(root, path);
+    const reference = existsSync(join(source, '.git')) ? ['--reference', source] : [];
+    // `--checkout` overrides a `submodule.<name>.update` strategy such as `none`, which would skip the module silently.
+    git(location, ['submodule', 'update', '--init', '--checkout', ...reference, '--', path]);
+  }
+  // Nested modules have no checkout here to borrow from; their own remotes carry their commits.
   git(location, ['submodule', 'update', '--init', '--recursive', '--checkout']);
+}
+
+/** The submodule paths a checkout's `.gitmodules` declares. */
+function declaredSubmodulePaths(location: string): string[] {
+  try {
+    return git(location, ['config', '--file', join(location, '.gitmodules'), '--get-regexp', '^submodule\\..*\\.path$'])
+      .split('\n')
+      .map((line) => line.slice(line.indexOf(' ') + 1))
+      .filter((path) => path.length > 0);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -245,10 +283,15 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const registryPath = registryPathFor(root);
   const refPrefix = retentionRefPrefix(registryKey);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
-  // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch.
-  const ownPaths = [sandboxesRoot, dirname(registryPath)]
-    .filter((path) => isInside(root, path))
-    .map((path) => relative(root, path).split(sep).join('/'));
+  // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch. A path below a
+  // symlinked state directory is excluded at the symlink, which git accepts and a path below it would not.
+  const ownPaths = [
+    ...new Set(
+      [sandboxesRoot, dirname(registryPath)]
+        .filter((path) => isInside(root, path))
+        .map((path) => exclusionPath(root, relative(root, path).split(sep).join('/'))),
+    ),
+  ];
 
   const load = (): SandboxRegistry => readRegistry(registryPath);
   const save = (registry: SandboxRegistry): void => writeRegistry(registryPath, registry);
@@ -337,7 +380,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           // it: a file outside the parent's cone, materialized and edited, is in the snapshot tree but would be left
           // out of a sparse checkout here.
           git(root, ['-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', location, found.ref]);
-          materializeSubmodules(location);
+          materializeSubmodules(root, location);
           found.record.holders.push(branchHolder(branchIsolationId));
           registry.branches[branchIsolationId] = {
             provider_id: 'local_worktree',
