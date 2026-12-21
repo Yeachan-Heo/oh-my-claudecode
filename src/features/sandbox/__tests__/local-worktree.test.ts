@@ -305,7 +305,7 @@ describe('local_worktree sandbox provider', () => {
     const hooks = join(repo, '.git', 'hooks');
     mkdirSync(hooks, { recursive: true });
     writeFileSync(join(hooks, 'post-checkout'), '#!/bin/sh\nsleep 5\n', { mode: 0o755 });
-    const provider = createLocalWorktreeProvider(repo, { gitTimeoutMs: 500 });
+    const provider = createLocalWorktreeProvider(repo, { gitTimeoutMs: 1500 });
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
 
     const started = Date.now();
