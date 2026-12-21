@@ -6,8 +6,9 @@
 
 import type { Database } from 'better-sqlite3';
 import { createRequire } from 'module';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { dirname, join } from 'path';
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { basename, dirname, join, resolve } from 'path';
 import { formatSwallowedError } from '../../lib/swallowed-error.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
@@ -58,9 +59,33 @@ export interface VectorRow {
   vector: Float32Array;
 }
 
-/** The index file of a project: <omcRoot>/state/semantic-index/index.db. */
+/**
+ * The path with its symbolic links resolved. A last part that does not exist yet is resolved through its parent, so a
+ * state directory that is created later compares equal to its real path.
+ */
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    const parent = dirname(absolute);
+    return parent === absolute ? absolute : join(canonicalPath(parent), basename(absolute));
+  }
+}
+
+/**
+ * The index file of a project: <omcRoot>/state/semantic-index/index.db. A root whose state directory is its own
+ * <root>/.omc keeps index.db directly. Any other root (several repositories under one workspace marker, a submodule
+ * that resolves to its superproject, a centralized state directory) keeps its file in a subdirectory named by a hash of
+ * the root's real path, so a build of one root never prunes the rows of another and every spelling of one path gets
+ * the same file. A centralized state directory is already per project, so the hash only adds one level there.
+ */
 export function semanticIndexDbPath(root: string): string {
-  return join(getOmcRoot(root), 'state', 'semantic-index', 'index.db');
+  const omcRoot = getOmcRoot(root);
+  const directory = join(omcRoot, 'state', 'semantic-index');
+  const realRoot = canonicalPath(root);
+  if (canonicalPath(omcRoot) === join(realRoot, '.omc')) return join(directory, 'index.db');
+  return join(directory, createHash('sha256').update(realRoot).digest('hex').slice(0, 16), 'index.db');
 }
 
 /** Why the last automatic (SessionStart) build failed. `at` is an ISO time. */
@@ -202,8 +227,21 @@ export function loadVectorRows(db: Database): VectorRow[] {
   }));
 }
 
-export function chunkText(db: Database, id: number): string {
-  return (db.prepare('SELECT text FROM chunks WHERE id = ?').get(id) as { text: string }).text;
+/**
+ * The text of the chunk a search read, or null when a build replaced it since. SQLite can give a deleted chunk's id to a
+ * new one, so the id alone is not enough: the row must still have the file, the line range and the vector that were read.
+ */
+export function chunkText(db: Database, chunk: VectorRow): string | null {
+  const row = db
+    .prepare('SELECT text FROM chunks WHERE id = ? AND path = ? AND start_line = ? AND end_line = ? AND vec = ?')
+    .get(
+      chunk.id,
+      chunk.path,
+      chunk.startLine,
+      chunk.endLine,
+      Buffer.from(chunk.vector.buffer, chunk.vector.byteOffset, chunk.vector.byteLength),
+    ) as { text: string } | undefined;
+  return row === undefined ? null : row.text;
 }
 
 /** The paths of the indexed files, sorted. Empty when there is no index. */

@@ -7,8 +7,9 @@
 import { Command } from 'commander';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { semanticIndexEnabled, readSemanticConfig } from '../features/semantic-index/config.js';
+import { isBuildRunning, takeBuildLock } from '../features/semantic-index/build-lock.js';
 import { buildIndex, clearIndex, indexStatus } from '../features/semantic-index/indexer.js';
-import { readAutoBuildError, semanticIndexDbPath } from '../features/semantic-index/store.js';
+import { clearAutoBuildError, readAutoBuildError, semanticIndexDbPath } from '../features/semantic-index/store.js';
 
 export interface IndexCommandResult {
   exitCode: number;
@@ -25,15 +26,23 @@ export async function runIndexBuild(root: string, env: NodeJS.ProcessEnv = proce
     if (env.OMC_SEMANTIC_INDEX === '1') return failure('The semantic group is disabled by OMC_DISABLE_TOOLS.');
     return failure('The semantic index is off. Set OMC_SEMANTIC_INDEX=1 to build it.');
   }
+  const dbPath = semanticIndexDbPath(root);
   try {
-    const result = await buildIndex({ root, dbPath: semanticIndexDbPath(root), config: readSemanticConfig(env) });
-    return {
-      exitCode: 0,
-      stdout: [
-        `Indexed ${result.files} files, ${result.chunks} chunks (embedded ${result.embedded} chunks, removed ${result.removed} files).`,
-      ],
-      stderr: [],
-    };
+    const release = takeBuildLock(dbPath);
+    if (release === null) return failure('omc index build: another build is running.');
+    try {
+      const result = await buildIndex({ root, dbPath, config: readSemanticConfig(env) });
+      clearAutoBuildError(dbPath);
+      return {
+        exitCode: 0,
+        stdout: [
+          `Indexed ${result.files} files, ${result.chunks} chunks (embedded ${result.embedded} chunks, removed ${result.removed} files).`,
+        ],
+        stderr: [],
+      };
+    } finally {
+      release();
+    }
   } catch (error) {
     return failure(`omc index build: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -43,8 +52,13 @@ export function runIndexStatus(root: string, json: boolean): IndexCommandResult 
   const dbPath = semanticIndexDbPath(root);
   const status = indexStatus(dbPath);
   const autoBuildError = readAutoBuildError(dbPath);
+  const building = isBuildRunning(dbPath);
   if (json) {
-    return { exitCode: 0, stdout: [JSON.stringify({ dbPath, ...status, autoBuildError }, null, 2)], stderr: [] };
+    return {
+      exitCode: 0,
+      stdout: [JSON.stringify({ dbPath, ...status, building, autoBuildError }, null, 2)],
+      stderr: [],
+    };
   }
   return {
     exitCode: 0,
@@ -54,6 +68,7 @@ export function runIndexStatus(root: string, json: boolean): IndexCommandResult 
       `  files: ${status.files}, chunks: ${status.chunks}`,
       `  model: ${status.model ?? '-'}, vector size: ${status.dim ?? '-'}`,
       `  last run: ${status.lastRunAt ?? '-'}`,
+      ...(building ? ['  build: running'] : []),
       ...(autoBuildError === null
         ? []
         : [`  last automatic build failed at ${autoBuildError.at}: ${autoBuildError.message}`]),

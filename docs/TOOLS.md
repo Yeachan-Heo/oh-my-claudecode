@@ -895,14 +895,14 @@ Text files under the project root. Left out: matches of `.gitignore` and `.omcig
 
 Chunks have at most 1000 characters. JavaScript, TypeScript, Python, Go, Rust and Java files are cut at functions, classes and methods; other files are cut at line breaks, and only a line longer than 1000 characters is cut inside. Secrets are masked before the text is embedded and stored.
 
-The index is `<omcRoot>/state/semantic-index/index.db`. The first build fixes the model and the vector size. Changing either one needs `omc index clear`.
+The index is `<omcRoot>/state/semantic-index/index.db`. A root whose state directory is not its own `<root>/.omc` (repositories under a workspace marker, a submodule and its superproject, a centralized state directory) keeps its file in a subdirectory whose name is a hash of the root's real path; a root that owns its state directory keeps `index.db` directly. The first build fixes the model and the vector size. Changing either one needs `omc index clear`.
 
-One automatic build per project runs at a time and stops after 15 minutes; the files it finished are kept, and the next session goes on. A failed automatic build is recorded and shown by `omc index status` and by `semantic_search` on an empty index.
+One build per project runs at a time, whether it is the automatic build or `omc index build`; the automatic one stops after 15 minutes, keeps the files it finished, and the next session goes on. A build whose lock is held by a live build does not start. A lock that nobody has touched for 17 minutes is taken over. A failed automatic build is recorded and shown by `omc index status` and by `semantic_search` on an empty index; a successful manual build clears that record.
 
 ### Commands
 
-- `omc index build`: embeds the changed files (needs `OMC_SEMANTIC_INDEX=1`).
-- `omc index status [--json]`: files, chunks, model, vector size, time of the last run, and the failure of the last automatic build if there was one.
+- `omc index build`: embeds the changed files (needs `OMC_SEMANTIC_INDEX=1`); exits 1 with `another build is running` while another build of the project holds the lock.
+- `omc index status [--json]`: files, chunks, model, vector size, time of the last run, whether a build is running, and the failure of the last automatic build if there was one.
 - `omc index clear`: deletes the index.
 
 ### Tool
