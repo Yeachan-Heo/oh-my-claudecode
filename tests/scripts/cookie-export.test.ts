@@ -219,6 +219,16 @@ describe('cookie export from a dedicated browser profile', () => {
     expect(refusalCode(() => readCookies({ browser: 'chromium', profileDir: join(root, 'xdg', 'google-chrome', 'Default'), domain: 'ex.com', env: xdg, platform: 'linux' }))).toBe('live_profile');
   });
 
+  it('refuses a live Firefox profile of macOS and Windows, whatever the platform the export runs on', () => {
+    const macLive = join(home, 'Library', 'Application Support', 'Firefox', 'Profiles', 'mac.default');
+    const winEnv = { ...env, APPDATA: join(root, 'appdata') };
+    const winLive = join(winEnv.APPDATA, 'Mozilla', 'Firefox', 'Profiles', 'win.default');
+    makeFirefoxProfile(macLive, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    makeFirefoxProfile(winLive, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir: macLive, domain: 'ex.com', env, platform: 'darwin' }))).toBe('live_profile');
+    expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir: winLive, domain: 'ex.com', env: winEnv, platform: 'win32' }))).toBe('live_profile');
+  });
+
   it('refuses every export without OMC_COOKIE_EXPORT=1 and reads nothing', () => {
     const profile = join(root, 'profiles', 'ff-disabled');
     makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
