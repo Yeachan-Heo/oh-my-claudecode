@@ -7,7 +7,7 @@ import {
   parseClaudeGoalSnapshot,
   reconcileClaudeGoalSnapshot,
 } from '../goal-workflows/claude-goal-snapshot.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../lib/tree-binding.js';
 import { readTrackingState } from '../hooks/subagent-tracker/index.js';
 import { roleOfAgentType } from '../hooks/subagent-tracker/stop-gate.js';
@@ -195,7 +195,7 @@ function iso(now = new Date()): string {
 }
 
 export function ultragoalDir(cwd: string, planId?: string): string {
-  const omcRoot = getOmcRoot(cwd);
+  const omcRoot = getOmcRoot(resolveSessionStateAnchor(cwd));
   if (planId) return join(omcRoot, 'ultragoal', ULTRAGOAL_PLANS_SUBDIR, planId);
   return join(omcRoot, 'ultragoal');
 }
@@ -217,7 +217,7 @@ export function ultragoalLedgerPath(cwd: string, planId?: string): string {
  * Returns an empty array when the plans/ subdir doesn't exist.
  */
 export async function listUltragoalPlanIds(cwd: string): Promise<string[]> {
-  const dir = join(getOmcRoot(cwd), 'ultragoal', ULTRAGOAL_PLANS_SUBDIR);
+  const dir = join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'ultragoal', ULTRAGOAL_PLANS_SUBDIR);
   try {
     const entries = await readdir(dir, { withFileTypes: true });
     return entries
@@ -246,7 +246,7 @@ export async function resolveActivePlanId(cwd: string, explicitPlanId?: string):
     return explicitPlanId;
   }
   // Legacy single-plan takes precedence when present.
-  if (existsSync(join(getOmcRoot(cwd), 'ultragoal', ULTRAGOAL_GOALS))) return undefined;
+  if (existsSync(join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'ultragoal', ULTRAGOAL_GOALS))) return undefined;
   const plans = await listUltragoalPlanIds(cwd);
   if (plans.length === 1) return plans[0];
   if (plans.length === 0) return undefined;

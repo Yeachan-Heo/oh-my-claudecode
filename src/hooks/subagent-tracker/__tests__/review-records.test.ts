@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -175,6 +175,36 @@ describe("review records written by SubagentStop", () => {
     expect(record).toMatchObject({ dirtyHash: null, valid: false, invalidReason: "no_binding" });
     const agent = readTrackingState(repo, SESSION).agents.find((a) => a.agent_id === "ag-arch");
     expect(agent?.status).toBe("completed");
+  });
+
+  it("keeps review records aligned when start, stop and the reader run from a git subdirectory", () => {
+    const subdir = join(repo, "docs");
+    mkdirSync(subdir);
+    processSubagentStart({
+      session_id: SESSION,
+      transcript_path: "",
+      cwd: subdir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStart",
+      agent_id: "ag-sub",
+      agent_type: ARCHITECT,
+      prompt: "review the change",
+    });
+    processSubagentStop({
+      session_id: SESSION,
+      transcript_path: "",
+      cwd: subdir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStop",
+      agent_id: "ag-sub",
+      agent_type: ARCHITECT,
+      last_assistant_message: ARCHITECT_BLOCK,
+    });
+
+    const [record] = readReviewRecords(subdir);
+    expect(record).toMatchObject({ agent_id: "ag-sub", verdict: "BLOCK" });
+    expect(existsSync(join(repo, ".omc", "ultragoal", "review-records.jsonl"))).toBe(true);
+    expect(existsSync(join(subdir, ".omc", "ultragoal", "review-records.jsonl"))).toBe(false);
   });
 
   it("takes the agent type from the tracked state when the stop carries none", () => {

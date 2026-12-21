@@ -2159,6 +2159,7 @@ describe("subagent-tracker", () => {
     expect(readTrackingState(repo, sessionId).agents.some((a) => a.agent_id === 'ag-subdir')).toBe(true);
     expect(existsSync(join(repo, '.omc', 'state', 'sessions', sessionId, 'subagent-tracking-state.json'))).toBe(true);
     expect(existsSync(join(subdir, '.omc', 'state', 'sessions', sessionId, 'subagent-tracking-state.json'))).toBe(false);
+    expect(readReplayEvents(subdir, sessionId).some((event) => event.event === 'agent_start')).toBe(true);
 
     const stopOutput = processSubagentStop({
       session_id: sessionId,
@@ -2171,5 +2172,6 @@ describe("subagent-tracker", () => {
     });
     expect(stopOutput.continue).toBe(true);
     expect(readTrackingState(repo, sessionId).agents.find((a) => a.agent_id === 'ag-subdir')?.status).not.toBe('running');
+    expect(readReplayEvents(subdir, sessionId).some((event) => event.event === 'agent_stop')).toBe(true);
   });
 });

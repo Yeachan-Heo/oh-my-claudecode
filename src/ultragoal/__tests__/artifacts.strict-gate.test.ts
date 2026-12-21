@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { currentTreeBinding } from '../../lib/tree-binding.js';
@@ -154,6 +154,20 @@ describe('ultragoal final gate bound to the commit and the tree', () => {
       const completed = (await ledgerEvents(cwd)).filter((event) => event.event === 'goal_completed').pop();
       expect(completed?.event).toBe('goal_completed');
       expect(completed?.boundTo.head).toBe(git(cwd, 'rev-parse', 'HEAD'));
+    });
+  });
+
+  it('accepts the strict gate when the plan, hooks, and checkpoint run from a git subdirectory', async () => {
+    await withRepo({ git: true }, async (cwd) => {
+      const subdir = join(cwd, 'docs');
+      await mkdir(subdir, { recursive: true });
+      const final = await startFinalGoal(subdir);
+      reviewThroughHooks(subdir);
+      await withEnv({ OMC_ULTRAGOAL_STRICT_GATE: '1' }, () => finalCheckpoint(subdir, final));
+
+      const completed = (await ledgerEvents(cwd)).filter((event) => event.event === 'goal_completed').pop();
+      expect(completed?.event).toBe('goal_completed');
+      await expect(readFile(join(subdir, '.omc/ultragoal/ledger.jsonl'))).rejects.toThrow();
     });
   });
 
