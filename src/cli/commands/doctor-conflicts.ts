@@ -624,6 +624,7 @@ export function checkConfigIssues(): ConflictReport['configIssues'] {
       'stopHookCallbacks',
       'notifications',
       'notificationProfiles',
+      'notificationConsent',
       'hudEnabled',
       'starReminder',
       'claudeMdEnabled',

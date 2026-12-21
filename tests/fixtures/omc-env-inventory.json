@@ -1518,6 +1518,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAMS_REQUIRE_MENTION",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAMS_TENANT_ID",
       "class": "internal"
     },
@@ -1991,6 +1995,42 @@
     },
     {
       "name": "OMC_WHATSAPP_AUTH_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_CLOUD_ACCESS_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_CLOUD_API_VERSION",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_CLOUD_APP_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_CLOUD_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_CLOUD_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_CLOUD_PHONE_NUMBER_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_CLOUD_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_CLOUD_VERIFY_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_CLOUD_WABA_ID",
       "class": "internal"
     },
     {

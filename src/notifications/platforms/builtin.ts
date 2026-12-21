@@ -23,6 +23,7 @@ import { teamsAdapter } from "./teams.js";
 import { wecomAdapter } from "./wecom.js";
 import { weixinAdapter } from "./weixin.js";
 import { whatsAppAdapter } from "./whatsapp.js";
+import { whatsAppCloudAdapter } from "./whatsapp-cloud.js";
 import { zaloPersonalAdapter } from "./zalo-personal.js";
 import { zaloBotAdapter } from "./zalo-bot.js";
 import { tlonAdapter } from "./tlon.js";
@@ -51,6 +52,7 @@ export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   nostrAdapter,
   qqBotAdapter,
   whatsAppAdapter,
+  whatsAppCloudAdapter,
   zaloPersonalAdapter,
   tlonAdapter,
 ];

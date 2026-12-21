@@ -52,6 +52,7 @@ import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { serveCommand } from './commands/serve.js';
 import { notifyCommand } from './commands/notify.js';
+import { setupWhatsApp } from '../notifications/whatsapp-consent.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
@@ -2322,8 +2323,9 @@ ralphCommand(program);
  * - Shows clear summary of what was installed/updated
  */
 program
-  .command('setup')
-  .description('Run OMC setup to sync all components (hooks, agents, skills)')
+  .command('setup [platform]')
+  .description('Run OMC setup to sync all components (hooks, agents, skills), or set up one platform (whatsapp)')
+  .option('--accept-ban-risk', 'With whatsapp: accept that WhatsApp can restrict the account (Baileys is unofficial)')
   .option('-f, --force', 'Force reinstall even if already up to date')
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--no-plugin', 'Install bundled skills from the current package instead of relying on plugin-provided skills')
@@ -2338,8 +2340,21 @@ Examples:
   $ omc setup --plugin-dir-mode   Skip agent/skill copy (used with claude --plugin-dir)
   $ omc setup --quiet             Silent setup for scripts
   $ omc setup --skip-hooks        Install without hooks
-  $ omc setup --force-hooks       Force reinstall hooks`)
-  .action(async (options) => {
+  $ omc setup --force-hooks       Force reinstall hooks
+  $ omc setup whatsapp --accept-ban-risk   Accept the WhatsApp (Baileys) ban risk`)
+  .action(async (platform: string | undefined, options) => {
+    if (platform !== undefined) {
+      const outcome = platform === 'whatsapp'
+        ? setupWhatsApp({ acceptBanRisk: !!options.acceptBanRisk })
+        : { code: 2, message: `Unknown setup target: ${platform}` };
+      if (outcome.code === 0) {
+        console.log(chalk.green(outcome.message));
+        return;
+      }
+      console.error(chalk.yellow(outcome.message));
+      process.exit(outcome.code);
+    }
+
     if (!options.quiet) {
       console.log(chalk.blue('Oh-My-ClaudeCode Setup\n'));
     }

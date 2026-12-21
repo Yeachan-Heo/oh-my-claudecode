@@ -31,7 +31,7 @@ import {
   renameSync,
 } from "fs";
 import { tmpdir } from "os";
-import { dirname, join } from "path";
+import { join } from "path";
 import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
@@ -102,6 +102,7 @@ import {
 } from "./observed-contacts.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 import { transcribe } from "../voice/stt.js";
+import { transcribeChannelAudio } from "./channel-audio.js";
 import {
   locationFromTelegram,
   locationPart,
@@ -2112,13 +2113,6 @@ function reactionChat(
       "slack-bot": { enabled: true, botToken: config.slackBotToken, channelId: config.slackChannelId },
     },
   };
-}
-
-/** Converts a downloaded audio file to 16 kHz mono WAV and returns what the recognizer heard. */
-async function transcribeChannelAudio(audioPath: string): Promise<string> {
-  const wavPath = join(dirname(audioPath), "audio.wav");
-  await runFfmpeg(["-i", audioPath, "-ar", "16000", "-ac", "1", wavPath]);
-  return (await transcribe(wavPath)).text;
 }
 
 /**
