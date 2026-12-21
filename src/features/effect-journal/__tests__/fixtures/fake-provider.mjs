@@ -8,7 +8,8 @@
 // readback false), rejected and no_change (accept and query answer that decision), crash_rejected and crash_no_change
 // (accept stores that decision and exits 1), slow_query (query answers unknown after 400 ms), deep_projection and
 // deep_projection_array (accept and query answer a receipt whose projection is nested too deeply), nonfinite_projection
-// (accept and query answer a receipt whose projection contains 1e400).
+// (accept and query answer a receipt whose projection contains 1e400), gated_describe (describe answers once the
+// describe-gate file exists).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -54,6 +55,16 @@ if (request.op === 'describe') {
     process.exitCode = 1;
   } else if (mode === 'describe_bad_shape') {
     respond({ guarantees: 'strict_provider_acceptance_v0', readback: true });
+  } else if (mode === 'gated_describe') {
+    const gate = join(dir, 'describe-gate');
+    const respondWhenOpen = () => {
+      if (existsSync(gate)) {
+        respond({ guarantees: ['strict_provider_acceptance_v0', 'explicit_no_blind_retry_v0'], readback: true });
+      } else {
+        setTimeout(respondWhenOpen, 20);
+      }
+    };
+    respondWhenOpen();
   } else {
     const guarantees = mode === 'unqualified' ? [] : ['strict_provider_acceptance_v0', 'explicit_no_blind_retry_v0'];
     respond({ guarantees, readback: mode !== 'no_readback' });

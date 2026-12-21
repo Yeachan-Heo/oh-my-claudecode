@@ -1,4 +1,5 @@
-import { spawn } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
+import { EventEmitter } from 'events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -77,6 +78,17 @@ describe('callProvider', () => {
   it('reports spawn_failed when the process cannot be started', async () => {
     vi.mocked(spawn).mockImplementationOnce(() => {
       throw new Error('spawn EAGAIN');
+    });
+    await expect(callProvider('printf x', { op: 'accept' }, 5_000)).resolves.toEqual({ ok: false, failure: 'spawn_failed' });
+  });
+
+  it('reports spawn_failed when the child emits an asynchronous error', async () => {
+    const stdout = Object.assign(new EventEmitter(), { setEncoding: () => undefined });
+    const stdin = Object.assign(new EventEmitter(), { end: () => undefined });
+    const child = Object.assign(new EventEmitter(), { stdout, stdin });
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      setTimeout(() => child.emit('error', new Error('spawn EAGAIN')), 0);
+      return child as unknown as ChildProcess;
     });
     await expect(callProvider('printf x', { op: 'accept' }, 5_000)).resolves.toEqual({ ok: false, failure: 'spawn_failed' });
   });

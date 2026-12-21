@@ -122,6 +122,24 @@ describe('effect_commit', () => {
     expect(callCounts(c).accept).toBe(1);
   });
 
+  it('reports binding_conflict when another caller settles the key during qualification', async () => {
+    const c = freshCase();
+    setMode(c, 'gated_describe');
+    const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' }];
+    const delayed = effectCommit(
+      { effect_kind: 'release', effect_id: 'e38', args: { tag: 'v1' } },
+      c.options({ rules }),
+    );
+    const settled = await effectCommit(
+      { effect_kind: 'release', effect_id: 'e38', args: { tag: 'v2' } },
+      c.options(),
+    );
+    expect(settled).toMatchObject({ ok: true, decision: 'accepted' });
+    writeFileSync(join(c.providerDir, 'describe-gate'), '');
+    expect(await delayed).toMatchObject({ ok: false, error: 'binding_conflict' });
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 1, query: 0 });
+  });
+
   it('records outcome_unknown when the provider dies after its effect is written, and a retry only queries', async () => {
     const c = freshCase();
     setMode(c, 'crash_after_effect');
