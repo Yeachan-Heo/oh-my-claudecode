@@ -17,6 +17,7 @@ import {
   readSkillUsage,
   shouldRun,
   skillCuratorPaths,
+  withSessionStart,
   writeSchedule,
   type CuratorSkill,
   type CurationResult,
@@ -31,7 +32,7 @@ const SOURCES: ReadonlySet<string> = new Set<SkillSource>(['extracted', 'promote
  * the switch is off or no pass is due. A session start that follows a gap in observation (see isObservationGap) starts
  * a new observation run and runs no pass: the usage since the gap is unknown, so no skill is idle yet.
  */
-export function runSkillCuratorAtSessionStart(now: number): CurationResult | null {
+export function runSkillCuratorAtSessionStart(now: number, sessionId?: string): CurationResult | null {
   if (!isSkillCuratorEnabled()) return null;
   // Two detached children can start in the same second. The one that finds the lock busy leaves the schedule alone.
   const handle = acquireFileLockSync(lockPathFor(skillCuratorPaths().stateFile));
@@ -39,15 +40,21 @@ export function runSkillCuratorAtSessionStart(now: number): CurationResult | nul
   try {
     const schedule = readSchedule();
     const trackingStartedAt = schedule.trackingStartedAt;
+    const current = withSessionStart(schedule, sessionId, now);
     if (trackingStartedAt === null || isObservationGap(schedule, now)) {
-      writeSchedule({ ...schedule, sessionStartAt: now, trackingStartedAt: now });
+      writeSchedule({ ...current, sessionStartAt: now, trackingStartedAt: now });
       return null;
     }
-    writeSchedule({ ...schedule, sessionStartAt: now });
-    if (!shouldRun({ lastRunAt: schedule.lastRunAt, previousSessionStartAt: schedule.sessionStartAt }, now)) return null;
+    writeSchedule({ ...current, sessionStartAt: now });
+    if (!shouldRun({
+      lastRunAt: schedule.lastRunAt,
+      previousSessionStartAt: schedule.sessionStartAt,
+      activeSessions: current.activeSessions,
+    }, now, sessionId)) return null;
     const plan = planCuration(now, scanCuratorSkills(process.cwd(), 'user'), readSkillUsage(), trackingStartedAt);
     const result = applyCuration(plan, now);
-    markCurationRun(now);
+    // A pass with failed archives stays due so the next session retries it instead of waiting seven days.
+    if (result.failed.length === 0) markCurationRun(now);
     return result;
   } finally {
     releaseFileLockSync(handle);

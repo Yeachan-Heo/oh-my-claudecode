@@ -1479,14 +1479,14 @@ async function refreshUpdateCacheAndExit() {
 
 // Skill curator (OMC_SKILL_CURATOR=1): a detached child checks the run schedule and, when a pass is due, runs it. The
 // session start neither waits for the child nor adds any context. Only startup and resume spawn it.
-function runSkillCuratorInBackground(source) {
+function runSkillCuratorInBackground(source, sessionId) {
   if (!shouldSpawnSkillCuratorChild(process.env, source)) return;
   try {
     const child = spawn(process.execPath, [__filename, SKILL_CURATOR_FLAG], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
-      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1', OMC_SKILL_CURATOR_SESSION_ID: sessionId || '' },
     });
     child.on('error', () => {});
     child.unref();
@@ -1504,7 +1504,9 @@ async function runSkillCuratorAndExit() {
     const learner = await import(
       pathToFileURL(join(__dirname, '..', 'dist', 'hooks', 'learner', 'index.js')).href
     );
-    if (typeof learner.runSkillCuratorAtSessionStart === 'function') learner.runSkillCuratorAtSessionStart(Date.now());
+    if (typeof learner.runSkillCuratorAtSessionStart === 'function') {
+      learner.runSkillCuratorAtSessionStart(Date.now(), process.env.OMC_SKILL_CURATOR_SESSION_ID || undefined);
+    }
   } catch {
     // dist/ is missing or the pass failed: a detached child has nowhere to report it.
   }
@@ -1797,7 +1799,7 @@ async function main() {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
       refreshUpdateCacheInBackground();
-      runSkillCuratorInBackground(data.source);
+      runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
@@ -1824,7 +1826,7 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
-    runSkillCuratorInBackground(data.source);
+    runSkillCuratorInBackground(data.source, sessionId);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;

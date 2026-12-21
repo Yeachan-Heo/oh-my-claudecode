@@ -398,13 +398,40 @@ export const SESSION_IDLE_MS = 2 * 60 * 60 * 1000;
 export interface CuratorSchedule {
   /** Epoch milliseconds of the last curation pass, or null before the first observation. */
   lastRunAt: number | null;
-  /** Epoch milliseconds of the most recent session start. Only read in this PR; no code here writes it yet. */
+  /** Epoch milliseconds of the most recent session start. */
   sessionStartAt: number | null;
   /**
    * Epoch milliseconds where the current observation run starts. Usage is recorded only while the switch is on, so a
    * run ends at a gap (see isObservationGap), and the next session start with the switch on begins a new one.
    */
   trackingStartedAt: number | null;
+  /**
+   * Sessions that started with the switch on and have not received SessionEnd yet, keyed by session id and mapped to
+   * their start epoch ms. A background pass runs only while no session other than its own is active.
+   */
+  activeSessions: Record<string, number>;
+  /** Session ends that arrived before their SessionStart child registered the session; consumed on start. */
+  endedSessions: Record<string, number>;
+}
+
+function readSessionTimes(value: unknown): Record<string, number> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]));
+  return Object.fromEntries(entries);
+}
+
+function hasSession(sessions: Record<string, number>, sessionId: string): boolean {
+  return Object.prototype.hasOwnProperty.call(sessions, sessionId);
+}
+
+function withSession(sessions: Record<string, number>, sessionId: string, at: number): Record<string, number> {
+  return Object.fromEntries([...Object.entries(sessions).filter(([id]) => id !== sessionId), [sessionId, at]]);
+}
+
+function withoutSession(sessions: Record<string, number>, sessionId: string): Record<string, number> {
+  if (!hasSession(sessions, sessionId)) return sessions;
+  return Object.fromEntries(Object.entries(sessions).filter(([id]) => id !== sessionId));
 }
 
 export function readSchedule(): CuratorSchedule {
@@ -414,14 +441,32 @@ export function readSchedule(): CuratorSchedule {
       lastRunAt: typeof parsed.lastRunAt === 'number' ? parsed.lastRunAt : null,
       sessionStartAt: typeof parsed.sessionStartAt === 'number' ? parsed.sessionStartAt : null,
       trackingStartedAt: typeof parsed.trackingStartedAt === 'number' ? parsed.trackingStartedAt : null,
+      activeSessions: readSessionTimes(parsed.activeSessions),
+      endedSessions: readSessionTimes(parsed.endedSessions),
     };
   } catch {
-    return { lastRunAt: null, sessionStartAt: null, trackingStartedAt: null };
+    return { lastRunAt: null, sessionStartAt: null, trackingStartedAt: null, activeSessions: {}, endedSessions: {} };
   }
 }
 
 /** A session start with the switch on older than this ends the observation run: the usage since then is not observed. */
 export const OBSERVATION_GAP_MS = CURATION_INTERVAL_MS;
+
+function pruneEndedSessions(sessions: Record<string, number>, now: number): Record<string, number> {
+  return Object.fromEntries(Object.entries(sessions).filter(([, endedAt]) => now - endedAt <= OBSERVATION_GAP_MS));
+}
+
+/** Registers a session start. A SessionEnd seen before it arrived keeps the session out of activeSessions. */
+export function withSessionStart(schedule: CuratorSchedule, sessionId: string | undefined, now: number): CuratorSchedule {
+  if (!sessionId) return schedule;
+  if (hasSession(schedule.endedSessions, sessionId)) {
+    return {
+      ...schedule,
+      endedSessions: pruneEndedSessions(withoutSession(schedule.endedSessions, sessionId), now),
+    };
+  }
+  return { ...schedule, activeSessions: withSession(schedule.activeSessions, sessionId, now) };
+}
 
 /**
  * True when no session start with the switch on was recorded within OBSERVATION_GAP_MS. Usage is recorded only while the
@@ -449,13 +494,57 @@ export function writeSchedule(schedule: CuratorSchedule): void {
 }
 
 /**
+ * Records a SessionEnd for the skill curator schedule. Removes the session from the active set; an end that arrives
+ * before the detached session-start child registered the session is remembered until that child runs. A clear ends
+ * the conversation and continues the same live session, so it leaves the session active.
+ */
+export function recordSkillCuratorSessionEnd(
+  sessionId: string | null | undefined,
+  now: number,
+  reason?: string,
+): void {
+  if (typeof sessionId !== 'string' || sessionId.length === 0 || reason === 'clear') return;
+  try {
+    const { stateFile } = skillCuratorPaths();
+    if (!isSkillCuratorEnabled() && !existsSync(stateFile)) return;
+    withFileLockSync(
+      lockPathFor(stateFile),
+      () => {
+        const schedule = readSchedule();
+        const wasActive = hasSession(schedule.activeSessions, sessionId);
+        const activeSessions = wasActive
+          ? withoutSession(schedule.activeSessions, sessionId)
+          : schedule.activeSessions;
+        const endedSessions = wasActive
+          ? schedule.endedSessions
+          : withSession(schedule.endedSessions, sessionId, now);
+        writeSchedule({
+          ...schedule,
+          activeSessions,
+          endedSessions: pruneEndedSessions(endedSessions, now),
+        });
+      },
+      { timeoutMs: 2000 },
+    );
+  } catch {
+    // SessionEnd is best-effort and must never fail the session.
+  }
+}
+
+/**
  * Decides whether a background pass runs now. The first observation (no lastRunAt) only records the baseline and
- * answers false. Later: at least 7 days since the last pass, and the previous session started at least 2 hours
- * before now, so a pass never starts in the middle of a session that is still active.
+ * answers false. Later: at least 7 days since the last pass, the previous session started at least 2 hours before
+ * now, and no session other than the caller's is still active. SessionEnd removes a session from activeSessions, so
+ * a session left open past SESSION_IDLE_MS still blocks the pass.
  */
 export function shouldRun(
-  schedule: { lastRunAt: number | null; previousSessionStartAt?: number | null },
+  schedule: {
+    lastRunAt: number | null;
+    previousSessionStartAt?: number | null;
+    activeSessions?: Record<string, number>;
+  },
   now: number,
+  currentSessionId?: string,
 ): boolean {
   if (schedule.lastRunAt === null) {
     writeSchedule({ ...readSchedule(), lastRunAt: now });
@@ -463,7 +552,9 @@ export function shouldRun(
   }
   if (now - schedule.lastRunAt < CURATION_INTERVAL_MS) return false;
   const previous = schedule.previousSessionStartAt;
-  return typeof previous === 'number' && now - previous >= SESSION_IDLE_MS;
+  if (typeof previous !== 'number' || now - previous < SESSION_IDLE_MS) return false;
+  const active = schedule.activeSessions ?? {};
+  return Object.keys(active).every((sessionId) => sessionId === currentSessionId);
 }
 
 /** Records that a curation pass ran now. */

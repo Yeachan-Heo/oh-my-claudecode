@@ -196,7 +196,7 @@ describe('skill curator session-start trigger with the switch on', () => {
     const home = join(tmp, 'omc-home-child-on');
     const before = Date.now();
     const result = spawnSync(process.execPath, [SESSION_START_SCRIPT, SKILL_CURATOR_CHILD_FLAG], {
-      env: hookEnv({ OMC_SKILL_CURATOR: '1', OMC_HOME: home }),
+      env: hookEnv({ OMC_SKILL_CURATOR: '1', OMC_HOME: home, OMC_SKILL_CURATOR_SESSION_ID: 'ses-child' }),
       encoding: 'utf8',
       timeout: 60000,
       windowsHide: true,
@@ -209,6 +209,7 @@ describe('skill curator session-start trigger with the switch on', () => {
     expect(schedule.trackingStartedAt).toBeGreaterThanOrEqual(before);
     expect(schedule.trackingStartedAt).toBeLessThanOrEqual(Date.now());
     expect(schedule.sessionStartAt).toBe(schedule.trackingStartedAt);
+    expect(schedule.activeSessions['ses-child']).toBeGreaterThanOrEqual(before);
   }, 60000);
 
   it('the detached child writes nothing when the switch is off', () => {
@@ -241,7 +242,9 @@ describe('skill curator session-start trigger with the switch on', () => {
     while (!existsSync(stateFile) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    return existsSync(stateFile);
+    if (!existsSync(stateFile)) return false;
+    const schedule = JSON.parse(readFileSync(stateFile, 'utf8')) as { activeSessions?: Record<string, unknown> };
+    return typeof schedule.activeSessions?.['ses-on'] === 'number';
   }
 
   it('a SessionStart outside a workspace starts the curator child', async () => {

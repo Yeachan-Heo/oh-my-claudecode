@@ -24,6 +24,7 @@ import {
   readLedger,
   readSchedule,
   readSkillUsage,
+  recordSkillCuratorSessionEnd,
   recordSkillUsage,
   restoreSkill,
   setSkillFlag,
@@ -280,6 +281,31 @@ describe('run schedule (sub-step e)', () => {
     expect(shouldRun({ lastRunAt: NOW - 8 * DAY, previousSessionStartAt: NOW - 30 * 60 * 1000 }, NOW)).toBe(false);
   });
 
+  it('does not run while a session started more than two hours ago is still active', () => {
+    const activeSessions = { old: NOW - 3 * HOUR };
+
+    expect(shouldRun(
+      { lastRunAt: NOW - 8 * DAY, previousSessionStartAt: NOW - 4 * HOUR, activeSessions },
+      NOW,
+      'current',
+    )).toBe(false);
+  });
+
+  it('ignores the caller session in the active check but not another live session', () => {
+    const activeSessions = { current: NOW - 10 * 1000, old: NOW - 3 * HOUR };
+
+    expect(shouldRun(
+      { lastRunAt: NOW - 8 * DAY, previousSessionStartAt: NOW - 4 * HOUR, activeSessions },
+      NOW,
+      'current',
+    )).toBe(false);
+    expect(shouldRun(
+      { lastRunAt: NOW - 8 * DAY, previousSessionStartAt: NOW - 4 * HOUR, activeSessions: { current: NOW - 10 * 1000 } },
+      NOW,
+      'current',
+    )).toBe(true);
+  });
+
   it('does not run before 7 days since the last run', () => {
     expect(shouldRun({ lastRunAt: NOW - 6 * DAY, previousSessionStartAt: NOW - 3 * HOUR }, NOW)).toBe(false);
   });
@@ -456,23 +482,67 @@ describe('restore and archive (review fix)', () => {
 
 describe('run schedule helpers (review fix)', () => {
   it('idle clock counts from the tracking start only while the switch is on and no gap was seen', () => {
-    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
+    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY, activeSessions: {}, endedSessions: {} });
     expect(idleClockStart(NOW)).toBe(NOW - 5 * DAY);
 
-    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - 8 * DAY, trackingStartedAt: NOW - 5 * DAY });
+    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - 8 * DAY, trackingStartedAt: NOW - 5 * DAY, activeSessions: {}, endedSessions: {} });
     expect(idleClockStart(NOW)).toBe(NOW);
 
     delete process.env.OMC_SKILL_CURATOR;
-    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
+    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY, activeSessions: {}, endedSessions: {} });
     expect(idleClockStart(NOW)).toBe(NOW);
   });
 
   it('markCurationRun stamps lastRunAt and keeps the other schedule fields', () => {
-    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
+    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY, activeSessions: {}, endedSessions: {} });
 
     markCurationRun(NOW);
 
-    expect(readSchedule()).toEqual({ lastRunAt: NOW, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
+    expect(readSchedule()).toEqual({
+      lastRunAt: NOW,
+      sessionStartAt: NOW - HOUR,
+      trackingStartedAt: NOW - 5 * DAY,
+      activeSessions: {},
+      endedSessions: {},
+    });
+  });
+
+  it('records a session end and removes that session from the active set', () => {
+    writeSchedule({
+      lastRunAt: null,
+      sessionStartAt: NOW - HOUR,
+      trackingStartedAt: NOW - 5 * DAY,
+      activeSessions: { live: NOW - HOUR },
+      endedSessions: {},
+    });
+
+    recordSkillCuratorSessionEnd('live', NOW);
+
+    expect(readSchedule().activeSessions).toEqual({});
+    expect(readSchedule().endedSessions).toEqual({});
+  });
+
+  it('keeps the session active when SessionEnd is only a clear of the same live session', () => {
+    writeSchedule({
+      lastRunAt: null,
+      sessionStartAt: NOW - HOUR,
+      trackingStartedAt: NOW - 5 * DAY,
+      activeSessions: { live: NOW - HOUR },
+      endedSessions: {},
+    });
+
+    recordSkillCuratorSessionEnd('live', NOW, 'clear');
+
+    expect(readSchedule().activeSessions).toEqual({ live: NOW - HOUR });
+  });
+
+  it('keeps a session that ended before its start registration from staying active', () => {
+    recordSkillCuratorSessionEnd('quick', NOW);
+
+    runSkillCuratorAtSessionStart(NOW + 1000, 'quick');
+
+    expect(readSchedule().activeSessions).toEqual({});
+    expect(readSchedule().endedSessions).toEqual({});
   });
 });
 
@@ -515,7 +585,13 @@ describe('session start pass (moved here with its hook, sub-step e)', () => {
   it('a pass does nothing while another pass holds the run lock', () => {
     const path = writeUserSkill('held', 'extracted', NOW - 400 * DAY);
     writeUsage({ [path]: usageRecord({ lastInjected: NOW - 60 * DAY }) });
-    writeSchedule({ lastRunAt: NOW - 8 * DAY, sessionStartAt: NOW - 3 * HOUR, trackingStartedAt: NOW - 400 * DAY });
+    writeSchedule({
+      lastRunAt: NOW - 8 * DAY,
+      sessionStartAt: NOW - 3 * HOUR,
+      trackingStartedAt: NOW - 400 * DAY,
+      activeSessions: {},
+      endedSessions: {},
+    });
     const handle = acquireFileLockSync(lockPathFor(skillCuratorPaths().stateFile));
     if (!handle) throw new Error('the test could not take the run lock');
     try {
@@ -524,5 +600,56 @@ describe('session start pass (moved here with its hook, sub-step e)', () => {
     } finally {
       releaseFileLockSync(handle);
     }
+  });
+
+  it('does not archive while another session is still active, then archives after its SessionEnd', () => {
+    const path = writeUserSkill('busy', 'extracted', NOW - 400 * DAY);
+    writeUsage({ [path]: usageRecord({ lastInjected: NOW - 60 * DAY }) });
+    writeSchedule({
+      lastRunAt: NOW - 8 * DAY,
+      sessionStartAt: NOW - 3 * DAY,
+      trackingStartedAt: NOW - 400 * DAY,
+      activeSessions: { alive: NOW - 3 * DAY },
+      endedSessions: {},
+    });
+
+    expect(runSkillCuratorAtSessionStart(NOW, 'new-session')).toBeNull();
+    expect(existsSync(path)).toBe(true);
+
+    recordSkillCuratorSessionEnd('alive', NOW);
+    recordSkillCuratorSessionEnd('new-session', NOW);
+
+    const result = runSkillCuratorAtSessionStart(NOW + 3 * HOUR, 'next-session');
+    expect(result?.archived).toEqual([path]);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('does not stamp lastRunAt when a background pass has failed archives, so the next session retries', () => {
+    const path = writeUserSkill('retry', 'extracted', NOW - 400 * DAY);
+    writeUsage({ [path]: usageRecord({ lastInjected: NOW - 60 * DAY }) });
+    const { archiveDir } = skillCuratorPaths();
+    mkdirSync(join(archiveDir, '..'), { recursive: true });
+    writeFileSync(archiveDir, 'not a directory');
+    writeSchedule({
+      lastRunAt: NOW - 8 * DAY,
+      sessionStartAt: NOW - 3 * HOUR,
+      trackingStartedAt: NOW - 400 * DAY,
+      activeSessions: {},
+      endedSessions: {},
+    });
+
+    const failed = runSkillCuratorAtSessionStart(NOW, 'retry-session');
+
+    expect(failed?.failed.map((failure) => failure.path)).toEqual([path]);
+    expect(existsSync(path)).toBe(true);
+    expect(readSchedule().lastRunAt).toBe(NOW - 8 * DAY);
+
+    rmSync(archiveDir);
+    recordSkillCuratorSessionEnd('retry-session', NOW);
+    const retried = runSkillCuratorAtSessionStart(NOW + 3 * HOUR, 'retry-next');
+
+    expect(retried?.archived).toEqual([path]);
+    expect(existsSync(path)).toBe(false);
+    expect(readSchedule().lastRunAt).toBe(NOW + 3 * HOUR);
   });
 });
