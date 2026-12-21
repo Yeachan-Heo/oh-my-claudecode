@@ -368,8 +368,8 @@ function deriveUpdatedPluginInstallPath(
     const normalized = existingInstallPath.replace(/\\/g, '/').toLowerCase();
     if (normalized.includes('/plugins/cache/') && normalized.includes('/oh-my-claudecode/')) {
       const derivedInstallPath = replaceLastPathSegmentPreservingSeparators(existingInstallPath, newVersion);
-      // Only reuse the existing entry when it sits under the cache root that sync just populated.
-      if (parentDirKey(derivedInstallPath) === parentDirKey(fallbackInstallPath)) {
+      // Only reuse the existing entry when it sits under OMC's own plugin cache root.
+      if (parentDirKey(derivedInstallPath).endsWith('/plugins/cache/omc/oh-my-claudecode')) {
         return derivedInstallPath;
       }
     }
@@ -1012,7 +1012,7 @@ export function reconcileUpdateRuntime(options?: {
 }): UpdateReconcileResult {
   const errors: string[] = [];
   const pluginCacheAlreadySynced = options?.pluginCacheAlreadySynced
-    ?? (process.env.OMC_UPDATE_RECONCILE === '1' && process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED === '1');
+    ?? (process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED === '1');
 
   const projectScopedPlugin = isProjectScopedPlugin();
   // Plugin installs execute hooks from <pluginRoot>/hooks/hooks.json. Re-running
@@ -1216,7 +1216,9 @@ export async function performUpdate(options?: {
           },
         };
         try {
-          if (process.platform === 'win32') {
+          // Only a path that cmd would split (spaces, metacharacters) goes through
+          // COMSPEC; other paths keep the plain shell re-exec.
+          if (process.platform === 'win32' && quoteForCmd(omcPath) !== omcPath) {
             const comspec = process.env.COMSPEC || 'cmd.exe';
             // cmd /s strips the first and the last quote of the whole line, so the
             // line is wrapped in one more pair of quotes (same form as spawn-next.ts).
@@ -1230,7 +1232,10 @@ export async function performUpdate(options?: {
             };
             execFileSync(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions);
           } else {
-            execFileSync(omcPath, reconcileArgs, reconcileExecOptions);
+            execFileSync(omcPath, reconcileArgs, {
+              ...reconcileExecOptions,
+              ...(process.platform === 'win32' ? { windowsHide: true, shell: true } : {}),
+            });
           }
         } catch (reconcileError) {
           const timedOut = (reconcileError as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
