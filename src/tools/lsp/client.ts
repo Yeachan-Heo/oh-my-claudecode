@@ -1103,15 +1103,12 @@ export class LspClient {
     const skipKey = skipFilePath === undefined ? undefined : documentKey(skipFilePath);
     const focusHostUri = skipKey === undefined ? undefined : this.openDocuments.get(skipKey);
     const focusDiagnosticKey = focusHostUri === undefined ? undefined : uriKey(focusHostUri);
-    const staleFocusDiagnostics = focusDiagnosticKey === undefined ? undefined : this.diagnostics.get(focusDiagnosticKey);
-    // A changed retained document can alter diagnostics for the focused file. Drop only its cached entry before
-    // notifications, leaving unrelated open files untouched and preserving fresh diagnostics published during refresh.
+    // A changed retained document can alter diagnostics for the focused file. Invalidate its current cached entry before
+    // every subsequent change notification, leaving unrelated open files untouched.
     const invalidateStaleDiagnostics = () => {
-      if (focusDiagnosticKey === undefined || staleFocusDiagnostics === undefined) return;
-      if (this.diagnostics.get(focusDiagnosticKey) === staleFocusDiagnostics) {
-        this.diagnostics.delete(focusDiagnosticKey);
-        this.invalidatedDiagnostics.add(focusDiagnosticKey);
-      }
+      if (focusDiagnosticKey === undefined) return;
+      this.diagnostics.delete(focusDiagnosticKey);
+      this.invalidatedDiagnostics.add(focusDiagnosticKey);
     };
     for (const key of [...this.openDocuments.keys()]) {
       if (key === skipKey) continue;
@@ -1640,6 +1637,17 @@ export class LspClientManager {
     }
   }
 
+  private async resolveDiscoveryContext(workspaceRoot: string): Promise<DevContainerContext | null> {
+    const teardown = this.disconnecting;
+    if (teardown) await teardown;
+    const generation = this.clientGeneration;
+    const devContainerContext = await resolveDevContainerContext(workspaceRoot);
+    if (generation !== this.clientGeneration || this.disconnecting) {
+      throw new Error('LSP client manager shut down during container discovery');
+    }
+    return devContainerContext;
+  }
+
   /**
    * Get or create a client for a file
    */
@@ -1650,7 +1658,7 @@ export class LspClientManager {
       return null;
     }
 
-    const devContainerContext = await resolveDevContainerContext(workspaceRoot);
+    const devContainerContext = await this.resolveDiscoveryContext(workspaceRoot);
     const key = `${workspaceRoot}:${serverConfig.command}:${devContainerContext?.containerId ?? 'host'}`;
 
     while (true) {
@@ -1673,7 +1681,7 @@ export class LspClientManager {
       throw new Error(`No language server available for: ${filePath}`);
     }
 
-    const devContainerContext = await resolveDevContainerContext(workspaceRoot);
+    const devContainerContext = await this.resolveDiscoveryContext(workspaceRoot);
     const key = `${workspaceRoot}:${serverConfig.command}:${devContainerContext?.containerId ?? 'host'}`;
 
     const client = await this.acquireClientLease(key, workspaceRoot, serverConfig, devContainerContext);

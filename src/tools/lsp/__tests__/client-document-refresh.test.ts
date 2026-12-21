@@ -523,3 +523,102 @@ describe('LspClient edit snapshots during pending opens', () => {
     }
   });
 });
+
+describe('LspClient multi-dependency diagnostics refresh', () => {
+  it('invalidates intermediate diagnostics before each changed dependency notification', async () => {
+    vi.useFakeTimers();
+    const workspace = tempWorkspace();
+    const importer = join(workspace, 'a.ts');
+    const firstDep = join(workspace, 'b.ts');
+    const secondDep = join(workspace, 'c.ts');
+    writeFileSync(importer, "import { first } from './b';\nimport { second } from './c';\nexport const value = first + second;\n");
+    writeFileSync(firstDep, 'export const first = 1;\n');
+    writeFileSync(secondDep, 'export const second = 2;\n');
+    const writes: Array<Record<string, unknown>> = [];
+    const stdin = Object.assign(new EventEmitter(), {
+      write: vi.fn((message: string) => {
+        writes.push(JSON.parse(message.slice(message.indexOf('\r\n\r\n') + 4)) as Record<string, unknown>);
+        return true;
+      }),
+    });
+    const client = new LspClient(workspace, SERVER_CONFIG);
+    (client as unknown as { process: { stdin: typeof stdin } }).process = { stdin };
+    const state = client as unknown as {
+      diagnostics: Map<string, unknown[]>;
+      handleNotification: (notification: Record<string, unknown>) => void;
+    };
+    const importerUri = pathToFileURL(importer).href;
+    const firstUri = pathToFileURL(firstDep).href;
+    const gate = deferred();
+
+    try {
+      for (const file of [importer, firstDep, secondDep]) {
+        const opening = client.openDocument(file);
+        await vi.advanceTimersByTimeAsync(100);
+        await opening;
+      }
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri: importerUri, version: 1, diagnostics: [] },
+      });
+
+      let secondStarted = false;
+      const holdingSecond = client.withOpenDocument(secondDep, async () => {
+        secondStarted = true;
+        await gate.promise;
+      });
+      for (let i = 0; i < 10 && !secondStarted; i++) await Promise.resolve();
+      expect(secondStarted).toBe(true);
+
+      writeFileSync(firstDep, 'export const first = 3;\n');
+      writeFileSync(secondDep, 'export const second = 4;\n');
+      const refreshing = client.openDocument(importer);
+      for (let i = 0; i < 20 && !writes.some((message) =>
+        message.method === 'textDocument/didChange'
+        && (message.params as { textDocument?: { uri?: string } } | undefined)?.textDocument?.uri === firstUri
+      ); i++) {
+        await Promise.resolve();
+      }
+      expect(writes.some((message) => message.method === 'textDocument/didChange')).toBe(true);
+
+      // A clean publication triggered by the first dependency must not survive the second dependency's notification.
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri: importerUri, version: 1, diagnostics: [] },
+      });
+      expect(client.getDiagnostics(importer)).toEqual([]);
+
+      gate.resolve();
+      await holdingSecond;
+      await refreshing;
+      expect(state.diagnostics.has(importerUri)).toBe(false);
+
+      let settled = false;
+      const waiting = client.waitForDiagnostics(importer, 5_000).then(() => {
+        settled = true;
+      });
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      expect(settled).toBe(false);
+
+      const diagnostic = {
+        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+        severity: 1,
+        message: 'type error',
+      };
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri: importerUri, version: 2, diagnostics: [diagnostic] },
+      });
+      await waiting;
+
+      expect(settled).toBe(true);
+      expect(client.getDiagnostics(importer)).toEqual([diagnostic]);
+    } finally {
+      vi.useRealTimers();
+      rmSync(workspace, { recursive: true });
+    }
+  });
+});
