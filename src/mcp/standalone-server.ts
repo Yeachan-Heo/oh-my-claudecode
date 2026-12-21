@@ -30,7 +30,6 @@ import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { recordClientCapabilities } from '../secrets/probe.js';
-import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');

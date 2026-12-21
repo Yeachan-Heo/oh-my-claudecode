@@ -134,7 +134,6 @@ import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { registerTermCommand } from './commands/term.js';
-import { mcpCommand } from './commands/mcp-registry.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
