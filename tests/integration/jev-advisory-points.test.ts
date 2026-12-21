@@ -75,27 +75,8 @@ function findFiles(dir: string, name: string): string[] {
   return found;
 }
 
-// Polling utility to wait for a condition to be true (replacement for vi.waitFor which is not available in vitest 4.1.11)
-async function waitFor(
-  condition: () => void,
-  options: { timeout?: number; interval?: number } = {},
-): Promise<void> {
-  const { timeout = 5000, interval = 50 } = options;
-  const startTime = Date.now();
-
-  while (Date.now() - startTime < timeout) {
-    try {
-      condition();
-      return; // Condition passed
-    } catch (error) {
-      // Condition failed, retry after interval
-      await new Promise((resolve) => setTimeout(resolve, interval));
-    }
-  }
-
-  // Last attempt before timeout
-  condition();
-}
+// Waits through vi.waitFor, which awaits an async callback. The timeout is the one the copies used.
+const waitFor = (condition: () => unknown) => vi.waitFor(condition, { timeout: 5000, interval: 50 });
 
 /**
  * Session-scoped state file the hook reads, resolved by the canonical helper
@@ -322,6 +303,15 @@ describe("jev advisory points: opt-in actions", () => {
       expect(await warns(BENIGN, apply)).toBe(false);
       expect(await warns(BENIGN, { ...apply, OMC_JEV_SLOP_WARNING_THRESHOLD: "0.5" })).toBe(true);
       expect(await warns(BENIGN, { ...apply, OMC_JEV_SLOP_WARNING_THRESHOLD: "0.7" })).toBe(false);
+    }, 45000);
+
+    it("with the variable the answer changes only the calls the heuristic inspects", async () => {
+      noul.slop_advisory = 0.95;
+      const apply = { OMC_JEV: "slop-warning:active", OMC_JEV_SLOP_WARNING_APPLY: "1" };
+      const read = { cwd, tool_name: "Read", toolInput: { file_path: "README.md" } };
+      const result = await runScript("pre-tool-enforcer.mjs", read, { ...env, ...apply }, cwd);
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain("SLOP WARNING");
     }, 45000);
 
     it("an invalid threshold is reported and the default 0.8 is used", async () => {

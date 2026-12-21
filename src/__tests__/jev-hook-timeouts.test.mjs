@@ -7,6 +7,7 @@ const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const MANIFEST = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
 const { resolveJevTimeoutMs } = await import(pathToFileURL(join(ROOT, 'scripts', 'jev-resolve.mjs')).href);
 const { activeResolverBufferMs } = await import(pathToFileURL(join(ROOT, 'scripts', 'lib', 'jev-shadow.mjs')).href);
+const { JEV_POINTS } = await import(pathToFileURL(join(ROOT, 'scripts', 'lib', 'jev-points.mjs')).href);
 
 // In active mode a hook waits for each Jev request with spawnSync, so the
 // requests of one hook process add up. run.cjs stops a hook at its manifest
@@ -68,6 +69,14 @@ describe('hook timeouts for hooks that wait for Jev', () => {
   it.each(JEV_HOOKS)('$script sends the points listed here', ({ script, points }) => {
     const source = readFileSync(join(ROOT, 'scripts', script), 'utf8');
     for (const point of new Set(points)) expect(source).toMatch(new RegExp(`point: ['"]${point}['"]`));
+  });
+
+  it.each(JEV_HOOKS)('$script sends no registered Jev point that is not listed here', ({ script, points }) => {
+    const source = readFileSync(join(ROOT, 'scripts', script), 'utf8');
+    const sent = new Set(
+      [...source.matchAll(/point: ['"]([a-z-]+)['"]/g)].map((match) => match[1]).filter((point) => Object.hasOwn(JEV_POINTS, point)),
+    );
+    expect([...sent].sort()).toEqual([...new Set(points)].sort());
   });
 
   it.each(JEV_HOOKS)(

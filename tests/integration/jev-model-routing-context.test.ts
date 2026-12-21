@@ -221,6 +221,19 @@ describe("pre-tool-enforcer.mjs: Jev model-routing state", () => {
     expect(state.parent_last_user_message).toBe("Fix the flaky auth test");
   }, 15000);
 
+  it("reads the arguments of a slash command as the parent message", async () => {
+    const transcript = writeTranscript([
+      userEntry("Fix the flaky auth test"),
+      userEntry(
+        "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>Check the retry path too</command-args>",
+      ),
+    ]);
+    const state = await sentState(agentInput("Look at the test.", transcript), {
+      OMC_JEV_MODEL_ROUTING_CONTEXT: "1",
+    });
+    expect(state.parent_last_user_message).toBe("Check the retry path too");
+  }, 15000);
+
   it("skips interruption markers and the notices of the Claude desktop app", async () => {
     const transcript = writeTranscript([
       userEntry("Fix the flaky auth test"),

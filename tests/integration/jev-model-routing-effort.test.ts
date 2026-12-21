@@ -4,7 +4,7 @@
  * `score`, `legend`, and `probabilities` but no `choice`; the server may put
  * the `effort` answer before `model-tier`, so answers must be read by name.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -79,27 +79,8 @@ function runEnforcer(input: Record<string, unknown>, env: NodeJS.ProcessEnv, cwd
   });
 }
 
-// Polling utility to wait for a condition to be true (replacement for vi.waitFor which is not available in vitest 4.1.11)
-async function waitFor(
-  condition: () => void,
-  options: { timeout?: number; interval?: number } = {},
-): Promise<void> {
-  const { timeout = 5000, interval = 50 } = options;
-  const startTime = Date.now();
-
-  while (Date.now() - startTime < timeout) {
-    try {
-      condition();
-      return; // Condition passed
-    } catch (error) {
-      // Condition failed, retry after interval
-      await new Promise((resolve) => setTimeout(resolve, interval));
-    }
-  }
-
-  // Last attempt before timeout
-  condition();
-}
+// Waits through vi.waitFor, which awaits an async callback. The timeout is the one the copies used.
+const waitFor = (condition: () => unknown) => vi.waitFor(condition, { timeout: 5000, interval: 50 });
 
 describe("pre-tool-enforcer.mjs: Jev model-routing chooses subagent effort", () => {
   let cwd: string;
@@ -336,6 +317,11 @@ describe("pre-tool-enforcer.mjs: Jev model-routing chooses subagent effort", () 
       model: "sonnet",
       effort: "low",
     });
+  }, 15000);
+
+  it("falls back to high, not max, when OMC_JEV_MAX_EFFORT is not a level", async () => {
+    answersFor = () => ({ effort: scoreAnswer(3.6), "model-tier": choiceAnswer("sonnet") });
+    expect((await routedInput(agentInput(), { OMC_JEV_MAX_EFFORT: "hgih" })).effort).toBe("high");
   }, 15000);
 
   it("caps the mapped effort at OMC_JEV_MAX_EFFORT", async () => {
