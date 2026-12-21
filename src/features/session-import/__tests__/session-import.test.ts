@@ -291,6 +291,23 @@ describe('session import: Codex rollout', () => {
     expect(readFileSync(tool.documentPath, 'utf8')).not.toContain('violet-canary-tool');
   });
 
+  it('masks a quoted Authorization header value in imported text', () => {
+    const source = join(root, 'quoted-authorization.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'Authorization: "Basic dXNlcjpwYXNz"'),
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.redactions).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(result.documentPath, 'utf8')).not.toContain('dXNlcjpwYXNz');
+  });
+
   it('redacts decoded fallback tool arguments before serializing them', () => {
     const source = join(root, 'args-fallback.jsonl');
     writeFileSync(

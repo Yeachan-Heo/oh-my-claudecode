@@ -122,6 +122,34 @@ describe('captureTerminalCommand --from-file', () => {
     expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization header is required for this call');
   });
 
+  it('masks a quoted Authorization header value in every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'Authorization: "Basic dXNlcjpwYXNz"\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('dXNlcjpwYXNz');
+    }
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization: "Basic ***"');
+  });
+
+  it('masks a Telegram bot URL secret made of letters only in every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    const secret = `AA${'b'.repeat(33)}`;
+    writeFileSync(fixture, `https://api.telegram.org/bot123456789:${secret}/sendMessage\n`);
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+    }
+  });
+
   it('drops an OSC hyperlink payload so a credential in its URL never reaches the evidence files', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');

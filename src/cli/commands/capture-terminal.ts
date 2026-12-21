@@ -20,6 +20,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { redactTokens } from '../../notifications/redact.js';
 import { captureTeamPane, isCmuxSurfaceTarget, isHerdrPaneId } from '../../team/tmux-session.js';
 import { stripAnsi } from '../../utils/string-width.js';
 import { tmuxExec } from '../tmux-utils.js';
@@ -262,11 +263,15 @@ const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
  * other escape sequence is dropped, because its payload (an OSC 8 hyperlink URL, for example) is not part of the plain
  * text that masking sees and could carry a credential into the ANSI evidence.
  */
+function maskTerminalText(text: string): string {
+  return maskSecrets(redactTokens(text, { prose: true }));
+}
+
 function maskAnsiText(ansi: string): string {
   return ansi
     .split(ESCAPE_SEQUENCE)
     .map((part, index) => {
-      if (index % 2 === 0) return maskSecrets(part);
+      if (index % 2 === 0) return maskTerminalText(part);
       return SGR_SEQUENCE.test(part) ? part : '';
     })
     .join('');
@@ -304,7 +309,7 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
       // only when masking leaves that plain text as it was. Otherwise the ANSI file and the HTML carry the masked plain
       // text, with no colour.
       const sourcePlain = stripAnsi(capture.ansi);
-      const plain = maskSecrets(sourcePlain);
+      const plain = maskTerminalText(sourcePlain);
       const colourSafe = plain === sourcePlain;
       writeEvidence(out, {
         ...capture,
