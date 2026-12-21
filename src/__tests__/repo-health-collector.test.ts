@@ -1,0 +1,315 @@
+import { spawn, spawnSync } from 'child_process';
+import { createHash } from 'crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { basename, delimiter, dirname, join } from 'path';
+import { pathToFileURL } from 'url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  COLLECTOR,
+  CSV_HEADER,
+  ISSUES,
+  MERGED_AND_OPEN_PRS,
+  REPO_ROOT,
+  SKILLS_DIR,
+  THREE_OPEN_PRS,
+  readRows,
+  repositoryId,
+  rows,
+  runCollector,
+  writeFakeGh,
+} from './helpers/repo-health-fixtures.js';
+
+describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs', () => {
+  let root: string;
+  let okDir: string;
+  let mergedDir: string;
+  let failDir: string;
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-repo-health-'));
+    okDir = join(root, 'gh-open');
+    mergedDir = join(root, 'gh-merged');
+    failDir = join(root, 'gh-fail');
+    writeFakeGh(okDir, { open: THREE_OPEN_PRS, merged: [] });
+    writeFakeGh(mergedDir, {
+      open: MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'OPEN'),
+      merged: MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'MERGED'),
+    });
+    writeFakeGh(failDir, null);
+  });
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('adds the header and one row on the first run', () => {
+    const out = join(root, 'first.csv');
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('adds a record separator when the existing CSV has no trailing newline', () => {
+    const out = join(root, 'no-newline.csv');
+    writeFileSync(out, `${CSV_HEADER}\n2026-12-15,4,3,0,,1`);
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-15,4,3,0,,1', '2026-12-16,4,3,0,,2']);
+  });
+
+  it('appends the next day without repeating the header', () => {
+    const out = join(root, 'first.csv');
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-17']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
+  });
+
+  it('exits 2 and leaves the file unchanged when the date already has a row', () => {
+    const out = join(root, 'duplicate.csv');
+    const first = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(first.status, first.stderr).toBe(0);
+    const before = readFileSync(out, 'utf8');
+    const second = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(second.status).toBe(2);
+    expect(second.stderr).toMatch(/date already present/);
+    expect(readFileSync(out, 'utf8')).toBe(before);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('exits 2 and leaves the CSV unchanged when the series lock cannot be acquired', async () => {
+    const out = join(root, 'locked.csv');
+    writeFileSync(out, `${CSV_HEADER}\n2026-12-15,4,3,0,,1\n`);
+    const before = readFileSync(out, 'utf8');
+    const ready = join(root, 'lock-ready');
+    const release = join(root, 'lock-release');
+    const helper = pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'state-lock.mjs')).href;
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { withStateFileLockSync } from ${JSON.stringify(helper)};
+      import { existsSync, writeFileSync } from 'node:fs';
+      const out = process.env.HOLD_OUT;
+      const ready = process.env.HOLD_READY;
+      const release = process.env.HOLD_RELEASE;
+      withStateFileLockSync(out, () => {
+        writeFileSync(ready, 'ready');
+        while (!existsSync(release)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      });
+    `], {
+      env: { ...process.env, HOLD_OUT: out, HOLD_READY: ready, HOLD_RELEASE: release },
+      stdio: 'ignore',
+    });
+    const holderExit = new Promise<void>((resolve) => holder.once('exit', () => resolve()));
+    try {
+      const deadline = Date.now() + 5000;
+      while (!existsSync(ready) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(existsSync(ready)).toBe(true);
+      const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+      expect(result.status).toBe(2);
+      expect(result.stderr).toMatch(/could not lock/);
+      expect(readFileSync(out, 'utf8')).toBe(before);
+    } finally {
+      writeFileSync(release, 'release');
+      await holderExit;
+    }
+  });
+
+  it('serializes concurrent runs for the same date and writes one row', async () => {
+    const slowDir = join(root, 'gh-slow');
+    writeFakeGh(slowDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, 1);
+    const out = join(root, 'concurrent.csv');
+    const run = () => new Promise<{ status: number | null; stderr: string }>((resolve) => {
+      const child = spawn(process.execPath, [COLLECTOR, '--out', out, '--date', '2026-12-16'], {
+        env: { ...process.env, PATH: `${slowDir}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      let stderr = '';
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      child.once('exit', (status) => resolve({ status, stderr }));
+    });
+    const results = await Promise.all([run(), run()]);
+    expect(results.map((result) => result.status).sort()).toEqual([0, 2]);
+    expect(results.find((result) => result.status === 2)?.stderr).toMatch(/date already present/);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('counts merged pull requests and the median merge time inside the 7-day window', () => {
+    const out = join(root, 'merged.csv');
+    const result = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
+  });
+
+  it('bounds the merged pull request search at the requested date', () => {
+    const out = join(root, 'bounded.csv');
+    const argsLog = join(root, 'gh-args-bounded.log');
+    const result = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16'], { GH_ARGS_LOG: argsLog });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').split('\n');
+    const mergedLine = lines.find((line) => line.startsWith('pr list ') && line.includes('--state merged'));
+    expect(mergedLine).toContain('--search merged:2026-12-10..2026-12-16');
+    expect(mergedLine).toContain('--limit 1000');
+  });
+
+  it('exits 2 and leaves an existing file unchanged when gh fails', () => {
+    const out = join(root, 'fail.csv');
+    writeFileSync(out, 'OLD\n');
+    const result = runCollector(failDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status).toBe(2);
+    expect(readFileSync(out, 'utf8')).toBe('OLD\n');
+  });
+
+  it('exits 2 and writes nothing when the open issue list reaches the 1000-row limit', () => {
+    const limitDir = join(root, 'gh-issue-limit');
+    writeFakeGh(limitDir, { open: THREE_OPEN_PRS, merged: [] }, rows(1000, (number) => ({ number, labels: [] })));
+    const out = join(root, 'issue-limit.csv');
+    const result = runCollector(limitDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/truncated at 1000/);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it('exits 2 and writes nothing when the open pull request list reaches the 1000-row limit', () => {
+    const limitDir = join(root, 'gh-pr-limit');
+    writeFakeGh(limitDir, {
+      open: rows(1000, (number) => ({ number, state: 'OPEN', createdAt: '2026-12-01T00:00:00Z', mergedAt: null })),
+      merged: [],
+    });
+    const out = join(root, 'pr-limit.csv');
+    const result = runCollector(limitDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/truncated at 1000/);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it('writes the default output under the repo OMC state root when run from a subdirectory', () => {
+    const repo = join(root, 'nested-repo');
+    const sub = join(repo, 'pkg', 'deep');
+    mkdirSync(sub, { recursive: true });
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: sub,
+      encoding: 'utf8',
+      env: { ...process.env, OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(join(repo, '.omc', 'repo-health', repositoryId(repo), 'metrics-timeseries.csv')))
+      .toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('runs from a standalone install layout with helpers under hooks/lib', () => {
+    const standalone = join(root, 'standalone');
+    cpSync(join(SKILLS_DIR, 'repo-health'), join(standalone, 'skills', 'repo-health'), { recursive: true });
+    mkdirSync(join(standalone, 'hooks', 'lib'), { recursive: true });
+    for (const helper of ['state-root.mjs', 'state-lock.mjs', 'atomic-write.mjs', 'regular-file.mjs', 'windows-search.mjs']) {
+      cpSync(join(REPO_ROOT, 'scripts', 'lib', helper), join(standalone, 'hooks', 'lib', helper));
+    }
+    const out = join(root, 'standalone.csv');
+    const result = spawnSync(
+      process.execPath,
+      [join(standalone, 'skills', 'repo-health', 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'],
+      {
+        cwd: standalone,
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('treats an append with a lock-release failure as success', () => {
+    const standalone = join(root, 'standalone-release-failure');
+    cpSync(join(SKILLS_DIR, 'repo-health'), join(standalone, 'skills', 'repo-health'), { recursive: true });
+    mkdirSync(join(standalone, 'hooks', 'lib'), { recursive: true });
+    for (const helper of ['state-root.mjs', 'atomic-write.mjs', 'windows-search.mjs']) {
+      cpSync(join(REPO_ROOT, 'scripts', 'lib', helper), join(standalone, 'hooks', 'lib', helper));
+    }
+    const realStateLock = pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'state-lock.mjs')).href;
+    writeFileSync(
+      join(standalone, 'hooks', 'lib', 'state-lock.mjs'),
+      `export * from '${realStateLock}';\nexport function withStateFileLockSync(_filePath, callback) {\n  callback();\n  return { acquired: false, value: undefined, callbackRan: true };\n}\n`,
+    );
+    const out = join(root, 'release-failure.csv');
+    const result = spawnSync(
+      process.execPath,
+      [join(standalone, 'skills', 'repo-health', 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'],
+      {
+        cwd: standalone,
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('leaves the previous CSV intact when the atomic write fails', () => {
+    const out = join(root, 'write-fail.csv');
+    const existingRows = Array.from({ length: 250 }, () => '2026-01-01,4,3,0,,2');
+    const before = `${CSV_HEADER}\n${existingRows.join('\n')}\n`;
+    writeFileSync(out, before);
+    const wrapper = join(root, 'collect-limited.mjs');
+    writeFileSync(
+      wrapper,
+      `process.on('SIGXFSZ', () => {});\nawait import(${JSON.stringify(pathToFileURL(COLLECTOR).href)});\n`,
+    );
+    const result = spawnSync(
+      'sh',
+      ['-c', 'ulimit -f 8 && exec "$@"', 'sh', process.execPath, wrapper, '--out', out, '--date', '2026-12-16'],
+      {
+        cwd: root,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          OMC_TEST_FLOCK_AVAILABLE: '0',
+          PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+        },
+      },
+    );
+    expect(result.status, result.stderr).toBe(2);
+    expect(readFileSync(out, 'utf8')).toBe(before);
+    expect(readdirSync(dirname(out)).filter((name) => name.startsWith(`.${basename(out)}.tmp.`))).toEqual([]);
+  });
+
+  it('keeps sibling repositories separate in a shared workspace state root', () => {
+    const workspace = join(root, 'workspace');
+    const central = join(root, 'central-state');
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws' }));
+    expect(spawnSync('git', ['init', '-q', repoA]).status).toBe(0);
+    expect(spawnSync('git', ['init', '-q', repoB]).status).toBe(0);
+    const run = (repo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    const first = run(repoA);
+    const second = run(repoB);
+    expect(first.status, first.stderr).toBe(0);
+    expect(second.status, second.stderr).toBe(0);
+    const workspaceId = `ws-${createHash('sha256').update('ws').digest('hex').slice(0, 16)}`;
+    const seriesA = join(central, workspaceId, 'repo-health', repositoryId(repoA), 'metrics-timeseries.csv');
+    const seriesB = join(central, workspaceId, 'repo-health', repositoryId(repoB), 'metrics-timeseries.csv');
+    expect(readRows(seriesA)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(seriesB)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(seriesA).not.toBe(seriesB);
+  });
+
+  it('exits 2 and writes nothing for an impossible date', () => {
+    const out = join(root, 'bad-date.csv');
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-02-30']);
+    expect(result.status).toBe(2);
+    expect(existsSync(out)).toBe(false);
+  });
+});

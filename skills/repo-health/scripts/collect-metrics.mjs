@@ -13,7 +13,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -33,6 +33,7 @@ async function loadHelper(name) {
 
 const { resolveOmcStateRoot } = await loadHelper('state-root.mjs');
 const { withStateFileLockSync } = await loadHelper('state-lock.mjs');
+const { atomicWriteFileSync } = await loadHelper('atomic-write.mjs');
 const { hardenWindowsExeSearch } = await loadHelper('windows-search.mjs');
 
 hardenWindowsExeSearch();
@@ -121,40 +122,40 @@ function ghDefaultHost() {
   return { host: 'github.com', source: 'default' };
 }
 
-// Canonical host/owner/repo for URLs, scp-like remotes, and GH_REPO values.
-function canonicalRepository(value, defaultHost) {
+function canonicalFromParts(host, path) {
+  const normalizedHost = normalizeGhHost(host);
+  if (!normalizedHost || !/^[a-z0-9.-]+$/.test(normalizedHost)) return '';
+  const segments = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/').filter(Boolean);
+  if (segments.length < 2 || segments.some((segment) => !/^[a-z0-9._-]+$/i.test(segment) || segment === '.' || segment === '..')) return '';
+  return `${normalizedHost}/${segments.slice(-2).join('/').toLowerCase()}`;
+}
+
+// Explicit GH_REPO / gh-resolved selectors use [HOST/]OWNER/REPO shorthand only.
+function canonicalRepositorySelector(value, defaultHost) {
   const trimmed = value.trim();
-  if (!trimmed) return '';
-  let host = '';
-  let path = '';
-  const scp = /^[^@/\s]+@([^:/\s]+):(.+)$/.exec(trimmed);
-  if (scp) {
-    host = scp[1];
-    path = scp[2];
-  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+  if (!trimmed || /^[./\\~]/.test(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return '';
+  const parts = trimmed.replace(/\/+$/g, '').split('/');
+  if (parts.length < 2 || parts.length > 3) return '';
+  const host = parts.length === 2 ? defaultHost : parts[0];
+  return canonicalFromParts(host, parts.slice(-2).join('/'));
+}
+
+// Git remotes must use URL or scp-like syntax; filesystem paths are not repo slugs.
+function canonicalGitRemote(value) {
+  const trimmed = value.trim();
+  if (!trimmed || /^[./\\~]/.test(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
     try {
       const url = new URL(trimmed);
-      host = url.hostname;
-      path = url.pathname;
+      if (url.protocol === 'file:') return '';
+      return canonicalFromParts(url.hostname, url.pathname);
     } catch {
       return '';
     }
-  } else {
-    const parts = trimmed.replace(/^\/+|\/+$/g, '').split('/');
-    if (parts.length === 2) {
-      host = defaultHost;
-      path = parts.join('/');
-    } else if (parts.length === 3) {
-      host = parts[0];
-      path = parts.slice(1).join('/');
-    } else {
-      return '';
-    }
   }
-  const normalizedHost = normalizeGhHost(host);
-  const segments = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/').filter(Boolean);
-  if (!normalizedHost || segments.length < 2) return '';
-  return `${normalizedHost}/${segments.slice(-2).join('/').toLowerCase()}`;
+  const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(.+)$/.exec(trimmed);
+  return scp ? canonicalFromParts(scp[1], scp[2]) : '';
 }
 
 function identifierFromCanonical(canonical) {
@@ -199,7 +200,7 @@ function remoteSortScore(name) {
 // then gh's remote order. That same repository is passed to every gh query.
 function effectiveGhRepository(cwd) {
   const defaultHost = ghDefaultHost();
-  const ghRepo = canonicalRepository(process.env.GH_REPO || '', defaultHost.host);
+  const ghRepo = canonicalRepositorySelector(process.env.GH_REPO || '', defaultHost.host);
   if (ghRepo) return { id: identifierFromCanonical(ghRepo), repo: ghRepo };
   const gitRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
   if (!gitRoot) return { id: 'non-git', repo: '' };
@@ -212,7 +213,7 @@ function effectiveGhRepository(cwd) {
   let remotes = readRemotes(gitRoot)
     .map((remote) => ({
       ...remote,
-      canonical: canonicalRepository(remote.fetchUrl, defaultHost.host) || canonicalRepository(remote.pushUrl, defaultHost.host),
+      canonical: canonicalGitRemote(remote.fetchUrl) || canonicalGitRemote(remote.pushUrl),
     }))
     .filter((remote) => remote.canonical)
     .filter((remote) => knownHosts.has(remote.canonical.split('/')[0]));
@@ -226,7 +227,7 @@ function effectiveGhRepository(cwd) {
     if (selected.resolved === 'base') {
       return { id: identifierFromCanonical(selected.canonical), repo: selected.canonical };
     }
-    const resolved = canonicalRepository(selected.resolved, selected.canonical.split('/')[0]);
+    const resolved = canonicalRepositorySelector(selected.resolved, selected.canonical.split('/')[0]);
     if (resolved) return { id: identifierFromCanonical(resolved), repo: resolved };
     return { id: identifierFromCanonical(selected.canonical), repo: selected.canonical };
   }
@@ -314,11 +315,10 @@ function hasDate(out, date) {
 }
 
 function appendRow(out, row) {
-  mkdirSync(dirname(out), { recursive: true });
   const empty = !existsSync(out) || statSync(out).size === 0;
   const existing = empty ? '' : readFileSync(out, 'utf8');
-  const prefix = empty ? `${HEADER}\n` : existing.endsWith('\n') ? '' : '\n';
-  appendFileSync(out, `${prefix}${row}\n`);
+  const prefix = empty ? `${HEADER}\n` : existing.endsWith('\n') ? existing : `${existing}\n`;
+  atomicWriteFileSync(out, `${prefix}${row}\n`);
 }
 
 async function main(argv) {
