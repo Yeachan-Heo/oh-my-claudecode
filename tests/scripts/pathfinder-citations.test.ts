@@ -275,6 +275,44 @@ describe('pathfinder check-citations.mjs', () => {
     );
   });
 
+  it.each([
+    ['~~~', '~~~'],
+    ['````', '````'],
+  ])('recognizes %s Mermaid fences and validates or accepts their flowcharts', (open, close) => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '```',
+        '',
+        `${open}mermaid`,
+        'flowchart TD',
+        '  Uncited --> B["Done<br/>src/a.ts:3"]',
+        close,
+        '',
+      ].join('\n'),
+    });
+    const uncited = run();
+    expect(uncited.status).toBe(1);
+    expect(uncited.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: [
+        `${open}mermaid`,
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        close,
+        '',
+      ].join('\n'),
+    });
+    const accepted = run();
+    expect(accepted.status).toBe(0);
+    expect(accepted.report).toEqual({ ok: true, problems: [] });
+  });
+
   it('accepts Mermaid YAML frontmatter before the flowchart', () => {
     writeArtifacts({
       flowchart: [

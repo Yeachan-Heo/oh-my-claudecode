@@ -360,6 +360,58 @@ describe('learn-codebase list-sources.mjs in a git repository', () => {
     expect(r.stdout).toBe('');
   });
 
+  it.skipIf(process.platform === 'win32')('fails closed on unexpected git rev-parse errors without changing progress', () => {
+    const dir = makeRepo();
+    const state = stateOf(dir);
+    expect(run(dir, ['--done', 'a.ts'], state).status).toBe(0);
+    const progressFile = progressOf(dir);
+    const before = readFileSync(progressFile, 'utf8');
+    const fakeBin = mkdtempSync(join(tmpdir(), 'learn-codebase-bin-'));
+    dirs.push(fakeBin);
+    const fakeGit = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGit,
+      [
+        '#!/bin/sh',
+        "printf '%s\\n' 'fatal: detected dubious ownership in repository at /tmp/repo' >&2",
+        'exit 128',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const r = run(dir, ['--manifest'], state, { PATH: `${fakeBin}:${process.env.PATH ?? ''}` });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('git rev-parse failed');
+    expect(r.stderr).toContain('dubious ownership');
+    expect(r.stdout).toBe('');
+    expect(readFileSync(progressFile, 'utf8')).toBe(before);
+  });
+
+  it.skipIf(process.platform === 'win32')('preserves literal backslashes in tracked POSIX file names', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'learn-codebase-git-'));
+    dirs.push(dir);
+    const git = (args: string[]) =>
+      execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], {
+        cwd: dir,
+        stdio: 'ignore',
+      });
+    git(['init', '-q']);
+    writeFileSync(join(dir, 'literal\\name.ts'), 'export const literal = 1;\n');
+    writeFileSync(join(dir, 'normal.ts'), 'export const normal = 1;\n');
+    git(['add', '-A']);
+    git(['commit', '-qm', 'init']);
+
+    const m = manifestOf(dir);
+    expect(m.header.files_text).toBe(2);
+    const n = nextOf(dir);
+    expect(n.next.map((f) => f.path)).toEqual(['literal\\name.ts', 'normal.ts']);
+    expect(run(dir, ['--done', 'literal\\name.ts']).status).toBe(0);
+    const after = nextOf(dir);
+    expect(after).toMatchObject({ files_text: 2, read: 1, remaining: 1 });
+    expect(after.next.map((f) => f.path)).toEqual(['normal.ts']);
+  });
+
   it('anchors source paths and progress to the repository root when resumed from a subdirectory', () => {
     const dir = mkdtempSync(join(tmpdir(), 'learn-codebase-git-subdir-'));
     dirs.push(dir);

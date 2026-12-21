@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
-import { basename, join, posix, relative, resolve } from 'node:path';
+import { basename, join, posix, relative, resolve, sep } from 'node:path';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
@@ -58,7 +58,8 @@ function parseArgs(argv) {
 }
 
 function normalizePath(value) {
-  return posix.normalize(String(value).replaceAll('\\', '/')).replace(/^\.\//, '');
+  const text = String(value);
+  return posix.normalize(sep === '\\' ? text.replaceAll('\\', '/') : text).replace(/^\.\//, '');
 }
 
 function isGitCheckout() {

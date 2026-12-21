@@ -215,6 +215,17 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
+  it.each(['- ## Security', '* ## Security', '1. ## Security'])('recognizes risky ATX headings nested in list items (%s)', (heading) => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', `# Demo\n\n${heading}\n\nEntry point: \`src/old.ts\`.\n`);
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'list-item security heading']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
   it('recognizes risky ATX headings inside blockquotes', () => {
     const cwd = makeRepo();
     write(cwd, 'README.md', '# Demo\n\n> ## Security\n>\n> Entry point: `src/old.ts`.\n');

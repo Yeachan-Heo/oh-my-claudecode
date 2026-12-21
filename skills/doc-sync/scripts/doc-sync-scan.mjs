@@ -195,6 +195,15 @@ function stripBlockquotePrefixes(line, count) {
   return rest;
 }
 
+function stripListItemPrefix(line) {
+  let rest = line;
+  for (;;) {
+    const match = rest.match(/^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+(.*)$/);
+    if (match === null) return rest;
+    rest = match[1];
+  }
+}
+
 function riskyHeadings(text) {
   const risky = [];
   const nodes = text.split(/\r?\n/).map(parseBlockquoteLine);
@@ -233,7 +242,7 @@ function riskyHeadings(text) {
       }
       continue;
     }
-    const heading = line.match(/^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/);
+    const heading = stripListItemPrefix(line).match(/^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/);
     if (heading) {
       riskyTitle(heading[1]);
       continue;
@@ -248,7 +257,7 @@ function riskyHeadings(text) {
         break;
       }
       const next = lines[j];
-      if (next.trim() === '' || /^ {0,3}#{1,6}[ \t]+/.test(next) || /^ {0,3}(`{3,}|~{3,})/.test(next)) break;
+      if (next.trim() === '' || /^ {0,3}#{1,6}[ \t]+/.test(stripListItemPrefix(next)) || /^ {0,3}(`{3,}|~{3,})/.test(next)) break;
       paragraph.push(next.trim());
       j++;
     }

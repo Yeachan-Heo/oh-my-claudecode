@@ -19,8 +19,8 @@ hardenWindowsExeSearch();
 // `path:line` or `path:from-to`. Extensionless paths are accepted when they look like repository paths
 // (contain `/`) or resolve to an existing root-level file; prose such as `e.g.:3` is filtered out.
 const CITATION = /(?<![\w./$-])(\/?[A-Za-z0-9_.@+$][\w./()\[\]@+$-]*):(\d+)(?:-(\d+))?/g;
-const MERMAID_OPEN = /^\s*```mermaid\s*$/;
-const FENCE = /^\s*```/;
+const MERMAID_OPEN = /^\s*(`{3,}|~{3,})[ \t]*mermaid[ \t]*$/;
+const FENCE_LINE = /^\s*(`{3,}|~{3,})(.*)$/;
 const HEADING = /^ {0,3}#{1,3}\s/;
 const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)(?![\w-])/;
 const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
@@ -519,21 +519,29 @@ function closeMermaidBlock(file, block, problems) {
 
 function checkFlowchartLabels(file, lines, problems, ctx) {
   let block = null;
+  let fenceChar = null;
+  let fenceLength = 0;
   let content = '';
   let contentStart = 0;
   lines.forEach((text, index) => {
     if (block === null) {
-      if (MERMAID_OPEN.test(text)) {
+      const open = text.match(MERMAID_OPEN);
+      if (open) {
         block = { defs: [], refs: [], subgraphs: new Set() };
+        fenceChar = open[1][0];
+        fenceLength = open[1].length;
         content = '';
         contentStart = index + 2;
       }
       return;
     }
-    if (FENCE.test(text)) {
+    const fence = text.match(FENCE_LINE);
+    if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
       parseMermaidBlock(content, contentStart, block, ctx);
       closeMermaidBlock(file, block, problems);
       block = null;
+      fenceChar = null;
+      fenceLength = 0;
       content = '';
       return;
     }
