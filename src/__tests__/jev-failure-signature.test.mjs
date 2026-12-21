@@ -1053,6 +1053,9 @@ describe('errorSeriesKey', () => {
     const heredocInSubscriptChild = "echo banner; declare -A a; a[\"$(cat <<'E'\n)\nE\n)\"  key]=x; declare -p a; false";
     expect(exit(heredocInSubscriptChild)).not.toBe(exit(heredocInSubscriptChild.replace('"  key]=', '" key]=')));
     expect(exit(heredocInSubscriptChild)).toBe(exit(heredocInSubscriptChild.replace('; declare -p', ';   declare -p')));
+    const paddedSubscriptChild = 'echo banner; declare -A a=(["$( case x in x) printf "%s" "]" ;; esac)"  key]=x); declare -p a; false';
+    expect(exit(paddedSubscriptChild)).not.toBe(exit(paddedSubscriptChild.replace('"  key]=', '" key]=')));
+    expect(exit(paddedSubscriptChild)).toBe(exit(paddedSubscriptChild.replace('; declare -p', ';   declare -p')));
     const truncatedLookupSubstitutions = [
       ['echo ${a[$(printf foo', 'echo ${a[$(printf baz'],
       ['echo ${a[${x:-foo', 'echo ${a[${x:-baz'],
@@ -1292,6 +1295,10 @@ describe('errorSeriesKey', () => {
     expect(exit(globProcessSub)).toBe(exit('echo banner; [[ x == @(<(printf  x)) ]]; false'));
     const quotedGlobProcessSub = 'echo banner; [[ x == @("<(printf x)") ]]; false';
     expect(exit(quotedGlobProcessSub)).not.toBe(exit('echo banner; [[ x == @("<(printf  x)") ]]; false'));
+    const multiHeredoc = 'echo banner; cat <<A <<B\nx\\\nA\nfoo  bar\nA\nbaz  bar\nB\nfalse';
+    expect(exit(multiHeredoc)).not.toBe(exit(multiHeredoc.replace('baz  bar', 'baz bar')));
+    const quotedDelimiter = 'echo banner; cat <<\'E"\'\nbody\nE"\nprintf "%s\\n" "foo  bar"\nfalse';
+    expect(exit(quotedDelimiter)).not.toBe(exit(quotedDelimiter.replace('foo  bar', 'foo bar')));
   });
 
   it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {
