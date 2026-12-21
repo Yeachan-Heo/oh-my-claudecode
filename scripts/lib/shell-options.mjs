@@ -10,6 +10,17 @@ export const UNDECODED = '\u0000';
 export const INPUT_TEXT = '\u0001';
 export const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
 export const executableName = (word) => commandName(word).replace(/\.exe$/, '');
+// Git global options that take their value as the next word.
+export const GIT_GLOBAL_VALUE_OPTIONS = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--config-env',
+  '--attr-source',
+  '--shallow-file',
+]);
 export const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
 // A positional parameter ($0, $1, $@, $*, ${1}, ${@}...): its value is a word after the shell text, or the input of xargs.
 export const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;

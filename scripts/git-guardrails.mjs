@@ -41,6 +41,7 @@ import {
   commandName,
   envSplitText,
   EXPANDED_COMMAND,
+  GIT_GLOBAL_VALUE_OPTIONS,
   INPUT_TEXT,
   isDescriptorName,
   isReplaced,
@@ -560,21 +561,6 @@ function commandStart(tokens) {
   if (xargs && wrapped) return { executable: 'xargs', index: tokens.length, label: XARGS_LABEL };
   return text === undefined ? null : { executable: 'text', index: tokens.length, text };
 }
-
-// Git global options that take their value as the next word. Every other
-// word before the subcommand that starts with "-" is a global option too
-// (--no-pager, -P, --bare, --git-dir=<path>, -C<path>, ...), so it is
-// skipped rather than taken for the subcommand.
-const GIT_GLOBAL_VALUE_OPTIONS = new Set([
-  '-C',
-  '-c',
-  '--git-dir',
-  '--work-tree',
-  '--namespace',
-  '--config-env',
-  '--attr-source',
-  '--shallow-file',
-]);
 
 function gitInvocation(tokens) {
   const command = commandStart(tokens);
