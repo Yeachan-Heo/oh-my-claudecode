@@ -10,7 +10,7 @@ import { basename } from 'path';
 import { searchMemoryWiki, memoryIndexEnabled } from '../wiki/memory-index.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
-import { isActivePage, readPage } from '../wiki/storage.js';
+import { hasActiveLifecycle, readPage } from '../wiki/storage.js';
 import { changesBlock, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, sanitizeQuery, type RecallMode } from './gate.js';
 import { loadApprovedCandidates, overlapScore, sha256Of, wordsOf, type Candidate } from './candidates.js';
@@ -124,7 +124,7 @@ async function freeHits(root: string, query: string): Promise<FreeHit[]> {
   const hits: FreeHit[] = [];
   for (const match of search.matches) {
     const page = readPage(root, basename(match.doc.path));
-    if (!page || page.frontmatter.conflicted || !isActivePage(page)) continue;
+    if (!page || page.frontmatter.conflicted || !hasActiveLifecycle(page)) continue;
     hits.push({ id: match.doc.id, title: match.doc.title, text: cpSlice(match.preview.text, PREVIEW_CHARS) });
   }
   return hits;

@@ -123,7 +123,7 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
     writeState(skipped, 's-owner-skip', { ...emptyState(), turn: 2, injected });
     const skipResult = await runHook(
       { hook_event_name: 'UserPromptSubmit', session_id: 's-owner-skip', cwd: skipped, prompt: correction },
-      { OMC_MEMORY_UTILITY: '1', OMC_SKIP_HOOKS: 'memory-utility-posttool' },
+      { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_UTILITY: '1', OMC_SKIP_HOOKS: 'memory-utility-posttool' },
     );
     expect(skipResult.status).toBe(0);
     expect(existsSync(join(skipped, '.omc', 'memory', 'utility', 'observations.jsonl'))).toBe(false);
@@ -131,7 +131,7 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
     // Control: the same prompt without the token records the correction.
     const recorded = tempDir('recall-owner-on-');
     writeState(recorded, 's-owner-on', { ...emptyState(), turn: 2, injected });
-    await runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-owner-on', cwd: recorded, prompt: correction }, { OMC_MEMORY_UTILITY: '1' });
+    await runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-owner-on', cwd: recorded, prompt: correction }, { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_UTILITY: '1' });
     expect(existsSync(join(recorded, '.omc', 'memory', 'utility', 'observations.jsonl'))).toBe(true);
   });
 });

@@ -12,7 +12,7 @@
 
 import { createHash } from 'crypto';
 import { listClaims } from '../wiki/claims.js';
-import { isActivePage, readAllPages } from '../wiki/storage.js';
+import { hasActiveLifecycle, readAllPages } from '../wiki/storage.js';
 import { loadProjectMemory } from '../project-memory/storage.js';
 
 export interface Candidate {
@@ -43,7 +43,7 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
   for (const page of readAllPages(root)) {
     const fm = page.frontmatter;
     const summary = fm.recall_summary?.trim() ?? '';
-    if (fm.recall !== true || summary === '' || !isActivePage(page) || fm.conflicted) continue;
+    if (fm.recall !== true || summary === '' || !hasActiveLifecycle(page) || fm.conflicted) continue;
     add(`wiki:${page.filename.replace(/\.md$/, '')}`, fm.title, summary);
   }
 

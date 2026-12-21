@@ -477,7 +477,8 @@ export async function generateInventoryGraph(opts = {}) {
       } else {
         // Try to resolve relative to an existing stable file
         const hit = await existsAny(root, resolved.candidates);
-        if (hit) {
+        // A file that is no node (untracked dist/ or bridge/ output of a local build) counts as unresolved.
+        if (hit && nodeSet.has(hit)) {
           // Prefer canonical posix relative
           pushEdge(from, hit, kind);
         } else {
