@@ -101,8 +101,11 @@ export interface FleetEntry {
    * never counts as the current one, however the clocks on either side moved.
    */
   generation?: string;
-  /** True after a rearm recorded its intent but before its final registry write landed; the next record finishes it. */
-  rearmPending?: boolean;
+  /**
+   * Set after a rearm recorded its intent but before its final registry write landed; holds the newest needs-human
+   * comment the rearm meant to clear (null when there was none). A newer comment means a stop it must not undo.
+   */
+  rearmPendingSince?: string | null;
   releasedAt: string | null;
 }
 
@@ -124,7 +127,7 @@ const fleetEntrySchema = z.object({
   needsHumanAt: z.string().datetime().nullable(),
   escalationApplied: z.boolean().optional(),
   generation: z.string().optional(),
-  rearmPending: z.boolean().optional(),
+  rearmPendingSince: z.string().datetime().nullable().optional(),
   releasedAt: z.string().datetime().nullable(),
 });
 
@@ -285,8 +288,15 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
 function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   const key = prKey(input.repo, input.pr);
   const stored = readFleetState(ctx.stateDir).prs[key];
-  if (stored?.rearmPending) {
-    // A rearm whose final registry write failed already changed the labels: finish the record it never stored.
+  if (stored?.rearmPendingSince !== undefined) {
+    const labels = readPrLabels(ctx, input.repo, input.pr);
+    const latest = latestEscalationCommentAt(ctx, input.repo, input.pr);
+    const intended = stored.rearmPendingSince === null ? null : Date.parse(stored.rearmPendingSince);
+    // A stop newer than the interrupted rearm belongs to someone else: adopt it rather than clear it.
+    if (labels.has(FLEET_NEEDS_HUMAN_LABEL) && latest !== null && (intended === null || latest > intended)) {
+      return adoptRemoteEscalation(ctx, key, input.repo, input.pr, ctx.now);
+    }
+    // Otherwise finish the rearm: its label edits already ran and only the registry write was lost.
     applyRearmLabels(ctx, input.repo, input.pr);
     storeRearmed(ctx, key, stored, ctx.now);
   } else {
@@ -603,6 +613,8 @@ function latestEscalationCommentAt(ctx: FleetContext, repo: string, pr: number):
 
 /** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
 function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr: number, now: number): FleetEntry {
+  // GitHub is read before the registry lock: a 60 s gh call inside it would time out every other writer.
+  const escalatedAt = latestEscalationCommentAt(ctx, repo, pr);
   return updateFleetState(ctx, (state) => {
     const base: FleetEntry = state.prs[key] ?? {
       repo,
@@ -616,11 +628,12 @@ function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr:
       needsHumanAt: null,
       releasedAt: null,
     };
-    // The other root already applied the label; only a marker comment makes the transition complete.
+    // The remote comment dates the stop: keeping the observation time would restart the release countdown.
     state.prs[key] = {
       ...base,
-      needsHumanAt: base.needsHumanAt ?? iso(now),
-      escalationApplied: latestEscalationCommentAt(ctx, repo, pr) !== null,
+      needsHumanAt: escalatedAt !== null ? iso(escalatedAt) : (base.needsHumanAt ?? iso(now)),
+      escalationApplied: escalatedAt !== null,
+      rearmPendingSince: undefined,
     };
     return state.prs[key];
   });
@@ -648,7 +661,7 @@ function storeRearmed(ctx: FleetContext, key: string, base: FleetEntry, now: num
       armedAt: iso(now),
       needsHumanAt: null,
       escalationApplied: false,
-      rearmPending: false,
+      rearmPendingSince: undefined,
       generation: randomUUID(),
       releasedAt: null,
     };
@@ -674,9 +687,11 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
       entry = adoptRemoteEscalation(ctx, key, repo, pr, ctx.now);
     }
 
-    // Persist the intent first: if the final write fails, the next record finishes the rearm it started.
+    // Persist the intent first, with the remote comment it means to clear: if the final write fails, the next record
+    // finishes the rearm, or adopts a newer stop that landed meanwhile.
+    const clearing = latestEscalationCommentAt(ctx, repo, pr);
     updateFleetState(ctx, (state) => {
-      state.prs[key] = { ...state.prs[key], rearmPending: true };
+      state.prs[key] = { ...state.prs[key], rearmPendingSince: clearing === null ? null : iso(clearing) };
     });
     applyRearmLabels(ctx, repo, pr);
 
