@@ -23,15 +23,15 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
-- [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
+- [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
-- [SQLite](#sqlite) — Read-only SQLite database access (opt-in with `OMC_ENABLE_TOOLS=sqlite`)
+- [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
-- [Archive](#archive) — Lists and reads zip archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
+- [SQLite](#sqlite) — Read-only SQLite database access (opt-in with `OMC_ENABLE_TOOLS=sqlite`)
+- [Archive](#archive) — Lists and reads zip, tar and tar.gz archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
-- [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -882,7 +882,7 @@ Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` nam
 
 #### `sandbox_run`
 
-Runs `code` as `python`, `node` or `bash`. An output of up to 4 KB comes back whole. A larger output comes back as its best chunks for `intent` (or its head and tail when `intent` is not given), with the `sha` of the stored output: read the rest with `output_fetch(sha=...)`. A failing program adds its exit code; a timed-out one is an error.
+Runs `code` as `python`, `node` or `bash`. An output of up to 3 000 bytes, with its exit status, comes back whole. A larger output comes back as its best chunks for `intent` (or its head and tail when `intent` is not given), with the `sha` of the stored output: read the rest with `output_fetch(sha=...)`. A failing program adds its exit code; a timed-out one is an error. With `OMC_ROLE_BASH_GUARD=deny`, a calling agent with a role profile is refused a `python` or `node` run (the profile cannot read the program), and its `bash` run is read under the profile as the same command would be; see [Role Bash guard](HOOKS.md#role-bash-guard-pre-tool-enforcermjs).
 
 ```
 sandbox_run(language="python", code="print('x'*100000+'NEEDLE')", intent="NEEDLE")
@@ -1011,18 +1011,6 @@ deepinit_manifest(action="check")
 ```
 
 Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable incremental AGENTS.md regeneration instead of full re-scans.
-
----
-
-## Telegram
-
-Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). The tool is registered when the group is enabled; a call then fails with an error if Telegram is not configured.
-
-### Tool
-
-#### `telegram_send_file`
-
-Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
 
 ---
 
@@ -1181,25 +1169,6 @@ Limits: 200 claims, 2000 evidence entries, 2000 characters per text field, 20 it
 
 ---
 
-## SQLite
-
-Read-only access to SQLite database files. Registered only when the `sqlite` group is enabled; see [Enabling Tool Groups](#enabling-tool-groups).
-
-### Tools
-
-#### `sqlite_read`
-
-Reads a database file without writing to it. With only `path` it lists the tables with their row counts. With `table` it returns the schema and the rows, filtered by `where`, sorted by `order` (`column` or `column:desc`), and paged by `limit` (1-500, default 20) and `offset`. With `key` it returns one row by primary key, or by ROWID when the table has no primary key. With `query` it runs one `SELECT`; a final semicolon is allowed, and comments, other statements and bound parameters are refused.
-
-```
-sqlite_read(path="data/app.db", table="users", where="id > 1", order="id:desc", limit=5)
-sqlite_read(path="data/app.db", query="SELECT name FROM users")
-```
-
-The file must start with the SQLite header. The engine is `node:sqlite` when the Node version has it (22.13 and later), otherwise `better-sqlite3`; if neither loads, the result says to run `npm rebuild better-sqlite3`. The query runs in a child process with a 10-second limit: a query past the limit returns a timed-out error and the process is killed, so a query that never ends stops. The result is capped at 16 KB and framed as untrusted data. With `security.restrictToolPaths` on, the path must lie inside the project.
-
----
-
 ## Mermaid
 
 Renders a Mermaid diagram to plain text for the terminal. Opt-in: registered only when `mermaid` is named in `OMC_ENABLE_TOOLS`.
@@ -1237,6 +1206,37 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 |----------|---------|-------------|
 | `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
 | `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
+
+---
+
+## SQLite
+
+Read-only access to SQLite database files. Registered only when the `sqlite` group is enabled; see [Enabling Tool Groups](#enabling-tool-groups).
+
+### Tools
+
+#### `sqlite_read`
+
+Reads a database file without writing to it. With only `path` it lists the tables with their row counts. With `table` it returns the schema and the rows, filtered by `where`, sorted by `order` (`column` or `column:desc`), and paged by `limit` (1-500, default 20) and `offset`. With `key` it returns one row by primary key, or by ROWID when the table has no primary key. With `query` it runs one `SELECT`; a final semicolon is allowed, and comments, other statements and bound parameters are refused.
+
+```
+sqlite_read(path="data/app.db", table="users", where="id > 1", order="id:desc", limit=5)
+sqlite_read(path="data/app.db", query="SELECT name FROM users")
+```
+
+The file must start with the SQLite header. The engine is `node:sqlite` when the Node version has it (22.13 and later), otherwise `better-sqlite3`; if neither loads, the result says to run `npm rebuild better-sqlite3`. The query runs in a child process with a 10-second limit: a query past the limit returns a timed-out error and the process is killed, so a query that never ends stops. The result is capped at 16 KB and framed as untrusted data. With `security.restrictToolPaths` on, the path must lie inside the project.
+
+---
+
+## Telegram
+
+Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). The tool is registered when the group is enabled; a call then fails with an error if Telegram is not configured.
+
+### Tool
+
+#### `telegram_send_file`
+
+Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
 
 ---
 
@@ -1432,7 +1432,7 @@ binary_script(code="print(currentProgram.getName())")
 
 With `OMC_SESSION_RESOURCES=1` the standalone MCP server lists the 30 newest sessions of the current project as resources `omc-session://<session-uuid>`. The host can attach one after `@` without a model call. Each resource is named by the session's ai-title, or by the start of its first prompt.
 
-The text of a session keeps user and assistant text and one `[tool] Name: argument` line per tool call. Thinking, tool results and side threads are left out, secrets are redacted, and the text is capped at 32000 characters, keeping the newest turns. Only transcripts of the current project are listed or read. Without the switch the server declares no resources.
+The text of a session keeps user and assistant text and one `[tool] Name: argument` line per tool call. Thinking, tool results and side threads are left out. Secrets are redacted by shape, not by meaning: the Slack, Telegram, Bearer and Bot, Anthropic, GitHub and AWS token formats, plus API keys, JWTs and `NAME=value` assignments whose name contains KEY, TOKEN, SECRET, PASSWORD, PASSWD, PASS, PWD or CREDENTIALS. A secret in another shape is not redacted. The text is capped at 32000 characters, keeping the newest turns. Only transcripts of the current project are listed or read. Without the switch the server declares no resources.
 
 ---
 
@@ -1465,11 +1465,11 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
-| `output` | `output_search`, `output_fetch` |
-| `sandbox` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `output` | `output_search`, `output_fetch` |
+| `sandbox` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `mem` | all `mem_*` tools |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.

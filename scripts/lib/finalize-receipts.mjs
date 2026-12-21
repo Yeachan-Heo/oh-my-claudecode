@@ -4,7 +4,7 @@
 // overwrite each other's receipts. Git calls are bounded (3 s); commands run in their own process group under a time limit.
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { clearTimeout, setTimeout } from 'node:timers';
@@ -13,6 +13,18 @@ const GIT_TIMEOUT_MS = 3000;
 const DEFAULT_TIMEOUT_SEC = 600;
 // A review written by an automatic source never replaces a review of the same HEAD that does not approve.
 const AUTOMATIC_REVIEW_SOURCES = new Set(['advisor', 'ultragoal-checkpoint']);
+// Git variables that point git at another repository or index. A hook runs inside a repository, and a finalize check must
+// see the repository at its own path, so these are removed from the environment of every git call and every command.
+const REPOSITORY_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'];
+// A finalize command name is also the receipt file name, so it must be a plain identifier.
+const COMMAND_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** The environment of a child process of the finalize gate: the process environment without the repository variables. */
+export function childEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  for (const name of REPOSITORY_ENV) delete env[name];
+  return env;
+}
 
 function git(cwd, args) {
   try {
@@ -22,11 +34,16 @@ function git(cwd, args) {
       timeout: GIT_TIMEOUT_MS,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, LC_ALL: 'C' },
+      env: childEnv({ LC_ALL: 'C' }),
     });
   } catch {
     return null;
   }
+}
+
+/** The top-level directory of the repository that contains cwd, or null outside a repository. */
+export function gitTop(cwd) {
+  return git(cwd, ['rev-parse', '--show-toplevel'])?.trim() || null;
 }
 
 /** The commit of HEAD, or null without a commit or outside a repository. */
@@ -52,7 +69,7 @@ function treeClean(top, omcRoot) {
  * Outside a repository the state has no commit and is never clean.
  */
 export function repoState(cwd, omcRoot) {
-  const top = git(cwd, ['rev-parse', '--show-toplevel'])?.trim();
+  const top = gitTop(cwd);
   if (!top) return { dir: finalizeDirFor(omcRoot, resolve(cwd)), head: null, clean: false };
   const head = git(cwd, ['rev-parse', '--verify', '-q', 'HEAD'])?.trim() || null;
   return { dir: finalizeDirFor(omcRoot, top), head, clean: treeClean(top, omcRoot) };
@@ -97,6 +114,11 @@ export function writePrReceipt(dir, receipt) {
   writeFileSync(join(dir, 'pr.json'), `${JSON.stringify(receipt, null, 2)}\n`);
 }
 
+/** Removes the pull request receipt: a PR seen open at HEAD is no longer a receipt once the network check stops seeing it. */
+export function clearPrReceipt(dir) {
+  rmSync(join(dir, 'pr.json'), { force: true });
+}
+
 /** The latest review verdict for a commit: { head, verdict, evidence, source, kind, at }. */
 export function readReview(dir) {
   return readJsonFile(join(dir, 'review.json'));
@@ -122,6 +144,40 @@ export function recordReview(dir, { head, verdict, evidence, source }) {
   };
   writeFileSync(join(dir, 'review.json'), `${JSON.stringify(receipt, null, 2)}\n`);
   return receipt;
+}
+
+// The problem with one entry of a finalize command list, or null when the entry can run.
+function entryProblem(command, index) {
+  const label = `finalize command ${index + 1}`;
+  if (command === null || typeof command !== 'object' || Array.isArray(command)) return `${label} is not an object`;
+  if (typeof command.name !== 'string' || !COMMAND_NAME_RE.test(command.name)) {
+    return `${label} has a name that is not a plain identifier (letters, digits, dot, underscore, dash; starting with a letter or digit)`;
+  }
+  if (typeof command.run !== 'string' || command.run.trim() === '') return `finalize command ${command.name} needs a non-empty run`;
+  if (command.lane != null && typeof command.lane !== 'string') return `finalize command ${command.name} has a lane that is not a string`;
+  if (command.timeoutSec != null && !(typeof command.timeoutSec === 'number' && command.timeoutSec > 0)) {
+    return `finalize command ${command.name} has a timeoutSec that is not a positive number`;
+  }
+  return null;
+}
+
+/**
+ * The problems of a finalize command list, as { name, reason }; empty when every entry can run. Every reader and runner of the
+ * list checks it first: a name is the receipt file name, so it must be a plain identifier, and it is listed once.
+ */
+export function commandProblems(commands) {
+  const problems = [];
+  const names = new Set();
+  commands.forEach((command, index) => {
+    const reason = entryProblem(command, index);
+    if (reason) {
+      problems.push({ name: command?.name ?? null, reason });
+      return;
+    }
+    if (names.has(command.name)) problems.push({ name: command.name, reason: `finalize command ${command.name} is listed twice` });
+    names.add(command.name);
+  });
+  return problems;
 }
 
 /**
@@ -157,6 +213,8 @@ function killGroup(child) {
  * group is killed and the receipt records `timedOut`. The receipt is written in both cases and returned.
  */
 export function runCheck(command, { cwd, omcRoot }) {
+  const problem = entryProblem(command, 0);
+  if (problem) return Promise.reject(new Error(problem));
   const state = repoState(cwd, omcRoot);
   const timeoutMs = Math.round((command.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000);
   return new Promise((done) => {
@@ -182,6 +240,7 @@ export function runCheck(command, { cwd, omcRoot }) {
       detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: 'ignore',
+      env: childEnv(),
     });
     const timer = setTimeout(() => {
       timedOut = true;

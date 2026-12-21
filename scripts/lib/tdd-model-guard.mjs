@@ -4,11 +4,10 @@
 // for the session (skillAt in tdd-guard.json). Fail-open: a failed or timed-out call, an answer that is neither ALLOW nor
 // DENY, or a missing binary lets the write through. Time limit 20 s. The binary is OMC_TDD_GUARD_CLAUDE_BIN when set (tests use a
 // stub), otherwise claude from PATH. The idea of a model check comes from tdd-guard (MIT); the text here is written for this guard.
-import { createRequire } from 'node:module';
 import { DEFAULT_TDD_INSTRUCTIONS, readTddInstructions } from './tdd-guard.mjs';
+import { providerLib } from './provider-lib.mjs';
 
-const require = createRequire(import.meta.url);
-const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
+const { runClaudeChild } = providerLib('claude-child.cjs');
 
 export const MODEL_TIMEOUT_MS = 20000;
 const MAX_CHANGE_CHARS = 6000;
@@ -17,7 +16,7 @@ const MAX_REASON_CHARS = 300;
 const SYSTEM_HEAD = ['You guard a test-first workflow for one edit of a source file.', 'Answer DENY when the edit breaks one of these rules:'];
 const SYSTEM_TAIL = ['Otherwise answer ALLOW.', 'Answer with one line: ALLOW, or DENY: <one short sentence with the reason>.'];
 
-/** The system prompt: the three rules of instructions.md (<project>/.omc/tdd-guard) when the file exists, else the default rules. */
+/** The system prompt: the three rules of instructions.md (<rules root>/tdd-guard) when the file exists, else the default rules. */
 export function systemPromptOf(instructions) {
   return [...SYSTEM_HEAD, instructions ?? DEFAULT_TDD_INSTRUCTIONS.trim(), ...SYSTEM_TAIL].join('\n');
 }
@@ -40,10 +39,11 @@ export function parseModelAnswer(stdout) {
 }
 
 /**
- * The refusal of the model for one write, or null when the write may go on. `rel` is the path relative to the project,
- * `data` the PreToolUse payload, `state` the parsed tdd-guard.json. The model sees the change and the test state.
+ * The refusal of the model for one tool call, or null when the call may go on. `rel` names the guarded path or paths (relative to the
+ * project; a Bash command with several targets joins them, so the model is asked once for the call), `data` the PreToolUse payload,
+ * `state` the parsed tdd-guard.json, `rulesRoot` the rules root of the project (resolveTddRulesRoot). The model sees the change and the test state.
  */
-export async function modelTddRefusal({ rel, data, state, env = process.env, projectDir }) {
+export async function modelTddRefusal({ rel, data, state, env = process.env, rulesRoot }) {
   if (!isStamp(state.skillAt)) return null;
   try {
     const redAfterEdit = isStamp(state.lastRedAt) && (!isStamp(state.lastTestEditAt) || state.lastRedAt > state.lastTestEditAt);
@@ -57,7 +57,7 @@ export async function modelTddRefusal({ rel, data, state, env = process.env, pro
     ].join('\n');
     const run = await runClaudeChild({
       binary: env.OMC_TDD_GUARD_CLAUDE_BIN || 'claude',
-      role: systemPromptOf(readTddInstructions(projectDir)),
+      role: systemPromptOf(readTddInstructions(rulesRoot)),
       prompt,
       timeoutMs: MODEL_TIMEOUT_MS,
       env,

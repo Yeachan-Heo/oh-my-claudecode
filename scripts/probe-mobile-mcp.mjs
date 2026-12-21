@@ -6,7 +6,7 @@
  *
  *   node scripts/probe-mobile-mcp.mjs [--timeout <seconds>] [--json]
  *
- * Steps: start `npx -y @qwen-code/mobile-mcp@0.20.1`, send initialize and notifications/initialized,
+ * Steps: start `npx -y @qwen-code/mobile-mcp@0.1.5`, send initialize and notifications/initialized,
  * send tools/list and count the mobile_* tools, then call mobile_list_available_devices (read only).
  * The first run downloads the package, so it needs network. adb or Xcode is needed only to see a device.
  * Exit 0 when the server answers initialize, tools/list and the device call; exit 1 otherwise.
@@ -14,8 +14,11 @@
  */
 
 import { spawn } from 'node:child_process';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
-const PACKAGE = '@qwen-code/mobile-mcp@0.20.1';
+hardenWindowsExeSearch();
+
+const PACKAGE = '@qwen-code/mobile-mcp@0.1.5';
 const PROTOCOL_VERSION = '2025-06-18';
 
 const args = process.argv.slice(2);

@@ -10,11 +10,26 @@ import {
   COMMAND_CHARS,
   observationsOn,
   openEvents,
+  RESULT_READ_CHARS,
   RESULT_TAIL_CHARS,
   sanitizeText,
 } from './observation-store.mjs';
 
 const PATH_FIELDS = ['file_path', 'path', 'notebook_path'];
+
+// The text of a tool response: stdout and stderr of a Bash call, the text blocks of a content list, or the string itself. Any
+// other shape is read as JSON.
+function responseText(response) {
+  if (typeof response === 'string') return response;
+  if (!response || typeof response !== 'object') return '';
+  if (typeof response.stdout === 'string' || typeof response.stderr === 'string') {
+    return [response.stdout, response.stderr].filter((part) => typeof part === 'string' && part !== '').join('\n');
+  }
+  if (Array.isArray(response.content)) {
+    return response.content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
+  }
+  return JSON.stringify(response);
+}
 
 /** The row of one tool call from the hook payload, or null for a payload without a tool name or a session. */
 export function eventFromPayload(payload, now = Date.now()) {
@@ -24,8 +39,9 @@ export function eventFromPayload(payload, now = Date.now()) {
   const input = payload.tool_input && typeof payload.tool_input === 'object' ? payload.tool_input : {};
   const paths = PATH_FIELDS.map((field) => input[field]).filter((value) => typeof value === 'string' && value !== '');
   const response = payload.tool_response;
+  // Only a response that carries an integer exit code has one (Bash responses do not).
   const code = response && typeof response === 'object' ? (response.exit_code ?? response.exitCode) : undefined;
-  const text = typeof response === 'string' ? response : response === undefined ? '' : JSON.stringify(response);
+  const text = responseText(response).slice(-RESULT_READ_CHARS);
   return {
     session,
     ts: now,

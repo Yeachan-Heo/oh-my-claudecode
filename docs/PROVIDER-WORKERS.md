@@ -373,7 +373,7 @@ What it does, in order: loads the profile (a profile error ends the start); refu
 
 The launcher never reads an account key. The settings copy gets seven keys added to its `env` block: `ANTHROPIC_BASE_URL` (the loopback address of the gateway), `ANTHROPIC_CUSTOM_HEADERS` (`x-omc-accounts-token: <client token>`), `OMC_ACCOUNT_POOL` (`anthropic`), `OMC_ALLOW_LOOPBACK_PROXY_PORT` (the gateway port), `OMC_ACCOUNTS_STATE_DIR`, `OMC_ACCOUNTS_PROFILE` (the profile name the notice hook restarts the gateway with) and `OMC_ACCOUNTS_GUARD` (the guard configuration). When the `--settings` file already sets a different `ANTHROPIC_BASE_URL`, the launcher says on stderr that the gateway replaces it, and the copy keeps that value in `OMC_ACCOUNTS_USER_BASE_URL`; disable writes it back to `ANTHROPIC_BASE_URL`, and a copy whose user had none gets no `ANTHROPIC_BASE_URL` back. The guard configuration protects the gateway client token too: the proxy directory (absolute, `~` and `$HOME` forms), the bare name `client-token` and the relative name `accounts/settings/`. It adds the Bash and file-tool guard hook and sets no model mapping, no `OMC_PROVIDER` marker, no shim `PATH` and no `apiKeyHelper`. The copy is written with mode 0600 under `<stateDir>/accounts/settings/`; a start with `--settings` gets `<name>-<hash>-accounts.json` there (the hash is of the full source path, so two files with one name get two copies), a start without it gets `session-<pid>.json`, removed when the child ends. A background start (`--bg`) without `--settings` gets `background-<pid>.json`, which is kept when the starter returns, because the background session may read it later. A later start removes a `background-<pid>.json` older than seven days (the copy holds the gateway client token, so it does not stay for good; a session still running after seven days loses the file, not its process). A later start removes a `session-<pid>.json` only when that process is gone. A launcher refuses (exit 2) a user settings file or a `--settings` file whose `env` block sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`: Claude Code applies that block over the process environment, which the scrub does not reach. The child environment sets `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`.
 
-The launcher also starts the gateway, so the account launcher is the one exception to "the gateway never starts by itself" (see the local proxy section).
+The launcher also starts the interactive gateway, so the account launcher is the one exception to "the gateway never starts by itself" (see the local proxy section). The worker gateway (`--role worker`) is never started by the launcher or by a worker: it is started by hand with `start --role worker`.
 
 `provider-accounts-launch.cjs --resume-on <account id> --session <session id>` resumes a session on another account: the session is pinned to that account and selected on it, then `claude --resume <session id>` runs. With the `process` transport (`accountPool.transport`) the child gets the account token in `CLAUDE_CODE_OAUTH_TOKEN` and no gateway starts; the start is refused with exit 2 when `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set, and with exit 3 when the account is benched (nothing is written then). With the `gateway` transport the session goes through the gateway as usual. A rate limit in a session resumed with the `process` transport prints this command in the window title and writes the same command to `accounts/notices/<session>.json`; the account HUD line shows it until the next turn ends or after an hour.
 
@@ -576,6 +576,29 @@ With `accountPool.enabled` set to `true` and the proxy started with `--profile`,
 - A provider error that means "no access" or "quota exhausted" is retried forever unless a non-retryable pattern recognizes it. Match the provider error code and not only its wording; a pattern that also matches an unrelated message just returns that answer immediately. An example set of patterns is in the example profile under `examples/provider/`.
 - The quota endpoint of a provider is not proxied specially.
 
+## Worker endpoint
+
+One model can be served from two addresses: one for the interactive sessions and one for the provider workers (for example a plan that limits the concurrent requests of one address). The choice is explicit and set in the profile; nothing classifies the traffic:
+
+```jsonc
+"profiles": {
+  "acme": {
+    "baseUrl": "https://i.example/anthropic",
+    "worker": { "baseUrl": "https://b.example/anthropic" }
+  }
+}
+```
+
+- Without `worker.baseUrl` (the default `null`) the workers use the same address as the sessions, exactly as before.
+- With `worker.baseUrl`, a provider worker uses, in this order: the test pair (`OMC_PROVIDER_BASE_URL`), a running worker gateway of the profile, and then `worker.baseUrl` itself without a gateway.
+- The worker gateway is started with `provider-proxy.mjs start --profile acme --role worker`. It keeps the FIFO gate, the retries and the account pool of the profile, but it has its own state directory and its own port, so it runs next to the interactive gateway. It is a second process with a second permit pool.
+- `stop --role worker` and `status --role worker` act on the worker gateway. Without `--role worker` both commands act on the interactive gateway, so a stop without the role stops the sessions' gateway, not the workers'.
+- The worker gateway takes a free port unless `--port` or the environment variable `OMC_PROVIDER_PROXY_PORT` gives one, so its address changes after every restart. A worker that is still running after a restart of the gateway keeps the old address in its settings and fails until it is started again.
+- Nothing starts the worker gateway by itself. A profile with a subscription account (`oauth-token`) has no direct path to the provider, so its workers need the worker gateway running; without it a worker start aborts with exit 3.
+- The worker gateway does not read the profile's `proxy.port`, nor the environment upstreams `OMC_PROVIDER_PROXY_TEST_UPSTREAM` and `OMC_PROVIDER_PROXY_UPSTREAM`: its upstream is `worker.baseUrl`.
+- `provider-task doctor` smoke-tests the endpoint the workers use (the worker gateway when it runs, else `worker.baseUrl`, else the interactive endpoint), not the interactive one.
+- The address of `worker.baseUrl` follows the rule of `baseUrl`: `https`, or `http` for a loopback host only.
+
 ## Mixture of agents
 
 A mixture-of-agents preset answers one request with several models. The proxy asks the reference models for advice, then lets the aggregator model answer with that advice. The feature is off by default. It is on only when the proxy process runs with `OMC_MOA=1`; without it a `claude-moa-*` request gets a 400 that names the switch and nothing reaches the provider.
@@ -635,21 +658,3 @@ Each request to a mixture-of-agents preset is billed by the provider of each mod
 ### Listing
 
 `omc moa list [--json]` prints every preset of the selected profile with its enabled flag, the reference models, the aggregator, the fanout and the billing warning. The same data is in the proxy's model list.
-
-## Worker endpoint
-
-One model can be served from two addresses: one for the interactive sessions and one for the provider workers (for example a plan that limits the concurrent requests of one address). The choice is explicit and set in the profile; nothing classifies the traffic:
-
-```jsonc
-"profiles": {
-  "acme": {
-    "baseUrl": "https://i.example/anthropic",
-    "worker": { "baseUrl": "https://b.example/anthropic" }
-  }
-}
-```
-
-- Without `worker.baseUrl` (the default `null`) the workers use the same address as the sessions, exactly as before.
-- With `worker.baseUrl`, a provider worker uses, in this order: the test pair (`OMC_PROVIDER_BASE_URL`), a running worker gateway of the profile, and then `worker.baseUrl` itself without a gateway.
-- The worker gateway is started with `provider-proxy.mjs start --profile acme --role worker`. It keeps the FIFO gate, the retries and the account pool of the profile, but it has its own state directory and its own port, so it runs next to the interactive gateway. It is a second process with a second permit pool.
-- The address of `worker.baseUrl` follows the rule of `baseUrl`: `https`, or `http` for a loopback host only.

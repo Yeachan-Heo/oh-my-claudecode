@@ -7,7 +7,10 @@
 
 export const SANDBOX_TOOL_PATTERN = /(^|__)sandbox_(run|batch)$/;
 
-const PYTHON_DENIED = new Set(['subprocess', 'socket', 'ctypes', 'pty', 'multiprocessing', 'shutil']);
+const PYTHON_DENIED = new Set(['subprocess', 'socket', 'ctypes', 'pty', 'multiprocessing', 'shutil', 'posix']);
+// The os functions that start a process or replace the running one; `import os` alone stays allowed.
+const OS_PROCESS_CALL = /\bos\s*\.\s*(system|popen|fork|forkpty|spawn\w*|exec\w*|posix_spawn\w*)\s*\(/;
+const OS_PROCESS_IMPORT = /\bfrom\s+os\s+import\s+[^\n;#]*\b(system|popen|fork|forkpty|spawn\w*|exec\w*|posix_spawn\w*)\b/;
 const NODE_DENIED = new Set(['child_process', 'cluster', 'worker_threads', 'net', 'dgram', 'tls']);
 
 // The runs of one call: sandbox_run has one program; sandbox_batch has one bash command per entry of commands.
@@ -24,9 +27,10 @@ export function sandboxRuns(toolName, toolInput) {
 }
 
 // The module names a python program imports: `import a.b, c`, `from a.b import x`, and the names given to __import__ or import_module.
+// A statement may share its line with others after `;`, and a line may end in CRLF, so both split the text.
 function pythonModules(code) {
   const names = [];
-  for (const line of code.split('\n')) {
+  for (const line of code.split(/[\r\n;]/)) {
     const from = /^\s*from\s+([\w.]+)\s+import\b/.exec(line);
     if (from) names.push(from[1]);
     const plain = /^\s*import\s+(.+)$/.exec(line);
@@ -54,7 +58,9 @@ function nodeModules(code) {
 export function sandboxImportDenial(language, code) {
   if (language === 'python') {
     const denied = pythonModules(code).find((name) => PYTHON_DENIED.has(name.split('.')[0]));
-    return denied === undefined ? null : `[SANDBOX] python code imports ${denied.split('.')[0]}, which the sandbox refuses.`;
+    if (denied !== undefined) return `[SANDBOX] python code imports ${denied.split('.')[0]}, which the sandbox refuses.`;
+    if (OS_PROCESS_CALL.test(code) || OS_PROCESS_IMPORT.test(code)) return '[SANDBOX] python code starts a process through os, which the sandbox refuses.';
+    return null;
   }
   if (language === 'node') {
     const denied = nodeModules(code).find((name) => NODE_DENIED.has(name.split('/')[0]));

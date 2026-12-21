@@ -5,17 +5,20 @@
  * data: only the XML elements named below are read from it.
  */
 import { appendFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { acquireLease, newLeaseOwner, releaseLease } from './auto-memory-store.mjs';
+import { acquireLease, newLeaseOwner, releaseLease, renewLease } from './auto-memory-store.mjs';
 import { closeStore, openStore, upsert } from './fts-store.mjs';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
 import { explicitMode, languageLine, resolveMode } from './memory-modes.mjs';
+import { providerLib } from './provider-lib.mjs';
 import {
   addCall,
   BATCH_EVENTS,
   callsUsed,
   closeEvents,
+  dropPendingEvents,
+  dropSessionEvents,
+  eventSessions,
   eventsDbPath,
   insertObservation,
   insertSummary,
@@ -30,11 +33,11 @@ import {
   OBSERVER_LINE,
   pendingEvents,
   pendingSessions,
+  pruneProcessedEvents,
   summaryRows,
 } from './observation-store.mjs';
 
-const require = createRequire(import.meta.url);
-const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
+const { runClaudeChild } = providerLib('claude-child.cjs');
 
 export const OBSERVER_MODEL = 'haiku';
 const TITLE_CHARS = 200;
@@ -194,15 +197,26 @@ export async function runObserver({
   const maxCalls = observerMaxCalls(env);
   const reference = eventsDbPath(omcRoot);
   try {
+    pruneProcessedEvents(db, now);
+    for (const session of eventSessions(db)) {
+      if (await isOff(session)) dropSessionEvents(db, session);
+    }
     const chosen = explicitMode(await resolveMode({ cwd: directory, env }));
     const role = observerRoleOf(chosen);
-    for (const session of pendingSessions(db, exclude)) {
+    sessions: for (const session of pendingSessions(db, exclude)) {
       if (await isOff(session)) continue;
       report.sessions += 1;
       for (;;) {
-        if (callsUsed(db, session) >= maxCalls) break;
+        if (callsUsed(db, session) >= maxCalls) {
+          dropPendingEvents(db, session);
+          break;
+        }
         const batch = pendingEvents(db, session, BATCH_EVENTS);
         if (batch.length === 0) break;
+        if (!renewLease(dir, owner)) {
+          logLine(dir, { event: 'lease_lost', session });
+          break sessions;
+        }
         addCall(db, session);
         report.calls += 1;
         const text = modelText(await runModel({ prompt: buildObserverPrompt(batch), env, role }));
@@ -217,12 +231,16 @@ export async function runObserver({
           if (!chosen || chosen.types.includes(observation.type)) kept.push(observation);
           else logLine(dir, { event: 'type_rejected', session, type: String(observation.type).slice(0, 40) });
         }
-        for (const observation of kept) insertObservation(db, session, now, observation);
-        if (parsed.summary) insertSummary(db, session, now, parsed.summary);
+        // The observations carry the time of the events they come from, not the time the observer ran.
+        const at = batch[batch.length - 1].ts;
+        db.transaction(() => {
+          for (const observation of kept) insertObservation(db, session, at, observation);
+          if (parsed.summary) insertSummary(db, session, at, parsed.summary);
+          markEventsProcessed(db, batch.map((event) => event.id));
+        })();
         if (parsed.summaryStatus === 'missing_progress_content') {
           logLine(dir, { event: 'missing_progress_content', session, lastSummaryStored: false });
         }
-        markEventsProcessed(db, batch.map((event) => event.id));
         if (store) indexRows(store, db, reference);
         report.batches += 1;
         report.observations += kept.length;

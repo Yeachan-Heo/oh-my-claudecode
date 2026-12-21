@@ -20,14 +20,13 @@ import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.m
 import { loadOnboardingBlock } from './lib/onboarding.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
-import { escalationStartContext } from './lib/escalation-start.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import { ensureBaseline, hookIntegrityMode } from './lib/hook-integrity.mjs';
+import { escalationStartContext } from './lib/escalation-start.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
-import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import {
   markStarReminderShown,
@@ -40,6 +39,7 @@ import { clearPendingImport, importPointer, readPendingImport } from './lib/sess
 import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
+import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -1108,6 +1108,7 @@ function buildSessionStartAdditionalContext(messages) {
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
     /<repo-map>/,
+    /The repo map refresh is off/,
     /\[PENDING TASKS DETECTED\]/,
     /\[ESCALATIONS\]/,
     /<handoff-context/,
@@ -1804,24 +1805,59 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const repoMapEnabled = repoMapStartEnabled();
   // The background refresh writes the cache the block reads, so the next session has the map. It starts on every session that
   // finds no refresh of the folder running; the block module loads only with the switch on.
+  // A copy without the block modules skips only the refresh: the rest of the start context does not depend on them.
+  // When @ast-grep/napi does not resolve the refresh stays off, and the user is told about it (see repoMapRefreshOffNotice).
+  let refreshOffNotice = null;
   if (repoMapEnabled) {
-    const { refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
-    refreshRepoMapInBackground(directory, getRuntimeBaseDir(), { stateRoot: omcRoot });
+    try {
+      const { astGrepResolves, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const runtimeBase = getRuntimeBaseDir();
+      refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot });
+      refreshOffNotice = repoMapRefreshOffNotice(runtimeBase, astGrepResolves(runtimeBase));
+    } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  const [wiki, summary, autoMemory, tree, repoMap, observations, beads] = await Promise.all([
+  const [wiki, summary, autoMemory, tree, repoMap, beads, observations] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
-    observationIndexMessage(omcRoot, directory),
     settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
+    observationIndexMessage(omcRoot, directory),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
+  if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
   const observationMessage = observations && envelopeText ? envelopeText.untrustedEnvelopeAround(observations, 'file-content') : observations;
   if (observationMessage && envelopeText) indivisibleMessages.add(observationMessage);
-  return { advisories: [wikiMessage, summary, autoMemory, observationMessage, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap };
+  return { advisories: [wikiMessage, summary, autoMemory, observationMessage, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap, refreshOffNotice };
+}
+
+// The refresh stays off while @ast-grep/napi does not resolve. The user is told once per plugin location, in the system message
+// as the HUD reminder is; the marker clears as soon as the refresh can run. Returns the message to show, or null.
+function repoMapRefreshOffNotice(runtimeBase, resolved) {
+  const marker = join(configDir, '.omc', 'repo-map-refresh-reminded');
+  if (resolved) {
+    try { rmSync(marker, { force: true }); } catch { /* the next session clears it */ }
+    return null;
+  }
+  let remindedFor = null;
+  try { remindedFor = readFileSync(marker, 'utf-8'); } catch { /* no reminder shown yet */ }
+  if (remindedFor === runtimeBase) return null;
+  try {
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, runtimeBase);
+  } catch { /* the reminder repeats in the next session */ }
+  return `[OMC] The repo map refresh is off: @ast-grep/napi cannot be resolved for the plugin. To turn it on, run: cd "${runtimeBase}" && npm install`;
+}
+
+// The [ESCALATIONS] block, or null. A failure of the escalation store never breaks session start.
+function openEscalationsMessage(omcRoot) {
+  try {
+    return escalationStartContext({ stateRoot: omcRoot });
+  } catch {
+    return null;
+  }
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.
@@ -1872,11 +1908,32 @@ function settledStep(step) {
   return step.catch(() => null);
 }
 
-// The [ESCALATIONS] block, or null. A failure of the escalation store never breaks session start.
-function openEscalationsMessage(omcRoot) {
+// Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
+// heuristic, so the block says so and asks for a check against the repository. The summary is model text distilled from
+// transcripts, which carry tool output and web text: with the untrusted-data envelope on it is framed as transcript text, always
+// (the project memory frame covers only the project memory block). Its closing tag is escaped whatever the text cleaning switch
+// says, so the summary cannot end the block early.
+async function autoMemoryMessage(directory) {
+  if (process.env.OMC_AUTO_MEMORY !== '1') return null;
   try {
-    return escalationStartContext({ stateRoot: omcRoot });
+    const memoryRoot = projectMemoryRootOf(directory);
+    const summary = readSummary(autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot));
+    if (!summary) return null;
+    const escaped = summary.replace(/<(?=\/auto-memory-context\b)/gi, '<\\');
+    const body = envelopeText ? envelopeText.untrustedEnvelope(escaped, 'transcript-text') : cleanBlock(escaped);
+    return `<auto-memory-context>
+
+[AUTO MEMORY]
+Summary of earlier sessions (heuristic, verify against the repo before relying on it).
+
+${body}
+
+</auto-memory-context>
+
+---
+`;
   } catch {
+    // Auto memory is additive only; never break session start.
     return null;
   }
 }
@@ -1892,37 +1949,6 @@ async function whatsNewNoticeMessage() {
     return typeof mod.whatsNewNotice === 'function' ? await mod.whatsNewNotice() : '';
   } catch {
     return '';
-  }
-}
-
-// Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
-// heuristic, so the block says so and asks for a check against the repository. The summary is model text distilled from
-// transcripts, which carry tool output and web text, so it is framed as untrusted transcript text unless the project memory
-// frame is on: that frame, written before both memory blocks, already says the memory is reference material.
-async function autoMemoryMessage(directory) {
-  if (process.env.OMC_AUTO_MEMORY !== '1') return null;
-  try {
-    const memoryRoot = projectMemoryRootOf(directory);
-    const summary = readSummary(autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot));
-    if (!summary) return null;
-    const cleaned = cleanBlock(summary);
-    const body = envelopeText && !projectMemoryFrameEnabled()
-      ? envelopeText.untrustedEnvelopeAround(cleaned, 'transcript-text')
-      : cleaned;
-    return `<auto-memory-context>
-
-[AUTO MEMORY]
-Summary of earlier sessions (heuristic, verify against the repo before relying on it).
-
-${body}
-
-</auto-memory-context>
-
----
-`;
-  } catch {
-    // Auto memory is additive only; never break session start.
-    return null;
   }
 }
 
@@ -2011,9 +2037,10 @@ async function main() {
         // Retention is advisory: session start goes on.
       }
     }
-    // Hook integrity (OMC_HOOK_INTEGRITY): store the baseline of this plugin version when none exists or the version changed.
+    // Hook integrity (OMC_HOOK_INTEGRITY): store the baseline of this plugin version when none exists or the version changed. The baseline
+    // lives in the state root of the plugin root, so it does not depend on the project.
     if (hookIntegrityMode(process.env)) {
-      try { ensureBaseline(dirname(__dirname), omcRoot); } catch { /* fail-open: a missing baseline is reported by verify */ }
+      try { ensureBaseline(dirname(__dirname), await resolveOmcStateRoot(dirname(__dirname))); } catch { /* fail-open: a missing baseline is reported by verify */ }
     }
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
@@ -2608,7 +2635,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories: workspaceAdvisories, tree, repoMap } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];

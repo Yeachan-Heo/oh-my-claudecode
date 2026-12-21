@@ -26,9 +26,9 @@ function watchRoots(env) {
   return String(env.OMC_MEMORY_WATCH_ROOTS ?? '').split(',').map((root) => root.trim()).filter(Boolean);
 }
 
-// The native memory folders of Claude Code: <home>/.claude/projects/<project>/memory.
-function nativeProjects(home) {
-  return `${home}${sep}.claude${sep}projects${sep}`;
+// The native memory folders of Claude Code: <config dir>/projects/<project>/memory (the config dir is CLAUDE_CONFIG_DIR, or ~/.claude).
+function nativeProjects(claudeDir) {
+  return `${claudeDir}${sep}projects${sep}`;
 }
 
 function underRoot(path, root) {
@@ -37,36 +37,43 @@ function underRoot(path, root) {
 }
 
 /** Whether a path is inside a native memory folder or a watched root. */
-export function isNativeMemoryPath(path, { env = process.env, home }) {
-  const projects = nativeProjects(home);
+export function isNativeMemoryPath(path, { env = process.env, claudeDir }) {
+  const projects = nativeProjects(claudeDir);
   if (path.startsWith(projects) && /^[^/\\]+[/\\]memory(?:[/\\]|$)/.test(path.slice(projects.length))) return true;
   return watchRoots(env).some((root) => underRoot(path, root));
 }
 
 // Whether a shell command names a native memory folder: the folder path (with a project name and `memory`) or a watched root.
-function commandTouchesMemory(command, { env, home }) {
-  const projects = nativeProjects(home).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function commandTouchesMemory(command, { env, claudeDir }) {
+  const projects = nativeProjects(claudeDir).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   if (new RegExp(`${projects}[^/\\s]+/memory`).test(command)) return true;
   return watchRoots(env).some((root) => command.includes(root));
 }
 
 /** Whether the call should get the observation index: it touches a native memory folder or is another server's memory tool. */
-export function wantsObservationContext({ toolName, toolInput, env = process.env, home }) {
+export function wantsObservationContext({ toolName, toolInput, env = process.env, claudeDir }) {
   if (!observationsOn(env)) return false;
   if (typeof toolName !== 'string' || toolName === '' || isOmcTool(toolName)) return false;
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
   if (MEMORY_TOOL.test(toolName)) return true;
-  if (PATH_FIELDS.some((field) => typeof input[field] === 'string' && isNativeMemoryPath(input[field], { env, home }))) return true;
-  return typeof input.command === 'string' && commandTouchesMemory(input.command, { env, home });
+  if (PATH_FIELDS.some((field) => typeof input[field] === 'string' && isNativeMemoryPath(input[field], { env, claudeDir }))) return true;
+  return typeof input.command === 'string' && commandTouchesMemory(input.command, { env, claudeDir });
+}
+
+// The index is model text distilled from tool output, so its angle brackets are escaped: a title cannot close the frame.
+function escapeMarkup(text) {
+  return text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /**
  * The additional context of the call: the evidence frame and the observation index (at most 9000 bytes), or null when the call
- * does not qualify. `rows` are the observation rows, newest first; `reference` is the events database they come from.
+ * does not qualify. `rows` are the observation rows, newest first; `reference` is the events database they come from. `claudeDir`
+ * is the Claude Code config directory (CLAUDE_CONFIG_DIR, or ~/.claude).
  */
-export function bridgeContext({ toolName, toolInput, env = process.env, home, rows, reference = '' }) {
-  if (!wantsObservationContext({ toolName, toolInput, env, home })) return null;
+export function bridgeContext({ toolName, toolInput, env = process.env, claudeDir, rows, reference = '' }) {
+  if (!wantsObservationContext({ toolName, toolInput, env, claudeDir })) return null;
   if (rows.length === 0) return null;
-  const index = observationIndexLines(rows, { maxBytes: INDEX_MAX_BYTES, reference });
+  const safeRows = rows.map((row) => ({ ...row, type: escapeMarkup(String(row.type)), title: escapeMarkup(String(row.title)) }));
+  const index = observationIndexLines(safeRows, { maxBytes: INDEX_MAX_BYTES, reference });
   return `${BRIDGE_FRAME}\n${index}\n</observation-evidence>`;
 }

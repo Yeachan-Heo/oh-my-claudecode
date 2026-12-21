@@ -189,39 +189,14 @@ const ENV_COMMAND = new RegExp(`^env ${ASSIGNMENT_LIST} ([A-Za-z0-9_./][A-Za-z0-
 // e "show the environment after command"), which holds the provider key. The option words are the words with a leading dash and the bare letter words; an
 // argument or a word of another statement is not read, so ps -o pid,comm passes; ps aux | grep node passes too (no pipe rule). The price is that a harmless option word holding e is refused too, so ps -ef is refused as well.
 const PS_WORD = /(?:(?<![A-Za-z0-9_-])|(?<=(?:^|\s)-[A-Za-z]{1,8}))ps(?:\.exe)?(?![A-Za-z0-9_-])/i;
-// In the account scope (commandOnly) the ps word must be the command of its statement: the first word, or the word after a wrapper; `docker ps --filter x` names ps as an argument and is no process listing of this shell.
-const PS_WRAPPERS = new Set(['command', 'exec', 'sudo', 'nohup', 'time', 'nice', 'env']);
-// The options of ps that take a value (ps -o FORMAT, ps -C NAME, ps -p PID): the next word is that value, not an option.
-const PS_VALUE_OPTIONS = new Set(['-C', '-G', '-g', '-O', '-o', '-p', '-q', '-s', '-t', '-U', '-u']);
-const PS_UNIX_LETTERS = new Set(['e', 'f', 'l', 'o', 'p']);
-// The arguments of ps (the words after the ps word) show the environment of the processes when one of them holds the environment option. In the BSD form the
-// letter e is that option (ps e, ps auxe, ps eww). A dash word of the UNIX form is read by its letters: -e (all processes) with -f, -l, -o and -p prints no environment
-// (ps -ef, ps -eo pid,args), any other letter with e (ps -eww, ps -axe) is refused. A value option takes the next word, so `-o etime` is no hit. Long options are no hit.
-const psArgumentsPrint = (args) => {
-  let value = false;
-  for (const w of args) {
-    if (value) { value = false; continue; }
-    if (PS_VALUE_OPTIONS.has(w)) { value = true; continue; }
-    if (w.startsWith('--')) continue;
-    if (w.startsWith('-')) {
-      const letters = [...w.slice(1).toLowerCase()];
-      const unix = letters.every((ch) => PS_UNIX_LETTERS.has(ch));
-      if (!unix && letters.includes('e')) return true;
-      if (unix && (letters.includes('o') || letters.includes('p'))) value = true;
-      continue;
-    }
-    if (/^[A-Za-z][A-Za-z0-9]*$/.test(w) && /e/i.test(w)) return true;
-  }
-  return false;
-};
-// The worker scope refuses every ps option word with an e (ps -e, ps -ef, PS -ef are pinned as refused there); the account scope reads the options as above.
-const psWorkerPrint = (args) => args.some((w) => (w.startsWith('-') || /^[A-Za-z][A-Za-z0-9]*$/.test(w)) && /e/i.test(w));
-// `commandOnly` is the account scope: there the ps word is read as the command of its statement, and its options by psArgumentsPrint.
-const psEnvironmentHit = (text, commandOnly = false) => {
+const psEnvironmentHit = (text) => {
   for (const statement of text.split(/&&|\|\||[;|&\n()]/)) {
     const words = statement.trim().split(/\s+/).filter(Boolean);
-    const at = words.findIndex((w, index) => PS_WORD.test(w) && (!commandOnly || index === 0 || PS_WRAPPERS.has(base(words[index - 1]).toLowerCase())));
-    if (at >= 0 && (commandOnly ? psArgumentsPrint(words.slice(at + 1)) : psWorkerPrint(words.slice(at + 1)))) return true;
+    let psSeen = false;
+    for (const w of words) {
+      if (!psSeen) { if (PS_WORD.test(w)) psSeen = true; continue; }
+      if ((w.startsWith('-') || /^[A-Za-z][A-Za-z0-9]*$/.test(w)) && /e/i.test(w)) return true;
+    }
   }
   return false;
 };

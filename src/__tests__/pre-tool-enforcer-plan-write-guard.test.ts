@@ -965,7 +965,8 @@ describe('deep-interview skill releases its state before handoff', () => {
     expect(calls.some((index) => index < whyExists), 'a call in Do_Not_Use_When, before the just-do-it rationale').toBe(true);
   });
 
-  it('never calls state_clear', () => {
-    expect(text).not.toContain('state_clear');
+  it('never clears its own state with state_clear', () => {
+    // The one allowed state_clear drops a stale spec approval (mode spec-approval), not this skill's state.
+    expect(text.replaceAll('state_clear(mode="spec-approval"', '')).not.toContain('state_clear');
   });
 });

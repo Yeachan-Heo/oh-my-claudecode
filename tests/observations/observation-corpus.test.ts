@@ -1,9 +1,10 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildCorpus,
+  defaultCorpusRun,
   listCorpora,
   primeCorpus,
   queryCorpus,
@@ -12,6 +13,29 @@ import {
 import { closeEvents, insertObservation, openEvents } from '../../scripts/lib/observation-store.mjs';
 
 const reply = (result: string) => ({ code: 0, stdout: JSON.stringify({ is_error: false, result }), stderr: '', error: null, timedOut: false });
+
+describe('default corpus model call', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-corpus-run-'));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('kills a call that runs past its time limit and reports it as timed out', async () => {
+    const binary = join(root, 'slow-claude');
+    writeFileSync(binary, '#!/bin/sh\nexec sleep 30\n');
+    chmodSync(binary, 0o755);
+
+    const result = await defaultCorpusRun({ args: [], cwd: root, prompt: 'question', timeoutMs: 200, binary });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.code).toBeNull();
+  });
+});
 
 describe('observation corpora (knowledge agent)', () => {
   let root: string;

@@ -1,3 +1,22 @@
+# oh-my-claudecode v5.29.1: standalone SessionStart fix, whats-new decision ledger and opt-in Hindsight memory tools
+
+## Release Notes
+
+Release with **2 new features** and **1 bug fix** across **2 merged PRs**.
+
+### New Features
+
+- **feat(whats-new): add omc whats-new decision ledger and opt-in session notice** (#5806)
+- **feat(tools): add the opt-in Hindsight memory tools** (#5818)
+
+### Bug Fixes
+
+- **fix(installer): SessionStart hook crashed on standalone installs/updates because scripts/lib/beads-detect.mjs was not copied to ~/.claude/hooks/lib (installer manifest fix)**
+
+### Stats
+
+**2 PRs merged** | **2 new features** | **1 bug fix**
+
 # oh-my-claudecode v5.29.0: time envelope, local Jev ONNX server, manual skills, codegraph and archive readers
 
 ## Release Notes
