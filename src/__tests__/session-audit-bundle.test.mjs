@@ -250,6 +250,40 @@ describe('session audit bundle', () => {
     expect(textOf(file.content)).toContain('implementationMarker');
   });
 
+  it('excludes credential files from untracked evidence and tracked artifact snapshots', () => {
+    const repo = join(root, 'repo-credentials');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'base.txt'), 'base\n');
+    git('add', 'base.txt');
+    git('commit', '-q', '-m', 'base');
+    writeFileSync(join(repo, '.env'), 'DATABASE_PASSWORD=fixturePwd-123!\n');
+    writeFileSync(join(repo, '.env.local'), 'LOCAL_SECRET=fixtureLocal-456!\n');
+    writeFileSync(join(repo, 'visible.js'), 'export const visibleMarker = 9;\n');
+    writeFileSync(join(repo, '.env.tracked'), 'TRACKED_PASSWORD=trackedSecret-789!\n');
+    git('add', '.env.tracked');
+    git('commit', '-q', '-m', 'tracked env');
+    const sid = 'sess-credentials';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Zapisz plik.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: '.env.tracked' } }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-credentials') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    const bundle = JSON.parse(text);
+    expect(text).not.toContain('fixturePwd-123!');
+    expect(text).not.toContain('fixtureLocal-456!');
+    expect(text).not.toContain('trackedSecret-789!');
+    const untracked = bundle.workspace.untracked.map((entry) => textOf(entry.path));
+    expect(untracked).toContain('visible.js');
+    expect(untracked).not.toContain('.env');
+    expect(untracked).not.toContain('.env.local');
+    const snapshots = bundle.artifactSnapshots.map((entry) => textOf(entry.path));
+    expect(snapshots).not.toContain('.env.tracked');
+  });
+
   it('keeps task notifications out of user requests and retains them as evidence', () => {
     const sid = 'sess-notify';
     const notification = '<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n<summary>Background agent finished.</summary>\n</task-notification>';

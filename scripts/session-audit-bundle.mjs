@@ -34,6 +34,7 @@ hardenWindowsExeSearch();
 const require = createRequire(import.meta.url);
 const { mask } = require('./provider/lib/redact.cjs');
 const { controlToken } = require('./provider/lib/advisor-verdict.cjs');
+const { verifyPath } = require('./provider/lib/advisor-input.cjs');
 const { runClaudeChild } = require('./provider/lib/claude-child.cjs');
 
 // Limits of the bundle in characters (the total stays under 120 000 characters).
@@ -139,6 +140,7 @@ function untrackedOf(cwd, excludeDirs = []) {
   for (const rel of listed.split('\0')) {
     if (!rel) continue;
     if (excludeDirs.length > 0 && excludeDirs.some((dir) => isInsideDirectory(cwd, rel, dir))) continue;
+    if (verifyPath(rel, cwd).refusal) continue;
     if (files.length >= LIMITS.untrackedFiles || used >= LIMITS.untrackedChars) {
       droppedFiles += 1;
       continue;
@@ -194,6 +196,7 @@ function artifactSnapshotsOf(cwd, entries, workspace) {
   for (const candidate of candidates) {
     if (snapshots.length >= LIMITS.artifactSnapshots || used >= LIMITS.artifactSnapshotChars) break;
     if (tracked && !tracked.has(candidate.rel)) continue;
+    if (verifyPath(candidate.rel, cwd).refusal) continue;
     let info;
     try { info = lstatSync(candidate.full); } catch { continue; }
     if (!info.isFile()) continue;

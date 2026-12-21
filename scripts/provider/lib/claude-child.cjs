@@ -41,9 +41,18 @@ function isShimFile(file) {
   }
 }
 
+// The inherited PATH value, whichever casing the environment uses (Windows commonly has `Path`).
+function inheritedPath(env) {
+  if (typeof env.PATH === 'string') return env.PATH;
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'PATH' && typeof env[key] === 'string') return env[key];
+  }
+  return undefined;
+}
+
 // PATH entries without a generated provider shim in `claude`.
 function childPath(env) {
-  return String(env.PATH || '/usr/bin:/bin').split(delimiter).filter((dir) => dir && !isShimFile(join(dir, 'claude')));
+  return String(inheritedPath(env) || '/usr/bin:/bin').split(delimiter).filter((dir) => dir && !isShimFile(join(dir, 'claude')));
 }
 
 // Environment of the child: the caller's environment without the provider, the overrides, every ANTHROPIC_* variable and
@@ -55,7 +64,11 @@ function childEnv(env) {
   }
   clean.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = '1';
   clean.DISABLE_OMC = '1';
-  clean.PATH = childPath(clean).join(delimiter);
+  const nextPath = childPath(clean).join(delimiter);
+  for (const key of Object.keys(clean)) {
+    if (key.toUpperCase() === 'PATH') delete clean[key];
+  }
+  clean.PATH = nextPath;
   return clean;
 }
 
