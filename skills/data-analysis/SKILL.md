@@ -30,16 +30,19 @@ python3 -c "import duckdb, polars"
 Push filters, projections, and aggregates into the query. Load a file into Python memory only when the result fits. For a one-off question, use the query script:
 
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py" data.csv "SELECT region, count(*) AS n FROM t GROUP BY region" --limit 50
-python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py" data.csv --describe
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/data-analysis" "${OMC_PLUGIN_ROOT:-}/skills/data-analysis"; do [ -f "$H/scripts/quick_query.py" ] && break; H=; done; [ -n "$H" ] || exit 1
+python3 "$H/scripts/quick_query.py" data.csv "SELECT region, count(*) AS n FROM t GROUP BY region" --limit 50
+python3 "$H/scripts/quick_query.py" data.csv --describe
 ```
+
+The lookup finds the skill directory in a marketplace install, where this body is a file and `${CLAUDE_SKILL_DIR}` is not substituted. When no candidate has the script, the lookup exits 1 and nothing runs.
 
 - The file is exposed as the view `t`; the reader is chosen by extension (`.csv`, `.parquet`, `.json`, `.jsonl`, `.ndjson`).
 - No SQL runs `SELECT * FROM t LIMIT 20`.
 - `--limit N` caps printed rows (default 1000); the output says when it was capped.
 - Exit codes: 2 for bad input, 3 when `duckdb` is not installed, 1 when the query fails.
 
-For repeated queries on a large CSV, convert once to Parquet with DuckDB `COPY (SELECT * FROM read_csv_auto('data.csv')) TO 'data.parquet' (FORMAT parquet)`, then query the Parquet file. Placement rules are in [where to compute](references/placement.md).
+For repeated queries on a large CSV, create a scratch directory (`mkdir -p /tmp/omc-data-analysis`), convert once to Parquet there with DuckDB `COPY (SELECT * FROM read_csv_auto('data.csv')) TO '/tmp/omc-data-analysis/data.parquet' (FORMAT parquet)`, then query that Parquet file and report its scratch path. Placement rules are in [where to compute](references/placement.md).
 
 ## Excel files
 

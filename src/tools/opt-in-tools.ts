@@ -7,9 +7,17 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
+import { hindsightTools } from './hindsight-tools.js';
+import { codegraphTool } from './codegraph-tools.js';
+import { createRenderMermaidTool } from './mermaid-tools.js';
+import { isAcpEnabled } from '../acp/config.js';
+import { acpTools } from './acp-tools.js';
+import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
 import { patchTools } from './patch-tools.js';
 import { encodingTools } from './encoding-tools.js';
+import { githubTools } from './github-tools.js';
+import { researchLedgerTool } from './research-ledger-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 
@@ -20,17 +28,18 @@ export type OptInEnv = Record<string, string | undefined>;
 const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite databases, read-only.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders Mermaid diagrams to text.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip, tar and tar.gz files.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip files.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list and conflict_resolve handle merge conflicts.',
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph answers questions about the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
-  [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch edits files in one call; apply_patch_undo reverts it.',
+  [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch edits files; apply_patch_undo reverts it.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read and text_edit handle files in any text encoding.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
@@ -43,6 +52,21 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
  */
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.HINDSIGHT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(hindsightTools, TOOL_CATEGORIES.HINDSIGHT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([researchLedgerTool as unknown as ToolDef], TOOL_CATEGORIES.RESEARCH)
+      : []),
+    ...(groupOn(TOOL_CATEGORIES.MERMAID, env)
+      ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.CODEGRAPH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([codegraphTool], TOOL_CATEGORIES.CODEGRAPH)
+      : []),
+    ...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.ARCHIVE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(archiveTools as unknown as ToolDef[], TOOL_CATEGORIES.ARCHIVE) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(binaryTools as unknown as ToolDef[], TOOL_CATEGORIES.BINARY) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.PATCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -51,10 +75,19 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ENCODING, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(encodingTools as unknown as ToolDef[], TOOL_CATEGORIES.ENCODING)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
   ];
+}
+
+/** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
+function groupOn(group: string, env: OptInEnv = process.env): boolean {
+  if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
+  return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }
 
 /**
@@ -62,8 +95,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
  * undefined when no opt-in group is enabled, so the default server sends no instructions.
  */
 export function optInInstructions(env: OptInEnv = process.env): string | undefined {
-  const lines = OPT_IN_GROUPS.filter((group) =>
-    isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS),
-  ).map((group) => GROUP_INSTRUCTIONS[group]);
+  const lines = OPT_IN_GROUPS.filter((group) => groupOn(group, env)).map((group) => GROUP_INSTRUCTIONS[group]);
   return lines.length > 0 ? lines.join('\n') : undefined;
 }

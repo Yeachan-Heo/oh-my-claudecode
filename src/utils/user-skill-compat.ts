@@ -5,6 +5,7 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   rmdirSync,
   rmSync,
   symlinkSync,
@@ -24,6 +25,18 @@ export interface UserSkillCompatEntry {
 
 function getCompatSkillDir(skillName: string): string {
   return join(CLAUDE_SKILLS_DIR, skillName);
+}
+
+/** Resolves symlinks on the longest existing prefix, so a path moved away still compares canonically. */
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    const parent = dirname(absolute);
+    if (parent === absolute) return absolute;
+    return join(canonicalPath(parent), basename(absolute));
+  }
 }
 
 function getCompatSkillPath(skillName: string): string {
@@ -95,17 +108,19 @@ export function ensureClaudeCodeUserSkillCompat(
  * `omc-learned/<name>.md` or `omc-learned/<name>/SKILL.md`. Null for any other path.
  */
 export function omcLearnedCompatName(path: string): string | null {
-  if (dirname(path) === OMC_LEARNED_DIR && path.endsWith('.md')) return basename(path, '.md');
-  if (basename(path) === CLAUDE_SKILL_FILENAME && dirname(dirname(path)) === OMC_LEARNED_DIR) {
-    return basename(dirname(path));
+  const canonical = canonicalPath(path);
+  const learned = canonicalPath(OMC_LEARNED_DIR);
+  if (dirname(canonical) === learned && canonical.endsWith('.md')) return basename(canonical, '.md');
+  if (basename(canonical) === CLAUDE_SKILL_FILENAME && dirname(dirname(canonical)) === learned) {
+    return basename(dirname(canonical));
   }
   return null;
 }
 
 /** Removes the directory of a nested omc-learned skill after its file moved away. Does nothing when it is not empty. */
 export function removeEmptyOmcLearnedSourceDir(path: string): void {
-  const dir = dirname(path);
-  if (dir === OMC_LEARNED_DIR) return;
+  const dir = dirname(canonicalPath(path));
+  if (dir === canonicalPath(OMC_LEARNED_DIR)) return;
   try {
     rmdirSync(dir);
   } catch {
@@ -132,7 +147,7 @@ export function removeClaudeCodeUserSkillCompat(skillName: string, sourceSkillPa
   const stats = lstatOrNull(targetSkillPath);
   if (!stats) return;
   const isCompatEntry = stats.isSymbolicLink()
-    ? resolve(dirname(targetSkillPath), readlinkSync(targetSkillPath)) === resolve(sourceSkillPath)
+    ? canonicalPath(resolve(dirname(targetSkillPath), readlinkSync(targetSkillPath))) === canonicalPath(sourceSkillPath)
     : stats.isFile() && isSameSkillContent(archivedCopy, targetSkillPath);
   if (!isCompatEntry) return;
   rmSync(targetSkillPath, { force: true });
