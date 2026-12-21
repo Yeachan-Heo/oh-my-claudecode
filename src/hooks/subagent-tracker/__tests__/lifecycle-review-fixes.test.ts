@@ -126,7 +126,36 @@ describe("subagent-tracker lifecycle review fixes", () => {
     expect(state.total_failed).toBe(1);
   });
 
-  it("keeps a normal final report that quotes an API error mid-text as completed", () => {
+  it("marks a stop whose final message has a failure envelope after the first line as failed", () => {
+    const sessionId = "sess-envelope-late";
+    processSubagentStart({
+      session_id: sessionId,
+      transcript_path: "",
+      cwd: testDir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStart",
+      agent_id: "agent-envelope",
+      agent_type: EXECUTOR,
+    });
+    flushPendingWrites();
+
+    processSubagentStop({
+      session_id: sessionId,
+      transcript_path: "",
+      cwd: testDir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStop",
+      agent_id: "agent-envelope",
+      agent_type: EXECUTOR,
+      last_assistant_message: "Partial result follows.\n<status>failed</status>",
+    });
+
+    const state = readDiskState(testDir, sessionId);
+    expect(state.agents.find((a) => a.agent_id === "agent-envelope")?.status).toBe("failed");
+    expect(state.total_failed).toBe(1);
+  });
+
+  it("marks a stop whose final message quotes an API error mid-text as failed, as the dev reading does", () => {
     const sessionId = "sess-quoted-error";
     processSubagentStart({
       session_id: sessionId,
@@ -151,8 +180,8 @@ describe("subagent-tracker lifecycle review fixes", () => {
     });
 
     const state = readDiskState(testDir, sessionId);
-    expect(state.agents.find((a) => a.agent_id === "agent-quote")?.status).toBe("completed");
-    expect(state.total_failed).toBe(0);
+    expect(state.agents.find((a) => a.agent_id === "agent-quote")?.status).toBe("failed");
+    expect(state.total_failed).toBe(1);
   });
 
   it("does not bring back a cleared state from a pending debounced write", async () => {

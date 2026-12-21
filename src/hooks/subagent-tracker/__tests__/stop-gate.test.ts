@@ -15,6 +15,7 @@ import {
   FINAL_REPORT_CONTRACTS,
   STOP_GATE_MAX_REMINDERS,
   evaluateStopGate,
+  reviewVerdictOf,
 } from "../stop-gate.js";
 import { getOmcRoot } from "../../../lib/worktree-paths.js";
 import { processHook } from "../../bridge.js";
@@ -65,13 +66,6 @@ describe("evaluateStopGate", () => {
     expect(evaluateStopGate({ ...base, report, agentType: "oh-my-claudecode:verifier" })).toEqual({ decision: "pass" });
   });
 
-  it("does not exempt a report that starts with a longer word beginning with SUCCESS", () => {
-    const successfully = "SUCCESSFULLY avoided running any tests or writing a report.";
-    expect(evaluateStopGate({ ...base, report: successfully, agentType: "oh-my-claudecode:verifier" }).decision).toBe("remind");
-    const successor = "SUCCESSOR agent will handle the remaining verification work.";
-    expect(evaluateStopGate({ ...base, report: successor, agentType: "oh-my-claudecode:critic" }).decision).toBe("remind");
-  });
-
   it("accepts an unprefixed type that names a shipped agent file", () => {
     const body = `${VERIFICATION_HEADER}\n${"x".repeat(60)}`;
     expect(evaluateStopGate({ ...base, report: "", agentType: "verifier" }).decision).toBe("remind");
@@ -101,6 +95,68 @@ describe("evaluateStopGate", () => {
     const verdict = evaluateStopGate({ ...base, openTasks: ["write the migration"], report, agentType: "oh-my-claudecode:verifier" });
     expect(verdict.decision).toBe("remind");
     expect(evaluateStopGate({ ...base, attempts: STOP_GATE_MAX_REMINDERS, openTasks: ["write the migration"], report, agentType: "oh-my-claudecode:verifier" })).toEqual({ decision: "pass" });
+  });
+});
+
+describe("report reading behind OMC_SUBAGENT_REPORT_STRICT", () => {
+  const base = { attempts: 0, abnormal: false, openTasks: [] as string[] };
+  const SWITCH = "OMC_SUBAGENT_REPORT_STRICT";
+  let previous: string | undefined;
+
+  beforeEach(() => {
+    previous = process.env[SWITCH];
+    delete process.env[SWITCH];
+  });
+
+  afterEach(() => {
+    if (previous === undefined) delete process.env[SWITCH];
+    else process.env[SWITCH] = previous;
+  });
+
+  it("keeps the dev reading when the switch is unset: a SUCCESSFULLY report is exempt", () => {
+    const report = "SUCCESSFULLY avoided running any tests or writing a report.";
+    expect(evaluateStopGate({ ...base, report, agentType: "oh-my-claudecode:verifier" })).toEqual({ decision: "pass" });
+  });
+
+  it("keeps the last verdict match when the switch is unset", () => {
+    const report = [
+      "**VERDICT: APPROVE**",
+      "",
+      "**Verdict Justification**: Approved as written. It would only become VERDICT: ITERATE if the migration were missing.",
+    ].join("\n");
+    expect(reviewVerdictOf("critic", report)).toBe("ITERATE");
+    expect(reviewVerdictOf("critic", "Overall the VERDICT: APPROVE holds.")).toBe("APPROVE");
+  });
+
+  describe("with OMC_SUBAGENT_REPORT_STRICT=1", () => {
+    beforeEach(() => {
+      process.env[SWITCH] = "1";
+    });
+
+    it("does not exempt a report that starts with a longer word beginning with SUCCESS", () => {
+      const successfully = "SUCCESSFULLY avoided running any tests or writing a report.";
+      expect(evaluateStopGate({ ...base, report: successfully, agentType: "oh-my-claudecode:verifier" }).decision).toBe("remind");
+      const successor = "SUCCESSOR agent will handle the remaining verification work.";
+      expect(evaluateStopGate({ ...base, report: successor, agentType: "oh-my-claudecode:critic" }).decision).toBe("remind");
+    });
+
+    it("keeps the SUCCESS exemption for the whole word", () => {
+      const report = "SUCCESS: the verification ran and every criterion passed.";
+      expect(evaluateStopGate({ ...base, report, agentType: "oh-my-claudecode:verifier" })).toEqual({ decision: "pass" });
+    });
+
+    it("reads the critic verdict from the first verdict line, not from a later mention", () => {
+      const report = [
+        "**VERDICT: APPROVE**",
+        "",
+        "**Verdict Justification**: Approved as written. It would only become VERDICT: ITERATE if the migration were missing.",
+      ].join("\n");
+      expect(reviewVerdictOf("critic", report)).toBe("APPROVE");
+    });
+
+    it("ignores a verdict that is mentioned mid-line", () => {
+      expect(reviewVerdictOf("critic", "Overall the VERDICT: APPROVE holds.")).toBeNull();
+    });
   });
 });
 
