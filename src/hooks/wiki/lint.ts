@@ -16,8 +16,14 @@ import {
 import {
   readAllPages,
   appendLog,
+  isActivePage,
   resolveStoredLinks,
 } from './storage.js';
+import { readGraphSchema, readOntologyRelationTypes, type WikiRelationSchema } from './relations.js';
+import { claimsEnabled } from './claims.js';
+import { detectClaimIssues } from './claim-lint.js';
+import { utilityEnabled } from '../../lib/memory-utility/observations.js';
+import { utilityEffects } from '../../lib/memory-utility/projection.js';
 
 /**
  * Run health checks on the wiki.
@@ -98,6 +104,29 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
       });
     }
 
+    // Lifecycle: a link to a superseded page names the page that replaced it
+    for (const link of linksByFilename.get(page.filename)!) {
+      const target = pagesByFilename.get(link);
+      if (target?.frontmatter.lifecycle !== 'superseded') continue;
+      issues.push({
+        page: page.filename,
+        severity: 'warning',
+        type: 'superseded-link',
+        message: `Links to "${target.frontmatter.title}", which is superseded; use "${target.frontmatter.superseded_by ?? 'its replacement'}"`,
+      });
+    }
+
+    // Lifecycle: an active page whose stated validity has ended
+    const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
+    if (isActivePage(page) && !Number.isNaN(validUntil) && validUntil <= now) {
+      issues.push({
+        page: page.filename,
+        severity: 'warning',
+        type: 'validity-expired',
+        message: `"${page.frontmatter.title}" held until ${page.frontmatter.valid_until} and is still active`,
+      });
+    }
+
     // 5. Oversized pages
     const contentSize = Buffer.byteLength(page.content, 'utf-8');
     if (contentSize > config.maxPageSize) {
@@ -114,6 +143,16 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
   // 6. Structural contradictions — same slug prefix with conflicting metadata
   detectStructuralContradictions(pages, issues);
 
+  // 7. Graph checks — only in graph mode (OMC_WIKI_GRAPH=1 and a Relations section)
+  const graphSchema = readGraphSchema(root);
+  if (graphSchema) detectGraphIssues(root, graphSchema, pages, pagesByFilename, issues);
+
+  // 8. Claim checks — only with OMC_WIKI_CLAIMS=1
+  if (claimsEnabled()) detectClaimIssues(root, issues, now);
+
+  // 9. Utility checks — only with OMC_MEMORY_UTILITY=1: an attenuated page is reported, never removed
+  if (utilityEnabled()) detectUtilityIssues(root, issues);
+
   // Build stats
   const stats = {
     totalPages: pages.length,
@@ -123,6 +162,7 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
     lowConfidenceCount: issues.filter(i => i.type === 'low-confidence').length,
     oversizedCount: issues.filter(i => i.type === 'oversized').length,
     contradictionCount: issues.filter(i => i.type === 'structural-contradiction').length,
+    claimContradictionCount: issues.filter(i => i.type === 'claim-contradiction').length,
   };
 
   // Log the lint operation
@@ -134,6 +174,100 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
   });
 
   return { issues, stats };
+}
+
+/** low-utility: a page the owner's feedback or the recall outcomes attenuated. It is kept out of automatic recall. */
+function detectUtilityIssues(root: string, issues: WikiLintIssue[]): void {
+  for (const [id, effect] of utilityEffects(root)) {
+    if (!effect.attenuated || !id.startsWith('wiki:')) continue;
+    issues.push({
+      page: `${id.slice('wiki:'.length)}.md`,
+      severity: 'warning',
+      type: 'low-utility',
+      message: 'Recalled less: the owner or the recall outcomes count it as harmful, so it is not recalled automatically (not deleted)',
+    });
+  }
+}
+
+/**
+ * Graph checks for typed relations:
+ * - relation-invalid: relation type outside the schema, tags that break its domain or range,
+ *   a missing target, or missing evidence or source
+ * - relation-dead: the evidence quote is no longer in the subject page
+ * - alias-shared: two or more pages with the same alias (merge candidates; never merged automatically)
+ * - relation-vocab-drift: ontology.json relation_types differs from the SCHEMA.md table
+ */
+function detectGraphIssues(
+  root: string,
+  schema: WikiRelationSchema,
+  pages: WikiPage[],
+  pagesByFilename: Map<string, WikiPage>,
+  issues: WikiLintIssue[],
+): void {
+  for (const page of pages) {
+    for (const relation of page.frontmatter.relations ?? []) {
+      const type = schema.relations.find(r => r.rel === relation.rel);
+      const target = pagesByFilename.get(relation.to);
+      let problem: string | null = null;
+      if (!type) problem = `relation type not in schema: ${relation.rel}`;
+      else if (!page.frontmatter.tags.includes(type.from)) problem = `domain: "${page.frontmatter.title}" lacks tag ${type.from}`;
+      else if (!target) problem = `target page not found: ${relation.to}`;
+      else if (!target.frontmatter.tags.includes(type.to)) problem = `range: "${target.frontmatter.title}" lacks tag ${type.to}`;
+      else if (!relation.evidence || !relation.source) problem = 'missing evidence or source';
+
+      if (problem) {
+        issues.push({
+          page: page.filename,
+          severity: 'error',
+          type: 'relation-invalid',
+          message: `${relation.rel} -> ${relation.to}: ${problem}`,
+        });
+      } else if (!page.content.includes(relation.evidence)) {
+        issues.push({
+          page: page.filename,
+          severity: 'warning',
+          type: 'relation-dead',
+          message: `${relation.rel} -> ${relation.to}: evidence is no longer in "${page.frontmatter.title}"`,
+        });
+      }
+    }
+  }
+
+  const pagesByAlias = new Map<string, WikiPage[]>();
+  for (const page of pages) {
+    for (const alias of page.frontmatter.aliases ?? []) {
+      const key = alias.toLowerCase();
+      pagesByAlias.set(key, [...(pagesByAlias.get(key) ?? []), page]);
+    }
+  }
+  for (const [alias, group] of pagesByAlias) {
+    const distinct = [...new Set(group.map(p => p.filename))];
+    if (distinct.length < 2) continue;
+    issues.push({
+      page: distinct[0],
+      severity: 'warning',
+      type: 'alias-shared',
+      message: `Alias "${alias}" is on ${distinct.join(', ')}; merge candidate, not merged automatically`,
+    });
+  }
+
+  const ontologyTypes = readOntologyRelationTypes(root);
+  if (ontologyTypes) {
+    const tableTypes = schema.relations.map(r => r.rel);
+    const onlyInOntology = ontologyTypes.filter(t => !tableTypes.includes(t));
+    const onlyInTable = tableTypes.filter(t => !ontologyTypes.includes(t));
+    if (onlyInOntology.length > 0 || onlyInTable.length > 0) {
+      issues.push({
+        page: 'SCHEMA.md',
+        severity: 'warning',
+        type: 'relation-vocab-drift',
+        message: `ontology.json relation_types differ from the SCHEMA.md table: ${[
+          ...onlyInOntology.map(t => `only in ontology.json: ${t}`),
+          ...onlyInTable.map(t => `only in SCHEMA.md: ${t}`),
+        ].join('; ')}`,
+      });
+    }
+  }
 }
 
 /**

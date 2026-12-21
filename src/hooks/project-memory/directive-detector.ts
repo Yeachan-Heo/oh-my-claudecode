@@ -4,11 +4,12 @@
  */
 
 import { UserDirective } from './types.js';
+import { activeDirectives, directiveId } from './directive-lifecycle.js';
 
 /**
  * Patterns that indicate user directives
  */
-const DIRECTIVE_PATTERNS = [
+export const DIRECTIVE_PATTERNS = [
   // Explicit directives
   /only (?:look at|focus on|work on|use) (.+)/i,
   /always (?:use|check|include|remember) (.+)/i,
@@ -126,12 +127,15 @@ function normalizeCommand(cmd: string): string {
 
 /**
  * Add directive if not duplicate
+ *
+ * Expired directives are dropped first, so they neither block a duplicate nor count toward the limit.
  */
 export function addDirective(
   directives: UserDirective[] | null | undefined,
-  newDirective: UserDirective
+  newDirective: UserDirective,
+  now: number = Date.now()
 ): UserDirective[] {
-  const directiveList = Array.isArray(directives) ? directives : [];
+  const directiveList = activeDirectives(Array.isArray(directives) ? directives : [], now);
 
   // Check for duplicates
   const isDuplicate = directiveList.some(d =>
@@ -139,7 +143,7 @@ export function addDirective(
   );
 
   if (!isDuplicate) {
-    directiveList.push(newDirective);
+    directiveList.push({ ...newDirective, id: directiveId(newDirective) });
 
     // Keep only most recent 20 directives
     if (directiveList.length > 20) {
@@ -160,14 +164,15 @@ export function addDirective(
 /**
  * Format directives for context injection
  */
-export function formatDirectivesForContext(directives: UserDirective[]): string {
-  if (directives.length === 0) return '';
+export function formatDirectivesForContext(directives: UserDirective[], now: number = Date.now()): string {
+  const active = activeDirectives(directives, now);
+  if (active.length === 0) return '';
 
   const lines = ['**User Directives (Must Follow):**'];
 
   // Group by priority
-  const highPriority = directives.filter(d => d.priority === 'high');
-  const normalPriority = directives.filter(d => d.priority === 'normal');
+  const highPriority = active.filter(d => d.priority === 'high');
+  const normalPriority = active.filter(d => d.priority === 'normal');
 
   if (highPriority.length > 0) {
     lines.push('');

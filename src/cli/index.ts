@@ -53,6 +53,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
+import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
@@ -69,6 +70,27 @@ import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
+import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
+import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import {
+  memoryDiagnoseCommand,
+  memoryHistoryCommand,
+  memoryReportCommand,
+  memoryForgetCommand,
+  memoryIndexCommand,
+  memoryResetCommand,
+  memorySearchCommand,
+  memoryStatusCommand,
+} from './commands/memory.js';
+import { sessionTimelineCommand } from './commands/session-timeline.js';
+import { sessionTurnsCommand } from './commands/session-turns.js';
+import { sessionUsageCommand } from './commands/session-usage.js';
+import { sessionCompareCommand } from './commands/session-compare.js';
+import { sessionExportCommand } from './commands/session-export.js';
+import { runAutoMemoryCommand } from './commands/memory-auto.js';
+import { memoryRecallLogCommand } from './commands/memory-recall.js';
+import { memoryUtilityCommand } from './commands/memory-utility.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -101,6 +123,7 @@ import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
 import { registerTermCommand } from './commands/term.js';
+import { mcpCommand } from './commands/mcp-registry.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1280,6 +1303,297 @@ sessionCmd
     });
   });
 
+sessionCmd
+  .command('timeline <id>')
+  .description('List a session\'s prompts, tool calls, compactions and subagent calls in time order')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output events as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionTimelineCommand(id, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('turns <id>')
+  .description('Summarize one line per user turn: tool calls and response characters')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output turns as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionTurnsCommand(id, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('usage')
+  .description('Sum token usage per session and model from local transcripts')
+  .option('-s, --session <id>', 'Restrict to one session id')
+  .option('--since <duration|date>', 'Only include rows since a duration (e.g. 7d, 24h) or absolute date')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output usage as JSON')
+  .action(async (options) => {
+    const code = await sessionUsageCommand({
+      session: options.session,
+      since: options.since,
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('compare <idA> <idB>')
+  .description('Compare two sessions: turns, tool calls per tool, tokens and duration')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output the comparison as JSON')
+  .action(async (idA: string, idB: string, options) => {
+    const code = await sessionCompareCommand(idA, idB, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('export <id>')
+  .description('Export one session as markdown or JSON, without thinking blocks')
+  .option('--format <format>', 'Output format: md (default) or json', 'md')
+  .option('--out <file>', 'Write the export to a file instead of stdout')
+  .option('--force', 'Overwrite the --out file when it exists')
+  .option('--full', 'Keep tool results whole instead of cutting them at 2000 characters')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .action(async (id: string, options) => {
+    const code = await sessionExportCommand(id, {
+      format: options.format,
+      out: options.out,
+      force: options.force,
+      full: options.full,
+      project: options.project,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+/**
+ * Memory command - inspect and remove project memory directives
+ */
+const memoryCmd = program
+  .command('memory')
+  .description('Inspect and edit project memory');
+
+const memoryDirectivesCmd = memoryCmd
+  .command('directives')
+  .description('List and remove project memory directives');
+
+memoryDirectivesCmd
+  .command('list')
+  .description('List directives with their ids and whether they are active')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryDirectivesListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+/**
+ * Memory index commands. The index is read only when OMC_MEMORY_INDEX=1;
+ * the commands themselves work without it.
+ */
+memoryCmd
+  .command('status')
+  .description('Show the memory index switch, the index file and the vector state')
+  .action(async () => {
+    await memoryStatusCommand(resolveProjectMemoryRoot(process.cwd()));
+  });
+
+memoryCmd
+  .command('index')
+  .description('Build or refresh the memory index')
+  .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
+  .action(async (options) => {
+    const exitCode = await memoryIndexCommand(resolveProjectMemoryRoot(process.cwd()), { force: options.force });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('reset')
+  .description('Delete the memory index; wiki pages and notes are kept')
+  .action(async () => {
+    await memoryResetCommand(resolveProjectMemoryRoot(process.cwd()));
+  });
+
+memoryCmd
+  .command('search <query>')
+  .description('Search wiki pages, notes, directives and the notepad')
+  .option('--kind <kinds>', 'Comma-separated kinds: wiki, note, directive, notepad')
+  .option('--limit <n>', 'Maximum number of hits', (value) => Number.parseInt(value, 10), 10)
+  .option('--json', 'Output as JSON')
+  .action(async (query: string, options) => {
+    const kinds = typeof options.kind === 'string' ? options.kind.split(',') : undefined;
+    const exitCode = await memorySearchCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      query,
+      { kinds, limit: options.limit, json: options.json },
+    );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('forget')
+  .description('Delete the wiki pages whose sources are only this session')
+  .requiredOption('--session <id>', 'Session id to forget')
+  .option('--dry-run', 'List the pages without deleting them')
+  .action(async (options) => {
+    const exitCode = await memoryForgetCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      { session: options.session, dryRun: options.dryRun },
+    );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('diagnose')
+  .description('Check whether the memory index can run (better-sqlite3, FTS5, vectors)')
+  .action(async () => {
+    const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(process.cwd()));
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('history <slug>')
+  .description('Show the stored versions of a wiki page, or the version that answers a time (needs OMC_WIKI_HISTORY=1)')
+  .option('--as-of <time>', 'World time (ISO): the version that holds at this instant')
+  .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant')
+  .action(async (slug: string, options) => {
+    const exitCode = await memoryHistoryCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      slug,
+      { asOf: options.asOf, knownAsOf: options.knownAsOf },
+    );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('report')
+  .description('Write the wiki lint report, with the claim checks, to .omc/wiki/reports/lint.md (needs OMC_WIKI_CLAIMS=1)')
+  .action(async () => {
+    const exitCode = await memoryReportCommand(resolveProjectMemoryRoot(process.cwd()));
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('recall-log')
+  .description('Show the last shadow rows of the recall hook: what OMC_MEMORY_RECALL=on would have injected')
+  .option('--tail [count]', 'Rows to show, the last 20 by default')
+  .action((options: { tail?: string | boolean }) => {
+    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(process.cwd()), options));
+  });
+
+memoryCmd
+  .command('utility')
+  .description('List the memory utility conclusions: what the owner feedback and the recall outcomes count as helpful or harmful (needs OMC_MEMORY_UTILITY=1)')
+  .option('--json', 'Print the projection as JSON')
+  .action((options: { json?: boolean }) => {
+    process.exit(memoryUtilityCommand(resolveProjectMemoryRoot(process.cwd()), options));
+  });
+
+memoryDirectivesCmd
+  .command('remove <id>')
+  .description('Remove a directive by the id shown in `omc memory directives list`')
+  .action(async (id: string) => {
+    const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+const memoryInboxCmd = memoryCmd
+  .command('inbox')
+  .description('Review the memory candidates captured from your messages (needs OMC_MEMORY_CAPTURE=1)');
+
+memoryInboxCmd
+  .command('list')
+  .description('List the pending candidates with their ids')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryInboxListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+memoryInboxCmd
+  .command('accept <id>')
+  .description('Move a candidate into project memory as a note or directive, or into the wiki')
+  .addOption(new Option('--as <kind>', 'Where the candidate goes').choices(['note', 'directive', 'wiki']).default('note'))
+  .action(async (id: string, options: { as: InboxKind }) => {
+    const exitCode = await memoryInboxAcceptCommand(id, { as: options.as, workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryInboxCmd
+  .command('reject <id>')
+  .description('Remove a candidate from the inbox without writing it anywhere')
+  .action(async (id: string) => {
+    const exitCode = await memoryInboxRejectCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('rebuild')
+  .description('Read the earlier sessions of this project into the autonomous memory now (needs OMC_AUTO_MEMORY=1)')
+  .option('--limit <n>', 'Sessions to read in this run, 1 to 8')
+  .action((options: { limit?: string }) => {
+    const args = ['--rebuild'];
+    if (options.limit) args.push('--limit', options.limit);
+    process.exit(runAutoMemoryCommand(args));
+  });
+
+memoryCmd
+  .command('view')
+  .description('Print the autonomous memory summary of this project')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['view']));
+  });
+
+memoryCmd
+  .command('clear')
+  .description('Delete the autonomous memory of this project only')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['clear']));
+  });
+
+const memorySkillsCmd = memoryCmd
+  .command('skills')
+  .description('List and promote the skill drafts of the autonomous memory');
+
+memorySkillsCmd
+  .command('list')
+  .description('List the skill drafts of this project')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['skills', 'list']));
+  });
+
+memorySkillsCmd
+  .command('promote <name>')
+  .description('Move a skill draft into .omc/skills of this project')
+  .option('--force', 'Replace an existing skill of the same name')
+  .action((name: string, options: { force?: boolean }) => {
+    const args = ['skills', 'promote', name];
+    if (options.force) args.push('--force');
+    process.exit(runAutoMemoryCommand(args));
+  });
+
 /**
  * Skill curator command - status, curation, locks, archive and restore of learned skills
  */
@@ -1451,6 +1765,19 @@ Examples:
   $ omc doctor jev --json                       Output the checks as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorJevCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('grep-context')
+  .description('Show the state of the grep context hook: switches, ast-grep, CodeGraph binary and index, last search status')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor grep-context                     Show the state of the grep context hook
+  $ omc doctor grep-context --json              Output the state as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 
@@ -1978,6 +2305,7 @@ program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+program.addCommand(mcpCommand());
 
 /**
  * Returns the fully-configured commander program.

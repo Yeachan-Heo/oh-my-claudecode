@@ -33,6 +33,57 @@ export interface WikiPageFrontmatter {
   confidence: 'high' | 'medium' | 'low';
   /** Schema version for future migration support */
   schemaVersion: number;
+  /** Other surface forms of the page's entity (graph mode) */
+  aliases?: string[];
+  /** Typed relations asserted by this page (graph mode) */
+  relations?: WikiRelation[];
+  /** Filenames of pages merged into this one (graph mode) */
+  merged_from?: string[];
+  /** Write count of the page, starting at 1; set only with OMC_WIKI_HISTORY=1 */
+  revision?: number;
+  /** active until a lifecycle operation supersedes or withdraws the page */
+  lifecycle?: WikiLifecycle;
+  /** Filename of the page that replaced this one */
+  superseded_by?: string;
+  /** Filenames of pages this one replaced */
+  supersedes?: string[];
+  /** World time from which the content holds */
+  valid_from?: string;
+  /** World time until which the content holds */
+  valid_until?: string;
+  /** Time of the last lifecycle change */
+  lifecycle_at?: string;
+  /** Why the page was superseded or withdrawn */
+  lifecycle_reason?: string;
+  /** Set by the memory write guard when a write conflicts with this page */
+  conflicted?: boolean;
+  /** Ids of the memory items this page conflicts with (wiki:<slug>, note:<timestamp>, directive:<timestamp>) */
+  conflict_with?: string[];
+  /** Owner approval: the recall hook (OMC_MEMORY_RECALL) may inject recall_summary for this page */
+  recall?: boolean;
+  /** The approved text the recall hook injects for this page */
+  recall_summary?: string;
+  /** Raw frontmatter lines of keys this version does not know, written back unchanged */
+  extra?: string[];
+}
+
+/** Lifecycle of a page: active, replaced by another page, or withdrawn. */
+export type WikiLifecycle = 'active' | 'superseded' | 'withdrawn';
+
+/** A typed relation from a page to another page, with the sentence that states it. */
+export interface WikiRelation {
+  /** Relation name from the SCHEMA.md Relations table, e.g. CONTRIBUTED_TO */
+  rel: string;
+  /** Target page filename */
+  to: string;
+  /** Source identifier (e.g. a raw file path) */
+  source: string;
+  /** Quote from the source that states the relation */
+  evidence: string;
+  /** Optional validity start */
+  since?: string;
+  /** Optional confidence */
+  confidence?: 'high' | 'medium' | 'low';
 }
 
 /** Supported page categories. */
@@ -65,11 +116,21 @@ export interface WikiLogEntry {
   /** ISO timestamp */
   timestamp: string;
   /** Type of operation */
-  operation: 'ingest' | 'query' | 'lint' | 'add' | 'delete';
+  operation: 'ingest' | 'query' | 'lint' | 'add' | 'delete' | 'audit' | 'lifecycle';
   /** Filenames of pages affected */
   pagesAffected: string[];
   /** Human-readable summary */
   summary: string;
+}
+
+/** A relation proposed on ingest (graph mode). `to` is a page title or filename. */
+export interface WikiRelationInput {
+  rel: string;
+  to: string;
+  evidence: string;
+  source?: string;
+  since?: string;
+  confidence?: 'high' | 'medium' | 'low';
 }
 
 /** Input for the ingest operation. */
@@ -86,6 +147,17 @@ export interface WikiIngestInput {
   sources?: string[];
   /** Confidence level */
   confidence?: 'high' | 'medium' | 'low';
+  /** Other names of the page's entity; merged into the existing aliases on a later ingest */
+  aliases?: string[];
+  /** Typed relations to record on this page (graph mode only) */
+  relations?: WikiRelationInput[];
+}
+
+/** A proposed relation that was not stored, with the reason. */
+export interface WikiRejectedRelation {
+  rel: string;
+  to: string;
+  reason: string;
 }
 
 /** Result of an ingest operation. */
@@ -96,6 +168,10 @@ export interface WikiIngestResult {
   updated: string[];
   /** Total pages affected */
   totalAffected: number;
+  /** Relations that failed validation; the page is saved without them. Set only when relations were given. */
+  rejectedRelations?: WikiRejectedRelation[];
+  /** Set when relations were given but ignored, e.g. "graph mode off" */
+  notice?: string;
 }
 
 /** Options for wiki query. */
@@ -106,6 +182,12 @@ export interface WikiQueryOptions {
   category?: WikiCategory;
   /** Maximum results to return */
   limit?: number;
+  /** Include superseded and withdrawn pages (OMC_WIKI_HISTORY=1); default is active pages only */
+  includeInactive?: boolean;
+  /** Record time: search the pages as recorded at or before this instant (OMC_WIKI_HISTORY=1) */
+  knownAsOf?: string;
+  /** World time: search the versions that hold at this instant (OMC_WIKI_HISTORY=1) */
+  asOf?: string;
 }
 
 /** A single query match. */
@@ -132,7 +214,17 @@ export type WikiLintIssueType =
   | 'broken-ref'
   | 'low-confidence'
   | 'oversized'
-  | 'structural-contradiction';
+  | 'structural-contradiction'
+  | 'relation-invalid'
+  | 'relation-dead'
+  | 'alias-shared'
+  | 'relation-vocab-drift'
+  | 'superseded-link'
+  | 'validity-expired'
+  | 'claim-contradiction'
+  | 'claim-health'
+  | 'privacy-review'
+  | 'low-utility';
 
 /** A single lint issue. */
 export interface WikiLintIssue {
@@ -159,6 +251,8 @@ export interface WikiLintReport {
     lowConfidenceCount: number;
     oversizedCount: number;
     contradictionCount: number;
+    /** Claim checks (OMC_WIKI_CLAIMS=1); counted apart from the structural contradictions */
+    claimContradictionCount: number;
   };
 }
 

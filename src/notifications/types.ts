@@ -217,6 +217,8 @@ export interface NotificationPayload {
   modesUsed?: string[];
   /** Context summary of what was done */
   contextSummary?: string;
+  /** Text of the last assistant reply (session-idle, shown only at a verbosity that includes the pane tail) */
+  lastAssistantMessage?: string;
   /** Session duration in milliseconds */
   durationMs?: number;
   /** Number of agents spawned */

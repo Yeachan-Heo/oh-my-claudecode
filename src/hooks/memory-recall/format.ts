@@ -1,0 +1,126 @@
+/**
+ * Text blocks of the recall hook, each within its budget. Budgets are in bytes where the host reads bytes
+ * and in characters where the text is read as characters. Nothing here decides what is recalled.
+ */
+
+export interface MemoryItem {
+  id: string;
+  text: string;
+}
+
+export interface PointerItem {
+  id: string;
+  title: string;
+}
+
+export interface ChangeItem {
+  id: string;
+  /** Set when the item is no longer served: deleted, withdrawn, superseded, conflicted or expired. */
+  removed?: boolean;
+  /** Text as recalled and text now, when the item still exists with other content. */
+  before?: string;
+  after?: string;
+}
+
+const RECALLED_BYTES = 1200;
+const RECALLED_ITEMS = 3;
+const ITEM_CHARS = 220;
+const POINTER_BYTES = 300;
+const CHANGES_BYTES = 600;
+const PRECOMPACT_CHARS = 1500;
+const HINT_CHARS = 200;
+const LABEL_INDEX_CHARS = 4000;
+
+/** The first `count` code points of the text. */
+export function cpSlice(text: string, count: number): string {
+  return Array.from(text).slice(0, count).join('');
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function bytesOf(text: string): number {
+  return Buffer.byteLength(text, 'utf8');
+}
+
+/** The recalled items as a block: at most 3 items, each at most 220 characters with its id, the block within 1200 bytes. */
+export function recalledBlock(items: MemoryItem[]): string {
+  const open = '<recalled-memory>';
+  const close = '</recalled-memory>';
+  const kept: string[] = [];
+  for (const item of items.slice(0, RECALLED_ITEMS)) {
+    const line = cpSlice(`- ${item.id}: ${oneLine(item.text)}`, ITEM_CHARS);
+    if (bytesOf([open, ...kept, line, close].join('\n')) > RECALLED_BYTES) break;
+    kept.push(line);
+  }
+  if (kept.length === 0) return '';
+  return [open, ...kept, close].join('\n');
+}
+
+/** The pointer for items without their text: titles and ids for wiki_read, within 300 bytes. */
+export function pointerBlock(items: PointerItem[]): string {
+  let text = 'Pamięć może zawierać:';
+  for (const item of items) {
+    const next = `${text} [${item.id}] ${cpSlice(oneLine(item.title), 80)};`;
+    if (bytesOf(next) > POINTER_BYTES) break;
+    text = next;
+  }
+  return text === 'Pamięć może zawierać:' ? '' : text;
+}
+
+/** The reminder about items that changed or went away since they were recalled, within 600 bytes. */
+export function changesBlock(changes: ChangeItem[]): string {
+  const lines: string[] = [
+    'Long-term memories recalled earlier in this conversation have changed since. Prefer their current state.',
+  ];
+  const removed = changes.filter(change => change.removed);
+  const updated = changes.filter(change => !change.removed);
+  const out: string[] = [];
+  const fits = (next: string[]): boolean => bytesOf([...lines, ...next].join('\n')) <= CHANGES_BYTES;
+
+  if (removed.length > 0) {
+    const header = 'No longer in memory (deleted, invalidated, or expired):';
+    const kept: string[] = [];
+    for (const change of removed) {
+      const line = `- ${change.id}`;
+      if (!fits([...out, header, ...kept, line])) break;
+      kept.push(line);
+    }
+    if (kept.length > 0) out.push(header, ...kept);
+  }
+  for (const change of updated) {
+    const block = [
+      `- Updated: ${change.id}`,
+      `  Recalled as: ${cpSlice(oneLine(change.before ?? ''), 220)}`,
+      `  Now: ${cpSlice(oneLine(change.after ?? ''), 220)}`,
+    ];
+    if (!fits([...out, ...block])) break;
+    out.push(...block);
+  }
+  if (out.length === 0) return '';
+  return [...lines, ...out].join('\n');
+}
+
+/** The list for the summary before a compaction: id and preview of each item injected in the session, within 1500 characters. */
+export function precompactBlock(items: Array<{ id: string; preview: string }>): string {
+  const header = 'Memory recalled earlier in this session. Keep these items in the summary:';
+  const lines: string[] = [];
+  for (const item of items) {
+    const line = cpSlice(`- ${item.id}: ${oneLine(item.preview)}`, ITEM_CHARS);
+    if ([header, ...lines, line].join('\n').length > PRECOMPACT_CHARS) break;
+    lines.push(line);
+  }
+  if (lines.length === 0) return '';
+  return [header, ...lines].join('\n');
+}
+
+/** A one-line hint from the judge, within 200 characters. */
+export function hintBlock(sentence: string): string {
+  return `Memory note: ${cpSlice(oneLine(sentence), HINT_CHARS)}`;
+}
+
+/** The label index at session start, capped at 4000 characters when the recall switch is on. */
+export function capLabelIndex(text: string): string {
+  return text.slice(0, LABEL_INDEX_CHARS);
+}

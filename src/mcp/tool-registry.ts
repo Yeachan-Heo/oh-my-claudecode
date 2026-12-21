@@ -25,7 +25,11 @@ import { memoryTools } from '../tools/memory-tools.js';
 import { traceTools } from '../tools/trace-tools.js';
 import { sharedMemoryTools } from '../tools/shared-memory-tools.js';
 import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
-import { wikiTools } from '../tools/wiki-tools.js';
+import { wikiToolsFor } from '../tools/wiki-tools.js';
+import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
+import { memoryGuardTools } from '../tools/memory-guard-tools.js';
+import { memoryUtilityTools } from '../tools/memory-utility-tools.js';
+import { externalMemoryToolsFor } from '../tools/external-memory-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
@@ -38,11 +42,17 @@ import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
 import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
+import type { ToolMeta } from '../tools/types.js';
 
 /** Minimal tool definition shape shared across all tool families. */
 export interface ToolDef {
   name: string;
   description: string;
+  /**
+   * The description that changes while the server runs. ListTools calls it on each request and falls back to
+   * `description`. The field stays a plain string so the tool can be copied by spread (tagCategory).
+   */
+  describe?: () => string;
   category?: ToolCategory;
   annotations?: {
     readOnlyHint?: boolean;
@@ -50,6 +60,7 @@ export interface ToolDef {
     idempotentHint?: boolean;
     openWorldHint?: boolean;
   };
+  _meta?: ToolMeta;
   schema: z.ZodRawShape | z.ZodObject<z.ZodRawShape>;
   handler: (
     args: unknown,
@@ -68,13 +79,30 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...tagCategory(stateTools as unknown as ToolDef[], TOOL_CATEGORIES.STATE),
     ...tagCategory(notepadTools as unknown as ToolDef[], TOOL_CATEGORIES.NOTEPAD),
     ...tagCategory(memoryTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
+    // Opt-in: the memory conflict tool is registered only when OMC_MEMORY_GUARD=1 is set when the server starts.
+    ...(env.OMC_MEMORY_GUARD === '1'
+      ? tagCategory(memoryGuardTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY)
+      : []),
+    // Opt-in: the memory_feedback tool is registered only when OMC_MEMORY_UTILITY=1 is set when the server starts.
+    ...(env.OMC_MEMORY_UTILITY === '1'
+      ? tagCategory(memoryUtilityTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY)
+      : []),
+    // Opt-in: the external memory tools exist only when OMC_MEMORY_EXTERNAL_CONFIG names a valid configuration.
+    ...tagCategory(externalMemoryToolsFor(env) as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
     ...tagCategory(traceTools as unknown as ToolDef[], TOOL_CATEGORIES.TRACE),
     // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
     ...(isSharedMemoryEnabled()
       ? tagCategory(sharedMemoryTools as unknown as ToolDef[], TOOL_CATEGORIES.SHARED_MEMORY)
       : []),
     { ...(deepinitManifestTool as unknown as ToolDef), category: TOOL_CATEGORIES.DEEPINIT },
-    ...tagCategory(wikiTools as unknown as ToolDef[], TOOL_CATEGORIES.WIKI),
+    // Opt-in: the graph-mode wiki tools and the relations argument of wiki_ingest need OMC_WIKI_GRAPH=1 at server start.
+    ...tagCategory(
+      [
+        ...wikiToolsFor(env.OMC_WIKI_GRAPH === '1', env.OMC_MEMORY_INDEX === '1', Boolean(env.OMC_EMBED_URL), env.OMC_WIKI_HISTORY === '1', env.OMC_WIKI_CLAIMS === '1'),
+        ...(env.OMC_WIKI_GRAPH === '1' ? wikiGraphTools : []),
+      ] as unknown as ToolDef[],
+      TOOL_CATEGORIES.WIKI,
+    ),
     ...tagCategory(skillsTools as unknown as ToolDef[], TOOL_CATEGORIES.SKILLS),
     // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
     ...(env.OMC_TASK_LIST === '1'
@@ -113,6 +141,7 @@ export interface ListToolsEntry {
   description: string;
   inputSchema: { type: 'object'; properties: Record<string, unknown>; required: string[] };
   annotations?: ToolDef['annotations'];
+  _meta?: ToolMeta;
 }
 
 /**
@@ -123,9 +152,10 @@ export function buildListToolsResponse(envValue?: string, tools: ToolDef[] = all
   return {
     tools: getEnabledTools(envValue, tools).map((tool) => ({
       name: tool.name,
-      description: tool.description,
+      description: tool.describe?.() ?? tool.description,
       inputSchema: zodToJsonSchema(tool.schema),
       ...(tool.annotations ? { annotations: tool.annotations } : {}),
+      ...(tool._meta ? { _meta: tool._meta } : {}),
     })),
   };
 }

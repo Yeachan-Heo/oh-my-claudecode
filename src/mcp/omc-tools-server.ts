@@ -23,6 +23,7 @@ export interface OmcToolContext {
 interface ToolDef {
   name: string;
   description: string;
+  describe?: () => string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
   handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
@@ -46,6 +47,7 @@ const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
 // Convert to SDK tool format; the optional context carries session-scoped values such as the working directory.
 // CodeGraph resolves its project from the session directory, so bind that directory into the tool itself.
+// The SDK's tool() expects a ZodRawShape directly (not wrapped in z.object()).
 const buildSdkTools = (context?: OmcToolContext) =>
   enabledTools.map(t => {
     const def: ToolDef =
@@ -54,7 +56,7 @@ const buildSdkTools = (context?: OmcToolContext) =>
         : t;
     return tool(
       def.name,
-      def.description,
+      def.describe?.() ?? def.description,
       def.schema as Parameters<typeof tool>[2],
       async (args: unknown) => await def.handler(args, context)
     );
