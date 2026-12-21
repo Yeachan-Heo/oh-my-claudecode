@@ -573,6 +573,7 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('exec < input.txt; while true; do exec < /dev/null; rg needle; done', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('exec < input.txt; if true; then exec < input.txt; rg needle; fi', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('exec < input.txt; if true; then exec < /dev/null; fi; rg needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; if true; then :; fi < /dev/null; rg needle', { cwd: homeDir }))).toBe('allow');
   });
 
   it('preserves stdin when a redirection-only exec fails', () => {
@@ -879,6 +880,22 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('exec < input.txt; if true; then rg needle; fi', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('if true; then rg needle; fi < input.txt', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('if true; then rg needle; fi < /dev/null', { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('carries shell options into launched shells and substitutions', () => {
+    expect(verdictOf(bash(`bash -C -c 'cd "$HOME/projekty" >existing.txt; find . -name needle'`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`bash -c 'cd "$HOME/projekty" >existing.txt; find . -name needle'`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash(`set -C; echo "$(cd "$HOME/projekty" >existing.txt; find . -name needle)"`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`set -P; echo "$(cd alias/..; find . -name needle)"`, { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('keeps shell options when a set redirection fails', () => {
+    expect(verdictOf(bash(`set -C; set +C <missing; cd "$HOME/projekty" >existing.txt; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`set -C; set +C < existing.txt; cd "$HOME/projekty" >existing.txt; find . -name needle`, { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('does not treat a device output as a noclobber failure', () => {
+    expect(verdictOf(bash(`set -C; cd "$HOME/projekty" >/dev/null; find . -name needle`, { cwd: homeDir }))).toBe('allow');
   });
 
   it('accounts for noclobber when accepting output redirections before cd', () => {

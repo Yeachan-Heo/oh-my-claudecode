@@ -366,25 +366,25 @@ function bashOperands(word, ctx, cwd = processCwd(ctx)) {
 
 // The root a substitution in parts runs, in the scope of the command that holds it: a cd in the enclosing command list is inherited
 // and command substitutions inherit the shell's stdin.
-function partsTarget(parts, src, ctx, heredocs, inheritedStdin = false) {
+function partsTarget(parts, src, ctx, heredocs, inheritedStdin = false, shellOptions = {}) {
   for (const part of parts ?? []) {
     if (part.tokens) {
       const source = part.kind === 'backtick' ? part.text : src;
       const childHeredocs = part.kind === 'backtick' ? (part.heredocs ?? []) : heredocs;
       const partStdin = part.kind === 'procsub' && part.op === '>(' ? true : inheritedStdin;
-      const hit = bashList(part.tokens, source, ctx, childHeredocs, partStdin);
+      const hit = bashList(part.tokens, source, ctx, childHeredocs, partStdin, shellOptions);
       if (hit) return hit;
     } else if (part.heredocs) {
       const source = part.kind === 'backtick' ? part.text : src;
       for (const doc of part.heredocs) {
         if (doc.parts) {
-          const hit = partsTarget(doc.parts, source, ctx, heredocs, inheritedStdin);
+          const hit = partsTarget(doc.parts, source, ctx, heredocs, inheritedStdin, shellOptions);
           if (hit) return hit;
         }
       }
     }
     if (part.parts) {
-      const hit = partsTarget(part.parts, src, ctx, heredocs, inheritedStdin);
+      const hit = partsTarget(part.parts, src, ctx, heredocs, inheritedStdin, shellOptions);
       if (hit) return hit;
     }
   }
@@ -504,7 +504,8 @@ function redirectionFailure(tokens, src, ctx, noclobber = false) {
       // A missing output file is created if its parent directory exists.
     }
     if (stat?.isDirectory()) return 'failed';
-    if (noclobber && stat !== null && (token.value === '>' || token.value === '&>')) return 'failed';
+    // noclobber refuses to overwrite an existing regular file; a device such as /dev/null is not protected.
+    if (noclobber && stat !== null && stat.isFile() && (token.value === '>' || token.value === '&>')) return 'failed';
     try {
       if (!statSync(dirname(resolved)).isDirectory()) return 'failed';
     } catch {
@@ -660,7 +661,7 @@ function redirectionOnlyExec(words, src) {
 // the here-documents of this text, matched to their redirection tokens so unquoted body expansions run in the command's scope.
 // A conditional cd keeps the incoming working directory as a possible scope; subshells, pipelines, async lists and function
 // declaration bodies do not leak their directory changes to the parent.
-function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
+function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shellOptions = {}) {
   let scopes = [ctx];
   let listScopes = scopes;
   let piped = false;
@@ -668,8 +669,10 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
   let pipelineStage = false;
   let conditionalNext = false;
   let blockDepth = 0;
-  let noclobber = false;
-  let physical = false;
+  // Shell options start from the invoking shell: a command substitution shares them and an explicitly launched bash takes its
+  // invocation flags (-C, -P, -o noclobber, -o physical).
+  let noclobber = shellOptions.noclobber === true;
+  let physical = shellOptions.physical === true;
   let commandTokens = [];
   let pendingFunctionBody = false;
   const scopeStack = [];
@@ -743,24 +746,24 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         if (token.type === 'word') {
           if (skipTargetWord) {
             skipTargetWord = false;
-            const hit = partsTarget(token.parts, src, scope, heredocs, stdinState.supplied);
+            const hit = partsTarget(token.parts, src, scope, heredocs, stdinState.supplied, { noclobber, physical });
             if (hit) return hit;
             if (pendingRedir !== null) {
               applyStdinRedirection(stdinState, pendingRedir, token, src, scope);
               pendingRedir = null;
             }
           } else {
-            const hit = partsTarget(token.parts, src, scope, heredocs, shellStdin);
+            const hit = partsTarget(token.parts, src, scope, heredocs, shellStdin, { noclobber, physical });
             if (hit) return hit;
           }
         } else if (token.type === 'redir') {
           if (token.target) {
-            const hit = partsTarget(token.target.parts, src, scope, heredocs, stdinState.supplied);
+            const hit = partsTarget(token.target.parts, src, scope, heredocs, stdinState.supplied, { noclobber, physical });
             if (hit) return hit;
           }
           for (const doc of heredocs) {
             if (doc.redirStart === token.start && doc.parts) {
-              const hit = partsTarget(doc.parts, src, scope, heredocs, stdinState.supplied);
+              const hit = partsTarget(doc.parts, src, scope, heredocs, stdinState.supplied, { noclobber, physical });
               if (hit) return hit;
             }
           }
@@ -776,7 +779,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
       }
       const redirected = stdinState.seen ? stdinState.supplied : null;
       const stdinInput = redirected === null ? shellStdin : redirected;
-      const hit = commandTarget(words, src, scope, stdinInput);
+      const hit = commandTarget(words, src, scope, stdinInput, { noclobber, physical });
       if (hit) return hit;
       if (redirOnlyExec) {
         const redirection = redirectionFailure(tokensInCommand, src, scope, noclobber);
@@ -806,11 +809,14 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         execStdin = nextStdin;
       }
     }
+    // A set builtin whose redirections fail never runs, so it leaves the shell options as they were.
+    let settersMayRun = !pipelineStage && !pipeNext && !backgroundCommand && !conditional;
     // A pipeline runs each command in its own subshell: its cd does not change the directory of later commands.
     if (!pipelineStage && !pipeNext) {
       const nextScopes = [];
       for (const scope of scopes) {
         const redirection = redirectionFailure(tokensInCommand, src, scope, noclobber);
+        if (redirection !== null) settersMayRun = false;
         const next = redirection === 'failed' ? undefined : afterCd(words, src, scope, physical);
         if (next === undefined) addScope(nextScopes, scope);
         else {
@@ -822,9 +828,9 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
       scopes = nextScopes;
     }
     for (const text of leading) if (BLOCK_ENDS.has(text)) blockDepth = Math.max(0, blockDepth - 1);
-    const noclobberState = !pipelineStage && !pipeNext && !backgroundCommand && !conditional ? setNoclobberState(words, src) : undefined;
+    const noclobberState = settersMayRun ? setNoclobberState(words, src) : undefined;
     if (noclobberState !== undefined) noclobber = noclobberState;
-    const physicalState = !pipelineStage && !pipeNext && !backgroundCommand && !conditional ? setPhysicalState(words, src) : undefined;
+    const physicalState = settersMayRun ? setPhysicalState(words, src) : undefined;
     if (physicalState !== undefined) physical = physicalState;
     return null;
   };
@@ -1021,24 +1027,24 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         if (redirToken.type === 'word') {
           if (skipTargetWord) {
             skipTargetWord = false;
-            const hit = partsTarget(redirToken.parts, src, scope, heredocs, stdinState.supplied);
+            const hit = partsTarget(redirToken.parts, src, scope, heredocs, stdinState.supplied, { noclobber, physical });
             if (hit) return hit;
             if (pendingRedir !== null) {
               applyStdinRedirection(stdinState, pendingRedir, redirToken, src, scope);
               pendingRedir = null;
             }
           } else {
-            const hit = partsTarget(redirToken.parts, src, scope, heredocs, stdinState.supplied);
+            const hit = partsTarget(redirToken.parts, src, scope, heredocs, stdinState.supplied, { noclobber, physical });
             if (hit) return hit;
           }
         } else if (redirToken.type === 'redir') {
           if (redirToken.target) {
-            const hit = partsTarget(redirToken.target.parts, src, scope, heredocs, stdinState.supplied);
+            const hit = partsTarget(redirToken.target.parts, src, scope, heredocs, stdinState.supplied, { noclobber, physical });
             if (hit) return hit;
           }
           for (const doc of heredocs) {
             if (doc.redirStart === redirToken.start && doc.parts) {
-              const hit = partsTarget(doc.parts, src, scope, heredocs, stdinState.supplied);
+              const hit = partsTarget(doc.parts, src, scope, heredocs, stdinState.supplied, { noclobber, physical });
               if (hit) return hit;
             }
           }
@@ -1127,13 +1133,15 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           background,
           stdin: redirValue === null ? baseStdin : redirValue,
           entryStdin: baseStdin,
+          redirected: redirValue !== null,
           groupDepth: groupPipes.length,
         });
       } else if (atStart && BLOCK_ENDS.has(text) && blockStack.length > 0 && blockStack[blockStack.length - 1].end === text) {
         // A redirection-only exec in the body may have replaced the shell's stdin, and the body may also not have run: the
-        // file-backed classification survives only when the incoming and the body's stdin are both a regular file.
+        // file-backed classification survives only when the incoming and the body's stdin are both a regular file. A block with
+        // its own trailing redirection only borrows stdin, so its incoming stdin is restored afterwards.
         const block = blockStack.pop();
-        const mergedStdin = block.entryStdin && block.stdin;
+        const mergedStdin = block.redirected ? block.entryStdin : block.entryStdin && block.stdin;
         const parent = blockStack.length > 0 && groupPipes.length === blockStack[blockStack.length - 1].groupDepth
           ? blockStack[blockStack.length - 1] : null;
         if (parent !== null) {
@@ -2027,7 +2035,7 @@ function isInfoMode(name, args, valued = { short: '', long: [] }) {
 
 // The root a Bash simple command searches, or null. A leading OMC_ALLOW_ROOT_SEARCH=1 assignment lets this one command run.
 // stdinInput: a pipe or input redirection feeds the command its input.
-function commandTarget(words, src, ctx, stdinInput) {
+function commandTarget(words, src, ctx, stdinInput, shellOptions = {}) {
   // Bash reads a $'...' word as its decoded value: `grep $'-\x72'` is grep -r and `$'\x72g'` is rg. A value the guard cannot
   // decode hides the command, its options or its paths, so it is refused unless this command carries the allow prefix.
   const values = words.map((word) => decodedWordValue(word, src));
@@ -2059,16 +2067,24 @@ function commandTarget(words, src, ctx, stdinInput) {
       // --rcfile file...) consume the word after them; Bash keeps reading invocation options after -c, before the script word.
       if (allowed) return null;
       if (values.slice(i + 1).some((value) => value === null)) return refuseUndecoded();
+      // Invocation flags give the launched shell its options: bash -C -c '...' starts with noclobber, -P with physical resolution.
+      const nestedOptions = { noclobber: false, physical: false };
+      const setInvocationOption = (option, sign) => {
+        if (option === 'noclobber') nestedOptions.noclobber = sign === '-';
+        else if (option === 'physical') nestedOptions.physical = sign === '-';
+      };
       let k = i + 1;
       let runsScript = false;
       while (k < values.length) {
         const option = values[k];
         if (!option.startsWith('-') && !option.startsWith('+')) break;
+        const sign = option[0];
         if (option === '--') {
           k += 1;
           break;
         }
         if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || option === '--rcfile' || option === '--init-file') {
+          if (option === '-o' || option === '+o') setInvocationOption(values[k + 1], sign);
           k += 2;
           continue;
         }
@@ -2077,11 +2093,14 @@ function commandTarget(words, src, ctx, stdinInput) {
           for (let ci = 1; ci < option.length; ci += 1) {
             const letter = option[ci];
             if (letter === 'c') runsScript = true;
+            else if (letter === 'C') setInvocationOption('noclobber', sign);
+            else if (letter === 'P') setInvocationOption('physical', sign);
             if (letter === 'o' || letter === 'O') {
               if (ci === option.length - 1) consumesNext = true;
               break;
             }
           }
+          if (consumesNext && (sign === '-' || sign === '+')) setInvocationOption(values[k + 1], sign);
           k += consumesNext ? 2 : 1;
           continue;
         }
@@ -2100,7 +2119,7 @@ function commandTarget(words, src, ctx, stdinInput) {
       }
       const nested = { ...ctx, cwd: processCwd(ctx) };
       delete nested.childCwd;
-      return bashTarget(scriptText, nested, stdinInput);
+      return bashTarget(scriptText, nested, stdinInput, nestedOptions);
     }
     if (name === 'fd' || name === 'fdfind') {
       if (allowed) return null;
@@ -2279,10 +2298,10 @@ function afterCd(words, src, ctx, shellPhysical = false) {
   return next;
 }
 
-function bashTarget(command, ctx, inheritedStdin = false) {
+function bashTarget(command, ctx, inheritedStdin = false, shellOptions = {}) {
   if (typeof command !== 'string') return null;
   const { tokens, heredocs } = tokenizeBash(command);
-  return bashList(tokens, command, ctx, heredocs, inheritedStdin);
+  return bashList(tokens, command, ctx, heredocs, inheritedStdin, shellOptions);
 }
 
 // The root a tool call reads, or null: { root, reason } when the call searches the filesystem root, the home directory or a directory
