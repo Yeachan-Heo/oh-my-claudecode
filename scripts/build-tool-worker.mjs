@@ -6,10 +6,13 @@
  */
 
 import * as esbuild from 'esbuild';
-import { mkdir } from 'fs/promises';
+import { mkdir, rename } from 'fs/promises';
 
 // Output to bridge/ directory (not gitignored), next to the other plugin bundles.
 const outfile = 'bridge/tool-worker.cjs';
+// esbuild truncates its outfile before it writes. A run that reads the bundle meanwhile would load half of it, so the bundle
+// is written to a per-process file and renamed over the output, which replaces it in one step.
+const tempFile = `bridge/.tool-worker.${process.pid}.tmp.cjs`;
 
 await mkdir('bridge', { recursive: true });
 
@@ -19,7 +22,7 @@ await esbuild.build({
   platform: 'node',
   target: 'node18',
   format: 'cjs',
-  outfile,
+  outfile: tempFile,
   metafile: true,
   legalComments: 'eof',
   // Built into Node 22.16 and later; loaded at run time by the SQLite task, never bundled.
@@ -28,4 +31,5 @@ await esbuild.build({
   banner: { js: 'const importMetaUrl = require("url").pathToFileURL(__filename).href;' },
   define: { 'import.meta.url': 'importMetaUrl' },
 });
+await rename(tempFile, outfile);
 console.error(`Built ${outfile}`);
