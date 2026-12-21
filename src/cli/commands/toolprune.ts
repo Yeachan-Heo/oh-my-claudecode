@@ -30,6 +30,7 @@ export interface ToolPruneCommandOptions {
 /** Runs one `omc toolprune` subcommand and returns the exit code. */
 export function toolpruneCommand(args: string[], options: ToolPruneCommandOptions = {}): number {
   const env = options.env ?? process.env;
+  // The same project root SessionStart and the statistics use, so `omc toolprune` from a subdirectory acts on the repository.
   const project = toolPruneProjectKey(options.cwd ?? process.cwd(), env);
   const mode = toolPruneMode(env);
   const thresholds = toolPruneThresholds(env);
