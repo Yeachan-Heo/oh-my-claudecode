@@ -42,7 +42,7 @@ export const GIT_WRAPPERS = {
   chrt: { val: ['-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline'], skip: 1 },
   taskset: { val: [], skip: 1 },
   flock: { val: ['-E', '--conflict-exit-code', '-w', '--timeout'], skip: 1, text: ['-c', '--command'] },
-  script: { val: ['-E', '--echo', '-I', '--log-in', '-O', '--log-out', '-B', '--log-io', '-T', '--log-timing'], opt: 't', skip: 1, text: ['-c', '--command'] },
+  script: { val: ['-E', '--echo', '-I', '--log-in', '-O', '--log-out', '-B', '--log-io', '-T', '--log-timing', '-m', '--logging-format', '-o', '--output-limit'], opt: 't', skip: 1, text: ['-c', '--command'], shellInput: true },
   watch: { val: ['-n', '--interval'], joined: true },
   parallel: { val: [], parallel: true },
   sem: { val: [], parallel: true },

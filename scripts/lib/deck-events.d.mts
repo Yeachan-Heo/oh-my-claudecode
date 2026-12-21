@@ -9,6 +9,7 @@ export interface DeckEntry {
   kind: DeckKind;
   session_id: string;
   tool_name: string | null;
+  tool_use_id: string | null;
   question: string | null;
   cmux: Record<string, string>;
   host_pid: number;
@@ -24,20 +25,32 @@ export function deckEntryPath(sessionId: string): string | null;
 /** The entry of a session, or null when there is none or it cannot be read. */
 export function readDeckEntry(sessionId: string): DeckEntry | null;
 
-/** Every CMUX_* variable of an environment, by name. */
+/** The CMUX_SURFACE_ID and CMUX_WORKSPACE_ID of an environment; no other variable is kept. */
 export function cmuxVariables(env: NodeJS.ProcessEnv): Record<string, string>;
 
-/** Writes the entry of a session while deck.enabled is on; null when the switch is off. */
+/** True when a parsed entry has the shape the readers rely on. */
+export function isDeckEntry(value: unknown): value is DeckEntry;
+
+/** Text as compared on a screen: secrets masked, whitespace runs collapsed, ends trimmed. */
+export function deckMatchText(text: string): string;
+
+/** Writes the entry of a session while deck.enabled is on; null when the switch is off. The file mode is 0600. */
 export function writeDeckEntry(input: {
   sessionId: string;
   kind: DeckKind;
   toolName?: string | null;
+  toolUseId?: string | null;
   question?: string | null;
   env?: NodeJS.ProcessEnv;
 }): DeckEntry | null;
 
-/** Removes the entry of a session. True when a file was removed. */
-export function clearDeckEntry(sessionId: string): boolean;
+/**
+ * Removes the entry of a session. Without `tool` it always removes it; with `tool` only when that finished tool run
+ * answers the entry. True when a file was removed.
+ */
+export function clearDeckEntry(sessionId: string, tool?: { toolUseId?: string | null; toolName?: string | null } | null): boolean;
 
 /** The pending action a hook event names, or null for any other event. */
-export function deckEventForHook(data: Record<string, unknown> | null | undefined): { kind: 'permission' | 'idle'; toolName: string | null } | null;
+export function deckEventForHook(
+  data: Record<string, unknown> | null | undefined,
+): { kind: 'permission' | 'idle'; toolName: string | null; toolUseId: string | null } | null;
