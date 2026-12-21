@@ -709,6 +709,57 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     }
   });
 
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'kills a running query and keeps default termination when the SDK host receives %s',
+    async (signal) => {
+      if (!POSIX) return;
+      const { file, launcherPidFile, descendantPidFile } = launcherCli(`sdk-${signal}`);
+      const script = `
+        import { runCodegraphCli } from './src/tools/codegraph-tools.ts';
+        runCodegraphCli(${JSON.stringify(file)}, [], ${JSON.stringify(dir)}).catch(() => {});
+      `;
+      const host = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', script], {
+        cwd: PROJECT_ROOT,
+        stdio: 'ignore',
+      });
+      const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`host did not exit after ${signal}`)), 5000);
+        host.on('error', reject);
+        host.on('exit', (code, exitSignal) => {
+          clearTimeout(timer);
+          resolve({ code, signal: exitSignal });
+        });
+      });
+      let launcherPid: number | undefined;
+      let descendantPid: number | undefined;
+      try {
+        await vi.waitFor(() => expect(existsSync(descendantPidFile)).toBe(true), { timeout: 5000 });
+        launcherPid = Number(readFileSync(launcherPidFile, 'utf8'));
+        descendantPid = Number(readFileSync(descendantPidFile, 'utf8'));
+        host.kill(signal);
+        const ended = await exitPromise;
+        expect(ended).toEqual({ code: null, signal });
+        await vi.waitFor(
+          () => {
+            expect(() => process.kill(descendantPid!, 0)).toThrow();
+            expect(() => process.kill(launcherPid!, 0)).toThrow();
+          },
+          { timeout: 3000 },
+        );
+      } finally {
+        host.kill('SIGKILL');
+        for (const pid of [launcherPid, descendantPid]) {
+          if (pid === undefined) continue;
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {
+            // Already gone when cleanup works.
+          }
+        }
+      }
+    },
+  );
+
   it('kills a running query on MCP shutdown, so no CLI is orphaned', async () => {
     if (!POSIX) return;
     const pidFile = join(dir, 'active-cli.pid');

@@ -70,7 +70,12 @@ interface CodeNode extends CodeRef {
 
 /** Children of running queries, so the MCP shutdown can kill them instead of orphaning them. */
 const activeChildren = new Set<ChildProcess>();
-let exitHookRegistered = false;
+let lifecycleHooksRegistered = false;
+const HANDLED_SIGNALS = ['SIGINT', 'SIGTERM'] as const;
+const signalHandlers: Record<(typeof HANDLED_SIGNALS)[number], () => void> = {
+  SIGINT: () => onSignal('SIGINT'),
+  SIGTERM: () => onSignal('SIGTERM'),
+};
 
 /**
  * Kills the child and its descendants. On POSIX the CLI runs in its own process group (detached), so the group is
@@ -116,37 +121,60 @@ function killChildTree(child: ChildProcess, platform: NodeJS.Platform = process.
   }
 }
 
-function untrackExitHook(): void {
-  if (!exitHookRegistered) return;
-  exitHookRegistered = false;
+function killActiveChildrenSync(): void {
+  for (const child of activeChildren) killChildTree(child, process.platform, true);
+  activeChildren.clear();
+}
+
+function unregisterLifecycleHooks(): void {
+  if (!lifecycleHooksRegistered) return;
+  lifecycleHooksRegistered = false;
   process.off('exit', onProcessExit);
+  for (const signal of HANDLED_SIGNALS) process.off(signal, signalHandlers[signal]);
+}
+
+function registerLifecycleHooks(): void {
+  if (lifecycleHooksRegistered) return;
+  lifecycleHooksRegistered = true;
+  process.on('exit', onProcessExit);
+  for (const signal of HANDLED_SIGNALS) process.on(signal, signalHandlers[signal]);
 }
 
 function onProcessExit(): void {
   // process.exit() in an in-process SDK host drops the deadline timer with the host; kill the detached group synchronously.
-  for (const child of activeChildren) killChildTree(child, process.platform, true);
-  activeChildren.clear();
-  exitHookRegistered = false;
+  killActiveChildrenSync();
+  lifecycleHooksRegistered = false;
+}
+
+function onSignal(signal: (typeof HANDLED_SIGNALS)[number]): void {
+  // Adding a signal listener replaces Node's default termination; keep it when no host handler exists.
+  const soleHandler = process.listenerCount(signal) <= 1;
+  killActiveChildrenSync();
+  unregisterLifecycleHooks();
+  if (soleHandler) {
+    try {
+      process.kill(process.pid, signal);
+    } catch {
+      process.exit(signal === 'SIGINT' ? 130 : 143);
+    }
+  }
 }
 
 function trackChild(child: ChildProcess): void {
   activeChildren.add(child);
-  if (!exitHookRegistered) {
-    exitHookRegistered = true;
-    process.on('exit', onProcessExit);
-  }
+  registerLifecycleHooks();
 }
 
 function untrackChild(child: ChildProcess): void {
   activeChildren.delete(child);
-  if (activeChildren.size === 0) untrackExitHook();
+  if (activeChildren.size === 0) unregisterLifecycleHooks();
 }
 
 /** Kills the children of running queries; the standalone MCP server calls this on shutdown. */
 export function killActiveCodegraphChildren(platform: NodeJS.Platform = process.platform): void {
   for (const child of activeChildren) killChildTree(child, platform);
   activeChildren.clear();
-  untrackExitHook();
+  unregisterLifecycleHooks();
 }
 
 export interface CodegraphRun {
