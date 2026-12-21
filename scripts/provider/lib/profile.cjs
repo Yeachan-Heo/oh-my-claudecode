@@ -9,6 +9,7 @@ const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { PROVIDER_CATALOG_ID, catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf, providerCatalogEntry, readPins, writePins } = require('./model-catalog.cjs');
+const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -126,6 +127,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     sharedDir: null,
     fallbackProfile: null,
   }),
+  moa: Object.freeze({ presets: Object.freeze({}) }),
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -193,7 +195,8 @@ const rule = {
     const out = {};
     for (const [name, value] of Object.entries(v)) {
       const lower = rule.headerName(name, `${p}.${name}`);
-      if (typeof value !== 'string' || /[\r\n\0]/.test(value)) fail(`${p}.${name}`, 'a string without line breaks');
+      // Node sends only tab, 0x20-0x7E and 0x80-0xFF in a header value; anything else would throw when the request is made.
+      if (typeof value !== 'string' || /[^\t\x20-\x7e\x80-\xff]/.test(value)) fail(`${p}.${name}`, 'a string of printable characters (no line breaks, no characters above U+00FF)');
       out[lower] = value;
     }
     return out;
@@ -391,6 +394,7 @@ const SCHEMA = {
     sharedDir: rule.nullableStr,
     fallbackProfile: rule.nullableStr,
   },
+  moa: (v, p) => normalizeMoa(v, p, fail),
 };
 
 function applyShape(shape, input, base, path, warnings) {
@@ -646,6 +650,13 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
   // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
   profile.contextWindowExplicit = input.contextWindow !== undefined;
+  for (const preset of Object.values(profile.moa.presets)) {
+    for (const slot of preset.reference_models) {
+      if (slot.profile && !names.includes(slot.profile)) {
+        throw new ProfileError('bad_field', `provider profile "${chosen}" moa reference names profile "${slot.profile}", which is not defined`);
+      }
+    }
+  }
   // The old single key source becomes a pool of 1 account; from here on the code reads only `accounts`.
   if (profile.apiKey !== undefined) {
     profile.accounts = [singleAccount(profile.apiKey)];
@@ -700,12 +711,6 @@ function accountsOf(profile) {
   return profile.accounts;
 }
 
-// True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
-// copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
-function subscriptionNeedsGateway(profile) {
-  return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
-}
-
 // Context window of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
 // then a one-million id marker ("[1m]"), then the catalog's prompt window of the tier's model id, then the profile default. A tier without its own
 // entry (haiku) follows the sonnet entry. `fallback` is true when the window is only the profile default.
@@ -747,6 +752,12 @@ function checkKeylessPool(profile, chosen) {
   if (profile.accountPool.enabled && accountsOf(profile).some((entry) => entry.key.none === true)) {
     fail(`profiles.${chosen}.accounts`, 'a key source for every account while accountPool.enabled is true (apiKey none is not allowed with the pool)');
   }
+}
+
+// True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
+// copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
+function subscriptionNeedsGateway(profile) {
+  return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
@@ -799,9 +810,9 @@ module.exports = {
   loadProfile,
   profileStateDir,
   accountsOf,
-  subscriptionNeedsGateway,
   isKeyless,
   isPrivateNetworkHost,
+  subscriptionNeedsGateway,
   profilesFilePath,
   stateDirOf,
   statePath,

@@ -71,6 +71,7 @@ const { obtainKey, keySourcesOf, readAccountKeys } = require('./lib/key-source.c
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
 const wire = require('./lib/wire.cjs');
+const moa = require('./lib/moa.cjs');
 const { hasThinkingBlock, mapModel, parseBody, replaceModel } = require('./lib/fallback-route.cjs');
 
 const SELF = fileURLToPath(import.meta.url);
@@ -261,24 +262,25 @@ export function retryAfterSecondsUntil(resetAt, nowMs = Date.now()) {
 }
 
 // Text of a held provider body for pattern matching, or null when it cannot be decoded.
-// Truncated compressed bodies are decoded as far as possible.
-export function decodeBody(buffer, contentEncoding) {
+// Truncated compressed bodies are decoded as far as possible. maxOutputLength bounds the decoded body:
+// the diagnostic-preview limit by default, or the caller's body limit for a full response.
+export function decodeBody(buffer, contentEncoding, maxOutputLength = DECODE_LIMIT_BYTES) {
   const encodings = connectionTokens(contentEncoding).filter((e) => e !== 'identity').reverse();
   let data = buffer;
   for (const encoding of encodings) {
     try {
       if (encoding === 'gzip' || encoding === 'x-gzip') {
-        data = zlib.gunzipSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: DECODE_LIMIT_BYTES });
+        data = zlib.gunzipSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength });
       } else if (encoding === 'deflate') {
         try {
-          data = zlib.inflateSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: DECODE_LIMIT_BYTES });
+          data = zlib.inflateSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength });
         } catch {
-          data = zlib.inflateRawSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: DECODE_LIMIT_BYTES });
+          data = zlib.inflateRawSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength });
         }
       } else if (encoding === 'br') {
         data = zlib.brotliDecompressSync(data, {
           finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH,
-          maxOutputLength: DECODE_LIMIT_BYTES,
+          maxOutputLength,
         });
       } else {
         return null;
@@ -381,6 +383,33 @@ function resolveStateDir(parsed, env, profile) {
   throw new OptionError('no state directory: use --profile, --state-dir or OMC_PROVIDER_PROXY_DIR');
 }
 
+// Upstream and key of every profile that a mixture-of-agents reference names. Read only with OMC_MOA=1.
+function resolveMoaTargets(profile, env) {
+  const targets = new Map();
+  if (!profile || env.OMC_MOA !== '1') return targets;
+  for (const preset of Object.values(profile.moa.presets)) {
+    // A disabled preset is never asked, so its reference profiles are not read and need no key.
+    if (!preset.enabled) continue;
+    for (const slot of preset.reference_models) {
+      if (!slot.profile || targets.has(slot.profile)) continue;
+      let other;
+      try {
+        other = loadProfile(env, { name: slot.profile, file: profile.file }).profile;
+      } catch (error) {
+        if (error instanceof ProfileError) throw new OptionError(error.message);
+        throw error;
+      }
+      const keyless = isKeyless(other);
+      const key = obtainKey({ ...keySourcesOf(accountsOf(other)[0].key), none: keyless }, env);
+      if (key.error) throw new OptionError(`moa reference profile "${slot.profile}": ${key.error}`);
+      targets.set(slot.profile, {
+        upstream: parseUpstream(other.baseUrl, { noKey: keyless }), key: key.key, keyless, extraHeaders: other.extraHeaders, extraBody: other.extraBody,
+      });
+    }
+  }
+  return targets;
+}
+
 // Complete server options. Layers: command line, environment, profile, defaults.
 function resolveOptions(parsed, env) {
   const profile = loadProfileOption(parsed, env);
@@ -465,6 +494,8 @@ function resolveOptions(parsed, env) {
   opts.clientTokenFile = nonEmpty(parsed.flags.clientTokenFile);
   const recordHeaders = nonEmpty(parsed.flags.recordHeadersFile) ?? nonEmpty(env[`${ENV_PREFIX}RECORD_HEADERS_FILE`]);
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
+  opts.moaEnabled = env.OMC_MOA === '1';
+  opts.moaTargets = resolveMoaTargets(profile, env);
   if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackProfile = checkFallbackStateDir(profile, env);
   return opts;
 }
@@ -896,7 +927,7 @@ function presentedTokens(headers) {
 }
 
 // One attempt: sends the buffered request and resolves when response headers arrive.
-// Resolves { res } with the unread response, { failure: 'transport' | 'timeout' } or { aborted: true }.
+// Resolves { res } with the unread response, { failure: 'transport' | 'timeout' | 'invalid' } or { aborted: true }.
 function attemptOnce(ctx, headers, body, signal) {
   const { upstream, opts } = ctx;
   return new Promise((done) => {
@@ -943,8 +974,9 @@ function attemptOnce(ctx, headers, body, signal) {
         settle({ res });
         res.once('close', () => signal.removeEventListener('abort', onAbort));
       });
-    } catch {
-      return fail('transport');
+    } catch (error) {
+      // A header value Node refuses is the same on every attempt: answer once instead of retrying.
+      return fail(error && (error.code === 'ERR_INVALID_CHAR' || error.code === 'ERR_HTTP_INVALID_HEADER_VALUE') ? 'invalid' : 'transport');
     }
     req.on('socket', (socket) => {
       if (!socket.connecting) return;
@@ -1055,7 +1087,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
   const onFallback = new Set();
   if (pool) pool.setLog((line) => logger.line(line));
-  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0 };
+  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0, moa_reference_calls: 0, moa_degraded: 0 };
   const startedAt = new Date();
   let port = 0;
   let inflight = 0;
@@ -1073,6 +1105,8 @@ function startServer(opts, auth, clientToken, onReady) {
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
     rotations: counters.rotations,
+    moa_reference_calls: counters.moa_reference_calls,
+    moa_degraded: counters.moa_degraded,
   });
   const writeCounters = () => {
     try {
@@ -1126,6 +1160,228 @@ function startServer(opts, auth, clientToken, onReady) {
   const models = opts.profile ? opts.profile.models : null;
   const extraBody = opts.profile ? opts.profile.extraBody : {};
   const extraHeaders = opts.profile ? opts.profile.extraHeaders : {};
+
+  // Mixture of agents. A claude-moa-<preset> request asks the reference models (text only, no tools, no system) and gives
+  // their answers to the aggregator as one advice block. Only the aggregator's request goes on to the upstream as the client's request.
+  // The advice is keyed by session, agent, preset and turn (moa.adviceKeyOf), so no request reads the advice of another conversation.
+  const advice = new moa.AdviceCache();
+
+  // The key of a request made outside the pool's retry loop (the model list, mixture-of-agents references): the single key,
+  // or the key of the account the pool picks for the session. Null when the pool has no account to pick.
+  function keyOutsidePool(req) {
+    if (!pool) return key;
+    pool.refresh();
+    const pick = accountsLib.select(pool.view(), env, { session: accountsLib.sessionName(req.headers['x-claude-code-session-id']), avoid: [], now: Date.now() });
+    return pick.ok ? pool.key(pick.account) : null;
+  }
+
+  // One reference call with no retry, under its own deadline (responseHeaderTimeoutMs, counted from the start of the call:
+  // connect, upload, answer and body). Returns the answer text, or null with the reason; a failed reference is left out.
+  async function askReference(req, body, slot, target, signal) {
+    if (target.key === null && !target.keyless) return { model: slot.model, text: null, reason: 'no account key' };
+    return moa.boundReferenceCall(opts.responseHeaderTimeoutMs, slot.model, signal, (deadline) => answerOnce(req, body, slot, target, deadline));
+  }
+
+  // One attempt at a reference call. The reason of a failed attempt is the attempt's failure: 'timeout', 'transport' or 'aborted'.
+  async function answerOnce(req, body, slot, target, signal) {
+    const ctx = { upstream: target.upstream, opts, path: `${target.upstream.basePath}/v1/messages`, method: 'POST' };
+    const payload = withExtraBody('POST', '/v1/messages', Buffer.from(JSON.stringify(body)), target.extraBody);
+    const headers = { ...buildUpstreamHeaders(req.headers, target.upstream.url.host, target.key, payload.length, 'POST'), ...target.extraHeaders };
+    const result = await attemptOnce(ctx, headers, payload, signal);
+    if (!result.res) return { model: slot.model, text: null, reason: result.failure ?? 'aborted' };
+    const res = result.res;
+    const read = await readHeld(res, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
+    if (!read.complete) {
+      res.destroy();
+      return { model: slot.model, text: null, reason: 'body not read' };
+    }
+    if (res.statusCode !== 200) return { model: slot.model, text: null, reason: `status ${res.statusCode}` };
+    let text = '';
+    try {
+      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), res.headers['content-encoding'], opts.maxBufferedBodyBytes) ?? '');
+      text = moa.textOf(json.content);
+    } catch { /* an unreadable answer is left out below */ }
+    return text === '' ? { model: slot.model, text: null, reason: 'no text answer' } : { model: slot.model, text };
+  }
+
+  // Runs the references of a preset in parallel. Returns the advice block, or null when no reference answered.
+  async function referenceAdvice(req, parsed, preset, signal) {
+    const calls = preset.reference_models.map((slot) => {
+      const target = slot.profile ? opts.moaTargets.get(slot.profile)
+        : { upstream: opts.upstream, key: keyOutsidePool(req), keyless: opts.keySources.none, extraHeaders, extraBody };
+      return askReference(req, moa.referenceBody(parsed, slot, preset), slot, target, signal);
+    });
+    const outcomes = await Promise.all(calls);
+    counters.moa_reference_calls += outcomes.length;
+    for (const outcome of outcomes) {
+      if (outcome.text === null) logger.line(`moa reference ${outcome.model} left out: ${outcome.reason}`);
+    }
+    if (outcomes.some((outcome) => outcome.text === null)) counters.moa_degraded++;
+    const answers = outcomes.filter((outcome) => outcome.text !== null);
+    return answers.length > 0 ? moa.adviceBlock(answers) : null;
+  }
+
+  // The preset named by a claude-moa-<preset> model in a request body, or null when the model is not one.
+  // A preset request the proxy must refuse (the switch is off, or no enabled preset has that name) carries an error answer.
+  function moaRequestPreset(raw) {
+    if (raw.indexOf('claude-moa-') === -1) return null;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw.toString('utf8'));
+    } catch {
+      return null;
+    }
+    const name = moa.presetOfModel(parsed && parsed.model);
+    if (name === null) return null;
+    if (!opts.moaEnabled) return { error: { status: 400, message: 'claude-moa-* models need OMC_MOA=1 on the provider proxy' } };
+    const preset = opts.profile && Object.hasOwn(opts.profile.moa.presets, name) ? opts.profile.moa.presets[name] : null;
+    if (preset === null || !preset.enabled) return { error: { status: 400, message: `no enabled mixture-of-agents preset named ${name}` } };
+    return { parsed, name, preset };
+  }
+
+  // One shared reference run for an advice cache entry. The controller belongs to the run, not to a single
+  // client: waiter signals subscribe independently, and the run aborts only when every waiter is gone.
+  function startReferenceRun(entry, req, parsed, preset) {
+    const run = {
+      generation: entry.generation + 1,
+      controller: new AbortController(),
+      waiters: new Set(),
+      aborted: false,
+      settled: false,
+      advice: null,
+    };
+    entry.generation = run.generation;
+    entry.latestRun = run;
+    run.promise = referenceAdvice(req, parsed, preset, run.controller.signal).then(
+      (advice) => {
+        run.settled = true;
+        run.advice = advice;
+        if (!run.aborted) {
+          entry.hasCompletedRun = true;
+          if (run.generation > entry.blockGeneration) {
+            entry.block = advice;
+            entry.blockGeneration = run.generation;
+          }
+        }
+        return advice;
+      },
+      (error) => {
+        run.settled = true;
+        throw error;
+      },
+    );
+    run.promise.catch(() => {});
+    return run;
+  }
+
+  function subscribeToRun(run, signal) {
+    if (!run || run.aborted) return Promise.resolve(null);
+    if (run.settled) return Promise.resolve(run.advice);
+    return new Promise((resolve) => {
+      const waiter = {};
+      const finish = (value) => {
+        if (!run.waiters.delete(waiter)) return;
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      };
+      const onAbort = () => {
+        if (!run.waiters.delete(waiter)) return;
+        if (run.waiters.size === 0 && !run.settled) {
+          run.aborted = true;
+          run.controller.abort();
+        }
+        resolve(null);
+      };
+      run.waiters.add(waiter);
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      run.promise.then(
+        (value) => finish(value),
+        () => finish(null),
+      );
+    });
+  }
+
+  // The body to send for a claude-moa-<preset> request: the aggregator's body, or an error answer for the client.
+  // Requests for other models return null and go on unchanged.
+  async function prepareMoa(req, raw, signal) {
+    const found = moaRequestPreset(raw);
+    if (found === null) return null;
+    if (found.error) return found.error;
+    const { parsed, name, preset } = found;
+    const malformed = moa.malformedRequest(parsed);
+    if (malformed !== null) return { status: 400, message: malformed };
+    const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+    const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
+    const key = moa.adviceKeyOf({
+      preset: name,
+      session,
+      agent: req.headers['x-claude-code-agent-id'] || null,
+      messages,
+    });
+    const cached = key === null ? undefined : advice.get(key);
+    const entry = cached ?? {
+      count: 0,
+      block: null,
+      blockGeneration: 0,
+      generation: 0,
+      latestRun: null,
+      hasCompletedRun: false,
+    };
+    if (key !== null && cached === undefined) advice.set(key, entry);
+    entry.count++;
+    const runReferences = key !== null || (session === null && moa.hasUserTurn(messages));
+    let block = entry.block;
+    let scheduled = runReferences && moa.runsReferences(preset.fanout, entry.count, messages);
+    // An aborted shared run (every waiter gone) is not completed advice: let the next eligible request retry.
+    if (
+      !scheduled
+      && runReferences
+      && !entry.hasCompletedRun
+      && entry.latestRun?.aborted
+      && moa.runsReferences(preset.fanout, 1, messages)
+    ) {
+      scheduled = true;
+    }
+    if (scheduled) {
+      const run = startReferenceRun(entry, req, parsed, preset);
+      block = await subscribeToRun(run, signal);
+    } else if (key !== null) {
+      const run = entry.latestRun;
+      if (run && !run.aborted && !run.settled) block = await subscribeToRun(run, signal);
+    }
+    return { body: Buffer.from(JSON.stringify(moa.aggregatorBody(parsed, preset, block))) };
+  }
+
+  // The body to send for a claude-moa-<preset> count_tokens request: the aggregator model, without reference calls.
+  function prepareMoaCountTokens(raw) {
+    const found = moaRequestPreset(raw);
+    if (found === null) return null;
+    if (found.error) return found.error;
+    return { body: Buffer.from(JSON.stringify({ ...found.parsed, model: found.preset.aggregator.model })) };
+  }
+
+  // The model list document of the upstream, or null when the upstream fails, so the presets are still offered.
+  async function upstreamModelList(ctx, headers, signal) {
+    const result = await attemptOnce(ctx, headers, Buffer.alloc(0), signal);
+    if (!result.res) return null;
+    const read = await readHeld(result.res, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
+    if (result.res.statusCode !== 200 || !read.complete) {
+      result.res.destroy();
+      return null;
+    }
+    try {
+      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), result.res.headers['content-encoding'], opts.maxBufferedBodyBytes) ?? '');
+      return json !== null && typeof json === 'object' && !Array.isArray(json) && Array.isArray(json.data) ? json : null;
+    } catch {
+      return null;
+    }
+  }
 
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
 
@@ -1198,24 +1454,60 @@ function startServer(opts, auth, clientToken, onReady) {
         sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
         return;
       }
+      const sessionId = String(req.headers['x-claude-code-session-id'] ?? '');
+      const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
+      const baseCtx = {
+        upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method, target,
+        sessionAffinityHeader: opts.profile ? opts.profile.sessionAffinityHeader : null, sessionId, extraHeaders,
+      };
+      if (opts.moaEnabled && opts.profile && req.method === 'GET' && requestPath === '/v1/models') {
+        const outside = keyOutsidePool(req);
+        // Rebuilding the list with the presets needs the full document; a conditional request could return 304 and lose
+        // every upstream model. Fetch an unconditional list and return it as 200.
+        const listHeaders = { ...req.headers };
+        for (const name of ['if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since', 'if-range']) {
+          delete listHeaders[name];
+        }
+        const upstream = outside === null && !opts.keySources.none ? null : await upstreamModelList(baseCtx, { ...buildUpstreamHeaders(listHeaders, opts.upstream.url.host, outside, 0, req.method), ...extraHeaders }, abort.signal);
+        status = 200;
+        const presets = moa.presetModels(opts.profile);
+        sendJson(res, 200, upstream === null ? { data: presets } : { ...upstream, data: [...upstream.data, ...presets] });
+        return;
+      }
+      let upstreamBody = body.body;
+      if (req.method === 'POST' && requestPath === '/v1/messages') {
+        const prepared = await prepareMoa(req, body.body, abort.signal);
+        if (prepared && prepared.status) {
+          status = prepared.status;
+          sendJson(res, prepared.status, errorBody(prepared.message));
+          return;
+        }
+        if (prepared) upstreamBody = prepared.body;
+      }
+      if (req.method === 'POST' && requestPath === '/v1/messages/count_tokens') {
+        const prepared = prepareMoaCountTokens(body.body);
+        if (prepared && prepared.status) {
+          status = prepared.status;
+          sendJson(res, prepared.status, errorBody(prepared.message));
+          return;
+        }
+        if (prepared) upstreamBody = prepared.body;
+      }
+      // The aggregator request of a preset is translated like any other request, so the route is read from the body that goes on.
       let route = null;
       try {
-        route = wireRoute(models, req.method, pathOnly, body.body, toolIdsFor(req.headers));
+        route = wireRoute(models, req.method, pathOnly, upstreamBody, toolIdsFor(req.headers));
       } catch (error) {
         if (!(error instanceof wire.WireError)) throw error;
         status = error.status;
         sendJson(res, error.status, wireErrorBody(error.status, error.message));
         return;
       }
-      const payload = withExtraBody(req.method, pathOnly, route ? route.body : body.body, extraBody);
-      const sessionId = String(req.headers['x-claude-code-session-id'] ?? '');
-      const ctx = {
-        upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method, target,
-        sessionAffinityHeader: opts.profile ? opts.profile.sessionAffinityHeader : null, sessionId, extraHeaders,
-      };
+      const payload = withExtraBody(req.method, pathOnly, route ? route.body : upstreamBody, extraBody);
+      const ctx = route ? { ...baseCtx, path: opts.upstream.basePath + route.path } : baseCtx;
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: payload, source: body.body, xlate: route, route: mainRoute, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
+          req, res, body: payload, source: upstreamBody, xlate: route, route: mainRoute, ctx, abort, session,
           agent: req.headers['x-claude-code-agent-id'],
         });
         status = outcome.status;
@@ -1291,7 +1583,7 @@ function startServer(opts, auth, clientToken, onReady) {
           logger.line(`held status=${heldStatus} attempt=${attempts} transport failure`);
         }
 
-        const permanent = held && isPermanentFailure(heldBuffer, held.upstreamRes.headers['content-encoding'], opts.patterns);
+        const permanent = result.failure === 'invalid' || (held && isPermanentFailure(heldBuffer, held.upstreamRes.headers['content-encoding'], opts.patterns));
         const exhausted = opts.retryMaxAttempts !== 0 && retries >= opts.retryMaxAttempts;
         if (permanent || exhausted) {
           status = heldStatus;
@@ -1346,7 +1638,7 @@ function startServer(opts, auth, clientToken, onReady) {
     if (!result.res) {
       const timedOut = result.failure === 'timeout';
       logger.line(`held status=${timedOut ? 504 : 502} account=${account} transport failure`);
-      return { kind: 'infra', status: timedOut ? 504 : 502, held: null, timedOut };
+      return { kind: 'infra', status: timedOut ? 504 : 502, held: null, timedOut, invalid: result.failure === 'invalid' };
     }
     const real = result.res;
     const kiroCheck = xlate && xlate.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real, options.responseHeaderTimeoutMs) : null;
@@ -1591,10 +1883,11 @@ function startServer(opts, auth, clientToken, onReady) {
         if (!(await sleep(retryDelay(count.throttle - 1), abort.signal))) return { status: '-', attempts };
         continue;
       }
-      // infra: one attempt and two retries on the first account of the request, one attempt on the next account
+      // infra: one attempt and two retries on the first account of the request, one attempt on the next account.
+      // A header value Node refuses (this account's key) fails the same way on a retry, so it goes straight to the next account.
       infraFirst = infraFirst ?? account;
       count.infra += 1;
-      if (count.infra < (account === infraFirst ? 3 : 1)) {
+      if (!outcome.invalid && count.infra < (account === infraFirst ? 3 : 1)) {
         drop();
         counters.retry_attempts += 1;
         if (!(await sleep(retryDelay(count.infra - 1), abort.signal))) return { status: '-', attempts };
@@ -1919,14 +2212,18 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 // Concurrency limit of the server: per account with the pool, otherwise the global limit.
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
-// The translation the server applies: the model id and wireApi of each tier, when a tier translates. A running server keeps the models it
-// started with, so `start` replaces it when this value differs. Empty without translation, so a profile without it matches a server that
-// predates this field (its health document has no `translation`).
+// The models the server routes by: the id and wireApi of each tier of the profile and, when a fallback profile is set, of that too. A
+// request that moves to the fallback is sent with the fallback's ids and wire, and the fallback's model is named by the ids of the profile
+// (mapModel), so both sets are in the value even when the profile itself does not translate. A running server keeps the models it started
+// with, so `start` replaces it when this value differs. Empty without translation and without a fallback profile, so a profile without them
+// matches a server that predates this field (its health document has no `translation`).
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
+const tiersOf = (models) => TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']);
 const translationOf = (opts) => {
-  const models = opts.profile ? opts.profile.models : null;
-  if (!wire.usesTranslation(models)) return '';
-  return JSON.stringify(TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']));
+  if (!opts.profile) return '';
+  const fallback = opts.fallbackProfile ?? null;
+  if (fallback === null && !wire.usesTranslation(opts.profile.models)) return '';
+  return JSON.stringify([tiersOf(opts.profile.models), fallback === null ? null : tiersOf(fallback.models)]);
 };
 
 // The values the server applies to each request: the extra headers and body, the affinity header and the keyless mode, of the profile and of
