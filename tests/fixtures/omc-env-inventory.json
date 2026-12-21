@@ -1086,6 +1086,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_SQLITE_OPEN_BUSY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
