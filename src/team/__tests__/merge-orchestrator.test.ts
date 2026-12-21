@@ -5,7 +5,7 @@
 // the mocked exec*Sync surface.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -827,9 +827,13 @@ describe('rebase conflict report', () => {
         () => `${leaderHeadSha}\n`,
       );
       on((args) => args[0] === 'merge-tree', () => '');
+      // A conflicting rebase leaves its state directory behind; fan-out only reports a conflict when it exists.
       on(
         (args, cwd) => args[0] === 'rebase' && cwd === bobWtPath,
-        () => ({ throwStatus: 1 }),
+        () => {
+          mkdirSync(join(bobWtPath, '.git', 'rebase-merge'), { recursive: true });
+          return { throwStatus: 1 };
+        },
       );
       on(
         (args, cwd) => args[0] === 'status' && cwd === bobWtPath,
@@ -1284,6 +1288,280 @@ describe('drainAndStop suppresses fan-out rebase', () => {
         (e) => e.type === 'rebase_triggered' || e.type === 'rebase_succeeded' || e.type === 'rebase_conflict',
       );
       expect(fanOutTypes).toEqual([]);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review round on #135: leader ref prefix, merger reuse, symlinked state dir,
+// rebase that never started.
+// ---------------------------------------------------------------------------
+
+describe('leader ref prefix and merger reuse', () => {
+  it('passes the stripped leader branch name to git worktree add for a refs/heads/ leader', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), leaderBranch: 'refs/heads/feat/integration' };
+      defaultHappyPath(repoRoot, 'feat/integration');
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.drainAndStop();
+
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        cmd: 'git',
+        args: ['worktree', 'add', '--force', expect.any(String), 'feat/integration'],
+      }));
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('switches a reused merger that is on a detached HEAD back to the leader branch', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
+      mkdirSync(mergerPath, { recursive: true });
+      on(
+        (args) => args[0] === 'worktree' && args[1] === 'list',
+        () => `worktree ${mergerPath}\n`,
+      );
+      on(
+        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
+        () => ({ throwStatus: 1 }),
+      );
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.drainAndStop();
+
+      expect(mocks.calls.some((c) =>
+        c.args[0] === 'checkout' && c.args.includes(cfg.leaderBranch) && c.cwd === mergerPath,
+      )).toBe(true);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reuses a registered merger when the state dir is reached through a symlink', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const realState = join(repoRoot, 'real-state');
+      const linkState = join(repoRoot, 'link-state');
+      mkdirSync(realState, { recursive: true });
+      symlinkSync(realState, linkState);
+      process.env.OMC_STATE_DIR = linkState;
+      const cfg = defaultConfig(repoRoot);
+      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
+      mkdirSync(mergerPath, { recursive: true });
+      const canonicalMergerPath = realpathSync(mergerPath);
+      on(
+        (args) => args[0] === 'worktree' && args[1] === 'list',
+        () => `worktree ${canonicalMergerPath}\n`,
+      );
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.drainAndStop();
+
+      expect(mocks.calls.some((c) => c.args[0] === 'worktree' && c.args[1] === 'add')).toBe(false);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rebases a worker onto the stripped name of a refs/heads/ leader', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), leaderBranch: 'refs/heads/feat/integration' };
+      defaultHappyPath(repoRoot, 'feat/integration');
+
+      const bobWtPath = omcPath(
+        repoRoot,
+        'team',
+        sanitizeName(cfg.teamName),
+        'worktrees',
+        sanitizeName('bob'),
+      );
+      const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
+      const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
+      let aCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => {
+          aCount += 1;
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      on(
+        (args, cwd) => args[0] === 'rebase' && cwd === bobWtPath,
+        () => '',
+      );
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+
+      await new Promise((r) => setTimeout(r, 250));
+      await handle.drainAndStop();
+
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        cmd: 'git',
+        args: ['rebase', 'feat/integration'],
+        cwd: bobWtPath,
+      }));
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('switches a reused merger that is on another branch back to the leader branch', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
+      mkdirSync(mergerPath, { recursive: true });
+      on(
+        (args) => args[0] === 'worktree' && args[1] === 'list',
+        () => `worktree ${mergerPath}\n`,
+      );
+      on(
+        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
+        () => 'refs/heads/other-branch\n',
+      );
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.drainAndStop();
+
+      expect(mocks.calls.some((c) =>
+        c.args[0] === 'checkout' && c.args.includes(cfg.leaderBranch) && c.cwd === mergerPath,
+      )).toBe(true);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves a reused merger alone when it is already on the leader branch', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
+      mkdirSync(mergerPath, { recursive: true });
+      on(
+        (args) => args[0] === 'worktree' && args[1] === 'list',
+        () => `worktree ${mergerPath}\n`,
+      );
+      on(
+        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
+        () => `refs/heads/${cfg.leaderBranch}\n`,
+      );
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.drainAndStop();
+
+      expect(mocks.calls.some((c) => c.args[0] === 'checkout' && c.cwd === mergerPath)).toBe(false);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reports the git error when a reused merger cannot be switched to the leader branch', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
+      mkdirSync(mergerPath, { recursive: true });
+      on(
+        (args) => args[0] === 'worktree' && args[1] === 'list',
+        () => `worktree ${mergerPath}\n`,
+      );
+      on(
+        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
+        () => 'refs/heads/other-branch\n',
+      );
+      on(
+        (args, cwd) => args[0] === 'checkout' && cwd === mergerPath,
+        () => ({ throwStatus: 128, stderr: 'fatal: Unable to create index.lock: File exists.' }),
+      );
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      await expect(startMergeOrchestrator(cfg)).rejects.toThrow(
+        /merger worktree.*feat\/integration.*index\.lock/,
+      );
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('rebase that git refuses to start', () => {
+  it('does not report a rebase conflict when no rebase state was entered', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const bobWtPath = omcPath(
+        repoRoot,
+        'team',
+        sanitizeName(cfg.teamName),
+        'worktrees',
+        sanitizeName('bob'),
+      );
+      const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
+      const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
+      let aCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => {
+          aCount += 1;
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      // Dirty worktree: git exits before it writes any rebase state directory.
+      on(
+        (args, cwd) => args[0] === 'rebase' && cwd === bobWtPath,
+        () => ({ throwStatus: 128, stderr: 'cannot rebase: You have unstaged changes.' }),
+      );
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+
+      await new Promise((r) => setTimeout(r, 250));
+      await handle.drainAndStop();
+
+      const eventLog = omcPath(
+        repoRoot,
+        'state',
+        'team',
+        sanitizeName(cfg.teamName),
+        'orchestrator-events.jsonl',
+      );
+      const events = readFileSync(eventLog, 'utf-8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { type: string; worker?: string });
+      expect(events.some((e) => e.type === 'rebase_conflict')).toBe(false);
+      expect(events).toContainEqual(expect.objectContaining({
+        type: 'rebase_start_failed',
+        worker: 'bob',
+        reason: expect.stringContaining('unstaged changes'),
+      }));
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
