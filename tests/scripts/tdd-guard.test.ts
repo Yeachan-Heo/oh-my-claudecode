@@ -587,6 +587,20 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'build-ineligible packages are not counted').toBe(true);
   });
 
+  it('counts Go packages selected by the invocation build tags', () => {
+    editTest();
+    FAIL_BASH('go test -tags=integration ./...', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    writeFileSync(join(ws, 'main.go'), 'package main\n');
+    mkdirSync(join(ws, 'tagged'), { recursive: true });
+    writeFileSync(join(ws, 'tagged', 'child.go'), '//go:build integration\n\npackage tagged\n');
+    START_BACKGROUND_BASH('go test -tags=integration ./...', 'bg-go-tags', STRICT);
+    READ_FILE('/tmp/bg-go-tags.output', 'ok  \texample.com/root\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'the tagged package is still pending').toBe(false);
+    READ_FILE('/tmp/bg-go-tags.output', 'ok  \texample.com/root\t0.002s\nok  \texample.com/tagged\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'both package summaries record green').toBe(true);
+  });
+
   it('excludes nested Go modules from the expected package count', () => {
     editTest();
     FAIL_BASH('go test ./...', STRICT);
@@ -625,6 +639,29 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the library summary alone does not record green').toBe(false);
     READ_FILE('/tmp/bg-cargo-multi.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
     expect(preEditSource().denied, 'the integration failure still records red').toBe(false);
+  });
+
+  it('counts Cargo unit-test targets with --tests', () => {
+    editTest();
+    mkdirSync(join(ws, 'src'), { recursive: true });
+    mkdirSync(join(ws, 'tests'), { recursive: true });
+    writeFileSync(join(ws, 'Cargo.toml'), '[package]\nname = "sample"\nversion = "0.1.0"\n');
+    writeFileSync(join(ws, 'src', 'lib.rs'), 'pub fn add(a: i32, b: i32) -> i32 { a + b }\n');
+    writeFileSync(join(ws, 'tests', 'a.rs'), '#[test] fn a() {}\n');
+    writeFileSync(join(ws, 'tests', 'b.rs'), '#[test] fn b() {}\n');
+    FAIL_BASH('cargo test --offline --tests', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('cargo test --offline --tests', 'bg-cargo-tests', STRICT);
+    READ_FILE('/tmp/bg-cargo-tests.output', [
+      'running 1 test',
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'running 1 test',
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      '',
+    ].join('\n'), STRICT);
+    expect(preEditSource().denied, 'the library and one integration target are not all targets').toBe(false);
+    READ_FILE('/tmp/bg-cargo-tests.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
+    expect(preEditSource().denied, 'the remaining target failure records red').toBe(false);
   });
 
   it('counts all workspace members for Cargo background completion', () => {

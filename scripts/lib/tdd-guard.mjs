@@ -315,6 +315,32 @@ function goTestTargets(command) {
   return targets;
 }
 
+// Custom build tags of the invocation (`-tags`, `--tags`): `go help buildconstraint` counts them among the satisfied
+// tags, so a file guarded by `//go:build integration` belongs to the package set of `go test -tags=integration ./...`.
+function goInvocationTags(command) {
+  if (typeof command !== 'string') return [];
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length > 0) return [];
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const goIndex = words.indexOf('go');
+  if (goIndex < 0 || words[goIndex + 1] !== 'test') return [];
+  const args = words.slice(goIndex + 2);
+  const tags = new Set();
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i];
+    if (word === '--' || word === '-args') break;
+    let value = null;
+    if (word === '-tags' || word === '--tags') {
+      if (i + 1 < args.length) { i += 1; value = args[i]; }
+    } else if (word.startsWith('-tags=')) value = word.slice('-tags='.length);
+    else if (word.startsWith('--tags=')) value = word.slice('--tags='.length);
+    if (value === null) continue;
+    for (const tag of value.split(/[,\s]+/)) if (tag) tags.add(tag);
+  }
+  return [...tags];
+}
+
 function isGoMultiPackageTestCommand(command) {
   const targets = goTestTargets(command);
   if (targets === null) return false;
@@ -386,7 +412,7 @@ function evalLegacyBuildLine(line, tags) {
   }));
 }
 
-function goFileBuildable(fullPath, name, goos, goarch) {
+function goFileBuildable(fullPath, name, goos, goarch, customTags = []) {
   if (name.startsWith('_') || name.startsWith('.') || !name.endsWith('.go')) return false;
   let base = name.slice(0, -3);
   if (base.endsWith('_test')) base = base.slice(0, -5);
@@ -402,7 +428,7 @@ function goFileBuildable(fullPath, name, goos, goarch) {
   }
   let header;
   try { header = readFileSync(fullPath, 'utf8').slice(0, 4096); } catch { return true; }
-  const tags = new Set([goos, goarch]);
+  const tags = new Set([goos, goarch, ...customTags]);
   if (GO_UNIX_OS.has(goos)) tags.add('unix');
   const goBuild = header.match(/^\s*\/\/go:build\s+(.+)$/m);
   if (goBuild) return evalGoBuildExpression(goBuild[1], tags);
@@ -416,7 +442,7 @@ function goFileBuildable(fullPath, name, goos, goarch) {
   return true;
 }
 
-function goPackageDirsUnder(directory) {
+function goPackageDirsUnder(directory, customTags = []) {
   const dirs = new Set();
   const { goos, goarch } = currentNodeGoTarget();
   const walk = (current) => {
@@ -428,7 +454,7 @@ function goPackageDirsUnder(directory) {
         if (entry.name === 'vendor' || entry.name === 'testdata' || entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
         if (existsSync(join(current, entry.name, 'go.mod'))) continue;
         walk(join(current, entry.name));
-      } else if (entry.isFile() && goFileBuildable(join(current, entry.name), entry.name, goos, goarch)) {
+      } else if (entry.isFile() && goFileBuildable(join(current, entry.name), entry.name, goos, goarch, customTags)) {
         hasGo = true;
       }
     }
@@ -443,12 +469,13 @@ function expectedGoPackageCount(command, cwd) {
   if (targets === null) return 0;
   if (targets.length === 0) return 1;
   const effectiveCwd = effectiveTestCwd(command, cwd);
+  const customTags = goInvocationTags(command);
   const dirs = new Set();
   const wildcardTargets = targets.filter((target) => target.includes('...'));
   const explicitTargets = targets.filter((target) => !target.includes('...'));
   for (const target of wildcardTargets) {
     const base = target === '...' || target === './...' ? effectiveCwd : resolve(effectiveCwd, target.replace(/\/?\.\.\.$/, ''));
-    const found = goPackageDirsUnder(base);
+    const found = goPackageDirsUnder(base, customTags);
     for (const dir of found) dirs.add(dir);
     if (found.size === 0) dirs.add(`wildcard:${target}:${base}`);
   }
@@ -557,7 +584,13 @@ function expectedCargoPackageSummaryCount(root, selection) {
   if (selection.doc && hasLib) count += 1;
   if (selection.bins) count += totalBins;
   count += selection.bin.length;
-  if (selection.tests) count += testCount;
+  if (selection.tests) {
+    // `cargo test --tests` selects every target with `test = true`: the library and binary unit tests as well as the
+    // integration test targets, but no doctests, examples or benches (`cargo test --help`).
+    if (!selection.lib) count += hasLib ? 1 : 0;
+    if (!selection.bins) count += totalBins;
+    count += testCount;
+  }
   count += selection.test.length;
   if (selection.examples) count += exampleCount;
   count += selection.example.length;

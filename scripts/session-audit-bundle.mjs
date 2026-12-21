@@ -440,7 +440,9 @@ function taskNotificationsOf(entries) {
 }
 
 // Tool calls in time order, each with the result that answers it; compaction markers are kept as their own entries.
-function traceCandidates(entries) {
+// A result whose target path falls under the credential/containment policy is withheld: the workspace passes filter those
+// files, so a Read of `.env` (or .claude/settings.json) must not export the file contents through the trace instead.
+function traceCandidates(entries, { cwd = null, anchorRoot = null } = {}) {
   const results = new Map();
   for (const entry of entries) if (entry.kind === 'tool_result' && entry.toolUseId) results.set(entry.toolUseId, entry);
   const candidates = [];
@@ -448,7 +450,9 @@ function traceCandidates(entries) {
     if (entry.kind === 'compaction') candidates.push({ ts: entry.ts, kind: 'compaction', tool: null, agent: entry.agent, target: null, result: null });
     if (entry.kind !== 'tool_use') continue;
     const answer = results.get(entry.toolUseId);
-    candidates.push({ ts: entry.ts, kind: 'tool', tool: entry.tool, agent: entry.agent, target: entry.target, result: answer ? answer.text : null });
+    const withheld = cwd !== null && typeof entry.target === 'string' && entry.target !== ''
+      && isCredentialAuditPath(entry.target, cwd, { allowPlans: true, anchorRoot });
+    candidates.push({ ts: entry.ts, kind: 'tool', tool: entry.tool, agent: entry.agent, target: entry.target, result: answer && !withheld ? answer.text : null, resultWithheld: withheld });
   }
   return candidates
     .map((candidate, index) => ({ candidate, index }))
@@ -469,6 +473,7 @@ function traceOf(candidates, budget) {
     if (used + cost > budget) break;
     used += cost;
     const entry = { ts: c.ts, kind: c.kind, tool: c.tool, agent: c.agent ?? null, target, resultChars: masked ? masked.length : 0 };
+    if (c.resultWithheld) entry.resultWithheld = true;
     if (masked && masked.length > LIMITS.toolResultChars) entry.truncatedChars = masked.length - LIMITS.toolResultChars;
     entry.result = chunks(excerpt);
     kept.unshift(entry);
@@ -509,7 +514,7 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
     + artifactPaths.reduce((sum, p) => sum + p.length, 0)
     + artifactSnapshots.reduce((sum, s) => sum + s.path.join('').length + s.content.join('').length, 0);
   const traceBudget = Math.max(0, Math.min(LIMITS.traceChars, LIMITS.totalChars - fixedChars));
-  const { trace, dropped: droppedEntries } = traceOf(traceCandidates(entries), traceBudget);
+  const { trace, dropped: droppedEntries } = traceOf(traceCandidates(entries, { cwd, anchorRoot: repositoryRootOf(cwd) }), traceBudget);
   const body = {
     schema: 'omc.session-audit.bundle/1',
     sessionId,
