@@ -158,6 +158,20 @@
         ]
       },
       {
+        "matcher": "Bash|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-grep-context.mjs"
+            ]
+          }
+        ]
+      },
+      {
         "matcher": "Read|Write|Edit|MultiEdit",
         "hooks": [
           {

@@ -4,7 +4,7 @@
  * Idea and category rules from hermes-agent's disk-cleanup plugin (MIT, plugins/disk-cleanup/disk_cleanup.py):
  * a file a Write call created (its response is of type create) and that matches a test or temp name is tracked; test files
  * go when their session ends, temp files after seven days. Scope is os.tmpdir() only, and never a project: the project
- * directory, a directory with a .git entry, the scratchpad and claude-* trees are excluded.
+ * directory, a directory with a .git entry and the claude-* trees (the session scratchpad is one) are excluded.
  *
  * State per session: <stateDir>/sessions/<sessionId>/temp-tracked.json (with a .bak copy of the previous state).
  * Decisions are appended to <stateDir>/temp-cleanup.log.
@@ -64,12 +64,12 @@ function realpathOr(path) {
 
 /**
  * Classifies a file a tool call touched. Returns null unless it is a regular file (not a symlink) whose real path lies
- * under the temp root, outside any claude-* directory, the scratchpad, the project directory and any git project, and whose
- * name is a test or temp name.
+ * under the temp root, outside any claude-* directory (the session scratchpad is one), the project directory and any git
+ * project, and whose name is a test or temp name.
  *
  * @returns {{ category: 'test' | 'temp', path: string, inode: number, size: number } | null}
  */
-export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, projectDir } = {}) {
+export function classifyTempFile(filePath, { tmpRoot = tmpdir(), projectDir } = {}) {
   if (typeof filePath !== 'string' || filePath === '') return null;
   const category = categoryOf(basename(filePath));
   if (!category) return null;
@@ -80,7 +80,6 @@ export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, 
     const root = realpathSync(tmpRoot);
     if (!isInside(root, path)) return null;
     if (relative(root, path).split(sep).some((segment) => segment.startsWith('claude-'))) return null;
-    if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return null;
     if (projectDir && isInside(realpathOr(projectDir), path)) return null;
     if (inGitTree(root, path)) return null;
     return { category, path, inode: stat.ino, size: stat.size };
@@ -164,9 +163,9 @@ export function writeTempTracked(file, data) {
  * Tracks a file a tool call created. Returns true when a new row was written.
  * @returns {boolean}
  */
-export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, projectDir, now = new Date() }) {
+export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, projectDir, now = new Date() }) {
   if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return false;
-  const hit = classifyTempFile(filePath, { tmpRoot, scratchpadDir, projectDir });
+  const hit = classifyTempFile(filePath, { tmpRoot, projectDir });
   if (!hit) return false;
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);

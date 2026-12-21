@@ -120,6 +120,8 @@ describe('alias-retirement registry', () => {
     // an addition, not an alias retirement.
     // Raised 112 -> 113 canonical when mem-search (manual skill) shipped as a real
     // skill directory; an addition, not an alias retirement.
+    // Raised 112 -> 113 canonical when session-audit shipped as a real skill
+    // directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(115);
     const canonical = all.filter((s) => !s.aliasOf);
