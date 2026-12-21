@@ -29,8 +29,8 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
-import { toolPruneMode } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -292,7 +292,8 @@ function updateStats(toolName, sessionId, projectRoot) {
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
-  if (typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
+  // Set once: a later call that ran after a `cd` must not move the session to another project.
+  if (!session.project && typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
 
   const sessionEntries = Object.entries(stats.sessions);
   if (sessionEntries.length > MAX_SESSION_STATS) {
@@ -1469,8 +1470,8 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
-    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {

@@ -185,18 +185,6 @@ export async function resolveOmcStateRoot(directory) {
   return join(home, '.omc');
 }
 
-// Mirrors SESSION_ID_REGEX from src/lib/worktree-paths.ts::validateSessionId.
-const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
-
-function assertValidSessionId(sessionId) {
-  if (sessionId.includes('..') || sessionId.includes('/') || sessionId.includes('\\')) {
-    throw new Error(`Invalid session ID: path traversal not allowed (${sessionId})`);
-  }
-  if (!SESSION_ID_ALLOWLIST.test(sessionId)) {
-    throw new Error(`Invalid session ID: must be alphanumeric with hyphens/underscores, max 256 chars (${sessionId})`);
-  }
-}
-
 /**
  * Resolve session-scoped state paths for a given directory, state name, and session ID.
  * Delegates to resolveSessionStatePaths() in dist/lib/worktree-paths.js.
@@ -204,21 +192,20 @@ function assertValidSessionId(sessionId) {
  * @param {string} directory - Worktree root directory
  * @param {string} stateName - State name (e.g., "ralph", "ultrawork")
  * @param {string} [sessionId] - Optional session identifier
- * @param {{fileName?: string, omcRoot?: string}} [options] - Optional exact JSON filename and an already-resolved OMC root.
+ * @param {{fileName?: string, omcRoot?: string, hashInvalidSessionId?: boolean}} [options] - Optional exact JSON filename, explicit OMC root, or session ID hashing.
  * @returns {Promise<{readPath: string, writePath: string, sessionScopedPath: string|null, legacyPath: string}>} Unbranded paths
  */
 export async function resolveSessionStatePathsForHook(directory, stateName, sessionId, options = {}) {
+  // The guard's extended options are implemented by the inline resolver below so plugin checkouts with an older generated
+  // dist/lib/worktree-paths.js and source-only/fallback runs agree on the same state path.
+  const extendedOptions = options.omcRoot !== undefined || options.hashInvalidSessionId === true;
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  if (pluginRoot) {
-    let mod;
+  const distPath = pluginRoot && !extendedOptions ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
+  if (distPath && existsSync(distPath)) {
     try {
-      mod = await import(
+      const mod = await import(
         pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
       );
-    } catch {
-      // dist not built or unavailable — fall through to inline fallback
-    }
-    if (typeof mod?.resolveSessionStatePaths === 'function') {
       const result = mod.resolveSessionStatePaths(
         stateName,
         sessionId,
@@ -231,11 +218,16 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
         sessionScopedPath: result.sessionScoped || null,
         legacyPath: result.legacy,
       };
+    } catch {
+      // dist not built or unavailable — fall through to inline fallback
     }
   }
 
   // Inline fallback: basic session-scoped path derivation (production always uses dist above)
-  const omcRoot = options.omcRoot ?? await resolveOmcStateRoot(directory);
+  if (options.omcRoot !== undefined && (typeof options.omcRoot !== 'string' || options.omcRoot.trim() === '')) {
+    throw new Error('Invalid omcRoot: must be a non-empty path');
+  }
+  const omcRoot = options.omcRoot !== undefined ? resolve(options.omcRoot) : await resolveOmcStateRoot(directory);
   const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
   const fileName = options.fileName ?? `${normalizedName}.json`;
   if ((options.fileName !== undefined || options.omcRoot !== undefined)
@@ -246,10 +238,31 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   if (!sessionId) {
     return { readPath: legacy, writePath: legacy, sessionScopedPath: null, legacyPath: legacy };
   }
-  assertValidSessionId(sessionId);
-  const sessionScoped = join(omcRoot, 'state', 'sessions', sessionId, fileName);
+  let resolvedSessionId = sessionId;
+  if (options.hashInvalidSessionId === true) {
+    try {
+      validateSessionId(resolvedSessionId);
+    } catch {
+      resolvedSessionId = createHash('sha256').update(String(resolvedSessionId)).digest('hex');
+    }
+  } else {
+    validateSessionId(resolvedSessionId);
+  }
+  const sessionScoped = join(omcRoot, 'state', 'sessions', resolvedSessionId, fileName);
   // effectiveRead probes the session-scoped file first and falls back to the
   // legacy path when it does not exist yet (mirrors resolveSessionStatePaths).
   const readPath = existsSync(sessionScoped) ? sessionScoped : legacy;
   return { readPath, writePath: sessionScoped, sessionScopedPath: sessionScoped, legacyPath: legacy };
+}
+
+const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+
+function validateSessionId(sessionId) {
+  if (!sessionId) throw new Error('Session ID cannot be empty');
+  if (sessionId.includes('..') || sessionId.includes('/') || sessionId.includes('\\')) {
+    throw new Error(`Invalid session ID: path traversal not allowed (${sessionId})`);
+  }
+  if (!SESSION_ID_PATTERN.test(sessionId)) {
+    throw new Error(`Invalid session ID: must be alphanumeric with hyphens/underscores, max 256 chars (${sessionId})`);
+  }
 }

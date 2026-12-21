@@ -52,7 +52,7 @@ function okResponse(json) {
   return { ok: true, status: 200, headers: {}, text: JSON.stringify(json) };
 }
 
-function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false, stallSettings = false, onBreakerRead, rpmReadFails = [] } = {}) {
+function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, clockEarlyMs = 0, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false, stallSettings = false, onBreakerRead, rpmReadFails = [] } = {}) {
   const files = new Map();
   const mtimes = new Map();
   let flaked = false;
@@ -99,7 +99,8 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
     },
     clock: {
       after: (ms, fn) => {
-        const t = setTimeout(fn, clockAfter !== undefined && ms >= 5000 ? clockAfter : ms);
+        const delay = clockAfter !== undefined && ms >= 5000 ? clockAfter : ms;
+        const t = setTimeout(fn, Math.max(0, delay - clockEarlyMs));
         return { cancel: () => clearTimeout(t) };
       },
       sleep: async () => { throw new Error('the module must not use $.clock.sleep'); },
@@ -2512,11 +2513,11 @@ describe('jev-compaction module: shared breaker and request limit (OMC_JEV_BREAK
   const grants = (c) => (existsSync(c.settings.dir) ? readdirSync(c.settings.dir).filter((n) => n.startsWith('rpm-')) : [])
     .flatMap((n) => readFileSync(join(c.settings.dir, n), 'utf8').split('\n').filter(Boolean));
 
-  it('(c) a reservation read that outlives the decision deadline writes no slot when it completes', async () => {
+  it('(c) a reservation read that outlives the decision deadline writes no slot when it completes, even when the step timer fires a millisecond early', async () => {
     await calmMinute();
     const c = shared({ OMC_JEV_MAX_RPM: '10' });
     const gate = reservationPastDeadline();
-    const run = await compactShared(c, conversation(80), { handlers: load(), rpmReadGates: gate.rpmReadGates });
+    const run = await compactShared(c, conversation(80), { handlers: load(), rpmReadGates: gate.rpmReadGates, clockEarlyMs: 1 });
     expect(run.calls.fetch).toHaveLength(1);
     expect(run.records()[0]).toMatchObject({ held: 'deadline', requests: 1 });
     gate.release();

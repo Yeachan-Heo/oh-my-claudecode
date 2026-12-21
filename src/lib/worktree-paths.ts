@@ -9,10 +9,10 @@
  * of {worktree}/.omc/. This preserves state across worktree deletions.
  */
 
-import { createHash } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'child_process';
 import { closeSync, existsSync, lstatSync, mkdirSync, readSync, realpathSync, readdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
+import { createHash } from 'crypto';
 import { homedir, tmpdir } from 'os';
 import { resolve, normalize, relative, sep, join, isAbsolute, basename, dirname } from 'path';
 import { pathToFileURL } from 'url';
@@ -1648,10 +1648,13 @@ export interface ResolveSessionStatePathsOptions {
   /** Exact JSON filename for transient state files outside the `*-state.json` naming scheme. */
   fileName?: string;
   /**
-   * An OMC root the caller already resolved. The path layout is unchanged; only the root lookup is skipped, so a caller that
-   * resolved the root for other state does not resolve it twice (and stays inside its own time budget).
+   * An explicit OMC root: one the caller already resolved, or the root of cwd-independent session state such as the session
+   * guard. The path layout is unchanged; only the root lookup is skipped, so a caller that resolved the root for other state
+   * does not resolve it twice (and stays inside its own time budget).
    */
   omcRoot?: string;
+  /** Hash a session ID that fails validation instead of throwing (the session guard accepts arbitrary session IDs). */
+  hashInvalidSessionId?: boolean;
 }
 
 /**
@@ -1682,11 +1685,18 @@ export function resolveSessionStatePaths(
   ) {
     throw new Error(`Invalid session state filename: ${fileName}`);
   }
-  const legacy = opts?.omcRoot
-    ? join(opts.omcRoot, 'state', fileName)
-    : opts?.fileName
-      ? resolveOmcPath(`state/${fileName}`, worktreeRoot)
-      : resolveStatePath(stateName, worktreeRoot);
+  if (opts?.omcRoot !== undefined && opts.omcRoot.trim() === '') {
+    throw new Error('Invalid omcRoot: must be a non-empty path');
+  }
+  const resolveFor = (relativePath: string): string => {
+    if (opts?.omcRoot === undefined) return resolveOmcPath(relativePath, worktreeRoot);
+    const root = resolve(opts.omcRoot);
+    const fullPath = resolve(root, relativePath);
+    const rel = relative(root, fullPath);
+    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error(`Path escapes omc boundary: ${relativePath}`);
+    return fullPath;
+  };
+  const legacy = resolveFor(`state/${fileName}`);
   if (!sessionId) {
     return {
       sessionScoped: '',
@@ -1695,10 +1705,17 @@ export function resolveSessionStatePaths(
       effectiveWrite: legacy as WritePath,
     };
   }
-  validateSessionId(sessionId);
-  const sessionScoped = opts?.omcRoot
-    ? join(opts.omcRoot, 'state', 'sessions', sessionId, fileName)
-    : resolveOmcPath(`state/sessions/${sessionId}/${fileName}`, worktreeRoot);
+  let resolvedSessionId = sessionId;
+  if (opts?.hashInvalidSessionId) {
+    try {
+      validateSessionId(resolvedSessionId);
+    } catch {
+      resolvedSessionId = createHash('sha256').update(String(resolvedSessionId)).digest('hex');
+    }
+  } else {
+    validateSessionId(resolvedSessionId);
+  }
+  const sessionScoped = resolveFor(`state/sessions/${resolvedSessionId}/${fileName}`);
   // effectiveRead probes session-scoped first; fall back to legacy when the
   // session-scoped file does not yet exist (first-read back-compat).
   const effectiveRead = (existsSync(sessionScoped) ? sessionScoped : legacy) as ReadPath;
