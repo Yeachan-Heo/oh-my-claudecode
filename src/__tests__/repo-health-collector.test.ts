@@ -453,15 +453,17 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
-  it('exits 2 for invalid GH_REPO overrides without writing', () => {
+  it('exits 2 for invalid GH_REPO overrides and leaves existing CSV unchanged', () => {
     const cases = [
       { name: 'extra-url-path', value: 'https://github.com/example/beta/issues' },
       { name: 'malformed-scp', value: 'git@github.com:example/%ZZ.git' },
+      { name: 'malformed-url-escape', value: 'https://github.com/example/%ZZ.git' },
       { name: 'dot-segment-url', value: 'https://github.com/ignored/../example/beta.git' },
     ];
     for (const entry of cases) {
       const out = join(root, `bad-gh-repo-${entry.name}.csv`);
       const argsLog = join(root, `bad-gh-repo-${entry.name}.log`);
+      writeFileSync(out, 'OLD\n');
       const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16'], {
         GH_REPO: entry.value,
         GH_HOST: '',
@@ -469,7 +471,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       });
       expect(result.status).toBe(2);
       expect(result.stderr).toMatch(/invalid GH_REPO/);
-      expect(existsSync(out)).toBe(false);
+      expect(readFileSync(out, 'utf8')).toBe('OLD\n');
       expect(existsSync(argsLog)).toBe(false);
     }
   });

@@ -737,7 +737,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collector identity', 
     }
   });
 
-  it('selects a repository from the push URL when the fetch URL is local', () => {
+  it('selects the last push URL when the fetch URL is local', () => {
     const workspace = join(root, 'push-url-workspace');
     const central = join(root, 'push-url-state');
     const configDir = join(root, 'push-url-config');
@@ -748,6 +748,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collector identity', 
     expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
     expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', join(workspace, 'local-repo.git')]).status).toBe(0);
     expect(spawnSync('git', ['-C', repo, 'remote', 'set-url', '--push', 'origin', 'https://github.com/example/push-target.git']).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'set-url', '--add', '--push', 'origin', 'https://github.com/example/push-final.git']).status).toBe(0);
     const argsLog = join(root, 'push-url.log');
     const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
       cwd: repo,
@@ -766,9 +767,9 @@ describe.skipIf(process.platform === 'win32')('repo-health collector identity', 
     expect(result.status, result.stderr).toBe(0);
     const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
     expect(lines).toHaveLength(3);
-    expect(lines.every((line) => line.includes('--repo github.com/example/push-target'))).toBe(true);
+    expect(lines.every((line) => line.includes('--repo github.com/example/push-final'))).toBe(true);
     const workspaceId = `ws-push-url-${createHash('sha256').update('ws-push-url').digest('hex').slice(0, 16)}`;
-    const series = join(central, workspaceId, 'repo-health', idFromCanonical('github.com/example/push-target'), 'metrics-timeseries.csv');
+    const series = join(central, workspaceId, 'repo-health', idFromCanonical('github.com/example/push-final'), 'metrics-timeseries.csv');
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 });

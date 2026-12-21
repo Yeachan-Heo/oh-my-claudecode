@@ -56,6 +56,7 @@ describe.skipIf(process.platform === 'win32')('repo-health remote protocol and c
       { name: 'empty-scp-segment', upstream: 'git@github.com:example//beta.git', expected: 'github.com/example/alpha' },
       { name: 'dot-segment', upstream: 'https://github.com/ignored/../example/beta.git', expected: 'github.com/example/alpha' },
       { name: 'encoded-dot-segment', upstream: 'https://github.com/ignored/%2e%2e/example/beta.git', expected: 'github.com/example/alpha' },
+      { name: 'malformed-url-escape', upstream: 'https://github.com/example/%ZZ.git', expected: 'github.com/example/alpha' },
     ];
     for (const entry of cases) {
       const workspace = join(root, `scheme-workspace-${entry.name}`);

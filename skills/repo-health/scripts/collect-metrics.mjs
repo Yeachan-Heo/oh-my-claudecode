@@ -204,7 +204,7 @@ function readRemotes(gitRoot) {
     const [, name, url, kind] = match;
     const entry = remotes.get(name) ?? { name, fetchUrl: '', pushUrl: '', resolved: '' };
     if (kind === 'fetch' && !entry.fetchUrl) entry.fetchUrl = url;
-    if (kind === 'push' && !entry.pushUrl) entry.pushUrl = url;
+    if (kind === 'push') entry.pushUrl = url;
     remotes.set(name, entry);
   }
   for (const line of gitText(['config', '--get-regexp', '^remote\\..*\\.gh-resolved$'], gitRoot).split('\n')) {
