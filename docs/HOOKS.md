@@ -124,6 +124,8 @@ The 30s timeout is a per-command outer host fuse that includes launcher startup 
 
 Plan attestation notice (`OMC_PLAN_ATTEST_GUARD=1`, off by default): `keyword-detector.mjs` runs its check only when the variable is exactly `1`. With the switch off it loads nothing extra, starts no process and writes nothing. With the switch on, it compares every plan in the project's attestation registry (written by `omc plan attest <file>`) with the current file text and adds a `[PLAN CHANGED]` note to `additionalContext`, once per changed version per session. The note is recorded in `state/sessions/<session>/plan-attest-notified.json`; the hook never writes the registry.
 
+Question gate (`OMC_KEYWORD_QUESTION_GATE=1`, off by default; only the value `1` turns it on). With it on, a keyword inside a question does not start its mode: `should I use ralph to fix src/auth.ts?` and `does ralph handle merge conflicts?` start nothing, while `ralph fix the auth bug ok?` still starts ralph. An explicit `/ralph` or `force:` prefix still counts. A line that opens with `cancelomc` or `stopomc` still cancels, even when the line is a question; the same word in the middle of a question does not cancel. With the variable unset, keyword detection keeps the behaviour of dev for these cases.
+
 ### SessionStart
 
 Fires when a new session begins.
