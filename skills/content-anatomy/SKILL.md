@@ -43,6 +43,7 @@ The script prints a JSON array with one record per URL: `url`, `ok`, `reason` an
 - Fetch only the records with `ok: true`, and fetch their `fetch_url` (X and Twitter status links are rewritten to the FxTwitter API).
 - For each rejected record, tell the owner the URL and the `reason` (for example `https-only`, `dns-private`, `credentials`). Ask for another URL or for the text pasted directly.
 - If WebFetch reports a redirect to another host, the fetch returns no content for it. Run the validator on the new address and fetch it only if it returns `ok: true`.
+- The DNS check is a pre-check, not a guard. The fetch tool resolves the host again, so a host that passed here can still resolve to a private address when it is fetched (DNS rebinding). `ok: true` means the answers were public when the validator asked.
 
 ### 2. Wrap every fetched page in the security frame
 

@@ -41,6 +41,25 @@ describe('owner-goals skill: frontmatter and layout', () => {
     expect(mapPrompt).toContain('dismissed-rules.json');
   });
 
+  it('puts the locator in every block that runs a script, because the shell keeps no variables between calls', () => {
+    const prose = body.replace(/```[\s\S]*?```/g, '');
+    expect(prose).not.toContain('"$S/');
+    const blocks = [...body.matchAll(/```bash\n([\s\S]*?)```/g)].map((match) => match[1] ?? '');
+    const runs = blocks.filter((block) => block.includes('"$S/'));
+    expect(runs.length).toBeGreaterThan(0);
+    for (const block of runs) expect(block).toContain('S="$H/scripts"');
+    expect(body).toContain('owner-goals scripts not found');
+  });
+
+  it('writes the goals, the map and the prompts under .omc/owner-goals', () => {
+    expect(body).toContain('--goals .omc/owner-goals/goals.json');
+    expect(body).toContain('--map .omc/owner-goals/owner-map.md');
+    const mapPrompt = readFileSync(join(SKILL_DIR, 'references', 'map-prompt.md'), 'utf-8');
+    for (const path of ['.omc/owner-goals/owner-map.md', '.omc/owner-goals/goals.json', '.omc/owner-goals/owner-goals.json', '.omc/owner-goals/dismissed-rules.json']) {
+      expect(mapPrompt).toContain(path);
+    }
+  });
+
   it('keeps SKILL.md within the size the shim budget allows', () => {
     expect(statSync(join(SKILL_DIR, 'SKILL.md')).size).toBeLessThan(12_000);
     expect(statSync(join(SKILL_DIR, 'references', 'map-prompt.md')).size).toBeLessThan(6_000);

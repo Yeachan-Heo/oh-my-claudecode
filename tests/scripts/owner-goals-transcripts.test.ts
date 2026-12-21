@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -24,7 +26,7 @@ interface TranscriptEntry {
 interface TranscriptReader {
   readTranscript(
     file: string,
-    options?: { agent?: string | null; dedupeUserPrompts?: boolean },
+    options?: { agent?: string | null; dedupeUserPrompts?: boolean; withInput?: boolean },
   ): Promise<{ entries: TranscriptEntry[]; skipped: number; duplicates: number }>;
   listTranscripts(options: {
     days?: number;
@@ -86,7 +88,7 @@ describe('transcript reader: user entries and tool inputs', () => {
       },
     ]);
 
-    const { entries, skipped } = await reader.readTranscript(file);
+    const { entries, skipped } = await reader.readTranscript(file, { withInput: true });
 
     expect(skipped).toBe(0);
     const user = entries.find((entry) => entry.kind === 'user');
@@ -102,6 +104,22 @@ describe('transcript reader: user entries and tool inputs', () => {
     expect(call?.input).toBe('{"command":"git status"}');
   });
 
+  it('leaves the serialized input of a tool call out unless the read asks for it', async () => {
+    const reader = await loadReader();
+    const file = writeJsonl(join(root, 'tools.jsonl'), [
+      {
+        type: 'assistant',
+        timestamp: new Date().toISOString(),
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-2', name: 'Bash', input: { command: 'git status' } }] },
+      },
+    ]);
+
+    const plain = await reader.readTranscript(file);
+    expect(plain.entries.find((entry) => entry.kind === 'tool_use')).toMatchObject({ input: null, target: 'git status' });
+    const withInput = await reader.readTranscript(file, { withInput: true });
+    expect(withInput.entries.find((entry) => entry.kind === 'tool_use')?.input).toBe('{"command":"git status"}');
+  });
+
   it('skips a corrupt line without throwing and keeps the other records', async () => {
     const reader = await loadReader();
     const file = writeJsonl(join(root, 'broken.jsonl'), [userRecord('first'), '{not json', userRecord('second')]);
@@ -112,19 +130,21 @@ describe('transcript reader: user entries and tool inputs', () => {
     expect(entries.filter((entry) => entry.kind === 'user').map((entry) => entry.text)).toEqual(['first', 'second']);
   });
 
-  it('keeps one user prompt written twice with the same timestamp and text when deduplicating', async () => {
+  it('drops only a user prompt repeated with the same timestamp and text, and keeps a repeat with another timestamp or text', async () => {
     const reader = await loadReader();
     const stamp = '2026-12-10T08:00:00.000Z';
     const file = writeJsonl(join(root, 'compacted.jsonl'), [
       userRecord('Same prompt', { timestamp: stamp }),
       userRecord('Same prompt', { timestamp: stamp }),
+      userRecord('Same prompt', { timestamp: '2026-12-10T09:00:00.000Z' }),
+      userRecord('Other prompt', { timestamp: stamp }),
     ]);
 
     const plain = await reader.readTranscript(file);
-    expect(plain.entries.filter((entry) => entry.kind === 'user')).toHaveLength(2);
+    expect(plain.entries.filter((entry) => entry.kind === 'user')).toHaveLength(4);
 
     const deduped = await reader.readTranscript(file, { dedupeUserPrompts: true });
-    expect(deduped.entries.filter((entry) => entry.kind === 'user')).toHaveLength(1);
+    expect(deduped.entries.filter((entry) => entry.kind === 'user')).toHaveLength(3);
     expect(deduped.duplicates).toBe(1);
   });
 });
@@ -167,18 +187,94 @@ describe('transcript reader: owner-stats probe', () => {
       userRecord('typed by hand'),
       userRecord('launched by an sdk run', { origin: undefined, entrypoint: 'sdk-cli' }),
       userRecord('meta note', { entrypoint: 'claude-desktop', isMeta: true }),
+      userRecord('subagent prompt', { isSidechain: true }),
     ]);
 
     const stdout = execFileSync(process.execPath, [READER, '--owner-stats', file], { encoding: 'utf-8' });
     const stats = JSON.parse(stdout) as Record<string, unknown>;
 
     expect(stats).toMatchObject({
-      users: 3,
-      origin: { human: 2, absent: 1 },
-      entrypoints: { cli: 1, 'sdk-cli': 1, 'claude-desktop': 1 },
+      users: 4,
+      origin: { human: 3, absent: 1 },
+      entrypoints: { cli: 2, 'sdk-cli': 1, 'claude-desktop': 1 },
       isMeta: 1,
-      isSidechain: 0,
+      isSidechain: 1,
       skipped: 0,
     });
+  });
+});
+
+describe('transcript reader: command line', () => {
+  it('prints the counts of a transcript with --stats', () => {
+    const file = writeJsonl(join(root, 'stats.jsonl'), [userRecord('typed by hand')]);
+
+    const stdout = execFileSync(process.execPath, [READER, '--stats', file], { encoding: 'utf-8' });
+
+    expect(JSON.parse(stdout)).toMatchObject({ lines: 1, skipped: 0 });
+  });
+
+  it('exits 1 with the error on stderr when the transcript for --owner-stats is missing', () => {
+    const result = spawnSync(process.execPath, [READER, '--owner-stats', join(root, 'missing.jsonl')], { encoding: 'utf-8' });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('ENOENT');
+    expect(result.stdout).toBe('');
+  });
+
+  it('exits 2 with the usage line when no file is given', () => {
+    const result = spawnSync(process.execPath, [READER], { encoding: 'utf-8' });
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('usage: transcript-reader.mjs');
+  });
+});
+
+describe('transcript reader: listing windows and unreadable folders', () => {
+  const DAY = 86_400_000;
+
+  it('applies since, until and now, and lists the files oldest first', async () => {
+    const reader = await loadReader();
+    const claudeDir = join(root, 'claude');
+    const now = Date.now();
+    const ago = (days: number): Date => new Date(now - days * DAY);
+    const five = writeJsonl(join(claudeDir, 'projects', 'app', 'five.jsonl'), [userRecord('five')]);
+    const three = writeJsonl(join(claudeDir, 'projects', 'app', 'three.jsonl'), [userRecord('three')]);
+    const one = writeJsonl(join(claudeDir, 'projects', 'app', 'one.jsonl'), [userRecord('one')]);
+    utimesSync(five, ago(5), ago(5));
+    utimesSync(three, ago(3), ago(3));
+    utimesSync(one, ago(1), ago(1));
+    const files = async (options: Parameters<TranscriptReader['listTranscripts']>[0]): Promise<string[]> =>
+      (await reader.listTranscripts({ claudeDir, codexDir: null, now, ...options })).map((item) => item.file);
+
+    expect(await files({ days: 31 })).toEqual([five, three, one]);
+    expect(await files({ since: now - 4 * DAY })).toEqual([three, one]);
+    expect(await files({ since: ago(4).toISOString() })).toEqual([three, one]);
+    expect(await files({ until: ago(2) })).toEqual([five, three]);
+    expect(await files({ since: ago(4), until: ago(2) })).toEqual([three]);
+    expect(await files({ days: 2 })).toEqual([one]);
+  });
+
+  it('skips a project folder it cannot read instead of failing the whole listing', async () => {
+    const reader = await loadReader();
+    const claudeDir = join(root, 'claude');
+    const readable = writeJsonl(join(claudeDir, 'projects', 'app', 'main.jsonl'), [userRecord('main')]);
+    const locked = join(claudeDir, 'projects', 'locked');
+    writeJsonl(join(locked, 'hidden.jsonl'), [userRecord('hidden')]);
+    chmodSync(locked, 0o000);
+    try {
+      const listed = await reader.listTranscripts({ days: 31, claudeDir, codexDir: null });
+
+      expect(listed.map((item) => item.file)).toEqual([readable]);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  });
+});
+
+describe('transcript reader: CommonJS bundle', () => {
+  it('bundles as CommonJS, because the CLI bundle imports this reader and esbuild refuses top-level await in that format', async () => {
+    const result = await build({ entryPoints: [READER], bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent' });
+
+    expect(result.outputFiles).toHaveLength(1);
   });
 });

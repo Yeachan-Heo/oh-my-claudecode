@@ -8,6 +8,7 @@ export const MINIMUM_CHECKABLE_LENGTH = 160;
 export const FINGERPRINT_LENGTH = 120;
 export const LONG_ROLE_PROMPT_LENGTH = 400;
 export const MAXIMUM_PROMPT_CHARACTERS = 3000;
+const INDEX_KEY_LENGTH = 24;
 
 const ROLE_ASSIGNMENT_OPENING = /^(You are (the|a|an|one|on|in) |Task: |Branch: )/;
 const MEMORY_TAG_BLOCK = /<(private|claude-mem-context|system_instruction|system-instruction|persisted-output|system-reminder)>[\s\S]*?<\/\1>/g;
@@ -31,18 +32,38 @@ export function isOwnerTyped(entry, entrypoints = OWNER_ENTRYPOINTS) {
   return true;
 }
 
-// A prompt is agent-written when its opening text already appears in text an agent wrote earlier, or when it opens with a role
-// assignment and is long. A prompt that opens in lower case is kept: agents do not write that way.
-// `prompt` is { epoch, text }; `agentChunks` is [{ epoch, text }] with the text normalized.
-export function isAgentWritten(prompt, agentChunks) {
+// The fingerprint a prompt is checked by: the first FINGERPRINT_LENGTH characters of its normalized text. Null when the prompt is too short
+// to check or opens in lower case (agents do not write that way).
+function fingerprintOf(prompt) {
   const normalized = normalizeText(prompt.text);
   const first = prompt.text.charAt(0);
   const lowercaseOpening = first === first.toLowerCase() && first !== first.toUpperCase();
-  if (normalized.length >= MINIMUM_CHECKABLE_LENGTH && !lowercaseOpening) {
-    const fingerprint = normalized.slice(0, FINGERPRINT_LENGTH);
-    if (agentChunks.some((chunk) => chunk.epoch < prompt.epoch && chunk.text.includes(fingerprint))) return true;
+  return normalized.length >= MINIMUM_CHECKABLE_LENGTH && !lowercaseOpening ? normalized.slice(0, FINGERPRINT_LENGTH) : null;
+}
+
+// The prompts an agent wrote first, as a Set of the prompt objects. A prompt is agent-written when its fingerprint appears in an agent chunk
+// written before it, or when it opens with a role assignment and is long. `prompts` are { epoch, text }; `agentChunks` are [{ epoch, text }]
+// with the text normalized. The chunks are scanned once: each position of a chunk is looked up by its first INDEX_KEY_LENGTH characters, so
+// the work follows the size of the text, not the number of prompts times the text.
+export function agentWrittenPrompts(prompts, agentChunks) {
+  const written = new Set(prompts.filter((prompt) => ROLE_ASSIGNMENT_OPENING.test(prompt.text) && prompt.text.length > LONG_ROLE_PROMPT_LENGTH));
+  const byKey = new Map();
+  for (const prompt of prompts) {
+    const fingerprint = fingerprintOf(prompt);
+    if (fingerprint === null || written.has(prompt)) continue;
+    const key = fingerprint.slice(0, INDEX_KEY_LENGTH);
+    byKey.set(key, [...(byKey.get(key) ?? []), { prompt, fingerprint }]);
   }
-  return ROLE_ASSIGNMENT_OPENING.test(prompt.text) && prompt.text.length > LONG_ROLE_PROMPT_LENGTH;
+  for (const chunk of agentChunks) {
+    for (let at = 0; at + INDEX_KEY_LENGTH <= chunk.text.length; at += 1) {
+      const candidates = byKey.get(chunk.text.slice(at, at + INDEX_KEY_LENGTH));
+      if (candidates === undefined) continue;
+      for (const { prompt, fingerprint } of candidates) {
+        if (!written.has(prompt) && chunk.epoch < prompt.epoch && chunk.text.startsWith(fingerprint, at)) written.add(prompt);
+      }
+    }
+  }
+  return written;
 }
 
 // Local time as YYYY-MM-DD HH:MM, the form of the prompt headers and of --since.

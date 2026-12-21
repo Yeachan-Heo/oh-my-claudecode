@@ -2,12 +2,14 @@
 // parameter; no test performs a real lookup. The command-line cases stop at the usage check or use
 // IP literals and non-https URLs, so they never reach DNS.
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { validateUrl, validateUrls } from '../../skills/content-anatomy/scripts/validate-urls.mjs';
 
-const SCRIPT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'content-anatomy', 'scripts', 'validate-urls.mjs');
+const SKILL_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'content-anatomy');
+const SCRIPT = join(SKILL_DIR, 'scripts', 'validate-urls.mjs');
 const PUBLIC_ANSWER = ['93.184.216.34'];
 
 function fakeResolver(answer: string[]) {
@@ -49,6 +51,32 @@ describe('content-anatomy URL validation', () => {
     for (const [url, reason] of Object.entries(cases)) {
       const r = await validateUrl(url, { resolveHost: noLookup });
       expect(r, url).toMatchObject({ ok: false, reason, fetch_url: null });
+    }
+  });
+
+  it('rejects every blocked IPv4 range and IPv6 form, as a literal and as a DNS answer', async () => {
+    const literals: Record<string, string> = {
+      'https://0.0.0.1/': 'private-address',
+      'https://100.64.0.1/': 'private-address',
+      'https://100.127.255.254/': 'private-address',
+      'https://192.0.0.8/': 'private-address',
+      'https://198.18.0.1/': 'private-address',
+      'https://198.19.255.254/': 'private-address',
+      'https://224.0.0.1/': 'private-address',
+      'https://240.0.0.1/': 'private-address',
+      'https://[::ffff:127.0.0.1]/': 'private-address',
+      'https://[64:ff9b::7f00:1]/': 'private-address',
+      'https://[2002:7f00:1::1]/': 'private-address',
+      'https://[fec0::1]/': 'private-address',
+      'https://[ff02::1]/': 'private-address',
+    };
+    for (const [url, reason] of Object.entries(literals)) {
+      expect(await validateUrl(url, { resolveHost: noLookup }), url).toMatchObject({ ok: false, reason });
+    }
+    const answers = ['0.0.0.1', '100.64.1.1', '198.18.0.5', '192.0.0.8', '224.0.0.1', '240.0.0.1', '::ffff:127.0.0.1', '64:ff9b::7f00:1', '2002:7f00:1::1', 'fec0::1', 'ff02::1'];
+    for (const answer of answers) {
+      const r = await validateUrl('https://example.com/', { resolveHost: fakeResolver([answer]).resolveHost });
+      expect(r, answer).toMatchObject({ ok: false, reason: 'dns-private' });
     }
   });
 
@@ -141,6 +169,13 @@ describe('content-anatomy URL validation', () => {
       ['https://93.184.216.34/', true],
       ['http://example.com/', false],
     ]);
+  });
+});
+
+describe('content-anatomy documents the limit of the DNS check', () => {
+  it('says in SKILL.md and in the security frame that the DNS check does not stop DNS rebinding', () => {
+    expect(readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf-8')).toMatch(/rebinding/i);
+    expect(readFileSync(join(SKILL_DIR, 'references', 'security-frame.md'), 'utf-8')).toMatch(/rebinding/i);
   });
 });
 

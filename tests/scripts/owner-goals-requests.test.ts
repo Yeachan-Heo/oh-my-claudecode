@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const LEDGER = join(REPO, 'skills', 'owner-goals', 'scripts', 'request-ledger.mjs');
@@ -77,20 +77,22 @@ function setup(): { A: string; B: string } {
   return repos;
 }
 
-function run(args: string[], input?: unknown, allowFailure = false): { status: number; stdout: string } {
+const TOKEN = `ghp_${'a'.repeat(36)}`;
+
+function run(args: string[], input?: unknown, allowFailure = false, cwd = project): { status: number; stdout: string; stderr: string } {
   try {
     const stdout = execFileSync(process.execPath, [LEDGER, ...args], {
-      cwd: project,
+      cwd,
       encoding: 'utf-8',
       input: input === undefined ? undefined : typeof input === 'string' ? input : JSON.stringify(input),
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, CLAUDE_CONFIG_DIR: claudeDir },
     });
-    return { status: 0, stdout };
+    return { status: 0, stdout, stderr: '' };
   } catch (err) {
-    const e = err as { status?: number; stdout?: string };
+    const e = err as { status?: number; stdout?: string; stderr?: string };
     if (!allowFailure) throw err;
-    return { status: e.status ?? -1, stdout: e.stdout ?? '' };
+    return { status: e.status ?? -1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' };
   }
 }
 
@@ -100,6 +102,14 @@ function firstRequestId(): string {
   const ledger = JSON.parse(readFileSync(ledgerPath(), 'utf-8')) as { requests: Array<{ id: string }> };
   return ledger.requests[0]?.id ?? '';
 }
+
+describe('owner-goals request ledger: Windows hardening', () => {
+  it('hardens the executable search on Windows when the script loads, before it spawns git or gh', () => {
+    const probe = `Object.defineProperty(process, 'platform', { value: 'win32' }); import(${JSON.stringify(pathToFileURL(LEDGER).href)}).then(() => process.stdout.write(String(process.env.NoDefaultCurrentDirectoryInExePath)));`;
+
+    expect(execFileSync(process.execPath, ['-e', probe], { encoding: 'utf-8' })).toBe('1');
+  });
+});
 
 describe('owner-goals request ledger: grouping', () => {
   it('returns the undecided sessions of one root, earliest first, and counts the others as remaining', () => {
@@ -126,6 +136,7 @@ describe('owner-goals request ledger: grouping', () => {
     );
 
     expect(mixed.status).toBe(1);
+    expect(mixed.stderr).toContain('a decision cannot join sessions of different roots');
     expect(existsSync(ledgerPath())).toBe(false);
   });
 
@@ -138,20 +149,49 @@ describe('owner-goals request ledger: grouping', () => {
       ],
     };
     expect(run(['apply', '-'], decision).status).toBe(0);
+    const before = readFileSync(ledgerPath(), 'utf-8');
 
     const again = run(['apply', '-'], { decisions: [{ decision: 'ignore', sessions: ['s1'], reason: 'again' }] }, true);
 
     expect(again.status).toBe(1);
+    expect(again.stderr).toContain('session s1 already has a decision');
+    expect(readFileSync(ledgerPath(), 'utf-8')).toBe(before);
   });
 
-  it('refuses continue into a request of another root', () => {
+  it('refuses continue into a request of another root and leaves the ledger unchanged', () => {
     setup();
     run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] });
     const requestId = firstRequestId();
+    const before = readFileSync(ledgerPath(), 'utf-8');
 
     const other = run(['apply', '-'], { decisions: [{ decision: 'continue', sessions: ['s3'], requestId }] }, true);
 
     expect(other.status).toBe(1);
+    expect(other.stderr).toContain('continue cannot join a request of another root');
+    expect(readFileSync(ledgerPath(), 'utf-8')).toBe(before);
+  });
+
+  it('keeps the store in the repository root when the script runs from a subdirectory', () => {
+    const repos = setup();
+    const subdir = join(repos.A, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] }, false, subdir);
+
+    expect(existsSync(join(repos.A, '.omc', 'owner-goals', 'requests.json'))).toBe(true);
+    expect(existsSync(join(subdir, '.omc'))).toBe(false);
+  });
+
+  it('masks a secret in a session opening before it reaches the grouping output or the ledger', () => {
+    const repos = setup();
+    writeSessions([...sessionsIn(repos), { id: 's4', cwd: repos.A, daysAgo: 4, text: `Deploy with ${TOKEN} then run the release script.` }]);
+
+    const grouping = run(['grouping-input', '--days', '14']).stdout;
+    expect(grouping).toContain('s4');
+    expect(grouping).not.toContain(TOKEN);
+
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s4'] }] });
+    expect(readFileSync(ledgerPath(), 'utf-8')).not.toContain(TOKEN);
   });
 });
 
@@ -162,13 +202,21 @@ describe('owner-goals request ledger: progress and titles', () => {
     return firstRequestId();
   }
 
-  it('refuses shipped at 90 percent, a summary over 280 characters and more than 12 milestones', () => {
+  it('refuses shipped at 90 percent, a summary over 280 characters and more than 12 milestones, each with its reason', () => {
     const id = openRequest();
 
-    expect(run(['record-progress', '-'], { request: id, state: 'shipped', percent: 90, summary: 'Done' }, true).status).toBe(1);
-    expect(run(['record-progress', '-'], { request: id, state: 'in-progress', percent: 50, summary: 'x'.repeat(281) }, true).status).toBe(1);
+    const shipped = run(['record-progress', '-'], { request: id, state: 'shipped', percent: 90, summary: 'Done' }, true);
+    expect(shipped.status).toBe(1);
+    expect(shipped.stderr).toContain('shipped is 100 percent, and 100 percent is shipped');
+    const long = run(['record-progress', '-'], { request: id, state: 'in-progress', percent: 50, summary: 'x'.repeat(281) }, true);
+    expect(long.status).toBe(1);
+    expect(long.stderr).toContain('text is a string of at most 280 characters');
     const milestones = Array.from({ length: 13 }, (_, index) => `Milestone ${index}`);
-    expect(run(['record-progress', '-'], { request: id, state: 'in-progress', percent: 50, milestones }, true).status).toBe(1);
+    const many = run(['record-progress', '-'], { request: id, state: 'in-progress', percent: 50, summary: 'Thirteen milestones', milestones }, true);
+    expect(many.status).toBe(1);
+    expect(many.stderr).toContain('a list holds at most 12 items');
+    const shown = JSON.parse(run(['show', id]).stdout) as { request: { progress?: unknown } };
+    expect(shown.request.progress).toBeUndefined();
   });
 
   it('saves a valid progress record and shows it', () => {
@@ -191,7 +239,9 @@ describe('owner-goals request ledger: progress and titles', () => {
   it('accepts a title of 5 to 7 words and refuses 4', () => {
     const id = openRequest();
 
-    expect(run(['record-titles', '-'], { titles: [{ request: id, title: 'Four words only here' }] }, true).status).toBe(1);
+    const short = run(['record-titles', '-'], { titles: [{ request: id, title: 'Four words only here' }] }, true);
+    expect(short.status).toBe(1);
+    expect(short.stderr).toContain('a title is 5 to 7 words');
     expect(run(['record-titles', '-'], { titles: [{ request: id, title: 'Live request cards for My Work' }] }).status).toBe(0);
   });
 
@@ -219,14 +269,18 @@ describe('owner-goals request ledger: progress and titles', () => {
       JSON.stringify({ focus_areas: [{ id: 'f-1', text: 'Work viewer' }], asks: [], rules: [] }),
     );
 
-    expect(run(['record-focus', '-'], { focus: [{ request: id, focusId: 'f-9' }] }, true).status).toBe(1);
+    const unknown = run(['record-focus', '-'], { focus: [{ request: id, focusId: 'f-9' }] }, true);
+    expect(unknown.status).toBe(1);
+    expect(unknown.stderr).toContain('record-focus names a focus area that owner-goals.json does not hold');
     expect(run(['record-focus', '-'], { focus: [{ request: id, focusId: 'f-1' }] }).status).toBe(0);
   });
 
   it('writes the story as markdown and refuses one over 12000 characters', () => {
     openRequest();
 
-    expect(run(['record-story', '-'], 'x'.repeat(12_001), true).status).toBe(1);
+    const long = run(['record-story', '-'], 'x'.repeat(12_001), true);
+    expect(long.status).toBe(1);
+    expect(long.stderr).toContain('the story is at most 12000 characters');
     run(['record-story', '-'], '## Chapter\n\nThe cards shipped.\n');
 
     expect(readFileSync(join(project, '.omc', 'owner-goals', 'story.md'), 'utf-8')).toContain('The cards shipped.');
