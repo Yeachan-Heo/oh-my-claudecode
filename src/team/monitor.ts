@@ -166,6 +166,7 @@ function isWorkerInfo(value: unknown): boolean {
     && (value.pane_attempt_id === undefined || isNonEmptyString(value.pane_attempt_id))
     && (value.operational_state === undefined || ['starting', 'active', 'dead', 'stopped'].includes(value.operational_state as string))
     && (value.launch_attempt_id === undefined || isNonEmptyString(value.launch_attempt_id))
+    && (value.proven_unspawned_pane === undefined || typeof value.proven_unspawned_pane === 'boolean')
     && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor));
 }
 

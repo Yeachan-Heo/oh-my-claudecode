@@ -71,13 +71,24 @@ export const KNOWLEDGE_WORK_NOTE: string;
  */
 export function scanProjectFiles(directory: string, limit?: number): string[];
 
+export interface WorkContextSeenPaths {
+  readonly readPath: string;
+  readonly writePath: string;
+}
+
+export interface WorkContextNote {
+  readonly text: string;
+  commit(): void;
+}
+
 /**
- * The hook note with its trailing blank line, or '' when none is due: the result is knowledge with high or medium
- * confidence, and the session has not had the note since the context last changed. Records the last confident result
- * (knowledge, or other for a dev reading) in <omcRoot>/state/sessions/<sessionId>/work-context-seen.json when the session
- * id is valid. A low-confidence result leaves the record unchanged.
+ * The hook note for this prompt with its trailing blank line, or text '' when none is due: the result is knowledge
+ * with high or medium confidence, and the session has not had the note since the context last changed. paths is the
+ * session state pair from resolveSessionStatePathsForHook ({ readPath, writePath }), or null when the session id is
+ * missing or invalid; without paths nothing is recorded. The knowledge sentinel is written only by commit(), so the
+ * caller emits the note before persisting it. A low-confidence result leaves the record unchanged.
  */
-export function workContextNoteFor(omcRoot: string, sessionId: string | undefined, result: WorkContextResult): string;
+export function workContextNoteFor(paths: WorkContextSeenPaths | null, result: WorkContextResult): WorkContextNote;
 
 /** A stage hint: the skill that fits the stage of a plain prompt, and its one-line note of at most 160 bytes. */
 export interface StageSuggestion {
