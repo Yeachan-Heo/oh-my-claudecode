@@ -1,13 +1,30 @@
 import { execFile, execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { promisify } from 'util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { researchRunDir } from '../../lib/research-notebook.js';
-import { stopAllResearchRunners } from '../../lib/research-runner.js';
+import { executionCell, researchRunDir, type ExecutionRecord } from '../../lib/research-notebook.js';
+import {
+  ResearchRunnerTimeoutError,
+  executeInResearchRunner,
+  stopAllResearchRunners,
+  stopResearchRunner,
+} from '../../lib/research-runner.js';
 import { clearSecurityConfigCache } from '../../lib/security-config.js';
+import { withLock } from '../python-repl/session-lock.js';
 import { researchLedgerPath, researchLedgerTool } from '../research-ledger-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from '../research-notebook-tools.js';
 
@@ -19,6 +36,11 @@ vi.mock('../../lib/worktree-paths.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/worktree-paths.js')>()),
   validateWorkingDirectory: () => state.projectRoot,
 }));
+// The real lock, observed: the test checks that research_exec takes the session lock of its run.
+vi.mock('../python-repl/session-lock.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../python-repl/session-lock.js')>();
+  return { ...actual, withLock: vi.fn(actual.withLock) };
+});
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 type Cell = { cell_type: string; source: string; outputs: Array<Record<string, unknown>>; metadata: Record<string, unknown> };
@@ -73,6 +95,23 @@ const pidOf = (result: ToolResult): number => {
   const match = /^(\d+)$/m.exec(textOf(result));
   if (match === null) throw new Error(`no pid in result: ${textOf(result)}`);
   return Number(match[1]);
+};
+/** Resolves true when `promise` settles within `ms`, false when the deadline passes first. */
+const settlesWithin = (promise: Promise<unknown>, ms: number): Promise<boolean> =>
+  Promise.race([promise.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms))]);
+/** A directory holding git but no python3, for a PATH in which no interpreter starts. */
+const pathWithGitOnly = (): string => {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-research-git-only-'));
+  symlinkSync(execFileSync('which', ['git'], { encoding: 'utf-8' }).trim(), join(dir, 'git'));
+  return dir;
+};
+/** A .venv interpreter of the project: a shell script that runs `setup` and then the python3 of PATH. */
+const writeVenvPython = (setup: string): void => {
+  const bin = join(state.projectRoot, '.venv', 'bin');
+  mkdirSync(bin, { recursive: true });
+  const python = join(bin, 'python');
+  writeFileSync(python, `#!/bin/sh\n${setup}exec python3 "$@"\n`);
+  chmodSync(python, 0o755);
 };
 
 describe('research_start', () => {
@@ -205,6 +244,76 @@ describe('research_exec', () => {
     ]);
   });
 
+  it('caps the stdout kept in a cell at 1 MiB', async () => {
+    await start('run-1');
+    await exec("print('x' * (2 * 1024 * 1024))");
+    const text = String(readNotebook().cells[0].outputs[0].text);
+    expect(text.length).toBeLessThan(1024 * 1024 + 200);
+    expect(text).toContain('[truncated');
+  });
+
+  it('stops the interpreter when one reply passes 16 MiB, records an error cell and starts a new interpreter next', async () => {
+    await start('run-1');
+    const pid = pidOf(await exec('import os\nprint(os.getpid())'));
+    const result = await exec("print('x' * (17 * 1024 * 1024))");
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('the interpreter was stopped');
+    expect(readNotebook().cells.at(-1)?.outputs).toEqual([
+      expect.objectContaining({ output_type: 'error', ename: 'ResearchRunnerOutputError' }),
+    ]);
+    const next = await exec('import os\nprint(os.getpid())');
+    expect(next.isError).toBeUndefined();
+    expect(pidOf(next)).not.toBe(pid);
+  });
+
+  it('caps the error message of a failed cell at 1 MiB', async () => {
+    await start('run-1');
+    await exec("raise ValueError('m' * (2 * 1024 * 1024))");
+    const output = readNotebook().cells[0].outputs.at(-1) as { evalue: string };
+    expect(output.evalue.length).toBeLessThan(1024 * 1024 + 200);
+    expect(output.evalue).toContain('[truncated');
+  });
+
+  it('records an interpreter that exits as an error cell, and starts a new one on the next call', async () => {
+    await start('run-1');
+    const result = await exec('import os\nos._exit(3)');
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('research runner exited');
+    expect(readNotebook().cells.at(-1)?.outputs).toEqual([expect.objectContaining({ output_type: 'error' })]);
+    const next = await exec('print(2)');
+    expect(next.isError).toBeUndefined();
+    expect(textOf(next)).toContain('2');
+  });
+
+  it('keeps the namespace when the code raises SystemExit', async () => {
+    await start('run-1');
+    await exec('value = 7');
+    expect((await exec('raise SystemExit(2)')).isError).toBe(true);
+    expect(textOf(await exec('print(value)'))).toContain('7');
+  });
+
+  it('runs the code with the .venv interpreter of the project when there is one', async () => {
+    await start('run-1');
+    writeVenvPython('touch venv-used\n');
+    expect((await exec('print(1)')).isError).toBeUndefined();
+    expect(existsSync(join(state.projectRoot, 'venv-used'))).toBe(true);
+  });
+
+  it('refuses a reply line from the interpreter that is not JSON', async () => {
+    await start('run-1');
+    writeVenvPython('echo "not a reply"\n');
+    const result = await exec('print(1)');
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('not JSON');
+  });
+
+  it('takes the session lock of the run for each execution', async () => {
+    await start('run-1');
+    vi.mocked(withLock).mockClear();
+    await exec('print(1)');
+    expect(vi.mocked(withLock)).toHaveBeenCalledWith('run-1', expect.any(Function), expect.any(Number));
+  });
+
   it('keeps ten cells when two processes append five cells each to one run', async () => {
     await start('run-1');
     const runDir = researchRunDir('run-1');
@@ -236,6 +345,32 @@ describe('research runner shutdown', () => {
     const pid = pidOf(await exec('import os\nprint(os.getpid())'));
     expect(alive(pid)).toBe(true);
     await stopAllResearchRunners();
+    expect(alive(pid)).toBe(false);
+  });
+
+  it('stops a runner whose interpreter never started, without waiting for an exit that does not come', async () => {
+    const onlyGit = pathWithGitOnly();
+    const savedPath = process.env.PATH;
+    process.env.PATH = onlyGit;
+    try {
+      const failed = executeInResearchRunner('run-enoent', state.projectRoot, 'print(1)', 10_000).catch(
+        (error: unknown) => error,
+      );
+      expect(await settlesWithin(stopResearchRunner('run-enoent'), 3000)).toBe(true);
+      expect(await failed).toBeInstanceOf(Error);
+    } finally {
+      process.env.PATH = savedPath;
+      rmSync(onlyGit, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a timed-out call only once the interpreter has exited', async () => {
+    const started = await executeInResearchRunner('run-timeout', state.projectRoot, 'import os\nprint(os.getpid())', 10_000);
+    const pid = Number(started.stdout.trim());
+    expect(alive(pid)).toBe(true);
+    await expect(
+      executeInResearchRunner('run-timeout', state.projectRoot, 'import time\ntime.sleep(30)', 100),
+    ).rejects.toBeInstanceOf(ResearchRunnerTimeoutError);
     expect(alive(pid)).toBe(false);
   });
 });
@@ -374,5 +509,26 @@ describe('research_complete final report gates', () => {
 
   it('keeps the ledger file where research_ledger writes it', () => {
     expect(researchLedgerPath('run-1').endsWith(join('research', 'runs', 'run-1', 'ledger.json'))).toBe(true);
+  });
+});
+
+describe('executionCell caps', () => {
+  const MIB = 1024 * 1024;
+  const cell = (fields: Partial<ExecutionRecord>) =>
+    executionCell({ source: 'research_exec', code: '', success: true, stdout: '', stderr: '', error: null, ...fields });
+
+  it('caps the stderr kept in the cell metadata at 1 MiB', () => {
+    const omc = cell({ stderr: 'e'.repeat(2 * MIB) }).metadata.omc as { stderr: string };
+    expect(omc.stderr.length).toBeLessThan(MIB + 200);
+    expect(omc.stderr).toContain('[truncated');
+  });
+
+  it('caps the error message and the traceback of a failed cell at 1 MiB', () => {
+    const output = cell({
+      success: false,
+      error: { name: 'ValueError', message: 'm'.repeat(2 * MIB), traceback: 't'.repeat(2 * MIB) },
+    }).outputs.at(-1) as { evalue: string; traceback: string[] };
+    expect(output.evalue.length).toBeLessThan(MIB + 200);
+    expect(output.traceback.join('\n').length).toBeLessThan(MIB + 200);
   });
 });

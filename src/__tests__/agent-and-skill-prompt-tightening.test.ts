@@ -51,6 +51,28 @@ function bashBlocks(fragment: string): string[] {
   return out;
 }
 
+describe('scientist prompt: one read-only rule in five places', () => {
+  const RULE =
+    'Python runs only through python_repl or research_exec, never through Bash; neither writes project files, and research_exec output goes to the run notebook in the omc state directory.';
+  const text = read('agents/scientist.md');
+  const section = (tag: string): string => {
+    const start = text.indexOf(`<${tag}>`);
+    expect(start).toBeGreaterThanOrEqual(0);
+    return text.slice(start, text.indexOf(`</${tag}>`, start));
+  };
+
+  test.each(['Role', 'Constraints', 'Failure_Modes_To_Avoid', 'Final_Checklist'])(
+    'the %s section states the rule',
+    (tag) => {
+      expect(section(tag)).toContain(RULE);
+    },
+  );
+
+  test('the agent description in src/agents/scientist.ts states the rule', () => {
+    expect(read('src/agents/scientist.ts')).toContain(RULE);
+  });
+});
+
 describe('git-master agent prompt', () => {
   const text = read('agents/git-master.md');
 

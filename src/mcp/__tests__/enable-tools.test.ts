@@ -184,6 +184,13 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(lines[1]).toContain('mermaid');
   });
 
+  it('names the research tools in the research instruction line', () => {
+    const line = optInInstructions({ OMC_ENABLE_TOOLS: 'research' }) ?? '';
+    for (const name of ['research_start', 'research_exec', 'research_complete', 'research_ledger']) {
+      expect(line, name).toContain(name);
+    }
+  });
+
   it('leaves a group that is disabled out of the instructions', () => {
     expect(optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' })).toBeUndefined();
   });

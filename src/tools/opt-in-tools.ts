@@ -24,6 +24,9 @@ import { getCustomTools } from './custom/state.js';
 import { customToolsReloadTool } from './custom/reload-tool.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { sshTools } from './ssh-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
 import { omcInfoTool } from './info-tools.js';
@@ -41,9 +44,9 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends project files to chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect use memory server.',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, _exec, _complete and research_ledger keep a notebook.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs commands on registered hosts.',
-  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image and make_gif make images and GIFs.',
+  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image and make_gif make and edit images and GIFs.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external coding agent, returns its reply.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary in Ghidra; others use it.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete publish files to public URLs.',

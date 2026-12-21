@@ -41,6 +41,14 @@ const OPENAI_ONLY_OPTIONS = [
   'frame_duration_ms',
 ] as const;
 
+/** The options each provider does not take. A call that sets one is refused before any request is sent. */
+const UNSUPPORTED_OPTIONS: Record<ImageProviderName, ReadonlyArray<keyof ImageArgs>> = {
+  openai: [],
+  gemini: ['image_size'],
+  openrouter: ['image_size'],
+  alibaba: ['aspect_ratio'],
+};
+
 const ok = (text: string): ToolResult => ({ content: [{ type: 'text', text }] });
 
 function providerFor(name: ImageProviderName): ImageProvider {
@@ -106,6 +114,10 @@ export const generateImageTool: ToolDef = {
         if (used.length > 0) {
           throw new Error(`These options are only supported for the openai provider: ${used.join(', ')}.`);
         }
+      }
+      const unsupported = UNSUPPORTED_OPTIONS[config.provider].filter((name) => input.data[name] !== undefined);
+      if (unsupported.length > 0) {
+        throw new Error(`These options are not supported by the ${config.provider} provider: ${unsupported.join(', ')}.`);
       }
       // With gif, the provider draws a PNG sprite sheet of the frames, and the GIF is cut from it.
       const gif = input.data.gif;
