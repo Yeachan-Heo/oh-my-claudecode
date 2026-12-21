@@ -43,6 +43,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { isBroadDirectory } from './lib/broad-directory.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -1210,7 +1211,7 @@ function pointerCwdRoot(directory, env = process.env) {
     } catch {
       // A home directory that cannot be resolved is compared as written.
     }
-    return real === parse(real).root || isPathInDirectory(home, real) ? { broad: real } : { root: real };
+    return isBroadDirectory(real, home) ? { broad: real } : { root: real };
   } catch {
     return {};
   }
@@ -3718,6 +3719,28 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
+    // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
+    // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
+    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
+      try {
+        const { rootSearchTarget } = await import('./lib/root-search.mjs');
+        const rootHit = rootSearchTarget(toolName, data.tool_input ?? data.toolInput, {
+          cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
+        });
+        if (rootHit) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('root-search', rootHit.reason, data, stateDir),
+            },
+          }, data);
+          return;
+        }
+      } catch { /* fail-open */ }
+    }
+
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
