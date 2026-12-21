@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, rmSync } from 'fs';
+import { existsSync, realpathSync, rmSync } from 'fs';
 import { dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
@@ -32,6 +32,8 @@ import {
 } from './spi.js';
 
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
+/** Bound on one git call: a checkout hook that blocks must fail the sandbox command, not stall the server. */
+const GIT_TIMEOUT_MS = 60_000;
 const CHECKPOINT_REF_PREFIX = 'refs/omc/checkpoints/';
 /** How long a registry update waits for another sandbox command to finish its own. */
 const REGISTRY_LOCK_TIMEOUT_MS = 30_000;
@@ -42,13 +44,17 @@ export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
   provider_id: 'local_worktree',
 };
 
+/** A stable key of one worktree: registry files and shadow commits of linked worktrees must not collide. */
+function worktreeKey(root: string): string {
+  return createHash('sha256').update(root).digest('hex').slice(0, 16);
+}
+
 /**
  * The registry of one repository. Sub-repositories that share a workspace `.omc/` each keep their own, so one never
  * lists, resolves or removes another's snapshots and branches.
  */
 export function registryPathFor(root: string): string {
-  const key = createHash('sha256').update(root).digest('hex').slice(0, 16);
-  return resolveOmcPath(`state/sandbox/registry-${key}.json`, root);
+  return resolveOmcPath(`state/sandbox/registry-${worktreeKey(root)}.json`, root);
 }
 
 /** Whether `path` is strictly below `parent`. */
@@ -57,12 +63,35 @@ function isInside(parent: string, path: string): boolean {
   return rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..';
 }
 
+/**
+ * Whether `path` is strictly below `parent` once symlinks are resolved. A path that does not exist has nothing to
+ * remove and is checked lexically.
+ */
+function isInsideResolved(parent: string, path: string): boolean {
+  let resolvedParent = parent;
+  try {
+    resolvedParent = realpathSync(parent);
+  } catch {
+    // No parent directory: nothing below it can exist, so the lexical form decides.
+  }
+  if (!existsSync(path)) return isInside(resolvedParent, path);
+  return isInside(resolvedParent, realpathSync(path));
+}
+
 function git(cwd: string, args: readonly string[]): string {
   try {
-    return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER_BYTES, windowsHide: true }).trim();
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
+      timeout: GIT_TIMEOUT_MS,
+      windowsHide: true,
+    }).trim();
   } catch (error) {
-    const detail = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message;
-    throw new SandboxError('git_failed', `git ${args[0]} failed: ${detail}`);
+    const failure = error as { stderr?: unknown; signal?: unknown; code?: unknown; message?: unknown };
+    const detail = String(failure.stderr ?? '').trim() || String(failure.message ?? '');
+    const reason = failure.code === 'ETIMEDOUT' || failure.signal != null ? `timed out after ${GIT_TIMEOUT_MS} ms` : detail;
+    throw new SandboxError('git_failed', `git ${args[0]} failed: ${reason}`);
   }
 }
 
@@ -143,7 +172,10 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           `submodule worktree has changes a snapshot cannot capture: ${dirty.join(', ')}; commit or stash them, then snapshot again`,
         );
       }
-      const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths });
+      // The label carries the worktree key: linked worktrees share refs/omc/checkpoints, and two of them can build
+      // the same tree in the same second. The key keeps their shadow commits apart, while a repeated snapshot of an
+      // unchanged tree in one worktree keeps its commit.
+      const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${worktreeKey(root)}`, { exclude: ownPaths });
       const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
       const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
       const descriptor: SandboxSnapshotDescriptor = {
@@ -178,7 +210,17 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
         const branchIsolationId = randomBytes(6).toString('hex');
         const location = join(sandboxesRoot, branchIsolationId);
-        git(root, ['worktree', 'add', '--detach', location, found.ref]);
+        try {
+          git(root, ['worktree', 'add', '--detach', location, found.ref]);
+        } catch (error) {
+          // A checkout hook can fail after git has created and registered the worktree; nothing else would remove it.
+          try {
+            removeBranchWorktree(root, location);
+          } catch {
+            // The add error is the one to report.
+          }
+          throw error;
+        }
 
         const achieved = 'filesystem_only' as const;
         const snapshot_id = found.record.descriptor.snapshot_id;
@@ -219,8 +261,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         // hasOwn: an id such as `__proto__` must not resolve to an inherited property.
         const branch = Object.hasOwn(registry.branches, branchIsolationId) ? registry.branches[branchIsolationId] : undefined;
         if (!branch) return false;
-        // The location comes from the registry file: never remove a path outside the sandboxes directory.
-        if (!isInside(sandboxesRoot, branch.location)) {
+        // The location comes from the registry file: never remove a path outside the sandboxes directory, even
+        // through a symlink placed in it.
+        if (!isInsideResolved(sandboxesRoot, branch.location)) {
           throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
         }
         removeBranchWorktree(root, branch.location);
