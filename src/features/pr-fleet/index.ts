@@ -312,9 +312,26 @@ function releaseReleaseLease(stateDir: string, token: string): void {
   rmSync(releaseLeasePath(stateDir, token), { force: true });
 }
 
+function leaseFileOwnerAlive(path: string): boolean {
+  try {
+    const lines = readFileSync(path, 'utf8').trim().split('\n');
+    const pid = Number(lines[0]);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    if (pid === process.pid) return true;
+    const start = lines[1] || undefined;
+    if (process.platform === 'linux') {
+      const liveStart = readProcessStartId(pid);
+      return start !== undefined && liveStart !== undefined && liveStart === start;
+    }
+    return isProcessAlive(pid);
+  } catch {
+    return false;
+  }
+}
+
 function releaseClaimActive(stateDir: string, entry: FleetEntry): boolean {
   return entry.releasePending === true && entry.releasePendingToken !== undefined
-    && existsSync(releaseLeasePath(stateDir, entry.releasePendingToken));
+    && leaseFileOwnerAlive(releaseLeasePath(stateDir, entry.releasePendingToken));
 }
 
 function escalationOwnerAlive(stateDir: string, entry: FleetEntry): boolean {
@@ -1010,34 +1027,44 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
         outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left armed' });
         continue;
       }
-      const releaseToken = withFleetStateLock(ctx, () => {
+      const prepared = withFleetStateLock(ctx, () => {
         const current = readFleetState(ctx.stateDir);
         const entry = current.prs[key];
-        if (!releaseStillValid(entry, candidate.expected)) return undefined;
+        if (!releaseStillValid(entry, candidate.expected)) return { status: 'changed' as const };
+        if (releaseClaimActive(ctx.stateDir, entry)) return { status: 'active' as const };
         const token = randomUUID();
         current.prs[key] = { ...entry, releasePending: true, releasePendingToken: token };
         writeFleetState(ctx.stateDir, current);
         createReleaseLease(ctx.stateDir, token);
-        return token;
+        return { status: 'ready' as const, token };
       });
-      if (releaseToken === undefined) {
-        outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left armed' });
+      if (prepared.status !== 'ready') {
+        outcomes.push({
+          pr: candidate.pr,
+          action: 'skipped',
+          reason: prepared.status === 'active'
+            ? 'another sweep is releasing; left alone'
+            : 'escalation changed while releasing; left armed',
+        });
         continue;
       }
-      let committed: { released: boolean; entry?: FleetEntry };
+      const releaseToken = prepared.token;
+      let committed: { released: boolean; entry?: FleetEntry; owned?: boolean };
       try {
         editLabel(ctx, repo, candidate.pr, '--remove-label', FLEET_TAKEOVER_LABEL);
 
         committed = withFleetStateLock(ctx, () => {
           const current = readFleetState(ctx.stateDir);
           const entry = current.prs[key];
-          if (!releaseStillValid(entry, candidate.expected)) return { released: false, entry };
+          if (!releaseStillValid(entry, candidate.expected) || entry.releasePendingToken !== releaseToken) {
+            return { released: false, entry, owned: false };
+          }
           const next: FleetEntry = { ...entry, takeover: false, releasedAt: iso(ctx.now) };
           delete next.releasePending;
           delete next.releasePendingToken;
           current.prs[key] = next;
           writeFleetState(ctx.stateDir, current);
-          return { released: true, entry: next };
+          return { released: true, entry: next, owned: true };
         });
       } finally {
         releaseReleaseLease(ctx.stateDir, releaseToken);
@@ -1047,6 +1074,9 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
           // A rearm or newer release landed after this stale sweep passed its checks: honor the latest takeover state.
           reconcileReleasePending(ctx, repo, candidate.pr, key, releaseToken);
           outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left armed' });
+        } else if (committed.owned === false) {
+          if (!committed.entry?.releasePending) reconcileTakeoverLabel(ctx, repo, candidate.pr, key);
+          outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'release claim changed while releasing; left alone' });
         } else {
           if (readFleetState(ctx.stateDir).prs[key]?.releasePending) {
             reconcileReleasePending(ctx, repo, candidate.pr, key, releaseToken);

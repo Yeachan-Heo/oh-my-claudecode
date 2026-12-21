@@ -1,8 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { GhRunner } from '../../../factory/map-ingest.js';
+
+const cryptoMock = vi.hoisted(() => ({ forcedUUID: undefined as string | undefined }));
+vi.mock('crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('crypto')>();
+  return {
+    ...actual,
+    randomUUID: () => cryptoMock.forcedUUID ?? actual.randomUUID(),
+  };
+});
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
 import {
   FLEET_NEEDS_HUMAN_LABEL,
@@ -763,6 +772,60 @@ describe('PR fleet record', () => {
     const entry = readFleetState(stateDir).prs['o/r#12'];
     expect(entry.rearmPending).toBeUndefined();
     expect(entry.needsHumanAt).not.toBeNull();
+  });
+
+  it('cleans up failed escalation lease setup in both claim paths and recovers', () => {
+    const at = Date.now();
+    mkdirSync(stateDir, { recursive: true });
+    const leaseDir = join(stateDir, '.pr-fleet-escalation-lease-setup-fail.lease');
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#12': {
+        repo: 'o/r', pr: 12, rounds: 0, lastRound: 0, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: new Date(at).toISOString(), armToken: 'arm-setup',
+        needsHumanAt: null, releasedAt: null,
+      },
+    } }));
+    mkdirSync(leaseDir);
+    cryptoMock.forcedUUID = 'lease-setup-fail';
+    try {
+      const fake = fakeGh();
+      const ctx = { stateDir, gh: fake.runner, settings: { maxRounds: 1, autoReleaseDays: 3 }, now: at, enabled: true };
+      expect(() => recordFleetRound(ctx, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' })).toThrow();
+      expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ escalationPending: true, escalationOwnerToken: 'lease-setup-fail' });
+      expect(existsSync(leaseDir)).toBe(true);
+      rmSync(leaseDir, { recursive: true, force: true });
+      cryptoMock.forcedUUID = undefined;
+
+      recordFleetRound({ ...ctx, now: at + 1000 }, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+      expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+      expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+
+      const recoverState = readFleetState(stateDir);
+      recoverState.prs['o/r#12'] = {
+        ...recoverState.prs['o/r#12'],
+        needsHumanAt: null,
+        escalationPending: true,
+        escalationOwnerPid: 2_147_483_647,
+        escalationOwnerToken: 'dead-owner',
+        escalationPendingAt: new Date(at + 2000).toISOString(),
+      };
+      writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(recoverState));
+      mkdirSync(leaseDir);
+      cryptoMock.forcedUUID = 'lease-setup-fail';
+      expect(() => recordFleetRound(
+        { ...ctx, now: at + 2000 }, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' },
+      )).toThrow();
+      expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ escalationPending: true, escalationOwnerToken: 'lease-setup-fail' });
+      rmSync(leaseDir, { recursive: true, force: true });
+      cryptoMock.forcedUUID = undefined;
+
+      recordFleetRound({ ...ctx, now: at + 3000 }, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+      expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+      expect(readFleetState(stateDir).prs['o/r#12'].escalationPending).toBeUndefined();
+    } finally {
+      cryptoMock.forcedUUID = undefined;
+      rmSync(leaseDir, { recursive: true, force: true });
+    }
   });
 
   it('gives every rearm a distinct generation when ctx.now is reused', () => {
@@ -1805,6 +1868,58 @@ describe('PR fleet sweep', () => {
     expect(recovered.releasePending).toBeUndefined();
     expect(recovered.rearmPending).toBeUndefined();
     expect(live.get(91)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('reclaims a release claim whose lease owner exited and restores takeover', () => {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#89': {
+        repo: 'o/r', pr: 89, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: new Date(NOW + 1000).toISOString(), armToken: 'arm-released',
+        needsHumanAt: null, releasedAt: null, releasePending: true, releasePendingToken: 'dead-sweep',
+      },
+    } }));
+    writeFileSync(join(stateDir, '.pr-fleet-release-dead-sweep.lease'), '2147483647\n0\n');
+    const live = new Map([[89, new Set<string>()]]);
+    const healthy = sweepRunner(new Map(), live, []);
+
+    sweepFleetPrs({ stateDir, gh: healthy, settings: SETTINGS, now: NOW + 2000, enabled: true }, 'o/r');
+
+    const recovered = readFleetState(stateDir).prs['o/r#89'];
+    expect(recovered.takeover).toBe(true);
+    expect(recovered.releasePending).toBeUndefined();
+    expect(recovered.releasePendingToken).toBeUndefined();
+    expect(live.get(89)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('refuses to overwrite another active sweep release claim', () => {
+    writeStopped({ 88: 4 });
+    const live = new Map([[88, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[88, BOTH]]), live, []);
+    let nested = false;
+    let nestedOutcomes: ReturnType<typeof sweepFleetPrs> = [];
+    const runner: GhRunner = (args) => {
+      const removeTakeover = args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_TAKEOVER_LABEL);
+      if (!nested && removeTakeover) {
+        nested = true;
+        nestedOutcomes = sweepFleetPrs({ stateDir, gh: base, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+      }
+      return base(args);
+    };
+
+    const outer = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(nested).toBe(true);
+    expect(outer).toEqual([expect.objectContaining({ pr: 88, action: 'released' })]);
+    expect(nestedOutcomes).toEqual([expect.objectContaining({
+      pr: 88, action: 'skipped', reason: expect.stringContaining('another sweep is releasing'),
+    })]);
+    const entry = readFleetState(stateDir).prs['o/r#88'];
+    expect(entry.takeover).toBe(false);
+    expect(entry.releasePending).toBeUndefined();
+    expect(entry.releasePendingToken).toBeUndefined();
+    expect([...(live.get(88) ?? [])]).toEqual([FLEET_NEEDS_HUMAN_LABEL]);
   });
 
   it('keeps a release claim active across an intervening rearm and record', () => {
