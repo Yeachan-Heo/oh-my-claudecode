@@ -1058,7 +1058,9 @@ function isLeadingEmergencyStop(text, position, keywordLength) {
   return EMERGENCY_STOP_KEYWORD_PATTERN.test(text.slice(position, position + keywordLength)) &&
     /^\s*(?:[-*+>#]+\s+)?["'(*_`]*$/.test(text.slice(start, position));
 }
+// Opt-in: only OMC_KEYWORD_QUESTION_GATE=1 turns the question gate on. Otherwise a keyword in a question starts its mode as on dev.
 function isQuestionAboutKeyword(text, position, keywordLength) {
+  if (process.env.OMC_KEYWORD_QUESTION_GATE !== '1') return false;
   if (isLeadingEmergencyStop(text, position, keywordLength)) return false;
   const { start, end } = getLineBounds(text, position);
   const head = text.slice(start, position);
