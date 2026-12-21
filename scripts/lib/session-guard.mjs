@@ -271,9 +271,11 @@ function unwrap(words) {
     }
     if (shell) {
       if (xargs) return { unreadable: true };
-      const scriptWords = words.slice(index).map(readValue);
-      if (scriptWords.includes(null)) return { unreadable: true };
-      return { script: scriptWords.join(' ') };
+      const tail = words.slice(index);
+      const scriptWords = tail.map(readValue);
+      if (scriptWords.includes(null) || tail.some((word) => word.dynamic)) return { unreadable: true };
+      const [first, ...rest] = scriptWords;
+      return { script: first === undefined ? '' : [first, ...rest.map(shellWord)].join(' ') };
     }
     index += wrapper.skip ?? 0;
   }
@@ -282,8 +284,17 @@ function unwrap(words) {
 }
 
 const isRecursiveRemoval = (arg) => longOption(['--recursive'], arg) !== undefined || (/^-[^-]/.test(arg) && /[rR]/.test(arg));
-// A long force option, or a short option cluster that holds f (-f, -uf, -fu).
-const isForceOption = (arg) => arg === '--force' || arg.startsWith('--force-with-lease') || (/^-[^-]/.test(arg) && arg.includes('f'));
+const longOptionName = (arg) => {
+  const equals = arg.indexOf('=');
+  return equals === -1 ? arg : arg.slice(0, equals);
+};
+// A long force option (including an accepted abbreviation of --force or --force-with-lease), or a short option cluster that holds f (-f, -uf, -fu).
+const isForceOption = (arg) => {
+  if (/^-[^-]/.test(arg) && arg.includes('f')) return true;
+  if (!arg.startsWith('--')) return false;
+  return longOption(['--force', '--force-with-lease', '--force-if-includes'], longOptionName(arg)) !== undefined;
+};
+const isHardResetOption = (arg) => arg !== null && arg.startsWith('--') && longOption(['--hard'], longOptionName(arg)) !== undefined;
 
 // args: argument words, where value is null for an undecodable $'...' text and dynamic marks an expansion whose value is not known before
 // it runs. Such a word could be a flag or the subcommand, so it is unreadable where it can decide the label: before the subcommand, as the
@@ -304,7 +315,7 @@ function gitLabel(words) {
   const values = rest.map((word) => (word.dynamic ? null : readValue(word)));
   const forced = values.some((arg) => arg !== null && isForceOption(arg));
   if (subcommand === 'push') return forced ? 'git push --force' : hidden;
-  if (subcommand === 'reset') return values.includes('--hard') ? 'git reset --hard' : hidden;
+  if (subcommand === 'reset') return values.some(isHardResetOption) ? 'git reset --hard' : hidden;
   if (subcommand === 'clean') return forced ? 'git clean -f' : hidden;
   return null;
 }
