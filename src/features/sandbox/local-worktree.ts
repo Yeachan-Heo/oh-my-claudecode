@@ -145,16 +145,18 @@ function assertNoNestedWorktrees(root: string, location: string): void {
   }
 }
 
-/** Nested sandbox registries inside a checkout, under any state/sandbox directory (default or OMC_STATE_DIR). */
-function nestedSandboxRegistries(location: string): string[] {
-  if (!existsSync(location)) return [];
+/** Nested sandbox registries and in-flight locks below a checkout (default or OMC_STATE_DIR state layouts). */
+function nestedSandboxState(location: string): { registries: string[]; locks: string[] } {
   const registries: string[] = [];
+  const locks: string[] = [];
+  if (!existsSync(location)) return { registries, locks };
   const pending = [location];
   while (pending.length > 0) {
     const dir = pending.pop() as string;
     if (basename(dir) === 'sandbox' && basename(dirname(dir)) === 'state') {
       for (const file of readdirSync(dir)) {
-        if (/^registry-.+\.json$/.test(file)) registries.push(join(dir, file));
+        if (/^registry-[0-9a-f]{16}\.json$/.test(file)) registries.push(join(dir, file));
+        else if (/^registry-[0-9a-f]{16}\.json\.lock$/.test(file)) locks.push(join(dir, file));
       }
       continue;
     }
@@ -170,10 +172,10 @@ function nestedSandboxRegistries(location: string): string[] {
       pending.push(join(dir, entry.name));
     }
   }
-  return registries;
+  return { registries, locks };
 }
 
-/** Refuses to remove a checkout that still holds snapshots or branches in a nested registry. */
+/** Refuses to remove a checkout that still holds snapshots, branches, or an in-flight nested update. */
 function assertNoNestedSandboxes(location: string): void {
   const inspect = (registryPath: string): void => {
     if (!existsSync(registryPath)) return;
@@ -191,8 +193,18 @@ function assertNoNestedSandboxes(location: string): void {
     checked.add(registryPath);
     inspect(registryPath);
   };
-  for (const registryPath of nestedSandboxRegistries(location)) inspectOnce(registryPath);
-  for (const rootPath of new Set([location, canonicalPath(location)])) inspectOnce(registryPathFor(rootPath));
+  const state = nestedSandboxState(location);
+  if (state.locks.length > 0) {
+    throw new SandboxError('nested_sandboxes', `branch at ${location} has an in-flight nested sandbox update at ${state.locks[0]}`);
+  }
+  for (const registryPath of state.registries) inspectOnce(registryPath);
+  for (const rootPath of new Set([location, canonicalPath(location)])) {
+    const registryPath = registryPathFor(rootPath);
+    if (existsSync(lockPathFor(registryPath))) {
+      throw new SandboxError('nested_sandboxes', `branch at ${location} has an in-flight nested sandbox update at ${registryPath}`);
+    }
+    inspectOnce(registryPath);
+  }
 }
 
 function snapshotHasSubmodules(root: string, commitish: string): boolean {
@@ -282,6 +294,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const branchIsolationId = randomBytes(6).toString('hex');
         const location = join(sandboxesRoot, branchIsolationId);
         const locationExisted = existsSync(location);
+        const registeredBeforeAdd = isRegisteredWorktree(root, location);
 
         const achieved = 'filesystem_only' as const;
         const snapshot_id = found.record.descriptor.snapshot_id;
@@ -303,9 +316,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           save(registry);
         } catch (error) {
           // The branch never reached the registry, so nothing else would ever remove its worktree, including one
-          // that git registered before a checkout hook failed.
-          const registered = isRegisteredWorktree(root, location);
-          if (!locationExisted || registered) {
+          // that git registered before a checkout hook failed. Never remove a pre-existing registration at this path.
+          const registeredByThisAttempt = !registeredBeforeAdd && isRegisteredWorktree(root, location);
+          if (!locationExisted || registeredByThisAttempt) {
             try {
               removeBranchWorktree(root, location);
             } catch {

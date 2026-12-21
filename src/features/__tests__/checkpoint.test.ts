@@ -290,6 +290,23 @@ describe("snapshots seeded from the real index", () => {
     expect(tree).not.toContain(".omc/sandboxes/.gitkeep");
   });
 
+  it("removes a blocked skip-worktree entry when a directory is replaced by a file", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "src"));
+    writeFileSync(join(dir, "src", "child.txt"), "child\n");
+    appendFileSync(join(dir, ".gitignore"), "src\n");
+    git(dir, ["add", "-f", "src/child.txt", ".gitignore"]);
+    commit(dir, "add ignored child");
+    git(dir, ["update-index", "--skip-worktree", "src/child.txt"]);
+    rmSync(join(dir, "src"), { recursive: true, force: true });
+    writeFileSync(join(dir, "src"), "replacement\n");
+
+    const id = createCheckpoint(dir, "blocked skip", { exclude: [".omc/sandboxes"] });
+    const listing = git(dir, ["ls-tree", "-r", id]);
+    expect(listing).not.toContain("src/child.txt");
+    expect(listing).not.toMatch(/\tsrc$/m);
+  });
+
   it("removes tracked descendants beneath an ignored replacement regular file", () => {
     const dir = makeRepo();
     mkdirSync(join(dir, "src"));

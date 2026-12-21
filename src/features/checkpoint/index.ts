@@ -144,11 +144,6 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
         }
       };
       const pathExists = (path: Buffer): boolean => lstatRelative(path) !== undefined;
-      const tracked = splitNul(gitBytes(["ls-files", "-t", "-z"], { cwd: toplevel }))
-        .filter((entry) => entry.length >= 2 && entry[1] === 0x20)
-        // An absent skip-worktree entry stays as seeded from the real index; a present one is staged normally.
-        .filter((entry) => entry[0] !== 0x53 || pathExists(entry.subarray(2)))
-        .map((entry) => entry.subarray(2));
       const blockingAncestorCache = new Map<string, boolean>();
       const hasBlockingAncestor = (path: Buffer): boolean => {
         let prefix: Buffer | null = null;
@@ -171,15 +166,22 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
         }
         return false;
       };
+      const tracked = splitNul(gitBytes(["ls-files", "-t", "-z"], { cwd: toplevel }))
+        .filter((entry) => entry.length >= 2 && entry[1] === 0x20)
+        .map((entry) => ({ skipWorktree: entry[0] === 0x53, path: entry.subarray(2) }));
       const obsoleteTracked: Buffer[] = [];
-      const stagedTracked = tracked.filter((path) => {
-        if (isExcluded(path)) return false;
-        if (hasBlockingAncestor(path)) {
-          obsoleteTracked.push(path);
-          return false;
+      const stagedTracked: Buffer[] = [];
+      for (const entry of tracked) {
+        if (isExcluded(entry.path)) continue;
+        // A blocked ancestor can make lstat return ENOTDIR, so check it before deciding a skip-worktree file is absent.
+        if (hasBlockingAncestor(entry.path)) {
+          obsoleteTracked.push(entry.path);
+          continue;
         }
-        return true;
-      });
+        // An absent skip-worktree entry stays as seeded from the real index; a present one is staged normally.
+        if (entry.skipWorktree && !pathExists(entry.path)) continue;
+        stagedTracked.push(entry.path);
+      }
       const paths = [
         ...stagedTracked,
         ...splitNul(gitBytes(["ls-files", "--others", "--exclude-standard", "-z"], { cwd: toplevel })).filter(
