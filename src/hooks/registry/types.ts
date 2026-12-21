@@ -34,8 +34,8 @@ export const HOOK_EVENTS = [
 export type HookEvent = (typeof HOOK_EVENTS)[number];
 
 /**
- * One declarative hook registration. `order` is the execution order within
- * its (event, matcher) group, mirroring hooks.json array position.
+ * One declarative hook registration. `order` is the execution order for its
+ * (event, matcher) pair, mirroring hooks.json declaration order.
  */
 export interface HookRegistryEntry {
   /** Stable identifier: `<event>:<matcher>:<entrypoint>[:<args>]`. */
@@ -43,7 +43,7 @@ export interface HookRegistryEntry {
   event: HookEvent;
   /** hooks.json matcher ('*', 'init', 'maintenance', 'Bash', ...). */
   matcher: string;
-  /** Execution order within the same event+matcher group (0-based). */
+  /** Execution order for the same event+matcher, across groups (0-based). */
   order: number;
   /** Installed script entrypoint basename, e.g. 'keyword-detector.mjs'. */
   entrypoint: string;
