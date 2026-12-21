@@ -7,7 +7,7 @@
 #         after a role and name check (the name is compared through nameDigest when the dump cut it)
 #
 # On failure the exit code is 1 and stdout is {"error": code, "message": text}; codes: element_stale, write_not_applied,
-# no_focused_text_input, target_ambiguous, backend_unavailable.
+# no_focused_text_input, target_ambiguous, backend_unavailable, action_unknown.
 #
 # Needs python3-gi and gir1.2-atspi-2.0 with AT-SPI enabled; xdotool for pointer and keys.
 # NOT VERIFIED against a live session: the GI calls are written from the AT-SPI API documentation, and the identity
@@ -32,6 +32,29 @@ class HelperError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+ACTION_UNKNOWN_MESSAGE = "The AT-SPI call timed out after the action was sent; the action may have been applied. Observe the window before repeating it."
+
+
+def _is_timeout(error):
+    if isinstance(error, TimeoutError):
+        return True
+    name = type(error).__name__.lower()
+    if "timeout" in name or "timedout" in name:
+        return True
+    message = str(error).lower()
+    return any(token in message for token in ("timeout", "timed out", "time out", "deadline exceeded", "did not receive a reply"))
+
+
+def _dispatch(call):
+    # A timeout after a write call was sent leaves the outcome unknown, unlike a preflight failure before any write.
+    try:
+        return call()
+    except Exception as error:
+        if _is_timeout(error):
+            raise HelperError("action_unknown", ACTION_UNKNOWN_MESSAGE)
+        raise
 
 
 def _load_atspi():
@@ -283,11 +306,13 @@ def act(request, Atspi):
         action = acc.get_action_iface()
         if action is None or action.get_n_actions() == 0:
             raise HelperError("write_not_applied", "The element has no action.")
-        if not action.do_action(0):
+        if not _dispatch(lambda: action.do_action(0)):
             raise HelperError("write_not_applied", "The element did not perform the action.")
     elif kind == "focus":
         component = acc.get_component_iface()
-        if component is None or not component.grab_focus():
+        if component is None:
+            raise HelperError("write_not_applied", "The element did not take focus.")
+        if not _dispatch(lambda: component.grab_focus()):
             raise HelperError("write_not_applied", "The element did not take focus.")
     elif kind == "set_text":
         editable = acc.get_editable_text_iface()
@@ -298,8 +323,8 @@ def act(request, Atspi):
             component.grab_focus()
         if "focused" not in _states(acc, Atspi):
             raise HelperError("no_focused_text_input", "The text field did not take focus.")
-        editable.set_text_contents(request["action"]["text"])
-        if _read_text(acc) != request["action"]["text"]:
+        _dispatch(lambda: editable.set_text_contents(request["action"]["text"]))
+        if _dispatch(lambda: _read_text(acc)) != request["action"]["text"]:
             raise HelperError("write_not_applied", "The text field does not hold the new text.")
     elif kind == "click":
         _xdotool(["mousemove", "--sync", str(point[0]), str(point[1]), "click", "1"])

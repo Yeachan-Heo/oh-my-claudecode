@@ -140,6 +140,15 @@ describe('encodeValue and decodeValue', () => {
     });
   });
 
+  it('escapes literal token markers so keys and values round-trip without colliding with generated tokens', () => {
+    expect(decodeString(encodeString('[[x:41636d65]]', matcher), matcher)).toBe('[[x:41636d65]]');
+    expect(encodeString('[[X:41636d65]]', matcher)).toBe('[[X:41636d65]]');
+    const payload = { Acme: 1, '[[x:41636d65]]': 2 };
+    const encoded = encodeValue(payload, matcher);
+    expect(encoded).toEqual({ '[[x:41636d65]]': 1, '[[x::41636d65]]': 2 });
+    expect(decodeValue(encoded, matcher)).toEqual(payload);
+  });
+
   it('keeps string requestId and progressToken routing values opaque', () => {
     expect(encodeValue({ method: 'notifications/cancelled', params: { requestId: 'Acme-1' } }, matcher)).toEqual({
       method: 'notifications/cancelled',

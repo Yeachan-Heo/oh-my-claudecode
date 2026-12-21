@@ -21,6 +21,8 @@ export interface TermMatcher {
 }
 
 const TOKEN = /\[\[x:([0-9a-fA-F]*)\]\]/g;
+const TOKEN_PREFIX = '[[x:';
+const ESCAPED_TOKEN_PREFIX = '[[x::';
 
 /**
  * Words of the MCP messages: keys (`tools`, `content`, `inputSchema`), discriminator values (`text`, `image`) and JSON Schema
@@ -77,15 +79,30 @@ export function createTermMatcher(terms: Term[]): TermMatcher | null {
 }
 
 export function encodeString(text: string, matcher: TermMatcher): string {
-  return text.replace(matcher.occurrence, (match) => `[[x:${Buffer.from(match, 'utf8').toString('hex')}]]`);
+  // Protect literal tokens that would decode under this matcher, and literal token prefixes, before introducing tokens.
+  const pattern = new RegExp(`\\[\\[x:[0-9a-fA-F]*\\]\\]|\\[\\[x:|${matcher.occurrence.source}`, matcher.occurrence.flags);
+  return text.replace(pattern, (match) => {
+    const token = /^\[\[x:([0-9a-fA-F]*)\]\]$/.exec(match);
+    if (token !== null) {
+      const hex = token[1];
+      if (hex.length > 0 && hex.length % 2 === 0 && matcher.whole.test(Buffer.from(hex, 'hex').toString('utf8'))) {
+        return `${ESCAPED_TOKEN_PREFIX}${match.slice(TOKEN_PREFIX.length)}`;
+      }
+      return match;
+    }
+    if (match.length > TOKEN_PREFIX.length && match.endsWith(']]')) return match;
+    if (match.length === TOKEN_PREFIX.length && match.toLowerCase() === TOKEN_PREFIX) return match === TOKEN_PREFIX ? ESCAPED_TOKEN_PREFIX : match;
+    return `[[x:${Buffer.from(match, 'utf8').toString('hex')}]]`;
+  });
 }
 
 export function decodeString(text: string, matcher: TermMatcher): string {
-  return text.replace(TOKEN, (token, hex: string) => {
+  const decoded = text.replace(TOKEN, (token, hex: string) => {
     if (hex.length === 0 || hex.length % 2 !== 0) return token;
     const content = Buffer.from(hex, 'hex').toString('utf8');
     return matcher.whole.test(content) ? content : token;
   });
+  return decoded.split(ESCAPED_TOKEN_PREFIX).join(TOKEN_PREFIX);
 }
 
 function isBinaryBlock(record: Record<string, unknown>): boolean {

@@ -148,9 +148,13 @@ describe('mission board live server', () => {
     const board = await startBoard(cwd);
 
     const client = await openSse(`${board.url}events`);
-    await client.waitFor('id: 0\nevent: snapshot\n');
+    await client.waitFor('event: snapshot\n');
+    const firstId = eventIdsIn(client.text(), 'snapshot')[0];
+    expect(firstId).toMatch(/^[0-9a-f]+:0$/);
     stopSession(cwd, 'Rendered the board');
-    await client.waitFor('id: 1\nevent: change\n', 3000);
+    await client.waitFor('event: change\n', 3000);
+    const changeId = eventIdsIn(client.text(), 'change')[0];
+    expect(changeId).toBe(`${firstId!.split(':')[0]}:1`);
     client.close();
   });
 
@@ -160,20 +164,49 @@ describe('mission board live server', () => {
     const board = await startBoard(cwd, { pollIntervalMs: 20 });
 
     const first = await openSse(`${board.url}events`);
-    await first.waitFor('id: 0\nevent: snapshot\n');
+    await first.waitFor('event: snapshot\n');
+    const snapshotId = eventIdsIn(first.text(), 'snapshot')[0]!;
+    const epoch = snapshotId.split(':')[0];
     stopSession(cwd, 'Rendered the board');
-    await first.waitFor('id: 1\nevent: change\n');
+    await first.waitFor('event: change\n');
+    const changeId = eventIdsIn(first.text(), 'change')[0];
+    expect(changeId).toBe(`${epoch}:1`);
     first.close();
 
-    const replay = await openSse(`${board.url}events`, { 'Last-Event-ID': '0' });
-    await replay.waitFor('id: 1\nevent: change\n');
+    const replay = await openSse(`${board.url}events`, { 'Last-Event-ID': snapshotId });
+    await replay.waitFor('event: change\n');
+    expect(replay.text()).toContain(`id: ${changeId}\nevent: change\n`);
     expect(replay.text()).not.toContain('event: snapshot');
     replay.close();
 
-    const stale = await openSse(`${board.url}events`, { 'Last-Event-ID': '9999' });
+    const stale = await openSse(`${board.url}events`, { 'Last-Event-ID': `${epoch}:9999` });
     await stale.waitFor('event: snapshot\n');
     expect(stale.text()).not.toContain('event: change');
     stale.close();
+  });
+
+  it('forces a fresh snapshot when the Last-Event-ID or page id comes from an earlier server process', async () => {
+    const cwd = makeWorkspace();
+    startSession(cwd, 'Before restart');
+    const first = await startMissionBoardServer(cwd, { host: '127.0.0.1', port: 0, pollIntervalMs: 20 });
+    const oldPage = await (await fetch(first.url)).text();
+    const oldPageId = pageIdOf(oldPage);
+    const firstClient = await openSse(`${first.url}events`);
+    await firstClient.waitFor('event: snapshot\n');
+    const oldId = eventIdsIn(firstClient.text(), 'snapshot')[0]!;
+    expect(oldId).toBe(oldPageId);
+    firstClient.close();
+    await first.close();
+
+    stopSession(cwd, 'After restart');
+    const second = await startBoard(cwd, { pollIntervalMs: 20 });
+    const client = await openSse(`${second.url}events`, { 'Last-Event-ID': oldId });
+    await client.waitFor('event: snapshot\n');
+    const newId = eventIdsIn(client.text(), 'snapshot')[0]!;
+    expect(newId).not.toBe(oldId);
+    expect(client.text()).toContain('After restart');
+    client.close();
+    expect(runPageScript(oldPage, [{ type: 'snapshot', lastEventId: newId }])).toBe(1);
   });
 
   it('answers non-GET methods with 405', async () => {
@@ -285,6 +318,19 @@ function runPageScript(html: string, events: Array<{ type: string; lastEventId: 
   return reloads;
 }
 
+function pageIdOf(html: string): string {
+  const match = /var pageId = ("(?:[^"\\]|\\.)*");/.exec(html);
+  if (!match) throw new Error('no pageId in page');
+  return JSON.parse(match[1]!) as string;
+}
+
+function eventIdsIn(text: string, event: 'snapshot' | 'change'): string[] {
+  const pattern = new RegExp(`id: ([^\\n]+)\\nevent: ${event}\\n`, 'g');
+  const ids: string[] = [];
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) ids.push(match[1]!);
+  return ids;
+}
+
 /** GET with a raw request target, which the URL parser may refuse. */
 function getTarget(port: string, target: string): Promise<number> {
   return getWithHost(port, `127.0.0.1:${port}`, target);
@@ -309,16 +355,19 @@ describe('mission board live server: request targets and the page reload', () =>
     const board = await startBoard(cwd, { pollIntervalMs: 20 });
 
     const page = await (await fetch(board.url)).text();
-    expect(page).toContain('var pageId = 0;');
-    expect(runPageScript(page, [{ type: 'snapshot', lastEventId: '0' }])).toBe(0);
+    const pageId = pageIdOf(page);
+    expect(pageId).toMatch(/^[0-9a-f]+:0$/);
+    expect(runPageScript(page, [{ type: 'snapshot', lastEventId: pageId }])).toBe(0);
 
     // A mission changes after the page was rendered and before the stream connects: the first snapshot carries the change.
     stopSession(cwd, 'Rendered the board');
     await new Promise((resolve) => { setTimeout(resolve, 150); });
     const events = await openSse(`${board.url}events`);
-    await events.waitFor('id: 1\nevent: snapshot\n');
+    await events.waitFor('event: snapshot\n');
+    const snapshotId = eventIdsIn(events.text(), 'snapshot')[0]!;
     events.close();
-    expect(runPageScript(page, [{ type: 'snapshot', lastEventId: '1' }])).toBe(1);
-    expect(runPageScript(page, [{ type: 'change', lastEventId: '1' }])).toBe(1);
+    expect(snapshotId).toBe(`${pageId.split(':')[0]}:1`);
+    expect(runPageScript(page, [{ type: 'snapshot', lastEventId: snapshotId }])).toBe(1);
+    expect(runPageScript(page, [{ type: 'change', lastEventId: snapshotId }])).toBe(1);
   });
 });

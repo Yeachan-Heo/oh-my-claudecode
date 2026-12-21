@@ -59,6 +59,8 @@ class _Editable:
     def __init__(self, acc):
         self._acc = acc
     def set_text_contents(self, text):
+        if os.environ.get('OMC_FAKE_SET_TEXT_TIMEOUT'):
+            raise RuntimeError('Timeout was reached')
         if self._acc.accepts_text:
             self._acc.text = text
 
@@ -66,6 +68,8 @@ class _Component:
     def __init__(self, acc):
         self._acc = acc
     def grab_focus(self):
+        if os.environ.get('OMC_FAKE_FOCUS_TIMEOUT'):
+            raise RuntimeError('Timeout was reached')
         log = os.environ.get('OMC_FAKE_FOCUS_LOG')
         if log:
             with open(log, 'a') as handle:
@@ -95,6 +99,8 @@ class _Action:
     def get_n_actions(self):
         return 1
     def do_action(self, index):
+        if os.environ.get('OMC_FAKE_ACTION_TIMEOUT'):
+            raise RuntimeError('Timeout was reached')
         log = os.environ.get('OMC_FAKE_ACTION_LOG')
         if log:
             with open(log, 'a') as handle:
@@ -194,6 +200,8 @@ def set_timeout(delay, timeout):
             handle.write('%d %d' % (delay, timeout))
 
 def get_desktop(index):
+    if os.environ.get('OMC_FAKE_PREFLIGHT_TIMEOUT'):
+        raise RuntimeError('Timeout was reached')
     return _desktop
 `;
 
@@ -479,6 +487,9 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
       withStandIn({ OMC_FAKE_ACTION: 'false' }, () => backend.act({ identity: { owner: 'Notes', path: '0/0/0' }, role: 'push button', name: 'Save', action: { kind: 'invoke' }, foreground: false })),
     ).rejects.toMatchObject({ code: 'write_not_applied' });
     await expect(
+      withStandIn({ OMC_FAKE_ACTION: 'true', OMC_FAKE_ACTION_TIMEOUT: '1' }, () => backend.act({ identity: { owner: 'Notes', path: '0/0/0' }, role: 'push button', name: 'Save', action: { kind: 'invoke' }, foreground: false })),
+    ).rejects.toMatchObject({ code: 'action_unknown' });
+    await expect(
       withStandIn({}, () => backend.act({ identity: { owner: 'Notes', path: '0/0/7' }, role: 'push button', name: 'Save', action: { kind: 'invoke' }, foreground: false })),
     ).rejects.toMatchObject({ code: 'element_stale' });
     await expect(
@@ -534,6 +545,19 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     expect(status).toBe(0);
     expect(body.complete).toBe(false);
     expect((body.nodes as Array<{ role: string }>).map((node) => node.role)).toEqual(['frame', 'text']);
+  });
+
+  it.skipIf(process.platform === 'win32')('reports action_unknown for a timeout after a write is dispatched, and backend_unavailable before it', () => {
+    const save = { identity: { owner: 'Notes', path: '0/0/0' }, role: 'push button', name: 'Save', action: { kind: 'invoke' } };
+    const timedOut = runHelper('act', save, '', { OMC_FAKE_ACTION: 'true', OMC_FAKE_ACTION_TIMEOUT: '1' });
+    expect(timedOut.status).toBe(1);
+    expect(timedOut.body).toMatchObject({ error: 'action_unknown', message: expect.stringContaining('may have been applied') });
+    const setText = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'set_text', text: 'hello' }, foreground: false }, '', { OMC_FAKE_SET_TEXT_TIMEOUT: '1' });
+    expect(setText.body).toMatchObject({ error: 'action_unknown' });
+    const focus = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'focus' }, foreground: false }, '', { OMC_FAKE_FOCUS_TIMEOUT: '1' });
+    expect(focus.body).toMatchObject({ error: 'action_unknown' });
+    const preflight = runHelper('act', save, '', { OMC_FAKE_ACTION: 'true', OMC_FAKE_PREFLIGHT_TIMEOUT: '1' });
+    expect(preflight.body).toMatchObject({ error: 'backend_unavailable' });
   });
 
   it.skipIf(process.platform === 'win32')('refuses an invoke when do_action returns false, and accepts one that returns true', () => {

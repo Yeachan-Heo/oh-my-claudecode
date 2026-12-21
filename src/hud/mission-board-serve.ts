@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { redactTokens } from '../notifications/redact.js';
@@ -106,6 +106,7 @@ export async function startMissionBoardServer(
   let latest = readView(directory);
   let hashes = missionHashes(latest.missions);
   let latestId = 0;
+  const epoch = randomBytes(8).toString('hex');
   const events: ChangeEvent[] = [];
   const clients = new Set<ServerResponse>();
 
@@ -119,7 +120,7 @@ export async function startMissionBoardServer(
     const event: ChangeEvent = { id: latestId, data: JSON.stringify(state) };
     events.push(event);
     if (events.length > EVENT_BUFFER_SIZE) events.shift();
-    for (const client of clients) writeSse(client, event.id, 'change', event.data);
+    for (const client of clients) writeSse(client, formatEventId(epoch, event.id), 'change', event.data);
   };
 
   let lastFailure: string | undefined;
@@ -159,12 +160,12 @@ export async function startMissionBoardServer(
       res.end();
       return;
     }
-    const lastId = parseLastEventId(req.headers['last-event-id']);
+    const lastId = parseLastEventId(req.headers['last-event-id'], epoch);
     if (lastId === undefined || !canReplay(lastId)) {
-      writeSse(res, latestId, 'snapshot', JSON.stringify(latest));
+      writeSse(res, formatEventId(epoch, latestId), 'snapshot', JSON.stringify(latest));
     } else {
       for (const event of events) {
-        if (event.id > lastId) writeSse(res, event.id, 'change', event.data);
+        if (event.id > lastId) writeSse(res, formatEventId(epoch, event.id), 'change', event.data);
       }
     }
     clients.add(res);
@@ -196,7 +197,7 @@ export async function startMissionBoardServer(
     }
     switch (url.pathname) {
       case '/':
-        send(res, 200, 'text/html; charset=utf-8', renderPage(latest, latestId), { 'Content-Security-Policy': PAGE_CSP });
+        send(res, 200, 'text/html; charset=utf-8', renderPage(latest, formatEventId(epoch, latestId)), { 'Content-Security-Policy': PAGE_CSP });
         return;
       case '/snapshot':
         send(res, 200, 'application/json; charset=utf-8', JSON.stringify(latest));
@@ -266,8 +267,16 @@ function hostName(header: string | undefined): string {
   return match?.[1] ?? '';
 }
 
-function parseLastEventId(value: string | string[] | undefined): number | undefined {
-  return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : undefined;
+function formatEventId(epoch: string, id: number): string {
+  return `${epoch}:${id}`;
+}
+
+function parseLastEventId(value: string | string[] | undefined, epoch: string): number | undefined {
+  if (typeof value !== 'string') return undefined;
+  const prefix = `${epoch}:`;
+  if (!value.startsWith(prefix)) return undefined;
+  const counter = value.slice(prefix.length);
+  return /^\d+$/.test(counter) ? Number(counter) : undefined;
 }
 
 function sameSecret(candidate: string, expected: string): boolean {
@@ -292,7 +301,7 @@ function send(
   res.end(body);
 }
 
-function writeSse(res: ServerResponse, id: number, event: 'change' | 'snapshot', data: string): void {
+function writeSse(res: ServerResponse, id: string, event: 'change' | 'snapshot', data: string): void {
   // JSON.stringify output has no raw line breaks, so one data line carries the whole payload.
   res.write(`id: ${id}\nevent: ${event}\ndata: ${data}\n\n`);
 }
@@ -321,7 +330,7 @@ function renderMission(mission: MissionBoardMission): string {
 
 // The page reloads when the stream reports a change, and when a snapshot carries another id than the page was rendered with:
 // a change between the page and the connect is then shown, not missed.
-function renderPage(state: MissionBoardState, id: number): string {
+function renderPage(state: MissionBoardState, pageId: string): string {
   const missions = state.missions.length > 0
     ? state.missions.map(renderMission).join('\n')
     : '<p>(no active missions)</p>';
@@ -339,9 +348,9 @@ function renderPage(state: MissionBoardState, id: number): string {
     missions,
     '<script>',
     '(function () {',
-    `  var pageId = ${id};`,
+    `  var pageId = ${JSON.stringify(pageId)};`,
     "  var source = new EventSource('events' + location.search);",
-    "  source.addEventListener('snapshot', function (event) { if (event.lastEventId !== String(pageId)) location.reload(); });",
+    "  source.addEventListener('snapshot', function (event) { if (event.lastEventId !== pageId) location.reload(); });",
     "  source.addEventListener('change', function () { location.reload(); });",
     '})();',
     '</script>',
