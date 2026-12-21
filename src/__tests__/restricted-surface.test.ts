@@ -72,12 +72,16 @@ describe('restricted surface arguments', () => {
     });
   });
 
-  it('adds the servers of the project config once each, sorted', () => {
-    writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.linear]\ncommand = "a"\n');
+  it('switches off the Codex home servers only, once each and sorted; a project server stays on and is noted', () => {
+    writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.omc]\ncommand = "o"\n[mcp_servers.linear]\ncommand = "a"\n');
     mkdirSync(join(cwd, '.codex'), { recursive: true });
     writeFileSync(join(cwd, '.codex', 'config.toml'), '[mcp_servers.github]\ncommand = "b"\n[mcp_servers.linear]\ncommand = "c"\n');
 
-    expect(codexMcpServers({ env, cwd })).toEqual({ names: ['github', 'linear'], skipped: [] });
+    expect(codexMcpServers({ env, cwd })).toEqual({
+      names: ['linear', 'omc'],
+      skipped: ['project codex config: server "github" stays on (only the Codex home config is switched off)'],
+    });
+    expect(codexRestrictArgs({ env, cwd }).args).not.toContain('mcp_servers.github.enabled=false');
   });
 
   it('reads a quoted server name and reports a name outside the simple form as skipped', () => {
@@ -108,21 +112,26 @@ describe('restricted surface arguments', () => {
     });
   });
 
-  it('skips an unreadable Codex config with its error code and keeps the other servers', () => {
+  it('skips an unreadable Codex config with its error code and notes the project server that stays on', () => {
     mkdirSync(join(codexHome, 'config.toml'));
     mkdirSync(join(cwd, '.codex'), { recursive: true });
     writeFileSync(join(cwd, '.codex', 'config.toml'), '[mcp_servers.linear]\ncommand = "b"\n');
 
     expect(codexRestrictArgs({ env: { CODEX_HOME: codexHome }, cwd })).toEqual({
-      args: ['-c', 'mcp_servers.linear.enabled=false', ...CODEX_TAIL],
-      skipped: ['codex home config unreadable (EISDIR)'],
+      args: CODEX_TAIL,
+      skipped: [
+        'codex home config unreadable (EISDIR)',
+        'project codex config: server "linear" stays on (only the Codex home config is switched off)',
+      ],
     });
   });
 
   it('fails on an unreadable Codex config only when OMC_RESTRICTED_SURFACE is set to 1 explicitly', () => {
     mkdirSync(join(codexHome, 'config.toml'));
 
-    expect(() => codexRestrictArgs({ env, cwd })).toThrow(/EISDIR/);
+    expect(() => codexRestrictArgs({ env, cwd })).toThrow(
+      /^codex home config unreadable \(EISDIR\): OMC_RESTRICTED_SURFACE=1 needs it readable$/,
+    );
     expect(readOnlyRestriction('codex', { env: { CODEX_HOME: codexHome }, cwd, defaultOn: true })).toEqual({
       args: CODEX_TAIL,
       skipped: ['codex home config unreadable (EISDIR)'],

@@ -303,6 +303,38 @@ describe('read profile for roles without Write and Edit', () => {
       ).not.toContain('--strict-mcp-config');
     });
   });
+
+  it('claude read role on win32 passes the empty configuration as a file in the state root', () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), 'worker-permissions-win32-'));
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      withEnv(GUARDED_ENV, () => {
+        const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot });
+        const file = args[args.indexOf('--mcp-config') + 1];
+        expect(file).toBe(join(stateRoot, 'claude-empty-mcp.json'));
+        expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ mcpServers: {} });
+        expect(args).not.toContain('{"mcpServers":{}}');
+      });
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('codex read role with OMC_RESTRICTED_SURFACE=1 fails with a readable message when the Codex config cannot be read', () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'worker-permissions-explicit-'));
+    try {
+      mkdirSync(join(codexHome, 'config.toml'));
+      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '1' }, () => {
+        expect(() => buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'critic' })).toThrow(
+          /^codex home config unreadable \(EISDIR\): OMC_RESTRICTED_SURFACE=1 needs it readable$/,
+        );
+      });
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('probe profile', () => {

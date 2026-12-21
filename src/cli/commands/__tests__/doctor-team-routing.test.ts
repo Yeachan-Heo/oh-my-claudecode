@@ -287,7 +287,7 @@ describe('team worker permission posture', () => {
         'read roles: codex home config unreadable (EISDIR)',
       ]);
       expect(readRoleLines({ CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '1' }, '/nonexistent-repo')).toEqual([
-        expect.stringContaining('read roles: codex config unreadable (EISDIR'),
+        expect.stringContaining('read roles: codex home config unreadable (EISDIR): OMC_RESTRICTED_SURFACE=1 needs it readable'),
       ]);
     } finally {
       rmSync(codexHome, { recursive: true, force: true });

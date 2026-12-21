@@ -45,10 +45,30 @@ describe('scanCodexMcpServers', () => {
     expect(scan.skipped).toEqual(['line 2 is an mcp_servers header that cannot be parsed']);
   });
 
-  it('does not report array tables, other sections or a bare mcp_servers table', () => {
+  it('does not report array tables or other sections, but reports a bare mcp_servers table by line number', () => {
     const scan = scanCodexMcpServers('[[mcp_servers.listed]]\n[profiles.review]\n[mcp_servers]\n');
 
     expect(scan.names.size).toBe(0);
+    expect(scan.skipped).toEqual(['line 3 sets mcp_servers in a form that is not switched off']);
+  });
+
+  it('reports mcp_servers set as a dotted key, an inline table or in a profile table, by line number', () => {
+    const scan = scanCodexMcpServers(
+      'mcp_servers.github.command = "npx"\n[profiles.review]\nmcp_servers = {}\n[profiles.review.mcp_servers.x]\ncommand = "a"\n',
+    );
+
+    expect(scan.names.size).toBe(0);
+    expect(scan.skipped).toEqual([
+      'line 1 sets mcp_servers in a form that is not switched off',
+      'line 3 sets mcp_servers in a form that is not switched off',
+      'line 4 sets mcp_servers in a form that is not switched off',
+    ]);
+  });
+
+  it('does not read a header-like line inside a multiline string as a table', () => {
+    const scan = scanCodexMcpServers('notes = """\n[mcp_servers.fake]\n"""\n[mcp_servers.real]\ncommand = "a"\n');
+
+    expect([...scan.names]).toEqual(['real']);
     expect(scan.skipped).toEqual([]);
   });
 });
