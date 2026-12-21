@@ -601,4 +601,40 @@ describe("persistent-mode Stop progress with tool errors", () => {
       fs.rmSync(sessionDir, { recursive: true, force: true });
     }
   });
+
+  it("ignores a legacy HOME session when OMC_STATE_DIR selects another store", async () => {
+    const sid = "legacy-home-override";
+    const root = await stateRoot();
+    const centralSessionDir = path.join(root, "state", "sessions", sid);
+    const homeSessionDir = path.join(HOME_DIR, ".omc", "state", "sessions", sid);
+    try {
+      fs.mkdirSync(centralSessionDir, { recursive: true });
+      fs.mkdirSync(homeSessionDir, { recursive: true });
+      fs.writeFileSync(path.join(centralSessionDir, "ralph-state.json"), JSON.stringify({
+        active: false,
+        session_id: sid,
+        project_path: PROJECT,
+      }));
+      const homeSessionFile = path.join(homeSessionDir, "ralph-state.json");
+      const homeSessionBody = JSON.stringify({
+        active: true,
+        session_id: sid,
+        project_path: PROJECT,
+        started_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        current_phase: "executing",
+        prompt: "continue the task",
+      });
+      fs.writeFileSync(homeSessionFile, homeSessionBody);
+
+      const r = runHook({}, sid, { transcript_path: writeTranscript(sid) });
+
+      expect(r.status).toBe(0);
+      expect(json(r).decision).toBeUndefined();
+      expect(fs.readFileSync(homeSessionFile, "utf8")).toBe(homeSessionBody);
+    } finally {
+      fs.rmSync(centralSessionDir, { recursive: true, force: true });
+      fs.rmSync(homeSessionDir, { recursive: true, force: true });
+    }
+  });
 });

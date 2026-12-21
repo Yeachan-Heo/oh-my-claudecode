@@ -836,7 +836,7 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
         } catch { /* best-effort */ }
 
         try {
-          recordMissionAgentStart(directory, {
+          recordMissionAgentStart(input.cwd, {
             sessionId: input.session_id,
             agentId: input.agent_id,
             agentType: input.agent_type,
@@ -1344,7 +1344,7 @@ export function processSubagentStop(
         } catch { /* best-effort */ }
 
         try {
-          recordMissionAgentStop(directory, {
+          recordMissionAgentStop(input.cwd, {
             sessionId: input.session_id,
             agentId: input.agent_id,
             success: succeeded,

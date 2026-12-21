@@ -78,6 +78,29 @@ describe('omc tmp', () => {
     expect(runTmpCommand('forget', { cwd: subdir, filePath: file })).toContain('Forgot 1');
   });
 
+  it('keeps legacy subdirectory records visible across all actions', () => {
+    const repo = join(root, 'repo-legacy');
+    mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const subdir = join(repo, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    const legacyState = join(subdir, '.omc', 'state');
+    const testFile = makeFile('test_legacy_sub.py');
+    const oldTemp = makeFile('tmp_legacy_old.txt');
+    trackTempFile({ stateDir: legacyState, sessionId: 'sLegacy', filePath: testFile });
+    trackTempFile({ stateDir: legacyState, sessionId: 'sLegacy', filePath: oldTemp, now: new Date(Date.now() - 8 * DAY_MS) });
+
+    expect(runTmpCommand('status', { cwd: subdir })).toContain('test_legacy_sub.py');
+    expect(runTmpCommand('dry-run', { cwd: subdir })).toContain('tmp_legacy_old.txt');
+    expect(existsSync(oldTemp)).toBe(true);
+
+    expect(runTmpCommand('clean', { cwd: subdir })).toContain('tmp_legacy_old.txt');
+    expect(existsSync(oldTemp)).toBe(false);
+
+    expect(runTmpCommand('forget', { cwd: subdir, filePath: testFile })).toContain('Forgot 1');
+    expect(runTmpCommand('status', { cwd: subdir })).not.toContain('test_legacy_sub.py');
+  });
+
   it('forget removes the row and keeps the file', () => {
     const file = makeFile('test_f.py');
     trackTempFile({ stateDir, sessionId: 'sA', filePath: file });

@@ -33,7 +33,7 @@ import {
   releaseFileLockSync,
   lockPathFor,
 } from "../../../lib/file-lock.js";
-import { readMissionBoardState } from "../../../hud/mission-board.js";
+import { readMissionBoardState, recordMissionAgentStart } from "../../../hud/mission-board.js";
 import { readReplayEvents, getReplaySummary } from "../session-replay.js";
 
 describe("subagent-tracker", () => {
@@ -1915,6 +1915,62 @@ describe("subagent-tracker", () => {
       expect(afterFlush.agents.map((a) => a.agent_id)).toContain(
         "ag-concurrent-peer",
       );
+    });
+  });
+
+  describe("mission board legacy subdirectory snapshots", () => {
+    it("keeps pre-upgrade and new agents in one normalized snapshot", () => {
+      const repo = join(testDir, "repo-legacy-mission");
+      mkdirSync(repo, { recursive: true });
+      const subdir = join(repo, "packages", "app");
+      mkdirSync(subdir, { recursive: true });
+      const sid = "sess-legacy-mission-cwd";
+
+      execFileSync("git", ["init", "-q"], { cwd: repo });
+
+      // Pre-upgrade snapshot in the original-cwd store at the subdirectory.
+      recordMissionAgentStart(repo, {
+        sessionId: sid,
+        agentId: "ag-legacy-a",
+        agentType: "oh-my-claudecode:executor",
+        parentMode: "none",
+        taskDescription: "legacy task",
+      }, sid);
+      const normalized = join(repo, ".omc", "state", "sessions", sid, "mission-state.json");
+      const legacyDir = join(subdir, ".omc", "state", "sessions", sid);
+      mkdirSync(legacyDir, { recursive: true });
+      writeFileSync(join(legacyDir, "mission-state.json"), readFileSync(normalized));
+      rmSync(normalized);
+
+      const hookInput = {
+        session_id: sid,
+        transcript_path: join(subdir, "transcript.jsonl"),
+        cwd: subdir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStart" as const,
+        agent_type: "oh-my-claudecode:executor",
+      };
+      processSubagentStart({ ...hookInput, agent_id: "ag-new-b", prompt: "new task" });
+      flushPendingWrites();
+
+      const started = readMissionBoardState(repo, sid)?.missions.find((m) => m.id === `session:${sid}:none`);
+      const startedStatuses = Object.fromEntries(started?.agents.map((a) => [a.ownership, a.status]) ?? []);
+      expect(startedStatuses["ag-legacy-a"]).toBe("running");
+      expect(startedStatuses["ag-new-b"]).toBe("running");
+
+      processSubagentStop({
+        ...hookInput,
+        hook_event_name: "SubagentStop" as const,
+        agent_id: "ag-legacy-a",
+        output: "done",
+        success: true,
+      });
+      flushPendingWrites();
+
+      const stopped = readMissionBoardState(repo, sid)?.missions.find((m) => m.id === `session:${sid}:none`);
+      const stoppedStatuses = Object.fromEntries(stopped?.agents.map((a) => [a.ownership, a.status]) ?? []);
+      expect(stoppedStatuses["ag-legacy-a"]).toBe("done");
+      expect(stoppedStatuses["ag-new-b"]).toBe("running");
     });
   });
 

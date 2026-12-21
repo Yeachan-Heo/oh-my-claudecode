@@ -357,14 +357,23 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
     return { readPath: legacy, writePath: legacy, sessionScopedPath: null, legacyPath: legacy };
   }
   const sessionScoped = join(omcRoot, 'state', 'sessions', sessionId, fileName);
-  const legacyHomeSession = join(resolve(homedir()), '.omc', 'state', 'sessions', sessionId, fileName);
+  // The HOME session fallback only covers the standalone workspace-marker
+  // relocation: a marker-rooted, non-git workspace whose pre-marker state
+  // lived in ~/.omc. A configured OMC_STATE_DIR or a git repo already picked
+  // its own store, so a leftover HOME file must never override it.
+  const workspaceRoot = !process.env.OMC_STATE_DIR && !findGitRootFs(directory)
+    ? findWorkspaceRoot(directory)
+    : null;
+  const legacyHomeSession = workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)
+    ? join(resolve(homedir()), '.omc', 'state', 'sessions', sessionId, fileName)
+    : null;
   // effectiveRead probes the session-scoped file first, then an owner-matched
   // legacy HOME session file, and only then the unscoped legacy path.
   const readPath = existsSync(sessionScoped)
     ? sessionScoped
-    : (existsSync(legacyHomeSession) ? legacyHomeSession : legacy);
+    : (legacyHomeSession && existsSync(legacyHomeSession) ? legacyHomeSession : legacy);
   const sessionScopedPath = existsSync(sessionScoped)
     ? sessionScoped
-    : (existsSync(legacyHomeSession) ? legacyHomeSession : sessionScoped);
+    : (legacyHomeSession && existsSync(legacyHomeSession) ? legacyHomeSession : sessionScoped);
   return { readPath, writePath: sessionScoped, sessionScopedPath, legacyPath: legacy };
 }
