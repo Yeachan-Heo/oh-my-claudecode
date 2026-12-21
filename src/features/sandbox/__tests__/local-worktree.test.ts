@@ -195,7 +195,26 @@ describe('local_worktree sandbox provider', () => {
 
     expect(readFileSync(join(branch.location, 'b.txt'), 'utf8')).toBe('untracked\n');
     expect(git(branch.location, ['ls-files', '-v', 'b.txt'])).toBe('H b.txt');
+    expect(git(branch.location, ['config', '--bool', 'core.sparseCheckout'])).toBe('false');
+    // An ordinary staging command in the fork must include the materialized file.
+    writeFileSync(join(branch.location, 'b.txt'), 'edited in the fork\n');
+    git(branch.location, ['add', '-A']);
+    expect(git(branch.location, ['diff', '--cached', '--name-only'])).toContain('b.txt');
     provider.destroy(branch.branch_isolation_id);
+  });
+
+  it('rejects an untracked embedded Git repository', () => {
+    const nested = join(repo, 'nested');
+    git(repo, ['init', '-q', nested]);
+    git(nested, ['config', 'user.email', 'owner@example.invalid']);
+    git(nested, ['config', 'user.name', 'owner']);
+    writeFileSync(join(nested, 'n.txt'), 'nested\n');
+    git(nested, ['add', 'n.txt']);
+    git(nested, ['commit', '-q', '-m', 'init']);
+    const provider = createLocalWorktreeProvider(repo);
+
+    expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('embedded_repository');
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
   });
 
   it('rejects a fork of an unknown snapshot', () => {
@@ -464,6 +483,28 @@ describe('local_worktree sandbox provider', () => {
     expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(snapshot.snapshot_id);
 
     expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+  });
+
+  it('restores the shadow ref when the registry cannot be saved after destroy', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    provider.release(snapshot.snapshot_id);
+    const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
+    mkdirSync(blocker, { recursive: true });
+    try {
+      expect(() => provider.destroy(branch.branch_isolation_id)).toThrow();
+    } finally {
+      rmSync(blocker, { recursive: true, force: true });
+    }
+
+    expect(existsSync(branch.location)).toBe(false);
+    expect(provider.list().branches.map((item) => item.branch_isolation_id)).toContain(branch.branch_isolation_id);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(snapshot.snapshot_id);
+
+    // The worktree is already gone, so the retry must clean up through the branch record alone.
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
     expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
   });
 

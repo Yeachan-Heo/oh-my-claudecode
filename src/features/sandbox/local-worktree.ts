@@ -158,6 +158,21 @@ function unpublishedSubmodules(root: string, timeoutMs?: number): string[] {
   return unpublished;
 }
 
+/**
+ * Untracked directories that are Git repositories of their own. A shadow commit records only a gitlink for one, and
+ * without a .gitmodules mapping a fork has no way to fetch its contents.
+ */
+function embeddedRepositories(root: string, timeoutMs?: number): string[] {
+  const status = git(root, ['status', '--porcelain=v2', '-z', '--untracked-files=normal', '--ignore-submodules=none'], timeoutMs);
+  const embedded: string[] = [];
+  for (const record of status.split('\0')) {
+    if (!record.startsWith('? ')) continue;
+    const path = record.slice(2);
+    if (existsSync(join(root, path, '.git'))) embedded.push(path);
+  }
+  return embedded;
+}
+
 /** Keeps the shadow commit reachable only through holders: deleting its ref is what lets it go. */
 function removeShadowRef(root: string, nativeRef: string, timeoutMs?: number): void {
   git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`], timeoutMs);
@@ -181,7 +196,11 @@ function isSparseCheckout(root: string, timeoutMs?: number): boolean {
  * Fills a fork with every path the snapshot holds. A sparse checkout would otherwise leave files outside its cone
  * out of the branch, and their skip-worktree bits would hide later edits, so those bits are cleared too.
  */
-function materializeWorktree(location: string, ref: string, timeoutMs?: number): void {
+function materializeWorktree(root: string, location: string, ref: string, timeoutMs?: number): void {
+  // Per-worktree config turns sparsity off for the fork without changing the parent; a sparse fork would silently
+  // ignore edits to the files materialized below.
+  git(root, ['config', 'extensions.worktreeConfig', 'true'], timeoutMs);
+  git(location, ['config', '--worktree', 'core.sparseCheckout', 'false'], timeoutMs);
   git(location, ['restore', '--ignore-skip-worktree-bits', '--source', ref, '--worktree', '--', '.'], timeoutMs);
   const skipWorktree = git(location, ['ls-files', '-v', '-z'], timeoutMs)
     .split('\0')
@@ -253,6 +272,13 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
             `submodule worktree is at a commit no remote ref contains: ${unpublished.join(', ')}; push or fetch it, then snapshot again`,
           );
         }
+        const embedded = embeddedRepositories(root, gitTimeoutMs);
+        if (embedded.length > 0) {
+          throw new SandboxError(
+            'embedded_repository',
+            `untracked Git repositories have no submodule mapping a fork could use: ${embedded.join(', ')}; add them as submodules or move them out of the worktree, then snapshot again`,
+          );
+        }
         // The label carries the worktree key: linked worktrees share refs/omc/checkpoints, and two of them can build
         // the same tree in the same second. The key keeps their shadow commits apart, while a repeated snapshot of an
         // unchanged tree in one worktree keeps its commit.
@@ -304,7 +330,7 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         const location = join(sandboxesRoot, branchIsolationId);
         try {
           git(root, ['worktree', 'add', '--detach', location, found.ref], gitTimeoutMs);
-          if (isSparseCheckout(root, gitTimeoutMs)) materializeWorktree(location, found.ref, gitTimeoutMs);
+          if (isSparseCheckout(root, gitTimeoutMs)) materializeWorktree(root, location, found.ref, gitTimeoutMs);
         } catch (error) {
           // A checkout hook can fail or block after git has created and registered the worktree; nothing else would
           // remove it. Cleanup keeps the normal bound, not a shortened one, so a timeout can still be cleaned up.

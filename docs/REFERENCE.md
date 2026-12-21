@@ -1516,7 +1516,7 @@ stopomc
 | `sandbox_release`  | ✅ Implemented (off by default) | Drop the parent's hold on a snapshot. |
 | `sandbox_list`     | ✅ Implemented (off by default) | List this repository's snapshots and branches. |
 
-> **Note**: The sandbox tools are registered only when the opt-in `sandbox` group is enabled with `OMC_ENABLE_TOOLS=sandbox` (default off). A snapshot captures tracked, modified and untracked files as an OMC checkpoint; a submodule worktree with changes is refused as `dirty_submodule`, an initialized submodule at a commit its remote-tracking refs do not contain is refused as `unpublished_submodule`, and a branch path that resolves outside `.omc/sandboxes/` is refused as `unsafe_branch_location`. See [MCP Tools — Sandbox](./TOOLS.md#sandbox) for arguments and limits.
+> **Note**: The sandbox tools are registered only when the opt-in `sandbox` group is enabled with `OMC_ENABLE_TOOLS=sandbox` (default off). A snapshot captures tracked, modified and untracked files as an OMC checkpoint; a submodule worktree with changes is refused as `dirty_submodule`, an initialized submodule at a commit its remote-tracking refs do not contain is refused as `unpublished_submodule`, an untracked embedded Git repository is refused as `embedded_repository`, and a branch path that resolves outside `.omc/sandboxes/` is refused as `unsafe_branch_location`. See [MCP Tools — Sandbox](./TOOLS.md#sandbox) for arguments and limits.
 
 ---
 

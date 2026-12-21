@@ -621,9 +621,11 @@ provider.list(): SandboxListing;
   last holder goes.
 - Every worktree keeps its registry at `.omc/state/sandbox/registry-<key>.json`. Linked worktrees share Git refs but
   not the registry, so the shadow commit label carries the worktree key and their snapshots never share a ref.
-- A snapshot refuses a submodule worktree with modified or untracked files (`dirty_submodule`) and an initialized
-  submodule at a commit that no remote-tracking ref contains (`unpublished_submodule`): a fork could not reproduce
-  either state from the submodule's remote.
+- A snapshot refuses a submodule worktree with modified or untracked files (`dirty_submodule`), an initialized
+  submodule at a commit that no remote-tracking ref contains (`unpublished_submodule`), and an untracked embedded
+  Git repository without a `.gitmodules` mapping (`embedded_repository`): a fork could not reproduce those states.
+- A fork of a sparse checkout disables sparsity for its own worktree and materializes every captured file, so the
+  branch behaves like a normal checkout without changing the parent.
 - `destroy` refuses a registry location outside `.omc/sandboxes/`, including a symlink that resolves outside it
   (`unsafe_branch_location`).
 - `gitTimeoutMs` bounds every git call (default 60 s); a blocking checkout hook fails the command with `git_failed`

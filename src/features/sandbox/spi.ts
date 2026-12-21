@@ -55,6 +55,7 @@ export type SandboxErrorCode =
   | 'registry_invalid'
   | 'dirty_submodule'
   | 'unpublished_submodule'
+  | 'embedded_repository'
   | 'unsafe_branch_location';
 
 export class SandboxError extends Error {
