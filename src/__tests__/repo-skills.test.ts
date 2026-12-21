@@ -202,6 +202,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
   let noLogDir: string;
   let defaultDir: string;
   let githubDir: string;
+  let enterpriseDir: string;
   let failDir: string;
 
   beforeAll(() => {
@@ -213,6 +214,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     noLogDir = join(root, 'gh-no-log');
     defaultDir = join(root, 'gh-default');
     githubDir = join(root, 'gh-github');
+    enterpriseDir = join(root, 'gh-enterprise');
     failDir = join(root, 'gh-fail');
     writeFakeGh(okDir, { open: THREE_OPEN_PRS, merged: [] });
     writeFakeGh(mergedDir, {
@@ -231,6 +233,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     writeFakeGh(noLogDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, false);
     writeFakeGh(defaultDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'https://ghe.one/alpha/one');
     writeFakeGh(githubDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'https://github.com/alpha/one');
+    writeFakeGh(enterpriseDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'https://ghe.corp/alpha/one');
   });
 
   afterAll(() => {
@@ -365,6 +368,18 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(series).toContain(stateDir);
     expect(series).toContain(`repo-health/${seriesDirectory(resolve(plain), basename(plain))}/metrics-timeseries.csv`);
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('resolves the host gh uses for an unqualified GH_REPO', () => {
+    const stateDir = join(root, 'enterprise-state');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: 'alpha/one', OMC_STATE_DIR: stateDir, PATH: `${enterpriseDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('ghe_corp_alpha_one-');
+    expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
   it('canonicalizes an unqualified GH_REPO to the same host as gh repo view', () => {

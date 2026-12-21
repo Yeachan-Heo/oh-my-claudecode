@@ -6,10 +6,10 @@
 // Default --date: the last completed UTC day, so its seven-day window is complete.
 // Default FILE: repo-health/<repository-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
-// <repository-id> follows the repository gh queries: GH_REPO (with GH_HOST when the target is unqualified) when
-// set, else the repository `gh repo view` reports (so `gh repo set-default` is honored), else the Git top-level
-// directory name and a short hash of its path, so repositories that share one workspace state root keep separate
-// series. The collector prints the written file on success.
+// <repository-id> follows the repository gh queries: GH_REPO when set (an unqualified target takes GH_HOST, else
+// the host gh resolves for it), else the repository `gh repo view` reports (so `gh repo set-default` is honored),
+// else the Git top-level directory name and a short hash of its path, so repositories that share one workspace
+// state root keep separate series. The collector prints the written file on success.
 // Merge windows are UTC days: the 7 days that end on --date.
 // A rerun for a date that already has a row replaces that row atomically, so one date stays one sample.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
@@ -79,22 +79,33 @@ function repositoryRoot(directory) {
   return resolve(directory);
 }
 
+// The host, owner and repository from a gh repository URL.
+function repoFromUrl(url) {
+  const match = typeof url === 'string' && url.match(/^[a-z]+:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?$/i);
+  return match ? `${match[1]}/${match[2]}/${match[3]}` : null;
+}
+
+// The repository `gh repo view` reports; with a target, gh resolves it against the effective default host.
+function viewRepo(repo) {
+  try {
+    const args = repo ? ['repo', 'view', repo, '--json', 'url'] : ['repo', 'view', '--json', 'url'];
+    return repoFromUrl(ghJson(args).url);
+  } catch {
+    return null;
+  }
+}
+
 // The repository gh will query: GH_REPO overrides the local checkout, and a local checkout falls back to the
 // repository gh reports, which follows `gh repo set-default`, before the working directory.
 function ghTarget() {
   const ghRepo = process.env.GH_REPO?.trim();
   if (ghRepo) {
-    const host = process.env.GH_HOST?.trim() || 'github.com';
-    return ghRepo.split('/').length < 3 && host ? `${host}/${ghRepo}` : ghRepo;
+    if (ghRepo.split('/').length >= 3) return ghRepo;
+    const host = process.env.GH_HOST?.trim();
+    if (host) return `${host}/${ghRepo}`;
+    return viewRepo(ghRepo) ?? `github.com/${ghRepo}`;
   }
-  try {
-    const { url } = ghJson(['repo', 'view', '--json', 'url']);
-    const match = typeof url === 'string' && url.match(/^[a-z]+:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?$/i);
-    if (match) return `${match[1]}/${match[2]}/${match[3]}`;
-  } catch {
-    // No repository gh can resolve: key the series by the local checkout.
-  }
-  return null;
+  return viewRepo(null);
 }
 
 // The series identity follows the repository gh queries: GH_REPO overrides the local checkout.
