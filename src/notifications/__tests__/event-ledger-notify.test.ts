@@ -20,6 +20,7 @@ vi.mock("../config.js", () => ({
   getVerbosity: () => "session",
   getTmuxTailLines: () => 15,
   isEventAllowedByVerbosity: () => mockEventAllowed(),
+  isCompactionEventSwitchedOn: () => false,
   shouldIncludeTmuxTail: () => false,
 }));
 
