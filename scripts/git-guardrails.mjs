@@ -405,8 +405,11 @@ function wrapperOption(spec, a) {
   return undefined;
 }
 
-// NAME=v, NAME+=v and NAME[i]=v: bash takes each as a prefix word before the command word.
-const isAssignment = (word) => /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(word);
+// NAME=v, NAME+=v and NAME[i]=v: bash takes each as a prefix word before the command word. A subscript may nest or escape brackets,
+// so it runs to the last `]` before the `=`. A longer word counts as an assignment when it opens a subscript: a false match only blocks more,
+// and the scan stays linear in the word length.
+const isAssignment = (word) =>
+  (word.length > 512 ? /^[A-Za-z_][A-Za-z0-9_]*\[/ : /^[A-Za-z_][A-Za-z0-9_]*(\[[\s\S]*\])?\+?=/).test(word);
 const shellWord = (word) => `'${word.replace(/'/g, "'\\''")}'`;
 const joinTexts = (first, second) => (first === undefined ? second : `${first}\n${second}`);
 // The text env -S splits: a backslash and an underscore is a separator of arguments (the same reading as the /dev guard).

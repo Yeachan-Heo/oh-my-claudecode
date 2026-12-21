@@ -254,6 +254,9 @@ describe('git-guardrails hook', () => {
     ['{ A+=1 git push; }', 'git push'],
     ['A[1]=x git push', 'git push'],
     ['{ A[1]=x git push; }', 'git push'],
+    // A subscript with a nested or an escaped ']' is still an assignment prefix: bash runs git push after it.
+    ['A[x[1]]=7 git push', 'git push'],
+    ['{ A[1\\]]=x git push; }', 'git push'],
     ['env A+=1 git push', 'git push'],
     // A brace group as the command of shell -c text and of an if body: bash runs git push. A quoted `{` and a brace
     // group under a wrapper (sudo, env, exec, nohup) name a command that fails, so git does not run; they are pinned
