@@ -39,6 +39,12 @@ function postTool(session: string, payload: Record<string, unknown>, mode?: stri
     TMPDIR: tmpRoot,
     CLAUDE_CONFIG_DIR: join(home, '.claude'),
     OMC_QUIET: '1',
+    // The state root and the hook switches of the developer's shell must not move the state the assertions read.
+    OMC_STATE_DIR: '',
+    OMC_HOME: join(root, 'omc-home'),
+    CLAUDE_PLUGIN_ROOT: '',
+    DISABLE_OMC: '',
+    OMC_SKIP_HOOKS: '',
   };
   delete env.OMC_TEMP_CLEANUP;
   if (mode !== undefined) env.OMC_TEMP_CLEANUP = mode;
@@ -140,6 +146,17 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     const control = file(work, 'test_control.py');
     created('hook-control', control);
     expect(trackedEntries('hook-control').map((entry) => entry.path)).toEqual([realpathSync(control)]);
+  });
+
+  it('does not track a test file that a Write call created outside the temp dir, with no git tree around it', () => {
+    // root/outside is outside the hook's TMPDIR and has no .git above it: only the containment rule refuses it.
+    const outside = file(join(root, 'outside'), 'test_o.py');
+    created('hook-outside', outside);
+    expect(trackedEntries('hook-outside')).toEqual([]);
+
+    const control = file(work, 'test_outside_control.py');
+    created('hook-outside', control);
+    expect(trackedEntries('hook-outside').map((entry) => entry.path)).toEqual([realpathSync(control)]);
   });
 
   it('does not track a test file in a project without git under the temp dir', () => {

@@ -47,6 +47,8 @@ Recommend who should review a pull request and, with consent, request exactly on
      --repo-path <checkout> --base-ref <base> [same options as plan]
    ```
 
+   `request` ranks from the checkout, so `<checkout>` must be the head of the pull request: check out its branch first (`gh pr checkout <PR URL>`). When HEAD is another commit, the result is `head_mismatch` and nothing is written.
+
 5. Ask the user to confirm the named reviewer. Run the same command with `--execute` only after a clear yes in this conversation.
 
 ## Results
@@ -56,11 +58,12 @@ Recommend who should review a pull request and, with consent, request exactly on
 - `already_requested`: a person has already been asked or has reviewed, or the reviewer is already mentioned. Nothing was written.
 - `no_candidates`: every ranked candidate was excluded.
 - `request_failed` or `request_unverified`: report the status and stop. Do not retry the write and do not post another comment.
+- `head_mismatch`: the checkout is not the pull request's head. Check out the pull request and run the command again.
 
 ## Rules
 
 - One reviewer per pull request. Do not add more.
-- The comment is posted only after a confirmed 403 or 404. Network errors and unknown errors never trigger it.
+- The comment is posted only after a confirmed 403 or 404. Network errors, unknown errors and rate-limit 403s never trigger it.
 - Ranking is evidence about ownership and familiarity. Commit count alone is not authority to review or consent to review; say so when the user asks why someone ranks first.
 - Domain expertise is read from the files, not from the pull request text. Do not ask the user questions to pick the domain; decide it from the diff.
 - This skill grants no publishing rights. Each request needs the user's agreement above.

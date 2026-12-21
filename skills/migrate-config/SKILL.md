@@ -39,4 +39,4 @@ Bring an existing Codex or Cursor setup into OMC. The `omc migrate` command does
 
 - Show masked values only. Never print or quote values from `env` or `headers`, and never print a secret-looking argument or a url query.
 - Codex hooks are listed as `unsupported` and are not imported.
-- Do not write to the source files or to `~/.claude.json` by hand. Use the command.
+- Do not write to the source files or to the Claude Code user config file by hand. Use the command.

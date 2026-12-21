@@ -45,6 +45,10 @@ export interface AdvisorInboxEntry {
 }
 
 export function readAdvisorInbox(dir: string): AdvisorInboxEntry[];
+export function sessionAdvisorDir(dir: string, sessionId: string): string;
+export function readAdvisorTotals(dir: string): Omit<AdvisorStateRecord, 'lastRunAt' | 'offset'> | null;
+export function peekAdvisorNotes(stateDir: string, sessionId: string): { text: string; keys: string[] } | null;
+export function markAdvisorDelivered(stateDir: string, keys: string[]): void;
 export function isRunDue(state: AdvisorStateRecord, now: number, config: AdvisorConfig): boolean;
 export function runInProgress(dir: string, now?: number): boolean;
 export function releaseRunLock(dir: string): void;
