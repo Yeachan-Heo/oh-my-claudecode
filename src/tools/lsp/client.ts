@@ -1101,20 +1101,16 @@ export class LspClient {
    */
   async refreshOpenDocuments(skipFilePath?: string): Promise<void> {
     const skipKey = skipFilePath === undefined ? undefined : documentKey(skipFilePath);
-    const staleDiagnostics = new Map<string, Diagnostic[]>();
-    for (const hostUri of this.openDocuments.values()) {
-      const key = uriKey(hostUri);
-      const cached = this.diagnostics.get(key);
-      if (cached !== undefined) staleDiagnostics.set(key, cached);
-    }
-    // A changed dependency can alter diagnostics for every open importer. Drop only the entries that were cached before
-    // notifications were sent, so fresh diagnostics published during a slow refresh are preserved.
+    const focusHostUri = skipKey === undefined ? undefined : this.openDocuments.get(skipKey);
+    const focusDiagnosticKey = focusHostUri === undefined ? undefined : uriKey(focusHostUri);
+    const staleFocusDiagnostics = focusDiagnosticKey === undefined ? undefined : this.diagnostics.get(focusDiagnosticKey);
+    // A changed retained document can alter diagnostics for the focused file. Drop only its cached entry before
+    // notifications, leaving unrelated open files untouched and preserving fresh diagnostics published during refresh.
     const invalidateStaleDiagnostics = () => {
-      for (const [key, cached] of staleDiagnostics) {
-        if (this.diagnostics.get(key) === cached) {
-          this.diagnostics.delete(key);
-          this.invalidatedDiagnostics.add(key);
-        }
+      if (focusDiagnosticKey === undefined || staleFocusDiagnostics === undefined) return;
+      if (this.diagnostics.get(focusDiagnosticKey) === staleFocusDiagnostics) {
+        this.diagnostics.delete(focusDiagnosticKey);
+        this.invalidatedDiagnostics.add(focusDiagnosticKey);
       }
     };
     for (const key of [...this.openDocuments.keys()]) {
@@ -1360,22 +1356,46 @@ export class LspClient {
     }));
   }
 
-  private async reopenInvalidatedDocument(filePath: string, key: string): Promise<void> {
+  private async refreshInvalidatedDiagnostics(key: string): Promise<void> {
     const hostUri = this.openDocuments.get(key);
     if (hostUri === undefined || !this.invalidatedDiagnostics.has(uriKey(hostUri))) return;
-    await this.closeTransientDocument(filePath);
-    if (existsSync(filePath)) {
-      await this.ensureDocumentOpen(filePath);
+    const content = this.openTexts.get(key);
+    if (content === undefined) return;
+
+    const child = this.process;
+    const connectionGeneration = this.connectionGeneration;
+    const uri = this.toServerUri(hostUri);
+    const version = (this.openVersions.get(key) ?? OPEN_DOCUMENT_VERSION) + 1;
+    const previousVersion = this.openVersions.get(key);
+    const diagnosticKey = uriKey(hostUri);
+    this.invalidatedDiagnostics.delete(diagnosticKey);
+    this.diagnostics.delete(diagnosticKey);
+    this.openVersions.set(key, version);
+
+    try {
+      // A no-op didChange asks a push-diagnostics server to recompute this document without emitting a didClose clear.
+      await this.notifyWithBackpressure('textDocument/didChange', {
+        textDocument: { uri, version },
+        contentChanges: [{ text: content }]
+      });
+      this.assertCurrentConnection(child, connectionGeneration);
+      this.throwIfTerminal();
+    } catch (error) {
+      if (this.openVersions.get(key) === version) {
+        if (previousVersion === undefined) this.openVersions.delete(key);
+        else this.openVersions.set(key, previousVersion);
+      }
+      throw error;
     }
   }
 
-  /** Reopen an open document whose cached push diagnostics were invalidated so the server republishes them. */
+  /** Request a fresh publication for an open document whose cached push diagnostics were invalidated. */
   async ensureFreshDiagnostics(filePath: string): Promise<void> {
     const key = documentKey(filePath);
     const hostUri = this.openDocuments.get(key);
     if (hostUri === undefined || !this.invalidatedDiagnostics.has(uriKey(hostUri))) return;
     await this.queueDocumentOperation(key, async () => {
-      await this.reopenInvalidatedDocument(filePath, key);
+      await this.refreshInvalidatedDiagnostics(key);
     });
   }
 
@@ -1391,7 +1411,7 @@ export class LspClient {
     const openUri = this.openDocuments.get(documentKeyValue);
     if (openUri !== undefined && this.invalidatedDiagnostics.has(uriKey(openUri))) {
       if (this.activeDocumentOperations.has(documentKeyValue)) {
-        await this.reopenInvalidatedDocument(filePath, documentKeyValue);
+        await this.refreshInvalidatedDiagnostics(documentKeyValue);
       } else {
         await this.ensureFreshDiagnostics(filePath);
       }
