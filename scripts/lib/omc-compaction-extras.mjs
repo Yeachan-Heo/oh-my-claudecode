@@ -52,3 +52,46 @@ export function memoryFlushBlock(text) {
   const body = memoryFlushText(text);
   return body ? `${MEMORY_FLUSH_HEADER}\n${body}` : null;
 }
+
+// Labels of the tool steps (OMC_STEP_LABELS=1): the first request of a step after the tool calls of the step before names those calls in one
+// line, which the host draws as a row of the transcript. The model never sees the row. Pure helpers; the hooks module asks and draws.
+export const STEP_LABEL_MAX_CHARS = 40;
+export const STEP_LABEL_FIELD_CHARS = 300;
+export const STEP_LABEL_MIN_GAP_MS = 3000;
+export const STEP_LABEL_MAX_WAITING = 5;
+export const STEP_LABEL_MAX_PER_SESSION = 200;
+export const STEP_LABEL_MODEL = 'haiku';
+export const STEP_LABEL_ROW_PREFIX = 'omc-step-';
+
+// One line of at most STEP_LABEL_FIELD_CHARS characters (code points, so no pair is cut).
+const fieldOf = (value) => [...String(value ?? '').replace(/\s+/g, ' ').trim()].slice(0, STEP_LABEL_FIELD_CHARS).join('');
+
+/**
+ * The calls of the step before, last in the transcript: the last assistant row with tool calls, and the results that follow it. Each call is
+ * its name, its input fields and the start of its result, each cut to STEP_LABEL_FIELD_CHARS. Empty when no call came before.
+ */
+export function stepBatchOf(messages) {
+  let last = -1;
+  for (let i = messages.length - 1; i >= 0 && last < 0; i--) if (messages[i].role === 'assistant' && (messages[i].toolUses || []).length) last = i;
+  if (last < 0) return [];
+  const results = new Map();
+  for (let i = last + 1; i < messages.length && messages[i].role !== 'assistant'; i++) for (const r of messages[i].toolResults || []) results.set(r.tool_use_id, r);
+  return messages[last].toolUses.map((u) => {
+    const input = u.input && typeof u.input === 'object' ? u.input : {};
+    const fields = Object.entries(input).map(([key, value]) => `${key}: ${fieldOf(typeof value === 'string' ? value : JSON.stringify(value))}`).join('; ');
+    return { tool: String(u.tool ?? ''), fields, result: fieldOf(results.get(u.tool_use_id)?.text) };
+  });
+}
+
+/** The request for the label: one line of at most STEP_LABEL_MAX_CHARS characters, then one line per call of the batch. */
+export function stepLabelPrompt(batch) {
+  const lines = batch.map((call) => `- ${call.tool}(${call.fields}) -> ${call.result}`);
+  return `Name these tool calls in one line of at most ${STEP_LABEL_MAX_CHARS} characters, in the style of a commit subject, saying what they found or did. No preamble, no quotes.\n${lines.join('\n')}`;
+}
+
+/** The answer kept as a label: one non-empty line of at most STEP_LABEL_MAX_CHARS characters; anything else is undefined. */
+export function stepLabelOf(answer) {
+  const text = String(answer ?? '').trim();
+  if (!text || /[\r\n]/.test(text) || [...text].length > STEP_LABEL_MAX_CHARS) return undefined;
+  return text;
+}

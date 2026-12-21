@@ -3101,6 +3101,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['CLAUDE_CONFIG_DIR', '/cfg/claude', (c) => c.configDir, '/cfg/claude', undefined],
     ['OMC_JEV_COMPACT_PASTES', 'active', (c) => c.pastes, 'active', 'off'],
     ['OMC_MEMORY_FLUSH', 'active', (c) => c.memoryFlush, 'active', 'off'],
+    ['OMC_STEP_LABELS', '1', (c) => c.stepLabels, true, false],
     ['OMC_JEV_COMPACT_PASTE_MIN_CHARS', '1234', (c) => c.pasteMinChars, 1234, 2000],
     ['OMC_JEV_COMPACT_PASTE_MAX_CHARS', '99999', (c) => c.pasteMaxChars, 99999, 30000],
     ['OMC_JEV_COMPACT_PASTE_YES', '0.5', (c) => c.pasteYes, 0.5, 0.8],
@@ -3904,7 +3905,7 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
   it('a host that rejects the turn.step registration still gets the other handlers', () => {
     const seen = [];
     register((event) => { if (event === 'turn.step') throw new Error('unknown event'); seen.push(event); });
-    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'command.run', 'tool.call']);
+    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'command.run', 'ui.render', 'tool.call']);
   });
 
   it('without String.prototype.toWellFormed the regular expression gives the same result as the native method', () => {

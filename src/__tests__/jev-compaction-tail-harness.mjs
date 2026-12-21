@@ -49,10 +49,10 @@ export function apiOf(messages) {
 }
 
 /** delayWrite(path, text): the milliseconds a write waits before it lands (0 for none), for the tests of a slow file. */
-/** `model(opts, n)` answers the host's `$.model.complete` (the n-th request); without it `$.model.complete` is absent and `$.model.fork` still answers. */
-export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult, fork, model } = {}) {
+/** `model(opts, n)` answers the host's `$.model.complete` (the n-th request) and `complete(opts)` answers the same call for the step labels; without either `$.model.complete` is absent, and `$.model.fork` still answers. */
+export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messages = [], api, usage, failWrite, delayWrite, compactResult, fork, model, complete } = {}) {
   const files = new Map();
-  const calls = { fetch: [], compact: 0, usage: 0, fork: [], model: [] };
+  const calls = { fetch: [], compact: 0, usage: 0, fork: [], model: [], complete: [], place: [] };
   const form = api ?? apiOf(messages);
   const $ = {
     env: { get: async (name) => env[name] },
@@ -83,9 +83,14 @@ export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messa
     },
     model: {
       fork: async (opts) => { calls.fork.push(opts); return fork ? fork(opts) : { isAnswered: true, text: '- decision: keep the harness' }; },
-      ...(model ? { complete: async (opts) => { calls.model.push(opts); return model(opts, calls.model.length); } } : {}),
+      ...(model || complete ? { complete: async (opts) => { calls.model.push(opts); calls.complete.push(opts); return model ? model(opts, calls.model.length) : complete(opts); } } : {}),
     },
-    ui: { log: () => {}, toast: () => {} },
+    ui: {
+      log: () => {},
+      toast: () => {},
+      place: async (args) => { calls.place.push(args); return { isPlaced: true, requestId: `row:${args.id}` }; },
+      resolve: () => ({ Text: (props) => ({ type: 'Text', ...props }) }),
+    },
   };
   const records = () => [...files.entries()].filter(([p]) => p.startsWith(`${SPOOL}/`)).map(([, t]) => JSON.parse(t));
   const blockRequests = () => calls.fetch.filter((c) => c.body.state?.blocks);

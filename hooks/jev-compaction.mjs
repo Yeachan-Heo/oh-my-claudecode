@@ -55,6 +55,9 @@
  * compaction adds it as one block (scripts/lib/memory-flush-restore.mjs). `shadow` writes only a record. A failed request writes no file, and so
  * does an answer that lands after a compaction started.
  *
+ * Step labels (OMC_STEP_LABELS=1). The first request of a step after the tool calls of the step before names those calls in one line (haiku,
+ * in the background), and the host draws it as a row (stepLabelRow). The model never sees the row; a wrong or failed answer draws none.
+ *
  * turn.step. After a compaction of the main loop that this module installed, the first model request
  * that carries usage writes an `after` record: the input tokens the API counted for it
  * (tokens_after_real) next to chars_after of the compaction record (compact_ts). Every record carries
@@ -286,7 +289,7 @@ import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
-import { memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText } from '../scripts/lib/omc-compaction-extras.mjs';
+import { STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, stepBatchOf, stepLabelOf, stepLabelPrompt } from '../scripts/lib/omc-compaction-extras.mjs';
 import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
 
@@ -301,6 +304,8 @@ const tailEnd = (cfg, keepFrom, length) => (cfg.tailByLoop ? keepFrom : Math.min
 const HOST_MS = 2000;
 // The facts before a compaction (memoryFlush): a model request in the background, so the bound is the length of a model answer.
 const MEMORY_FLUSH_MS = 60000;
+// The label of a tool step (OMC_STEP_LABELS): a model request in the background, bounded like the facts before a compaction.
+const STEP_LABEL_MS = 30000;
 // Cap on the host call for the session's directory, read only with a private path: it comes out of the time the compaction has for Jev.
 const CWD_MS = 200;
 // Up to BATCH * MAX_REQUESTS = 240 results are scored per compaction. A 40-question request took
@@ -903,6 +908,8 @@ function freshState() {
     memoryFlushed: false, memoryFlushRun: undefined,
     // The one-line summaries of the removed steps by tool_use_id (OMC_JEV_COMPACT_STEP_SUMMARY), the results already asked about, and the batch in progress.
     stepSummaries: new Map(), stepSummaryTried: new Set(), stepSummaryRun: undefined,
+    // The labels of the tool steps (OMC_STEP_LABELS): the requests running, the time of the last one, the labels asked for, and the text of each row.
+    stepLabelRuns: new Set(), stepLabelAt: -Infinity, stepLabelCount: 0, stepLabelText: new Map(),
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
@@ -941,6 +948,7 @@ export async function readConfig($) {
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
     OMC_MEMORY_FLUSH: await $.env.get('OMC_MEMORY_FLUSH'),
+    OMC_STEP_LABELS: await $.env.get('OMC_STEP_LABELS'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -1087,6 +1095,8 @@ export async function readConfig($) {
     // OMC_MEMORY_FLUSH=active or shadow (off otherwise, and off while the point is off): the facts saved before a compaction (memoryFlush).
     memoryFlush: mode === 'off' ? 'off' : memoryFlushModeOf(env.OMC_MEMORY_FLUSH),
     memoryDir: stateDir ? `${stateDir}/memory-flush` : undefined,
+    // OMC_STEP_LABELS=1: a one-line label above the tool calls of each step, drawn as a row (stepLabelStart). Off otherwise, whatever the point.
+    stepLabels: String(env.OMC_STEP_LABELS ?? '').trim() === '1',
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -4578,6 +4588,8 @@ async function measureAfter($, usage) {
 // turn.step: every model request passes through here; the first one of the main loop after a compaction of this module that brings usage
 // writes the `after` record. The measurement never breaks a request.
 async function* firstRequest($, e, next) {
+  // The tool calls of the step before are read before this request adds its own rows; the model answers in the background.
+  if (e.agentId === undefined && e.index > 0) await stepLabelStart($);
   const result = yield* next(e);
   try {
     // Bounded: a session id or a write that never settles must not hold the model request (the pending entry is already taken).
@@ -4586,6 +4598,49 @@ async function* firstRequest($, e, next) {
   } catch { /* the measurement never breaks a request */ }
   return result;
 }
+
+// OMC_STEP_LABELS=1 (stepLabels): the calls of the step before are named by haiku in the background, one request at a time per 3 seconds, at
+// most 5 waiting and 200 per session. Resolves once the request is started or refused; never rejects (a label is advisory).
+async function stepLabelStart($) {
+  try {
+    const cfg = session.cachedConfig ?? (await readConfig($));
+    if (!cfg.stepLabels) return;
+    const now = Date.now();
+    if (session.stepLabelRuns.size >= STEP_LABEL_MAX_WAITING || now - session.stepLabelAt < STEP_LABEL_MIN_GAP_MS || session.stepLabelCount >= STEP_LABEL_MAX_PER_SESSION) return;
+    const read = await withDeadline($, Promise.resolve().then(() => $.session.messages()), HOST_MS);
+    const batch = 'value' in read ? stepBatchOf(read.value) : [];
+    if (!batch.length) return;
+    session.stepLabelAt = now;
+    const seq = ++session.stepLabelCount;
+    const run = labelStep($, seq, batch).finally(() => session.stepLabelRuns.delete(run));
+    session.stepLabelRuns.add(run);
+  } catch { /* a label never breaks a request */ }
+}
+
+// The label of one step: the answer of haiku, one line, drawn as the row `omc-step-<seq>` (stepLabelRow). A failed or wrong answer draws no row.
+async function labelStep($, seq, batch) {
+  try {
+    const got = await withDeadline($, Promise.resolve().then(() => $.model.complete({ model: STEP_LABEL_MODEL, prompt: maskSecrets(stepLabelPrompt(batch)) })), STEP_LABEL_MS);
+    const label = got.value?.isAnswered === true ? stepLabelOf(got.value.text) : undefined;
+    if (label === undefined) return;
+    const id = `${STEP_LABEL_ROW_PREFIX}${seq}`;
+    session.stepLabelText.set(id, label);
+    await $.ui.place({ id });
+  } catch { /* the labels are advisory: a step without a label draws no row */ }
+}
+
+// ui.render of a placed row (Placed): the label of an omc-step row, and any other row goes on down the chain. A render that fails leaves the row to the chain.
+function stepLabelRow($, e, next) {
+  const label = session.stepLabelText.get(e?.props?.id);
+  if (label === undefined) return next(e);
+  try {
+    const { Text } = $.ui.resolve(e);
+    return Text({ children: label });
+  } catch { return next(e); }
+}
+
+// The settled state of the step labels, for the tests of the switch (the requests run in the background, so a turn does not wait for them).
+export const stepLabelsForTests = { settled: () => Promise.allSettled([...session.stepLabelRuns]) };
 
 // session.start: keeps the directory the session starts in; the first one is kept. With OMC_CUT_COMMAND=1 it also registers /cut with the host.
 async function sessionStart($, e, next) {
@@ -9267,6 +9322,8 @@ export function register(on) {
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
   try { on('command.run', { command: 'cut' }, cutCommand); } catch { /* no command.run: /cut stays out */ }
+  // The row of a step label (OMC_STEP_LABELS): the host raises this for every placed row, and the hook answers only the labels it placed.
+  try { on('ui.render', { component: 'Placed' }, stepLabelRow); } catch { /* no ui.render */ }
   // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
   try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
 }
