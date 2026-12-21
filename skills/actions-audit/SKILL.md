@@ -21,10 +21,10 @@ Audit the staged scripts and GitHub Actions workflows before they are committed.
 
 1. Read `git diff --staged` in full.
 2. Check every item in the checklist below against the staged change.
-3. For each failing item, fix the file in place. Without `--report-only`, stage that file with `git add <file>`.
-4. Without `--report-only`, unstage bot state and generated files with `git reset <file>` (item 12). With `--report-only`, list the files you would unstage instead.
+3. For each failing item, fix the file in place. Without `--report-only`, stage only the hunks you changed, for example with `git add -p <file>`. Staging a whole file would carry unrelated unstaged hunks into the next commit; if you cannot separate your fix from those hunks, leave the file unstaged and report the conflict.
+4. Without `--report-only`, unstage disposable bot state and runtime artifacts with `git reset <file>` (item 12). Keep tracked generated companions that the build verifies; only disposable artifacts are unstaged. With `--report-only`, list the files you would unstage instead.
 5. Decide the verdict (see Verdict).
-6. Without `--report-only`, append the decision to `.omc/state/actions-audit/decisions.md` under the OMC state root (see `docs/REFERENCE.md`): date, files reviewed, items that failed, the fixes, and the verdict with its reason. Write it only when `git check-ignore -q .omc/` succeeds; otherwise give the decision in the response only.
+6. Without `--report-only`, append the decision to `.omc/state/actions-audit/decisions.md` under the OMC state root (see `docs/REFERENCE.md`): date, files reviewed, items that failed, the fixes, and the verdict with its reason. Write it only when `git check-ignore -q .omc/state/actions-audit/decisions.md` succeeds; otherwise give the decision in the response only.
 7. End the response with the verdict on the last line.
 
 ## Checklist
@@ -45,7 +45,7 @@ Audit the staged scripts and GitHub Actions workflows before they are committed.
 9. **Terminal escalation and anti-spam:** Loops have an end state. An automated nudge records its state, for example with a label, so later runs do not repeat it.
 10. **Graceful closure:** Items are never closed without a prior warning and a reasonable grace period for the author.
 11. **Targeted mitigation:** The action moves the target metric, for example by closing or routing an item, not only by adding a label.
-12. **Surgical staging:** Only the necessary script, workflow, or configuration files are staged. Bot state files such as anything under `.omc/` are not staged; unstage them with `git reset <file>`.
+12. **Surgical staging:** Only the necessary script, workflow, or configuration files are staged. Disposable bot state and runtime artifacts, such as anything under `.omc/` except the version-controlled `.omc/skills/`, are not staged; unstage them with `git reset <file>`. A version-controlled generated companion that the build verifies stays staged.
 13. **One change at a time:** The change makes one improvement or fix. If it bundles unrelated changes, reject it.
 
 ### Security and payloads
