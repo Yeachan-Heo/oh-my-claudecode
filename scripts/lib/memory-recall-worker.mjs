@@ -10,16 +10,15 @@
  * started with the same launcher as the other one-shot calls. Its answer is read by the bridge, which checks the identifiers.
  */
 
-import { createRequire } from 'module';
 import { readStdin } from './stdin.mjs';
 import { loadRecallBridge } from './recall-bridge.mjs';
 import { loadEnvelope } from './context-text-loader.mjs';
 import { hardenWindowsExeSearch } from './windows-search.mjs';
+import { providerLib } from './provider-lib.mjs';
 
 hardenWindowsExeSearch();
 
-const require = createRequire(import.meta.url);
-const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
+const { runClaudeChild } = providerLib('claude-child.cjs');
 
 const SELECTOR_MODEL = 'haiku';
 const SELECTOR_TIMEOUT_MS = 30_000;

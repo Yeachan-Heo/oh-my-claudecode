@@ -10,6 +10,7 @@
  * continue without injection and reports on stderr. The bridge is built by scripts/build-memory-recall-bridge.mjs.
  */
 
+import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { isOffRecordEgress } from './lib/off-record-gate.mjs';
