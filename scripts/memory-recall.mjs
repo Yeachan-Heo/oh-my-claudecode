@@ -4,7 +4,7 @@
  * Memory recall hook (OMC_MEMORY_RECALL=on|shadow, default off).
  *   UserPromptSubmit  injects the approved memory that answers a question about the past, framed as untrusted data when OMC_UNTRUSTED_ENVELOPE is on.
  *   PreCompact        prints the list of items injected in this session, as instructions for the summary.
- *   PostCompact       clears the dedupe state, so the next turn may inject the items again.
+ *   PostCompact       clears the dedupe state, so the next turn may inject the items again (with the switch on or shadow).
  *
  * Runs the bridge bundle dist/hooks/memory-recall-bridge.cjs. Without it, or on any error, a prompt turn answers
  * continue without injection and reports on stderr. The bridge is built by scripts/build-memory-recall-bridge.mjs.
@@ -21,6 +21,10 @@ const isDisabled = process.env.DISABLE_OMC === '1' ||
   process.env.DISABLE_OMC === 'true' ||
   skipHooks.includes('memory-recall') ||
   Boolean(process.env.OMC_TEAM_WORKER);
+
+// OMC_MEMORY_RECALL: on or shadow runs the recall; any other value (the default) returns before the bridge is loaded.
+const recallSwitch = String(process.env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
+const recallOn = recallSwitch === 'on' || recallSwitch === 'shadow';
 
 const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
 
@@ -100,7 +104,7 @@ async function main() {
   const data = await readPayload();
   event = data.hook_event_name;
   const isCompactEvent = event === 'PreCompact' || event === 'PostCompact';
-  if (isDisabled) return isCompactEvent ? undefined : console.log(SILENT);
+  if (isDisabled || !recallOn) return isCompactEvent ? undefined : console.log(SILENT);
 
   const bridge = loadRecallBridge();
   if (!bridge) return isCompactEvent ? undefined : console.log(SILENT);

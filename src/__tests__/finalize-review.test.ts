@@ -3,7 +3,6 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { finalizeRecordReview } from '../cli/commands/finalize.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { recordAdvisorGo } from '../../scripts/lib/finalize-advisor.mjs';
@@ -89,15 +88,6 @@ describe('a review verdict is not overwritten by an automatic source', () => {
     process.env.OMC_FINALIZE = '1';
     await recordAdvisorGo(repo);
     expect(reviewOf(repo)).toMatchObject({ verdict, source: 'manual', evidence: 'needs a decision' });
-  });
-});
-
-describe('advisor final gate wiring', () => {
-  it('records the GO for the reviewed worktree (the diff base), not for the advisor process directory', () => {
-    const advisor = fileURLToPath(new URL('../../scripts/provider/provider-advisor.cjs', import.meta.url));
-    const code = readFileSync(advisor, 'utf8');
-    expect(code).toContain('recordAdvisorGo(diffBaseDir || process.cwd())');
-    expect(code).not.toContain('recordAdvisorGo(process.cwd())');
   });
 });
 

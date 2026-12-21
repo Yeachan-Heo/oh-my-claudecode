@@ -9,6 +9,11 @@
 // the paths under /dev, followed through symbolic links; anyPathJudge keeps every path the command names, read from the working
 // directory (the TDD guard uses it). The walk is the same for both: a finding is the next path the judge keeps, in command order.
 //
+// Known limits of anyPathJudge (the TDD guard, which keeps every path and then reads its extension): a copy, move, install, link or rsync into a
+// directory reports the directory, find -exec and find -delete report the start directory, a tar or unzip member reports the directory it
+// extracts into, and xargs reads only the first argument of the feeder before it. The guard refuses none of these writes to a source file.
+// A relative path needs a working directory of the hook: the scanner reads one only when it is an absolute POSIX path (a Windows cwd gives none).
+//
 // Not resolved (known limits, for both judges): variables and command substitutions inside the path, CDPATH, a cd later in the body
 // of a condition or loop than its first command or on the line after elif, a cd run by env, nice, timeout or command time,
 // scripts read from a file, interpreters (python -c ...), unknown wrappers, a script piped into a shell, wildcards, braces, ANSI-C
@@ -20,6 +25,7 @@
 
 import { posix } from 'node:path';
 import { tokenizeBash } from './shell-parse.mjs';
+import { envSplitText } from './shell-options.mjs';
 import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 
 const MAX_WRITE_DEPTH = 6; // nested bash -c, eval, ssh, here-documents and find -exec
@@ -45,7 +51,8 @@ function take(finding) {
   return emitted++ < skipped ? null : finding;
 }
 
-// The path that the judge keeps for a write named by value, or null. The kinds: 'changed' (the path), 'changedIn' (the path or the directory
+// The path that the judge keeps for a write named by value, or null. The kinds: 'changed' (the path), 'metadata' (the path of a mode, owner, ACL or
+// time change, see WRITE_METADATA), 'changedIn' (the path or the directory
 // that a copy enters), 'lexical' (the text of an absolute path, no link resolved), 'written' (a redirect, tee or dd). The judge's `unknown`
 // answers a relative path after a cd that cannot be followed; it is a finding only under strict.
 function judged(kind, value, follow, resolve, strict) {
@@ -124,6 +131,9 @@ const WRITE_EVERY_OPERAND = {
 // touch, chown and chgrp change a symbolic link itself, not what it points to, with -h or --no-dereference; --dereference (chown and chgrp) turns that off
 // again, and the last of them counts (measured with coreutils 9.4: --no-d and --d are the shortest prefixes, -h may sit in a cluster before a letter with a value).
 const WRITE_NO_DEREF = new Set(['touch', 'chown', 'chgrp', 'chmod']); // chmod -h leaves both the link and its target alone
+// The commands that change a file's mode, owner, ACL, attributes or times and never its content: their operands are the kind 'metadata', which a
+// judge may leave out (anyPathJudge does: the TDD guard refuses content writes only).
+const WRITE_METADATA = new Set(['chattr', 'chmod', 'chown', 'chgrp', 'setfacl', 'setfattr', 'touch']);
 function changesLinkItself(opts, name) {
   let itself = false;
   for (const o of opts) {
@@ -146,10 +156,6 @@ const WRITE_OPENERS = new Set(['{', 'if', 'while', 'until']); // the words that 
 const WRITE_LEADING = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'while', 'until']);
 const baseName = (value) => String(value).replace(/\/+$/, '').split('/').pop();
 const isAssignment = (value) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
-
-// The text of env -S as the shell parser should read it: env turns a backslash and underscore into a separator of arguments (inside quotes
-// the blank stays in its argument, which the parser keeps in one word as well, so the quotes need no tracking).
-const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
 
 // [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace }, or null when nothing is left.
 // xargs: the command is fed by a pipe; replace: the replace string of xargs -I, -i or --replace. env -S TEXT is a command line of its own: it
@@ -554,7 +560,14 @@ function writeCommand(name, args, fed, depth) {
   };
   if (Object.hasOwn(WRITE_EVERY_OPERAND, name)) {
     const { opts, operands } = splitArgs(args, WRITE_EVERY_OPERAND[name]);
-    return hit(firstChanged(operands, !WRITE_ACTS_ON_LINK.has(name) && !(WRITE_NO_DEREF.has(name) && changesLinkItself(opts, name))));
+    const follow = !WRITE_ACTS_ON_LINK.has(name) && !(WRITE_NO_DEREF.has(name) && changesLinkItself(opts, name));
+    const kind = WRITE_METADATA.has(name) ? 'metadata' : 'changed';
+    for (const p of operands) {
+      const d = judged(kind, p, follow, true, true);
+      const f = d ? take({ what: name, path: d }) : null;
+      if (f) return f;
+    }
+    return null;
   }
   if (name === 'tar' || name === 'gtar' || name === 'bsdtar') for (const text of tarCommandTexts(args, name)) { const inner = shellOf(text, depth); if (inner) return inner; }
   const extra = extraCommand(name, args);
@@ -709,8 +722,12 @@ function scanTokens(tokens, heredocs, depth) {
       if (unwrapped.dir !== undefined) scanCwd = unwrapped.dir; // env -C: the directory of the wrapped command only
       found = writeCommand(unwrapped.name, unwrapped.args, fed, depth);
       // the path from the pipe lands at the end of the arguments, or in the place of the replace string of xargs -I
-      const piped = unwrapped.replace ? unwrapped.args.map((a) => a.split(unwrapped.replace).join('/dev/\u0000')) : [...unwrapped.args, '/dev/\u0000'];
-      if (!found && unwrapped.xargs && pipeDev && writeCommand(unwrapped.name, piped, [], depth)) found = { what: `xargs ${unwrapped.name}`, path: pipeDev };
+      if (!found && unwrapped.xargs && pipeDev) {
+        // A judge that reads paths lexically gets the piped path itself: the placeholder below has a NUL byte, which it cannot read.
+        const place = activeJudge.lexicalMembers ? pipeDev : '/dev/\u0000';
+        const piped = unwrapped.replace ? unwrapped.args.map((a) => a.split(unwrapped.replace).join(place)) : [...unwrapped.args, place];
+        if (writeCommand(unwrapped.name, piped, [], depth)) found = { what: `xargs ${unwrapped.name}`, path: pipeDev };
+      }
       scanCwd = inForce;
     }
     // A cd in a pipeline or in the background runs in a subshell, so the directory stays (the last command of a pipeline too: lastpipe is off in a script).
@@ -862,7 +879,7 @@ export const anyPathJudge = {
     if (!resolve || typeof cwd !== 'string') return null;
     return posix.normalize(`${cwd}/${raw}`).replace(/\/+$/, '') || '/';
   },
-  keep: () => true,
+  keep: (kind) => kind !== 'metadata', // a mode, owner, ACL or time change of a file is no write of its content
   unknown: () => null,
   protectedDir: () => false,
   sinkDevice: () => false,

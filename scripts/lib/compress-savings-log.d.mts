@@ -18,7 +18,7 @@ export const SAVINGS_RETENTION_MS: number;
 /** The path of the savings log under an OMC state root. */
 export function savingsLogPath(stateRoot: string): string;
 
-/** Appends rows under a lock and rewrites the log without the rows older than the retention. A write error throws. */
+/** Appends rows; once a day rewrites the log without the rows older than the retention. A write error throws. */
 export function appendSavingsRows(file: string, rows: object[], now?: number): void;
 
 /** The rows written at or after `sinceMs` (epoch milliseconds), in file order. A missing log has no rows. */

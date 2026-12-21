@@ -15,7 +15,6 @@ import { assertNotBlacklisted } from './blacklist.js';
 import { isAllowedPair } from './conflicts.js';
 import { conflictPolicy, memoryGuardEnabled, type ConflictPolicy } from './config.js';
 import {
-  findMemoryItem,
   inputOf,
   isWikiId,
   markConflict,
@@ -162,6 +161,8 @@ export function settleMemoryWrite(
 /**
  * Judge the notes and directives of `next` that are new or changed against `previous` (project memory
  * written as a whole). Each one is settled in `next`, which the caller saves.
+ * Every refusal happens before any settlement: the changed items are all judged first, then settled, so a
+ * refused write leaves the wiki pages and the memory as they were.
  */
 export async function settleChangedMemoryItems(
   root: string,
@@ -169,12 +170,22 @@ export async function settleChangedMemoryItems(
   next: ProjectMemory,
 ): Promise<GuardDecision[]> {
   if (!memoryGuardEnabled()) return [];
-  const before = new Map(previous ? memoryItemsOf(previous).map(({ id, item }) => [id, JSON.stringify(item)]) : []);
+  // An item is unchanged only when the same id and text were stored before.
+  const before = new Set(previous ? memoryItemsOf(previous).map(({ id, item }) => `${id}\n${JSON.stringify(item)}`) : []);
+  const changed = memoryItemsOf(next).filter(({ id, item }) => !before.has(`${id}\n${JSON.stringify(item)}`));
+  // Two changed items with one id (a caller-supplied timestamp) cannot be told apart later: such a write is refused.
+  // An unchanged item that already shares an id is left alone, so a store that holds one can still change its other items.
+  const changedPerId = new Map<string, number>();
+  for (const { id } of changed) changedPerId.set(id, (changedPerId.get(id) ?? 0) + 1);
+  const clash = [...changedPerId].find(([, count]) => count > 1);
+  if (clash) throw new Error(`two notes or directives share the id ${clash[0]}; give each one its own timestamp`);
+
+  const judged: Array<{ id: string; decision: GuardDecision | null }> = [];
+  for (const { id, item } of changed) {
+    judged.push({ id, decision: await judgeMemoryWrite(root, inputOf(item), next, id) });
+  }
   const decisions: GuardDecision[] = [];
-  for (const { id } of memoryItemsOf(next)) {
-    const item = findMemoryItem(next, id);
-    if (item === null || before.get(id) === JSON.stringify(item)) continue;
-    const decision = await judgeMemoryWrite(root, inputOf(item), next, id);
+  for (const { id, decision } of judged) {
     settleMemoryWrite(root, next, id, decision);
     if (decision) decisions.push(decision);
   }

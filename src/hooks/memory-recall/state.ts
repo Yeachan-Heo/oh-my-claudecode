@@ -22,7 +22,10 @@ export interface InjectedRecord {
 
 export interface RecallState {
   turn: number;
+  /** Approved items injected in the last turns: dedupe, reminders and the pre-compaction list. */
   injected: Record<string, InjectedRecord>;
+  /** Wiki hits the judge or the reranker chose, injected in the last turns: dedupe and the pre-compaction list only. */
+  freeInjected: Record<string, InjectedRecord>;
   /** sha256 of each candidate at the last turn, for the hint. */
   seen: Record<string, string>;
   seenReady: boolean;
@@ -33,7 +36,7 @@ export interface RecallState {
 }
 
 export function emptyState(): RecallState {
-  return { turn: 0, injected: {}, seen: {}, seenReady: false, judgeTimeouts: 0, judgeOffUntil: 0, hintTimes: [] };
+  return { turn: 0, injected: {}, freeInjected: {}, seen: {}, seenReady: false, judgeTimeouts: 0, judgeOffUntil: 0, hintTimes: [] };
 }
 
 /** The state file of a session. The session id is validated by getSessionStateDir. */
@@ -63,5 +66,5 @@ export function writeState(root: string, sessionId: string, state: RecallState):
 export function clearDedupe(root: string, sessionId: string): void {
   if (!existsSync(statePath(root, sessionId))) return;
   const state = readState(root, sessionId);
-  writeState(root, sessionId, { ...state, injected: {} });
+  writeState(root, sessionId, { ...state, injected: {}, freeInjected: {} });
 }

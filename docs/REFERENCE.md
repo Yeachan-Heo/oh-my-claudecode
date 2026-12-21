@@ -16,8 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (122 Total)](#skills-122-total)
-|- [Skills (97 Total)](#skills-97-total)
+- [Skills (123 Total)](#skills-123-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -762,6 +761,7 @@ omc memory reset
 - `forget --session <id>` deletes the wiki pages whose `sources` are only that session; `--dry-run` lists them. Each deletion is recorded in `log.md`. Notes and directives have no session id and are not affected. A page that a later `wiki_ingest` merged into without `sources` keeps the list it had, so it is deleted with the session that created it
 - `diagnose` says whether `better-sqlite3` and FTS5 load, and the vector state; it never prints an embedding key
 - `reset` deletes the index file; wiki pages and notes are kept
+
 ### `omc session timeline | turns | usage | compare | export`
 
 ```bash
@@ -784,7 +784,7 @@ omc session export <id> --format md --out session.md
 
 With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
 
-- `rebuild [--limit N] [--project DIR] [--exclude-session ID]` runs one rebuild now. `--limit` is from 1 to 8 (default 8). Without `OMC_AUTO_MEMORY=1` it exits with code 2 before it starts anything.
+- `rebuild [--limit N]` runs one rebuild of this project now. `--limit` is from 1 to 8 (default 8). Without `OMC_AUTO_MEMORY=1` it exits with code 2 before it starts anything.
 - `view` prints the summary; `clear` deletes the store of this project only.
 - `skills list` lists the skill drafts; `skills promote <name> [--force]` copies one draft into `.omc/skills`. A rebuild never writes drafts into the project.
 - The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
@@ -844,6 +844,7 @@ omc session discover --no-rtk
 - Asks `rtk rewrite` (the `rtk` binary on PATH) about the 500 heaviest distinct commands and reports how many calls it would rewrite; `rewritable` is `null` when rtk is not on PATH or with `--no-rtk`
 - `adoption` is the share of calls whose command already starts with `rtk`
 - Subagent transcripts are reported apart as `podagenci` and do not change the main totals
+
 ### `omc memory utility`
 
 ```bash
@@ -869,7 +870,7 @@ omc checkpoint rollback <id> --force
 
 ### `omc finalize`
 
-Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read; a `finalize` section in the user config is ignored.
+Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook releases with that message).
 
 ```bash
 omc finalize init            # propose commands from package.json
@@ -884,7 +885,8 @@ omc finalize require --session <id>
 - A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit).
 - `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
 - With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked). It names the missing commands. It blocks at most 3 times per session and commit. A stop_hook_active re-entry never blocks: it releases the stop with a message. A message that ends with a question is not a claim.
-- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept.
+- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
+- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it.
 
 ### `omc ci-evidence`
 
@@ -934,6 +936,7 @@ omc docs export notes.md --to pdf --out out/notes.pdf --force
 - Formats: `pptx`, `docx`, `pdf`, `md`. The output extension must match `--to`; the default output sits next to the input
 - PDF needs `typst` (preferred) or `xelatex` on `PATH`; a missing tool exits `2` and names what to install
 - An existing output is not replaced without `--force` (exit `1`); a path that resolves outside the working directory and the `--out` directory is refused
+
 ### `omc mcp search`
 
 Search the Smithery MCP registry by server name. Read-only: it fetches results and never writes configuration.
@@ -1261,7 +1264,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (122 Total)
+## Skills (123 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1317,6 +1320,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
 | `goal-draft`              | Turn a fuzzy intention into a /goal condition the Goal evaluator can judge; writes it for the user to apply | `/oh-my-claudecode:goal-draft`              |
+| `guard`                   | Session guard: careful Bash asks; freeze blocks writes outside a directory     | `/oh-my-claudecode:guard`                   |
 | `hillclimb`                 | Sustained single-metric climbing loop: hypothesis, measurement, one commit per verified win | `/oh-my-claudecode:hillclimb`               |
 | `harbor`                  | Shipyard intake gate: verify external issues and PRs, hand a signature docket  | `/oh-my-claudecode:harbor`                  |
 | `handoff`                 | Write a handoff file that carries the session into a fresh one, loaded once after `/clear` | `/oh-my-claudecode:handoff`                 |
@@ -1338,6 +1342,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `memory-review`           | Review the memory candidates captured from your messages: list, accept as note, directive or wiki page, or reject. Manual only | `/oh-my-claudecode:memory-review`           |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |
 | `minimal-prose-discipline` | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action | `/oh-my-claudecode:minimal-prose-discipline` |
+| `mobile-qa`               | Device QA through the mobile MCP server (manual; needs `OMC_MOBILE=1` and `omc mobile enable`) | `/oh-my-claudecode:mobile-qa`              |
 | `models`                  | Setup wizard for role-based model routing (`team.roleRouting`) and panel diversity | `/oh-my-claudecode:models`              |
 | `omc-doctor`              | Diagnose and fix installation issues                                           | `/oh-my-claudecode:omc-doctor`              |
 | `omc-plan`                | Strategic planning with optional interview and consensus modes                 | `/oh-my-claudecode:omc-plan`               |
@@ -1376,6 +1381,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `standup`                 | Cross-branch standup: branches talk in one shared room until they agree on a consolidation plan | `/oh-my-claudecode:standup` |
 | `statechart`              | Check a TLA+ model as a Mermaid statechart; shortest path to each broken rule  | `/oh-my-claudecode:statechart`              |
 | `team`                    | Coordinated multi-agent workflow                                               | `/oh-my-claudecode:team`                    |
+| `team-report`             | Team activity report from GitHub and Discord (manual; needs `OMC_TEAM_REPORT=1`) | `/oh-my-claudecode:team-report`             |
 | `teach`                   | Explain a subsystem by composing how and why, with a landing check             | `/oh-my-claudecode:teach`                   |
 | `technical-writing`       | Layered prose standard for docs, RFCs, PR descriptions, commit messages        | `/oh-my-claudecode:technical-writing`       |
 | `task-list`               | Show or edit the session's task list with omc tasks (done, drop, start, rm, append, export, import) | `/oh-my-claudecode:task-list` |
@@ -1447,6 +1453,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:ketchup`                               | Catch up on everything since your last message                                                |
 | `/oh-my-claudecode:ketchup-video`                         | Catch up as a short subtitled video of slides                                                 |
 | `/oh-my-claudecode:km [on\|off\|auto\|status]`            | Set or show the Knowledge Work context mode of this project                                    |
+| `/oh-my-claudecode:knowledge-agent <question>`            | Answer a question about past work from the observations of earlier sessions (needs OMC_OBSERVATIONS=1)|
 | `/oh-my-claudecode:statechart <spec.tla>`                 | Check a TLA+ model and draw the statechart with bug paths                                     |
 | `/oh-my-claudecode:how <subsystem>`                       | Two-pass subsystem walkthrough with file:line citations                                       |
 | `/oh-my-claudecode:learn-codebase [--manifest \| --next [N] \| --done <path>]` | Read every text source file of the repository in pages; resume with `--next` |
@@ -1770,6 +1777,14 @@ stopomc
 
 > **Note**: `render_mermaid` is registered only when `mermaid` is named in `OMC_ENABLE_TOOLS` (default off). The result is capped at 16 KB and each successful render writes `.omc/artifacts/mermaid/<hash>.txt`. See [MCP Tools — Mermaid](./TOOLS.md#mermaid) for arguments, limits and the artifact footer.
 
+### Telegram Tool (opt-in)
+
+| Tool                | Status                           | Description |
+| ------------------- | -------------------------------- | ----------- |
+| `telegram_send_file` | ✅ Implemented (off by default) | Sends a project file to the configured Telegram chat as a document; files outside the project, secret/VCS files and files over 50 MiB are refused. |
+
+> **Note**: `telegram_send_file` is registered only when the opt-in `telegram` group is enabled with `OMC_ENABLE_TOOLS=telegram` when the MCP server starts. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN` and `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). See [MCP Tools — Telegram](./TOOLS.md#telegram) for the arguments, refusals and result; `OMC_DISABLE_TOOLS=telegram` hides the tool again.
+
 ### Hindsight Tools (opt-in)
 
 | Tool                | Status                           | Description |
@@ -1790,28 +1805,13 @@ stopomc
 
 ---
 
-## Shell Sessions (`omc term`)
-
-Named Claude Code sessions from your shell. `omc term run -- <text>` sends the text with `claude -p` and prints the answer. The first run for a `--name` starts a session in the current directory; later runs resume it in that directory. If that directory no longer exists, the run stops with an error: remove the name's entry from `sessions.json` in the `term` folder of the OMC state directory to start a new conversation. `--include-history` also sends the recent shell commands, which go to the model provider. It reads the active shell's history file (`$HISTFILE` when set, otherwise `~/.bash_history`, `~/.zsh_history`, or fish's `fish_history`); bash and zsh history that is still only in shell memory is not visible until flushed. The generated `@omc`/`@o` init functions export `HISTFILE` (unless already set, including to an empty value) and run `history -a` (bash) or `fc -W` (zsh) before sending; the `--default` command-not-found handler does not flush from its subshell, so enable `PROMPT_COMMAND='history -a'` in bash if you rely on it.
-
-```bash
-eval "$(omc term init bash --name rev)"   # defines @omc and @o, exports OMC_TERM_SESSION
-@omc why did that fail
-```
-
-`omc term init <shell> --default` also answers commands the shell cannot resolve. It installs the shell's command-not-found handler (`command_not_found_handle` in bash, `command_not_found_handler` in zsh, `fish_command_not_found` in fish). It replaces a handler that is already defined there; it does not chain to it. Every unresolved command line, with its arguments, is sent to the model provider, and the handler prints a notice for each one. When `omc` is not on PATH, the handler prints `command not found` and returns 127 without sending anything.
-
-`omc term info` prints the segment of the last run: dots for the context used (one per 20 percent of `OMC_TERM_CONTEXT_WINDOW`) and the model name, or without usage the session name and cost. The init code defines `omc_term_seg`, which prints the same segment. Add it to your prompt, for example `PS1='$(omc_term_seg) '"$PS1"` in bash (zsh needs `setopt PROMPT_SUBST` first), or call `omc_term_seg` from `fish_prompt`. `init` prints code for bash, zsh and fish; PowerShell and nu are not supported yet.
-
----
-
 ## Tool-Result Compression Rules
 
 Rules change how the PostToolUse hook cuts a tool result before the model reads it. They run only with `OMC_COMPRESS_OUTPUT=1`, which is off by default.
 
 Two files hold rules:
 
-- `<project>/.omc/compress-rules.json` applies only after `omc compress trust`. The trust is the sha256 of the file, so one changed byte needs a new trust. Until then the rules are ignored and the model gets one notice line per session.
+- `<project>/.omc/compress-rules.json` applies only after `omc compress trust`. The project is the nearest directory upward from the working directory that has an `.omc` or `.git` entry, so a call from a subdirectory finds the file of the root. The trust is the sha256 of the file, so one changed byte needs a new trust. Until then the rules are ignored and the model gets one notice line per session (in `on` mode only, not in `shadow`).
 - `~/.config/claude-omc/compress-rules.json` (`$XDG_CONFIG_HOME` is honored) always applies.
 
 User rules come first, and the first matching rule applies to a result. A rule matches a tool and, for Bash, a command regex:
@@ -1831,6 +1831,19 @@ Commands:
 A saving row in `savings.jsonl` names the rule in its `rule` field, for example `project#1`.
 
 ---
+
+## Shell Sessions (`omc term`)
+
+Named Claude Code sessions from your shell. `omc term run -- <text>` sends the text with `claude -p` and prints the answer. The first run for a `--name` starts a session in the current directory; later runs resume it in that directory. If that directory no longer exists, the run stops with an error: remove the name's entry from `sessions.json` in the `term` folder of the OMC state directory to start a new conversation. `--include-history` also sends the recent shell commands, which go to the model provider. It reads the active shell's history file (`$HISTFILE` when set, otherwise `~/.bash_history`, `~/.zsh_history`, or fish's `fish_history`); bash and zsh history that is still only in shell memory is not visible until flushed. The generated `@omc`/`@o` init functions export `HISTFILE` (unless already set, including to an empty value) and run `history -a` (bash) or `fc -W` (zsh) before sending; the `--default` command-not-found handler does not flush from its subshell, so enable `PROMPT_COMMAND='history -a'` in bash if you rely on it.
+
+```bash
+eval "$(omc term init bash --name rev)"   # defines @omc and @o, exports OMC_TERM_SESSION
+@omc why did that fail
+```
+
+`omc term init <shell> --default` also answers commands the shell cannot resolve. It installs the shell's command-not-found handler (`command_not_found_handle` in bash, `command_not_found_handler` in zsh, `fish_command_not_found` in fish). It replaces a handler that is already defined there; it does not chain to it. Every unresolved command line, with its arguments, is sent to the model provider, and the handler prints a notice for each one. When `omc` is not on PATH, the handler prints `command not found` and returns 127 without sending anything.
+
+`omc term info` prints the segment of the last run: dots for the context used (one per 20 percent of `OMC_TERM_CONTEXT_WINDOW`) and the model name, or without usage the session name and cost. The init code defines `omc_term_seg`, which prints the same segment. Add it to your prompt, for example `PS1='$(omc_term_seg) '"$PS1"` in bash (zsh needs `setopt PROMPT_SUBST` first), or call `omc_term_seg` from `fish_prompt`. `init` prints code for bash, zsh and fish; PowerShell and nu are not supported yet.
 
 ## Performance Monitoring
 

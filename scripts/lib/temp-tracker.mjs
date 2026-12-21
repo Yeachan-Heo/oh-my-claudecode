@@ -4,7 +4,7 @@
  * Idea and category rules from hermes-agent's disk-cleanup plugin (MIT, plugins/disk-cleanup/disk_cleanup.py):
  * a file a Write call created (its response is of type create) and that matches a test or temp name is tracked; test files
  * go when their session ends, temp files after seven days. Scope is os.tmpdir() only, and never a project: the project
- * directory, a directory with a .git entry, the scratchpad and claude-* trees are excluded.
+ * directory, a directory with a .git entry and the claude-* trees (the session scratchpad is one) are excluded.
  *
  * State per session: <stateDir>/sessions/<sessionId>/temp-tracked.json (with a .bak copy of the previous state).
  * Decisions are appended to <stateDir>/temp-cleanup.log.
@@ -64,12 +64,12 @@ function realpathOr(path) {
 
 /**
  * Classifies a file a tool call touched. Returns null unless it is a regular file (not a symlink) whose real path lies
- * under the temp root, outside any claude-* directory, the scratchpad, the project directory and any git project, and whose
- * name is a test or temp name.
+ * under the temp root, outside any claude-* directory (the session scratchpad is one), the project directory and any git
+ * project, and whose name is a test or temp name.
  *
  * @returns {{ category: 'test' | 'temp', path: string, inode: number, size: number } | null}
  */
-export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, projectDir } = {}) {
+export function classifyTempFile(filePath, { tmpRoot = tmpdir(), projectDir } = {}) {
   if (typeof filePath !== 'string' || filePath === '') return null;
   const category = categoryOf(basename(filePath));
   if (!category) return null;
@@ -80,7 +80,6 @@ export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, 
     const root = realpathSync(tmpRoot);
     if (!isInside(root, path)) return null;
     if (relative(root, path).split(sep).some((segment) => segment.startsWith('claude-'))) return null;
-    if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return null;
     if (projectDir && isInside(realpathOr(projectDir), path)) return null;
     if (inGitTree(root, path)) return null;
     return { category, path, inode: stat.ino, size: stat.size };
@@ -164,9 +163,9 @@ export function writeTempTracked(file, data) {
  * Tracks a file a tool call created. Returns true when a new row was written.
  * @returns {boolean}
  */
-export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, projectDir, now = new Date() }) {
+export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, projectDir, now = new Date() }) {
   if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return false;
-  const hit = classifyTempFile(filePath, { tmpRoot, scratchpadDir, projectDir });
+  const hit = classifyTempFile(filePath, { tmpRoot, projectDir });
   if (!hit) return false;
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);
@@ -230,8 +229,9 @@ function appendLog(stateDir, now, action, path, reason) {
   }
 }
 
-// Returns null when the entry may be deleted, or the reason it must only be dropped from tracking.
-function dropReason(entry) {
+// Returns null when the entry may be deleted, or the reason it must only be dropped from tracking. The state file is read back
+// without an integrity check, so the file must still be one the tracker would track now: the scope rule runs again here.
+function dropReason(entry, tmpRoot) {
   let stat;
   try {
     stat = lstatSync(entry.path);
@@ -241,6 +241,8 @@ function dropReason(entry) {
   if (!stat.isFile()) return 'not a regular file';
   if (stat.ino !== entry.inode) return 'inode changed';
   if (realpathOr(entry.path) !== entry.path) return 'path moved';
+  const hit = classifyTempFile(entry.path, { tmpRoot });
+  if (!hit || hit.path !== entry.path || hit.category !== entry.category) return 'out of scope';
   return null;
 }
 
@@ -251,7 +253,7 @@ function dropReason(entry) {
  *
  * @returns {{ deleted: string[], candidates: string[] }}
  */
-export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN }) {
+export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN, tmpRoot = tmpdir() }) {
   const result = { deleted: [], candidates: [] };
   let budget = max;
   for (const file of listSessionFiles(stateDir, endingSessionId)) {
@@ -266,7 +268,7 @@ export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), 
         continue;
       }
       budget -= 1;
-      const reason = dropReason(entry);
+      const reason = dropReason(entry, tmpRoot);
       if (dryRun) {
         if (reason === null) result.candidates.push(entry.path);
         keep.push(entry);

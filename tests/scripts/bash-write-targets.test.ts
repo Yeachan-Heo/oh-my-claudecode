@@ -29,7 +29,32 @@ describe('bashWriteTargets: write targets by command kind', () => {
     ['eval', 'eval "echo x > src/a.ts"', ['/ws/src/a.ts']],
     ['find -exec', 'find src -name a.ts -exec sed -i s/a/b/ {} \\;', ['/ws/src']],
     ['find -delete', 'find src -name a.ts -delete', ['/ws/src']],
+    ['rm', 'rm src/a.ts', ['/ws/src/a.ts']],
+    ['xargs fed by echo (the path reaches the command)', 'echo src/a.ts | xargs sed -i s/a/b/', ['/ws/src/a.ts']],
   ])('%s is a write target', (_label, command, expected) => {
+    expect(targetsOf(command)).toEqual(expected);
+  });
+
+  it.each([
+    ['chmod (mode only)', 'chmod +x src/run.py'],
+    ['chown (owner only)', 'chown user src/a.ts'],
+    ['touch (timestamps only)', 'touch src/a.ts'],
+    ['setfacl (ACL only)', 'setfacl -m u:user:r src/a.ts'],
+  ])('%s is no write target of the TDD judge (only content changes count)', (_label, command) => {
+    expect(targetsOf(command)).toEqual([]);
+  });
+
+  it.each([
+    ['a copy into a directory (the directory, not the file)', 'cp /tmp/new.ts src/', ['/ws/src']],
+    ['a tar member (the directory it extracts into)', 'tar xf a.tar -C src a.ts', ['/ws/src']],
+  ])('%s is reported as the directory', (_label, command, expected) => {
+    expect(targetsOf(command)).toEqual(expected);
+  });
+
+  it.each([
+    ['sed -i after then', 'if true; then sed -i s/a/b/ src/a.ts; fi', ['/ws/src/a.ts']],
+    ['cp after else', 'if false; then echo; else cp new.ts src/a.ts; fi', ['/ws/src/a.ts']],
+  ])('a keyword before the command is skipped: %s', (_label, command, expected) => {
     expect(targetsOf(command)).toEqual(expected);
   });
 

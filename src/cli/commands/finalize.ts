@@ -5,13 +5,13 @@ import { readDocument } from "../../lib/ci-evidence/files.js";
 import { verifySignedEvidence } from "../../lib/ci-evidence/verify.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { gitHead, recordCiReceipt, recordReview, repoState, runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
+import { commandProblems, gitHead, recordCiReceipt, recordReview, repoState, runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateFinalize } from "../../../scripts/lib/finalize-verdict.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { requireFinalize } from "../../../scripts/lib/end-gates.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { proposeFinalizeCommands, readProjectFinalizeSection, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
+import { projectRoot, proposeFinalizeCommands, readProjectFinalizeSection, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
 
 export interface FinalizeCommand {
   name: string;
@@ -37,9 +37,10 @@ export interface FinalizeInitOptions {
 
 /** Proposes finalize commands from package.json. Writes `.claude/omc.jsonc` only with `yes` (the owner's confirmation). */
 export function finalizeInit({ cwd, yes = false, out = console.log }: FinalizeInitOptions): number {
-  const packagePath = join(cwd, "package.json");
+  const root = projectRoot(cwd);
+  const packagePath = join(root, "package.json");
   if (!existsSync(packagePath)) {
-    out("omc finalize init: no package.json in this directory; add the commands to .claude/omc.jsonc by hand.");
+    out("omc finalize init: no package.json at the repository top-level; add the commands to .claude/omc.jsonc by hand.");
     return 1;
   }
   const proposal = proposeFinalizeCommands(JSON.parse(readFileSync(packagePath, "utf8"))) as FinalizeCommand[];
@@ -55,7 +56,12 @@ export function finalizeInit({ cwd, yes = false, out = console.log }: FinalizeIn
     out("Nothing written. Run `omc finalize init --yes` to save this as the finalize section of .claude/omc.jsonc.");
     return 0;
   }
-  writeFinalizeSection(cwd, { commands: proposal, requirePr: false, requireReview: false });
+  try {
+    writeFinalizeSection(cwd, { commands: proposal, requirePr: false, requireReview: false });
+  } catch (error) {
+    out(`omc finalize init: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
   out("Saved the finalize section to .claude/omc.jsonc.");
   return 0;
 }
@@ -73,14 +79,7 @@ export interface FinalizeCheckOptions {
   out?: (line: string) => void;
 }
 
-/** Prints the verdict for HEAD. Exit code 0 only for COMPLETE. */
-export function finalizeCheck({ cwd, lanes, json = false, out = console.log }: FinalizeCheckOptions): number {
-  const result = evaluateFinalize(cwd, {
-    omcRoot: getOmcRoot(cwd),
-    config: readProjectFinalizeSection(cwd),
-    lanes,
-    network: true,
-  }) as FinalizeVerdict;
+function printVerdict(result: FinalizeVerdict, json: boolean, out: (line: string) => void): number {
   if (json) {
     out(JSON.stringify(result));
   } else {
@@ -89,6 +88,23 @@ export function finalizeCheck({ cwd, lanes, json = false, out = console.log }: F
     if (result.verdict === "NOT_CONFIGURED") out("Run `omc finalize init` to propose the commands.");
   }
   return result.verdict === "COMPLETE" ? 0 : 1;
+}
+
+/** Prints the verdict for HEAD. Exit code 0 only for COMPLETE. An unreadable project config is BLOCKED, with its parse error. */
+export function finalizeCheck({ cwd, lanes, json = false, out = console.log }: FinalizeCheckOptions): number {
+  let config;
+  try {
+    config = readProjectFinalizeSection(cwd);
+  } catch (error) {
+    return printVerdict({ verdict: "BLOCKED", reasons: [error instanceof Error ? error.message : String(error)], missing: [] }, json, out);
+  }
+  const result = evaluateFinalize(cwd, {
+    omcRoot: getOmcRoot(cwd),
+    config,
+    lanes,
+    network: true,
+  }) as FinalizeVerdict;
+  return printVerdict(result, json, out);
 }
 
 export interface FinalizeRequireOptions {
@@ -179,13 +195,26 @@ function loadCiEvidence(cwd: string, input: CiEvidenceInput): CiBundle {
  * run again.
  */
 export async function finalizeRun({ cwd, out = console.log, ciEvidence }: FinalizeRunOptions): Promise<number> {
-  const commands = readProjectFinalizeSection(cwd)?.commands;
+  let commands;
+  try {
+    commands = readProjectFinalizeSection(cwd)?.commands;
+  } catch (error) {
+    out(`omc finalize run: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
   if (!Array.isArray(commands) || commands.length === 0) {
     out("omc finalize run: no finalize commands configured; run `omc finalize init` first.");
     return 1;
   }
-  const omcRoot = getOmcRoot(cwd);
-  const state = repoState(cwd, omcRoot);
+  const problems = commandProblems(commands);
+  if (problems.length > 0) {
+    for (const problem of problems) out(`omc finalize run: ${problem.reason}`);
+    return 1;
+  }
+  // The commands run at the repository top-level, where the config and the receipts are.
+  const root = projectRoot(cwd);
+  const omcRoot = getOmcRoot(root);
+  const state = repoState(root, omcRoot);
   if (!state.head) {
     out("omc finalize run: the repository has no commit to test.");
     return 1;
@@ -205,12 +234,14 @@ export async function finalizeRun({ cwd, out = console.log, ciEvidence }: Finali
   }
   let failed = 0;
   for (const command of commands as FinalizeCommand[]) {
-    if (ciBundle !== undefined && ciBundle.jobs.some((job) => job.name === command.name)) {
+    // A CI job matches a finalize command by name only: the output names the job and the bundle that vouches for it, so the match is visible.
+    const ciJob = ciBundle?.jobs.find((job) => job.name === command.name);
+    if (ciBundle !== undefined && ciJob !== undefined) {
       recordCiReceipt(state.dir, { name: command.name, lane: command.lane, head: ciBundle.commit, runId: ciBundle.run_id });
-      out(`${command.name}: passed in CI run ${ciBundle.run_id}`);
+      out(`${command.name}: passed in CI run ${ciBundle.run_id}, CI job ${ciJob.name}, vouched for by bundle ${ciEvidence?.bundlePath}`);
       continue;
     }
-    const receipt = (await runCheck(command, { cwd, omcRoot })) as FinalizeReceipt;
+    const receipt = (await runCheck(command, { cwd: root, omcRoot })) as FinalizeReceipt;
     const result = receipt.timedOut ? "timeout" : receipt.exitCode === 0 ? "passed" : `failed (exit ${receipt.exitCode})`;
     if (receipt.exitCode !== 0) failed += 1;
     out(`${command.name}: ${result}`);

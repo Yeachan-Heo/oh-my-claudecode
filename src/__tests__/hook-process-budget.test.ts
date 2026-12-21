@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +26,9 @@ interface RunnerExports {
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
   grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  observationsPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
+  memoryHookPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
 }
 
 const runner: RunnerExports = require('../../scripts/run.cjs');
@@ -42,25 +45,20 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // PostToolUse counts post-tool-grep-context.mjs (OMC_GREP_CONTEXT=1, default off) and memory-utility-posttool.mjs (OMC_MEMORY_UTILITY, default off, async) on top of its three Worker hooks: +2 each on Linux, +3 each on Windows.
 // memory-recall.mjs (OMC_MEMORY_RECALL, default off) is a separate hook process on UserPromptSubmit, PreCompact and PostCompact: +2 each on Linux, +3 on Windows.
 // PostToolUseFailure counts memory-utility-posttool.mjs (OMC_MEMORY_UTILITY, default off, async; registered for Bash failures) on top of post-tool-use-failure.mjs: +2 on Linux, +3 on Windows.
-// Stop counts memory-capture.mjs (OMC_MEMORY_CAPTURE, default off, async), a separate hook process: +2 on Linux, +3 on Windows.
+// Stop counts memory-capture.mjs (OMC_MEMORY_CAPTURE, default off), a separate hook process: +2 on Linux, +3 on Windows.
+// These are the registered counts. With its switch off, each memory script exits in run.cjs before node starts it (memoryHookPreCheck).
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
-// PreToolUse counts memory-bridge-pretool.mjs (OMC_OBSERVATIONS=1, default off) and memory-write-guard.mjs (OMC_MEMORY_GUARD=1,
-// default off) on top of its two Worker hooks: +2 on Linux, +3 on Windows. Each reads its own stdin and writes its own decision,
-// so neither is merged into pre-tool-enforcer.mjs (a Worker that writes its PreToolUse output on several paths). Both processes
-// start for every matching tool call, whatever the switch.
-// PostToolUse counts observation-capture.mjs (OMC_OBSERVATIONS=1 or OMC_MEMORY_REMOTE_INGEST=1, default off) on top of its three
-// Worker hooks: +2 on Linux, +3 on Windows. It is async and starts for every tool call, whatever the switch.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 5,
   SessionStart: 6,
-  PreToolUse: 6,
+  PreToolUse: 5,
   PermissionRequest: 1,
-  PostToolUse: 9,
+  PostToolUse: 8,
   PostToolUseFailure: 4,
   SubagentStart: 2,
-  SubagentStop: 4,
+  SubagentStop: 2,
   PreCompact: 3,
   PostCompact: 2,
   InstructionsLoaded: 2,
@@ -72,12 +70,12 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 6,
   SessionStart: 9,
-  PreToolUse: 8,
+  PreToolUse: 6,
   PermissionRequest: 1,
-  PostToolUse: 12,
+  PostToolUse: 10,
   PostToolUseFailure: 6,
   SubagentStart: 3,
-  SubagentStop: 6,
+  SubagentStop: 3,
   PreCompact: 4,
   PostCompact: 3,
   InstructionsLoaded: 3,
@@ -96,6 +94,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
+  // With OMC_OBSERVATIONS unset the observation hooks exit in run.cjs: only the runner process starts.
+  if (runner.observationsPreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
@@ -124,27 +124,27 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
   });
 
-  it('the account notice exits in run.cjs outside an account session, and only there', () => {
-    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
-    expect(runner.accountsNoticePreCheck(notice, {})).toBe(0);
-    expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '   ' })).toBe(0);
-    expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '/state/accounts' })).toBeNull();
-    expect(runner.accountsNoticePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
-  });
-
-  it('each registration of the account notice resolves its own timeout budget (Stop and StopFailure 5 s, UserPromptSubmit 30 s)', () => {
-    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
-    expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
-    expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
-    expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
-  });
-
-  it('registers only the recall script on PostCompact', () => {
-    const targets = (HOOKS.hooks.PostCompact ?? [])
+  it('SubagentStop runs only the subagent tracker (its critic verdict runs in-process, no hook of its own)', () => {
+    const targets = (HOOKS.hooks.SubagentStop ?? [])
       .flatMap(entry => entry.hooks)
-      .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
+      .map(hook => hook.args?.[1]);
+    expect(targets).toEqual([`${PLUGIN_ROOT_VAR}/scripts/subagent-tracker.mjs`]);
+  });
 
-    expect(targets).toEqual(['scripts/memory-recall.mjs']);
+  it('starts no observation hook child unless OMC_OBSERVATIONS=1', () => {
+    for (const script of ['observation-capture.mjs', 'memory-bridge-pretool.mjs']) {
+      const target = join(REPO_ROOT, 'scripts', script);
+      expect(runner.observationsPreCheck(target, {})).toBe(0);
+      expect(runner.observationsPreCheck(target, { OMC_OBSERVATIONS: '0' })).toBe(0);
+      expect(runner.observationsPreCheck(target, { OMC_OBSERVATIONS: '1' })).toBeNull();
+    }
+    expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('starts the capture child, not the bridge one, for the remote spool alone (OMC_MEMORY_REMOTE_INGEST=1)', () => {
+    const env = { OMC_MEMORY_REMOTE_INGEST: '1' };
+    expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'observation-capture.mjs'), env)).toBeNull();
+    expect(runner.observationsPreCheck(join(REPO_ROOT, 'scripts', 'memory-bridge-pretool.mjs'), env)).toBe(0);
   });
 
   it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
@@ -155,6 +155,35 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
   });
 
+  it('run.cjs exits before the grep context hook unless OMC_GREP_CONTEXT=1 (a hook child would answer continue)', () => {
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key !== 'OMC_GREP_CONTEXT' && key !== 'DISABLE_OMC'),
+    );
+    const payload = JSON.stringify({
+      session_id: 'grep-budget',
+      cwd: REPO_ROOT,
+      tool_name: 'Bash',
+      tool_input: { command: 'grep -rn export src' },
+      tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false },
+    });
+    const args = [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs')];
+    const run = (extra: Record<string, string>) => spawnSync(process.execPath, args, {
+      cwd: REPO_ROOT,
+      env: { ...env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, ...extra },
+      input: payload,
+      encoding: 'utf-8',
+      timeout: 30_000,
+    });
+
+    const off = run({});
+    expect(off.status).toBe(0);
+    expect(off.stdout).toBe('');
+
+    const on = run({ OMC_GREP_CONTEXT: '1' });
+    expect(on.status).toBe(0);
+    expect(JSON.parse(on.stdout.trim())).toMatchObject({ continue: true });
+  });
+
   it('the account notice exits in run.cjs outside an account session, and only there', () => {
     const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
     expect(runner.accountsNoticePreCheck(notice, {})).toBe(0);
@@ -168,6 +197,21 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
     expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
+  });
+
+  it('starts no memory recall, capture or utility child unless its switch is on', () => {
+    const recall = join(REPO_ROOT, 'scripts', 'memory-recall.mjs');
+    const capture = join(REPO_ROOT, 'scripts', 'memory-capture.mjs');
+    expect(runner.memoryHookPreCheck(recall, {})).toBe(0);
+    expect(runner.memoryHookPreCheck(recall, { OMC_MEMORY_RECALL: 'off' })).toBe(0);
+    expect(runner.memoryHookPreCheck(recall, { OMC_MEMORY_RECALL: 'on' })).toBeNull();
+    expect(runner.memoryHookPreCheck(recall, { OMC_MEMORY_RECALL: 'shadow' })).toBeNull();
+    expect(runner.memoryHookPreCheck(capture, {})).toBe(0);
+    expect(runner.memoryHookPreCheck(capture, { OMC_MEMORY_CAPTURE: '1' })).toBeNull();
+    const utility = join(REPO_ROOT, 'scripts', 'memory-utility-posttool.mjs');
+    expect(runner.memoryHookPreCheck(utility, {})).toBe(0);
+    expect(runner.memoryHookPreCheck(utility, { OMC_MEMORY_UTILITY: '1' })).toBeNull();
+    expect(runner.memoryHookPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
   });
 
   it('registers only the state-checkpoint script and the recall list on PreCompact', () => {

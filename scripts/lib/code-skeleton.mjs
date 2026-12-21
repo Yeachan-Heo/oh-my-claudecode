@@ -16,6 +16,9 @@ import { extname, join } from 'node:path';
 const require = createRequire(import.meta.url);
 
 const MAX_BODY_LINES = 5;
+// A skeleton is used only when it is at most this share of the file, and only for a file up to MAX_SOURCE_CHARS.
+const MAX_SKELETON_SHARE = 0.75;
+const MAX_SOURCE_CHARS = 1_000_000;
 
 // ast-grep language name by extension. A file of any other extension is not skeletonized.
 const LANG_BY_EXT = {
@@ -49,13 +52,13 @@ export function skeletonLanguage(filePath) {
   return LANG_BY_EXT[extname(filePath).toLowerCase()] ?? null;
 }
 
-function countErrors(sg, lang, source) {
+function countErrors(root) {
   let count = 0;
-  const stack = [sg.parse(sg.Lang[lang], source).root()];
+  const stack = [root];
   while (stack.length > 0) {
     const node = stack.pop();
     if (node.kind() === 'ERROR') count++;
-    stack.push(...node.children());
+    for (const child of node.children()) stack.push(child);
   }
   return count;
 }
@@ -88,8 +91,9 @@ function jsMarker(startLine, endLine) {
 }
 
 /**
- * The skeleton of a source file, or null when there is nothing to elide, the language is not covered, the ast-grep runtime
- * is missing, or the skeleton has more error nodes than the original.
+ * The skeleton of a source file, or null when there is nothing to elide, the language is not covered, the file is over
+ * MAX_SOURCE_CHARS, the ast-grep runtime is missing, the skeleton is more than MAX_SKELETON_SHARE of the file's size, or the
+ * skeleton has more error nodes than the original.
  *
  * @param {string} filePath - Path whose extension picks the language.
  * @param {string} source - File content.
@@ -98,7 +102,7 @@ function jsMarker(startLine, endLine) {
  */
 export function codeSkeleton(filePath, source, displayName) {
   const lang = skeletonLanguage(filePath);
-  if (lang === null) return null;
+  if (lang === null || source.length > MAX_SOURCE_CHARS) return null;
   const sg = loadSg();
   if (!sg) return null;
 
@@ -111,10 +115,12 @@ export function codeSkeleton(filePath, source, displayName) {
   const out = [];
   let cursor = 0;
   for (const { startLine, endLine, startCol, endCol } of elisions) {
+    // A body that starts on the line where the previous elided body ended is left in full: that line is already emitted.
+    if (startLine < cursor) continue;
     out.push(...lines.slice(cursor, startLine));
     if (lang === 'Python') {
       const indent = lines[startLine].slice(0, startCol);
-      out.push(`${indent}...  # lines ${startLine + 1}-${endLine + 1}`);
+      out.push(`${indent}...  # lines ${startLine + 1}-${endLine + 1}; Read offset=${startLine + 1} limit=${endLine - startLine + 1}`);
       cursor = endLine + 1;
     } else {
       const head = lines[startLine].slice(0, startCol);
@@ -131,7 +137,8 @@ export function codeSkeleton(filePath, source, displayName) {
       : `// skeleton of ${displayName}; line numbers in markers refer to the original`;
   const text = [header, ...out].join('\n');
 
-  if (countErrors(sg, lang, text) !== countErrors(sg, lang, source)) return null;
+  if (text.length > source.length * MAX_SKELETON_SHARE) return null;
+  if (countErrors(sg.parse(sg.Lang[lang], text).root()) !== countErrors(root)) return null;
   return text;
 }
 

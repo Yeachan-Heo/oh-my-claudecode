@@ -1009,6 +1009,31 @@ function grepContextPreCheck(targetPath, env = process.env) {
   return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
 }
 
+// observation-capture.mjs and memory-bridge-pretool.mjs are off unless OMC_OBSERVATIONS=1; observation-capture.mjs also runs for
+// the remote spool (OMC_MEMORY_REMOTE_INGEST=1). They are registered for every tool call, so with the switches off run.cjs exits
+// here and starts no child for them. Returns 0 to exit, or null to run the hook.
+const OBSERVATION_HOOKS = new Set(['observation-capture.mjs', 'memory-bridge-pretool.mjs']);
+function observationsPreCheck(targetPath, env = process.env) {
+  const name = basename(targetPath);
+  if (!OBSERVATION_HOOKS.has(name)) return null;
+  if (name === 'observation-capture.mjs' && String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() === '1') return null;
+  return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
+}
+
+// The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
+// node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1,
+// memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
+function memoryHookPreCheck(targetPath, env = process.env) {
+  const name = basename(targetPath);
+  if (name === 'memory-recall.mjs') {
+    const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
+    return value === 'on' || value === 'shadow' ? null : 0;
+  }
+  if (name === 'memory-capture.mjs') return env.OMC_MEMORY_CAPTURE === '1' ? null : 0;
+  if (name === 'memory-utility-posttool.mjs') return env.OMC_MEMORY_UTILITY === '1' ? null : 0;
+  return null;
+}
+
 async function runWorker(targetPath, manifestHook, timeoutMs) {
   let worker;
   let terminal = false;
@@ -1139,13 +1164,12 @@ function startHookTiming(targetPath, args) {
 // child process, since that module is ESM. Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
 // stderr line and the hook still runs; under enforce a PreToolUse hook is refused with a permission decision, and any other hook is
 // skipped with a systemMessage. A failed check runs the hook (fail-open).
-const HOOK_INTEGRITY_GATE = join(__dirname, 'lib', 'hook-integrity.mjs');
 function hookIntegrityOutcome(targetPath) {
   const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
   if (mode !== 'warn' && mode !== 'enforce') return null;
   const pluginRoot = dirname(dirname(targetPath));
-  const gate = spawnSync(process.execPath, [HOOK_INTEGRITY_GATE, pluginRoot, targetPath], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, windowsHide: true,
+  const gate = spawnSync(process.execPath, [join(__dirname, 'lib', 'hook-integrity.mjs'), pluginRoot, targetPath], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
   });
   if (gate.status !== 0) return null;
   let verdict;
@@ -1169,7 +1193,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || observationsPreCheck(target) === 0 || memoryHookPreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1246,6 +1270,8 @@ module.exports = {
   disableOmcPreCheck,
   grepContextPreCheck,
   accountsNoticePreCheck,
+  observationsPreCheck,
+  memoryHookPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

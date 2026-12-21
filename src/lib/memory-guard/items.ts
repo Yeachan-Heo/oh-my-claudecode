@@ -60,8 +60,9 @@ export function candidateOf(id: string, item: MemoryItem): WriteCandidate {
       kind: 'directive',
       title: item.directive,
       text: `${item.directive}\n${item.context}`,
+      // A directive has no tags and no category to share: it is judged like an untagged item, by the words it shares.
       tags: [],
-      category: 'directive',
+      category: null,
     };
   }
   return {

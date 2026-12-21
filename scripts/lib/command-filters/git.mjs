@@ -6,6 +6,10 @@
 import { formatDirectoryGroups, groupByDirectory } from './grouped.mjs';
 
 const SECTION = /^(Changes to be committed|Changes not staged for commit|Untracked files|Unmerged paths|Ignored files):$/;
+const SECTION_PREFIX = { 'Changes to be committed': 'staged ', 'Changes not staged for commit': 'unstaged ' };
+const SECTION_KIND = { 'Untracked files': 'untracked', 'Unmerged paths': 'unmerged' };
+// The seven two-letter codes of an unmerged path (git status --short during a merge, rebase or conflicting stash pop).
+const UNMERGED_CODES = new Set(['DD', 'AA', 'AU', 'UD', 'UA', 'DU', 'UU']);
 const LONG_ENTRY = /^\t([a-z][a-z ]+?):\s+(.+)$/;
 const SHORT_ENTRY = /^([ MADRCTU?!]{2}) (.+)$/;
 const SHORT_LABEL = { M: 'modified', A: 'new file', D: 'deleted', R: 'renamed', C: 'copied', T: 'typechange', U: 'unmerged', '?': 'untracked' };
@@ -13,11 +17,12 @@ const COMMIT = /^commit ([0-9a-f]{40})(?: |$)/;
 const DECORATION = /^([-=_*~─━═])\1{4,}$/;
 
 // Long and short `git status`. Each state is one line with its directories; the hint lines and the branch lines stay.
+// A change keeps its side in the label (`staged modified`, `unstaged modified`); untracked and unmerged paths have their own.
 function gitStatus(text) {
   const header = [];
   const footer = [];
   const groups = new Map();
-  let untracked = false;
+  let section = '';
   let entries = 0;
   const add = (label, path) => {
     if (!groups.has(label)) groups.set(label, []);
@@ -25,25 +30,31 @@ function gitStatus(text) {
     entries++;
   };
   for (const line of text.split('\n')) {
-    const section = SECTION.exec(line);
-    if (section) {
-      untracked = section[1] === 'Untracked files';
+    const heading = SECTION.exec(line);
+    if (heading) {
+      section = SECTION_KIND[heading[1]] ?? SECTION_PREFIX[heading[1]] ?? '';
       continue;
     }
-    if (untracked && line.startsWith('\t')) {
+    if (section === 'untracked' && line.startsWith('\t')) {
       add('untracked', line.slice(1));
       continue;
     }
     const long = line.startsWith('\t') ? LONG_ENTRY.exec(line) : null;
     if (long) {
-      add(long[1], long[2]);
+      add(section === 'unmerged' ? 'unmerged' : `${section}${long[1]}`, long[2]);
       continue;
     }
     const short = SHORT_ENTRY.exec(line);
     if (short) {
       const code = short[1];
-      const letter = code[0] === ' ' ? code[1] : code[0];
-      add(SHORT_LABEL[letter] ?? code, short[2]);
+      const [staged, worktree] = code;
+      if (code === '??') add('untracked', short[2]);
+      else if (code === '!!') add(code, short[2]);
+      else if (UNMERGED_CODES.has(code)) add('unmerged', short[2]);
+      else {
+        if (staged !== ' ') add(`staged ${SHORT_LABEL[staged] ?? staged}`, short[2]);
+        if (worktree !== ' ') add(`unstaged ${SHORT_LABEL[worktree] ?? worktree}`, short[2]);
+      }
       continue;
     }
     if (line.trim() === '' || line.startsWith(' ') || line.startsWith('\t')) continue;
@@ -57,19 +68,22 @@ function gitStatus(text) {
   return [...out, ...footer].join('\n');
 }
 
-// Hash, author and subject of each commit. The body and the merge lines go. Any other output passes unchanged.
+// Hash, author and subject of each commit. The body and the merge lines go. Once a line that is not part of the
+// message follows a commit (diff, stat, file names), the rest of that commit passes unchanged. Any other output passes unchanged.
 function gitLog(text) {
   if (!text.split('\n').some((line) => COMMIT.test(line))) return text;
   const out = [];
   let commit = null;
+  let kept = false;
   for (const line of text.split('\n')) {
     const match = COMMIT.exec(line);
     if (match) {
       commit = { hash: match[1].slice(0, 7), author: '', subject: null, dated: false };
       out.push(commit);
+      kept = false;
       continue;
     }
-    if (commit === null) {
+    if (commit === null || kept) {
       out.push(line);
     } else if (line.startsWith('Author: ')) {
       commit.author = line.slice(8).replace(/\s*<[^>]*>$/, '');
@@ -77,6 +91,9 @@ function gitLog(text) {
       commit.dated = true;
     } else if (commit.dated && commit.subject === null && line.startsWith('    ') && line.trim() !== '') {
       commit.subject = line.trim();
+    } else if (line.trim() !== '' && !line.startsWith('    ') && !line.startsWith('Merge: ')) {
+      kept = true;
+      out.push(line);
     }
   }
   return out
@@ -90,8 +107,8 @@ function gitDiff(text) {
   const inHunk = [];
   let hunk = false;
   for (const line of lines) {
-    if (line.startsWith('diff --git ')) hunk = false;
-    else if (line.startsWith('@@ ')) hunk = true;
+    if (line.startsWith('@@ ')) hunk = true;
+    else if (line.startsWith('diff --git ') || line.startsWith('diff --cc ') || line.startsWith('@@@ ') || COMMIT.test(line)) hunk = false;
     inHunk.push(hunk);
   }
   const changed = (i) => i >= 0 && i < lines.length && inHunk[i] && (lines[i].startsWith('+') || lines[i].startsWith('-'));

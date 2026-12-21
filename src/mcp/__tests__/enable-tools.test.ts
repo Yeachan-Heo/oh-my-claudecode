@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildAllTools, buildListToolsResponse } from '../tool-registry.js';
+import { buildAllTools, buildListToolsResponse, getEnabledTools, type ToolDef } from '../tool-registry.js';
 import { optInInstructions } from '../../tools/opt-in-tools.js';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
@@ -20,6 +20,7 @@ const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
+const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
 
 // Registry names before OMC_ENABLE_TOOLS existed: the default surface must not change.
 const BASELINE_REGISTRY_NAMES: string[] = [
@@ -140,8 +141,20 @@ describe('default registry', () => {
     expect(names).toContain('task_list');
   });
 
+  it('registers the memory guard tools and wiki_claim only with their switches', () => {
+    const off = buildAllTools({}).map((tool) => tool.name);
+    expect(off).not.toContain('memory_conflicts');
+    expect(off).not.toContain('memory_blacklist');
+    expect(off).not.toContain('wiki_claim');
+    expect(buildAllTools({ OMC_WIKI_CLAIMS: '1' }).map((tool) => tool.name)).not.toContain('memory_blacklist');
+    const on = buildAllTools({ OMC_MEMORY_GUARD: '1', OMC_WIKI_CLAIMS: '1' }).map((tool) => tool.name);
+    expect(on).toContain('memory_conflicts');
+    expect(on).toContain('memory_blacklist');
+    expect(on).toContain('wiki_claim');
+  });
+
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions({})).toBeUndefined();
+    expect(optInInstructions([])).toBeUndefined();
   });
 
   it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
@@ -187,6 +200,82 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
+  it('sends instructions exactly when the registry with every gate on has an opt-in tool, within 1000 bytes', () => {
+    const tools = buildAllTools(ALL_GATES);
+    const hasOptInTool = tools.some(
+      (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+    );
+    const instructions = optInInstructions(tools);
+    expect(instructions === undefined).toBe(!hasOptInTool);
+    expect(instructions).toBeDefined();
+    expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
+  });
+
+  it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {
+    const registry = buildAllTools(ALL_GATES);
+    for (const disabled of [undefined, ...OPT_IN_GROUPS]) {
+      const tools = getEnabledTools(disabled, registry);
+      const instructions = optInInstructions(tools);
+      const named = instructions === undefined ? [] : instructions.replace('Opt-in tool groups on: ', '').split(', ');
+      const registered = OPT_IN_GROUPS.filter((group) => tools.some((tool) => tool.category === group));
+      expect(named, `OMC_DISABLE_TOOLS=${disabled}`).toEqual(registered);
+    }
+  });
+
+  it('adds one group name and a ", " per listed group, measured from OPT_IN_GROUPS', () => {
+    const indexBytes = (groups: readonly string[]) =>
+      Buffer.byteLength(optInInstructions(groups.map((group) => tool(`${group}_tool`, group))) ?? '');
+    for (let i = 1; i < OPT_IN_GROUPS.length; i++) {
+      const group = OPT_IN_GROUPS[i];
+      expect(
+        indexBytes(OPT_IN_GROUPS.slice(0, i + 1)) - indexBytes(OPT_IN_GROUPS.slice(0, i)),
+        group,
+      ).toBe(Buffer.byteLength(group) + 2);
+    }
+    expect(indexBytes(OPT_IN_GROUPS.slice(0, 1))).toBe(
+      Buffer.byteLength('Opt-in tool groups on: ') + Buffer.byteLength(OPT_IN_GROUPS[0]),
+    );
+  });
+
+  it('writes every listed group as one index line, in OPT_IN_GROUPS order', () => {
+    const tools = [...OPT_IN_GROUPS].reverse().map((group) => tool(`${group}_tool`, group));
+    expect(optInInstructions(tools)).toBe(`Opt-in tool groups on: ${OPT_IN_GROUPS.join(', ')}`);
+  });
+
+  it('lists a group only when the tool list holds one of its tools', () => {
+    const tools = [tool('sqlite_read', 'sqlite'), tool('render_mermaid', 'mermaid')];
+    expect(optInInstructions(tools)).toBe('Opt-in tool groups on: sqlite, mermaid');
+  });
+
+  it('leaves out a group with no registered tool', () => {
+    const tools = OPT_IN_GROUPS.filter((group) => group !== 'ssh').map((group) => tool(`${group}_tool`, group));
+    expect(optInInstructions(tools)).toBe(
+      `Opt-in tool groups on: ${OPT_IN_GROUPS.filter((group) => group !== 'ssh').join(', ')}`,
+    );
+  });
+
+  it('leaves out a group disabled in OMC_DISABLE_TOOLS, through the standalone filter', () => {
+    const tools = [tool('sqlite_read', 'sqlite'), tool('render_mermaid', 'mermaid')];
+    expect(optInInstructions(getEnabledTools('mermaid', tools))).toBe('Opt-in tool groups on: sqlite');
+  });
+
+  it('returns undefined when the tool list holds no opt-in group', () => {
+    expect(optInInstructions([tool('lsp_hover', 'lsp')])).toBeUndefined();
+  });
+
+  it('throws a TypeError on the old environment argument, naming the new signature', () => {
+    const stale = () => optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite' } as unknown as ToolDef[]);
+    expect(stale).toThrow(TypeError);
+    expect(stale).toThrow('optInInstructions(tools)');
+  });
+
+  it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp' }))).toBeUndefined();
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' }))).toBe('Opt-in tool groups on: acp');
+    expect(
+      optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })),
+    ).toBeUndefined();
+  });
 });
 
 describe('hindsight group', () => {
@@ -196,7 +285,6 @@ describe('hindsight group', () => {
     expect(names.slice(-3)).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
   });
 });
-
 
 describe('standalone server start with an unknown group name', () => {
   it('prints exactly one warning line on stderr', async () => {

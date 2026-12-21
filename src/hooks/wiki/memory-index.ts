@@ -13,7 +13,7 @@
 import { createHash, randomBytes } from 'crypto';
 import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'fs';
 import { join } from 'path';
-import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getLegacyOmcDir } from '../../utils/paths.js';
 import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../lib/fts-store.js';
 import {
@@ -24,7 +24,7 @@ import {
   type EmbedConfig,
 } from '../../lib/embed-client.js';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
-import { loadProjectMemory } from '../project-memory/storage.js';
+import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
@@ -331,22 +331,11 @@ function notepadDoc(root: string): MemoryDoc[] {
   }];
 }
 
-/**
- * The file loadProjectMemory reads: the per-directory file, or, outside git and without a workspace
- * marker while that file is missing, the legacy shared file under the state root.
- */
-function projectMemoryFile(root: string): string {
-  const own = getWorktreeProjectMemoryPath(root);
-  if (existsSync(own) || getGitTopLevel(root) || findWorkspaceRoot(root)) return own;
-  const legacy = join(getOmcRoot(root), 'project-memory.json');
-  return existsSync(legacy) ? legacy : own;
-}
-
 /** Notes and directives of the project memory file. */
 async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   const memory = await loadProjectMemory(root);
   if (!memory) return [];
-  const path = projectMemoryFile(root);
+  const path = readableMemoryPath(root);
   const docs: MemoryDoc[] = [];
   const seenIds = new Set<string>();
   /** `<kind>:<timestamp>`; a later entry with the same timestamp gets `:<index>`, so every id reaches one document. */
@@ -442,7 +431,7 @@ function sourceFiles(root: string): string[] {
   return [
     ...pageFilesIn(getWikiDir(root)),
     ...pageFilesIn(globalWikiDir()),
-    projectMemoryFile(root),
+    readableMemoryPath(root),
     getNotepadPath(root),
   ].filter(file => existsSync(file));
 }

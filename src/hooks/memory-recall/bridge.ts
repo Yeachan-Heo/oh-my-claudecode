@@ -1,7 +1,8 @@
 /**
  * Entry points of the recall hook for scripts/memory-recall.mjs. The script loads this module from
- * dist/hooks/memory-recall-bridge.mjs (built by scripts/build-memory-recall-bridge.mjs). Every entry point is
- * bounded in time and returns nothing on failure: the hook must never block the prompt.
+ * dist/hooks/memory-recall-bridge.mjs (built by scripts/build-memory-recall-bridge.mjs). Every entry point returns
+ * nothing on failure, and the prompt turn gives up after PROMPT_BUDGET_MS: a best-effort limit, not a guarantee,
+ * since synchronous reads of the wiki cannot be interrupted. The hook must never block the prompt.
  */
 
 import { preCompactText, postCompactClear, runRecall } from './recall.js';
@@ -14,12 +15,13 @@ import { recallFailedLogPath } from './log.js';
 import type { ModelRunner } from './selector.js';
 import { externalSessionStartText } from './external.js';
 import { captureRemoteEvent, remoteSpoolPath } from '../../lib/memory-provider/remote-ingest.js';
+import { resolveProjectMemoryRoot } from '../project-memory/root.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
 
 export interface HookTarget {
-  /** The payload's cwd: the project root. */
+  /** The payload's cwd: a directory inside the project, resolved to the project memory root. */
   cwd: string;
   sessionId: string;
 }
@@ -34,8 +36,10 @@ function within<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
 
 /** The text to inject for a prompt, or null. */
 export async function recallForPrompt(target: HookTarget & { prompt: string }): Promise<string | null> {
+  const deadline = Date.now() + PROMPT_BUDGET_MS;
+  const root = resolveProjectMemoryRoot(target.cwd);
   const result = await within(
-    runRecall({ root: target.cwd, sessionId: target.sessionId, prompt: target.prompt }),
+    runRecall({ root, sessionId: target.sessionId, prompt: target.prompt, deadline }),
     PROMPT_BUDGET_MS,
     null,
   );
@@ -113,7 +117,7 @@ export function sessionStartExternal(input: { cwd: string; env?: NodeJS.ProcessE
 export function recallPreCompact(target: HookTarget): string {
   if (recallMode() !== 'on') return '';
   try {
-    return preCompactText(target.cwd, target.sessionId);
+    return preCompactText(resolveProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     return '';
   }
@@ -122,7 +126,7 @@ export function recallPreCompact(target: HookTarget): string {
 /** Clears the dedupe state after a compaction. */
 export function recallPostCompact(target: HookTarget): void {
   try {
-    postCompactClear(target.cwd, target.sessionId);
+    postCompactClear(resolveProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     // Fail-open: a state file that cannot be written leaves the dedupe as it was.
   }

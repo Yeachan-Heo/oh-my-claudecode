@@ -1,8 +1,6 @@
 {
   "description": "OMC orchestration hooks with async capabilities",
-  "modules": [
-    "./jev-compaction.mjs"
-  ],
+  "modules": ["./jev-compaction.mjs"],
   "hooks": {
     "UserPromptSubmit": [
       {
@@ -35,12 +33,7 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
               "prompt"
             ]
-          }
-        ]
-      },
-      {
-        "matcher": "*",
-        "hooks": [
+          },
           {
             "type": "command",
             "command": "node",
@@ -231,20 +224,6 @@
         ]
       },
       {
-        "matcher": "Read|Write|Edit|MultiEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 3,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-rules-injector.mjs"
-            ]
-          }
-        ]
-      },
-      {
         "matcher": "Bash|.*wiki_read|.*wiki_query|.*wiki_claims",
         "hooks": [
           {
@@ -255,6 +234,20 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/memory-utility-posttool.mjs"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 3,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-rules-injector.mjs"
             ]
           }
         ]
@@ -321,16 +314,6 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/subagent-tracker.mjs",
               "stop"
             ]
-          },
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/session-audit-verdict.mjs",
-              "--hook"
-            ]
           }
         ]
       }
@@ -347,16 +330,27 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/pre-compact.mjs"
             ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 8,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-recall.mjs"
+            ]
           }
         ]
-      },
+      }
+    ],
+    "PostCompact": [
       {
         "matcher": "*",
         "hooks": [
           {
             "type": "command",
             "command": "node",
-            "timeout": 8,
+            "timeout": 5,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/memory-recall.mjs"
@@ -417,26 +411,20 @@
           {
             "type": "command",
             "command": "node",
+            "timeout": 10,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
             "timeout": 5,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
               "stop"
-            ]
-          }
-        ]
-      },
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 10,
-            "async": true,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"
             ]
           }
         ]
@@ -488,22 +476,6 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/instructions-loaded-journal.mjs"
-            ]
-          }
-        ]
-      }
-    ],
-    "PostCompact": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-recall.mjs"
             ]
           }
         ]

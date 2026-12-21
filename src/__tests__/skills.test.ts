@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (122 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (123 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 124 entries: 122 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new, session-audit, design-lineage and issues, mem-search, aside, ui-design-qa, import-session, mobile-qa, team-report and knowledge-agent) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(124);
+      // 125 entries: 123 canonical skills (the list below) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(125);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -170,6 +170,7 @@ describe('Builtin Skills', () => {
         'get-pr-comments',
         'goal-draft',
         'graph',
+        'guard',
         'handoff',
         'harbor',
         'hillclimb',
@@ -190,10 +191,10 @@ describe('Builtin Skills', () => {
         'maintain-formal-verification-skill',
         'maintain-verification-skill',
         'map',
+        'mem-search',
         'memory-review',
         'minimal-code-discipline',
         'minimal-prose-discipline',
-        'mem-search',
         'mobile-qa',
         'models',
         'omc-doctor',
@@ -1027,8 +1028,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 122 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new, session-audit, design-lineage, issues, mem-search, aside, ui-design-qa, import-session, mobile-qa, team-report, knowledge-agent and memory-review
-      expect(names).toHaveLength(122);
+      // 123 canonical skills: 88 + knowledge-agent, mem-search, agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery, whats-new, guard, aside, ui-design-qa, import-session, mobile-qa, team-report, session-audit, design-lineage, issues and memory-review
+      expect(names).toHaveLength(123);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1071,8 +1072,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; session-audit, design-lineage and issues added as real skill directories (114 canonical + 2 aliases)
-      expect(names).toHaveLength(124); // 122 canonical + 2 aliases
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger aside, ui-design-qa, import-session, mobile-qa, team-report and session-audit added, then knowledge-agent and mem-search, then design-lineage and issues, then memory-review (123 canonical + 2 aliases)
+      expect(names).toHaveLength(125); // 123 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

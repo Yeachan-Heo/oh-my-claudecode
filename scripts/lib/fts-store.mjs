@@ -16,9 +16,11 @@ import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
+import { assertNoNestedQuantifier } from './regex-guard.mjs';
+
 const require = createRequire(import.meta.url);
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const CHUNK_BYTES = 1536;
 const CHUNK_OVERLAP_LINES = 2;
 const RRF_K = 60;
@@ -120,12 +122,24 @@ function quarantine(file) {
   }
 }
 
+// The columns that schema 2 adds to sources. A file of schema 1 has none of them, and SCHEMA cannot index them until they exist.
+const ROW_COLUMNS_V2 = [['ref', 'TEXT'], ['row_key', 'TEXT'], ['pos', 'INTEGER']];
+
+function addRowColumns(db) {
+  const existing = db.prepare('PRAGMA table_info(sources)').all().map((column) => column.name);
+  if (existing.length === 0) return;
+  for (const [name, type] of ROW_COLUMNS_V2) {
+    if (!existing.includes(name)) db.exec(`ALTER TABLE sources ADD COLUMN ${name} ${type}`);
+  }
+}
+
 function migrate(db) {
   if (db.pragma('user_version', { simple: true }) === SCHEMA_VERSION) return;
   db.transaction(() => {
     const version = db.pragma('user_version', { simple: true });
     if (version > SCHEMA_VERSION) throw new Error(`FTS index schema ${version} is newer than this OMC (${SCHEMA_VERSION}).`);
     if (version === SCHEMA_VERSION) return;
+    addRowColumns(db);
     db.exec(SCHEMA);
     db.pragma(`user_version = ${SCHEMA_VERSION}`);
   }).immediate();
@@ -184,13 +198,13 @@ function run(store, fallback, action) {
 
 /**
  * Opens (creating when missing) the index `name` under `<stateRoot>/state/fts`. `retentionDays` is a positive integer or
- * null (no expiry); it is stored in the file, so the session-start purge (pruneFtsStores) uses it. Returns null when the
- * index is unavailable; a schema newer than this code throws.
+ * null (no expiry); when given, it is stored in the file, so the session-start purge (pruneFtsStores) uses it. When omitted,
+ * the stored value is kept. Returns null when the index is unavailable; a schema newer than this code throws.
  */
-export function openStore(name, { stateRoot, retentionDays = null } = {}) {
+export function openStore(name, { stateRoot, retentionDays } = {}) {
   if (typeof name !== 'string' || !NAME_PATTERN.test(name)) throw new TypeError(`index name must match ${NAME_PATTERN}: ${String(name)}`);
   if (typeof stateRoot !== 'string' || stateRoot === '') throw new TypeError('openStore needs the state root');
-  if (retentionDays !== null && !(Number.isInteger(retentionDays) && retentionDays > 0)) {
+  if (retentionDays !== undefined && retentionDays !== null && !(Number.isInteger(retentionDays) && retentionDays > 0)) {
     throw new TypeError('retentionDays must be a positive integer or null');
   }
   const { Database } = loadEngine();
@@ -206,9 +220,30 @@ export function closeStore(store) {
   if (store) store.db.close();
 }
 
-/** Splits text into chunks of about CHUNK_BYTES, whole lines, each following chunk starting CHUNK_OVERLAP_LINES lines back. */
+// Cuts a line longer than CHUNK_BYTES into pieces of at most CHUNK_BYTES bytes, never inside a code point.
+function splitLongLine(line) {
+  const pieces = [];
+  let piece = '';
+  let bytes = 0;
+  for (const char of line) {
+    const size = Buffer.byteLength(char, 'utf8');
+    if (piece !== '' && bytes + size > CHUNK_BYTES) {
+      pieces.push(piece);
+      piece = '';
+      bytes = 0;
+    }
+    piece += char;
+    bytes += size;
+  }
+  pieces.push(piece);
+  return pieces;
+}
+
+/** Splits text into chunks of about CHUNK_BYTES, whole lines (a longer line is cut), each following chunk starting CHUNK_OVERLAP_LINES lines back. */
 function chunkText(text) {
-  const lines = text.split('\n');
+  const lines = text
+    .split('\n')
+    .flatMap((line) => (Buffer.byteLength(line, 'utf8') > CHUNK_BYTES ? splitLongLine(line) : [line]));
   const chunks = [];
   let start = 0;
   while (start < lines.length) {
@@ -309,9 +344,11 @@ export function upsert(store, kind, ref, rows) {
       porter.run(chunk, id, ord);
       trigram.run(chunk, id, ord);
     });
+    const deletePorter = db.prepare('DELETE FROM chunks_porter WHERE CAST(source_id AS INTEGER) = ?');
+    const deleteTrigram = db.prepare('DELETE FROM chunks_trigram WHERE CAST(source_id AS INTEGER) = ?');
     const unindex = (id) => {
-      db.prepare('DELETE FROM chunks_porter WHERE CAST(source_id AS INTEGER) = ?').run(id);
-      db.prepare('DELETE FROM chunks_trigram WHERE CAST(source_id AS INTEGER) = ?').run(id);
+      deletePorter.run(id);
+      deleteTrigram.run(id);
     };
     let added = 0;
     for (const row of prepared) {
@@ -530,6 +567,7 @@ export function fetch(store, sha, { offset = 0, limit = DEFAULT_FETCH_LIMIT, pat
   if (!Number.isInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer');
   if (!Number.isInteger(contextLines) || contextLines < 0) throw new TypeError('context_lines must be a non-negative integer');
   if (pattern !== null && typeof pattern !== 'string') throw new TypeError('pattern must be a string or null');
+  if (pattern !== null) assertNoNestedQuantifier(pattern);
   const regex = pattern === null ? null : new RegExp(pattern);
   if (!store) return null;
   return run(store, null, (db) => {

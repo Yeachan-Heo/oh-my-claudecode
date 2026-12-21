@@ -58,7 +58,21 @@ describe('wiki evidence (OMC_WIKI_CLAIMS=1)', () => {
     fs.writeFileSync(path.join(tempDir, 'docs', 'big.bin'), Buffer.alloc(ONE_MIB + 1, 7));
     const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/big.bin', privacyTier: 'internal' });
     expect(descriptor.copied).toBeUndefined();
-    expect(descriptor.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(descriptor.sha256).toBe(sha256Hex(Buffer.alloc(ONE_MIB + 1, 7)));
+  });
+
+  it('hashes but does not copy a file with a secret-looking name', () => {
+    fs.writeFileSync(path.join(tempDir, 'docs', '.env'), 'TOKEN=abc\n');
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/.env', privacyTier: 'internal' });
+    expect(descriptor.sha256).toBe(sha256Hex('TOKEN=abc\n'));
+    expect(descriptor.copied).toBeUndefined();
+    expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'evidence', 'files', descriptor.id))).toBe(false);
+  });
+
+  it('hashes but does not copy a file whose privacy tier is private', () => {
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/a.md', privacyTier: 'private' });
+    expect(descriptor.sha256).toBe(sha256Hex('alpha\nbeta\ngamma\n'));
+    expect(descriptor.copied).toBeUndefined();
   });
 
   it('refuses paths outside the project', () => {
@@ -106,5 +120,30 @@ describe('wiki evidence (OMC_WIKI_CLAIMS=1)', () => {
     const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/a.md', privacyTier: 'internal' });
     fs.unlinkSync(path.join(tempDir, 'docs', 'a.md'));
     expect(evidenceState(tempDir, descriptor)).toEqual({ state: 'missing' });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a symlink inside the project that points outside it', async () => {
+    const outside = await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-evidence-outside-'));
+    try {
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'token=abc\n');
+      fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(tempDir, 'docs', 'link.txt'));
+      expect(() => attachEvidence(tempDir, { kind: 'file', path: 'docs/link.txt', privacyTier: 'internal' }))
+        .toThrow(/project file/);
+      expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'evidence', 'files'))).toBe(false);
+    } finally {
+      await fsp.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores a descriptor whose copy would be written outside its evidence folder', () => {
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/a.md', privacyTier: 'internal' });
+    const victim = path.join(tempDir, 'victim.txt');
+    fs.writeFileSync(victim, 'keep me\n');
+    const tampered = { ...descriptor, sha256: sha256Hex('old\n'), copied: '../../../victim.txt' };
+    fs.writeFileSync(path.join(tempDir, '.omc', 'wiki', 'evidence', `${descriptor.id}.json`), JSON.stringify(tampered, null, 2));
+
+    expect(reconcileEvidence(tempDir, false)).toEqual([]);
+    expect(fs.readFileSync(victim, 'utf-8')).toBe('keep me\n');
+    expect(readEvidence(tempDir, descriptor.id)).toBeNull();
   });
 });

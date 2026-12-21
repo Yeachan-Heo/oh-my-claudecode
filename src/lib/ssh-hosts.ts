@@ -7,7 +7,7 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readSync, realpathSync, statSync, watchFile } from 'fs';
+import { closeSync, fstatSync, readSync, realpathSync, statSync, unwatchFile, watchFile, type Stats } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
@@ -31,13 +31,13 @@ const USER_MESSAGE = 'user has the same form as host';
 const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
 const KEY_MESSAGE = 'key must be an absolute path to an existing file';
 const ROOT_MESSAGE = 'root must be an absolute path of at most 4096 characters, without a NUL character';
+const WATCH_INTERVAL_MS = 2000;
 
 export const sshHostScopeSchema = z.enum(['user', 'project']);
 export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
-const WATCH_INTERVAL_MS = 2000;
 
 function addressSchema(message: string) {
   return z
@@ -64,9 +64,11 @@ const sshHostEntrySchema = z.object(
       .refine((value) => isAbsolute(value) && isKeyFile(value), KEY_MESSAGE)
       .refine((value) => !/[$%]/.test(value), 'key path must not contain "$" or "%"')
       .optional(),
+    // Absolute remote directory the file tools work in. The path is canonical: the add command resolves it on the host.
     root: z
       .string({ required_error: ROOT_MESSAGE, invalid_type_error: ROOT_MESSAGE })
-      .refine((value) => value.startsWith('/') && value.length <= 4096 && !value.includes('\0'), ROOT_MESSAGE)
+      .max(4096, ROOT_MESSAGE)
+      .refine((value) => value.startsWith('/') && !value.includes('\0'), ROOT_MESSAGE)
       .optional(),
   },
   { required_error: 'the entry is not an object', invalid_type_error: 'the entry is not an object' },
@@ -106,9 +108,13 @@ export function bareSshHost(host: string): string {
   return isIPv6(inner) ? inner : host;
 }
 
-/** The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command. */
-export function sshTargetArgs(entry: SshHostEntry): string[] {
+/**
+ * The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command.
+ * `knownHostsFile` replaces the user's known_hosts for this call only.
+ */
+export function sshTargetArgs(entry: SshHostEntry, knownHostsFile?: string): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
+  if (knownHostsFile !== undefined) args.push('-o', `UserKnownHostsFile=${knownHostsFile}`);
   if (entry.port !== undefined) args.push('-p', String(entry.port));
   if (entry.key !== undefined) args.push('-i', entry.key);
   const host = bareSshHost(entry.host);
@@ -284,14 +290,29 @@ export function notifySshHostsChanged(): void {
   }
 }
 
-/** Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process alive. */
-export function watchSshHostFiles(): void {
+/**
+ * Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process
+ * alive. Returns the function that stops watching.
+ */
+export function watchSshHostFiles(): () => void {
   const paths = [userSshHostsPath()];
   const projectPath = projectSshHostsPathOrWarn();
   if (projectPath !== undefined) paths.push(projectPath);
-  for (const path of paths) {
-    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, (curr, prev) => {
-      if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) notifySshHostsChanged();
-    });
-  }
+  const watches = paths.map((path) => {
+    const listener = (curr: Stats, prev: Stats): void => {
+      if (
+        curr.mtimeMs !== prev.mtimeMs ||
+        curr.ctimeMs !== prev.ctimeMs ||
+        curr.ino !== prev.ino ||
+        curr.size !== prev.size
+      ) {
+        notifySshHostsChanged();
+      }
+    };
+    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, listener);
+    return { path, listener };
+  });
+  return () => {
+    for (const { path, listener } of watches) unwatchFile(path, listener);
+  };
 }

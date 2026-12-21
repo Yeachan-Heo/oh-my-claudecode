@@ -17,8 +17,8 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { readTddRules, recordTddFields, tddFieldsOfBash, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { readTddRules, recordTddFields, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -31,13 +31,13 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
-import { compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, storeOriginal } from './lib/tool-output-compress.mjs';
+import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO, compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
 import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePaths } from './lib/compress-rules.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
-import { toolPruneMode } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 import { takePendingRecall } from './lib/recall-bridge.mjs';
 
@@ -300,7 +300,8 @@ function updateStats(toolName, sessionId, projectRoot) {
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
-  if (typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
+  // Set once: a later call that ran after a `cd` must not move the session to another project.
+  if (!session.project && typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
 
   const sessionEntries = Object.entries(stats.sessions);
   if (sessionEntries.length > MAX_SESSION_STATS) {
@@ -1284,8 +1285,9 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
 
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
-// Tools whose result OMC_COMPRESS_OUTPUT cuts. OMC_COMPRESS_TOOLS adds names (an mcp__ tool only by that list).
-const COMPRESS_DEFAULT_TOOLS = ['Bash', 'WebFetch', 'Grep', 'Glob'];
+// Tools whose result OMC_COMPRESS_OUTPUT cuts by default. Only Bash: the shape of the other tools' results is not verified.
+// OMC_COMPRESS_TOOLS adds names (an mcp__ tool only by that list).
+const COMPRESS_DEFAULT_TOOLS = ['Bash'];
 
 // The compression mode: `on` for OMC_COMPRESS_OUTPUT=1, `shadow` for `shadow`, null otherwise.
 function compressMode() {
@@ -1319,24 +1321,29 @@ function bashCommand(data) {
  * rules included) cuts it first; a Bash result then goes through the filter of its command (scripts/lib/command-filters/), then
  * through the generic compressor. The saving names the rule and the filter in `rule`. In `on` mode the masked original goes to
  * `<stateRoot>/state/compress/<session>/`, the cut text (with its marker) replaces the text in `composed.updatedToolOutput`,
- * and the saving is added to `composed.savings`. In `shadow` mode only the saving is added. A passthrough rule leaves the result.
- * Throws on a failure; composeToolOutput keeps the result as it was then.
+ * and the saving is added to `composed.savings`. In `shadow` mode the same cut and marker are computed and counted, and
+ * nothing is written, indexed or replaced. A passthrough rule leaves the result. Throws on a failure;
+ * composeToolOutput keeps the result as it was then.
  */
 function compressResult(composed, toolName, value, data, mode, stateRoot, rules) {
   const shape = resultText(toolName, value);
   if (!shape || isCompressedOutput(shape.text)) return;
-  if (mode === 'on' && !stateRoot) throw new Error('tool-result compression needs a state root');
   const session = data.session_id || data.sessionId || 'unknown';
+  const shadow = mode === 'shadow';
+  if (!shadow && !stateRoot) throw new Error('tool-result compression needs a state root');
   const before = Buffer.byteLength(shape.text, 'utf8');
   const command = toolName === 'Bash' ? bashCommand(data) : null;
-  const ruled = applyCompressRules(rules, { tool: toolName, command, text: shape.text });
+  let ruled = applyCompressRules(rules, { tool: toolName, command, text: shape.text });
   if (ruled && ruled.passthrough) return;
+  // A rule cut meets the same floor as a filter (1 KiB and 20% saved); a smaller cut leaves the result as it was.
+  if (ruled && (before - Buffer.byteLength(ruled.text, 'utf8') < COMPRESS_MIN_SAVED_BYTES
+    || before - Buffer.byteLength(ruled.text, 'utf8') < before * COMPRESS_MIN_SAVED_RATIO)) ruled = null;
   const filter = toolName === 'Bash' ? runCommandFilter(command, ruled ? ruled.text : shape.text) : null;
   // The generic compressor takes a filtered or rule-cut text as its input; its original is stored below, so it gets no store there.
   const cut = compressToolOutput({
     toolName,
     text: filter ? filter.text : ruled ? ruled.text : shape.text,
-    store: mode === 'on' && !filter && !ruled ? { stateRoot, session } : null,
+    store: filter || ruled ? null : { stateRoot: stateRoot ?? '', session, dryRun: shadow },
   });
   if (!filter && !cut && !ruled) return;
 
@@ -1352,26 +1359,25 @@ function compressResult(composed, toolName, value, data, mode, stateRoot, rules)
     rule,
     before,
     after,
-    shadow: mode === 'shadow',
+    shadow,
   });
 
-  if (mode === 'shadow') {
-    composed.savings.push(saving(Buffer.byteLength(text, 'utf8')));
-    return;
-  }
-
   // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
-  const sha12 = process.env.OMC_OUTPUT_INDEX === '1'
+  // Shadow mode indexes nothing.
+  const indexed = process.env.OMC_OUTPUT_INDEX === '1';
+  const indexedSha = indexed && !shadow
     ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text: shape.text })
     : null;
   // A JSON result that only a lossless step cut carries no marker. Any other cut, and any cut after a filter or a rule,
-  // keeps the masked original and gets the marker.
+  // keeps the masked original and gets the marker. Shadow mode writes nothing and names the path and the sha12 that the
+  // `on` mode would give, so its saving has the size of the `on` mode row.
   if (kind !== 'json' || filter || ruled) {
-    const { path } = storeOriginal(stateRoot, session, shape.text);
+    const path = shadow ? originalPath(stateRoot ?? '', session, shape.text) : storeOriginal(stateRoot, session, shape.text).path;
+    const sha12 = indexed && shadow ? basename(path, '.txt') : indexedSha;
     const compressedBytes = Buffer.byteLength(text, 'utf8');
     text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
   }
-  composed.updatedToolOutput = shape.key === null ? text : { ...value, [shape.key]: text };
+  if (!shadow) composed.updatedToolOutput = shape.key === null ? text : { ...value, [shape.key]: text };
   composed.savings.push(saving(Buffer.byteLength(text, 'utf8')));
 }
 
@@ -1425,7 +1431,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
       const loaded = loadCompressRules(ruleFilePaths({ projectDir: data.cwd || process.cwd() }));
       rules = loaded.rules;
       const session = data.session_id || data.sessionId || 'unknown';
-      if (loaded.notices.length > 0 && stateRoot && claimCompressNotice(stateRoot, session)) ruleNotice = loaded.notices.join(' ');
+      if (mode === 'on' && loaded.notices.length > 0 && stateRoot && claimCompressNotice(stateRoot, session)) ruleNotice = loaded.notices.join(' ');
     } catch {
       // fail-open: without the rules file the cut runs with the filters and the generic compressor only
     }
@@ -1598,14 +1604,14 @@ async function main() {
         if (temp.tempCleanupMode() !== 'off') {
           const stateDir = join(await resolveOmcStateRoot(directory), 'state');
           for (const filePath of temp.tempPathsOfToolCall(toolName, toolInput, data.tool_response)) {
-            temp.trackTempFile({ stateDir, sessionId, filePath, scratchpadDir: data.scratchpad_dir, projectDir: directory });
+            temp.trackTempFile({ stateDir, sessionId, filePath, projectDir: directory });
           }
         }
       } catch { /* never breaks the hook */ }
     }
 
-    // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
-    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -1619,7 +1625,7 @@ async function main() {
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
-      // An off-record session (OMC_OFF_RECORD=1) writes no memory.
+      // An off-record session (OMC_OFF_RECORD=1) writes no <remember> entry.
       if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory);
     }
 
@@ -1665,16 +1671,21 @@ async function main() {
       } catch { /* the content rules are skipped for this call */ }
     }
     // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
-    // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
+    // PreToolUse guard. A Bash command records a test file it writes as a Write does, then its test run (a failure marker in the output
+    // of a test run makes it red; without one it is green). The rules are read from the state root of the project.
     if (tddStateOn()) {
       try {
-        const fields = toolName === 'Bash'
+        const rules = readTddRules(await resolveTddRulesRoot(directory)).rules;
+        const edit = toolName === 'Bash'
+          ? tddFieldsOfBashWrite(toolInput.command, directory, rules)
+          : TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse) ? tddFieldsOfWrite(data, directory, rules) : [];
+        const run = toolName === 'Bash'
           ? tddFieldsOfBash(toolInput.command, { failed: isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput) })
-          : TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse) ? tddFieldsOfWrite(data, directory, readTddRules(directory).rules) : [];
-        if (fields.length > 0) {
-          const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
-          recordTddFields(writePath, fields);
-        }
+          : [];
+        const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+        // Two writes, so the edit is stamped before the run: the stamps of one write are equal, the order of two is kept.
+        recordTddFields(writePath, edit);
+        recordTddFields(writePath, run);
       } catch { /* never breaks the hook */ }
     }
 

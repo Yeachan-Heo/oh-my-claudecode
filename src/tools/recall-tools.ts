@@ -35,12 +35,14 @@ import { resolveWikiRoot } from './wiki-root.js';
 export const RECALL_SCOPES = ['notepad', 'project-memory', 'wiki', 'shared-memory', 'outputs', 'sessions'] as const;
 export type RecallScope = (typeof RECALL_SCOPES)[number];
 
-/** A scope that has not answered within this time is left out and named in scope_errors. */
+/** An async scope that has not answered within this time is left out and named in scope_errors; a synchronous read is not cut off. */
 export const RECALL_SCOPE_TIMEOUT_MS = 3000;
 const DEFAULT_LIMIT = 5;
 const LIMIT_MAX = 10;
-/** The output index caps one search at this many hits (scripts/lib/fts-store.mjs). */
-const OUTPUT_SEARCH_LIMIT_MAX = 8;
+// Each store is asked for up to 4 times the hits the reply keeps (at most 40): the word filter drops partial matches after the
+// stores answer, so the top `limit` hits of a store can all be dropped while a fuller match ranks lower.
+const STORE_FETCH_FACTOR = 4;
+const STORE_FETCH_MAX = 40;
 /** The longest reply, in bytes. */
 const REPLY_MAX_BYTES = 3000;
 /** Project scopes come first; session history comes last, whatever the score. */
@@ -197,8 +199,7 @@ async function outputsReader(ctx: RecallContext): Promise<RecallHit[]> {
   const store = openStore(OUTPUT_INDEX_NAME, { stateRoot: getOmcRoot(ctx.root), retentionDays: OUTPUT_RETENTION_DAYS });
   if (!store) throw new Error(ftsStoreUnavailableReason() ?? 'the output index is unavailable');
   try {
-    const limit = Math.min(ctx.limit, OUTPUT_SEARCH_LIMIT_MAX);
-    return searchOutputs(store, ctx.query, { limit }).map((hit) => ({ scope: 'outputs' as const, ref: `output:${hit.sha}`, text: hit.text }));
+    return searchOutputs(store, ctx.query, { limit: ctx.limit }).map((hit) => ({ scope: 'outputs' as const, ref: `output:${hit.sha}`, text: hit.text }));
   } finally {
     closeStore(store);
   }
@@ -218,7 +219,10 @@ const DEFAULT_READERS: Record<RecallScope, RecallReader> = {
   sessions: sessionsReader,
 };
 
-/** Runs one reader; rejects when it throws or does not answer within RECALL_SCOPE_TIMEOUT_MS. */
+/**
+ * Runs one reader; rejects when it throws or its async part does not answer within RECALL_SCOPE_TIMEOUT_MS. A synchronous read
+ * is not cut off: it returns when it ends, and a read that was cut off keeps running in the background.
+ */
 async function runScope(reader: RecallReader, ctx: RecallContext): Promise<RecallHit[]> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
@@ -243,7 +247,12 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
   const limit = args.limit ?? DEFAULT_LIMIT;
   const scopes = [...new Set(args.scopes ?? RECALL_SCOPES)];
   const readers = { ...DEFAULT_READERS, ...options.readers };
-  const ctx: RecallContext = { root, workingDirectory: args.workingDirectory, query: args.query, limit };
+  const ctx: RecallContext = {
+    root,
+    workingDirectory: args.workingDirectory,
+    query: args.query,
+    limit: Math.min(limit * STORE_FETCH_FACTOR, STORE_FETCH_MAX),
+  };
   const minimum = Math.ceil(queryWords.length / 2);
 
   const outcomes = await Promise.all(scopes.map(async (scope) => {
@@ -313,7 +322,7 @@ const recallSearchSchema = {
 
 const recallSearchTool = {
   name: 'recall_search',
-  description: 'Search the notepad, project memory, wiki, shared memory, the output index and session history with one query. Returns the hits of each scope with a label; a scope that fails or runs past 3 s is named in scope_errors.',
+  description: 'Search the notepad, project memory, wiki, shared memory, the output index and session history with one query. Returns the hits of each scope with a label; a scope that fails, or whose async read runs past 3 s, is named in scope_errors; a synchronous read (notepad, project memory, shared memory) is not cut off.',
   schema: recallSearchSchema,
   handler: async (args: unknown): Promise<Reply> => {
     const parsed = z.object(recallSearchSchema).safeParse(args ?? {});

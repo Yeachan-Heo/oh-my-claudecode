@@ -1,9 +1,11 @@
 /**
  * GitHub activity for a team report. Reads only through `gh` (the same
  * IntakeRunner that `omc intake` uses), so tests inject a fake runner and no
- * network call happens here. Commits, pull requests and issues are paged at
- * 100 items; every item is checked against the report window again on this
- * side, because the endpoints filter by different fields.
+ * network call happens here. Commits, pull requests and issues are read at
+ * 100 items a page; every item is checked against the report window again on
+ * this side, because the endpoints filter by different fields. A pull request
+ * or issue counts by the time it was opened, and a commit by its commit date,
+ * the field the commits endpoint filters on. Bot accounts are not counted.
  */
 
 import type { IntakeRunner } from '../cli/commands/intake.js';
@@ -98,11 +100,18 @@ export function parseJsonPages(text: string): unknown[] {
   return items;
 }
 
+/** A failing gh call. `detail` is the first line of its stderr, which names the HTTP status. */
+class GhFailure extends Error {
+  constructor(readonly detail: string, args: string[]) {
+    super(`gh ${args[0]} failed (${detail}) for: gh ${args.join(' ')}`);
+  }
+}
+
 function gh(runner: IntakeRunner, args: string[]): string {
   const result = runner('gh', args, { cwd: process.cwd() });
   if (result.status !== 0) {
     const detail = result.stderr.trim().split('\n')[0]?.slice(0, 300) ?? '';
-    throw new Error(`gh ${args[0]} failed (${detail || `exit ${result.status}`}) for: gh ${args.join(' ')}`);
+    throw new GhFailure(detail || `exit ${result.status}`, args);
   }
   return result.stdout;
 }
@@ -119,6 +128,13 @@ function loginOf(value: unknown): string | undefined {
   return isRecord(value) && typeof value.login === 'string' ? value.login : undefined;
 }
 
+/** A GitHub user object of a bot account: the login ends in [bot] or the type is Bot. */
+function isBot(user: unknown): boolean {
+  if (!isRecord(user)) return false;
+  const login = typeof user.login === 'string' ? user.login : '';
+  return login.endsWith('[bot]') || user.type === 'Bot';
+}
+
 function listRepos(runner: IntakeRunner, org: string, warnings: string[]): string[] {
   const raw = gh(runner, ['repo', 'list', org, '--json', 'name', '--limit', String(ORG_REPO_LIMIT)]);
   const names = (JSON.parse(raw) as Array<{ name: string }>).map((repo) => `${org}/${repo.name}`);
@@ -128,28 +144,73 @@ function listRepos(runner: IntakeRunner, org: string, warnings: string[]): strin
   return names;
 }
 
-function collectRepo(runner: IntakeRunner, repo: string, window: ReportWindow): GithubEvent[] {
-  const events: GithubEvent[] = [];
+/**
+ * The pull requests updated since the window start, newest update first. The pulls endpoint has no `since` filter, so the
+ * pages are read one by one and reading stops at the first page whose oldest item is older than the window start.
+ */
+function pullsUpdatedSince(runner: IntakeRunner, repo: string, window: ReportWindow): unknown[] {
+  const pulls: unknown[] = [];
+  const start = Date.parse(window.start);
+  for (let page = 1; ; page += 1) {
+    const items = parseJsonPages(
+      gh(runner, ['api', `repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=${PAGE_SIZE}&page=${page}`]),
+    );
+    pulls.push(...items);
+    const last = items[items.length - 1];
+    const oldest = isRecord(last) ? Date.parse(String(last.updated_at ?? '')) : Number.NaN;
+    if (items.length < PAGE_SIZE || (Number.isFinite(oldest) && oldest < start)) return pulls;
+  }
+}
 
-  for (const item of ghApi(runner, `repos/${repo}/commits?since=${window.start}&until=${window.end}&per_page=${PAGE_SIZE}`)) {
-    if (!isRecord(item) || !isRecord(item.commit) || !isRecord(item.commit.author)) continue;
-    const at = String(item.commit.author.date ?? '');
+/**
+ * Whether a failing endpoint means that the repository has no such data, so an org listing may skip it: an empty repository
+ * (409), disabled issues (410), a legal block (451) and an access block (403) that is not a rate limit. A rate limit, an auth
+ * failure, a server error, a timeout or an unknown status fails the collection, because the counts would be short.
+ */
+function isNoDataFailure(detail: string): boolean {
+  const status = /HTTP (\d{3})/.exec(detail)?.[1];
+  if (status === '409' || status === '410' || status === '451') return true;
+  return status === '403' && !/rate limit|abuse/i.test(detail);
+}
+
+/**
+ * Reads one repository. `lenient` is set for a repository that came from an org listing: an endpoint there that has no data
+ * (see isNoDataFailure) is skipped with a warning. Any other failure, and every failure of a repository the user named, fails
+ * the collection.
+ */
+function collectRepo(runner: IntakeRunner, repo: string, window: ReportWindow, lenient: string[] | undefined): GithubEvent[] {
+  const events: GithubEvent[] = [];
+  const read = (part: string, load: () => unknown[]): unknown[] => {
+    try {
+      return load();
+    } catch (error) {
+      if (lenient === undefined || !(error instanceof GhFailure) || !isNoDataFailure(error.detail)) throw error;
+      lenient.push(`${repo} ${part} skipped: ${error.detail}`);
+      return [];
+    }
+  };
+
+  for (const item of read('commits', () => ghApi(runner, `repos/${repo}/commits?since=${window.start}&until=${window.end}&per_page=${PAGE_SIZE}`))) {
+    if (!isRecord(item) || !isRecord(item.commit) || isBot(item.author)) continue;
+    const committer = isRecord(item.commit.committer) ? item.commit.committer : item.commit.author;
+    if (!isRecord(committer)) continue;
+    const at = String(committer.date ?? '');
     if (!inWindow(at, window)) continue;
-    const person = loginOf(item.author) ?? String(item.commit.author.name ?? 'unknown');
+    const authorName = isRecord(item.commit.author) ? String(item.commit.author.name ?? 'unknown') : 'unknown';
+    const person = loginOf(item.author) ?? authorName;
     events.push({ source: 'github', kind: 'commit', repo, person, at });
   }
 
-  // The pulls endpoint has no `since` filter, so pulls are ordered by update time and filtered here.
-  for (const item of ghApi(runner, `repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=${PAGE_SIZE}`)) {
-    if (!isRecord(item)) continue;
-    const at = String(item.updated_at ?? '');
+  for (const item of read('pull requests', () => pullsUpdatedSince(runner, repo, window))) {
+    if (!isRecord(item) || isBot(item.user)) continue;
+    const at = String(item.created_at ?? '');
     if (!inWindow(at, window)) continue;
     events.push({ source: 'github', kind: 'pr', repo, person: loginOf(item.user) ?? 'unknown', at });
   }
 
-  for (const item of ghApi(runner, `repos/${repo}/issues?state=all&since=${window.start}&per_page=${PAGE_SIZE}`)) {
-    if (!isRecord(item) || item.pull_request !== undefined) continue;
-    const at = String(item.updated_at ?? '');
+  for (const item of read('issues', () => ghApi(runner, `repos/${repo}/issues?state=all&since=${window.start}&per_page=${PAGE_SIZE}`))) {
+    if (!isRecord(item) || item.pull_request !== undefined || isBot(item.user)) continue;
+    const at = String(item.created_at ?? '');
     if (!inWindow(at, window)) continue;
     events.push({ source: 'github', kind: 'issue', repo, person: loginOf(item.user) ?? 'unknown', at });
   }
@@ -157,16 +218,22 @@ function collectRepo(runner: IntakeRunner, repo: string, window: ReportWindow): 
   return events;
 }
 
-/** Collects activity for the scope's organisations and repositories. Any failing `gh` call fails the whole collection. */
+/**
+ * Collects activity for the scope's organisations and repositories. A repository the user named with --repo fails the
+ * collection when a gh call fails. A repository found through an org skips a part that has no data and adds a warning; any
+ * other gh failure fails the collection.
+ */
 export function collectGithub(scope: GithubScope, window: ReportWindow, runner: IntakeRunner = defaultIntakeRunner): GithubCollection {
   const warnings: string[] = [];
-  const repos = new Set(scope.repos);
+  const named = [...new Set(scope.repos)];
+  const fromOrgs: string[] = [];
   for (const org of scope.orgs) {
-    for (const repo of listRepos(runner, org, warnings)) repos.add(repo);
+    for (const repo of listRepos(runner, org, warnings)) {
+      if (!named.includes(repo) && !fromOrgs.includes(repo)) fromOrgs.push(repo);
+    }
   }
   const events: GithubEvent[] = [];
-  for (const repo of repos) {
-    events.push(...collectRepo(runner, repo, window));
-  }
+  for (const repo of named) events.push(...collectRepo(runner, repo, window, undefined));
+  for (const repo of fromOrgs) events.push(...collectRepo(runner, repo, window, warnings));
   return { events, warnings };
 }

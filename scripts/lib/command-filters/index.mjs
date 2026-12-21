@@ -17,6 +17,8 @@ import { PYTHON_FILTERS } from './python.mjs';
 
 const COMPOUND = /[|&;<>`\n]|\$\(/;
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g; // eslint-disable-line no-control-regex
+// Larger results are not cut by a filter: the regexes run over every line with no time limit.
+const MAX_FILTER_INPUT_BYTES = 4 * 1024 * 1024;
 
 const filters = [];
 
@@ -52,11 +54,14 @@ export function commandFilters() {
 
 /**
  * Cuts a tool result with the filter of its command. Returns `{ id, text }`, or null when no filter applies, the filter
- * throws, or its result saves less than the generic compressor requires (1 KiB and 20%). ANSI sequences are removed first.
+ * throws, its result is empty (a passing run can filter to nothing, and the model must still see the raw output), or its
+ * result saves less than the generic compressor requires (1 KiB and 20%). ANSI sequences are removed first. A result over
+ * 4 MiB is not filtered.
  */
 export function runCommandFilter(command, text) {
   const filter = filterFor(command);
   if (!filter) return null;
+  if (Buffer.byteLength(text, 'utf8') > MAX_FILTER_INPUT_BYTES) return null;
   const plain = text.replace(ANSI, '');
   let out;
   try {
@@ -64,7 +69,7 @@ export function runCommandFilter(command, text) {
   } catch {
     return null;
   }
-  if (typeof out !== 'string') return null;
+  if (typeof out !== 'string' || out.trim() === '') return null;
   const inputBytes = Buffer.byteLength(plain, 'utf8');
   const savedBytes = inputBytes - Buffer.byteLength(out, 'utf8');
   if (savedBytes < COMPRESS_MIN_SAVED_BYTES || savedBytes < inputBytes * COMPRESS_MIN_SAVED_RATIO) return null;

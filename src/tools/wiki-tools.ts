@@ -19,6 +19,7 @@ import {
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { guardLine, judgeMemoryWrite, settleWikiWrite } from '../lib/memory-guard/guard.js';
+import { wikiIdOf } from '../lib/memory-guard/items.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
   findMemoryDoc,
@@ -35,6 +36,7 @@ import {
 import { historyEnabled } from '../hooks/wiki/history.js';
 import {
   formatPageHistory,
+  isTimeText,
   listPageVersions,
   pagesAt,
   readPastPage,
@@ -82,7 +84,7 @@ function timeArgsError(args: WikiTimeArgs): string | null {
     return 'revision cannot be combined with knownAsOf or asOf.';
   }
   for (const value of [args.knownAsOf, args.asOf]) {
-    if (value !== undefined && Number.isNaN(Date.parse(value))) return `Not a date: ${value}`;
+    if (value !== undefined && !isTimeText(value)) return `Not a date: ${value}`;
   }
   return null;
 }
@@ -94,6 +96,22 @@ function hasTimeArgs(args: WikiTimeArgs): boolean {
 // ============================================================================
 // wiki_ingest
 // ============================================================================
+
+/**
+ * Settle the guard decision of a page that is already stored. A failure is reported in the reply, and the page stays written.
+ */
+async function settleAfterWrite(
+  root: string,
+  filename: string,
+  decision: Awaited<ReturnType<typeof judgeMemoryWrite>>,
+): Promise<string> {
+  try {
+    await settleWikiWrite(root, filename, decision);
+    return '';
+  } catch (error) {
+    return `\nMemory guard: could not settle, ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
 
 export const wikiIngestTool: ToolDefinition<{
   title: z.ZodString;
@@ -129,13 +147,14 @@ export const wikiIngestTool: ToolDefinition<{
       }
       const root = resolved.root;
 
+      // The page this ingest updates is not compared with the text that is written into it.
       const decision = await judgeMemoryWrite(root, {
         kind: 'wiki',
         title: args.title,
         text: args.content,
         tags: args.tags,
         category: args.category,
-      });
+      }, undefined, wikiIdOf(resolvePageFilename(root, args.title)));
       const result = ingestKnowledge(root, {
         title: args.title,
         content: args.content,
@@ -146,12 +165,12 @@ export const wikiIngestTool: ToolDefinition<{
         relations: args.relations,
         aliases: args.aliases,
       });
-      await settleWikiWrite(root, result.created[0] ?? result.updated[0], decision);
+      const settleNote = await settleAfterWrite(root, result.created[0] ?? result.updated[0], decision);
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}${guardLine(decision)}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -509,12 +528,12 @@ export const wikiAddTool: ToolDefinition<{
         category: (args.category || 'reference') as WikiCategory,
         aliases: args.aliases,
       });
-      await settleWikiWrite(root, result.created[0], decision);
+      const settleNote = await settleAfterWrite(root, result.created[0], decision);
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki page created: ${result.created[0]}\nPath: .omc/wiki/${result.created[0]}${guardLine(decision)}`,
+          text: `Wiki page created: ${result.created[0]}\nPath: .omc/wiki/${result.created[0]}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -570,9 +589,11 @@ export const wikiListTool: ToolDefinition<{
       if (hasTimeArgs(args) || args.includeInactive) {
         // index.md lists the active pages now. A list at another time, or one with inactive pages, renders them here.
         const asOf = args.knownAsOf ?? new Date().toISOString();
-        const pages = hasTimeArgs(args) ? pagesAt(root, args) : readAllPages(root);
+        const pages = hasTimeArgs(args) ? pagesAt(root, args, Boolean(args.includeInactive)) : readAllPages(root);
         const visible = args.includeInactive ? pages : pages.filter(isActivePage);
-        const heading = hasTimeArgs(args) ? `Pages as known at ${asOf}:\n` : '';
+        const recordText = args.knownAsOf !== undefined ? `as known at ${args.knownAsOf}` : 'as known now';
+        const worldText = args.asOf !== undefined ? `, valid at ${args.asOf}` : '';
+        const heading = hasTimeArgs(args) ? `Pages ${recordText}${worldText}:\n` : '';
         return {
           content: [{ type: 'text' as const, text: `${heading}${renderIndex(visible, asOf)}` }],
         };
@@ -775,7 +796,16 @@ export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
       return wikiReadTool.handler({ ...args, page: args.page });
     }
     if (args.id.startsWith('wiki:')) {
-      return wikiReadTool.handler({ page: args.id.slice('wiki:'.length), workingDirectory: args.workingDirectory });
+      return wikiReadTool.handler({ ...args, page: args.id.slice('wiki:'.length) });
+    }
+    if (hasTimeArgs(args)) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: 'Error reading memory item: time arguments (knownAsOf, asOf, revision) work only with a wiki: id.',
+        }],
+        isError: true,
+      };
     }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
@@ -985,7 +1015,10 @@ export const wikiHistoryTool: ToolDefinition<{
           isError: true,
         };
       }
-      const filename = args.page.endsWith('.md') ? args.page : `${args.page}.md`;
+      const filename = resolvePageReference(resolved.root, args.page);
+      if (/[\\/]|\.\./.test(filename)) {
+        return { content: [{ type: 'text' as const, text: `Wiki page not found: ${args.page}` }], isError: true };
+      }
       const versions = listPageVersions(resolved.root, filename);
       if (versions.length === 0) {
         return {

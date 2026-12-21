@@ -130,6 +130,15 @@ describe('wiki claim queries (OMC_WIKI_CLAIMS=1)', () => {
     expect(result.claims[0].evidenceSourceIds).toHaveLength(1);
   });
 
+  it('a query with no words the tokenizer reads matches no claim in any word mode', () => {
+    add({ text: 'The export limit is 50 rows.' });
+    for (const mode of ['raw-claim', 'source-evidence', 'route-question', 'auto'] as const) {
+      expect(searchClaims(tempDir, '', mode).claims).toEqual([]);
+      expect(searchClaims(tempDir, '?!', mode).claims).toEqual([]);
+      expect(searchClaims(tempDir, 'лимит', mode).claims).toEqual([]);
+    }
+  });
+
   it('a relation claim is an edge of wiki_graph with its evidence', () => {
     fs.writeFileSync(
       path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'),

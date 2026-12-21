@@ -274,9 +274,7 @@ async function main() {
 
     // One additionalContext: the top-of-mind block first, then the learned skills. The host caps the field, so the
     // block gets the room that the learned skills leave.
-    // `omc: no-recall <prompt>` (OMC_OFF_RECORD=1): this prompt gets no learned skill.
-    const noRecall = offRecordSwitchOn() && isNoRecallPrompt(data.prompt || '');
-    const learned = noRecall ? '' : await learnedSkillsContext(data).catch(() => '');
+    const learned = await learnedSkillsContext(data).catch(() => '');
     const topOfMind = topOfMindOn
       ? await topOfMindContextFor(data, learned ? learned.length + CONTEXT_SEPARATOR.length : 0)
       : '';

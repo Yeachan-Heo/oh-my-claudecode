@@ -14,6 +14,9 @@ import { createRequire } from 'module';
 import { readStdin } from './stdin.mjs';
 import { loadRecallBridge } from './recall-bridge.mjs';
 import { loadEnvelope } from './context-text-loader.mjs';
+import { hardenWindowsExeSearch } from './windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const require = createRequire(import.meta.url);
 const { runClaudeChild } = require('../provider/lib/claude-child.cjs');

@@ -1,7 +1,8 @@
 /**
  * One recall turn: gate, approved candidates, reminders about changed items, dedupe, a search of the wiki index for
  * the rest (judged, reranked, or shown as pointers), and the text to inject. The on mode injects and records the
- * injected approved items; the shadow mode writes a row with what the on mode would inject and changes nothing else.
+ * injected items, then offers the optional hint. The shadow mode returns before anything is recorded: its row shows
+ * what the on mode would inject, but it does not simulate dedupe, reminders, the judge breaker or hints.
  * The hook script frames the returned text as untrusted data and writes it out.
  */
 
@@ -9,10 +10,10 @@ import { basename } from 'path';
 import { searchMemoryWiki, memoryIndexEnabled } from '../wiki/memory-index.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
-import { isActivePage, readPage } from '../wiki/storage.js';
+import { hasActiveLifecycle, readPage } from '../wiki/storage.js';
 import { changesBlock, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, sanitizeQuery, type RecallMode } from './gate.js';
-import { loadApprovedCandidates, overlapScore, wordsOf, type Candidate } from './candidates.js';
+import { loadApprovedCandidates, overlapScore, sha256Of, wordsOf, type Candidate } from './candidates.js';
 import { appendShadow, appendWake, type ShadowRow } from './log.js';
 import {
   hintFor, judgeConfigFrom, JUDGE_TIMEOUT_MS, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits,
@@ -33,6 +34,11 @@ export interface RecallInput {
    * hint, so it finishes at once; the worker of the async mode gives the full answer later.
    */
   deterministic?: boolean;
+  /**
+   * Epoch ms after which the caller has given up. No judge call starts after it, and a result computed after it
+   * is not recorded: the caller did not inject it, so the dedupe state must not say it did.
+   */
+  deadline?: number;
 }
 
 export interface RecallResult {
@@ -63,6 +69,17 @@ interface FreeHit {
 export function dedupedRecently(state: RecallState, id: string): boolean {
   const record = state.injected[id];
   return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
+}
+
+function dedupedFreeRecently(state: RecallState, id: string): boolean {
+  const record = state.freeInjected[id];
+  return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
+}
+
+/** Milliseconds one judge or hint call may take: at most JUDGE_TIMEOUT_MS, and none once the deadline has passed. */
+function judgeBudget(deadline: number | undefined): number {
+  if (deadline === undefined) return JUDGE_TIMEOUT_MS;
+  return Math.max(0, Math.min(JUDGE_TIMEOUT_MS, deadline - Date.now()));
 }
 
 /**
@@ -112,7 +129,7 @@ async function freeHits(root: string, query: string): Promise<FreeHit[]> {
   const hits: FreeHit[] = [];
   for (const match of search.matches) {
     const page = readPage(root, basename(match.doc.path));
-    if (!page || page.frontmatter.conflicted || !isActivePage(page)) continue;
+    if (!page || page.frontmatter.conflicted || !hasActiveLifecycle(page)) continue;
     hits.push({ id: match.doc.id, title: match.doc.title, text: cpSlice(match.preview.text, PREVIEW_CHARS) });
   }
   return hits;
@@ -126,15 +143,16 @@ async function judgeFreeHits(
   query: string,
   hits: FreeHit[],
   now: number,
+  timeoutMs: number,
 ): Promise<{ items: MemoryItem[]; verdicts: Array<{ id: string; verdict: string }> }> {
   if (judge && judgeOpen) {
     const previews = hits.map(hit => hit.text);
     if (judge.mode === 'summarize') {
-      const answer = await summarizeHits(judge, query, previews, JUDGE_TIMEOUT_MS);
+      const answer = await summarizeHits(judge, query, previews, timeoutMs);
       noteJudge(state, answer.ok ? null : answer.reason, now);
       return { items: answer.ok && answer.text ? [{ id: 'summary:judge', text: answer.text }] : [], verdicts: [] };
     }
-    const verdict = await selectRelevant(judge, query, previews, JUDGE_TIMEOUT_MS);
+    const verdict = await selectRelevant(judge, query, previews, timeoutMs);
     noteJudge(state, verdict.ok ? null : verdict.reason, now);
     if (!verdict.ok) return { items: [], verdicts: [] };
     const items = hits.filter((_, index) => verdict.relevant[index]).map(hit => ({ id: hit.id, text: hit.text }));
@@ -189,23 +207,26 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const rerank = deterministic ? null : rerankConfigFrom(env);
   const judgeOpen = judge !== null && state.judgeOffUntil <= now;
   const strong = scored.some(hit => hit.score >= STRONG_HIT);
+  const timeoutMs = judgeBudget(input.deadline);
   let freeItems: MemoryItem[] = [];
   let verdicts: Array<{ id: string; verdict: string }> = [];
   let pointers: PointerItem[] = [];
   // The external service is searched once per eligible prompt, and only where it injects (the on mode). It starts
   // beside the wiki step, so the judge and the search share the hook's time instead of adding to each other.
-  const externalSearch = mode === 'on' && pastOK ? externalRecallText(input.root, query, env).catch(() => null) : null;
-  if (pastOK && !strong && !deterministic) {
-    const freeFound = (await freeHits(input.root, query)).filter(hit => !attenuated.has(hit.id));
+  const externalSearch = mode === 'on' && pastOK && timeoutMs > 0 ? externalRecallText(input.root, query, env).catch(() => null) : null;
+  if (pastOK && !strong && !deterministic && timeoutMs > 0) {
+    const freeFound = (await freeHits(input.root, query)).filter(hit => !attenuated.has(hit.id) && !dedupedFreeRecently(state, hit.id));
     if (judge || !rerank) {
-      const judged = await judgeFreeHits(state, judge, judgeOpen, query, freeFound, now);
-      freeItems = judged.items;
-      verdicts = judged.verdicts;
+      if (freeFound.length > 0) {
+        const judged = await judgeFreeHits(state, judge, judgeOpen, query, freeFound, now, timeoutMs);
+        freeItems = judged.items;
+        verdicts = judged.verdicts;
+      }
       if (!judge && approvedItems.length === 0 && freeFound.length > 0) {
         pointers = freeFound.map(hit => ({ id: hit.id, title: hit.title }));
       }
     } else if (freeFound.length > 0) {
-      const scores = await rerankScores(rerank, query, freeFound.map(hit => hit.text), JUDGE_TIMEOUT_MS);
+      const scores = await rerankScores(rerank, query, freeFound.map(hit => hit.text), timeoutMs);
       if (scores.ok) freeItems = freeFound.filter((_, index) => scores.scores[index] >= rerank.threshold).map(hit => ({ id: hit.id, text: hit.text }));
     }
   }
@@ -213,54 +234,66 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const items = [...approvedItems, ...freeItems].slice(0, MAX_ITEMS);
   const approvedIds = new Set(approvedItems.map(item => item.id));
   const external = externalSearch === null ? null : await externalSearch;
-
-  let hint: string | null = null;
-  if (mode === 'on' && judge && judge.mode === 'select' && judgeOpen && state.seenReady) {
-    const fresh = candidates.find(candidate => state.seen[candidate.id] !== candidate.sha256);
-    if (fresh && hintAllowed(state, now)) {
-      const answer = await hintFor(judge, query, cpSlice(fresh.text, 500), JUDGE_TIMEOUT_MS);
-      noteJudge(state, answer.ok ? null : answer.reason, now);
-      if (answer.ok && answer.changes && answer.sentence.trim() !== '') {
-        hint = hintBlock(answer.sentence);
-        state.hintTimes.push(now);
-        appendWake(input.root, { ts: new Date(now).toISOString(), session_id: input.sessionId, id: fresh.id, sentence: hint });
-      }
-    }
-  }
-
-  const itemsBlock = items.length > 0 ? recalledBlock(items) : pointerBlock(pointers);
-  const parts = [changesBlock(changes), itemsBlock, external ?? '', hint ?? ''].filter(part => part !== '');
-  const context = parts.length === 0 ? null : parts.join('\n\n');
+  const seenBefore = state.seen;
+  const seenReadyBefore = state.seenReady;
 
   if (mode === 'shadow') {
+    const itemsBlock = items.length > 0 ? recalledBlock(items) : pointerBlock(pointers);
+    const parts = [changesBlock(changes), itemsBlock].filter(part => part !== '');
     const row: ShadowRow = {
       ts: new Date(now).toISOString(),
       session_id: input.sessionId,
       gate: pastOK ? 'pass' : 'skip',
       candidates: items.map(item => item.id),
       verdicts,
-      bytes: Buffer.byteLength(context ?? '', 'utf8'),
+      bytes: Buffer.byteLength(parts.join('\n\n'), 'utf8'),
     };
     appendShadow(input.root, row);
     return { mode, context: null };
   }
 
+  // A result that arrives after the caller gave up is not injected, so it is not recorded either.
+  if (input.deadline !== undefined && Date.now() > input.deadline) return { mode, context: null };
+
   for (const item of items) {
-    if (!approvedIds.has(item.id)) continue;
-    const candidate = byId.get(item.id);
-    if (!candidate) continue;
-    state.injected[item.id] = { turn: state.turn, sha256: candidate.sha256, preview: cpSlice(candidate.text, PREVIEW_CHARS) };
+    if (approvedIds.has(item.id)) {
+      const candidate = byId.get(item.id);
+      if (candidate) state.injected[item.id] = { turn: state.turn, sha256: candidate.sha256, preview: cpSlice(candidate.text, PREVIEW_CHARS) };
+    } else if (!item.id.startsWith('summary:')) {
+      state.freeInjected[item.id] = { turn: state.turn, sha256: sha256Of(item.text), preview: cpSlice(item.text, PREVIEW_CHARS) };
+    }
   }
   state.seen = Object.fromEntries(candidates.map(candidate => [candidate.id, candidate.sha256]));
   state.seenReady = true;
   writeState(input.root, input.sessionId, state);
+
+  // The hint comes after the state is saved, so a slow judge cannot lose the dedupe record of this turn.
+  let hint: string | null = null;
+  const hintTimeout = judgeBudget(input.deadline);
+  if (mode === 'on' && judge && judge.mode === 'select' && judgeOpen && seenReadyBefore && hintTimeout > 0) {
+    const fresh = candidates.find(candidate => seenBefore[candidate.id] !== candidate.sha256);
+    if (fresh && hintAllowed(state, now)) {
+      const answer = await hintFor(judge, query, cpSlice(fresh.text, 500), hintTimeout);
+      noteJudge(state, answer.ok ? null : answer.reason, now);
+      if (answer.ok && answer.changes && answer.sentence.trim() !== '') {
+        hint = hintBlock(answer.sentence);
+        state.hintTimes.push(now);
+        appendWake(input.root, { ts: new Date(now).toISOString(), session_id: input.sessionId, id: fresh.id, sentence: hint });
+      }
+      writeState(input.root, input.sessionId, state);
+    }
+  }
+
+  const itemsBlock = items.length > 0 ? recalledBlock(items) : pointerBlock(pointers);
+  const parts = [changesBlock(changes), itemsBlock, external ?? '', hint ?? ''].filter(part => part !== '');
+  const context = parts.length === 0 ? null : parts.join('\n\n');
   return { mode, context };
 }
 
 /** The list of items injected in this session, for the summary before a compaction. Empty when none. */
 export function preCompactText(root: string, sessionId: string): string {
   const state = readState(root, sessionId);
-  const entries = Object.entries(state.injected).sort((a, b) => a[1].turn - b[1].turn);
+  const entries = Object.entries({ ...state.freeInjected, ...state.injected }).sort((a, b) => a[1].turn - b[1].turn);
   return precompactBlock(entries.map(([id, record]) => ({ id, preview: record.preview })));
 }
 

@@ -18,11 +18,14 @@ import {
 } from '../../scripts/lib/fts-store.mjs';
 import { OUTPUT_INDEX_NAME, OUTPUT_RETENTION_DAYS } from '../../scripts/lib/tool-output-compress.mjs';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { frameUntrusted } from './tool-output.js';
 
 /** The longest reply of either tool, in bytes. */
 const REPLY_MAX_BYTES = 3000;
 const SEARCH_LIMIT_MAX = 8;
 const FETCH_LIMIT_MAX = 3000;
+// The bytes of the untrusted frame, kept inside REPLY_MAX_BYTES with the text it wraps.
+const FRAME_RESERVE = 128;
 
 const outputSearchSchema = {
   query: z.string().min(1).max(500).describe('Words to find in the indexed outputs; any word may match, the best matches come first'),
@@ -32,7 +35,7 @@ const outputSearchSchema = {
 };
 
 const outputFetchSchema = {
-  sha: z.string().regex(/^[0-9a-f]{12}$/).describe('The sha of a hit of output_search, or the sha12 named in a compressed result'),
+  sha: z.string().regex(/^(?:output:)?[0-9a-f]{12}$/).describe('The sha of a hit of output_search, the output:<sha> ref of a recall_search hit, or the sha12 named in a compressed result'),
   offset: z.number().int().min(0).optional().describe('Character offset to read from; with pattern, the 0-based line index (default 0)'),
   limit: z.number().int().min(1).max(FETCH_LIMIT_MAX).optional().describe('Characters to return at most (default 3000)'),
   pattern: z.string().min(1).max(200).optional().describe('JavaScript regular expression: return the matching lines instead of a slice'),
@@ -59,6 +62,11 @@ function capBytes(text: string, max: number): string {
 function reply(text: string, isError = false): Reply {
   const body = { content: [{ type: 'text' as const, text: capBytes(text, REPLY_MAX_BYTES) }] };
   return isError ? { ...body, isError: true } : body;
+}
+
+// The hits and originals of the index are text from outside (a file, a web reply, a tool result): framed as untrusted data.
+function framedReply(tool: string, text: string): Reply {
+  return { content: [{ type: 'text' as const, text: frameUntrusted(capBytes(text, REPLY_MAX_BYTES - FRAME_RESERVE), { tool, source: 'output-index' }) }] };
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -107,13 +115,14 @@ const outputSearchTool = {
   name: 'output_search',
   description: 'Search the outputs kept from compressed tool results (the output index). Returns the best hits with their sha: read one with output_fetch {sha}.',
   schema: outputSearchSchema,
+  annotations: { readOnlyHint: false, openWorldHint: false },
   handler: async (args: unknown): Promise<Reply> => {
     const parsed = z.object(outputSearchSchema).safeParse(args ?? {});
     if (!parsed.success) return invalidArguments('output_search', parsed.error);
     const { query, limit = SEARCH_LIMIT_MAX, source = null, sort = 'rank' } = parsed.data;
     return withOutputIndex((store) => {
       const hits = search(store, query, { limit, source, sort });
-      return reply(hits.length === 0 ? `output_search: no hit for "${query}"` : formatHits(query, hits));
+      return framedReply('output_search', hits.length === 0 ? `output_search: no hit for "${query}"` : formatHits(query, hits));
     });
   },
 };
@@ -122,20 +131,22 @@ const outputFetchTool = {
   name: 'output_fetch',
   description: 'Read one output of the output index by its sha: a slice of characters (offset, limit) or the lines that match a pattern with context. The reply names next_offset (where the rest starts, null at the end) and total_lines.',
   schema: outputFetchSchema,
+  annotations: { readOnlyHint: false, openWorldHint: false },
   handler: async (args: unknown): Promise<Reply> => {
     const parsed = z.object(outputFetchSchema).safeParse(args ?? {});
     if (!parsed.success) return invalidArguments('output_fetch', parsed.error);
-    const { sha, offset = 0, limit = FETCH_LIMIT_MAX, pattern = null, context_lines: contextLines = 0 } = parsed.data;
+    const { sha: shaRef, offset = 0, limit = FETCH_LIMIT_MAX, pattern = null, context_lines: contextLines = 0 } = parsed.data;
+    const sha = shaRef.replace(/^output:/, '');
     return withOutputIndex((store) => {
       let size = limit;
       let result = fetch(store, sha, { offset, limit: size, pattern, context_lines: contextLines });
       // The limit counts characters and a reply holds 3 000 bytes: a non-ASCII slice shrinks until the reply fits.
-      while (result && bytes(formatFetch(result)) > REPLY_MAX_BYTES && size > 1) {
-        size = Math.max(1, Math.floor((size * REPLY_MAX_BYTES) / bytes(formatFetch(result))));
+      while (result && bytes(formatFetch(result)) > REPLY_MAX_BYTES - FRAME_RESERVE && size > 1) {
+        size = Math.max(1, Math.floor((size * (REPLY_MAX_BYTES - FRAME_RESERVE)) / bytes(formatFetch(result))));
         result = fetch(store, sha, { offset, limit: size, pattern, context_lines: contextLines });
       }
       if (!result) return reply(`output_fetch: sha ${sha} not found; the spill may have expired (7 days)`, true);
-      return reply(formatFetch(result));
+      return framedReply('output_fetch', formatFetch(result));
     });
   },
 };

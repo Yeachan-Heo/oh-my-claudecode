@@ -141,9 +141,9 @@ import { cronCommand } from './commands/cron.js';
 import { teamReportCommand } from './commands/team-report.js';
 import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
-import { registerTermCommand } from './commands/term.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { mobileCommand } from './commands/mobile.js';
+import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -291,6 +291,17 @@ program
     await askCommand(args || []);
   });
 
+/**
+ * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
+ */
+program
+  .command('aside [args...]')
+  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .action(async (args: string[]) => {
+    process.exitCode = await asideCommand(args || []);
+  });
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -308,17 +319,6 @@ docsCmd
     process.exit(docsExportCommand(file, options));
   });
 
-/**
- * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
- */
-program
-  .command('aside [args...]')
-  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
-  .helpOption(false)
-  .allowUnknownOption()
-  .action(async (args: string[]) => {
-    process.exitCode = await asideCommand(args || []);
-  });
 
 /**
  * Config command - Show or validate configuration
@@ -1500,20 +1500,6 @@ sessionCmd
   });
 
 /**
- * Skill curator command - status, curation, locks, archive and restore of learned skills
- */
-program
-  .command('skill-curator')
-  .description('Inspect and curate learned skills (see omc skill-curator help)')
-  .helpOption(false)
-  .allowUnknownOption(true)
-  .allowExcessArguments(true)
-  .argument('[args...]', 'skill-curator subcommand arguments')
-  .action((args: string[]) => {
-    process.exitCode = skillCuratorCommand(args ?? []);
-  });
-
-/**
  * Memory command - inspect and remove project memory directives
  */
 const memoryCmd = program
@@ -1735,6 +1721,20 @@ program
   });
 
 /**
+ * Skill curator command - status, curation, locks, archive and restore of learned skills
+ */
+program
+  .command('skill-curator')
+  .description('Inspect and curate learned skills (see omc skill-curator help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skill-curator subcommand arguments')
+  .action((args: string[]) => {
+    process.exitCode = skillCuratorCommand(args ?? []);
+  });
+
+/**
  * Quality gates command - show normalized gate configuration and skill resolution.
  */
 const qualityGatesCmd = program
@@ -1873,7 +1873,7 @@ tmpCmd
   });
 
 /**
- * TDD guard command: writes the defaults of its rules and instructions files under .omc/tdd-guard
+ * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
  */
 const tddGuardCmd = program
   .command('tdd-guard')
@@ -1881,7 +1881,7 @@ const tddGuardCmd = program
 
 tddGuardCmd
   .command('init')
-  .description('Write the default rules.json and instructions.md under .omc/tdd-guard (existing files are kept)')
+  .description('Write the default rules.json and instructions.md under the state root tdd-guard/ (existing files are kept)')
   .addHelpText('after', `
 Examples:
   $ omc tdd-guard init
@@ -2184,6 +2184,75 @@ planCmd
     planAttestCommand(file, options);
   });
 
+// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, a dry run of the cut on a file, and the rules file with its trust gate.
+const compressCmd = program
+  .command('compress')
+  .description('Tool-result compression: savings log, dry run of the cut and the rules file');
+
+compressCmd
+  .command('stats')
+  .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
+  .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
+  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress stats                          Savings of the last 7 days
+  $ omc compress stats --since today --by tool  Today's savings per tool
+  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
+  .action((options) => {
+    process.exit(compressStatsCommand(options));
+  });
+
+compressCmd
+  .command('simulate <file>')
+  .description('Show what the generic cut would save on a file (writes nothing; command filters are not simulated)')
+  .option('--tool <name>', 'tool whose result the file is (default Bash)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress simulate build.log             Kind and sizes of the generic cut of a Bash result
+  $ omc compress simulate page.html --tool WebFetch --json
+
+Command filters (git, cargo, ...) run before the generic cut in the hook; simulate does not run them.`)
+  .action((file, options) => {
+    process.exit(compressSimulateCommand(file, options));
+  });
+
+const compressRulesCmd = compressCmd
+  .command('rules')
+  .description('Check the compression rules files or explain the rule of a command');
+
+compressRulesCmd
+  .command('validate')
+  .description('Check the user and project rules files (exit 1 when one does not check)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules validate                 Check the rules files of this project and of the user`)
+  .action(() => {
+    process.exit(compressRulesValidateCommand());
+  });
+
+compressRulesCmd
+  .command('explain <command>')
+  .description('Show the rule that a Bash command matches, as the hook applies it')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules explain "make test"       Show the rule for make test`)
+  .action((command: string) => {
+    process.exit(compressRulesExplainCommand(command));
+  });
+
+compressCmd
+  .command('trust')
+  .description('Trust the project compression rules file as it is now (by its sha256)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress trust                          Trust the rules file of this project`)
+  .action(() => {
+    process.exit(compressTrustCommand());
+  });
+
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
 const kmCmd = program
   .command('km')
@@ -2257,73 +2326,6 @@ whatsNewCmd
 
 // Named Claude Code sessions driven from the shell (omc term run, init, info).
 registerTermCommand(program);
-
-// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, a dry run of the cut on a file, and the rules file with its trust gate.
-const compressCmd = program
-  .command('compress')
-  .description('Tool-result compression: savings log, dry run of the cut and the rules file');
-
-compressCmd
-  .command('stats')
-  .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
-  .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
-  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
-Examples:
-  $ omc compress stats                          Savings of the last 7 days
-  $ omc compress stats --since today --by tool  Today's savings per tool
-  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
-  .action((options) => {
-    process.exit(compressStatsCommand(options));
-  });
-
-compressCmd
-  .command('simulate <file>')
-  .description('Show what the cut would save on a file (writes nothing)')
-  .option('--tool <name>', 'tool whose result the file is (default Bash)')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
-Examples:
-  $ omc compress simulate build.log             Kind and sizes of the cut of a Bash result
-  $ omc compress simulate page.html --tool WebFetch --json`)
-  .action((file, options) => {
-    process.exit(compressSimulateCommand(file, options));
-  });
-
-const compressRulesCmd = compressCmd
-  .command('rules')
-  .description('Check the compression rules files or explain the rule of a command');
-
-compressRulesCmd
-  .command('validate')
-  .description('Check the user and project rules files (exit 1 when one does not check)')
-  .addHelpText('after', `
-Examples:
-  $ omc compress rules validate                 Check the rules files of this project and of the user`)
-  .action(() => {
-    process.exit(compressRulesValidateCommand());
-  });
-
-compressRulesCmd
-  .command('explain <command>')
-  .description('Show the rule that a Bash command matches, as the hook applies it')
-  .addHelpText('after', `
-Examples:
-  $ omc compress rules explain "make test"       Show the rule for make test`)
-  .action((command: string) => {
-    process.exit(compressRulesExplainCommand(command));
-  });
-
-compressCmd
-  .command('trust')
-  .description('Trust the project compression rules file as it is now (by its sha256)')
-  .addHelpText('after', `
-Examples:
-  $ omc compress trust                          Trust the rules file of this project`)
-  .action(() => {
-    process.exit(compressTrustCommand());
-  });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
@@ -2699,11 +2701,11 @@ program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 if (process.env.OMC_TEAM_REPORT === '1') program.addCommand(teamReportCommand());
 program.addCommand(factoryCommand());
-program.addCommand(acpCommand());
 program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
+program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
-program.addCommand(mobileCommand());
+if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 
 /**
  * Returns the fully-configured commander program.
