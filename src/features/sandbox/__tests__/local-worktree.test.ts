@@ -228,6 +228,52 @@ describe('local_worktree sandbox provider', () => {
     expect(existsSync(sandboxDir) ? readdirSync(sandboxDir) : []).toEqual([]);
   });
 
+  it.skipIf(process.platform === 'win32')('bounds a git call that a blocking checkout hook holds', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\nsleep 3\n', { mode: 0o755 });
+    const bounded = createLocalWorktreeProvider(repo, { gitTimeoutMs: 1000 });
+
+    let message = '';
+    try {
+      bounded.fork(snapshot.snapshot_id);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    expect(message).toContain('timed out after 1000 ms');
+    const worktrees = git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '));
+    expect(worktrees).toHaveLength(1);
+    expect(bounded.list().branches).toEqual([]);
+    const sandboxDir = join(repo, '.omc', 'sandboxes');
+    expect(existsSync(sandboxDir) ? readdirSync(sandboxDir) : []).toEqual([]);
+  });
+
+  it('keeps a branch retryable when deleting its shadow ref fails', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    // The branch alone holds the snapshot, so destroying it is the last holder and deletes the ref.
+    provider.release(snapshot.snapshot_id);
+    const registry = JSON.parse(readFileSync(registryPathFor(repo), 'utf8')) as { snapshots: Record<string, unknown> };
+    const nativeRef = Object.keys(registry.snapshots)[0]!;
+    // A stale lock makes the ref deletion fail after the worktree is gone.
+    const lock = join(repo, '.git', 'refs', 'omc', 'checkpoints', `${nativeRef}.lock`);
+    writeFileSync(lock, '', 'utf8');
+
+    try {
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('git_failed');
+      expect(provider.list().branches.map((item) => item.branch_isolation_id)).toEqual([branch.branch_isolation_id]);
+      expect(existsSync(branch.location)).toBe(false);
+    } finally {
+      rmSync(lock, { force: true });
+    }
+
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+    expect(provider.list().branches).toEqual([]);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+  });
+
   it('keeps the snapshot ref of another linked worktree when one worktree releases the same tree', () => {
     const linkedParent = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-linked-')));
     const linked = join(linkedParent, 'wt');

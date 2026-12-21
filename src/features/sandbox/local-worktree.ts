@@ -35,8 +35,11 @@ const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 /** Bound on one git call: a checkout hook that blocks must fail the sandbox command, not stall the server. */
 const GIT_TIMEOUT_MS = 60_000;
 const CHECKPOINT_REF_PREFIX = 'refs/omc/checkpoints/';
-/** How long a registry update waits for another sandbox command to finish its own. */
-const REGISTRY_LOCK_TIMEOUT_MS = 30_000;
+/**
+ * How long a registry update waits for another sandbox command to finish its own. A snapshot creates its shadow
+ * commit under the lock, so the wait must cover one whole snapshot.
+ */
+const REGISTRY_LOCK_TIMEOUT_MS = 180_000;
 
 /** The repository's own worktree: the only parent a local_worktree snapshot is taken from. */
 export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
@@ -78,32 +81,32 @@ function isInsideResolved(parent: string, path: string): boolean {
   return isInside(resolvedParent, realpathSync(path));
 }
 
-function git(cwd: string, args: readonly string[]): string {
+function git(cwd: string, args: readonly string[], timeoutMs: number = GIT_TIMEOUT_MS): string {
   try {
     return execFileSync('git', args, {
       cwd,
       encoding: 'utf8',
       maxBuffer: GIT_MAX_BUFFER_BYTES,
-      timeout: GIT_TIMEOUT_MS,
+      timeout: timeoutMs,
       windowsHide: true,
     }).trim();
   } catch (error) {
     const failure = error as { stderr?: unknown; signal?: unknown; code?: unknown; message?: unknown };
     const detail = String(failure.stderr ?? '').trim() || String(failure.message ?? '');
-    const reason = failure.code === 'ETIMEDOUT' || failure.signal != null ? `timed out after ${GIT_TIMEOUT_MS} ms` : detail;
+    const reason = failure.code === 'ETIMEDOUT' || failure.signal != null ? `timed out after ${timeoutMs} ms` : detail;
     throw new SandboxError('git_failed', `git ${args[0]} failed: ${reason}`);
   }
 }
 
-function repoToplevel(cwd: string): string {
-  const toplevel = git(cwd, ['rev-parse', '--show-toplevel']);
+function repoToplevel(cwd: string, timeoutMs?: number): string {
+  const toplevel = git(cwd, ['rev-parse', '--show-toplevel'], timeoutMs);
   if (!toplevel) throw new SandboxError('git_failed', 'not inside a git repository');
   return toplevel;
 }
 
 /** Total size of the files in a tree, read from the tree listing without checking anything out. */
-function treeByteSize(root: string, tree: string): number {
-  const listing = git(root, ['ls-tree', '-r', '-l', '-z', tree]);
+function treeByteSize(root: string, tree: string, timeoutMs?: number): number {
+  const listing = git(root, ['ls-tree', '-r', '-l', '-z', tree], timeoutMs);
   let total = 0;
   for (const entry of listing.split('\0')) {
     const match = /^\d+ blob [0-9a-f]+\s+(\d+)\t/.exec(entry);
@@ -116,10 +119,10 @@ function treeByteSize(root: string, tree: string): number {
  * Submodules whose worktree holds content a shadow commit cannot capture. A snapshot records a submodule as its
  * gitlink only, so modified tracked files or untracked files inside it would be missing from a fork.
  */
-function dirtySubmodules(root: string): string[] {
+function dirtySubmodules(root: string, timeoutMs?: number): string[] {
   // porcelain v2 marks a submodule with S<c><m><u>: c is a different checked-out commit (the gitlink records it, so
   // it is reproducible), m is modified tracked content and u is untracked content (neither is).
-  const status = git(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none']);
+  const status = git(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none'], timeoutMs);
   const dirty: string[] = [];
   for (const record of status.split('\0')) {
     if (!record.startsWith('1 ')) continue;
@@ -133,19 +136,39 @@ function dirtySubmodules(root: string): string[] {
 }
 
 /** Keeps the shadow commit reachable only through holders: deleting its ref is what lets it go. */
-function removeShadowRef(root: string, nativeRef: string): void {
-  git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`]);
+function removeShadowRef(root: string, nativeRef: string, timeoutMs?: number): void {
+  git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`], timeoutMs);
 }
 
-/** Removes a branch's worktree and its directory. A worktree already deleted by hand is pruned from git. */
-function removeBranchWorktree(root: string, location: string): void {
-  if (existsSync(location)) git(root, ['worktree', 'remove', '--force', location]);
-  else git(root, ['worktree', 'prune']);
+/**
+ * Removes a branch's worktree and its directory. A worktree already deleted by hand is pruned from git. A worktree
+ * whose git-side removal fails is still removed from disk, then its registration is pruned; the error is rethrown.
+ */
+function removeBranchWorktree(root: string, location: string, timeoutMs?: number): void {
+  if (existsSync(location)) {
+    try {
+      git(root, ['worktree', 'remove', '--force', location], timeoutMs);
+    } catch (error) {
+      // A half-created worktree can fail git's own removal; prune drops the registration once the directory is gone.
+      rmSync(location, { recursive: true, force: true });
+      git(root, ['worktree', 'prune'], timeoutMs);
+      throw error;
+    }
+  } else {
+    git(root, ['worktree', 'prune'], timeoutMs);
+  }
   rmSync(location, { recursive: true, force: true });
 }
 
-export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
-  const root = repoToplevel(cwd);
+/** Options for {@link createLocalWorktreeProvider}. */
+export interface LocalWorktreeOptions {
+  /** Bound on one git call. Tests shorten it to exercise the timeout path. */
+  readonly gitTimeoutMs?: number;
+}
+
+export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeOptions = {}): SandboxProvider {
+  const gitTimeoutMs = options.gitTimeoutMs ?? GIT_TIMEOUT_MS;
+  const root = repoToplevel(cwd, gitTimeoutMs);
   const registryPath = registryPathFor(root);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
   // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch.
@@ -165,27 +188,30 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
     snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor {
       assertSnapshotRequest(handle, request.target_tier, 'filesystem_only');
-      const dirty = dirtySubmodules(root);
-      if (dirty.length > 0) {
-        throw new SandboxError(
-          'dirty_submodule',
-          `submodule worktree has changes a snapshot cannot capture: ${dirty.join(', ')}; commit or stash them, then snapshot again`,
-        );
-      }
-      // The label carries the worktree key: linked worktrees share refs/omc/checkpoints, and two of them can build
-      // the same tree in the same second. The key keeps their shadow commits apart, while a repeated snapshot of an
-      // unchanged tree in one worktree keeps its commit.
-      const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${worktreeKey(root)}`, { exclude: ownPaths });
-      const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
-      const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
-      const descriptor: SandboxSnapshotDescriptor = {
-        snapshot_id: shortId,
-        parent_sandbox_id: handle.sandbox_id,
-        fidelity_tier: 'filesystem_only',
-        rootfs_digest: tree,
-        byte_size: treeByteSize(root, tree),
-      };
-      update((registry) => {
+      // A release in another process deletes the shadow ref once the last holder goes. Creating the checkpoint and
+      // registering the parent holder under one registry lock keeps that release from landing between them, which
+      // would leave a listed snapshot whose ref is already gone.
+      return update((registry) => {
+        const dirty = dirtySubmodules(root, gitTimeoutMs);
+        if (dirty.length > 0) {
+          throw new SandboxError(
+            'dirty_submodule',
+            `submodule worktree has changes a snapshot cannot capture: ${dirty.join(', ')}; commit or stash them, then snapshot again`,
+          );
+        }
+        // The label carries the worktree key: linked worktrees share refs/omc/checkpoints, and two of them can build
+        // the same tree in the same second. The key keeps their shadow commits apart, while a repeated snapshot of an
+        // unchanged tree in one worktree keeps its commit.
+        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${worktreeKey(root)}`, { exclude: ownPaths });
+        const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`], gitTimeoutMs);
+        const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`], gitTimeoutMs);
+        const descriptor: SandboxSnapshotDescriptor = {
+          snapshot_id: shortId,
+          parent_sandbox_id: handle.sandbox_id,
+          fidelity_tier: 'filesystem_only',
+          rootfs_digest: tree,
+          byte_size: treeByteSize(root, tree, gitTimeoutMs),
+        };
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
         if (existing) {
@@ -199,8 +225,8 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           };
         }
         save(registry);
+        return descriptor;
       });
-      return descriptor;
     },
 
     fork(snapshotId: string): SandboxBranchHandle {
@@ -211,9 +237,10 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const branchIsolationId = randomBytes(6).toString('hex');
         const location = join(sandboxesRoot, branchIsolationId);
         try {
-          git(root, ['worktree', 'add', '--detach', location, found.ref]);
+          git(root, ['worktree', 'add', '--detach', location, found.ref], gitTimeoutMs);
         } catch (error) {
-          // A checkout hook can fail after git has created and registered the worktree; nothing else would remove it.
+          // A checkout hook can fail or block after git has created and registered the worktree; nothing else would
+          // remove it. Cleanup keeps the normal bound, not a shortened one, so a timeout can still be cleaned up.
           try {
             removeBranchWorktree(root, location);
           } catch {
@@ -266,11 +293,12 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         if (!isInsideResolved(sandboxesRoot, branch.location)) {
           throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
         }
-        removeBranchWorktree(root, branch.location);
+        removeBranchWorktree(root, branch.location, gitTimeoutMs);
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
+        // Deleting the ref before saving keeps a failed deletion retryable: the record is still on disk.
+        if (gone) removeShadowRef(root, gone.native_ref, gitTimeoutMs);
         save(registry);
-        if (gone) removeShadowRef(root, gone.native_ref);
         return true;
       });
     },
@@ -280,8 +308,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const found = findSnapshot(registry, snapshotId);
         if (!found?.record.holders.includes(PARENT_HOLDER)) return false;
         const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
+        // Deleting the ref before saving keeps a failed deletion retryable: the record is still on disk.
+        if (gone) removeShadowRef(root, gone.native_ref, gitTimeoutMs);
         save(registry);
-        if (gone) removeShadowRef(root, gone.native_ref);
         return true;
       });
     },

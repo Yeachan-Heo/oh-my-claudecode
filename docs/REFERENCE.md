@@ -1506,6 +1506,18 @@ stopomc
 
 > **Note**: `render_mermaid` is registered only when `mermaid` is named in `OMC_ENABLE_TOOLS` (default off). The result is capped at 16 KB and each successful render writes `.omc/artifacts/mermaid/<hash>.txt`. See [MCP Tools — Mermaid](./TOOLS.md#mermaid) for arguments, limits and the artifact footer.
 
+### Sandbox Tools (opt-in)
+
+| Tool               | Status                          | Description |
+| ------------------ | ------------------------------- | ----------- |
+| `sandbox_snapshot` | ✅ Implemented (off by default) | Take a checkpoint of the working tree and return its snapshot id. |
+| `sandbox_fork`     | ✅ Implemented (off by default) | Fork a snapshot into a detached worktree under `.omc/sandboxes/`. |
+| `sandbox_destroy`  | ✅ Implemented (off by default) | Remove a branch worktree and release its hold on the snapshot. |
+| `sandbox_release`  | ✅ Implemented (off by default) | Drop the parent's hold on a snapshot. |
+| `sandbox_list`     | ✅ Implemented (off by default) | List this repository's snapshots and branches. |
+
+> **Note**: The sandbox tools are registered only when the opt-in `sandbox` group is enabled with `OMC_ENABLE_TOOLS=sandbox` (default off). A snapshot captures tracked, modified and untracked files as an OMC checkpoint; a submodule worktree with changes is refused as `dirty_submodule`, and a branch path that resolves outside `.omc/sandboxes/` is refused as `unsafe_branch_location`. See [MCP Tools — Sandbox](./TOOLS.md#sandbox) for arguments and limits.
+
 ---
 
 ## Shell Sessions (`omc term`)
