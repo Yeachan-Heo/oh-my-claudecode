@@ -8,20 +8,20 @@ import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
 import { hindsightTools } from './hindsight-tools.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { sshTools } from './ssh-tools.js';
+import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { codegraphTool } from './codegraph-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
 import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
-import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
-import { sqliteTools } from './sqlite-tools.js';
-import { telegramTools } from './telegram-tools.js';
-import { sshTools } from './ssh-tools.js';
 import { conflictTools } from './conflict-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
