@@ -7,6 +7,7 @@ import { execFileSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
 import { sshCommand } from '../ssh.js';
 
 const posix = process.platform !== 'win32';
@@ -126,6 +127,48 @@ describe('omc ssh add, list, remove', () => {
     await run(['add', 'prod', 'example.com']);
     expect(process.exitCode).toBe(1);
     expect(readFileSync(userRegistryPath(), 'utf8')).toBe('{"hosts": []}');
+  });
+
+  it('serializes add with a concurrent writer so neither host is lost', async () => {
+    const lock = acquireFileLockSync(lockPathFor(userRegistryPath()));
+    expect(lock).not.toBeNull();
+    const adding = run(['add', 'prod', 'example.com']);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    try {
+      mkdirSync(join(root, 'omc-home'), { recursive: true });
+      writeFileSync(userRegistryPath(), JSON.stringify([{ name: 'staging', host: 'staging.example.com' }]));
+    } finally {
+      releaseFileLockSync(lock!);
+    }
+    await adding;
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(userRegistryPath())).toEqual([
+      { name: 'staging', host: 'staging.example.com' },
+      { name: 'prod', host: 'example.com' },
+    ]);
+  });
+
+  it('serializes remove with a concurrent writer so the other host is kept', async () => {
+    await run(['add', 'prod', 'example.com']);
+    const lock = acquireFileLockSync(lockPathFor(userRegistryPath()));
+    expect(lock).not.toBeNull();
+    const removing = run(['remove', 'prod']);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    try {
+      mkdirSync(join(root, 'omc-home'), { recursive: true });
+      writeFileSync(
+        userRegistryPath(),
+        JSON.stringify([
+          { name: 'prod', host: 'example.com' },
+          { name: 'staging', host: 'staging.example.com' },
+        ]),
+      );
+    } finally {
+      releaseFileLockSync(lock!);
+    }
+    await removing;
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'staging', host: 'staging.example.com' }]);
   });
 });
 

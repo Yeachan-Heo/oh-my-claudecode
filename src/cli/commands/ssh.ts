@@ -11,6 +11,7 @@ import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { createInterface } from 'readline/promises';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { lockPathFor, withFileLock } from '../../lib/file-lock.js';
 import {
   loadSshHosts,
   projectSshHostsPath,
@@ -44,6 +45,7 @@ interface ScopeOptions {
 /** Preferred host key types, in order. The first one the host offers is trusted. */
 const KEY_TYPE_PREFIXES = ['ssh-ed25519', 'ecdsa-sha2-', 'ssh-rsa'];
 const COMMAND_TIMEOUT_MS = 30_000;
+const REGISTRY_LOCK_TIMEOUT_MS = 5_000;
 
 function parseScope(value: string | undefined): SshHostScope | undefined {
   return value === 'user' || value === 'project' ? value : undefined;
@@ -51,6 +53,11 @@ function parseScope(value: string | undefined): SshHostScope | undefined {
 
 function registryPathFor(scope: SshHostScope): string {
   return scope === 'user' ? userSshHostsPath() : projectSshHostsPath();
+}
+
+/** Serializes a registry read-modify-write with other `omc ssh` processes. */
+async function withRegistryLock<T>(path: string, mutate: () => T): Promise<T> {
+  return withFileLock(lockPathFor(path), mutate, { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
 }
 
 function errorMessage(error: unknown): string {
@@ -206,14 +213,18 @@ export function sshCommand(options: SshCommandOptions = {}): Command {
           return 1;
         }
         const path = registryPathFor(scope);
-        const entries = readSshHostFileEntries(path);
-        const index = entries.findIndex((entry) => isEntryNamed(entry, name));
-        if (index === -1) {
+        const removed = await withRegistryLock(path, () => {
+          const entries = readSshHostFileEntries(path);
+          const index = entries.findIndex((entry) => isEntryNamed(entry, name));
+          if (index === -1) return false;
+          entries.splice(index, 1);
+          atomicWriteJsonSync(path, entries);
+          return true;
+        });
+        if (!removed) {
           console.error(`no host named "${name}" in the ${scope} registry`);
           return 1;
         }
-        entries.splice(index, 1);
-        atomicWriteJsonSync(path, entries);
         console.log(`removed ${name} from the ${scope} registry`);
         return 0;
       });
@@ -261,10 +272,14 @@ async function addHost(name: string, host: string, options: AddOptions, confirm:
     }
   }
 
-  const entries = readSshHostFileEntries(path);
-  if (nameTaken(entries)) return refuseTaken();
-  entries.push(check.entry);
-  atomicWriteJsonSync(path, entries);
+  const added = await withRegistryLock(path, () => {
+    const entries = readSshHostFileEntries(path);
+    if (nameTaken(entries)) return false;
+    entries.push(check.entry);
+    atomicWriteJsonSync(path, entries);
+    return true;
+  });
+  if (!added) return refuseTaken();
   if (trustedLine !== undefined) addKnownHostLine(trustedLine);
   console.log(`added ${name} to the ${scope} registry`);
   return 0;
