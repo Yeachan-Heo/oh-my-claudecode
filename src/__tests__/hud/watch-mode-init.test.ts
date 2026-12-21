@@ -213,6 +213,8 @@ describe('HUD watch mode initialization', () => {
     return import('../../hud/index.js');
   }
 
+  // An account session is recognised by OMC_ACCOUNTS_STATE_DIR: each case starts without it, and the value the process already had is put back afterwards.
+  let savedStateDir: string | undefined;
   beforeEach(() => {
     Object.defineProperty(process.stdin, 'isTTY', {
       configurable: true,
@@ -220,9 +222,13 @@ describe('HUD watch mode initialization', () => {
     });
     consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    savedStateDir = process.env.OMC_ACCOUNTS_STATE_DIR;
+    delete process.env.OMC_ACCOUNTS_STATE_DIR;
   });
 
   afterEach(() => {
+    if (savedStateDir === undefined) delete process.env.OMC_ACCOUNTS_STATE_DIR;
+    else process.env.OMC_ACCOUNTS_STATE_DIR = savedStateDir;
     vi.resetModules();
     vi.clearAllMocks();
     vi.doUnmock('../../hud/stdin.js');
@@ -511,6 +517,70 @@ describe('HUD watch mode initialization', () => {
       );
     },
   );
+
+  it('an account session neither calls the usage API nor uses stdin rate limits, and shows the pool view', async () => {
+    // The state directory sits in a fresh parent: the gateway directory is its sibling `proxy`, so no gateway of the host's tmp directory is read.
+    // OMC_PROVIDER_PROXY_DIR of the host (a running provider gateway) is set aside for the case.
+    const parent = mkdtempSync(join(tmpdir(), 'omc-hud-account-session-'));
+    const accountsDir = join(parent, 'accounts');
+    mkdirSync(accountsDir);
+    const savedProxyDir = process.env.OMC_PROVIDER_PROXY_DIR;
+    delete process.env.OMC_PROVIDER_PROXY_DIR;
+    writeFileSync(
+      join(accountsDir, 'state.json'),
+      JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }),
+    );
+    process.env.OMC_ACCOUNTS_STATE_DIR = accountsDir;
+    try {
+      const hud = await importHudModule({
+        config: makeConfig(true),
+        stdin: { ...makeStdin(true), session_id: 'session-1' } as ReturnType<typeof makeStdin>,
+        getUsageResult: { rateLimits: { fiveHourPercent: 90, weeklyPercent: 85, fiveHourResetsAt: null, weeklyResetsAt: null } },
+      });
+
+      await hud.main(true, false);
+
+      expect(getUsage).not.toHaveBeenCalled();
+      expect(render).toHaveBeenCalledWith(
+        expect.objectContaining({
+          rateLimitsResult: null,
+          accountSession: true,
+          accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown: true }),
+        }),
+        expect.anything(),
+      );
+    } finally {
+      delete process.env.OMC_ACCOUNTS_STATE_DIR;
+      if (savedProxyDir === undefined) delete process.env.OMC_PROVIDER_PROXY_DIR;
+      else process.env.OMC_PROVIDER_PROXY_DIR = savedProxyDir;
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it('an account session with the pool element off reads no journal, and still says it is an account session (no login label, no stdin limits)', async () => {
+    const accountsDir = mkdtempSync(join(tmpdir(), 'omc-hud-account-off-'));
+    writeFileSync(join(accountsDir, 'state.json'), JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }));
+    writeFileSync(join(accountsDir, 'journal.jsonl'), 'not read\n');
+    process.env.OMC_ACCOUNTS_STATE_DIR = accountsDir;
+    try {
+      const base = makeConfig(true);
+      const config = { ...base, elements: { ...base.elements, accountPool: false } };
+      const hud = await importHudModule({
+        config,
+        stdin: { ...makeStdin(true), session_id: 'session-1' } as ReturnType<typeof makeStdin>,
+      });
+
+      await hud.main(true, false);
+
+      expect(render).toHaveBeenCalledWith(
+        expect.objectContaining({ accountPool: null, accountSession: true, rateLimitsResult: null }),
+        expect.anything(),
+      );
+    } finally {
+      delete process.env.OMC_ACCOUNTS_STATE_DIR;
+      rmSync(accountsDir, { recursive: true, force: true });
+    }
+  });
 
   it('keeps stdin values when the usage API is still on the previous window', async () => {
     const hud = await importHudModule({

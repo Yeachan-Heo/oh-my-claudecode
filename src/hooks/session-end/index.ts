@@ -12,7 +12,12 @@ import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, re
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
-import { agentResultRetentionDays, sweepAgentResults } from './agent-result-retention.js';
+import {
+  AGENT_YIELD_DIRS,
+  agentResultRetentionDays,
+  removeEndingSessionAgentState,
+  sweepAgentResults,
+} from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
 import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
@@ -409,6 +414,11 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
       // Saved subagent results past their retention, in every session (OMC_AGENT_RESULT=1 only, the switch the results are written under).
       const agentResultDays = process.env.OMC_AGENT_RESULT === '1' ? agentResultRetentionDays() : 0;
       if (agentResultDays > 0) filesRemoved += sweepAgentResults(sessionsDir, agentResultDays);
+      // Yields, pending declarations and owned jobs: the same retention, in every session, whatever the switch (a record of an old run is
+      // not read again). The directories of the session that ends go at once.
+      const agentStateDays = agentResultRetentionDays();
+      if (agentStateDays > 0) filesRemoved += sweepAgentResults(sessionsDir, agentStateDays, Date.now(), AGENT_YIELD_DIRS);
+      if (endingSessionId) removeEndingSessionAgentState(sessionsDir, endingSessionId);
       // Patterns that are safe to delete across every session dir:
       // these are short-lived markers/breakers that do not represent
       // live per-session state an active concurrent session is reading.
@@ -429,6 +439,9 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
         /^\.hud-call-counts\.json\.tmp\./,
         /^hud-call-counts\.json\.rollback\./,
       ];
+      // Directories of the ending session only: the pending subagent questions (scripts/lib/subagent-need.mjs), one file per
+      // agent. These are removed with their contents; the file patterns above remove files only.
+      const endingSessionDirPatterns = [/^subagent-need$/];
       const isEndingSession = (sid: string): boolean =>
         typeof endingSessionId === 'string'
         && endingSessionId.length > 0
@@ -449,10 +462,16 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
             const activePatterns = isEndingSession(sid)
               ? [...crossSessionSafePatterns, ...endingSessionOnlyPatterns]
               : crossSessionSafePatterns;
+            const activeDirPatterns = isEndingSession(sid) ? endingSessionDirPatterns : [];
 
             const sessionFiles = fs.readdirSync(sessionDir);
             for (const file of sessionFiles) {
-              if (activePatterns.some(p => p.test(file))) {
+              if (activeDirPatterns.some(p => p.test(file))) {
+                try {
+                  fs.rmSync(path.join(sessionDir, file), { recursive: true, force: true });
+                  filesRemoved++;
+                } catch (_error) { /* ignore */ }
+              } else if (activePatterns.some(p => p.test(file))) {
                 try {
                   fs.unlinkSync(path.join(sessionDir, file));
                   filesRemoved++;
