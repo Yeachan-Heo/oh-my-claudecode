@@ -1040,7 +1040,7 @@ With `OMC_EFFECT_ACCEPT=1`, the PreToolUse hook refuses a direct call that perfo
 
 ## Sandbox
 
-The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them.
+The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them. Every git command is bounded by a 60-second timeout (`OMC_SANDBOX_GIT_TIMEOUT_MS` overrides it); a stalled checkout hook fails the call as `git_failed` and leaves no checkout behind.
 
 #### `sandbox_snapshot`
 

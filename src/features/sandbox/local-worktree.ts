@@ -35,6 +35,8 @@ import {
 } from './spi.js';
 
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
+/** How long one git command may run, so a checkout hook that never returns cannot block the process that holds the lock. */
+const GIT_TIMEOUT_MS = 60_000;
 /** How long a registry update waits for another sandbox command to finish its own. */
 const REGISTRY_LOCK_TIMEOUT_MS = 30_000;
 /** The repository's own worktree: the only parent a local_worktree snapshot is taken from. */
@@ -81,17 +83,25 @@ function git(
   args: readonly string[],
   options: { env?: NodeJS.ProcessEnv; input?: string } = {},
 ): string {
+  // `OMC_SANDBOX_GIT_TIMEOUT_MS` shortens or extends the bound; a host whose checkouts legitimately run long can raise it.
+  const override = Number(process.env.OMC_SANDBOX_GIT_TIMEOUT_MS);
+  const timeout = Number.isFinite(override) && override > 0 ? override : GIT_TIMEOUT_MS;
   try {
     return execFileSync('git', args, {
       cwd,
       encoding: 'utf8',
       maxBuffer: GIT_MAX_BUFFER_BYTES,
+      timeout,
+      killSignal: 'SIGKILL',
       ...(options.env ? { env: options.env } : {}),
       ...(options.input !== undefined ? { input: options.input } : {}),
       windowsHide: true,
     }).trim();
   } catch (error) {
-    const detail = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message;
+    const err = error as { stderr?: unknown; message?: string; code?: unknown };
+    const detail = err.code === 'ETIMEDOUT'
+      ? `timed out after ${timeout} ms`
+      : String(err.stderr ?? '').trim() || err.message;
     throw new SandboxError('git_failed', `git ${args[0]} failed: ${detail}`);
   }
 }
