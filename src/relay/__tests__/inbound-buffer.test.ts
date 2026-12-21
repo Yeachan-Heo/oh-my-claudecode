@@ -1,0 +1,69 @@
+/**
+ * Connector inbound buffer: records get increasing sequence numbers, survive a restart from the JSONL file, and a
+ * long poll returns as soon as a record arrives.
+ */
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInboundBuffer } from "../inbound-buffer.js";
+
+let dir: string;
+let file: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "relay-buffer-"));
+  file = join(dir, "inbound.jsonl");
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const record = (text: string) => ({
+  platform: "telegram",
+  chat: "42",
+  reply_to_message_id: "77",
+  sender: "alice",
+  sender_id: "7",
+  text,
+});
+
+describe("inbound buffer", () => {
+  it("keeps three records while no agent reads them, and returns them after a restart", () => {
+    const first = createInboundBuffer(file);
+    first.append(record("one"));
+    first.append(record("two"));
+    first.append(record("three"));
+
+    const restarted = createInboundBuffer(file);
+    const pending = restarted.after(0, 100);
+    expect(pending.map((item) => item.seq)).toEqual([1, 2, 3]);
+    expect(pending.map((item) => item.text)).toEqual(["one", "two", "three"]);
+    expect(restarted.after(3, 100)).toEqual([]);
+  });
+
+  it("continues the sequence after a restart", () => {
+    createInboundBuffer(file).append(record("one"));
+    const next = createInboundBuffer(file).append(record("two"));
+    expect(next.seq).toBe(2);
+  });
+
+  it("resolves a long poll when a record is appended", async () => {
+    const buffer = createInboundBuffer(file);
+    const controller = new AbortController();
+    const waiting = buffer.waitAfter(0, 5_000, controller.signal);
+    buffer.append(record("late"));
+    await waiting;
+    expect(buffer.after(0, 10).map((item) => item.text)).toEqual(["late"]);
+    controller.abort();
+  });
+
+  it("returns from a long poll after the wait without records", async () => {
+    const buffer = createInboundBuffer(file);
+    const started = Date.now();
+    await buffer.waitAfter(0, 20, new AbortController().signal);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(buffer.after(0, 10)).toEqual([]);
+  });
+});

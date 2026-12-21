@@ -16,6 +16,7 @@ import { basename, join } from "node:path";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
 import { getGlobalOmcStatePath } from "../utils/paths.js";
 import { secretsEnvironment } from "./secrets-helper.js";
+import { readRelaySecret } from "../relay/secret-file.js";
 
 export const REQUEST_ID_HEADER = "X-Request-ID";
 export const SIGNATURE_HEADER = "X-Hub-Signature-256";
@@ -33,6 +34,8 @@ export interface OutboxInput {
   url: string;
   method: "POST" | "PUT";
   secretEnv: string | null;
+  /** Relay deliveries: the 0600 file that holds the bearer secret, read at send time (the secret is never queued). */
+  bearerFile?: string;
   body: Record<string, unknown>;
 }
 
@@ -239,13 +242,19 @@ async function deliver(file: string, entry: OutboxEntry, fetchImpl: typeof fetch
     // Without the secret the delivery waits: a retry cannot be signed yet.
     if (secret === undefined) return "pending";
   }
+  const headers: Record<string, string> = {};
+  if (entry.bearerFile !== undefined) {
+    const bearer = readRelaySecret(entry.bearerFile);
+    if (bearer === undefined) return "pending";
+    headers.Authorization = `Bearer ${bearer}`;
+  }
   let response: Response;
   try {
     response = await postDelivery({
       id: entry.id,
       url: entry.url,
       method: entry.method,
-      headers: {},
+      headers,
       body: entry.body,
       secret,
       fetchImpl,

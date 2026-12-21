@@ -530,6 +530,7 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
 export async function sendTelegram(
   config: TelegramNotificationConfig,
   payload: NotificationPayload,
+  options: { replyMarkup?: unknown } = {},
 ): Promise<NotificationResult> {
   if (!config.enabled || !config.botToken || !config.chatId) {
     return { platform: "telegram", success: false, error: "Not configured" };
@@ -545,7 +546,7 @@ export async function sendTelegram(
 
   try {
     const parseMode = config.parseMode || "Markdown";
-    const message = { chat_id: config.chatId, text: payload.message };
+    const message = { chat_id: config.chatId, text: payload.message, ...(options.replyMarkup ? { reply_markup: options.replyMarkup } : {}) };
     // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
     // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
     const deadline = Date.now() + SEND_TIMEOUT_MS;

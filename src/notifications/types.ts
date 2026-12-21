@@ -160,10 +160,25 @@ export interface EventNotificationConfig {
   webhook?: WebhookNotificationConfig;
 }
 
+/** Relay connector the agent sends through (OMC_RELAY=1). The secret is not here: enrollment stores it in a 0600 file. */
+export interface RelayAdapterConfig {
+  /** Connector base URL: https, or plain http to a loopback literal */
+  url: string;
+  /** Platform the connector sends to: telegram (default), discord or slack */
+  platform?: string;
+  /** Chat, channel or user id on that platform; empty means the connector's own default */
+  target?: string;
+}
+
 /** Top-level notification configuration (stored in .omc-config.json) */
 export interface NotificationConfig {
   /** Global enable/disable for all notifications */
   enabled: boolean;
+
+  /** Settings of adapters under platforms/ that need more than their environment switch */
+  adapters?: {
+    relay?: RelayAdapterConfig;
+  };
 
   /** Verbosity level controlling which events fire and tmux tail inclusion */
   verbosity?: VerbosityLevel;
