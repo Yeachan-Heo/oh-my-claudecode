@@ -510,7 +510,7 @@ function commandSubEnd(source, open) {
       }
       continue;
     }
-    if (d === '\\') { if (source[j + 1] !== '\n') { inWord = true; word = ''; } j++; continue; } // a continuation joins the halves of a word (ca<newline>se is case)
+    if (d === '\\') { if (source[j + 1] !== '\n') { inWord = true; word = ''; cmdPos = false; } j++; continue; } // a continuation joins the halves of a word (ca<newline>se is case); an escaped character starts an ordinary word, not a reserved keyword
     if (/[A-Za-z0-9_]/.test(d)) { word += d; inWord = true; continue; }
     if (d === ' ' || d === '\t' || d === '\r') { flushWord(); inWord = false; continue; }
     // a word is a reserved word only when it ends at a blank, a newline or an operator: the prefix of `esac-ignored` is no keyword, so a word that continues is dropped
@@ -1103,6 +1103,7 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (!channel) { // a heredoc fed to a shell is a script, and so is the -c operand of a shell or the command of a find action, with its quoting kept
     for (const body of shellHeredocBodies(raw)) { const w = reason(body, config, depth + 1); if (w) return w; }
     for (const script of shellScriptOperands(raw)) { const w = reason(script, config, depth + 1); if (w) return w; }
+    for (const script of sedCommandTexts(raw)) { const w = reason(script, config, depth + 1); if (w) return w; }
     for (const action of findActionTexts(raw)) { const w = reason(action, config, depth + 1); if (w) return w; }
   }
   const joined = raw.replace(/\\\n/g, ''); // a backslash before a newline is removed with the newline (kill \<newline>-9 -1 runs kill -9 -1)
@@ -1366,6 +1367,23 @@ const findActionTexts = (command) => {
   }
   return out;
 };
+// GNU sed's e command runs a shell command; its literal source is judged as a nested command.
+const sedCommandTexts = (command) => {
+  let text;
+  try { text = normalizeRedirects(writeCheckText(command)); } catch { return []; }
+  const out = [];
+  for (const segment of text.split(SCAN_SEGMENTS)) {
+    const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean).flatMap((w) => {
+      const m = /^(-[A-Za-z]+)(\d*(?:<<<|<<|<>|<|>>|>).*)$/.exec(w);
+      return m ? [m[1], m[2]] : [w];
+    }));
+    const plain = words.map(restoreQuoted);
+    const info = programWordInfo(plain);
+    if (info.name !== 'sed' || info.index < 0) continue;
+    out.push(...sedExpressionCommands(plain.slice(info.index + 1)));
+  }
+  return out;
+};
 // The body and end of a backtick substitution starting at its opening backtick; the body has Bash's one-level unescaping of \\, \` and \$.
 function backtickSpan(source, start) {
   let end = start + 1;
@@ -1440,8 +1458,6 @@ function shellHeredocBodies(command, depth = 0) {
     }
     return null;
   };
-  // The word the shell runs after quote decoding: ANSI-C spans ($'bash') and quoted words are decoded before the program is compared with the shell names.
-  const receiverWord = (word) => decodeAnsiC(word).replace(/\$(["'])/g, '$1').replace(/["'\\]/g, '');
   // A shell without -c reads its script from standard input; source and its . alias do too when their file is standard input (`source /dev/stdin <<EOF`).
   const readsStdinScript = (words) => {
     const info = programWordInfo(words);
@@ -1450,10 +1466,14 @@ function shellHeredocBodies(command, depth = 0) {
     return words.slice(info.index + 1).some((w) => w === '/dev/stdin' || w === '/dev/fd/0' || w === '/proc/self/fd/0');
   };
   const withoutContinuations = (text) => String(text).replace(/\\\r?\n/g, '');
+  // A receiver is read through the same quote masking as the command scan, so whitespace inside an assignment or quoted word does not split it.
+  const protectedReceiver = (text) => {
+    try { return writeCheckText(withoutContinuations(text)); } catch { return withoutContinuations(text); }
+  };
+  const receiverWords = (segment) => withoutRedirects(segment.trim().split(/[\s(){}]+/).filter(Boolean)).map(restoreQuoted);
   const commandsReadScript = (inner) => {
-    for (const segment of withoutContinuations(inner).split(/[\n;&|{}()]+/)) {
-      const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean)).map(receiverWord);
-      if (readsStdinScript(words)) return true;
+    for (const segment of protectedReceiver(inner).split(/[\n;&|{}()]+/)) {
+      if (readsStdinScript(receiverWords(segment))) return true;
     }
     return false;
   };
@@ -1474,7 +1494,7 @@ function shellHeredocBodies(command, depth = 0) {
       if (inner !== null) return { words: [inner.trim() || 'true'], shell: commandsReadScript(inner) };
     }
     if (/(?:^|\s)(?:fi|done|esac)$/.test(receiver)) return { words: [receiver], shell: commandsReadScript(receiver) };
-    const words = withoutRedirects(trimmed.split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean)).map(receiverWord);
+    const words = receiverWords(protectedReceiver(trimmed).split(/[\n;&|]/).pop());
     return { words, shell: readsStdinScript(words) };
   };
   // the receiver is the command of the statement, before the operator or, when the redirect leads the statement (<<'EOF' bash), behind its delimiter word
@@ -1697,9 +1717,10 @@ function inExtraPaths(path, config, home = homedir()) {
 // is given) are not filesystem paths, so a long substitution script is not passed to the fail-closed path resolver.
 const SED_LONG_OPTIONS = ['binary', 'debug', 'expression', 'file', 'follow-symlinks', 'help', 'in-place', 'line-length', 'null-data', 'posix', 'quiet', 'regexp-extended', 'sandbox', 'separate', 'silent', 'unbuffered', 'version', 'zero-terminated'];
 // Write destinations inside a sed script: `w FILE` / `W FILE` commands and the `w FILE` / `W FILE` substitution flag.
-function sedExpressionWriteTargets(script) {
+function sedExpressionParts(script) {
   const text = String(script);
   const targets = [];
+  const commands = [];
   let i = 0;
   const space = (c) => c === ' ' || c === '\t';
   const skipSpaces = () => { while (i < text.length && space(text[i])) i++; };
@@ -1781,14 +1802,23 @@ function sedExpressionWriteTargets(script) {
       if (!skipToDelimiter(delim) || !skipToDelimiter(delim)) break;
       continue;
     }
-    if (cmd === 'a' || cmd === 'i' || cmd === 'c' || cmd === 'e') { i++; while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
+    if (cmd === 'a' || cmd === 'i' || cmd === 'c') { i++; while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
+    if (cmd === 'e') { // GNU sed runs the rest of the line as a shell command
+      i++;
+      const start = i;
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+      const command = text.slice(start, i).trim();
+      if (command) commands.push(command);
+      continue;
+    }
     if (cmd === 'r' || cmd === 'R') { i++; readFilename(); continue; }
     if (cmd === 'b' || cmd === 't' || cmd === 'T' || cmd === ':') { i++; while (i < text.length && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
     i++;
   }
-  return targets;
+  return { targets, commands };
 }
-function sedPathOperands(args) {
+const sedExpressionWriteTargets = (script) => sedExpressionParts(script).targets;
+function sedParsedArgs(args) {
   const positionals = [];
   const filePaths = [];
   const scripts = [];
@@ -1826,8 +1856,10 @@ function sedPathOperands(args) {
   if (!hasScriptOption && positionals.length) scripts.push(positionals[0]);
   const scriptTargets = scripts.flatMap(sedExpressionWriteTargets);
   const backupTargets = inPlaceSuffix ? targets.map((target) => (inPlaceSuffix.includes('*') ? inPlaceSuffix.split('*').join(target) : `${target}${inPlaceSuffix}`)) : [];
-  return [...filePaths, ...targets, ...scriptTargets, ...backupTargets];
+  return { scripts, paths: [...filePaths, ...targets, ...scriptTargets, ...backupTargets] };
 }
+const sedPathOperands = (args) => sedParsedArgs(args).paths;
+const sedExpressionCommands = (args) => sedParsedArgs(args).scripts.flatMap((script) => sedExpressionParts(script).commands);
 // Convert a Bash command to the text the heuristic scans: quoted whitespace stays in its word, empty quoted spans disappear
 // unless they are the whole word, escaped whitespace stays in its word, and unquoted redirect operators are separated from words.
 function doubleQuotedText(content, depth) {
@@ -1995,6 +2027,14 @@ function writeCheckText(command, depth = 0) {
       inWord = false;
       continue;
     }
+    if (ch === '<' && source[i + 1] !== '(') { // input redirects are separated from words too (`bash</dev/null -c script`), but process substitution `<(` stays one token
+      let end = i + 1;
+      if (source[end] === '&' || source[end] === '>') end++;
+      out += ` ${source.slice(i, end)} `;
+      i = end - 1;
+      inWord = false;
+      continue;
+    }
     out += escapeMarkers(ch);
     if (ch === ' ' || ch === '\t') inWord = false;
     else if (/[;&|()<>]/.test(ch)) inWord = false;
@@ -2106,7 +2146,7 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
   let text;
   try { text = writeCheckText(command); } catch { return 'shell command nesting deeper than the analysis limit of the guard'; }
   // a heredoc, a here-string, a -c operand or a find action fed to a shell is a script, not text
-  const scripts = [...shellHeredocBodies(command), ...shellScriptOperands(command)];
+  const scripts = [...shellHeredocBodies(command), ...shellScriptOperands(command), ...sedCommandTexts(command)];
   if (scripts.length) {
     if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
     for (const script of scripts) { const nested = bashWritesSupervision(script, config, depth + 1); if (nested) return nested; }
