@@ -50,6 +50,7 @@ import {
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
+import { serveCommand } from './commands/serve.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -124,6 +125,7 @@ import { rtkCheckCommand } from './commands/rtk-check.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { observeCommand } from './commands/observe.js';
 import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { registerTermCommand } from './commands/term.js';
@@ -2579,6 +2581,8 @@ program.addCommand(sshCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(mcpCommand());
+program.addCommand(serveCommand());
+program.addCommand(observeCommand());
 
 /**
  * Returns the fully-configured commander program.
