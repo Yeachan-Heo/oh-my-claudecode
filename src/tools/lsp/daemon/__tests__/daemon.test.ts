@@ -60,7 +60,7 @@ describe('LSP daemon server and client', () => {
     const connection = await connect(paths);
     const controller = new AbortController();
 
-    const pending = connection.call('lsp_hover', {}, { cwd: '/work', signal: controller.signal });
+    const pending = connection.call('lsp_hover', {}, { context: { cwd: '/work', groupedOutput: false }, signal: controller.signal });
     controller.abort();
 
     await expect(pending).rejects.toThrow('cancelled');
@@ -83,7 +83,7 @@ describe('LSP daemon server and client', () => {
     controller.abort();
 
     const error = await connection
-      .call('lsp_hover', { file: 'a.ts' }, { cwd: '/work', signal: controller.signal })
+      .call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false }, signal: controller.signal })
       .then(
         () => undefined,
         (reason: unknown) => reason,
@@ -108,7 +108,7 @@ describe('LSP daemon server and client', () => {
     await serve(paths, [hanging]);
     const connection = await connect(paths);
 
-    await expect(connection.call('lsp_hover', {}, { cwd: '/work', timeoutMs: 50 })).rejects.toThrow(
+    await expect(connection.call('lsp_hover', {}, { context: { cwd: '/work', groupedOutput: false }, timeoutMs: 50 })).rejects.toThrow(
       'timed out after 50 ms',
     );
   });
@@ -417,8 +417,8 @@ describe('LSP daemon server and client', () => {
     const connection = await connect(paths);
 
     const [failed, good] = await Promise.allSettled([
-      connection.call('lsp_throwing_json', {}, { cwd: '/work', timeoutMs: 30_000 }),
-      connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work', timeoutMs: 30_000 }),
+      connection.call('lsp_throwing_json', {}, { context: { cwd: '/work', groupedOutput: false }, timeoutMs: 30_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false }, timeoutMs: 30_000 }),
     ]);
 
     expect(failed.status).toBe('rejected');
@@ -536,8 +536,8 @@ describe('LSP daemon server and client', () => {
     const connection = await connect(paths);
 
     const [big, small] = await Promise.allSettled([
-      connection.call('lsp_huge', {}, { cwd: '/work', timeoutMs: 30_000 }),
-      connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work', timeoutMs: 30_000 }),
+      connection.call('lsp_huge', {}, { context: { cwd: '/work', groupedOutput: false }, timeoutMs: 30_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false }, timeoutMs: 30_000 }),
     ]);
 
     expect(big.status).toBe('rejected');
@@ -562,9 +562,9 @@ describe('LSP daemon server and client', () => {
       connection.call(
         'lsp_hover',
         { file: 'x'.repeat(LSP_DAEMON_MAX_LINE_LENGTH + 1) },
-        { cwd: '/work', timeoutMs: 30_000 },
+        { context: { cwd: '/work', groupedOutput: false }, timeoutMs: 30_000 },
       ),
-      connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work', timeoutMs: 30_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false }, timeoutMs: 30_000 }),
     ]);
 
     expect(huge.status).toBe('rejected');
