@@ -289,7 +289,7 @@ import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
-import { STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, stepBatchOf, stepLabelOf, stepLabelPrompt } from '../scripts/lib/omc-compaction-extras.mjs';
+import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, cacheWarmDue, cacheWarmIntervalMs, cacheWarmMiss, cacheWriteFiveMinutes, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, stepBatchOf, stepLabelOf, stepLabelPrompt } from '../scripts/lib/omc-compaction-extras.mjs';
 import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
 
@@ -910,6 +910,8 @@ function freshState() {
     stepSummaries: new Map(), stepSummaryTried: new Set(), stepSummaryRun: undefined,
     // The labels of the tool steps (OMC_STEP_LABELS): the requests running, the time of the last one, the labels asked for, and the text of each row.
     stepLabelRuns: new Set(), stepLabelAt: -Infinity, stepLabelCount: 0, stepLabelText: new Map(),
+    // The keep-warm of the prompt cache (cacheWarm): the usage of the last request of the main loop, and the pause in progress ({ count, turnEnd, timer }).
+    lastMainUsage: undefined, warm: undefined,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
@@ -949,6 +951,9 @@ export async function readConfig($) {
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
     OMC_MEMORY_FLUSH: await $.env.get('OMC_MEMORY_FLUSH'),
     OMC_STEP_LABELS: await $.env.get('OMC_STEP_LABELS'),
+    OMC_CACHE_WARM: await $.env.get('OMC_CACHE_WARM'),
+    OMC_CACHE_WARM_TTL_S: await $.env.get('OMC_CACHE_WARM_TTL_S'),
+    OMC_CACHE_WARM_MAX: await $.env.get('OMC_CACHE_WARM_MAX'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -1097,6 +1102,10 @@ export async function readConfig($) {
     memoryDir: stateDir ? `${stateDir}/memory-flush` : undefined,
     // OMC_STEP_LABELS=1: a one-line label above the tool calls of each step, drawn as a row (stepLabelStart). Off otherwise, whatever the point.
     stepLabels: String(env.OMC_STEP_LABELS ?? '').trim() === '1',
+    // OMC_CACHE_WARM=1: the keep-warm of the prompt cache between turns (cacheWarm), with the TTL it assumes in seconds and the cap of its asks in one pause.
+    cacheWarm: env.OMC_CACHE_WARM === '1',
+    cacheWarmTtl: positiveInt(env.OMC_CACHE_WARM_TTL_S, CACHE_WARM_TTL_S),
+    cacheWarmMax: positiveInt(env.OMC_CACHE_WARM_MAX, CACHE_WARM_MAX),
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -4590,8 +4599,11 @@ async function measureAfter($, usage) {
 async function* firstRequest($, e, next) {
   // The tool calls of the step before are read before this request adds its own rows; the model answers in the background.
   if (e.agentId === undefined && e.index > 0) await stepLabelStart($);
+  // A request of the main loop begins a turn: the keep-warm pause in progress ends with it, and the turn's end arms the next one.
+  if (e.agentId === undefined) stopCacheWarm();
   const result = yield* next(e);
   try {
+    if (e.agentId === undefined) session.lastMainUsage = result?.usage;
     // Bounded: a session id or a write that never settles must not hold the model request (the pending entry is already taken).
     // The checkpoint's own model request is not the first request after the compaction it writes (its usage is not measured).
     if (e.agentId === undefined && session.pendingAfter && !session.checkpointInFlight) await withDeadline($, measureAfter($, result?.usage), HOST_MS);
@@ -8948,6 +8960,7 @@ async function checkpointRun($, e, cfg, record, decision) {
   return { messages: built, before: record.chars_before, after, predicted, tokensBefore: tokens.tokens, tokensAfter: predicted, followed };
 }
 async function compact($, e, next) {
+  if (e.agentId === undefined) stopCacheWarm();
   // A /cut the user confirmed (cutCommand) is taken by the plugin's own compaction, once. Any other compaction leaves the plan for it.
   if (session.cutPlan && e.trigger === 'plugin' && e.agentId === undefined) {
     const plan = session.cutPlan;
@@ -9150,6 +9163,39 @@ async function stepSummaryPass($, cfg) {
   } catch { /* the summary never breaks a turn */ }
 }
 
+// The keep-warm of the prompt cache (OMC_CACHE_WARM=1; the helpers are in scripts/lib/omc-compaction-extras.mjs). After a turn of the main loop whose last
+// request wrote the five-minute cache, a clock asks a fork of the session for one short answer every 90 % of the TTL, so the next turn reads the cache
+// instead of writing it again. A pause ends at its cap, 30 minutes after the turn, at a miss, and at the next request of the main loop or a compaction;
+// the next turn arms a new one. The answers are not part of the history. Nothing here throws into a turn (ownThreshold catches it).
+function stopCacheWarm() {
+  const warm = session.warm;
+  session.warm = undefined;
+  try { warm?.timer?.cancel(); } catch { /* the clock is gone */ }
+}
+
+function armCacheWarm($, cfg) {
+  stopCacheWarm();
+  if (!cfg.cacheWarm || !cacheWriteFiveMinutes(session.lastMainUsage)) return;
+  const warm = { count: 0, turnEnd: Date.now(), timer: undefined };
+  session.warm = warm;
+  warm.timer = $.clock.every(cacheWarmIntervalMs(cfg.cacheWarmTtl), () => { void cacheWarmAsk($, cfg, warm); });
+}
+
+// One ask of a pause: the window and the cap are checked first, and a miss ends the pause. Never rejects.
+async function cacheWarmAsk($, cfg, warm) {
+  try {
+    if (session.warm !== warm) return;
+    if (!cacheWarmDue(warm, Date.now(), cfg.cacheWarmMax)) { stopCacheWarm(); return; }
+    warm.count++;
+    const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: CACHE_WARM_PROMPT })), CACHE_WARM_MS);
+    // A request of the main loop or a compaction ended the pause meanwhile: its answer is not read.
+    if (session.warm !== warm) return;
+    if (cacheWarmMiss(got.value?.usage)) stopCacheWarm();
+  } catch {
+    if (session.warm === warm) stopCacheWarm();
+  }
+}
+
 async function ownThreshold($, e, next) {
   const result = await next(e);
   try {
@@ -9158,6 +9204,8 @@ async function ownThreshold($, e, next) {
     // The verdicts of the blocks of text that lived a turn, in the background and never awaited (the pass never rejects); the configuration is the one an earlier turn read.
     if (session.cachedConfig && session.cachedConfig.blocks !== 'off') void backgroundBlockVerdicts($, session.cachedConfig);
     if (!session.cachedConfig || Date.now() - session.cachedAt > CONFIG_TTL_MS) { session.cachedConfig = await readConfig($); session.cachedAt = Date.now(); }
+    // The keep-warm of this turn: a turn that wrote a five-minute cache arms it, and it ends the pause of the turn before.
+    armCacheWarm($, session.cachedConfig);
     // The facts before a compaction are checked every turn until they are saved, not only every MIN_TURNS_BETWEEN turns.
     if (session.cachedConfig.memoryFlush !== 'off' && !session.memoryFlushed && !session.memoryFlushRun) session.memoryFlushRun = memoryFlush($, session.cachedConfig).finally(() => { session.memoryFlushRun = undefined; });
     // The lines of the removable steps (OMC_JEV_COMPACT_STEP_SUMMARY) come every turn, in the background, so that a compaction reads them without a request.

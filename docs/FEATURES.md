@@ -471,6 +471,24 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 - Script: `scripts/pre-tool-enforcer.mjs` (`recordModelRoutingShadow`)
 - See [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
 
+## Keep-Warm of the Prompt Cache
+
+Optional keep-warm between turns, off by default (`OMC_CACHE_WARM=1`). A five-minute prompt cache that the last turn wrote is read by the next turn only when that turn comes before the TTL runs out. With the switch on, a clock asks a fork of the session for one short answer every 90 % of the TTL during the pause, so the next turn reads the cache instead of writing it again. The answers are not added to the history, and a compaction or a request of the main loop ends the pause.
+
+### Variables
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_CACHE_WARM` | unset | Set to `1` to arm the keep-warm after a turn of the main loop whose last request wrote the five-minute cache. A turn that wrote only the one-hour cache arms nothing. |
+| `OMC_CACHE_WARM_TTL_S` | `300` | The cache TTL in seconds that the keep-warm assumes. The asks come every 90 % of it. |
+| `OMC_CACHE_WARM_MAX` | `6` | The most asks in one pause. The pause also ends 30 minutes after the turn, and at the first miss (a read of zero, or a read below the write). |
+
+### Implementation
+
+- Module: `hooks/jev-compaction.mjs` (`armCacheWarm`, `cacheWarmAsk`); helpers in `scripts/lib/omc-compaction-extras.mjs`
+- Probe: `tools/diagnostics/cache-warm-probe/probe.mjs`, a measuring mod for the owner. It runs in a sandbox `HOME` with a logged-in session, and it has not run yet, so the cache fields of a fork are not verified. If the fork does not read the cache, the keep-warm stays off, and the host's one-hour cache (`promptCacheTtl: "1h"`) is the option to check instead.
+- See [Jev variables](JEV.md) for the environment table
+
 ---
 
 ## Knowledge Work Context

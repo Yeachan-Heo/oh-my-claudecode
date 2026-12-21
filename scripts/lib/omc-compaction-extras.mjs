@@ -1,5 +1,5 @@
 /**
- * Pure helpers of the facts saved before a compaction (OMC_MEMORY_FLUSH=active|shadow). The hooks module
+ * Pure helpers of the facts saved before a compaction (OMC_MEMORY_FLUSH=active|shadow) and of the keep-warm of the prompt cache (OMC_CACHE_WARM=1). The hooks module
  * (hooks/jev-compaction.mjs) asks the model for the facts and writes the answer; SessionStart after the compaction reads it back
  * (scripts/lib/memory-flush-restore.mjs). No imports and no Node APIs: the hooks module imports this file, and a hooks module may
  * import only plain files of its plugin.
@@ -94,4 +94,34 @@ export function stepLabelOf(answer) {
   const text = String(answer ?? '').trim();
   if (!text || /[\r\n]/.test(text) || [...text].length > STEP_LABEL_MAX_CHARS) return undefined;
   return text;
+}
+
+// The keep-warm of the prompt cache (OMC_CACHE_WARM=1): the idea comes from opencode (MIT), services/site/src/docs/content/br/warming.mdx.
+export const CACHE_WARM_PROMPT = 'Reply OK. No tools.';
+export const CACHE_WARM_TTL_S = 300;
+export const CACHE_WARM_MAX = 6;
+export const CACHE_WARM_WINDOW_MS = 30 * 60000;
+// The bound on one keep-warm request: the length of a model answer.
+export const CACHE_WARM_MS = 60000;
+
+/** The interval between two keep-warm asks: 90 % of the TTL, in milliseconds. */
+export function cacheWarmIntervalMs(ttlS) {
+  return Math.round(ttlS * 900);
+}
+
+/** Whether a request wrote the five-minute cache (usage.cache_creation.ephemeral_5m_input_tokens above 0). The one-hour cache is not kept warm. */
+export function cacheWriteFiveMinutes(usage) {
+  return Number(usage?.cache_creation?.ephemeral_5m_input_tokens) > 0;
+}
+
+/** A keep-warm ask missed: nothing was read, or less was read than was written again (the prefix was cached anew, not read). No usage is a miss too. */
+export function cacheWarmMiss(usage) {
+  const read = Number(usage?.cache_read_input_tokens) || 0;
+  const write = Number(usage?.cache_creation_input_tokens) || 0;
+  return read <= 0 || read < write;
+}
+
+/** Whether another ask may go out in this pause: fewer than `max` asks so far, and within CACHE_WARM_WINDOW_MS of the turn that began it. */
+export function cacheWarmDue({ count, turnEnd }, now, max) {
+  return count < max && now - turnEnd <= CACHE_WARM_WINDOW_MS;
 }
