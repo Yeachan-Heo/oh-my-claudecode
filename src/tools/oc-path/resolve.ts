@@ -40,7 +40,7 @@ export function resolveMdOcPath(ast: MdAst, path: OcPath) {
     if (key === undefined) {
       return null;
     }
-    const entry = ast.frontmatter.find((e) => e.key === unquoteSeg(key));
+    const entry = firstBy(ast.frontmatter, (e) => e.key, unquoteSeg(key));
     if (entry === undefined) {
       return null;
     }
