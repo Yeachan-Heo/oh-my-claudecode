@@ -3,7 +3,7 @@
  * files), a branch is a detached git worktree under `.omc/sandboxes/`. Filesystem only: no process state is captured.
  */
 
-import { execFileSync } from 'child_process';
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, realpathSync, rmSync } from 'fs';
 import { dirname, isAbsolute, join, relative, sep } from 'path';
@@ -34,7 +34,7 @@ import {
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 /** Bound on one git call: a checkout hook that blocks must fail the sandbox command, not stall the server. */
 const GIT_TIMEOUT_MS = 60_000;
-const CHECKPOINT_REF_PREFIX = 'refs/omc/checkpoints/';
+const CHECKPOINT_REF_PREFIX = 'refs/omc/sandbox-checkpoints/';
 /**
  * How long a registry update waits for another sandbox command to finish its own. A snapshot creates its shadow
  * commit under the lock, so the wait must cover one whole snapshot.
@@ -82,21 +82,32 @@ function isInsideResolved(parent: string, path: string): boolean {
 }
 
 function git(cwd: string, args: readonly string[], timeoutMs?: number, input?: Buffer): string {
-  try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf8',
-      maxBuffer: GIT_MAX_BUFFER_BYTES,
-      timeout: timeoutMs,
-      input,
-      windowsHide: true,
-    }).trim();
-  } catch (error) {
-    const failure = error as { stderr?: unknown; signal?: unknown; code?: unknown; message?: unknown };
-    const detail = String(failure.stderr ?? '').trim() || String(failure.message ?? '');
-    const reason = failure.code === 'ETIMEDOUT' || failure.signal != null ? `timed out after ${timeoutMs} ms` : detail;
+  const options: SpawnSyncOptionsWithStringEncoding & { detached: boolean } = {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER_BYTES,
+    timeout: timeoutMs,
+    input,
+    // A new process group lets a timed-out git take its checkout hooks with it instead of leaving them running.
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+  };
+  const result = spawnSync('git', args, options);
+  const failure = result.error as { code?: unknown; message?: unknown } | undefined;
+  const timedOut = failure?.code === 'ETIMEDOUT' || result.signal != null;
+  if (timedOut && process.platform !== 'win32' && result.pid) {
+    try {
+      process.kill(-result.pid, 'SIGKILL');
+    } catch {
+      // The group is already gone.
+    }
+  }
+  if (failure || result.status !== 0) {
+    const detail = String(result.stderr ?? '').trim() || String(failure?.message ?? '');
+    const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
     throw new SandboxError('git_failed', `git ${args[0]} failed: ${reason}`);
   }
+  return (result.stdout ?? '').trim();
 }
 
 function repoToplevel(cwd: string, timeoutMs?: number): string {
@@ -316,7 +327,10 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         // The label carries the worktree key: linked worktrees share refs/omc/checkpoints, and two of them can build
         // the same tree in the same second. The key keeps their shadow commits apart, while a repeated snapshot of an
         // unchanged tree in one worktree keeps its commit.
-        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${worktreeKey(root)}`, { exclude: ownPaths });
+        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${worktreeKey(root)}`, {
+          exclude: ownPaths,
+          refPrefix: CHECKPOINT_REF_PREFIX,
+        });
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`], gitTimeoutMs);
         const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`], gitTimeoutMs);
         const descriptor: SandboxSnapshotDescriptor = {

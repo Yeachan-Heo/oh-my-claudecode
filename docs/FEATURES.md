@@ -617,8 +617,8 @@ provider.list(): SandboxListing;
 ```
 
 - `snapshot` adds the `parent` holder; `fork` adds a branch holder; `destroy` removes the branch worktree and drops
-  its holder; `release` drops the parent holder. The provider deletes `refs/omc/checkpoints/<commit>` only when the
-  last holder goes.
+  its holder; `release` drops the parent holder. The provider deletes `refs/omc/sandbox-checkpoints/<commit>` only
+  when the last holder goes, and the checkpoint CLI's list and rollback do not see that namespace.
 - Every worktree keeps its registry at `.omc/state/sandbox/registry-<key>.json`. Linked worktrees share Git refs but
   not the registry, so the shadow commit label carries the worktree key and their snapshots never share a ref.
 - A snapshot refuses a submodule worktree with modified or untracked files (`dirty_submodule`), an initialized

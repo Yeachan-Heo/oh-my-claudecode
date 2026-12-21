@@ -80,6 +80,8 @@ function repoToplevel(cwd: string): string {
 export interface CheckpointOptions {
   /** Paths relative to the repository toplevel that the checkpoint leaves out, whatever the ignore rules say. */
   readonly exclude?: readonly string[];
+  /** Ref namespace for the shadow commit; defaults to `refs/omc/checkpoints/`, the checkpoint CLI's namespace. */
+  readonly refPrefix?: string;
 }
 
 /** True when the worktree is a sparse checkout: `git add` then needs `--sparse` to update paths outside the cone. */
@@ -134,6 +136,10 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
   if (typeof label !== "string" || label.trim().length === 0) {
     throw new CheckpointError("checkpoint label must not be empty");
   }
+  const refPrefix = options.refPrefix ?? REF_PREFIX;
+  if (!/^refs\/[A-Za-z0-9._/-]+\/$/.test(refPrefix) || refPrefix.includes("..")) {
+    throw new CheckpointError(`invalid checkpoint ref prefix: ${refPrefix}`);
+  }
   const toplevel = repoToplevel(cwd);
   // Build a tree from the live worktree using a temporary index so the
   // user's real index and HEAD are never touched.
@@ -177,7 +183,7 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
       [...SHADOW_IDENTITY, "commit-tree", tree, ...parentArgs, "-m", `omc checkpoint: ${label}`],
       { cwd: toplevel },
     );
-    git(["update-ref", `${REF_PREFIX}${commit}`, commit], { cwd: toplevel });
+    git(["update-ref", `${refPrefix}${commit}`, commit], { cwd: toplevel });
     return commit.slice(0, 12);
   } finally {
     rmSync(tmpIndexDir, { recursive: true, force: true });
