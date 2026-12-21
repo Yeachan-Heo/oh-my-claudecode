@@ -327,6 +327,21 @@ describe('workflow profile activation hook fixtures (#3487)', () => {
     }
   });
 
+  it('keeps the text inside private tags out of the workflow state of a named profile invocation', () => {
+    // scripts/keyword-detector.mjs is the hook of the plugin; the standalone template copy has no private-tag support.
+    const script = join(ROOT, 'scripts', 'keyword-detector.mjs');
+    const { cwd, configHome } = createFixture();
+    try {
+      runHook(script, '/autopilot --workflow release-flow ship the release <private>hunter2</private>', cwd, configHome, undefined, { OMC_PRIVATE_TAGS: '1' });
+      const state = stateBytes(cwd);
+      expect(state).not.toBeNull();
+      expect(state!.toString()).toContain('ship the release');
+      expect(state!.toString()).not.toContain('hunter2');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it.each(HOOKS)('ignores profile config above the git root and falls back to the user profile through %s', (script) => {
     const { cwd, configHome, nested, parent } = createNestedGitFixture();
     try {

@@ -30,12 +30,14 @@ import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { offRecordCommand, offRecordMarkedSync, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
@@ -605,10 +607,13 @@ function looksLikeSystemEcho(text) {
  * 2. Otherwise, if the raw prompt looks like a pure echo, substitute the
  *    placeholder sentinel.
  * 3. Finally, hard-truncate to MAX_STATE_PROMPT_LEN chars.
+ *
+ * With OMC_PRIVATE_TAGS=1 the text inside <private> tags is removed first.
  */
 function sanitizePromptForState(prompt) {
   if (typeof prompt !== 'string') return '';
-  const trimmed = prompt.trim();
+  const kept = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(prompt) : prompt;
+  const trimmed = kept.trim();
   if (!trimmed) return '';
 
   const stripped = stripSystemEchoes(trimmed).trim();
@@ -2164,6 +2169,39 @@ const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.ques
 
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
+const NO_RECALL_NOTE = 'OMC: no-recall: no learned skills for this prompt.';
+
+/** The reason of the `omc: help` block: the forms of the record commands and the session's state. */
+function recordHelpReason(offRecord) {
+  return [
+    'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
+    '- omc: off-record: this session sends nothing out and writes no <remember> entry or wiki capture',
+    '- omc: on-record: this session sends again',
+    '- omc: no-recall <prompt>: no learned skills for this prompt',
+    '- omc: help: this list',
+    `off-record: ${offRecord ? 'yes' : 'no'}`,
+    'This prompt was not sent to the model. It stays in the host transcript.',
+  ].join('\n');
+}
+
+/**
+ * The no-recall note joins the single JSON this hook prints, as hookSpecificOutput.additionalContext. Output that is
+ * not a JSON object is printed unchanged.
+ */
+function attachNoRecallNote() {
+  const print = console.log.bind(console);
+  console.log = (...args) => {
+    let output;
+    try { output = JSON.parse(args[0]); } catch { output = undefined; }
+    if (args.length !== 1 || !output || typeof output !== 'object' || Array.isArray(output)) return print(...args);
+    const specific = output.hookSpecificOutput ?? { hookEventName: 'UserPromptSubmit' };
+    const existing = specific.additionalContext;
+    specific.additionalContext = existing ? `${NO_RECALL_NOTE}\n\n${existing}` : NO_RECALL_NOTE;
+    output.hookSpecificOutput = specific;
+    return print(JSON.stringify(output));
+  };
+}
+
 /**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true. A message for the user joins the single JSON this hook prints, as systemMessage
@@ -2250,6 +2288,38 @@ function addTimeLine(output, line) {
  */
 let finishPlanAttestationNotice = null;
 
+/**
+ * `omc: off-record` that recorded nothing (OMC_OFF_RECORD unset, or no session id). The notice joins the single JSON this
+ * hook prints, as systemMessage (suppressOutput is dropped so it shows), and is printed on its own when the hook prints
+ * nothing else. It is shown once. Returns the function that prints it when nothing else was printed.
+ */
+const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 and a session id.';
+let finishOffRecordNotice = null;
+
+function attachOffRecordNotice() {
+  const print = console.log.bind(console);
+  let pending = OFF_RECORD_NOT_STARTED;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      let output = null;
+      try { output = JSON.parse(args[0]); } catch { output = null; }
+      if (output && typeof output === 'object' && !Array.isArray(output)) {
+        output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+        delete output.suppressOutput;
+        pending = null;
+        args[0] = JSON.stringify(output);
+      }
+    }
+    print(...args);
+  };
+  return () => {
+    if (!pending) return;
+    const text = pending;
+    pending = null;
+    print(JSON.stringify({ continue: true, systemMessage: text }));
+  };
+}
+
 async function attachPlanAttestationNotice(data, omcRoot) {
   if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') return null;
   try {
@@ -2334,11 +2404,38 @@ async function main() {
     await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
-    const prompt = extractPrompt(input);
+    // With OMC_PRIVATE_TAGS=1 the private text is removed once, here, so the workflow state and the JEV shadow never keep it.
+    const prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+    // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
+    const recordCommand = offRecordCommand(prompt);
+    if (recordCommand) {
+      let recorded = false;
+      try {
+        recorded = setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
+      } catch {
+        // The switch stays as it was.
+      }
+      // An off-record command that recorded nothing is said out loud: the session would otherwise be taken for private.
+      if (recordCommand === 'off' && !recorded) finishOffRecordNotice = attachOffRecordNotice();
+    }
+
+    // Record commands act only with OMC_OFF_RECORD=1. `omc: help` blocks the prompt with the list of forms; the host
+    // keeps the prompt in its transcript. `omc: no-recall` adds a note to this hook's output and the prompt goes on.
+    const recordSwitch = offRecordSwitchOn() ? parseRecordSwitch(prompt) : { command: null, rest: '' };
+    if (recordSwitch.command === 'help') {
+      const offRecord = offRecordMarkedSync(sessionId);
+      console.log(JSON.stringify({
+        decision: 'block',
+        reason: recordHelpReason(offRecord),
+        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true },
+      }));
+      return;
+    }
+    if (recordSwitch.command === 'no-recall') attachNoRecallNote();
 
     // Named profiles are an explicit command surface. Handle them before generic
     // autopilot keyword activation so only a complete, validated state is written.
@@ -2937,4 +3034,7 @@ async function main() {
   }
 }
 
-main().then(() => finishPlanAttestationNotice?.());
+main().then(() => {
+  finishOffRecordNotice?.();
+  finishPlanAttestationNotice?.();
+});

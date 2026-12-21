@@ -34,6 +34,7 @@ import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
 import { outputTools } from '../tools/output-tools.js';
 import { recallTools } from '../tools/recall-tools.js';
+import { reportMetricTool } from '../tools/report-metric-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -46,6 +47,11 @@ import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
 export interface ToolDef {
   name: string;
   description: string;
+  /**
+   * The description that changes while the server runs. ListTools calls it on each request and falls back to
+   * `description`. The field stays a plain string so the tool can be copied by spread (tagCategory).
+   */
+  describe?: () => string;
   category?: ToolCategory;
   annotations?: {
     readOnlyHint?: boolean;
@@ -112,6 +118,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_RECALL_SEARCH === '1'
       ? tagCategory(recallTools as unknown as ToolDef[], TOOL_CATEGORIES.RECALL)
       : []),
+    // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
+    ...(env.OMC_REPORT_METRIC === '1'
+      ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
+      : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
   ];
@@ -141,7 +151,7 @@ export function buildListToolsResponse(envValue?: string, tools: ToolDef[] = all
   return {
     tools: getEnabledTools(envValue, tools).map((tool) => ({
       name: tool.name,
-      description: tool.description,
+      description: tool.describe?.() ?? tool.description,
       inputSchema: zodToJsonSchema(tool.schema),
       ...(tool.annotations ? { annotations: tool.annotations } : {}),
     })),

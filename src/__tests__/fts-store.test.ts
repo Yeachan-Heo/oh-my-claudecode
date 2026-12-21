@@ -12,7 +12,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { add, closeStore, fetch, openStore as openStoreFile, pruneFtsStores, search } from '../../scripts/lib/fts-store.mjs';
+import {
+  add,
+  closeStore,
+  fetch,
+  getMeta,
+  getRow,
+  neighbors,
+  openStore as openStoreFile,
+  pruneFtsStores,
+  search,
+  setMeta,
+  upsert,
+} from '../../scripts/lib/fts-store.mjs';
 
 // Every store opened by a test is closed before its state root is removed (Windows keeps open files locked).
 type OpenOptions = Parameters<typeof openStoreFile>[1];
@@ -65,13 +77,13 @@ describe('fts-store: engine', () => {
     expect(options, 'better-sqlite3 is built without ENABLE_FTS5; run `npm rebuild better-sqlite3`').toContain('ENABLE_FTS5');
   });
 
-  it('creates the index under <state root>/state/fts with user_version 1', () => {
+  it('creates the index under <state root>/state/fts with user_version 2', () => {
     const stateRoot = makeStateRoot();
     const store = openStore('output', { stateRoot, retentionDays: 7 });
     expect(store).not.toBeNull();
     expect(existsSync(indexFile(stateRoot, 'output'))).toBe(true);
     const db = new Database(indexFile(stateRoot, 'output'), { readonly: true });
-    expect(db.pragma('user_version', { simple: true })).toBe(1);
+    expect(db.pragma('user_version', { simple: true })).toBe(2);
     db.close();
   });
 
@@ -255,5 +267,133 @@ describe('fts-store: retention', () => {
     expect(removed).toBe(1);
     expect(search(output, 'retained')).toEqual([]);
     expect(search(mem, 'retained')).toHaveLength(1);
+  });
+});
+
+// The schema of a file made before the row columns (schema 1): the sources table has no ref, row_key or pos.
+const SCHEMA_1 = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sources (
+  id INTEGER PRIMARY KEY,
+  source_key TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL,
+  session TEXT,
+  agent TEXT,
+  tool TEXT,
+  sha TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  created INTEGER NOT NULL,
+  body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sources_sha ON sources (sha, created);
+CREATE INDEX IF NOT EXISTS sources_created ON sources (created);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_porter USING fts5(text, source_id UNINDEXED, ord UNINDEXED, tokenize = 'porter unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_trigram USING fts5(text, source_id UNINDEXED, ord UNINDEXED, tokenize = 'trigram');
+`;
+
+describe('fts-store: schema 1 file', () => {
+  it('adds the row columns to a file made before them, and keeps its sources searchable and upsertable', () => {
+    const stateRoot = makeStateRoot();
+    mkdirSync(join(stateRoot, 'state', 'fts'), { recursive: true });
+    const old = new Database(indexFile(stateRoot, 'mem'));
+    old.exec(SCHEMA_1);
+    old.prepare(
+      "INSERT INTO sources (source_key, kind, session, agent, tool, sha, bytes, created, body) VALUES ('run:legacy', 'run:bash', NULL, NULL, 'sandbox_run', 'aaaaaaaaaaaa', 6, 1000, 'legacy')",
+    ).run();
+    old.prepare("INSERT INTO chunks_porter (text, source_id, ord) VALUES ('legacy', 1, 0)").run();
+    old.prepare("INSERT INTO chunks_trigram (text, source_id, ord) VALUES ('legacy', 1, 0)").run();
+    old.pragma('user_version = 1');
+    old.close();
+
+    const store = openStore('mem', { stateRoot, retentionDays: null })!;
+    expect(search(store, 'legacy').map((hit) => hit.sha)).toEqual(['aaaaaaaaaaaa']);
+    expect(upsert(store, 'transcript', 'ref-a', [{ key: 'row1', pos: 1, text: 'fresh row', created: 1_000 }])).toEqual({ added: 1, removed: 0 });
+    expect(getRow(store, 'row1')).toMatchObject({ key: 'row1', ref: 'ref-a', pos: 1, text: 'fresh row' });
+    closeStore(store);
+
+    // The upgrade is kept: a second open finds schema 2 and does not add the columns again.
+    const reopened = openStore('mem', { stateRoot, retentionDays: null })!;
+    expect(search(reopened, 'legacy').map((hit) => hit.sha)).toEqual(['aaaaaaaaaaaa']);
+    expect(getRow(reopened, 'row1')).toMatchObject({ key: 'row1', ref: 'ref-a', pos: 1 });
+    closeStore(reopened);
+    const check = new Database(indexFile(stateRoot, 'mem'));
+    expect(check.pragma('user_version', { simple: true })).toBe(2);
+    check.close();
+  });
+});
+
+describe('fts-store: row index (upsert)', () => {
+  const rowsOf = (texts: string[]) =>
+    texts.map((text, index) => ({ key: `row${index + 1}`, pos: index + 1, text, created: 1_000 + index }));
+
+  it('stores rows by kind, ref and key, and reports them with their position and time', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    expect(upsert(store, 'transcript', 'ref-a', rowsOf(['first row', 'second row']))).toEqual({ added: 2, removed: 0 });
+    expect(getRow(store, 'row2')).toMatchObject({
+      key: 'row2', kind: 'transcript', ref: 'ref-a', pos: 2, text: 'second row', created: 1_001, session: null,
+    });
+    expect(getRow(store, 'missing')).toBeNull();
+    closeStore(store);
+  });
+
+  it('reports nothing added for identical rows, one added for a changed row, and one removed for a dropped row', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    upsert(store, 'transcript', 'ref-a', rowsOf(['alpha entry', 'beta entry']));
+    expect(upsert(store, 'transcript', 'ref-a', rowsOf(['alpha entry', 'beta entry']))).toEqual({ added: 0, removed: 0 });
+    expect(upsert(store, 'transcript', 'ref-a', rowsOf(['alpha entry', 'gamma entry']))).toEqual({ added: 1, removed: 0 });
+    expect(search(store, 'gamma')).toHaveLength(1);
+    expect(search(store, 'beta')).toEqual([]);
+    expect(upsert(store, 'transcript', 'ref-a', rowsOf(['alpha entry']))).toEqual({ added: 0, removed: 1 });
+    expect(getRow(store, 'row2')).toBeNull();
+    closeStore(store);
+  });
+
+  it('filters search by exact kind and by creation time', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    upsert(store, 'transcript', 'ref-a', [{ key: 't1', pos: 1, text: 'shared token here', created: 1_000 }]);
+    upsert(store, 'observation', 'obs-1', [{ key: 'o1', pos: 1, text: 'shared token observed', created: 2_000_000_000_000 }]);
+    expect(search(store, 'shared').map((hit) => hit.kind).sort()).toEqual(['observation', 'transcript']);
+    expect(search(store, 'shared', { kind: 'observation' }).map((hit) => hit.key)).toEqual(['o1']);
+    expect(search(store, 'shared', { kind: 'transcript' }).map((hit) => hit.key)).toEqual(['t1']);
+    expect(search(store, 'shared', { since: 1_500_000_000_000 }).map((hit) => hit.key)).toEqual(['o1']);
+    closeStore(store);
+  });
+
+  it('returns the entries around a row of the same source, in position order', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    upsert(store, 'transcript', 'ref-a', rowsOf(['one', 'two', 'three', 'four', 'five']));
+    upsert(store, 'transcript', 'ref-b', [{ key: 'other', pos: 3, text: 'other source', created: 5 }]);
+    expect(neighbors(store, 'row3', { before: 1, after: 1 })?.map((row) => row.text)).toEqual(['two', 'three', 'four']);
+    expect(neighbors(store, 'row1', { before: 2, after: 0 })?.map((row) => row.text)).toEqual(['one']);
+    expect(neighbors(store, 'missing', { before: 1, after: 1 })).toBeNull();
+    closeStore(store);
+  });
+
+  it('keeps rows of an index without retention when the purge runs', () => {
+    const stateRoot = makeStateRoot();
+    const store = openStore('mem', { stateRoot, retentionDays: null })!;
+    upsert(store, 'transcript', 'ref-old', [{ key: 'old1', pos: 1, text: 'old entry', created: Date.now() - 30 * DAY_MS }]);
+    closeStore(store);
+    expect(pruneFtsStores(stateRoot)).toBe(0);
+    const again = openStore('mem', { stateRoot, retentionDays: null })!;
+    expect(getRow(again, 'old1')?.text).toBe('old entry');
+    closeStore(again);
+  });
+
+  it('rejects a bad kind, a duplicate row key and a negative position', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    expect(() => upsert(store, 'Bad Kind', 'ref', [])).toThrow(TypeError);
+    expect(() => upsert(store, 'transcript', 'ref', rowsOf(['a', 'b']).map((row) => ({ ...row, key: 'same' })))).toThrow(TypeError);
+    expect(() => upsert(store, 'transcript', 'ref', [{ key: 'k', pos: -1, text: 'x', created: 1 }])).toThrow(TypeError);
+    closeStore(store);
+  });
+
+  it('stores metadata values by key and overwrites them', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    expect(getMeta(store, 'source:x')).toBeNull();
+    setMeta(store, 'source:x', '1');
+    setMeta(store, 'source:x', '2');
+    expect(getMeta(store, 'source:x')).toBe('2');
+    closeStore(store);
   });
 });

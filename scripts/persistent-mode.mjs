@@ -27,6 +27,7 @@ import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
 import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
+import { offRecordMarkedSync } from "./lib/off-record-gate.mjs";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
 import { JEV_POINTS } from "./lib/jev-points.mjs";
@@ -35,6 +36,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
+import { evaluateEndGates } from "./lib/end-gates.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -583,6 +585,8 @@ function recordIdleNotificationSent(stateDir) {
 
 function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
   if (process.env.OMC_NOTIFY === "0") return false;
+  // An off-record session sends nothing out; the built notification module this child loads does not check it.
+  if (offRecordMarkedSync(sessionId)) return false;
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return false;
@@ -2096,6 +2100,12 @@ async function main() {
 
       // Finalize a mission that expired during the forced continuation.
       await checkAutoresearch(directory, stateSessionId, data);
+      // Finalize gate on re-entry: it releases with a message and never blocks (see the re-entry note above).
+      const reentryEndGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true });
+      if (reentryEndGate) {
+        emit(reentryEndGate);
+        return;
+      }
       if (stopProgressEnabled()) {
         emit({ continue: true, suppressOutput: true, systemMessage: "[OMC] Stop released: Stop already handled this turn (stop_hook_active)." });
       } else {
@@ -2432,7 +2442,9 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          emit(stopBlockOutput(reason));
+          // The finalize gate adds its reason to this block; it does not block on its own here.
+          const ultragoalGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
+          emit(stopBlockOutput(ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason));
           return;
         }
         const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
@@ -2466,7 +2478,9 @@ async function main() {
           reason = errorGuidance + reason;
         }
 
-        emit(stopBlockOutput(reason));
+        // The finalize gate adds its reason to this block; it does not block on its own here.
+        const ultragoalGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
+        emit(stopBlockOutput(ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason));
         return;
       }
     }
@@ -2723,6 +2737,14 @@ async function main() {
         emit({ decision: "block", reason: reminder });
         return;
       }
+    }
+
+    // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
+    const endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
+    if (endGate) {
+      if (endGate.decision !== "block") writeChildRalphRelease();
+      emit(endGate);
+      return;
     }
 
     // No blocking needed

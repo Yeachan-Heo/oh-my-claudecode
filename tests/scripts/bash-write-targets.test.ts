@@ -1,0 +1,103 @@
+/**
+ * The Bash write-target scanner (scripts/lib/bash-write-targets.mjs): every path a Bash command writes, in command order, with
+ * the kinds and depths the /dev guard reads. The TDD guard uses the list with anyPathJudge (every path counts).
+ */
+import { describe, it, expect } from 'vitest';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join } from 'node:path';
+
+const ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..');
+const { tokenizeBash } = await import(pathToFileURL(join(ROOT, 'scripts', 'lib', 'shell-parse.mjs')).href);
+const { bashWriteTargets, anyPathJudge } = await import(pathToFileURL(join(ROOT, 'scripts', 'lib', 'bash-write-targets.mjs')).href);
+
+const CWD = '/ws';
+
+/** The paths of the write targets of a command, in order; unreadable texts show as "unread". */
+function targetsOf(command: string, cwd: string | null = CWD): string[] {
+  return bashWriteTargets(tokenizeBash(command), { cwd: cwd ?? undefined, judge: anyPathJudge }).map((f: { path?: string; unread?: boolean }) => (f.unread ? 'unread' : f.path));
+}
+
+describe('bashWriteTargets: write targets by command kind', () => {
+  it.each([
+    ['a redirect', 'echo x > src/a.ts', ['/ws/src/a.ts']],
+    ['an append redirect', 'echo x >> src/a.ts', ['/ws/src/a.ts']],
+    ['tee', 'echo x | tee src/a.ts', ['/ws/src/a.ts']],
+    ['sed -i', 'sed -i s/a/b/ src/a.ts', ['/ws/src/a.ts']],
+    ['cp to a file', 'cp new.ts src/a.ts', ['/ws/src/a.ts']],
+    ['dd of=', 'dd if=x of=src/a.ts', ['/ws/src/a.ts']],
+    ['a nested bash -c', 'bash -c "echo x > src/a.ts"', ['/ws/src/a.ts']],
+    ['eval', 'eval "echo x > src/a.ts"', ['/ws/src/a.ts']],
+    ['find -exec', 'find src -name a.ts -exec sed -i s/a/b/ {} \\;', ['/ws/src']],
+    ['find -delete', 'find src -name a.ts -delete', ['/ws/src']],
+    ['rm', 'rm src/a.ts', ['/ws/src/a.ts']],
+    ['xargs fed by echo (the path reaches the command)', 'echo src/a.ts | xargs sed -i s/a/b/', ['/ws/src/a.ts']],
+  ])('%s is a write target', (_label, command, expected) => {
+    expect(targetsOf(command)).toEqual(expected);
+  });
+
+  it.each([
+    ['chmod (mode only)', 'chmod +x src/run.py'],
+    ['chown (owner only)', 'chown user src/a.ts'],
+    ['touch (timestamps only)', 'touch src/a.ts'],
+    ['setfacl (ACL only)', 'setfacl -m u:user:r src/a.ts'],
+  ])('%s is no write target of the TDD judge (only content changes count)', (_label, command) => {
+    expect(targetsOf(command)).toEqual([]);
+  });
+
+  it.each([
+    ['a copy into a directory (the directory, not the file)', 'cp /tmp/new.ts src/', ['/ws/src']],
+    ['a tar member (the directory it extracts into)', 'tar xf a.tar -C src a.ts', ['/ws/src']],
+  ])('%s is reported as the directory', (_label, command, expected) => {
+    expect(targetsOf(command)).toEqual(expected);
+  });
+
+  it.each([
+    ['sed -i after then', 'if true; then sed -i s/a/b/ src/a.ts; fi', ['/ws/src/a.ts']],
+    ['cp after else', 'if false; then echo; else cp new.ts src/a.ts; fi', ['/ws/src/a.ts']],
+  ])('a keyword before the command is skipped: %s', (_label, command, expected) => {
+    expect(targetsOf(command)).toEqual(expected);
+  });
+
+  it('every target of a command list, in order', () => {
+    expect(targetsOf('echo a > x.ts && cp y.ts z.ts; ls > out.txt')).toEqual(['/ws/x.ts', '/ws/z.ts', '/ws/out.txt']);
+  });
+
+  it('a read is no target', () => {
+    expect(targetsOf('cat src/a.ts')).toEqual([]);
+    expect(targetsOf('ls > /dev/null')).toEqual(['/dev/null']);
+  });
+
+  it('python -c is no target: the scanner reads no interpreter code', () => {
+    expect(targetsOf("python3 -c \"open('src/a.ts','w')\"")).toEqual([]);
+  });
+
+  it('a cd before the write resolves the path against the new directory', () => {
+    expect(targetsOf('cd sub && echo x > a.ts')).toEqual(['/ws/sub/a.ts']);
+  });
+
+  it('a relative path after a cd that cannot be followed is not a target', () => {
+    expect(targetsOf('cd "$DIR" && echo x > a.ts')).toEqual([]);
+  });
+
+  it('a relative path with no working directory is not a target', () => {
+    expect(targetsOf('echo x > a.ts', null)).toEqual([]);
+  });
+
+  it('a text nested deeper than the limit is unread', () => {
+    const deep = 'echo x > a.ts';
+    let text = deep;
+    for (let i = 0; i < 8; i += 1) text = `bash -c '${text.replace(/'/g, "'\\''")}'`;
+    expect(targetsOf(text)).toEqual(['unread']);
+  });
+
+  it('a text the tokenizer cannot read to its end is unread', () => {
+    expect(targetsOf('echo $(( 1 + ')).toEqual(['unread']);
+  });
+});
+
+describe('bashWriteTargets: first finding only', () => {
+  it('first: true stops at the first target', () => {
+    const found = bashWriteTargets(tokenizeBash('echo x > a.ts; echo y > b.ts'), { cwd: CWD, judge: anyPathJudge, first: true });
+    expect(found.map((f: { path: string }) => f.path)).toEqual(['/ws/a.ts']);
+  });
+});

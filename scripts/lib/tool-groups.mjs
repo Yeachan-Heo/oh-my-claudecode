@@ -36,12 +36,15 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'hindsight': 'hindsight',
   'research': 'research',
   'ssh': 'ssh',
+  'ssh-files': 'ssh-files',
   'image': 'image',
   'desktop': 'desktop',
   'acp': 'acp',
   'binary': 'binary',
   'memory-directives': 'memory-directives',
   'artifact': 'artifact',
+  'mem': 'mem',
+  'sandbox': 'sandbox',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -56,11 +59,14 @@ const OPT_IN_GROUPS = [
   'hindsight',
   'research',
   'ssh',
+  'ssh-files',
   'image',
   'acp',
   'binary',
   'memory-directives',
   'artifact',
+  'mem',
+  'sandbox',
 ];
 
 function parseGroupList(value) {

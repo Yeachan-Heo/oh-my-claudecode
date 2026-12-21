@@ -1,0 +1,55 @@
+#!/usr/bin/env node
+
+/**
+ * PreToolUse Hook: memory bridge. Adds the observation index to the context of a call that reads Claude Code's native memory
+ * folder or calls another server's memory tool. Silent otherwise, and silent without OMC_OBSERVATIONS=1.
+ */
+
+import { readStdin } from './lib/stdin.mjs';
+import { bridgeContext, wantsObservationContext } from './lib/memory-bridge.mjs';
+import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
+import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
+
+const INDEX_CANDIDATES = 200;
+
+async function main() {
+  const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((hook) => hook.trim());
+  if (
+    process.env.DISABLE_OMC === '1' ||
+    process.env.DISABLE_OMC === 'true' ||
+    skipHooks.includes('memory-bridge-pretool') ||
+    skipHooks.includes('pre-tool-use')
+  ) {
+    return;
+  }
+  if (!observationsOn(process.env)) return;
+  try {
+    const payload = JSON.parse(await readStdin());
+    const claudeDir = getClaudeConfigDir();
+    if (!wantsObservationContext({ toolName: payload.tool_name, toolInput: payload.tool_input, env: process.env, claudeDir })) return;
+    const directory = typeof payload.cwd === 'string' && payload.cwd !== '' ? payload.cwd : process.cwd();
+    const omcRoot = await resolveOmcStateRoot(directory);
+    const db = openEvents(omcRoot, { create: false });
+    if (!db) return;
+    let rows;
+    try {
+      rows = observationRows(db, INDEX_CANDIDATES);
+    } finally {
+      closeEvents(db);
+    }
+    const context = bridgeContext({
+      toolName: payload.tool_name,
+      toolInput: payload.tool_input,
+      env: process.env,
+      claudeDir,
+      rows,
+      reference: eventsDbPath(omcRoot),
+    });
+    if (context) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } }));
+  } catch {
+    // The bridge adds context or nothing: a failure never blocks the call.
+  }
+}
+
+main();
