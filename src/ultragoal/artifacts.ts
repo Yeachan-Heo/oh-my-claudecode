@@ -803,10 +803,17 @@ function validateQualityGate(value: unknown): UltragoalQualityGate {
 // The packet written when a start is refused as stale: the basis the caller gave, the current basis and packet.
 const HORIZON_RECOVERY = 'horizon-recovery.json';
 
-// The horizon reads the goals of the legacy layout (.omc/ultragoal/goals.json) and the session's quota state. The session is the host's
-// (the CLI runs as a Bash command of it, where the host sets CLAUDE_CODE_SESSION_ID), so the packet is the one the hooks computed.
+/**
+ * The session the quota packet is named with. The hooks name the quota cache with the host's session, so the host's session of this Bash command
+ * comes first (CLAUDE_CODE_SESSION_ID), then OMC_SESSION_ID: a shell that exports a different OMC_SESSION_ID must not change the packet read.
+ */
+export function horizonSessionId(): string {
+  return resolveHostBashSessionId() ?? resolveSessionId({ context: 'cli' }) ?? '';
+}
+
+// The horizon reads the goals of the legacy layout (.omc/ultragoal/goals.json) and the session's quota state, so the packet is the one the hooks computed.
 async function assertCurrentHorizonBasis(cwd: string, basis: string): Promise<void> {
-  const sessionId = resolveSessionId({ context: 'cli' }) ?? resolveHostBashSessionId() ?? '';
+  const sessionId = horizonSessionId();
   const horizon = currentHorizon({ omcRoot: getOmcRoot(cwd), sessionId });
   if (horizon?.basis === basis) return;
   const recoveryPath = join(ultragoalDir(cwd), HORIZON_RECOVERY);

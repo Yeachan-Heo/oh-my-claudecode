@@ -26,7 +26,6 @@ export type ToolResult = Awaited<ReturnType<ToolDef['handler']>>;
 export interface InvokeRequest {
   tool: string;
   args: Record<string, unknown>;
-  sessionId?: string;
   idempotencyKey?: string;
 }
 
@@ -56,13 +55,18 @@ const AUTH_FAILURE_LIMIT = 10;
 const AUTH_FAILURE_WINDOW_MS = 60_000;
 /** A stored result replays for an idempotent tool for this long. */
 export const IDEMPOTENCY_TTL_MS = 5 * 60_000;
+/** Stored results kept at most; the oldest is dropped first. */
+const REPLAY_CACHE_MAX_ENTRIES = 256;
 
 export interface ReplayCache {
   get(key: string): ToolResult | undefined;
   set(key: string, result: ToolResult): void;
 }
 
-/** Results by key, kept for IDEMPOTENCY_TTL_MS. Expired entries are dropped when a new one is stored. */
+/**
+ * Results by key, kept for IDEMPOTENCY_TTL_MS and at most REPLAY_CACHE_MAX_ENTRIES. Expired entries are dropped when a new one is
+ * stored, and the oldest go first when the cache is full.
+ */
 export function createReplayCache(now: () => number = Date.now): ReplayCache {
   const entries = new Map<string, { at: number; result: ToolResult }>();
   return {
@@ -82,6 +86,11 @@ export function createReplayCache(now: () => number = Date.now): ReplayCache {
         entries.delete(oldKey);
       }
       entries.delete(key);
+      while (entries.size >= REPLAY_CACHE_MAX_ENTRIES) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
       entries.set(key, { at, result });
     },
   };
@@ -128,16 +137,26 @@ function isOptionalString(value: unknown): value is string | undefined {
   return value === undefined || typeof value === 'string';
 }
 
+/** The JSON of a value with object keys in sorted order, so equal arguments have equal text whatever their key order. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (isPlainObject(value)) {
+    const record: Record<string, unknown> = value;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
 function parseRequest(body: unknown): { request: InvokeRequest } | { error: string } {
   if (!isPlainObject(body)) return { error: 'request body must be a JSON object' };
   const tool = body.tool;
   if (typeof tool !== 'string' || tool === '') return { error: 'tool must be a non-empty string' };
   const args = body.args ?? {};
   if (!isPlainObject(args)) return { error: 'args must be a JSON object' };
-  const { sessionId, idempotencyKey } = body;
-  if (!isOptionalString(sessionId)) return { error: 'sessionId must be a string' };
+  if (body.sessionId !== undefined) return { error: 'sessionId is not taken: the endpoint runs in the session of the server' };
+  const { idempotencyKey } = body;
   if (!isOptionalString(idempotencyKey)) return { error: 'idempotencyKey must be a string' };
-  return { request: { tool, args, sessionId, idempotencyKey } };
+  return { request: { tool, args, idempotencyKey } };
 }
 
 function isAllowed(tool: ToolDef, allow: ReadonlySet<string>): boolean {
@@ -162,10 +181,11 @@ export async function invokeTool(body: unknown, policy: InvokePolicy): Promise<I
     return { status: 404, body: { ok: false, error: `tool not found: ${request.tool}` } };
   }
 
-  // Only an idempotent tool replays; the key is scoped to the tool name, so two tools never share a stored result.
+  // Only an idempotent tool replays. The key is scoped to the tool name and the arguments: a repeated key with other arguments runs
+  // the handler again, and two tools never share a stored result.
   const replayKey =
     request.idempotencyKey !== undefined && tool.annotations?.idempotentHint === true
-      ? `${tool.name}\u0000${request.idempotencyKey}`
+      ? `${tool.name}\u0000${request.idempotencyKey}\u0000${createHash('sha256').update(canonicalJson(request.args)).digest('hex')}`
       : undefined;
   if (replayKey !== undefined && policy.replays !== undefined) {
     const stored = policy.replays.get(replayKey);
@@ -174,7 +194,7 @@ export async function invokeTool(body: unknown, policy: InvokePolicy): Promise<I
 
   try {
     const result = await tool.handler(request.args);
-    if (replayKey !== undefined && policy.replays !== undefined) policy.replays.set(replayKey, result);
+    if (replayKey !== undefined && policy.replays !== undefined && result.isError !== true) policy.replays.set(replayKey, result);
     return { status: 200, body: { ok: true, result } };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

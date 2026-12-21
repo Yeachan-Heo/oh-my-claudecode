@@ -2,6 +2,8 @@
 
 SKILL.md says when to use the controller. This file lists its phases, commands and exit codes.
 
+The controller is registered only with `OMC_REFINE=1`. Without it, `omc refine` fails with `unknown command 'refine'`: that means the switch is off, not a refusal. Then run the manual steps 0-4 in SKILL.md.
+
 The controller keeps the call budget, the absolute deadline, the frozen rubric and the acceptance rule; you only write the copies and the guards.
 It runs in phases. Read each reference on demand, when you reach its phase:
 

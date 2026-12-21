@@ -54,7 +54,7 @@ Only when the invocation includes `--units`, and only for a change too large for
 - What was checked and found clean
 - Anything that could not be assessed
 
-If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review.
+If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.
 
 ## Quality Gates
 

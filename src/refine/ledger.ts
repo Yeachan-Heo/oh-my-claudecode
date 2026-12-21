@@ -147,7 +147,11 @@ export function initRun(options: InitOptions): RunRecord {
   const judges = options.judges ?? ['claude', 'codex'];
   if (!Number.isInteger(goal) || goal < 0 || goal > 100) throw new RefineError('invalid-input', '--goal must be an integer from 0 to 100');
   if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 5) throw new RefineError('invalid-input', '--max-rounds must be 1 to 5');
-  if (!(maxMinutes > 0)) throw new RefineError('invalid-input', '--max-minutes must be positive');
+  // The deadline is checked before any file is written: a value that is not a date (Infinity, 1e12) would throw after the run directory exists.
+  const deadline = new Date(now.getTime() + maxMinutes * 60_000);
+  if (!(maxMinutes > 0) || Number.isNaN(deadline.getTime())) {
+    throw new RefineError('invalid-input', '--max-minutes must be a positive number of minutes that ends within the date range');
+  }
   if (!Number.isInteger(maxCalls) || maxCalls < CALLS_PER_PAIR) throw new RefineError('invalid-input', '--max-calls must allow one pair');
   if (judges.length !== 2 || judges[0] === judges[1]) throw new RefineError('invalid-input', 'two different judge providers are required');
 
@@ -177,7 +181,7 @@ export function initRun(options: InitOptions): RunRecord {
     reviewOnly: options.reviewOnly ?? false,
     judges,
     createdAt: now.toISOString(),
-    deadline: new Date(now.getTime() + maxMinutes * 60_000).toISOString(),
+    deadline: deadline.toISOString(),
     rubricSha256: sha256,
     rubricVersion: 1,
     rescoreRequired: [],
@@ -228,7 +232,8 @@ export function isPairReserved(dir: string, pairId: string): boolean {
 export function runStatus(dir: string, now: Date = new Date()): RunStatus {
   const run = loadRun(dir);
   const used = callsUsed(dir);
-  const rounds = rowsOf<{ round?: number }>(dir, ITERATIONS_FILE).filter((row) => (row.round ?? 0) > 0).length;
+  // A rescored best is a baseline under a corrected rubric, not a round: only candidate rows count.
+  const rounds = rowsOf<{ kind?: string }>(dir, ITERATIONS_FILE).filter((row) => row.kind === 'candidate').length;
   return {
     runId: run.runId,
     dir,

@@ -60,8 +60,10 @@ function compareKeys(a: string, b: string): number {
 
 /** `blocked: <type>` for a task whose gate is not satisfied yet; '' otherwise. */
 function gateBlock(item: TaskListItem): string {
-  const gate = (item as { gate?: { type?: string; state?: string } }).gate;
+  const gate = (item as { gate?: { type?: string; state?: string; until?: string } }).gate;
   if (gate === undefined || gate.state === 'satisfied') return '';
+  // A timer whose time has come is satisfied whatever state was stored (the same comparison as `omc gate check`).
+  if (gate.type === 'timer' && gate.state !== 'failed' && Date.parse(gate.until ?? '') <= Date.now()) return '';
   return `  blocked: ${gate.type}${gate.state === 'failed' ? ' (failed)' : ''}`;
 }
 

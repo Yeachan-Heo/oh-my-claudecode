@@ -48,6 +48,18 @@ describe('PreToolUse and secret_request', () => {
     expect(specific.permissionDecisionReason).toMatch(/main session/);
   });
 
+  it('denies secret_request from a subagent under the standalone server name too', () => {
+    for (const tool of ['mcp__t__secret_request', 'mcp__other__secret_request']) {
+      const out = runHook({ tool_name: tool, tool_input: { name: 'STRIPE_KEY', reason: 'x' }, agent_id: 'sub-8' }, true);
+      expect((out.hookSpecificOutput as { permissionDecision?: string }).permissionDecision, tool).toBe('deny');
+    }
+  });
+
+  it('reads the agentId field as well as agent_id', () => {
+    const out = runHook({ tool_name: 'mcp__t__secret_request', tool_input: { name: 'STRIPE_KEY', reason: 'x' }, agentId: 'sub-9' }, true);
+    expect((out.hookSpecificOutput as { permissionDecision?: string }).permissionDecision).toBe('deny');
+  });
+
   it('does not deny secret_request from the main session', () => {
     const out = runHook({ tool_name: TOOL, tool_input: { name: 'STRIPE_KEY', reason: 'x' } }, true);
     expect((out.hookSpecificOutput as { permissionDecision?: string } | undefined)?.permissionDecision).not.toBe('deny');

@@ -1,12 +1,12 @@
 /**
  * `omc tools` - the HTTP tool invoke endpoint from the command line. `call` runs one tool through the same policy as
  * POST /tools/invoke and prints the response envelope; `serve` starts that endpoint on 127.0.0.1 until interrupted.
- * The tool registry and the policy are built from the same environment.
+ * The tool registry and the policy are built from the same environment. They load only when a command runs, so the other
+ * omc commands do not pay for every tool module.
  */
 import type { Server } from 'node:http';
 import { Command } from 'commander';
-import { buildAllTools, type ToolDef } from '../../mcp/tool-registry.js';
-import { invokeTool, policyFromEnv, startToolsHttpServer, tokenFromEnv } from '../../tools/http-invoke.js';
+import type { ToolDef } from '../../mcp/tool-registry.js';
 import { integerOption } from '../utils/integer-option.js';
 
 const DEFAULT_PORT = 8765;
@@ -36,10 +36,14 @@ export function toolsCommand(options: ToolsCommandOptions = {}): Command {
         process.exitCode = 1;
         return;
       }
+      const { buildAllTools } = await import('../../mcp/tool-registry.js');
+      const { invokeTool, policyFromEnv } = await import('../../tools/http-invoke.js');
       const tools = options.tools ?? buildAllTools(env);
       const outcome = await invokeTool({ tool: name, args }, policyFromEnv(env, tools));
       console.log(JSON.stringify(outcome.body, null, 2));
-      process.exitCode = outcome.status === 200 ? 0 : 1;
+      // A tool that ran and answered an error result is a failed call too.
+      const failed = outcome.status !== 200 || (outcome.body.ok && outcome.body.result.isError === true);
+      process.exitCode = failed ? 1 : 0;
     });
 
   cmd
@@ -48,6 +52,8 @@ export function toolsCommand(options: ToolsCommandOptions = {}): Command {
     .option('--port <n>', 'port to listen on (0 picks a free port)', integerOption(0, 65535), DEFAULT_PORT)
     .action(async (serveOptions: { port: number }) => {
       const env = options.env ?? process.env;
+      const { buildAllTools } = await import('../../mcp/tool-registry.js');
+      const { policyFromEnv, startToolsHttpServer, tokenFromEnv } = await import('../../tools/http-invoke.js');
       const tools = options.tools ?? buildAllTools(env);
       let server: Server;
       try {

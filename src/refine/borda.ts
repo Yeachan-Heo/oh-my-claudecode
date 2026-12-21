@@ -22,9 +22,11 @@ export function bordaSums(rankings: string[][]): BordaSums {
   // An empty panel (a broken run of the judges) is not a ranking: without this it would give 0/0/0, and A would win it.
   if (rankings.length === 0) throw new RefineError('invalid-ranking', 'the panel gave no ranking');
   const sums: BordaSums = { A: 0, AB: 0, B: 0 };
+  const expected = [...BORDA_LABELS].sort();
   for (const ranking of rankings) {
+    // Compared element by element: a joined string would accept one element that holds all three labels, such as 'A,AB,B'.
     const sorted = [...ranking].sort();
-    if (sorted.join(',') !== [...BORDA_LABELS].sort().join(',')) {
+    if (sorted.length !== expected.length || sorted.some((label, index) => label !== expected[index])) {
       throw new RefineError('invalid-ranking', 'a ranking must list A, AB and B exactly once');
     }
     ranking.forEach((label, index) => {

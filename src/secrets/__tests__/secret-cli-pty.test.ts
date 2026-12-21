@@ -62,7 +62,8 @@ describe.skipIf(!HAS_PYTHON)('omc secret set on a terminal', () => {
       expect(transcript).not.toContain(value);
       const storeFile = join(home, 'omc', 'secrets', 'store.json');
       expect(statSync(storeFile).mode & 0o777).toBe(0o600);
-      expect(readFileSync(storeFile, 'utf8')).toContain('STRIPE_KEY');
+      const stored = JSON.parse(readFileSync(storeFile, 'utf8')) as { entries: Array<{ name: string; value: string }> };
+      expect(stored.entries.find((entry) => entry.name === 'STRIPE_KEY')?.value).toBe(value);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

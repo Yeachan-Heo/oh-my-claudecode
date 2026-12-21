@@ -17,6 +17,6 @@ export function ensureCa(dir?: string): { ca: string; key: string; pem: string; 
 export function startEgressProxy(options: {
   dir?: string;
   names: readonly string[];
-  resolve?: Record<string, { host: string; port: number }>;
+  resolve?: (host: string, port: number) => { host: string; port: number };
   upstreamCa?: string;
 }): Promise<EgressSession>;
