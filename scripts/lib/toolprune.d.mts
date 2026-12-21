@@ -32,10 +32,13 @@ export const TOOLPRUNE_MCP_PREFIX: string;
 /** 'off' unless OMC_TOOLPRUNE is 'propose' or 'apply'. */
 export function toolPruneMode(env?: Record<string, string | undefined>): ToolPruneMode;
 
-export function toolPruneThresholds(env?: Record<string, string | undefined>): ToolPruneThresholds;
+/**
+ * The key of the statistics and of every file: the workspace root, else the git top level, else the directory itself, of
+ * CLAUDE_PROJECT_DIR, else of the Claude Code process directory (CLAUDE_PID), else of `directory`.
+ */
+export function toolPruneProjectKey(directory: string, env?: Record<string, string | undefined>): string;
 
-/** The project of a directory: its workspace root, else its git top level, else the directory (the key of the statistics and of every file). */
-export function toolPruneProjectOf(directory: string): string;
+export function toolPruneThresholds(env?: Record<string, string | undefined>): ToolPruneThresholds;
 
 /** The statistics written by the PostToolUse verifier; a missing or broken file reads as no sessions. */
 export function readStats(statsFile?: string): ToolPruneStats;
