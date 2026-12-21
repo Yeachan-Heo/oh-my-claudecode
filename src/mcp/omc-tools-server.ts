@@ -55,18 +55,27 @@ function buildSdkTools(workingDirectory: string) {
 }
 
 /** One in-process server per target project, so a session in another project does not query the host cwd. */
+export const MAX_CACHED_OMC_TOOL_SERVERS = 32;
 const serversByWorkingDirectory = new Map<string, ReturnType<typeof createSdkMcpServer>>();
 
 export function getOmcToolsServerForWorkingDirectory(workingDirectory: string) {
   const key = resolve(workingDirectory);
-  let server = serversByWorkingDirectory.get(key);
-  if (!server) {
-    server = createSdkMcpServer({
-      name: "t",
-      version: "1.0.0",
-      tools: buildSdkTools(key)
-    });
-    serversByWorkingDirectory.set(key, server);
+  const cached = serversByWorkingDirectory.get(key);
+  if (cached) {
+    // Refresh LRU position so active working directories stay cached.
+    serversByWorkingDirectory.delete(key);
+    serversByWorkingDirectory.set(key, cached);
+    return cached;
+  }
+  const server = createSdkMcpServer({
+    name: "t",
+    version: "1.0.0",
+    tools: buildSdkTools(key)
+  });
+  serversByWorkingDirectory.set(key, server);
+  if (serversByWorkingDirectory.size > MAX_CACHED_OMC_TOOL_SERVERS) {
+    const oldest = serversByWorkingDirectory.keys().next().value;
+    if (oldest !== undefined) serversByWorkingDirectory.delete(oldest);
   }
   return server;
 }
