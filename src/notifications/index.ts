@@ -92,6 +92,20 @@ export type {
   SlackSocketEnvelope,
 } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
+export { reescalateStale } from "./escalation.js";
+
+import { getClaudeConfigDir } from "../utils/config-dir.js";
+
+/**
+ * Session-start notice for switches that wait for a decision. The dependency-free helper under scripts/lib is loaded
+ * only when OMC_WHATS_NEW_NOTICE=1, so importing notifications never touches zod or the whats-new feature graph and
+ * enabling the switch works in plugin installs without node_modules.
+ */
+export async function whatsNewNotice(): Promise<string> {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== "1") return "";
+  const { whatsNewNotice: readNotice } = await import("../../scripts/lib/whats-new-notice.mjs");
+  return readNotice(getClaudeConfigDir(), process.env);
+}
 
 import type {
   NotificationEvent,
@@ -108,6 +122,7 @@ import {
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
+  isCompactionEventSwitchedOn,
   shouldIncludeTmuxTail,
 } from "./config.js";
 import { formatNotification } from "./formatter.js";
@@ -115,7 +130,7 @@ import { dispatchNotifications, getEffectivePlatformConfig } from "./dispatcher.
 import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
-import { redactReplyTokens, redactTokens } from "./redact.js";
+import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 
@@ -196,7 +211,12 @@ async function reportVoiceFailure(error: string): Promise<void> {
  */
 export async function notify(
   event: NotificationEvent,
-  data: Partial<NotificationPayload> & { sessionId: string; profileName?: string },
+  data: Partial<NotificationPayload> & {
+    sessionId: string;
+    profileName?: string;
+    /** Send only to these platforms (an empty list sends nothing); omitted sends to every configured platform. */
+    platforms?: NotificationPlatform[];
+  },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
   if (process.env.OMC_NOTIFY === '0') {
@@ -216,8 +236,12 @@ export async function notify(
     const isExplicitAskUserQuestionEvent =
       event === "ask-user-question" &&
       config.events?.["ask-user-question"]?.enabled === true;
+    // Compaction notices are off by default; their switch (OMC_NOTIFY_COMPACTION=1 or an explicit event
+    // enable) is user intent, like ask-user-question, and no verbosity level turns them on.
+    const isSwitchedCompactEvent = isCompactionEventSwitchedOn(config, event);
     if (
       !isExplicitAskUserQuestionEvent &&
+      !isSwitchedCompactEvent &&
       !isEventAllowedByVerbosity(verbosity, event)
     ) {
       return null;
@@ -232,7 +256,7 @@ export async function notify(
     // rules must always apply to text that leaves the machine.
     const lastAssistantMessage =
       process.env.OMC_NOTIFY_LAST_REPLY === "1" && shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
-        ? redactReplyTokens(data.lastAssistantMessage.trim()).slice(0, 1500) || undefined
+        ? redactTokens(data.lastAssistantMessage.trim(), { tokenShapedAuthorization: true }).slice(0, 1500) || undefined
         : undefined;
 
     // Build the full payload
@@ -266,6 +290,8 @@ export async function notify(
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
       approval: data.approval,
+      compactTrigger: data.compactTrigger,
+      cronOutput: data.cronOutput,
     };
 
     // Capture tmux tail for events that benefit from it
@@ -343,13 +369,15 @@ export async function notify(
     }
 
     // Dispatch to all enabled platforms
-    const result = await dispatchNotifications(
-      config, event, payload, platformMessages,
-    );
+    const result = data.platforms === undefined
+      ? await dispatchNotifications(config, event, payload, platformMessages)
+      : await dispatchNotifications(config, event, payload, platformMessages, data.platforms);
 
-    // NEW: Register message IDs for reply correlation
+    // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
+    // a pane: a chat reply to it would otherwise be typed into that shell.
     if (
       result.anySuccess &&
+      payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {

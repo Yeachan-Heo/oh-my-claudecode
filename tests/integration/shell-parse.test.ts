@@ -155,6 +155,28 @@ describe('shell-parse.mjs', () => {
     expect(tokenizeBash('x=$(cat <<-EOF\n\thi\n\tEOF)\n').heredocs[0]).toMatchObject({ terminated: true, body: '\thi\n' });
   });
 
+  it('gives a here-document opened in a substitution its own queue: a newline inside the substitution reads no outer body', () => {
+    // Bash reads the body of the outer here-document after the line that ends the command, not after the newline inside $( ).
+    const src = "cat <<A\nit's\nA\ncat <<EOF $(echo a\ngit push origin main)\nx\nEOF\n";
+    const t = tokenizeBash(src);
+    expect(t.errors).toEqual([]);
+    expect(t.heredocs.find((h) => h.delimiter === 'EOF')).toMatchObject({ terminated: true, body: 'x\n' });
+    const subs: Part[] = [];
+    walkBashParts(t.tokens, (part) => {
+      if (part.kind === 'cmdsub') subs.push(part);
+    });
+    expect(subs).toHaveLength(1);
+    expect(subs[0]).toMatchObject({ closed: true });
+    expect(subs[0].tokens?.some((tok) => tok.type === 'word' && wordValue(tok, src) === 'git')).toBe(true);
+    // A here-document that the substitution opens and never reads is unterminated, not left for the text after it. The body after the
+    // outer newline is closed by EOF: the old reading gave it terminated: true, body 'foo\n', and the fix gives no body here.
+    // The body is unread: the lines after the substitution are read as outer commands, so the guards refuse the text.
+    const open = tokenizeBash('x=$(cat <<EOF)\nfoo\nEOF\n');
+    expect(open.errors).toEqual([]);
+    expect(open.heredocs).toHaveLength(1);
+    expect(open.heredocs[0]).toMatchObject({ delimiter: 'EOF', terminated: false, nested: true, unread: true, body: '' });
+  });
+
   it('reports an unterminated quote and ends the word at the end of the text', () => {
     expect(tokenizeBash('echo "x').errors).toEqual([{ kind: 'unterminated', what: '"', start: 5 }]);
   });
