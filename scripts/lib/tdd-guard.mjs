@@ -282,12 +282,15 @@ export function recordTddBackgroundTest(path, taskId, command, outputPath = null
       const state = readTddState(path);
       const current = state[BACKGROUND_TESTS_FIELD];
       const tests = current && typeof current === 'object' && !Array.isArray(current) ? { ...current } : {};
-      // The test-edit stamp and foreground-run revision at launch: a foreground edit/run after launch makes the
-      // background result stale, while another background completion does not.
+      // The test-edit stamp, foreground-run revision and launch order: a foreground edit/run after launch makes
+      // the background result stale, while another background completion does not invalidate a newer pending run.
+      const sequence = backgroundSequenceOf(state) + 1;
+      state.backgroundSequence = sequence;
       tests[taskId] = {
         command,
         testRevision: isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null,
         foregroundRevision: foregroundRevisionOf(state),
+        sequence,
         outputPath: typeof outputPath === 'string' && outputPath.trim() ? outputPath.trim() : null,
       };
       const keys = Object.keys(tests);
@@ -305,22 +308,37 @@ function foregroundRevisionOf(state) {
   return Number.isSafeInteger(state.foregroundRevision) && state.foregroundRevision >= 0 ? state.foregroundRevision : 0;
 }
 
+function backgroundSequenceOf(state) {
+  return Number.isSafeInteger(state.backgroundSequence) && state.backgroundSequence >= 0 ? state.backgroundSequence : 0;
+}
+
+function completedBackgroundSequenceOf(state) {
+  return Number.isSafeInteger(state.completedBackgroundSequence) && state.completedBackgroundSequence >= 0 ? state.completedBackgroundSequence : 0;
+}
+
 const FOREGROUND_REVISION_FIELDS = new Set(['lastTestEditAt', 'lastRedAt', 'lastGreenAt']);
 
 function backgroundEntry(entry) {
-  if (typeof entry === 'string') return { command: entry, testRevision: null, foregroundRevision: -1, outputPath: null };
+  if (typeof entry === 'string') return { command: entry, testRevision: null, foregroundRevision: -1, sequence: null, outputPath: null };
   if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.command !== 'string') return null;
   return {
     command: entry.command,
     testRevision: isStamp(entry.testRevision) ? entry.testRevision : null,
     foregroundRevision: Number.isSafeInteger(entry.foregroundRevision) ? entry.foregroundRevision : -1,
+    sequence: Number.isSafeInteger(entry.sequence) && entry.sequence > 0 ? entry.sequence : null,
     outputPath: typeof entry.outputPath === 'string' && entry.outputPath.trim() ? entry.outputPath.trim() : null,
   };
 }
 
 function backgroundEntryIsFresh(entry, state) {
   const currentTestRevision = isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null;
-  return entry.testRevision === currentTestRevision && entry.foregroundRevision === foregroundRevisionOf(state);
+  if (entry.testRevision !== currentTestRevision || entry.foregroundRevision !== foregroundRevisionOf(state)) return false;
+  // A completion is superseded once a later background run has completed; retrieval order must not win.
+  return entry.sequence === null || entry.sequence > completedBackgroundSequenceOf(state);
+}
+
+function markBackgroundCompleted(state, entry) {
+  if (entry.sequence !== null) state.completedBackgroundSequence = Math.max(completedBackgroundSequenceOf(state), entry.sequence);
 }
 
 function stampTddFields(state, fields) {
@@ -340,7 +358,9 @@ export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
       if (!tests || typeof tests !== 'object' || Array.isArray(tests) || !(taskId in tests)) return;
       const entry = backgroundEntry(tests[taskId]);
       if (!entry) return;
-      const fields = backgroundEntryIsFresh(entry, state) ? tddFieldsOfBash(entry.command, { failed }) : [];
+      const fresh = backgroundEntryIsFresh(entry, state);
+      const fields = fresh ? tddFieldsOfBash(entry.command, { failed }) : [];
+      if (fresh) markBackgroundCompleted(state, entry);
       const rest = { ...tests };
       delete rest[taskId];
       if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];
@@ -379,7 +399,9 @@ export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = proces
         break;
       }
       if (!matchedId || !matchedEntry) return;
-      const fields = backgroundEntryIsFresh(matchedEntry, state) ? tddFieldsOfBash(matchedEntry.command, { failed }) : [];
+      const fresh = backgroundEntryIsFresh(matchedEntry, state);
+      const fields = fresh ? tddFieldsOfBash(matchedEntry.command, { failed }) : [];
+      if (fresh) markBackgroundCompleted(state, matchedEntry);
       const rest = { ...tests };
       delete rest[matchedId];
       if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];

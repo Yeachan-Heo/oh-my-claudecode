@@ -409,6 +409,26 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the later failed background run supersedes green').toBe(false);
   });
 
+  it('rejects an older background failure retrieved after a newer passing run', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-order-old-fail', STRICT);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-order-new-pass', STRICT);
+    READ_BACKGROUND_OUTPUT('bg-order-new-pass', PASS, STRICT);
+    expect(preEditSource().denied, 'the newer passing run refuses the source write').toBe(true);
+    READ_BACKGROUND_OUTPUT('bg-order-old-fail', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the old failure retrieved later cannot override the newer green run').toBe(true);
+  });
+
+  it('rejects an older background pass retrieved after a newer failing run', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-order-old-pass', STRICT);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-order-new-fail', STRICT);
+    READ_BACKGROUND_OUTPUT('bg-order-new-fail', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the newer failed run allows the source write').toBe(false);
+    READ_BACKGROUND_OUTPUT('bg-order-old-pass', PASS, STRICT);
+    expect(preEditSource().denied, 'the old pass retrieved later cannot override the newer failed run').toBe(false);
+  });
+
   it('records red when a real test failure mentions filesystem errors', () => {
     editTest();
     runHook('post-tool-use-failure.mjs', {

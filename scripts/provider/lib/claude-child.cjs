@@ -14,7 +14,7 @@
 const { spawn } = require('node:child_process');
 const { accessSync, closeSync, constants: fsConstants, mkdtempSync, openSync, readSync, rmSync, statSync } = require('node:fs');
 const { tmpdir } = require('node:os');
-const { delimiter, join } = require('node:path');
+const { delimiter, join, resolve } = require('node:path');
 const { stripOverrides, stripProviderEnv } = require('./env.cjs');
 
 // Limit of one call, in milliseconds (the audit reads a bundle of up to 120 000 characters in one call).
@@ -87,7 +87,7 @@ function childBinary(env) {
   const explicit = String(env.OMC_CLAUDE_CHILD_BIN || '').trim();
   if (explicit) return explicit;
   for (const dir of childPath(env)) {
-    const candidate = join(dir, 'claude');
+    const candidate = resolve(dir, 'claude');
     if (isExecutableFile(candidate)) return candidate;
   }
   return 'claude';

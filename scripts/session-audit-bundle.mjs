@@ -34,7 +34,7 @@ hardenWindowsExeSearch();
 const require = createRequire(import.meta.url);
 const { mask } = require('./provider/lib/redact.cjs');
 const { controlToken } = require('./provider/lib/advisor-verdict.cjs');
-const { verifyPath } = require('./provider/lib/advisor-input.cjs');
+const { verifyPath, credentialPatterns } = require('./provider/lib/advisor-input.cjs');
 const { runClaudeChild } = require('./provider/lib/claude-child.cjs');
 
 // Limits of the bundle in characters (the total stays under 120 000 characters).
@@ -129,6 +129,29 @@ function isInsideDirectory(cwd, relPath, dir) {
   return inside === '' || (inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside));
 }
 
+// Whether a path is refused as a credential path. Existing paths use the shared verifyPath() rules; deleted diff
+// paths fall back to the same name and credential patterns so a removed credential file cannot leak its old contents.
+const AUDIT_KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
+function isCredentialAuditPath(raw, cwd) {
+  const verdict = verifyPath(raw, cwd);
+  if (!verdict.refusal) return false;
+  if (/credential pattern|key file|component \.git/.test(verdict.refusal)) return true;
+  const name = basename(raw).toLowerCase().replace(/[. ]+$/, '');
+  if (AUDIT_KEY_NAME_PATTERN.test(name)) return true;
+  return credentialPatterns(process.env).some((re) => {
+    const flags = re.flags.includes('i') ? re.flags : `${re.flags}i`;
+    return new RegExp(re.source, flags).test(raw);
+  });
+}
+
+function diffOf(cwd) {
+  const listed = gitOut(cwd, ['--literal-pathspecs', 'diff', '--name-only', '--no-renames', '-z', 'HEAD']);
+  if (listed === null) return '';
+  const paths = listed.split('\0').filter((rel) => rel && !isCredentialAuditPath(rel, cwd));
+  if (paths.length === 0) return '';
+  return gitOut(cwd, ['--literal-pathspecs', 'diff', 'HEAD', '--', ...paths]) ?? '';
+}
+
 // Contents of untracked files in a git workspace: `git diff HEAD` omits them. Generated audit files under the excluded
 // audit directory never consume this budget. Capped by file count and total characters, masked like every other text.
 function untrackedOf(cwd, excludeDirs = []) {
@@ -221,7 +244,7 @@ function artifactSnapshotsOf(cwd, entries, workspace) {
 export function workspaceOf(cwd, { excludeDirs = [] } = {}) {
   if (gitOut(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return { kind: 'not_git' };
   const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', LIMITS.statusChars);
-  const diff = capped(gitOut(cwd, ['diff', 'HEAD']) ?? '', LIMITS.diffChars);
+  const diff = capped(diffOf(cwd), LIMITS.diffChars);
   const untracked = untrackedOf(cwd, excludeDirs);
   return {
     kind: 'git',

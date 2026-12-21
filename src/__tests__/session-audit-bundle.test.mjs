@@ -264,6 +264,8 @@ describe('session audit bundle', () => {
     writeFileSync(join(repo, '.env.tracked'), 'TRACKED_PASSWORD=trackedSecret-789!\n');
     git('add', '.env.tracked');
     git('commit', '-q', '-m', 'tracked env');
+    writeFileSync(join(repo, 'base.txt'), 'base\nvisibleDiffMarker\n');
+    writeFileSync(join(repo, '.env.tracked'), 'TRACKED_PASSWORD=trackedSecret-789!\nDIFF_PASSWORD=diffSecret-000!\n');
     const sid = 'sess-credentials';
     writeSessionTranscript(sid, [
       line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Zapisz plik.' } }),
@@ -276,6 +278,8 @@ describe('session audit bundle', () => {
     expect(text).not.toContain('fixturePwd-123!');
     expect(text).not.toContain('fixtureLocal-456!');
     expect(text).not.toContain('trackedSecret-789!');
+    expect(text).not.toContain('diffSecret-000!');
+    expect(textOf(bundle.workspace.diff)).toContain('visibleDiffMarker');
     const untracked = bundle.workspace.untracked.map((entry) => textOf(entry.path));
     expect(untracked).toContain('visible.js');
     expect(untracked).not.toContain('.env');

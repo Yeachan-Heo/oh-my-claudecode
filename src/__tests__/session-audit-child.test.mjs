@@ -110,6 +110,21 @@ describe('session audit variant C (--child)', () => {
     expect(both.PATH).toBe(path);
   });
 
+  it('resolves relative PATH candidates before spawning from the temporary cwd', () => {
+    const fixture = join(root, 'relative-path-fixture');
+    const tools = join(fixture, 'tools');
+    mkdirSync(tools, { recursive: true });
+    const executable = join(tools, 'claude');
+    writeFileSync(executable, '#!/bin/sh\nexit 0\n');
+    chmodSync(executable, 0o755);
+    const r = spawnSync(process.execPath, ['-e', `
+      const { childBinary } = require(${JSON.stringify(join(dirname(ADVISOR), 'lib', 'claude-child.cjs'))});
+      process.stdout.write(childBinary({ PATH: 'tools:/usr/bin:/bin' }));
+    `], { cwd: fixture, encoding: 'utf8' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe(executable);
+  });
+
   it('the claude child for the audit has the same safe arguments as the advisor call', () => {
     const r = spawnSync(process.execPath, ['-e', `
       const { safeCallArgs } = require(${JSON.stringify(join(dirname(ADVISOR), 'lib', 'claude-child.cjs'))});
