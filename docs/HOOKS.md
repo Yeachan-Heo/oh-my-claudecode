@@ -291,7 +291,7 @@ Without this registration the overlay still applies from SessionStart, and a mod
 
 ### Tool pruning (`scripts/lib/toolprune.mjs`)
 
-Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root (`cwd`) with each session's tool counts in the session statistics file; with it off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
+Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root with each session's tool counts in the session statistics file; with it off, no project path is written. The project root is taken from `CLAUDE_PROJECT_DIR`, else from the working directory of the Claude Code process (`CLAUDE_PID`, Linux only; the Bash tool has no `CLAUDE_PROJECT_DIR`), else from the directory of the call, so a `cd` does not move it. Of that directory it is the workspace root (the directory with `.omc-workspace`), else the git top level, else the directory itself. SessionStart, the verifier and `omc toolprune` all resolve it the same way, so a session run from a subdirectory of a repository counts for that repository. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
 
 A candidate is proposed when none of the last `OMC_TOOLPRUNE_SESSIONS` sessions of the project, each with at least `OMC_TOOLPRUNE_MIN_CALLS` calls, used it. Fewer qualifying sessions propose nothing.
 
@@ -419,7 +419,7 @@ Two more places read the context percentage. Both are silent when they find no v
 
 Opt-in with `OMC_PLAN_TURN_GUARD=1` (off by default; with it unset nothing is recorded and the Stop output is unchanged). A plan-mode turn of the main thread should end with a question through AskUserQuestion or with a plan through ExitPlanMode. `keyword-detector.mjs` records the prompt id and whether the prompt ends with `?`, `pre-tool-enforcer.mjs` records the last main-thread tool call of each plan-mode turn, and `workflow-drift-guard.mjs` blocks a Stop that follows neither. Subagent tool calls are not recorded. A Stop with `stop_hook_active: true` is never blocked and does not count. Each prompt is blocked at most twice; the count is kept per prompt id, not per run of consecutive Stops.
 
-The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, so the guard does not block with them.
+The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, and a standalone install never runs `workflow-drift-guard.mjs`, so the guard never blocks there.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -474,7 +474,7 @@ See the [Magic Keywords](#magic-keywords) section for the full keyword list.
 
 #### workflow-drift-guard
 
-Blocks only deterministic recurring workflow drift at the Claude Code `Stop` lifecycle point. The boundary follows the official Claude Code [hooks reference](https://code.claude.com/docs/en/hooks): Stop hooks receive `last_assistant_message`, may return `decision: "block"` with a `reason`, and must account for `stop_hook_active` to avoid self-reinforcing loops. Plugin/Hookify installs follow the official Claude Code [plugins reference](https://code.claude.com/docs/en/plugins-reference): plugin hooks can live in `hooks/hooks.json` at the plugin root and respond to the same lifecycle events as user hooks.
+Plugin-only: the standalone install (`omc install`) registers no drift guard and ships no copy of it, so a standalone install never blocks on this rule. Blocks only deterministic recurring workflow drift at the Claude Code `Stop` lifecycle point. The boundary follows the official Claude Code [hooks reference](https://code.claude.com/docs/en/hooks): Stop hooks receive `last_assistant_message`, may return `decision: "block"` with a `reason`, and must account for `stop_hook_active` to avoid self-reinforcing loops. Plugin/Hookify installs follow the official Claude Code [plugins reference](https://code.claude.com/docs/en/plugins-reference): plugin hooks can live in `hooks/hooks.json` at the plugin root and respond to the same lifecycle events as user hooks.
 
 - **Event**: Stop
 - **Behavior**: Blocks only a supported, local selection fork in the final assistant message. The block reason directs Claude to use `AskUserQuestion` with 2–4 options and `allowOther` unless free-form input is unsafe.
@@ -837,6 +837,74 @@ While the guard applies, the call may write only inside these roots: the OMC sta
 The denial text names the active mode, the plans directory, and the `/oh-my-claudecode:cancel` command that ends planning. Each own denial adds one row with `point` `plan-phase-write-guard` to `plan-write-guard.jsonl` (`OMC_JEV_LOG_DIR`, or `<state root>/state/jev`). With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-phase-write-guard`.
 
 Limits: the guard checks only the four write tools, so a `Bash` command can still write. A memory directory of a project that has no entry under `projects/` yet is not in the roots.
+
+#### Public Boundary (`OMC_PUBLIC_BOUNDARY`)
+
+An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. The same check runs as the command `omc public-check` (see below).
+
+What it checks before a write that sends text out:
+
+- `gh issue`, `gh pr`, `gh release` and `gh gist` writes (`create`, `edit`, `comment`, `review`, `close`, `merge`, `reopen`): the values of `--body`, `--title`, `--notes`, `--comment` and `--desc`, in the long form, with `=`, or attached to a short flag (`-b=x`, `-bx`); the file of `--body-file` and `--notes-file`; and the files of `gh gist create`. A leading `~/` in a file path is the home directory. Each file is read up to 256 KiB. The name given with `gh gist create -f` is not read as a file.
+- A `gh` write is found behind environment assignments (`GH_TOKEN=x gh ...`), the wrappers `env`, `command`, `exec`, `nohup`, `nice`, `time` and `sudo`, and an absolute path to `gh`. The PowerShell tool is checked the same way. Not checked: `bash -c "..."` and `xargs` (the text they pass to `gh` is not read).
+- `git push`: the added lines of each commit in `@{push}..HEAD` and the commit messages, when the remote matches `publicBoundary.publicRemotes`. The git calls are bounded by 2000 ms and read up to 64 MiB of output. A push whose commits cannot be read in time, or whose output is larger than that, is refused, since its text cannot be checked. Not checked: a push with no upstream (a first push of a branch, which has no `@{push}`); a refspec that names another branch than the checked `HEAD`; and the subcommands other than `push` (`git stash push` is not a push). `git commit -m` is not checked: a local commit does not leave the machine, and `git push` checks its message.
+- GitHub MCP writes: every GitHub MCP tool (`mcp__<server>__<tool>` where the server name holds `github`) whose tool name does not start with `get`, `list`, `search`, `read`, `view`, `fetch` or `download`. Every string value of its input is checked, at any depth (a `files` array included).
+
+The categories, all from the text owner `scripts/lib/public-safe-text.mjs`:
+
+| Category | What it recognizes |
+|----------|--------------------|
+| `credential` | A credential label (`Bearer`, `token`, `password`, `secret`) with a value, an `Authorization` header or assignment, a `Basic` value, a provider token shape (a `gh_`, `sk-`, `AKIA` prefix and similar), URL userinfo, a `PRIVATE KEY` block. |
+| `local_path` | An absolute path under `/Users`, `/home`, `/private`, `/tmp`, `/var`, `/etc` and similar roots, a Windows drive path or a UNC share. A `/Users/` segment inside a repository path (`src/models/Users/x.ts`) is not one. A home-relative `~/` path and a `path:` locator are not recognized by default. Lines of one diff hunk are checked together, and lines of different hunks are not joined. |
+| `org_marker` | A configured expression from `publicBoundary.orgMarkers`. None by default. |
+| `remote_location` | An `https://` or `file://` address. Recognized by the owner, not part of the public-boundary policy. |
+| `credential_word` | A bare `Bearer`, `password` or `secret` word. Recognized by the owner, not part of the public-boundary policy. |
+
+The policy rejects the first three categories (`credential`, `local_path`, `org_marker`). A plain URL and a bare credential word are not private here, so a documentation link is not denied.
+
+The denial reason names the category and the line, for example `[PUBLIC BOUNDARY] pushed diff of notes.md holds local_path at line 3`. It never contains the matched text.
+
+Configuration (`.omc-config.json` in the Claude config directory, section `publicBoundary`):
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `orgMarkers` | `[]` | Regular expressions that mark organization-internal text. |
+| `allowPrivateDocUrls` | `[]` | Regular expressions of documentation URLs that are not private: a matching `http(s)` URL is not read by any rule. |
+| `publicRemotes` | `[]` | Address patterns (`*` matches any run of characters) of remotes that the `git push` check covers. An empty list covers every remote. |
+
+An invalid section (a key that is not a list of strings, or an expression that does not compile) makes every checked write deny with a reason that says so. `omc public-check` exits with code 2 instead.
+
+`omc public-check` reads the same rules without a write:
+
+- `omc public-check` (default `--tracked`): the tracked files of the repository, binary files skipped. A tracked file under `.omc/state/` is reported by its path, since OMC state is not meant to be committed.
+- `omc public-check --staged`: the added lines of the staged diff.
+- `omc public-check --range <rev>`: the added lines of the diff against a revision, including the working tree.
+- `--json` prints `{ ok, findings }` with the file, line, category and reason of each finding. Text output prints `file:line category`.
+
+Exit codes: `0` clean, `1` findings, `2` error (not a repository, unreadable file, invalid configuration, more than one source).
+
+Limits, all by design. The guard covers the commands above only; a private text sent by `curl`, another CLI or a plain `Bash` command is not checked. The `git push` check relies on the upstream (`@{push}`): a push without an upstream is not checked. The owner is pattern-based: a secret in a shape it does not know is not recognized. The guard does not depend on the other pre-tool switches.
+
+#### Standing Consents (`permission-handler`, `pre-tool-enforcer.mjs`, `omc consent`)
+
+Opt-in advance approval of one exact subject, for a `PermissionRequest` that the host would otherwise show the user. With `OMC_STANDING_CONSENTS=1`:
+
+- A `Bash` command whose full text equals a consent is allowed. Shell metacharacters or extra text make it a different command, so no consent covers it.
+- An `Edit`, `Write`, `MultiEdit` or `NotebookEdit` call whose resolved path equals an `edit` consent is allowed.
+- A `WebFetch` call whose URL host equals a `webfetch` consent is allowed.
+
+A consent is granted only from a terminal: `omc consent grant --bash <command> | --edit <path> | --webfetch <host>`, with `--max-uses N` (default 1), `--ttl 2h` (optional term) and `--global` (every project, not only the current one). With the switch on, the command refuses inside a Claude Code session (when `CLAUDECODE` is set) and needs an interactive stdin and a typed `yes`; in either case it exits 2 and records nothing. With the switch off the grant runs as before. `omc consent list` shows each grant with its status and use count. `omc consent revoke <id>` ends the scope of that grant (its project or global scope, with the given command, path or host), so the other grants of the same scope stop too, the older ones included.
+
+A use is recorded under the consent-log lock before the allow is returned, so a failed or interrupted call still spends one use. A log that cannot be locked within one second decides nothing, and the normal permission flow asks. Deny rules still apply: a `PermissionRequest` exists only when the host would ask.
+
+The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`), never in a project. With the same switch, `pre-tool-enforcer.mjs` denies a direct write to it by name: `Write`, `Edit`, `MultiEdit` and `NotebookEdit` to the log (links followed), and a `Bash`, `PowerShell` or `Monitor` command that names the log in any letter case or contains `consent grant` (also as text of another command, such as a `git commit -m` that mentions it, by design). These are name checks. A write that reaches the log without naming it (a glob, a variable, a script the model writes and runs) is not denied, so the log is not sealed against the model.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_STANDING_CONSENTS` | (unset) | Only `1` enables consent use and the log protection. Any other value leaves them off. |
+
+The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
+
+Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory and is not resolved through links, unlike the log protection.
 
 #### Team Runtime Variables
 

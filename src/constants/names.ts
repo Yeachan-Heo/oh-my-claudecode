@@ -34,6 +34,7 @@ export const TOOL_CATEGORIES = {
   RESEARCH: 'research',
   SSH: 'ssh',
   IMAGE: 'image',
+  REPORT_METRIC: 'report-metric',
   DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',

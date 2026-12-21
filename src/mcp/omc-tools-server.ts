@@ -135,6 +135,7 @@ interface ToolNameFilterOptions {
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
   includeOutput?: boolean;
+  includeReportMetric?: boolean;
   includeDesktop?: boolean;
 }
 
@@ -155,6 +156,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeTaskList = true,
     includeAgentResult = true,
     includeOutput = true,
+    includeReportMetric = true,
     includeDesktop = true,
   } = options || {};
 
@@ -174,6 +176,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
   if (!includeOutput) excludedCategories.add(TOOL_CATEGORIES.OUTPUT);
+  if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   return excludedCategories;
 }

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -144,6 +144,33 @@ describe('plugin shipping surface transaction', () => {
     expect(result.stderr).toContain(
       'required generated runtime file is missing: bridge/claude-md-coordinator.cjs',
     );
+  });
+
+  it('fails closed when a declared session coordinator bundle is absent from a clean plugin checkout', () => {
+    const fixture = createFixture();
+    writeJson(join(fixture.root, 'package.json'), {
+      name: 'fixture-plugin',
+      version: '1.0.0',
+      type: 'module',
+      main: './dist/index.js',
+      bin: { fixture: './bridge/cli.cjs' },
+      files: ['dist/index.js', 'bridge/claude-md-coordinator.cjs', 'bridge/session-coordinator-mcp.cjs'],
+    });
+    git(fixture.root, ['add', 'package.json']);
+    git(fixture.root, ['commit', '--quiet', '-m', 'declare session coordinator bundle']);
+
+    const result = run(fixture.root, 'verify');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      'required generated runtime file is missing: bridge/session-coordinator-mcp.cjs',
+    );
+  });
+
+  it('ships the session coordinator bundle as a required package payload', () => {
+    const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { files: string[] };
+
+    expect(packageJson.files).toContain('bridge/session-coordinator-mcp.cjs');
   });
 
   it('fails closed when a reachable generated module is missing', () => {

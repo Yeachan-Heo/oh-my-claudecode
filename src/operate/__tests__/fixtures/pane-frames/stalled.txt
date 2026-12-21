@@ -1,0 +1,4 @@
+Claude Code
+⏺ Bash(npm test)
+  ⎿  Running…
+❯ 

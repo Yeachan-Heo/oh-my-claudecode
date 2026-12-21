@@ -298,7 +298,11 @@ function stringLeaves(value: unknown, maxLeaves: number = 24): string[] {
   return leaves;
 }
 
-export function extractTranscriptTexts(entry: Record<string, unknown>): string[] {
+/**
+ * The text of one transcript entry. With `visibleTextOnly`, only `text` blocks are returned: thinking, tool calls and
+ * tool results are left out, as an imported conversation needs the visible turns alone.
+ */
+export function extractTranscriptTexts(entry: Record<string, unknown>, options: { visibleTextOnly?: boolean } = {}): string[] {
   const texts: string[] = [];
   const message = entry.message as Record<string, unknown> | undefined;
   const content = message?.content;
@@ -310,11 +314,14 @@ export function extractTranscriptTexts(entry: Record<string, unknown>): string[]
       if (!block || typeof block !== 'object') continue;
       const record = block as Record<string, unknown>;
       const blockType = typeof record.type === 'string' ? record.type : undefined;
+      const isVisibleText = blockType === 'text' || (!options.visibleTextOnly && (blockType === 'thinking' || blockType === 'reasoning'));
 
-      if ((blockType === 'text' || blockType === 'thinking' || blockType === 'reasoning') && typeof record.text === 'string') {
+      if (isVisibleText && typeof record.text === 'string') {
         texts.push(record.text);
         continue;
       }
+
+      if (options.visibleTextOnly) continue;
 
       if (blockType === 'tool_result') {
         texts.push(...stringLeaves(record.content));
@@ -670,6 +677,7 @@ export async function searchSessionHistory(
 }
 
 export {
+  buildCurrentProjectTargets,
   encodeProjectPath,
   isWithinProject as __testingIsWithinProject,
   parseSinceSpec,
