@@ -167,7 +167,7 @@ function addFileHosts(
   scope: SshHostScope,
   path: string,
   userNames: Set<string>,
-): void {
+): boolean {
   let entries: unknown[];
   try {
     entries = readSshHostFileEntries(path);
@@ -175,7 +175,7 @@ function addFileHosts(
     console.error(
       `ssh host registry (${scope}) is ignored: ${error instanceof Error ? error.message : String(error)}`,
     );
-    return;
+    return false;
   }
   entries.forEach((raw, index) => {
     const rawName = rawEntryName(raw);
@@ -200,13 +200,14 @@ function addFileHosts(
     }
     hosts.set(check.entry.name, { ...check.entry, scope });
   });
+  return true;
 }
 
 /** Every valid host: the user registry first, then the project registry without the names the user registry holds. */
 export function loadSshHosts(workingDirectory?: string): SshHost[] {
   const hosts = new Map<string, SshHost>();
   const userNames = new Set<string>();
-  addFileHosts(hosts, 'user', userSshHostsPath(), userNames);
+  if (!addFileHosts(hosts, 'user', userSshHostsPath(), userNames)) return [];
   const projectPath = projectSshHostsPathOrWarn(workingDirectory);
   if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath, userNames);
   return [...hosts.values()];

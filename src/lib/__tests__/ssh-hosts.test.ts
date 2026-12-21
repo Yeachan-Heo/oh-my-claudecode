@@ -143,6 +143,15 @@ describe('loadSshHosts', () => {
     expect(warnings).toHaveLength(1);
   });
 
+  it('skips project hosts when the existing user registry cannot be loaded', () => {
+    mkdirSync(process.env.OMC_HOME as string, { recursive: true });
+    writeFileSync(join(process.env.OMC_HOME as string, 'ssh-hosts.json'), '{not json');
+    writeProjectHosts([{ name: 'prod', host: 'project.example.com' }]);
+    expect(loadSshHosts()).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('ssh host registry (user) is ignored');
+  });
+
   it('skips a duplicate name inside one file, keeping the first entry', () => {
     writeUserHosts([
       { name: 'prod', host: 'first.example.com' },
