@@ -94,6 +94,39 @@ describe('undoPatch after the files were edited again', () => {
     expect(() => undoPatch(undoDir, id as string, resolver)).toThrow(/a\.txt/);
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('hello\nmore\n');
   });
+
+  it('refuses to remove an added file edited between the preflight and the restoration', () => {
+    const { id } = applyPatch(patch(['*** Add File: a.txt', '+hello']), { root, undoDir, resolve: resolver });
+    let calls = 0;
+    const racing: PatchTargetResolver = (file, mustExist) => {
+      const target = resolver(file, mustExist);
+      calls += 1;
+      if (calls === 2) writeFileSync(join(root, 'a.txt'), 'edited after preflight\n');
+      return target;
+    };
+
+    expect(() => undoPatch(undoDir, id as string, racing)).toThrow(/Refusing to undo patch/);
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('edited after preflight\n');
+    expect(existsSync(join(undoDir, id as string, 'manifest.json'))).toBe(true);
+  });
+
+  it('refuses to overwrite an updated file edited between the preflight and the restoration', () => {
+    const { id } = applyPatch(
+      patch(['*** Update File: src/app.py', '@@', '-print("Hi")', '+print("Hello")']),
+      { root, undoDir, resolve: resolver },
+    );
+    let calls = 0;
+    const racing: PatchTargetResolver = (file, mustExist) => {
+      const target = resolver(file, mustExist);
+      calls += 1;
+      if (calls === 2) writeFileSync(join(root, 'src', 'app.py'), 'edited after preflight\n');
+      return target;
+    };
+
+    expect(() => undoPatch(undoDir, id as string, racing)).toThrow(/Refusing to undo patch/);
+    expect(readFileSync(join(root, 'src', 'app.py'), 'utf8')).toBe('edited after preflight\n');
+    expect(existsSync(join(undoDir, id as string, 'manifest.json'))).toBe(true);
+  });
 });
 
 describe('undoPatch', () => {

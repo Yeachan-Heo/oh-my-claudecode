@@ -9,7 +9,13 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { join, relative } from 'path';
 import { PatchError } from './parser.js';
 import type { PatchTargetResolver, PlannedChange } from './plan.js';
-import { removeProjectFile, writeProjectFile } from './project-files.js';
+import {
+  PlannedFileChangedError,
+  removePlannedFile,
+  snapshotProjectFile,
+  writePlannedFile,
+  type PlannedFile,
+} from './project-files.js';
 
 const MANIFEST = 'manifest.json';
 const RECORD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -30,11 +36,6 @@ export interface UndoManifest {
 
 function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
-}
-
-/** sha256 of the file at `path`, or null when there is no file. */
-function currentHash(path: string): string | null {
-  return existsSync(path) ? sha256(readFileSync(path)) : null;
 }
 
 /** Writes the record of `changes` under `<undoDir>/<id>/`. A failure leaves no record behind. */
@@ -102,11 +103,13 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
         'a patch does not undo through a link to another file',
     );
   }
-  const changedSince = manifest.files.filter((entry, index) => {
-    const current = currentHash(targets[index].path);
+  const snapshots: PlannedFile[] = targets.map((target) => snapshotProjectFile(target.path));
+  const accepted = manifest.files.map((entry, index) => {
+    const current = snapshots[index] === null ? null : sha256(readFileSync(targets[index].path));
     const original = entry.copy === null ? null : sha256(readFileSync(join(dir, entry.copy)));
-    return current !== entry.after && current !== original;
+    return current === entry.after || current === original ? { current } : null;
   });
+  const changedSince = manifest.files.filter((_, index) => accepted[index] === null);
   if (changedSince.length > 0) {
     throw new PatchError(
       `Refusing to undo patch ${id}: ${changedSince.map((entry) => entry.path).join(', ')} changed after the patch; ` +
@@ -114,13 +117,27 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
     );
   }
   const restored: string[] = [];
-  for (const entry of [...manifest.files].reverse()) {
+  for (let index = manifest.files.length - 1; index >= 0; index--) {
+    const entry = manifest.files[index];
     const target = resolve(entry.path, false);
     if (target.symlink) {
       throw new PatchError(`Refusing to undo patch ${id}: ${entry.path} is a symbolic link`);
     }
-    if (entry.copy === null) removeProjectFile(target.path);
-    else writeProjectFile(target.path, readFileSync(join(dir, entry.copy)), entry.mode);
+    const current = existsSync(target.path) ? sha256(readFileSync(target.path)) : null;
+    if (current !== accepted[index]?.current) {
+      throw new PatchError(
+        `Refusing to undo patch ${id}: ${entry.path} changed while the undo was running; run undo again`,
+      );
+    }
+    try {
+      if (entry.copy === null) removePlannedFile(target.path, snapshots[index]);
+      else writePlannedFile(target.path, readFileSync(join(dir, entry.copy)), entry.mode, snapshots[index]);
+    } catch (error) {
+      if (error instanceof PlannedFileChangedError) {
+        throw new PatchError(`Refusing to undo patch ${id}: ${error.message}`);
+      }
+      throw error;
+    }
     restored.push(entry.path);
   }
   removeUndoRecord(undoDir, id);
