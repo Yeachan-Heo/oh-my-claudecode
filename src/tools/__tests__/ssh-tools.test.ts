@@ -249,6 +249,16 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     expect(result.content[0].text).toContain('ssh could not connect');
   });
 
+  it('reports OpenSSH negotiation failures at exit 255 as a connection failure', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh(
+      "echo 'Unable to negotiate with 127.0.0.1 port 22: no matching key exchange method found. Their offer: diffie-hellman-group1-sha1' >&2; exit 255",
+    );
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ssh could not connect');
+  });
+
   it('reports OpenSSH disconnect diagnostics at exit 255 as a connection failure', async () => {
     storeHostInfo({ os: 'linux', shell: 'bash' });
     installFakeSsh(

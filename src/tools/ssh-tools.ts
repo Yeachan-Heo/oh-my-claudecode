@@ -36,7 +36,7 @@ const HOST_KEY_FAILED = 'Host key verification failed';
  * status alone does not make a run a connection failure.
  */
 const SSH_CONNECT_FAILURE_PATTERN =
-  /^(?:ssh: |ssh_exchange_identification:|kex_exchange_identification:|Host key verification failed\.|(?:\S+: )?Permission denied \(|Received disconnect from |Disconnected from |Connection (?:closed|refused|reset|timed out)|No route to host|Network is unreachable)/m;
+  /^(?:ssh: |ssh_exchange_identification:|kex_exchange_identification:|Host key verification failed\.|(?:\S+: )?Permission denied \(|Received disconnect from |Disconnected from |Unable to negotiate with |Connection (?:closed|refused|reset|timed out)|No route to host|Network is unreachable)/m;
 
 const SSH_EXEC_DESCRIPTION = [
   'Runs one command on a host from the ssh host registry. Pass the registry name in host, never an address.',
