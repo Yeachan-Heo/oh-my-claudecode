@@ -30,7 +30,7 @@ import {
   search as searchOutputs,
 } from '../../scripts/lib/fts-store.mjs';
 import { OUTPUT_INDEX_NAME, OUTPUT_RETENTION_DAYS } from '../../scripts/lib/tool-output-compress.mjs';
-import { resolveWikiRoot } from './wiki-tools.js';
+import { resolveWikiRoot } from './wiki-root.js';
 
 export const RECALL_SCOPES = ['notepad', 'project-memory', 'wiki', 'shared-memory', 'outputs', 'sessions'] as const;
 export type RecallScope = (typeof RECALL_SCOPES)[number];

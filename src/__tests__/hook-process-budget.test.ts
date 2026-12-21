@@ -53,33 +53,35 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // PostToolUse counts observation-capture.mjs (OMC_OBSERVATIONS=1 or OMC_MEMORY_REMOTE_INGEST=1, default off) on top of its three
 // Worker hooks: +2 on Linux, +3 on Windows. It is async and starts for every tool call, whatever the switch.
 const EXPECTED_LINUX: Record<string, number> = {
-  UserPromptSubmit: 3,
+  UserPromptSubmit: 5,
   SessionStart: 6,
   PreToolUse: 6,
   PermissionRequest: 1,
-  PostToolUse: 7,
-  PostToolUseFailure: 2,
+  PostToolUse: 9,
+  PostToolUseFailure: 4,
   SubagentStart: 2,
   SubagentStop: 4,
-  PreCompact: 1,
+  PreCompact: 3,
+  PostCompact: 2,
   InstructionsLoaded: 2,
-  Stop: 10, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 12, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
-  UserPromptSubmit: 3,
+  UserPromptSubmit: 6,
   SessionStart: 9,
   PreToolUse: 8,
   PermissionRequest: 1,
-  PostToolUse: 9,
-  PostToolUseFailure: 3,
+  PostToolUse: 12,
+  PostToolUseFailure: 6,
   SubagentStart: 3,
   SubagentStop: 6,
-  PreCompact: 1,
+  PreCompact: 4,
+  PostCompact: 3,
   InstructionsLoaded: 3,
-  Stop: 14, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 17, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
 };
@@ -137,8 +139,12 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
   });
 
-  it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {
-    expect(HOOKS.hooks).not.toHaveProperty('PostCompact');
+  it('registers only the recall script on PostCompact', () => {
+    const targets = (HOOKS.hooks.PostCompact ?? [])
+      .flatMap(entry => entry.hooks)
+      .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
+
+    expect(targets).toEqual(['scripts/memory-recall.mjs']);
   });
 
   it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {

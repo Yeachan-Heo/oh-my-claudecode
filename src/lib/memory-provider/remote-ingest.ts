@@ -12,7 +12,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
-import { isOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
+import { offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off-record-gate.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { atomicWriteFileSync } from '../atomic-write.js';
@@ -252,7 +252,8 @@ export async function captureRemoteEvent(input: {
     const now = input.now ?? Date.now();
     const envelope = remoteEnvelopeOf(input.payload, input.root, now);
     if (envelope === null) return;
-    if (await isOffRecord(envelope.session_id, input.root)) return;
+    // An off-record session (OMC_OFF_RECORD=1 and its marker) sends nothing.
+    if (offRecordSwitchOn(input.env ?? process.env) && offRecordMarkedSync(envelope.session_id, input.env ?? process.env)) return;
     const line = JSON.stringify(envelope);
     if (Buffer.byteLength(line, 'utf8') > ENVELOPE_BYTES) {
       appendRow(input.root, { ts: new Date(now).toISOString(), session_id: envelope.session_id, event: 'remote_dropped', reason: 'oversize' });
