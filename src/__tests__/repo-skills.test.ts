@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -45,9 +45,11 @@ describe('repo-health skill', () => {
     expect(readSkill('repo-health')).toContain('gemini-cli/tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md');
   });
 
-  it('runs the collector through the host-substituted, quoted skill directory', () => {
+  it('runs the collector through the skill-directory lookup with plugin-root fallbacks', () => {
     const body = readSkill('repo-health');
-    expect(body).toContain('node "${CLAUDE_SKILL_DIR}/scripts/collect-metrics.mjs"');
+    expect(body).toContain('"${CLAUDE_PLUGIN_ROOT:-}/skills/repo-health"');
+    expect(body).toContain('"${OMC_PLUGIN_ROOT:-}/skills/repo-health"');
+    expect(body).toContain('node "$H/scripts/collect-metrics.mjs"');
     expect(body).not.toContain('{skill_dir}');
   });
 });
@@ -88,6 +90,7 @@ function writeFakeGh(
 ): void {
   mkdirSync(dir, { recursive: true });
   const prBody = (rows: unknown[]) => `cat <<'EOF'\n${JSON.stringify(rows)}\nEOF`;
+  const argsLog = join(dir, 'args.log');
   const prOutput = pulls === null
     ? 'exit 1'
     : `case "$*" in
@@ -99,6 +102,7 @@ function writeFakeGh(
         ;;
     esac`;
   const script = `#!/bin/sh
+printf '%s\\n' "$*" >> '${argsLog}'
 case "$1 $2" in
   "issue list")
     cat <<'EOF'
@@ -241,5 +245,52 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     });
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, `${utcDate},4,3,0,,2`]);
+  });
+
+  it('bounds the merged pull request search to the requested UTC window', () => {
+    const boundsDir = join(root, 'gh-bounds');
+    writeFakeGh(boundsDir, {
+      open: MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'OPEN'),
+      merged: MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'MERGED'),
+    });
+    const out = join(root, 'bounds.csv');
+    const result = runCollector(boundsDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    const args = readFileSync(join(boundsDir, 'args.log'), 'utf8').trim().split('\n');
+    const mergedArgs = args.find((line) => line.includes('--state merged'));
+    expect(mergedArgs).toContain('--search merged:2026-12-10..2026-12-16');
+  });
+
+  it('resolves and runs the collector from the plugin root when CLAUDE_SKILL_DIR is absent', () => {
+    const lookup = readSkill('repo-health').match(/^\s*for H in .*repo-health.*$/m)?.[0]?.trim();
+    expect(lookup).toBeDefined();
+    const out = join(root, 'compacted.csv');
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      CLAUDE_PLUGIN_ROOT: REPO_ROOT,
+      OUT: out,
+    };
+    delete env.CLAUDE_SKILL_DIR;
+    delete env.OMC_PLUGIN_ROOT;
+    const result = spawnSync('bash', ['-e', '-c', `${lookup}\nnode "$H/scripts/collect-metrics.mjs" --out "$OUT" --date 2026-12-16`], {
+      encoding: 'utf8',
+      env,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('runs from the standalone installer layout with its bundled helpers', () => {
+    const standalone = join(root, 'standalone');
+    const skillDir = join(standalone, 'skills', 'repo-health');
+    cpSync(join(SKILLS_DIR, 'repo-health'), skillDir, { recursive: true });
+    const out = join(root, 'standalone.csv');
+    const result = spawnSync(process.execPath, [join(skillDir, 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 });
