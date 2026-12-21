@@ -288,6 +288,48 @@ describe('session audit bundle', () => {
     expect(snapshots).not.toContain('.env.tracked');
   });
 
+  it('keeps tracked diff contents when --cwd is a repository subdirectory', () => {
+    const repo = join(root, 'repo-subdir-diff');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'src', 'app.js'), 'export const before = 1;\n');
+    git('add', 'src/app.js');
+    git('commit', '-q', '-m', 'base');
+    writeFileSync(join(repo, 'src', 'app.js'), 'export const subdirDiffMarker = 2;\n');
+    const sid = 'sess-subdir-diff';
+    writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Zmień plik.' } }) + '\n');
+    const r = run(['--session', sid, '--cwd', join(repo, 'src')], { env: { OMC_STATE_DIR: join(root, 'state-subdir-diff') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(textOf(bundle.workspace.diff)).toContain('subdirDiffMarker');
+  });
+
+  it('snapshots session-written artifacts that git ignores', () => {
+    const repo = join(root, 'repo-ignored-artifact');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, '.gitignore'), 'reports/\n');
+    git('add', '.gitignore');
+    git('commit', '-q', '-m', 'ignore reports');
+    mkdirSync(join(repo, 'reports'), { recursive: true });
+    writeFileSync(join(repo, 'reports', 'result.md'), 'ignoredArtifactMarker\n');
+    const sid = 'sess-ignored-artifact';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Zapisz raport.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: 'reports/result.md' } }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-ignored-artifact') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    const untracked = bundle.workspace.untracked.map((entry) => textOf(entry.path));
+    expect(untracked).not.toContain('reports/result.md');
+    const snapshot = bundle.artifactSnapshots.find((entry) => textOf(entry.path) === 'reports/result.md');
+    expect(snapshot, 'the ignored session artifact is snapshotted').toBeDefined();
+    expect(textOf(snapshot.content)).toContain('ignoredArtifactMarker');
+  });
+
   it('keeps task notifications out of user requests and retains them as evidence', () => {
     const sid = 'sess-notify';
     const notification = '<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n<summary>Background agent finished.</summary>\n</task-notification>';

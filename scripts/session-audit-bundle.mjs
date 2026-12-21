@@ -145,11 +145,15 @@ function isCredentialAuditPath(raw, cwd) {
 }
 
 function diffOf(cwd) {
-  const listed = gitOut(cwd, ['--literal-pathspecs', 'diff', '--name-only', '--no-renames', '-z', 'HEAD']);
+  // Diff output and pathspec arguments are repository-root-relative; run both passes from the root so a workspace
+  // cwd below the root does not interpret those paths as relative to the subdirectory.
+  const top = gitOut(cwd, ['rev-parse', '--show-toplevel']);
+  const root = top && top.trim() ? resolve(top.trim()) : cwd;
+  const listed = gitOut(root, ['--literal-pathspecs', 'diff', '--name-only', '--no-renames', '-z', 'HEAD']);
   if (listed === null) return '';
-  const paths = listed.split('\0').filter((rel) => rel && !isCredentialAuditPath(rel, cwd));
+  const paths = listed.split('\0').filter((rel) => rel && !isCredentialAuditPath(rel, root));
   if (paths.length === 0) return '';
-  return gitOut(cwd, ['--literal-pathspecs', 'diff', 'HEAD', '--', ...paths]) ?? '';
+  return gitOut(root, ['--literal-pathspecs', 'diff', 'HEAD', '--', ...paths]) ?? '';
 }
 
 // Contents of untracked files in a git workspace: `git diff HEAD` omits them. Generated audit files under the excluded
@@ -209,16 +213,16 @@ function artifactSnapshotsOf(cwd, entries, workspace) {
     if (candidates.length >= LIMITS.artifactSnapshots) break;
   }
   if (candidates.length === 0) return [];
-  let tracked = null;
-  if (workspace.kind === 'git') {
-    const listed = gitOut(cwd, ['ls-files', '-z', '--', ...candidates.map((c) => c.rel)]);
-    tracked = new Set((listed ?? '').split('\0').filter(Boolean).map((p) => p.split('\\').join('/')));
-  }
+  // Files already embedded in workspace.untracked need no duplicate snapshot; tracked and ignored files do.
+  const captured = new Set((workspace.untracked ?? []).map((entry) => {
+    const value = entry && typeof entry === 'object' ? entry.path : '';
+    return Array.isArray(value) ? value.join('') : String(value ?? '');
+  }));
   const snapshots = [];
   let used = 0;
   for (const candidate of candidates) {
     if (snapshots.length >= LIMITS.artifactSnapshots || used >= LIMITS.artifactSnapshotChars) break;
-    if (tracked && !tracked.has(candidate.rel)) continue;
+    if (captured.has(candidate.rel)) continue;
     if (verifyPath(candidate.rel, cwd).refusal) continue;
     let info;
     try { info = lstatSync(candidate.full); } catch { continue; }

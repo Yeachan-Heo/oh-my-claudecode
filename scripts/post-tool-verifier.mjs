@@ -543,15 +543,20 @@ const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
   /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+passed\b/i,
   /\b\d+\s+(?:passed|passing)\s+in\b/i,
   /\b\d+\s+passing\b/i,
-  /^\s*PASS\b/m,
-  /^\s*ok\s+\S+/m,
+  /^\s*ok\s+\S+\s+(?:\(cached\)|\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h)(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))*)(?:\s+\[[^\]]*\])?\s*$/m,
   /\bTest result: ok\./i,
   /\bAll tests passed\b/i,
   /\bBUILD SUCCESS\b/,
   /\bPassed!\b/,
-  /#\s+pass\s+[1-9]\d*\b/i,
   /^(?:Error: )?Exit code:?\s*0\s*$/m,
 ];
+
+// TAP streams individual `ok N - name` lines before the run ends; only a plan/tests footer plus a positive pass
+// summary is whole-run completion evidence.
+function hasTapSuccessSummary(text) {
+  if (!/^\s*#\s*pass\s+[1-9]\d*\b/im.test(text)) return false;
+  return /^\s*1\.\.\d+\s*$/m.test(text) || /^\s*#\s*tests?\s+\d+\b/im.test(text);
+}
 
 function tddBackgroundReadOutcome(rawResponse, fallbackText) {
   const outcome = tddBashOutcome(rawResponse, fallbackText);
@@ -561,10 +566,18 @@ function tddBackgroundReadOutcome(rawResponse, fallbackText) {
   if (outcome.failed || TDD_BACKGROUND_READ_FAILURE_PATTERNS.some((pattern) => pattern.test(failureText))) {
     return { ...outcome, failed: true, terminal: true };
   }
-  if (TDD_BACKGROUND_READ_SUCCESS_PATTERNS.some((pattern) => pattern.test(failureText))) {
+  if (TDD_BACKGROUND_READ_SUCCESS_PATTERNS.some((pattern) => pattern.test(failureText)) || hasTapSuccessSummary(failureText)) {
     return { ...outcome, failed: false, terminal: true };
   }
   return { ...outcome, failed: false, terminal: false };
+}
+
+// A launch announcement may name only its output file; derive a stable mapping key from the output file name.
+function taskIdFromBackgroundOutputPath(outputPath) {
+  if (typeof outputPath !== 'string' || !outputPath.trim()) return null;
+  const name = basename(outputPath.trim());
+  if (!name) return null;
+  return name.replace(/\.(?:output|out)$/i, '') || name;
 }
 
 // Detect whether a tool call was actually backgrounded.
@@ -1560,9 +1573,10 @@ async function main() {
           const command = typeof toolInput.command === 'string' ? toolInput.command : '';
           if (isBackgroundToolInvocation(toolInput)) {
             const launchText = tddResponseText(rawResponse, clippedToolOutput);
-            const taskId = tddBackgroundTaskIdOfLaunch(launchText);
+            const outputPath = tddBackgroundOutputPathOfLaunch(launchText);
+            const taskId = tddBackgroundTaskIdOfLaunch(launchText) || taskIdFromBackgroundOutputPath(outputPath);
             if (taskId && isTestCommand(command)) {
-              backgroundLaunch = { taskId, command, outputPath: tddBackgroundOutputPathOfLaunch(launchText) };
+              backgroundLaunch = { taskId, command, outputPath };
             }
           } else {
             const outcome = tddBashOutcome(rawResponse, clippedToolOutput);

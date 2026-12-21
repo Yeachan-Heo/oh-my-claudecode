@@ -441,6 +441,52 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the explicit failed test summary records red').toBe(false);
   });
 
+  it('does not record red when the accepted leading cd setup fails before tests run', () => {
+    editTest();
+    runHook('post-tool-use-failure.mjs', {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: 'cd missing-dir && node --test' },
+      error: 'Error: Exit code 1\nbash: line 1: cd: missing-dir: No such file or directory',
+      is_interrupt: false,
+    }, STRICT);
+    expect(preEditSource().denied, 'a failed cd setup is not a red test run').toBe(true);
+    FAIL_BASH('cd pkg && npm test', STRICT);
+    expect(preEditSource().denied, 'an accepted test command that actually exits 1 still records red').toBe(false);
+  });
+
+  it('retains a background test mapping announced only with its output file', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'npx vitest run', run_in_background: true },
+      tool_response: 'Command running in background. Output is being written to: /tmp/tasks/abcdef123456.output',
+    }, STRICT);
+    READ_FILE('/tmp/tasks/abcdef123456.output', PASS, STRICT);
+    expect(preEditSource().denied, 'the completed pass read records green and refuses the source edit').toBe(true);
+  });
+
+  it('does not consume a background TAP mapping on an individual subtest success', () => {
+    editTest();
+    FAIL_BASH('node --test', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('node --test', 'bg-tap-stream', STRICT);
+    READ_FILE('/tmp/bg-tap-stream.output', 'TAP version 13\nok 1 - first\n', STRICT);
+    expect(preEditSource().denied, 'an individual ok line is not a whole-run result').toBe(false);
+    READ_FILE('/tmp/bg-tap-stream.output', 'TAP version 13\nok 1 - first\nnot ok 2 - second\n1..2\n# pass 1\n# fail 1', STRICT);
+    expect(preEditSource().denied, 'the final failing TAP output still records red').toBe(false);
+  });
+
+  it('records green for a complete TAP background run', () => {
+    editTest();
+    START_BACKGROUND_BASH('node --test', 'bg-tap-complete', STRICT);
+    READ_FILE('/tmp/bg-tap-complete.output', 'TAP version 13\nok 1 - first\n1..1\n# tests 1\n# pass 1\n# fail 0', STRICT);
+    expect(preEditSource().denied, 'the whole-run TAP pass summary records green').toBe(true);
+  });
+
   it('records green for a completed background Go test run', () => {
     editTest();
     FAIL_BASH('go test ./...', STRICT);
