@@ -21,7 +21,11 @@ export default defineConfig({
       'tests/**/*.bench.ts',
       'tests/**/*.{test,spec}.ts',
     ],
-    exclude: ['node_modules', 'dist', '.omc'],
+    exclude: [
+      'node_modules', 'dist', '.omc',
+      // Registered with node:test by test:native-fusion.
+      'tests/native-fusion/host-routing.test.ts',
+    ],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],
