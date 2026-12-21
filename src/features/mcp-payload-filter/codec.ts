@@ -91,7 +91,9 @@ function mapValue(value: unknown, transform: (text: string) => string): unknown 
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(record)) {
       const outKey = PROTOCOL_KEYS.has(key) ? key : transform(key);
-      out[outKey] = isBinaryField(record, key) && typeof item === 'string' ? item : mapValue(item, transform);
+      const outValue = isBinaryField(record, key) && typeof item === 'string' ? item : mapValue(item, transform);
+      // Define the key as an own data property so an own `__proto__` key stays a field instead of changing the prototype.
+      Object.defineProperty(out, outKey, { value: outValue, enumerable: true, writable: true, configurable: true });
     }
     return out;
   }

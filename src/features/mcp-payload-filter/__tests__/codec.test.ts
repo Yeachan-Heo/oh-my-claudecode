@@ -140,4 +140,18 @@ describe('encodeValue and decodeValue', () => {
       none: null,
     });
   });
+
+  it('keeps an own __proto__ key as a data property instead of changing the prototype', () => {
+    const encoded = encodeValue(JSON.parse('{"__proto__":{"owner":"Acme"},"x":"acme"}'), matcher) as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(encoded, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(encoded)).toBe(Object.prototype);
+    expect(encoded['__proto__']).toEqual({ owner: '[[x:41636d65]]' });
+
+    const decoded = decodeValue(JSON.parse('{"__proto__":{"owner":"[[x:41636d65]]"},"x":"[[x:41636d65]]"}'), matcher) as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(decoded, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype);
+    expect(decoded['__proto__']).toEqual({ owner: 'Acme' });
+
+    expect(({} as Record<string, unknown>).owner).toBeUndefined();
+  });
 });
