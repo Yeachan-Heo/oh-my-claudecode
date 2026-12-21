@@ -49,6 +49,13 @@ try {
   throw e;
 }
 const profile = loaded.profile;
+// A main session refuses a translated wire format by default (exit 2): the tool-use probe for a local model (docs/PROVIDER-WORKERS.md,
+// "Local OpenAI-compatible endpoints") sets OMC_PROVIDER_TRANSLATED_MAIN=1 for its own session, and this launcher reads that variable here.
+// Nothing records a probe result; the owner sets the variable to allow a translated main session. Background tasks and workers keep the
+// translation. The variable is removed from the session by the variable allow-list.
+if (process.env.OMC_PROVIDER_TRANSLATED_MAIN !== '1' && Object.values(profile.models).some((entry) => entry && typeof entry === 'object' && entry.wireApi && entry.wireApi !== 'anthropic')) {
+  fail(2, 'a model with wireApi other than anthropic is not allowed in the main session without OMC_PROVIDER_TRANSLATED_MAIN=1 (set by the tool-use probe for its own session); start aborted');
+}
 // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
 if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) fail(3, 'the profile has a subscription account (oauth-token): it starts only through the account gateway; start aborted');
 const helperPath = join(__dirname, 'provider-key-helper.cjs');

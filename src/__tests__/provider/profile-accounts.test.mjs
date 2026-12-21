@@ -224,4 +224,28 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     const env = withFallback(join(tmp.dir, 'fallback-chain'), { enabled: true, fallbackProfile: 'backup' }, { enabled: true, fallbackProfile: 'acme' });
     expect(codeOf(() => profile.loadProfile(env))).toMatchObject({ code: 'bad_field', exit: 2 });
   });
+
+  it('apiKey none on an account with accountPool.enabled is a bad_field error with exit 2 that names the accounts field (the pool needs a key for each account)', () => {
+    const dir = join(tmp.dir, 'none-pool');
+    const { file, env } = writeAccounts(dir, [account('only', { none: true })]);
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.acme.baseUrl = LOOPBACK;
+    doc.profiles.acme.accountPool = { enabled: true };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const result = codeOf(() => profile.loadProfile(env));
+    expect(result).toMatchObject({ code: 'bad_field', exit: 2 });
+    expect(result.message).toContain('accounts');
+  });
+
+  it('a fallback profile with a keyless account is a bad_field error with exit 2 that names fallbackProfile (the fallback pool needs a key)', () => {
+    const env = withFallback(join(tmp.dir, 'fallback-keyless'), { enabled: true, fallbackProfile: 'backup' });
+    const file = env.OMC_PROVIDER_PROFILES_FILE;
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.backup.accounts = [account('only', { none: true })];
+    doc.profiles.backup.baseUrl = LOOPBACK;
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const result = codeOf(() => profile.loadProfile(env));
+    expect(result).toMatchObject({ code: 'bad_field', exit: 2 });
+    expect(result.message).toContain('accountPool.fallbackProfile');
+  });
 });

@@ -238,9 +238,13 @@ function toResponsesRequest(body, ids) {
 
 // The provider request for an Anthropic request body: { path, body } with path relative to the provider base URL.
 // Fields without a provider equivalent (thinking, cache_control, metadata, output_config except effort) are not copied.
+// A model id may carry a local/ prefix so that the profile can name a local server's model; the server knows the id without it.
+// The rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
+const LOCAL_PREFIX = 'local/';
 function prepareRequest(wireApi, body, ids) {
-  if (wireApi === 'responses') return { path: PATHS.responses, body: toResponsesRequest(body, ids) };
-  if (wireApi === 'chat-completions') return { path: PATHS['chat-completions'], body: toChatRequest(body, ids) };
+  const sent = typeof body.model === 'string' && body.model.startsWith(LOCAL_PREFIX) ? { ...body, model: body.model.slice(LOCAL_PREFIX.length) } : body;
+  if (wireApi === 'responses') return { path: PATHS.responses, body: toResponsesRequest(sent, ids) };
+  if (wireApi === 'chat-completions') return { path: PATHS['chat-completions'], body: toChatRequest(sent, ids) };
   throw new WireError(`wireApi "${wireApi}" needs no translation`);
 }
 

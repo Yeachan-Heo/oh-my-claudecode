@@ -154,6 +154,77 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(load('http://llm.acme.example/anthropic').message).toMatch(/https URL/);
   });
 
+  it('apiKey none: a loopback or private network base URL loads without a key, any other host is refused with the field name apiKey', () => {
+    let index = 0;
+    const loadWith = (baseUrl, apiKey) => {
+      index += 1;
+      const { env } = writeProfile(join(tmp.dir, `none-${index}`), { baseUrl, apiKey });
+      return { env, error: codeOf(() => profile.loadProfile(env)) };
+    };
+    for (const accepted of ['http://192.168.1.5:8000/v1', 'http://10.1.2.3/v1', 'http://172.16.0.9:8000', 'http://172.31.255.1/v1', 'http://127.0.0.1:8000/v1', 'https://127.0.0.1:8443/v1']) {
+      expect(loadWith(accepted, { none: true }).error, accepted).toBeNull();
+    }
+    for (const refused of ['https://example.com/v1', 'http://172.32.0.1/v1', 'http://8.8.8.8/v1', 'http://10.evil.example/v1']) {
+      expect(loadWith(refused, { none: true }).error, refused).toMatchObject({ code: 'bad_field', exit: 2, message: expect.stringContaining('apiKey') });
+    }
+    const kept = loadWith('http://192.168.1.5:8000/v1', { none: true });
+    expect(profile.accountsOf(profile.loadProfile(kept.env).profile)[0].key).toEqual({ none: true });
+    expect(loadWith('http://192.168.1.5:8000/v1', { env: 'K' }).error).toMatchObject({ code: 'bad_field', exit: 2, message: expect.stringContaining('baseUrl') });
+    expect(loadWith('https://example.com/v1', { none: false }).error).toMatchObject({ code: 'bad_field', exit: 2, message: expect.stringContaining('apiKey') });
+  });
+
+  it('extraHeaders and extraBody: the headers and fields the gateway sets itself exit 2 with their name; other values are accepted', () => {
+    for (const name of ['authorization', 'x-api-key', 'host', 'content-length']) {
+      const { env } = writeProfile(join(tmp.dir, `xh-${name}`), { extraHeaders: { [name]: 'v' } });
+      const error = codeOf(() => profile.loadProfile(env));
+      expect(error, name).toMatchObject({ code: 'bad_field', exit: 2 });
+      expect(error.message, name).toContain(`extraHeaders.${name}`);
+    }
+    for (const name of ['model', 'messages', 'stream']) {
+      const { env } = writeProfile(join(tmp.dir, `xb-${name}`), { extraBody: { [name]: 'v' } });
+      const error = codeOf(() => profile.loadProfile(env));
+      expect(error, name).toMatchObject({ code: 'bad_field', exit: 2 });
+      expect(error.message, name).toContain(`extraBody.${name}`);
+    }
+    const bad = writeProfile(join(tmp.dir, 'xh-newline'), { extraHeaders: { 'x-team': 'a\nb' } });
+    expect(codeOf(() => profile.loadProfile(bad.env))).toMatchObject({ code: 'bad_field', exit: 2 });
+    for (const [label, value] of [['non-latin1', '\u0142'], ['control', '\u0001'], ['line-separator', '\u2028']]) {
+      const unsendable = writeProfile(join(tmp.dir, `xh-${label}`), { extraHeaders: { 'x-team': value } });
+      const error = codeOf(() => profile.loadProfile(unsendable.env));
+      expect(error, label).toMatchObject({ code: 'bad_field', exit: 2 });
+      expect(error.message, label).toContain('extraHeaders.x-team');
+    }
+    const latin1 = writeProfile(join(tmp.dir, 'xh-latin1'), { extraHeaders: { 'x-team': 'caf\u00e9\ttea' } });
+    expect(profile.loadProfile(latin1.env).profile.extraHeaders).toEqual({ 'x-team': 'caf\u00e9\ttea' });
+    const ok = writeProfile(join(tmp.dir, 'xb-ok'), { extraBody: { top_k: 20 }, extraHeaders: { 'x-team': 'alpha' } });
+    const loaded = profile.loadProfile(ok.env).profile;
+    expect(loaded.extraBody).toEqual({ top_k: 20 });
+    expect(loaded.extraHeaders).toEqual({ 'x-team': 'alpha' });
+    expect(profile.loadProfile(writeProfile(join(tmp.dir, 'xb-none')).env).profile.extraBody).toEqual({});
+  });
+
+  it('sessionAffinityHeader: off by default; a header name is accepted; a name the gateway sets itself or a malformed name exits 2', () => {
+    expect(profile.loadProfile(writeProfile(join(tmp.dir, 'aff-default')).env).profile.sessionAffinityHeader).toBeNull();
+    const ok = writeProfile(join(tmp.dir, 'aff-ok'), { sessionAffinityHeader: 'x-litellm-session-id' });
+    expect(profile.loadProfile(ok.env).profile.sessionAffinityHeader).toBe('x-litellm-session-id');
+    for (const name of ['authorization', 'content-length', 'bad name']) {
+      const { env } = writeProfile(join(tmp.dir, `aff-${name.replace(/ /g, '_')}`), { sessionAffinityHeader: name });
+      const error = codeOf(() => profile.loadProfile(env));
+      expect(error, name).toMatchObject({ code: 'bad_field', exit: 2 });
+      expect(error.message, name).toContain('sessionAffinityHeader');
+    }
+  });
+
+  it('models.<tier>.pricing is not a profile field: it is ignored with a warning and the loaded tier carries no pricing', () => {
+    const priced = writeProfile(join(tmp.dir, 'price-ignored'), {
+      models: { sonnet: { id: 'acme-large[1m]', pricing: { input: 3, output: 15 } } },
+    });
+    const warnings = [];
+    const { profile: loaded } = profile.loadProfile(priced.env, { onWarning: (text) => warnings.push(text) });
+    expect(loaded.models.sonnet).not.toHaveProperty('pricing');
+    expect(warnings.join('\n')).toContain('models.sonnet.pricing');
+  });
+
   it('rejects wrong types and ranges with exit 2 and the field name in the message', () => {
     const bad = [
       [{ limits: { maxSessions: -1 } }, 'limits.maxSessions'],
@@ -225,6 +296,14 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(profile.advisorModel(p, { OMC_PROVIDER_ADVISOR_MODEL: 'fable' })).toBe('fable');
     expect(profile.advisorModel({ ...p, advisor: { ...p.advisor, models: ['opus', 'sonnet'] } }, { OMC_PROVIDER_ADVISOR_MODEL: 'fable' })).toBeNull();
     expect(profile.advisorModel(p, { OMC_PROVIDER_ADVISOR_MODEL: 'gpt-fixture' })).toBeNull();
+  });
+
+  it('the local example loads: a keyless Ollama profile on loopback with the chat-completions wire format', () => {
+    const example = fileURLToPath(new URL('../../../examples/provider/local-openai.providers.jsonc', import.meta.url));
+    const loaded = profile.loadProfile({ OMC_PROVIDER_PROFILES_FILE: example }, { onWarning: () => {} });
+    expect(profile.isKeyless(loaded.profile)).toBe(true);
+    expect(loaded.profile.baseUrl).toBe('http://127.0.0.1:11434/v1');
+    for (const tier of ['opus', 'sonnet', 'haiku']) expect(loaded.profile.models[tier].wireApi, tier).toBe('chat-completions');
   });
 
   it('the example preset loads with its own values and the neutral defaults for everything else', () => {

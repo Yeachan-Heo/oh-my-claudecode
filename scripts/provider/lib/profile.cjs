@@ -20,6 +20,18 @@ class ProfileError extends Error {
 }
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
+const URL_RULE = 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])';
+// Headers and body fields that the gateway sets itself: a profile's extra values may not replace them.
+const GATEWAY_HEADERS = Object.freeze(['authorization', 'x-api-key', 'host', 'content-length']);
+const GATEWAY_BODY_FIELDS = Object.freeze(['model', 'messages', 'stream']);
+// IPv4 of a private network (RFC 1918). Only a profile without a key may send plain http there.
+function isPrivateNetworkHost(hostname) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(hostname);
+  if (!match) return false;
+  const first = Number(match[1]);
+  const second = Number(match[2]);
+  return first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
+}
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
 const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-accounts-launch']);
 
@@ -97,6 +109,9 @@ const PROFILE_DEFAULTS = Object.freeze({
     limits: Object.freeze({ perTask: 4, perGroup: 4, topSlots: 2, queueWaitMs: 15000 }),
   }),
   rescue: Object.freeze({ mode: 'off', threshold: 2, advisorLimit: 2 }),
+  extraHeaders: Object.freeze({}),
+  extraBody: Object.freeze({}),
+  sessionAffinityHeader: null,
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
@@ -137,8 +152,14 @@ const rule = {
     if (typeof v !== 'string') fail(p, 'a URL string');
     let parsed;
     try { parsed = new URL(v); } catch { fail(p, 'a URL string'); }
-    // https, or plain http only for a loopback host: the key is sent to this address, so it must not travel in clear text to a remote host.
-    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.includes(parsed.hostname))) fail(p, 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])');
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') fail(p, URL_RULE);
+    return v;
+  },
+  // An address that receives a key with no other host check: https, or http on a loopback host.
+  secureUrl: (v, p) => {
+    rule.url(v, p);
+    const parsed = new URL(v);
+    if (parsed.protocol !== 'https:' && !LOOPBACK_HOSTS.includes(parsed.hostname)) fail(p, URL_RULE);
     return v;
   },
   int: (min, max = Number.MAX_SAFE_INTEGER) => (v, p) => {
@@ -172,11 +193,40 @@ const rule = {
     }
     return [...v];
   },
+  // A header name the profile may add or use; the gateway's own headers are not allowed.
+  headerName: (v, p) => {
+    const lower = typeof v === 'string' ? v.toLowerCase() : '';
+    if (!/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(lower)) fail(p, 'a valid header name');
+    if (GATEWAY_HEADERS.includes(lower)) fail(p, 'a header the gateway sets itself (authorization, x-api-key, host, content-length) is not allowed here');
+    return lower;
+  },
+  // Extra request headers and body fields of the profile, sent with each provider request (openclaw docs/concepts/model-providers/custom-providers.md).
+  extraHeaders: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object of header names to strings');
+    const out = {};
+    for (const [name, value] of Object.entries(v)) {
+      const lower = rule.headerName(name, `${p}.${name}`);
+      // Node sends only tab, 0x20-0x7E and 0x80-0xFF in a header value; anything else would throw when the request is made.
+      if (typeof value !== 'string' || /[^\t\x20-\x7e\x80-\xff]/.test(value)) fail(`${p}.${name}`, 'a string of printable characters (no line breaks, no characters above U+00FF)');
+      out[lower] = value;
+    }
+    return out;
+  },
+  extraBody: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object');
+    for (const name of Object.keys(v)) {
+      if (GATEWAY_BODY_FIELDS.includes(name)) fail(`${p}.${name}`, 'a field the gateway sets itself (model, messages, stream) is not allowed here');
+    }
+    return { ...v };
+  },
   apiKey: (v, p) => {
-    if (!isPlain(v)) fail(p, 'an object with exactly one of file, env, command');
+    const shape = 'an object with exactly one of file, env, command, or none: true';
+    if (!isPlain(v)) fail(p, shape);
     const keys = Object.keys(v);
-    if (keys.length !== 1 || !['file', 'env', 'command'].includes(keys[0])) {
-      fail(p, 'an object with exactly one of file, env, command');
+    if (keys.length !== 1 || !['file', 'env', 'command', 'none'].includes(keys[0])) fail(p, shape);
+    if (keys[0] === 'none') {
+      if (v.none !== true) fail(`${p}.none`, 'true');
+      return { none: true };
     }
     return { [keys[0]]: rule.str(v[keys[0]], `${p}.${keys[0]}`) };
   },
@@ -231,6 +281,9 @@ const SCHEMA = {
   baseUrl: rule.url,
   apiKey: rule.apiKey,
   accounts: rule.accounts,
+  extraHeaders: rule.extraHeaders,
+  extraBody: rule.extraBody,
+  sessionAffinityHeader: (v, p) => (v === null ? null : rule.headerName(v, p)),
   shimNames: rule.strs,
   claudeBinary: rule.nullableStr,
   stateDir: rule.nullableStr,
@@ -353,7 +406,7 @@ const SCHEMA = {
   },
   // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
   batch: {
-    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    baseUrl: (v, p) => (v === null ? null : rule.secureUrl(v, p)),
     wireApi: rule.nullableStr,
     apiKeyEnv: rule.nullableStr,
   },
@@ -476,7 +529,7 @@ const ENV_OVERRIDES = [
   ['OMC_PROVIDER_STOP_PATTERN', 'quota.stopPattern', (v, p) => rule.regexes([v], p)[0]],
   // Batch engine (provider-batch): the wire, the endpoint and the name of the key variable, for one run without editing the profile.
   ['OMC_BATCH_PROVIDER', 'batch.wireApi', rule.str],
-  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.url],
+  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.secureUrl],
   ['OMC_BATCH_API_KEY_ENV', 'batch.apiKeyEnv', rule.str],
 ];
 
@@ -526,6 +579,11 @@ function checkFallback(profile, name, profiles) {
   const target = profiles[fallback];
   if (!isPlain(target) || !isPlain(target.accountPool) || target.accountPool.enabled !== true) {
     throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile needs accountPool.enabled true`);
+  }
+  // The fallback pool needs a key for each account: a keyless account (apiKey none) cannot take the fallback route.
+  const keyless = target.apiKey?.none === true || (Array.isArray(target.accounts) && target.accounts.some((entry) => entry?.key?.none === true));
+  if (keyless) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile may not use apiKey none (its account pool needs a key)`);
   }
   const other = isPlain(target) && isPlain(target.accountPool) ? target.accountPool.fallbackProfile : undefined;
   if (other !== undefined && other !== null) {
@@ -583,6 +641,8 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
 
   requireFields(profile, chosen);
   checkFallback(profile, chosen, doc.profiles);
+  checkEndpoint(profile, chosen);
+  checkKeylessPool(profile, chosen);
   checkRouter(profile, chosen);
   profile.name = chosen;
   profile.file = path;
@@ -623,6 +683,32 @@ function resolveWindows(profile, catalogDoc) {
     windows[tier] = { contextWindow: explicit ?? known ?? profile.contextWindow, fallback: explicit === undefined && known === undefined };
   }
   return windows;
+}
+
+// True when no account of the profile carries a key (apiKey none): the gateway then sends no credential.
+function isKeyless(profile) {
+  return accountsOf(profile).every((entry) => entry.key.none === true);
+}
+
+// Where the key goes: an https address, or a loopback address over http. A keyless profile (apiKey none) may also use a private network
+// address over http, because no secret travels there. The rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
+function checkEndpoint(profile, chosen) {
+  const url = new URL(profile.baseUrl);
+  const loopback = LOOPBACK_HOSTS.includes(url.hostname);
+  if (isKeyless(profile)) {
+    if (!loopback && !isPrivateNetworkHost(url.hostname)) {
+      fail(`profiles.${chosen}.apiKey`, 'none only with a base URL on a loopback or private network host (127.0.0.1, localhost, [::1], 10/8, 172.16/12, 192.168/16)');
+    }
+    return;
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) fail(`profiles.${chosen}.baseUrl`, URL_RULE);
+}
+
+// The account pool rotates keys: with accountPool.enabled every account needs a key source, so apiKey none is refused there.
+function checkKeylessPool(profile, chosen) {
+  if (profile.accountPool.enabled && accountsOf(profile).some((entry) => entry.key.none === true)) {
+    fail(`profiles.${chosen}.accounts`, 'a key source for every account while accountPool.enabled is true (apiKey none is not allowed with the pool)');
+  }
 }
 
 // True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
@@ -680,6 +766,8 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   accountsOf,
+  isKeyless,
+  isPrivateNetworkHost,
   subscriptionNeedsGateway,
   profilesFilePath,
   stateDirOf,

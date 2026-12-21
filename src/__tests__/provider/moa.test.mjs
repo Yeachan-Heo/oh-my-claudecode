@@ -349,6 +349,33 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(await waitFor(async () => counters(c).moa_degraded === 2)).toBeTruthy();
   });
 
+  it('a keyless endpoint with extraHeaders and extraBody: the model list, the references and the aggregator carry them and no credential', async () => {
+    counter++;
+    const dir = join(tmp.dir, `keyless-${counter}`);
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, {
+      baseUrl: fake.url, apiKey: { file: undefined, none: true }, extraHeaders: { 'x-team': 'red' }, extraBody: { seed: 7 },
+      proxy: { clientToken: 'none' }, moa: { presets: PRESETS },
+    });
+    const serverEnv = { ...env, OMC_MOA: '1' };
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env: serverEnv });
+    expect(started.code, started.err).toBe(0);
+    const c = { dir, fake, env: serverEnv, stateDir: join(dir, 'state', 'proxy') };
+
+    const listed = await request(c, { method: 'GET', path: '/v1/models' });
+    expect(listed.json.data.map((m) => m.id)).toEqual(['claude-x', 'claude-moa-duo', 'claude-moa-trio']);
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    expect(fake.requests).toHaveLength(4);
+    for (const r of fake.requests) {
+      expect(r.headers.authorization).toBeUndefined();
+      expect(r.headers['x-team']).toBe('red');
+    }
+    const posts = fake.requests.filter((entry) => entry.method === 'POST');
+    for (const r of posts) expect(r.json.seed).toBe(7);
+    expect(posts.filter(isAgg)[0].json.messages.at(-1).content.at(-1).text).toContain('answer from ref-a');
+  });
+
   it('(6) GET /v1/models adds the enabled presets to the upstream list; an upstream failure leaves only the presets', async () => {
     const c = await startMoa('m6');
     const listed = await request(c, { method: 'GET', path: '/v1/models?limit=1000' });

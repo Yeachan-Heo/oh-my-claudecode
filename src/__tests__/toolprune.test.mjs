@@ -448,6 +448,15 @@ describe('applyTools and restoreTools', () => {
     });
   });
 
+  it('refuses when the record cannot be written, and writes no settings', () => {
+    withTempDir((repo) => {
+      // A file where the record's state directory belongs: the record cannot be written.
+      writeFileSync(join(repo, '.omc'), 'a file where the state directory belongs');
+      expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
+    });
+  });
+
   it('applies nothing when there is nothing new to add', () => {
     withTempDir((repo) => {
       expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });

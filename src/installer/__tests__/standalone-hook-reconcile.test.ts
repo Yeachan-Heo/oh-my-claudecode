@@ -78,6 +78,9 @@ const STANDALONE_HOOK_LIB_FILES = [
   'stdin.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
+  'whats-new-manifest.mjs',
+  'whats-new-notice.mjs',
+  'work-context.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ];
@@ -168,6 +171,11 @@ describe('install() standalone hook reconciliation', () => {
         readFileSync(join(process.cwd(), 'scripts', 'lib', filename)),
       );
     }
+  });
+
+  it('lists the same helper files as the installer constant, so a later edit of either one fails here', async () => {
+    const installer = await loadInstaller();
+    expect([...STANDALONE_HOOK_LIB_FILES].sort()).toEqual([...installer.STANDALONE_HOOK_LIB_FILES].sort());
   });
 
   it('wires the opt-in beads hint into the standalone SessionStart hook with and without a workspace marker', async () => {
