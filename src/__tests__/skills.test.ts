@@ -1021,12 +1021,8 @@ describe('Builtin Skills', () => {
   describe('listBuiltinSkillNames()', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
-
-  it('classifies all 117 installed skills and 22 installed commands exactly once', () => {
-    const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
-    const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 117 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new (dev) + aside, ui-design-qa, import-session, migrate-config and guard (base) + delegate (E07 step).
-    expect(skills).toHaveLength(117);
+      // 117 canonical skills: 88 + 23 dev skills (agent-topology to whats-new) + 5 base skills (aside, ui-design-qa, import-session, migrate-config, guard) + delegate (E07 step)
+      expect(names).toHaveLength(117);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');

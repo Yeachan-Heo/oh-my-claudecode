@@ -1439,6 +1439,7 @@ program
     process.exitCode = skillCuratorCommand(args ?? []);
   });
 
+/**
  * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
  */
 program
