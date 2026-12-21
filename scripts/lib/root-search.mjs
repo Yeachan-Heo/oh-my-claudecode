@@ -361,7 +361,8 @@ function partsTarget(parts, src, ctx, heredocs, inheritedStdin = false) {
     if (part.tokens) {
       const source = part.kind === 'backtick' ? part.text : src;
       const childHeredocs = part.kind === 'backtick' ? (part.heredocs ?? []) : heredocs;
-      const hit = bashList(part.tokens, source, ctx, childHeredocs, inheritedStdin);
+      const partStdin = part.kind === 'procsub' && part.op === '>(' ? true : inheritedStdin;
+      const hit = bashList(part.tokens, source, ctx, childHeredocs, partStdin);
       if (hit) return hit;
     } else if (part.heredocs) {
       const source = part.kind === 'backtick' ? part.text : src;
@@ -441,7 +442,10 @@ function redirectionFailure(tokens, src, ctx) {
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token.type !== 'redir') continue;
-    if (token.value !== '<' && token.value !== '>' && token.value !== '>>' && token.value !== '>|') continue;
+    if (
+      token.value !== '<' && token.value !== '>' && token.value !== '>>' && token.value !== '>|' &&
+      token.value !== '&>' && token.value !== '&>>'
+    ) continue;
     const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
     if (target === null) continue;
     const path = bashOperand(target, ctx);
@@ -474,7 +478,7 @@ function redirectionFailure(tokens, src, ctx) {
   return unknown ? 'unknown' : null;
 }
 
-// Whether a command is redirection-only exec (`exec < file`), which changes the current shell's stdin for later commands.
+// Whether a command is redirection-only exec (`exec < file`, `exec -c < file`), which changes the current shell's stdin for later commands.
 function redirectionOnlyExec(words, src) {
   let i = 0;
   while (i < words.length) {
@@ -482,8 +486,32 @@ function redirectionOnlyExec(words, src) {
     if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text) || text === 'time') i += 1;
     else break;
   }
-  if (i !== words.length - 1) return false;
-  return commandName(wordValue(words[i], src)) === 'exec';
+  if (i >= words.length || commandName(wordValue(words[i], src)) !== 'exec') return false;
+  i += 1;
+  while (i < words.length) {
+    const text = wordValue(words[i], src);
+    if (text === '--') {
+      i += 1;
+      break;
+    }
+    if (!isOption(text) || text === '-') break;
+    if (text.startsWith('--')) return false;
+    let consumesNext = false;
+    let invalid = false;
+    for (let k = 1; k < text.length; k += 1) {
+      const letter = text[k];
+      if (letter === 'c' || letter === 'l') continue;
+      if (letter === 'a') {
+        if (k === text.length - 1) consumesNext = true;
+        break;
+      }
+      invalid = true;
+      break;
+    }
+    if (invalid) return false;
+    i += consumesNext ? 2 : 1;
+  }
+  return i === words.length;
 }
 
 // The root a token list searches, following cd between simple commands and substitutions in the scope they run in. heredocs:
@@ -694,13 +722,13 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     const results = scopes.map((scope) => stdinRedirection(redirTokens, src, scope)).filter((value) => value !== null);
     return results.length === 0 ? null : results.every(Boolean);
   };
-  const openGroup = (redir) => {
-    const stdin = redir !== null ? redir : piped ? true : currentShellStdin();
+  const openGroup = (redir, background = false) => {
+    const stdin = redir !== null ? redir : piped ? true : background ? false : currentShellStdin();
     const entry = { stdin, exec: null };
     groupPipes.push(entry);
     return entry;
   };
-  const pipelineIsBackground = (fromIndex) => {
+  const listIsBackground = (fromIndex) => {
     let parens = 0;
     let braces = 0;
     for (let j = fromIndex; j < tokens.length; j += 1) {
@@ -711,7 +739,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         } else if (part.value === ')') {
           if (parens === 0) return false;
           parens -= 1;
-        } else if (part.value === '|' || part.value === '|&') {
+        } else if (part.value === '|' || part.value === '|&' || part.value === '&&' || part.value === '||') {
           continue;
         } else if (parens === 0 && braces === 0) {
           return part.value === '&';
@@ -727,6 +755,14 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     }
     return false;
   };
+  const backgroundContinuation = (closeIndex) => {
+    let next = skipNewlines(skipRedirections(closeIndex + 1));
+    const part = tokens[next];
+    if (part?.type !== 'op') return false;
+    if (part.value === '&') return true;
+    if (part.value === '|' || part.value === '|&' || part.value === '&&' || part.value === '||') return listIsBackground(next);
+    return false;
+  };
   for (let ti = 0; ti < tokens.length; ti += 1) {
     const token = tokens[ti];
     if (token.type === 'op') {
@@ -735,7 +771,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         if (hit) return hit;
         const closeIndex = findGroupClose(ti, 'paren');
         const redir = groupRedirValue(trailingGroupRedir(closeIndex));
-        openGroup(redir);
+        openGroup(redir, backgroundContinuation(closeIndex));
         listStdin = captureStdinState();
         scopeStack.push({ scopes, blockDepth, listScopes, execStdin });
         listScopes = scopes;
@@ -758,7 +794,8 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         conditionalNext = false;
       } else {
         const pipe = token.value === '|' || token.value === '|&';
-        const background = token.value === '&' || (pipe && pipelineIsBackground(ti));
+        const continuesList = pipe || token.value === '&&' || token.value === '||';
+        const background = token.value === '&' || (continuesList && listIsBackground(ti));
         const hit = flush(pipe, background);
         if (hit) return hit;
         piped = pipe;
@@ -828,10 +865,11 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const redirTokens = trailingGroupRedir(closeIndex);
         const redir = groupRedirValue(redirTokens);
         const redirStatuses = redirTokens.length > 0 ? scopes.map((scope) => redirectionFailure(redirTokens, src, scope)) : [];
-        openGroup(redir);
+        const asyncGroup = backgroundContinuation(closeIndex);
+        openGroup(redir, asyncGroup);
         listStdin = captureStdinState();
         braceStack.push({
-          scopes, listScopes, blockDepth, stage, execStdin,
+          scopes, listScopes, blockDepth, stage, execStdin, asyncGroup,
           conditional: conditionalNext || blockDepth > 0 || braceStack.some((frame) => frame.conditional),
           restoresStdin: redir !== null,
           redirFailed: redirStatuses.includes('failed'),
@@ -848,7 +886,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const next = skipNewlines(skipRedirections(ti + 1));
         const trailingPipe = tokens[next]?.type === 'op' && (tokens[next].value === '|' || tokens[next].value === '|&');
         listScopes = frame.listScopes;
-        if (frame.stage || trailingPipe) {
+        if (frame.stage || trailingPipe || frame.asyncGroup) {
           scopes = frame.scopes;
           blockDepth = frame.blockDepth;
           execStdin = frame.execStdin;
@@ -869,7 +907,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
             execStdin = groupEntry.exec;
           }
         }
-        if (frame.redirUnknown && !frame.stage && !trailingPipe && !frame.redirFailed) {
+        if (frame.redirUnknown && !frame.stage && !trailingPipe && !frame.asyncGroup && !frame.redirFailed) {
           const nextScopes = [];
           for (const scope of scopes) addScope(nextScopes, scope);
           for (const scope of frame.scopes) addScope(nextScopes, scope);
@@ -1072,29 +1110,60 @@ function grepLongOption(name) {
 
 function resolveLongOptionPrefix(name, options) {
   if (name.length < 3 || !name.startsWith('--')) return null;
-  const matches = options.filter((option) => option === name || option.startsWith(name));
+  if (options.includes(name)) return name;
+  const matches = options.filter((option) => option.startsWith(name));
   return matches.length === 1 ? matches[0] : null;
 }
 
-function normalizeLongArgs(args, options) {
+function normalizeLongArgs(args, options, valued = { short: '', long: [] }) {
   let ended = false;
-  return args.map((arg) => {
-    if (!ended && arg.text === '--') {
-      ended = true;
-      return arg;
+  const normalized = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (ended) {
+      normalized.push(arg);
+      continue;
     }
-    if (ended || !arg.text.startsWith('--')) return arg;
-    const eq = arg.text.indexOf('=');
-    const name = eq === -1 ? arg.text : arg.text.slice(0, eq);
-    const normalized = resolveLongOptionPrefix(name, options);
-    if (normalized === null) return arg;
-    const text = eq === -1 ? normalized : normalized + arg.text.slice(eq);
-    return text === arg.text ? arg : { ...arg, text };
-  });
+    if (arg.text === '--') {
+      ended = true;
+      normalized.push(arg);
+      continue;
+    }
+    if (arg.text.startsWith('--')) {
+      const eq = arg.text.indexOf('=');
+      const name = eq === -1 ? arg.text : arg.text.slice(0, eq);
+      const resolved = resolveLongOptionPrefix(name, options);
+      const canonical = resolved ?? name;
+      const text = resolved === null ? arg.text : eq === -1 ? resolved : resolved + arg.text.slice(eq);
+      normalized.push(text === arg.text ? arg : { ...arg, text });
+      if (eq === -1 && valued.long.includes(canonical) && i + 1 < args.length) {
+        normalized.push(args[i + 1]);
+        i += 1;
+      }
+      continue;
+    }
+    if (isShortCluster(arg.text)) {
+      let consumesNext = false;
+      for (let k = 1; k < arg.text.length; k += 1) {
+        if (valued.short.includes(arg.text[k])) {
+          if (k === arg.text.length - 1) consumesNext = true;
+          break;
+        }
+      }
+      normalized.push(arg);
+      if (consumesNext && i + 1 < args.length) {
+        normalized.push(args[i + 1]);
+        i += 1;
+      }
+      continue;
+    }
+    normalized.push(arg);
+  }
+  return normalized;
 }
 
-function normalizeGrepArgs(args) {
-  return normalizeLongArgs(args, GREP_LONG_OPTIONS);
+function normalizeGrepArgs(args, valued) {
+  return normalizeLongArgs(args, GREP_LONG_OPTIONS, valued);
 }
 
 const LS_LONG_OPTIONS = [
@@ -1228,7 +1297,7 @@ const DEPTH_FLAGS = {
 function isShallow(name, args) {
   const flags = Object.hasOwn(DEPTH_FLAGS, name) ? DEPTH_FLAGS[name] : [];
   const valued = Object.hasOwn(VALUE_OPTIONS, name) ? VALUE_OPTIONS[name] : { short: '', long: [] };
-  const options = optionArgs(args, valued);
+  const options = name === 'find' ? args : optionArgs(args, valued);
   let depth = null;
   for (let i = 0; i < options.length; i += 1) {
     const text = options[i].text;
@@ -1687,8 +1756,8 @@ function commandTarget(words, src, ctx, stdinInput) {
     if (Object.hasOwn(SEARCHERS, name)) {
       const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
       const searchArgs =
-        name === 'grep' ? normalizeGrepArgs(args) :
-        name === 'ls' ? normalizeLongArgs(args, LS_LONG_OPTIONS) :
+        name === 'grep' ? normalizeGrepArgs(args, VALUE_OPTIONS[name]) :
+        name === 'ls' ? normalizeLongArgs(args, LS_LONG_OPTIONS, VALUE_OPTIONS[name]) :
         args;
       if (allowed || isInfoMode(name, searchArgs, VALUE_OPTIONS[name]) || isShallow(name, searchArgs)) return null;
       const operands = SEARCHERS[name](searchArgs, VALUE_OPTIONS[name]);
