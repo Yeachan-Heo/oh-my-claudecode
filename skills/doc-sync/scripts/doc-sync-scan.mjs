@@ -385,7 +385,7 @@ function staleFindings(text, facts, docPath) {
   );
   for (const { old, new: replacement } of facts.paths) {
     // Only a backticked, quoted, or link-target mention counts; a bare word in prose is not a reference.
-    const mention = new RegExp(`(?<=[\`'"(<])${escapeRegExp(old)}(?=[\`'")>#])`);
+    const mention = new RegExp(`(?<=[\`'"(<])${escapeRegExp(old)}(?=:\\d+(?:-\\d+)?[\`'")>#]|[\`'")>#])`);
     if (mention.test(text) || linkedPaths.has(old)) stale.push({ kind: 'path', old, new: replacement });
   }
   for (const { old, new: replacement } of facts.versions) {

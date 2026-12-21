@@ -429,6 +429,17 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
+  it.each(['`src/old.ts:1`', '`src/old.ts:10-20`'])('detects a line-qualified stale path mention %s', (mention) => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', `# Demo\n\nSee ${mention}.\n`);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'line-qualified reference']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.dirty).toBe(false);
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
   it('resolves reference-style link destinations placed on the following line', () => {
     const cwd = makeRepo();
     write(cwd, 'README.md', '# Demo\n\nSee [source][impl].\n\n[impl]:\n  ./src/old.ts\n');

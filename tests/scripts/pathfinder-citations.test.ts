@@ -498,6 +498,46 @@ describe('pathfinder check-citations.mjs', () => {
     expect(cited.report).toEqual({ ok: true, problems: [] });
   });
 
+  it('tracks non-Mermaid fences so Mermaid code samples are not parsed as diagrams', () => {
+    writeArtifacts({
+      flowchart: [
+        '````markdown',
+        '```mermaid',
+        'flowchart TD',
+        '  A["Code sample"]',
+        '```',
+        '````',
+        '',
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const accepted = run();
+    expect(accepted.status).toBe(0);
+    expect(accepted.report).toEqual({ ok: true, problems: [] });
+
+    writeArtifacts({
+      flowchart: [
+        '````markdown',
+        '```mermaid',
+        'flowchart TD',
+        '  A["Code sample<br/>src/a.ts:1"]',
+        '```',
+        '````',
+        '',
+      ].join('\n'),
+    });
+    const noChart = run();
+    expect(noChart.status).toBe(1);
+    expect(noChart.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'no-flowchart' }),
+    );
+    expect(noChart.report.problems).not.toContainEqual(expect.objectContaining({ kind: 'node-no-citation' }));
+  });
+
   it('validates a duplication section whose heading is indented by up to three spaces', () => {
     writeArtifacts({
       duplication: '# Duplication\n\n   ### Duplicate concern\n\n- `src/a.ts:1` reads the config\n',

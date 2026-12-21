@@ -519,19 +519,35 @@ function closeMermaidBlock(file, block, problems) {
 
 function checkFlowchartLabels(file, lines, problems, ctx) {
   let block = null;
+  let outerFenceChar = null;
+  let outerFenceLength = 0;
   let fenceChar = null;
   let fenceLength = 0;
   let content = '';
   let contentStart = 0;
+  let flowchartBlocks = 0;
   lines.forEach((text, index) => {
     if (block === null) {
+      const fence = text.match(FENCE_LINE);
+      if (outerFenceChar !== null) {
+        if (fence && fence[1][0] === outerFenceChar && fence[1].length >= outerFenceLength && fence[2].trim() === '') {
+          outerFenceChar = null;
+          outerFenceLength = 0;
+        }
+        return;
+      }
+      if (!fence) return;
       const open = text.match(MERMAID_OPEN);
       if (open) {
         block = { defs: [], refs: [], subgraphs: new Set() };
+        flowchartBlocks += 1;
         fenceChar = open[1][0];
         fenceLength = open[1].length;
         content = '';
         contentStart = index + 2;
+      } else {
+        outerFenceChar = fence[1][0];
+        outerFenceLength = fence[1].length;
       }
       return;
     }
@@ -551,6 +567,7 @@ function checkFlowchartLabels(file, lines, problems, ctx) {
     parseMermaidBlock(content, contentStart, block, ctx);
     closeMermaidBlock(file, block, problems);
   }
+  return flowchartBlocks;
 }
 
 function checkDuplicationSections(file, lines, problems, ctx) {
@@ -621,8 +638,9 @@ function main(argv) {
     const lines = readFileSync(join(artifactDir, file), 'utf8').split('\n');
     if (checkCitations(ctx, file, lines, problems) === 0) problems.push({ file, line: 0, kind: 'no-citation' });
     if (file.startsWith('01-flowcharts/')) {
-      if (!lines.some((text) => MERMAID_OPEN.test(text))) problems.push({ file, line: 0, kind: 'no-flowchart' });
-      checkFlowchartLabels(file, lines, problems, ctx);
+      if (checkFlowchartLabels(file, lines, problems, ctx) === 0) {
+        problems.push({ file, line: 0, kind: 'no-flowchart' });
+      }
     }
     if (file === '02-duplication-report.md') checkDuplicationSections(file, lines, problems, ctx);
   }

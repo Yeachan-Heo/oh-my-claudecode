@@ -55,7 +55,7 @@ if (cmd === 'repo' && sub === 'view') {
     process.stderr.write(fixture.repo_error + '\\n');
     process.exit(1);
   }
-  process.stdout.write(JSON.stringify({ nameWithOwner: fixture.repo ?? 'octo/demo' }));
+  process.stdout.write(JSON.stringify(fixture.repo_payload ?? { nameWithOwner: fixture.repo ?? 'octo/demo' }));
   process.exit(0);
 }
 process.stderr.write('fake gh: unexpected call ' + JSON.stringify(args) + '\\n');
@@ -90,6 +90,7 @@ interface Fixture {
   comments: Record<string, ReturnType<typeof comment>[]>;
   repo?: string;
   repo_error?: string;
+  repo_payload?: Record<string, unknown>;
   comment_errors?: Record<string, string>;
   search_raw?: string;
   comment_raw?: Record<string, string>;
@@ -209,6 +210,38 @@ describe('plan-clusters issues-snapshot: repository discovery', () => {
     expect(r.stderr).toContain('gh repo view failed');
     expect(r.calls).toEqual([['repo', 'view', '--json', 'nameWithOwner']]);
     expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+});
+
+describe('plan-clusters issues-snapshot: malformed repository discovery metadata', () => {
+  it.each([
+    { name: 'empty discovery metadata', payload: {}, diagnostic: 'repository name is not OWNER/NAME: undefined' },
+    { name: 'a dot-dot discovery segment', payload: { nameWithOwner: 'owner/..' }, diagnostic: 'repository name is not OWNER/NAME: owner/..' },
+  ])('rejects $name without downstream calls or writing state', ({ payload, diagnostic }) => {
+    const failing: Fixture = { items: [issue(1)], comments: {}, repo_payload: payload };
+    const shared = mkdtempSync(join(tmpdir(), 'plan-clusters-state-'));
+    dirs.push(shared);
+    const successful = run(['--repo', 'octo/demo'], { items: [issue(2)], comments: { '2': [] } }, { stateDir: shared });
+    expect(successful.status, successful.stderr).toBe(0);
+    const root = join(shared, 'non-git', 'plan-clusters', 'octo', 'demo');
+    const beforeFiles = readdirSync(root);
+    const snapshotPath = join(root, beforeFiles[0], 'issues.json');
+    const before = readFileSync(snapshotPath, 'utf8');
+
+    const failed = run([], failing, { stateDir: shared });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain(diagnostic);
+    expect(failed.stdout).toBe('');
+    expect(failed.calls).toEqual([['repo', 'view', '--json', 'nameWithOwner']]);
+    expect(readdirSync(root)).toEqual(beforeFiles);
+    expect(readFileSync(snapshotPath, 'utf8')).toBe(before);
+
+    const fresh = run([], failing);
+    expect(fresh.status).toBe(1);
+    expect(fresh.stderr).toContain(diagnostic);
+    expect(fresh.stdout).toBe('');
+    expect(fresh.calls).toEqual([['repo', 'view', '--json', 'nameWithOwner']]);
+    expect(existsSync(join(fresh.stateRoot, 'plan-clusters'))).toBe(false);
   });
 });
 
