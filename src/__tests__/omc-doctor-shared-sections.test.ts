@@ -961,6 +961,21 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         rmSync(path.join(configDir, 'omc.md'));
+        // Preserve mode refuses to retain a stale inline managed block alongside an owned import.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n# old\n<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n<!-- OMC:END -->\n');
+        writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'CLAUDE-omc.md'));
+        // A continuation-line fence inherits the list item's full content column.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  ~~~\n > # **Rules** @omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
+        // A processing instruction does not interrupt a paragraph, so the following heading is live.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), 'Notes\n<?unfinished\n# **Rules** @omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
         // An import block the coordinator keeps verbatim is judged as written, so one inside a fence stays unloaded.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '```\n<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n```\n');
         writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');

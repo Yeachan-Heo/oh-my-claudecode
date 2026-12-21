@@ -252,7 +252,7 @@ const stripCode = (text) => {
     const listMarker = bodyLine.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
     const column = line.length - fenceLine.length + fenceLine.indexOf(open[1]);
     const inherited = !listMarker && currentItem >= 0 && line.length - line.trimStart().length > currentItem;
-    fence = { marker: open[1], container: fenceLine != line || inherited, quoteDepth: (prefix.match(/>/g) || []).length, column, listColumn: inherited ? currentItem + 1 : listMarker ? column - (line.length - bodyLine.length) : -1 };
+    fence = { marker: open[1], container: fenceLine != line || inherited, quoteDepth: (prefix.match(/>/g) || []).length, column, listColumn: inherited ? currentItemCol : listMarker ? column - (line.length - bodyLine.length) : -1 };
     breakBlock();
     return true;
   };
@@ -477,10 +477,11 @@ const stripCode = (text) => {
       const decl = line.match(/^ {0,3}<![A-Z]/i);
       const opener = pi || cdata || decl;
       if (!opener) break;
+      const term = pi ? '?>' : cdata ? ']]>' : '>';
+      if (inParagraph && line.indexOf(term, opener[0].length) < 0) break;
       inParagraph = false;
       code = 0;
       breakBlock();
-      const term = pi ? '?>' : cdata ? ']]>' : '>';
       const end = line.indexOf(term, opener[0].length);
       if (end < 0) { rawUntil = pi ? /\?>/ : cdata ? /\]\]>/ : />/; rawUntilItem = currentItem; restClaimed = true; break; }
       line = line.slice(end + term.length);
@@ -659,6 +660,7 @@ while (queue.length) {
     }
     rest += text.slice(at);
     if (companionPresent) {
+      if (alreadyOwned && analysis.markers.managedRanges.length > 0) refuse('its preserve layout would retain a stale inline OMC block while only updating CLAUDE-omc.md, so the inline instructions would stay out of date; merge the inline block into CLAUDE-omc.md or repair CLAUDE.md by hand, then retry.');
       scannedText = alreadyOwned ? text : `${rest}${rest.length ? '\n\n' : ''}<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n`;
       const projectedImports = instructions.instructionImports(scannedText, baseDir, process.env.HOME || os.homedir(), process.platform, null);
       if (!projectedImports.some((importPath) => path.resolve(baseDir, importPath) === defaultCompanion)) refuse('its companion layout removes the managed block and appends the @CLAUDE-omc.md import after content that keeps it from loading; close that block or repair CLAUDE.md by hand, then retry.');
