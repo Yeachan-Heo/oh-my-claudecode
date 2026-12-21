@@ -7,7 +7,7 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readFileSync, readSync, realpathSync, statSync, watchFile } from 'fs';
+import { closeSync, fstatSync, readSync, realpathSync, statSync, watchFile } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
@@ -76,8 +76,6 @@ export interface SshHost extends SshHostEntry {
 
 export type SshEntryCheck = { ok: true; entry: SshHostEntry } | { ok: false; reason: string };
 
-const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
-const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
 const WATCH_INTERVAL_MS = 2000;
 
 function isAddress(value: unknown): value is string {
