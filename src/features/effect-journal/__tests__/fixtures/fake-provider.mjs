@@ -6,8 +6,9 @@
 // with output that is not JSON), bad_shape (accept exits 0 with an answer that has no receipt_id), describe_down (describe
 // exits 1), describe_bad_shape (describe answers guarantees as a string), no_readback (describe declares the guarantees but
 // readback false), rejected and no_change (accept and query answer that decision), crash_rejected and crash_no_change
-// (accept stores that decision and exits 1), slow_query (query answers unknown after 400 ms), deep_projection (accept
-// and query answer a receipt whose projection is nested too deeply for the journal to store).
+// (accept stores that decision and exits 1), slow_query (query answers unknown after 400 ms), deep_projection and
+// deep_projection_array (accept and query answer a receipt whose projection is nested too deeply), nonfinite_projection
+// (accept and query answer a receipt whose projection contains 1e400).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -28,10 +29,17 @@ function stored() {
   return JSON.parse(readFileSync(storedPath, 'utf8'));
 }
 
-function deepProjectionResponse(effectId) {
+function deepProjectionResponse(effectId, container = 'object') {
   const depth = 5_000;
-  const nested = '{"next":'.repeat(depth) + '1' + '}'.repeat(depth);
-  return `{"decision":"accepted","receipt_id":"r-${effectId}","projection":${nested}}`;
+  const projection =
+    container === 'object'
+      ? '{"next":'.repeat(depth) + '1' + '}'.repeat(depth)
+      : `{"items":${'['.repeat(depth)}1${']'.repeat(depth)}}`;
+  return `{"decision":"accepted","receipt_id":"r-${effectId}","projection":${projection}}`;
+}
+
+function nonFiniteProjectionResponse(effectId) {
+  return `{"decision":"accepted","receipt_id":"r-${effectId}","projection":{"amount":1e400}}`;
 }
 
 // The decision a mode settles on: rejected and no_change modes answer that decision, every other mode answers accepted.
@@ -55,6 +63,10 @@ if (request.op === 'describe') {
     respond(stored());
   } else if (mode === 'deep_projection') {
     process.stdout.write(`${deepProjectionResponse(request.effect_id)}\n`);
+  } else if (mode === 'deep_projection_array') {
+    process.stdout.write(`${deepProjectionResponse(request.effect_id, 'array')}\n`);
+  } else if (mode === 'nonfinite_projection') {
+    process.stdout.write(`${nonFiniteProjectionResponse(request.effect_id)}\n`);
   } else if (mode === 'hang') {
     // Never answers: the caller's timeout ends the call.
     setTimeout(() => undefined, 5_000);
@@ -75,7 +87,11 @@ if (request.op === 'describe') {
 } else if (request.op === 'query') {
   if (mode === 'crash_and_query_down') process.exitCode = 1;
   else if (mode === 'deep_projection') process.stdout.write(`${deepProjectionResponse(request.effect_id)}\n`);
-  else if (mode === 'slow_query') setTimeout(() => respond({ decision: 'unknown' }), 400);
+  else if (mode === 'deep_projection_array') {
+    process.stdout.write(`${deepProjectionResponse(request.effect_id, 'array')}\n`);
+  } else if (mode === 'nonfinite_projection') {
+    process.stdout.write(`${nonFiniteProjectionResponse(request.effect_id)}\n`);
+  } else if (mode === 'slow_query') setTimeout(() => respond({ decision: 'unknown' }), 400);
   else if (existsSync(storedPath)) respond(stored());
   else respond({ decision: 'unknown' });
 } else {

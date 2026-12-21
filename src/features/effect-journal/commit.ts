@@ -12,7 +12,7 @@
 import { z } from 'zod';
 import { EFFECT_KIND_PATTERN, type EffectRule } from '../../../scripts/lib/effect-accept.mjs';
 import { callProvider, PROVIDER_TIMEOUT_MS, readProviderDecision, readProviderDescription } from './provider.js';
-import { EffectKeySchema, EffectScopeSchema } from './schemas.js';
+import { EffectKeySchema, EffectScopeSchema, isBoundedJsonValue } from './schemas.js';
 import {
   beginEffect,
   findEffectRecordsByKey,
@@ -25,6 +25,7 @@ import type { EffectDecision, EffectRecord, TransitionResult } from './types.js'
 
 const EFFECT_ID_MAX_CHARS = 200;
 const ARGS_MAX_BYTES = 64 * 1024;
+const ARGS_MAX_DEPTH = 64;
 const EffectArgsSchema = z.record(z.string(), z.unknown());
 
 export type EffectErrorCode =
@@ -233,6 +234,9 @@ function validateInput(input: EffectCommitInput): ValidatedInput {
   }
   const parsed = EffectArgsSchema.safeParse(JSON.parse(text) as unknown);
   if (!parsed.success) return { ok: false, problem: 'args must serialize to a JSON object' };
+  if (!isBoundedJsonValue(parsed.data, ARGS_MAX_DEPTH)) {
+    return { ok: false, problem: `args must nest at most ${ARGS_MAX_DEPTH} levels deep` };
+  }
   return { ok: true, args: parsed.data };
 }
 

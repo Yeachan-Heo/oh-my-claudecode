@@ -121,10 +121,24 @@ describe('readProviderDecision', () => {
     });
   });
 
-  it('refuses a projection nested deeper than a receipt can be serialized', () => {
-    let projection: Record<string, unknown> = { leaf: 1 };
-    for (let i = 0; i < 5_000; i += 1) projection = { next: projection };
-    expect(readProviderDecision({ decision: 'accepted', receipt_id: 'r1', projection })).toBeUndefined();
+  it.each(['object', 'array'] as const)(
+    'refuses a %s projection nested deeper than a receipt can be serialized',
+    (container) => {
+      let projection: unknown = { leaf: 1 };
+      for (let i = 0; i < 5_000; i += 1) projection = container === 'object' ? { next: projection } : [projection];
+      expect(
+        readProviderDecision({
+          decision: 'accepted',
+          receipt_id: 'r1',
+          projection: container === 'object' ? projection : { items: projection },
+        }),
+      ).toBeUndefined();
+    },
+  );
+
+  it('refuses a projection containing a non-finite number', () => {
+    const value = JSON.parse('{"decision":"accepted","receipt_id":"r1","projection":{"amount":1e400}}') as unknown;
+    expect(readProviderDecision(value)).toBeUndefined();
   });
 
   it.each([

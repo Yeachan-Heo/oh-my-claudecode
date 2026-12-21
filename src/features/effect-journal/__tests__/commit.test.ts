@@ -426,15 +426,30 @@ describe('effect_commit', () => {
     expect(effectFileCount(c, 'release')).toBe(0);
   });
 
-  it('records outcome_unknown when the provider projection is too deep to store', async () => {
-    const c = freshCase();
-    setMode(c, 'deep_projection');
-    const input = { effect_kind: 'release', effect_id: 'e22', args: { tag: 'v1' } };
+  it.each(['deep_projection', 'deep_projection_array', 'nonfinite_projection'])(
+    'records outcome_unknown when the provider projection cannot be stored (%s)',
+    async (mode) => {
+      const c = freshCase();
+      setMode(c, mode);
+      const input = { effect_kind: 'release', effect_id: 'e22', args: { tag: 'v1' } };
 
-    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
-    expect(readEffectRecord(c.stateDir, 'release', 'e22')?.state).toBe('outcome_unknown');
-    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
-    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
+      expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+      expect(readEffectRecord(c.stateDir, 'release', 'e22')?.state).toBe('outcome_unknown');
+      expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+      expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
+    },
+  );
+
+  it('rejects args nested deeper than the input depth bound as invalid_input', async () => {
+    const c = freshCase();
+    let args: unknown = 1;
+    for (let i = 0; i < 3_000; i += 1) args = { next: args };
+
+    await expect(
+      effectCommit({ ...RELEASE_INPUT, effect_id: 'e25', args: args as Record<string, unknown> }, c.options()),
+    ).resolves.toMatchObject({ ok: false, error: 'invalid_input' });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+    expect(effectFileCount(c, 'release')).toBe(0);
   });
 
   it('replays a terminal decision settled during an unconfirmed reread', async () => {
