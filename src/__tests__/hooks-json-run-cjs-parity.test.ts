@@ -124,6 +124,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'il-session-start', script: 'instructions-loaded-journal.mjs', payload: { hook_event_name: 'InstructionsLoaded', file_path: '$PROJ/src/a.ts', load_reason: 'session_start' } },
+  { id: 'grep-context-bash', script: 'post-tool-grep-context.mjs', env: { OMC_GREP_CONTEXT: '1' }, payload: post('Bash', { command: 'grep -rn export src' }, { stdout: 'src/a.ts:1:export const a = 1;', stderr: '', interrupted: false, isImage: false }) },
   { id: 'ptf-bash', script: 'post-tool-use-failure.mjs', payload: { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'toolu_x1', error: 'Command failed with exit code 1', is_interrupt: false } },
   { id: 'sa-start', script: 'subagent-tracker.mjs', args: ['start'], payload: { hook_event_name: 'SubagentStart', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor' } },
   { id: 'sa-stop', script: 'subagent-tracker.mjs', args: ['stop'], payload: { hook_event_name: 'SubagentStop', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor', last_assistant_message: 'Done.', stop_hook_active: false } },

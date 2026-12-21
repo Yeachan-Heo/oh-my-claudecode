@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +24,7 @@ interface RunnerExports {
   resolveWorkerTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
+  grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
 }
@@ -45,7 +47,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SessionStart: 6,
   PreToolUse: 3,
   PermissionRequest: 1,
-  PostToolUse: 3,
+  PostToolUse: 5,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -61,7 +63,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SessionStart: 9,
   PreToolUse: 3,
   PermissionRequest: 1,
-  PostToolUse: 3,
+  PostToolUse: 6,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
@@ -108,6 +110,43 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('pins node processes per hook event on Windows', () => {
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
+  });
+
+  it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
+    const target = join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs');
+    expect(runner.grepContextPreCheck(target, {})).toBe(0);
+    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '0' })).toBe(0);
+    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '1' })).toBeNull();
+    expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
+  });
+
+  it('run.cjs exits before the grep context hook unless OMC_GREP_CONTEXT=1 (a hook child would answer continue)', () => {
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key !== 'OMC_GREP_CONTEXT' && key !== 'DISABLE_OMC'),
+    );
+    const payload = JSON.stringify({
+      session_id: 'grep-budget',
+      cwd: REPO_ROOT,
+      tool_name: 'Bash',
+      tool_input: { command: 'grep -rn export src' },
+      tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false },
+    });
+    const args = [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs')];
+    const run = (extra: Record<string, string>) => spawnSync(process.execPath, args, {
+      cwd: REPO_ROOT,
+      env: { ...env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, ...extra },
+      input: payload,
+      encoding: 'utf-8',
+      timeout: 30_000,
+    });
+
+    const off = run({});
+    expect(off.status).toBe(0);
+    expect(off.stdout).toBe('');
+
+    const on = run({ OMC_GREP_CONTEXT: '1' });
+    expect(on.status).toBe(0);
+    expect(JSON.parse(on.stdout.trim())).toMatchObject({ continue: true });
   });
 
   it('the account notice exits in run.cjs outside an account session, and only there', () => {

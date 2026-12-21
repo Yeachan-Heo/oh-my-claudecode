@@ -102,7 +102,7 @@
     "verify:skill-entitlements": "node scripts/generate-skill-entitlements.mjs --verify",
     "generate:prompt-projections": "node scripts/generate-prompt-projections.mjs",
     "verify:prompt-projections": "node scripts/generate-prompt-projections.mjs --verify",
-    "eval:plugin": "npm run build && claude plugin eval . --allow-tools Write Edit",
+    "eval:plugin": "npm run build && claude plugin eval . --scaffold --allow-tools Write Edit",
     "build:contained-fs": "node scripts/build-contained-fs.mjs",
     "postinstall": "node scripts/postinstall-contained-fs.mjs"
   },

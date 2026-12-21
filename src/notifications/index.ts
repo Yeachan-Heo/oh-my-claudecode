@@ -130,6 +130,7 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactReplyTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 
 /**
  * High-level notification function.
@@ -156,6 +157,11 @@ export async function notify(
   }
 
   try {
+    // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off).
+    if (isOffRecordEgress({ sessionId: data.sessionId })) {
+      return null;
+    }
+
     const config = getNotificationConfig(data.profileName);
     if (!config || !isEventEnabled(config, event)) {
       return null;

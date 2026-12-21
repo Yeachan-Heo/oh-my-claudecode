@@ -495,4 +495,15 @@ describe('applyTools and restoreTools', () => {
       expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
     });
   });
+
+  it('changes no settings when the ownership record cannot be written', () => {
+    withTempDir((repo) => {
+      // A file where the state directory should be: the record cannot be written, so the settings must not change either.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      const result = applyTools(repo, ['NotebookEdit']);
+      expect(result.ok).toBe(false);
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
 });
