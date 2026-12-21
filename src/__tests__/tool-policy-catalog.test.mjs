@@ -44,7 +44,6 @@ let projectDir = '';
 let stateDir = '';
 let logDir = '';
 let logPath = '';
-let guardStateDir = '';
 
 beforeAll(async () => {
   tmp = realpathSync(mkdtempSync(join(tmpdir(), 'tool-policy-')));
@@ -60,7 +59,6 @@ beforeAll(async () => {
   process.env.OMC_STATE_DIR = stateDir;
   try {
     const root = join(await resolveOmcStateRoot(projectDir), 'state');
-    guardStateDir = root;
     logPath = join(root, 'tool-policy-log.jsonl');
   } finally {
     if (previous === undefined) delete process.env.OMC_STATE_DIR;
@@ -75,7 +73,7 @@ afterAll(() => {
 beforeEach(() => {
   clearConfig();
   clearLog();
-  rmSync(join(guardStateDir, 'guard'), { recursive: true, force: true });
+  rmSync(join(stateDir, 'state', 'sessions'), { recursive: true, force: true });
   rmSync(join(projectDir, 'pnpm-lock.yaml'), { force: true });
 });
 
@@ -175,8 +173,9 @@ function logRows() {
     .map((line) => JSON.parse(line));
 }
 
-function setCareful(sessionId = SESSION) {
-  writeGuardState(guardStateDir, sessionId, { careful: true, freeze: null, since: '2026-12-18T00:00:00.000Z' });
+// The session guard keeps its state under OMC_STATE_DIR itself, not under the state root of the project.
+async function setCareful(sessionId = SESSION) {
+  await writeGuardState(stateDir, sessionId, { careful: true, freeze: null, since: '2026-12-18T00:00:00.000Z' });
 }
 
 describe('tool policy catalog: the thirteen named policies', () => {
@@ -277,8 +276,8 @@ describe('tool policy hook: careful and permission modes', () => {
     expect(decisionOf(callTool('Bash', KUBECTL, { permissionMode: 'default' }))).toBe('deny');
   });
 
-  it('asks in the default permission mode when careful mode is on', () => {
-    setCareful();
+  it('asks in the default permission mode when careful mode is on', async () => {
+    await setCareful();
     expect(decisionOf(callTool('Bash', KUBECTL, { permissionMode: 'default' }))).toBe('ask');
   });
 
@@ -286,8 +285,8 @@ describe('tool policy hook: careful and permission modes', () => {
     expect(decisionOf(callTool('Bash', KUBECTL, { permissionMode: 'auto' }))).toBe('ask');
   });
 
-  it.each(['bypassPermissions', 'dontAsk'])('keeps the deny under %s and says how to proceed', (permissionMode) => {
-    setCareful();
+  it.each(['bypassPermissions', 'dontAsk'])('keeps the deny under %s and says how to proceed', async (permissionMode) => {
+    await setCareful();
     const result = callTool('Bash', KUBECTL, { permissionMode });
     expect(decisionOf(result)).toBe('deny');
     expect(reasonOf(result)).toContain('Run it yourself after confirming, or disable the policy.');

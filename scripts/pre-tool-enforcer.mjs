@@ -3834,7 +3834,7 @@ async function main() {
           toolInput: data.toolInput || data.tool_input || {},
           cwd: toolPolicyCwd,
           permissionMode: typeof data.permission_mode === 'string' ? data.permission_mode : '',
-          careful: sessionId !== '' && process.env.OMC_SESSION_GUARD === '1' && readGuardState(stateDir, sessionId)?.careful === true,
+          careful: sessionGuard?.careful === true,
           stateDir,
         });
         if (verdict?.decision === 'deny' || verdict?.decision === 'ask') {
