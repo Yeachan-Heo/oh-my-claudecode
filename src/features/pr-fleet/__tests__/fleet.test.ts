@@ -239,6 +239,28 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: new Date(at).toISOString() });
   });
 
+  it('recovers an abandoned escalation when a reused PID matches this process', () => {
+    const fake = fakeGh();
+    const at = Date.now();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress', at);
+    const state = readFleetState(stateDir);
+    state.prs['o/r#12'] = {
+      ...state.prs['o/r#12'],
+      rounds: 8,
+      escalationPending: true,
+      escalationOwnerPid: process.pid,
+      escalationOwnerToken: 'previous-process-instance',
+      escalationOwnerStart: '0',
+      escalationPendingAt: new Date(at).toISOString(),
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+
+    const entry = record(fake.runner, 9, 'progress', at + 1000);
+
+    expect(entry.needsHumanAt).toBe(new Date(at).toISOString());
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
   it('claims recovery ownership so overlapping recoveries post one notification', () => {
     const fake = fakeGh();
     const at = Date.now();
@@ -1037,6 +1059,43 @@ describe('PR fleet sweep', () => {
     expect(live.get(83)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
     expect(live.get(83)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
     expect(readFleetState(stateDir).prs['o/r#83'].rearmPending).toBeUndefined();
+  });
+
+  it('does not clear a newer rearm pending flag from stale sweep compensation', () => {
+    writeStopped({ 84: 4 });
+    const live = new Map([[84, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[84, BOTH]]), live, []);
+    const failingSecond: GhRunner = (args) => {
+      if (args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+      }
+      return base(args);
+    };
+    let stage: 'initial' | 'rearmA' | 'sweepComp' | 'done' = 'initial';
+    const runner: GhRunner = (args) => {
+      const sweepRemoval = args[0] === 'pr' && args[1] === 'edit' && args[2] === '84'
+        && args.includes('--remove-label') && args.includes(FLEET_TAKEOVER_LABEL);
+      const compensationAdd = args[0] === 'pr' && args[1] === 'edit' && args[2] === '84'
+        && args.includes('--add-label') && args.includes(FLEET_TAKEOVER_LABEL);
+      if (stage === 'initial' && sweepRemoval) {
+        stage = 'rearmA';
+        rearmFleetPr({ stateDir, gh: runner, settings: SETTINGS, now: NOW + 1000, enabled: true }, 'o/r', 84);
+        stage = 'sweepComp';
+      } else if (stage === 'sweepComp' && compensationAdd) {
+        stage = 'done';
+        expect(() => rearmFleetPr(
+          { stateDir, gh: failingSecond, settings: SETTINGS, now: NOW + 2000, enabled: true },
+          'o/r', 84,
+        )).toThrow(/502/);
+      }
+      return base(args);
+    };
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 84, action: 'skipped' })]);
+    expect(readFleetState(stateDir).prs['o/r#84'].rearmPending).toBe(true);
   });
 
   it('fails the sweep without touching labels when a later page errors', () => {
