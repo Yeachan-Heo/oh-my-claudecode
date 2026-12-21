@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claudecode",
-  "version": "5.26.0",
+  "version": "5.27.0",
   "description": "Multi-agent orchestration system for Claude Code",
   "author": {
     "name": "oh-my-claudecode contributors"
@@ -34,6 +34,7 @@
     "./skills/blast-radius/",
     "./skills/blocked-page-recovery/",
     "./skills/blue-green-deploy/",
+    "./skills/bot-webhook-ui/",
     "./skills/bro/",
     "./skills/browser/",
     "./skills/cancel/",
@@ -42,6 +43,7 @@
     "./skills/correct/",
     "./skills/create-formal-verification-skill/",
     "./skills/create-verification-skill/",
+    "./skills/data-analysis/",
     "./skills/debug/",
     "./skills/deep-interview/",
     "./skills/deepinit/",
