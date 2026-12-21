@@ -46,14 +46,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    The default mode is `aggregate` (one Claude `/goal` covers the run).
    Pass `--claude-goal-mode per-story` if you want each story to have its own `/goal`.
 
-   **Multi-repo workspaces / parallel sessions:** when several Claude sessions
-   in the same workspace need to run `/ultragoal` concurrently, pass either
-   `--plan-id <stable-id>` or `--auto-plan-id` so the plan is written to
-   `.omc/ultragoal/plans/{planId}/` instead of the shared single-plan path.
-   Without that flag, two sessions creating goals would clobber each other.
-   `--auto-plan-id` derives `{epochMs}-{slug}` from the brief title. Then thread
-   the same `--plan-id <id>` through every subsequent subcommand in that session.
-   Use `omc ultragoal list-plans` to enumerate available planIds when needed.
+   When several sessions in one workspace run `/ultragoal` at once, read [references/parallel-plans.md](references/parallel-plans.md) before creating the plan.
 
 2. Start (or resume) the next story:
    ```
@@ -78,12 +71,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    (`architectStatus`), and pass `--quality-gate-json` containing
    `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean).
 
-   Optional, for the final story: once its work is done and before its checkpoint, `omc ultragoal validation-plan --json`
-   lists the risk level, the lanes (`unit`, `types-lint`, `qa`, `code-review`, `architect-review`) and the changed paths.
-   Its lanes are added to the gates above, never instead of them: a level that returns only `qa` does not waive the
-   code-review, architect or ai-slop-cleaner gates. A docs-only change needs `qa`; a change under auth, migrations, data
-   deletion, public API or hook files needs all five. Pass `--risk` only to raise the level. If the plan carries a `note`,
-   no commit was counted (HEAD is already on the default branch): rerun it with `--base <commit before the story>`.
+   Optional, before the final checkpoint: `omc ultragoal validation-plan --json` adds lanes to these gates; see [references/validation-plan.md](references/validation-plan.md).
 
 4. If the final review is not clean, do NOT mark complete. Record blockers:
    ```
