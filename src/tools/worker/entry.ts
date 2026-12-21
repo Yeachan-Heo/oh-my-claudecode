@@ -32,15 +32,25 @@ const TASKS: Record<string, Task> = {
     }
     return null;
   },
+  // Renders Mermaid text with beautiful-mermaid. The package is imported here, so the bundle loads it on the first render.
+  mermaid: async (payload) => {
+    const { mermaid, options } = payload as { mermaid: string; options: Record<string, unknown> };
+    const { renderMermaidASCII } = await import('beautiful-mermaid');
+    return renderMermaidASCII(mermaid, options);
+  },
 };
 
 const { task, payload } = workerData as { task: string; payload: unknown };
 
-try {
-  if (!Object.prototype.hasOwnProperty.call(TASKS, task)) {
-    throw new Error(`Unknown tool task: ${task}`);
-  }
-  parentPort?.postMessage({ ok: true, value: TASKS[task](payload) });
-} catch (error) {
-  parentPort?.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
-}
+// A task may return a promise: the reply waits until it settles.
+Promise.resolve()
+  .then(() => {
+    if (!Object.prototype.hasOwnProperty.call(TASKS, task)) {
+      throw new Error(`Unknown tool task: ${task}`);
+    }
+    return TASKS[task](payload);
+  })
+  .then(
+    (value) => parentPort?.postMessage({ ok: true, value }),
+    (error) => parentPort?.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) }),
+  );
