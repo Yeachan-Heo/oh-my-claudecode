@@ -1,17 +1,30 @@
 import { spawn, spawnSync } from 'child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
 const COLLECTOR = join(SKILLS_DIR, 'repo-health', 'scripts', 'collect-metrics.mjs');
+const SHARED_STATE_ROOT = join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs');
+const BUNDLED_STATE_ROOT = join(SKILLS_DIR, 'repo-health', 'scripts', 'lib', 'state-root.mjs');
 const CSV_HEADER = 'date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues';
 
 function readSkill(name: string): string {
   return readFileSync(join(SKILLS_DIR, name, 'SKILL.md'), 'utf8');
+}
+
+function resolveStandaloneStateRoot(modulePath: string, cwd: string): string {
+  const code = `import { resolveOmcStateRoot } from ${JSON.stringify(pathToFileURL(modulePath).href)}; process.stdout.write(await resolveOmcStateRoot(process.cwd()));`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, CLAUDE_PLUGIN_ROOT: '', OMC_STATE_DIR: '' },
+  });
+  expect(result.status, result.stderr).toBe(0);
+  return result.stdout.trim();
 }
 
 describe('actions-audit skill', () => {
@@ -274,6 +287,29 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(repoDirs).toHaveLength(1);
     expect(readRows(join(seriesRoot, repoDirs[0], 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('rejects sensitive workspace markers and symlinks to them in both state-root copies', () => {
+    const base = mkdtempSync(join(homedir(), 'omc-repo-health-reject-'));
+    try {
+      const sensitiveWorkspace = join(base, '.ssh', 'workspace');
+      const repo = join(sensitiveWorkspace, 'repo');
+      mkdirSync(repo, { recursive: true });
+      writeFileSync(join(sensitiveWorkspace, '.omc-workspace'), '{}');
+      expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+      const link = join(base, 'linked-workspace');
+      symlinkSync(sensitiveWorkspace, link, 'dir');
+      for (const modulePath of [SHARED_STATE_ROOT, BUNDLED_STATE_ROOT]) {
+        for (const cwd of [repo, join(link, 'repo')]) {
+          const resolved = resolveStandaloneStateRoot(modulePath, cwd);
+          expect(resolved).not.toBe(join(sensitiveWorkspace, '.omc'));
+          expect(resolved).not.toBe(join(link, '.omc'));
+          expect(resolved.endsWith(join('repo', '.omc'))).toBe(true);
+        }
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it('honors a .omc-workspace marker in standalone resolution', () => {
