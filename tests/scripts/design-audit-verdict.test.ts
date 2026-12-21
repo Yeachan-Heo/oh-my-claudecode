@@ -129,6 +129,37 @@ describe('design-audit verdict: invalid scorecards exit 1 and name the principle
     expect(r.stderr).toContain('principle 11');
   });
 
+  it('an eleventh evidence key with valid scores is refused', () => {
+    const card = scorecard(uniform(2));
+    card.evidence['11'] = 'observed on an extra surface';
+    const r = run(card);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('evidence has unknown principle 11');
+    expect(r.stdout).toBe('');
+  });
+
+  it.each([
+    { name: 'a non-object root', card: [], message: 'scorecard must be a JSON object' },
+    { name: 'a null root', card: null, message: 'scorecard must be a JSON object' },
+    { name: 'a missing designExists', card: {}, message: 'designExists must be true or false' },
+    { name: 'a non-boolean designExists', card: { designExists: 'yes' }, message: 'designExists must be true or false' },
+    {
+      name: 'non-object scores',
+      card: { designExists: true, scores: [], evidence: {} },
+      message: 'scores must be an object keyed "1" to "10"',
+    },
+    {
+      name: 'non-object evidence',
+      card: { designExists: true, scores: uniform(2), evidence: [] },
+      message: 'evidence must be an object keyed "1" to "10"',
+    },
+  ])('rejects $name with exit 1 and an empty stdout', ({ card, message }) => {
+    const r = run(card);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(message);
+    expect(r.stdout).toBe('');
+  });
+
   it('a scorecard that is not JSON is refused', () => {
     const r = run('{"designExists": true,');
     expect(r.status).toBe(1);

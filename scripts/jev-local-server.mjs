@@ -153,7 +153,8 @@ function massOf(candidates, matches) {
     total += candidate.p;
     seen = true;
   }
-  return seen ? total : undefined;
+  // Spellings of one token ("yes", "Yes", " yes") each carry mass, and the engine's rounding can push the sum past 1.
+  return seen ? Math.min(1, total) : undefined;
 }
 
 function answerChoice(question, reply, names, log, name) {
@@ -192,7 +193,7 @@ function answerScore(question, reply, log, name) {
       weighted += digit * p;
     }
     if (total === 0) throw new HttpError(502, `engine answer has no scale digit for "${name}"`);
-    return { type: "score", score: weighted / total, probabilities, confidence: total };
+    return { type: "score", score: weighted / total, probabilities, confidence: Math.min(1, total) };
   }
   log(JSON.stringify({ event: "no-logprobs", question: name }));
   const digit = Number(replyText(reply).charAt(0));
@@ -210,7 +211,7 @@ function answerNoul(reply, log, name) {
     if (pYes === undefined && pNo === undefined) {
       throw new HttpError(502, `engine answer has no yes or no for "${name}"`);
     }
-    return { type: "noul", noul: pYes ?? 0, confidence: (pYes ?? 0) + (pNo ?? 0) };
+    return { type: "noul", noul: pYes ?? 0, confidence: Math.min(1, (pYes ?? 0) + (pNo ?? 0)) };
   }
   log(JSON.stringify({ event: "no-logprobs", question: name }));
   const word = replyText(reply).toLowerCase().replace(/[^a-z]/g, "");
