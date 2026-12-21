@@ -2546,6 +2546,57 @@ process.exit(code);
         check(git('merge', '-q', '--ff-only', main).status === 0, `${kind}: worker ff to integration failed`);
         check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
         expectedChanges = 'changes: 1 file(s), +1/-1 lines';
+      } else if (kind === 'pull-merge-leader' || kind === 'pull-merge-probe-fail') {
+        writeFileSync(join(f.cwd, 'l.txt'), 'lead\n');
+        check(git('add', 'l.txt').status === 0, `${kind}: add lead failed`);
+        check(git('commit', '-q', '-m', 'leader').status === 0, `${kind}: leader commit failed`);
+        check(git('checkout', '-q', '-b', branch, baseSha).status === 0, `${kind}: worker branch failed`);
+        check(git('pull', '-q', '--no-rebase', '--no-ff', '.', main).status === 0, `${kind}: pull leader failed`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('reflog', 'show', '--format=%gs', '-n', '1', `refs/heads/${branch}`).stdout.trim().includes('Merge made by'), `${kind}: pull merge reflog subject failed`);
+        if (kind === 'pull-merge-probe-fail') {
+          wrapBody = `if (args[0] === 'rev-list' && args.includes('--parents') && args.includes('-n') && args[args.length - 1] === '${expectedBase}') { require('node:fs').writeFileSync(${JSON.stringify(join(f.dir, 'probe-hit'))}, '1'); process.exit(1); }`;
+        }
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--ff-only', branch).status === 0, `${kind}: leader fast-forward to the pull merge failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+        expectedChanges = 'changes: 0 file(s), +0/-0 lines';
+        expectSuccess = false;
+      } else if (kind === 'feature-ff-leader-ff') {
+        writeFileSync(join(f.cwd, 'l.txt'), 'lead\n');
+        check(git('add', 'l.txt').status === 0, `${kind}: add lead failed`);
+        check(git('commit', '-q', '-m', 'leader').status === 0, `${kind}: leader commit failed`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', '-b', 'feature', main).status === 0, `${kind}: feature branch failed`);
+        writeFileSync(join(f.cwd, 'w.txt'), 'worker\n');
+        check(git('add', 'w.txt').status === 0, `${kind}: add feature failed`);
+        check(git('commit', '-q', '-m', 'impl').status === 0, `${kind}: feature commit failed`);
+        check(git('checkout', '-q', '-b', branch, baseSha).status === 0, `${kind}: worker branch failed`);
+        check(git('merge', '-q', '--ff-only', 'feature').status === 0, `${kind}: feature fast-forward failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--ff-only', branch).status === 0, `${kind}: leader fast-forward to worker branch failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+      } else if (kind === 'cherry-pick-continue') {
+        writeFileSync(join(f.cwd, 'a.txt'), 'upstream\n');
+        check(git('commit', '-q', '-am', 'leader').status === 0, `${kind}: leader commit failed`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', '-b', 'src', baseSha).status === 0, `${kind}: source branch failed`);
+        writeFileSync(join(f.cwd, 'a.txt'), 'other\n');
+        check(git('commit', '-q', '-am', 'pickme').status === 0, `${kind}: pick commit failed`);
+        const pick = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', '-b', branch, expectedBase).status === 0, `${kind}: worker branch failed`);
+        check(git('cherry-pick', pick).status !== 0, `${kind}: cherry-pick did not conflict`);
+        writeFileSync(join(f.cwd, 'a.txt'), 'resolved\n');
+        check(git('add', 'a.txt').status === 0, `${kind}: resolve conflict failed`);
+        const cont = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', 'cherry-pick', '--continue'], { encoding: 'utf8', env: { ...process.env, GIT_EDITOR: 'true' } });
+        check(cont.status === 0, `${kind}: cherry-pick continue failed`);
+        check(git('reflog', 'show', '--format=%gs', '-n', '1', `refs/heads/${branch}`).stdout.trim().startsWith('commit (cherry-pick):'), `${kind}: continue reflog subject failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status === 0, `${kind}: leader integration failed`);
+        check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
+        check(git('merge', '-q', '--ff-only', main).status === 0, `${kind}: worker ff to integration failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+        expectedChanges = 'changes: 1 file(s), +1/-1 lines';
       } else {
         writeFileSync(join(f.cwd, 'l.txt'), 'lead\n');
         check(git('add', 'l.txt').status === 0, `${kind}: add lead failed`);
@@ -2578,12 +2629,15 @@ process.exit(code);
       mkdirSync(metaDir, { recursive: true });
       writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
       let extraEnv = {};
+      let markerPath = null;
       if (wrapBody) {
+        if (kind === 'pull-merge-probe-fail') markerPath = join(f.dir, 'probe-hit');
         const wrapper = join(f.dir, 'git-wrap.cjs');
         writeFileSync(wrapper, `#!${process.execPath}\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\n${wrapBody}\nconst r = spawnSync('git', args, { stdio: 'inherit' });\nprocess.exit(r.status === null ? 1 : r.status);\n`, { mode: 0o755 });
         extraEnv = { OMC_PROVIDER_TASK_GIT_BIN: wrapper };
       }
       const rr = runSuccessResult(f, id, team, extraEnv);
+      if (markerPath) check(existsSync(markerPath), `${kind}: injected probe was reached`);
       check(rr.status === 0, `${kind}: result exit ${rr.status}`);
       const w = JSON.parse(rr.stdout);
       check(typeof w.header === 'string' && w.header.includes(`base ${expectedBase.slice(0, 12)}`), `${kind}: base ${js(w.header)}`);
@@ -2603,6 +2657,10 @@ process.exit(code);
     await runCase('e0000123', 'interior-probe-range-fail');
     await runCase('e0000124', 'pull-fast-forward');
     await runCase('e0000125', 'rebase-skip');
+    await runCase('e0000126', 'pull-merge-leader');
+    await runCase('e0000127', 'pull-merge-probe-fail');
+    await runCase('e0000128', 'feature-ff-leader-ff');
+    await runCase('e0000129', 'cherry-pick-continue');
   });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();

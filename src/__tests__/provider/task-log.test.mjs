@@ -2962,6 +2962,60 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
         assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
         expectedAdded = 1;
         expectedRemoved = 1;
+      } else if (kind === 'pull-merge-leader' || kind === 'pull-merge-probe-fail') {
+        writeFileSync(join(repo, 'l.txt'), 'lead\n');
+        assert.equal(git('add', 'l.txt').status, 0, `${kind}: add lead`);
+        assert.equal(git('commit', '-q', '-m', 'leader').status, 0, `${kind}: leader commit`);
+        assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${kind}: worker branch`);
+        assert.equal(git('pull', '-q', '--no-rebase', '--no-ff', '.', main).status, 0, `${kind}: pull leader`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        assert.match(git('reflog', 'show', '--format=%gs', '-n', '1', `refs/heads/${branch}`).stdout.trim(), /^pull .*Merge made by/, `${kind}: pull merge reflog subject`);
+        if (kind === 'pull-merge-probe-fail') {
+          wrapBody = `if (args[0] === 'rev-list' && args.includes('--parents') && args.includes('-n') && args[args.length - 1] === '${expectedBase}') { require('node:fs').writeFileSync(${JSON.stringify(join(f.dir, 'probe-hit'))}, '1'); process.exit(1); }`;
+        }
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${kind}: leader fast-forward to the pull merge`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+        expectedFiles = 0;
+        expectedAdded = 0;
+        expectedRemoved = 0;
+        expectDowngraded = true;
+      } else if (kind === 'feature-ff-leader-ff') {
+        writeFileSync(join(repo, 'l.txt'), 'lead\n');
+        assert.equal(git('add', 'l.txt').status, 0, `${kind}: add lead`);
+        assert.equal(git('commit', '-q', '-m', 'leader').status, 0, `${kind}: leader commit`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('checkout', '-q', '-b', 'feature', main).status, 0, `${kind}: feature branch`);
+        writeFileSync(join(repo, 'w.txt'), 'worker\n');
+        assert.equal(git('add', 'w.txt').status, 0, `${kind}: add feature`);
+        assert.equal(git('commit', '-q', '-m', 'impl').status, 0, `${kind}: feature commit`);
+        assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${kind}: worker branch`);
+        assert.equal(git('merge', '-q', '--ff-only', 'feature').status, 0, `${kind}: feature fast-forward`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${kind}: leader fast-forward to worker branch`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+      } else if (kind === 'cherry-pick-continue') {
+        writeFileSync(join(repo, 'a.txt'), 'upstream\n');
+        assert.equal(git('commit', '-q', '-am', 'leader').status, 0, `${kind}: leader commit`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('checkout', '-q', '-b', 'src', baseSha).status, 0, `${kind}: source branch`);
+        writeFileSync(join(repo, 'a.txt'), 'other\n');
+        assert.equal(git('commit', '-q', '-am', 'pickme').status, 0, `${kind}: pick commit`);
+        const pick = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('checkout', '-q', '-b', branch, expectedBase).status, 0, `${kind}: worker branch`);
+        assert.notEqual(git('cherry-pick', pick).status, 0, `${kind}: cherry-pick conflicts`);
+        writeFileSync(join(repo, 'a.txt'), 'resolved\n');
+        assert.equal(git('add', 'a.txt').status, 0, `${kind}: resolve conflict`);
+        const cont = spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', 'cherry-pick', '--continue'], { encoding: 'utf8', env: { ...process.env, GIT_EDITOR: 'true' } });
+        assert.equal(cont.status, 0, `${kind}: cherry-pick continue: ${cont.stderr}`);
+        assert.match(git('reflog', 'show', '--format=%gs', '-n', '1', `refs/heads/${branch}`).stdout.trim(), /^commit \(cherry-pick\):/, `${kind}: continue reflog subject`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status, 0, `${kind}: leader integration`);
+        assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: back branch`);
+        assert.equal(git('merge', '-q', '--ff-only', main).status, 0, `${kind}: worker ff to integration`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+        expectedAdded = 1;
+        expectedRemoved = 1;
       } else {
         writeFileSync(join(repo, 'l.txt'), 'lead\n');
         assert.equal(git('add', 'l.txt').status, 0, `${kind}: add lead`);
@@ -3003,6 +3057,7 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
         env = { ...f.env, OMC_PROVIDER_TASK_GIT_BIN: wrapper };
       }
       const w = taskRow(z.id, { env });
+      if (kind === 'pull-merge-probe-fail') assert.ok(existsSync(join(f.dir, 'probe-hit')), `${kind}: parent probe was reached`);
       assert.equal(w.base_sha, expectedBase.slice(0, 12), `${kind}: selected base`);
       assert.equal(w.files_changed, expectedFiles, `${kind}: change count`);
       assert.equal(w.added, expectedAdded, `${kind}: added`);
@@ -3014,7 +3069,11 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     runCase('leader-merge-baseline');
     runCase('interior-rewrite-target');
     runCase('pull-fast-forward');
+    runCase('pull-merge-leader');
+    runCase('pull-merge-probe-fail');
     runCase('rebase-skip');
+    runCase('feature-ff-leader-ff');
+    runCase('cherry-pick-continue');
     runCase('interior-probe-onto-fail');
     runCase('interior-probe-range-fail');
   });
