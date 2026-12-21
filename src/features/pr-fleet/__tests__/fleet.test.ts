@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { GhRunner } from '../../../factory/map-ingest.js';
@@ -220,6 +220,18 @@ describe('PR fleet record', () => {
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,
     });
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('fails closed when the existing registry cannot be inspected', () => {
+    const path = join(stateDir, 'pr-fleet.json');
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(path, JSON.stringify({ version: 1, prs: {} }));
+    chmodSync(stateDir, 0o000);
+    try {
+      expect(() => readFleetState(stateDir)).toThrow(/cannot read/);
+    } finally {
+      chmodSync(stateDir, 0o755);
+    }
   });
 
   it('refuses a corrupt registry instead of resetting the round counts', () => {

@@ -13,7 +13,7 @@
  */
 
 import { createHash, randomUUID } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'fs';
+import { mkdirSync, readFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -160,9 +160,15 @@ function statePath(stateDir: string): string {
 
 export function readFleetState(stateDir: string): FleetState {
   const path = statePath(stateDir);
-  if (!existsSync(path)) return { version: 1, prs: {} };
+  let raw: string;
   try {
-    return FleetStateSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
+    raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, prs: {} };
+    throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
+  }
+  try {
+    return FleetStateSchema.parse(JSON.parse(raw));
   } catch (error) {
     throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
   }
