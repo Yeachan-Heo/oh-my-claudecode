@@ -61,7 +61,7 @@ export function parseJsonc(raw: string): JsoncAst & { oversizedInputBytes?: numb
         return code === "EndOfFileExpected" || (code === "InvalidSymbol" && error.offset >= treeEnd);
       })
     ) {
-      root = nodeToJsoncValue(tree, createLineForOffset(parseSource), 0);
+      root = nodeToJsoncValue(tree, parseSource, createLineForOffset(parseSource), 0);
     }
   } catch {
     // A structure nested beyond the parser stack or MAX_PARSE_DEPTH leaves root null: the file is reported as not parseable.
@@ -79,6 +79,7 @@ export function parseJsonc(raw: string): JsoncAst & { oversizedInputBytes?: numb
 
 function nodeToJsoncValue(
   node: JsoncParserNode,
+  source: string,
   lineForOffset: LineForOffset,
   depth: number,
 ): JsoncValue {
@@ -104,7 +105,7 @@ function nodeToJsoncValue(
             {
               key: String(keyNode.value),
               line: lineForOffset(keyNode.offset),
-              value: nodeToJsoncValue(valueNode, lineForOffset, depth + 1),
+              value: nodeToJsoncValue(valueNode, source, lineForOffset, depth + 1),
             },
           ];
         }),
@@ -114,13 +115,19 @@ function nodeToJsoncValue(
         kind: "array",
         line,
         items: (node.children ?? []).map((child) =>
-          nodeToJsoncValue(child, lineForOffset, depth + 1),
+          nodeToJsoncValue(child, source, lineForOffset, depth + 1),
         ),
       };
     case "string":
       return { kind: "string", value: String(node.value), line };
-    case "number":
-      return { kind: "number", value: Number(node.value), line };
+    case "number": {
+      const value = Number(node.value);
+      if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
+        const token = source.slice(node.offset, node.offset + node.length);
+        return { kind: "number", value, source: token, line };
+      }
+      return { kind: "number", value, line };
+    }
     case "boolean":
       return { kind: "boolean", value: Boolean(node.value), line };
     case "null":

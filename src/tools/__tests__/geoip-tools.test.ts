@@ -266,6 +266,7 @@ describe('ip_lookup address rules at the edges of each range', () => {
     'febf::1',
     'ff00::1',
     '::ffff:10.1.2.3',
+    '::ffff:10.1.2.3%eth0',
     '::ffff:a01:203',
     '0:0:0:0:0:ffff:10.0.0.1',
     '0:0:0:0:0:ffff:127.0.0.1',
@@ -295,6 +296,7 @@ describe('ip_lookup address rules at the edges of each range', () => {
     'feff::1',
     '2001:db8::1',
     '::ffff:9.255.255.255',
+    '::ffff:1.2.3.4%eth0',
     '0:0:0:0:0:ffff:8.8.8.8',
     '::1.2.3.4',
   ])('treats %s as public, so it reaches the database', (ip) => {
@@ -682,10 +684,10 @@ describe('ip_lookup addresses that reach the database', () => {
       }
     }
     const loadMaxmind = async () => ({ Reader: RecordingReader }) as unknown as MaxmindModule;
-    const ips = ['::ffff:203.0.113.7', '0:0:0:0:0:ffff:8.8.8.8', '2001:db8::1'];
+    const ips = ['::ffff:203.0.113.7', '::ffff:203.0.113.8%eth0', '0:0:0:0:0:ffff:8.8.8.8', '2001:db8::1'];
     const payload = payloadOf(await tool({ loadMaxmind }).handler({ ips }));
-    expect(seen).toEqual(['203.0.113.7', '8.8.8.8', '2001:db8::1']);
-    expect(payload.results.map((entry) => entry.status)).toEqual(['not-found', 'not-found', 'not-found']);
+    expect(seen).toEqual(['203.0.113.7', '203.0.113.8', '8.8.8.8', '2001:db8::1']);
+    expect(payload.results.map((entry) => entry.status)).toEqual(['not-found', 'not-found', 'not-found', 'not-found']);
   });
 });
 

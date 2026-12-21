@@ -82,6 +82,13 @@ describe('oc_path tool', () => {
     expect(sha256(readFileSync(join(root, 'config.jsonc'), 'utf8'))).toBe(before);
   });
 
+  it('rejects a non-boolean dryRun and leaves the file unchanged', async () => {
+    writeFileSync(join(root, 'cfg.json'), '{"a":1}\n');
+    const result = await call({ action: 'set', address: 'oc://cfg.json/a', value: '2', dryRun: 'true' });
+    expect(result.isError).toBe(true);
+    expect(readFileSync(join(root, 'cfg.json'), 'utf8')).toBe('{"a":1}\n');
+  });
+
   it('refuses a wildcard in set and leaves the file unchanged', async () => {
     writeFileSync(join(root, 'config.jsonc'), CONFIG_JSONC);
     const result = await call({ action: 'set', address: 'oc://config.jsonc/plugins/*/enabled', value: 'true' });

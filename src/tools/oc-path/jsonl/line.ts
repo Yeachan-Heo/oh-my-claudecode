@@ -22,7 +22,11 @@ export function pickJsonlLineIndex(ast: JsonlAst, addr: string): number {
     return -1;
   }
   const target = Number(match[1]);
-  return ast.lines.findIndex((line) => line.line === target);
+  if (!Number.isSafeInteger(target) || target < 1) {
+    return -1;
+  }
+  const index = target - 1;
+  return ast.lines[index]?.line === target ? index : -1;
 }
 
 export function keepOnlyLineAddressInSection(runs: string[][]): string[][] {

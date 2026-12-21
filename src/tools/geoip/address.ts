@@ -29,7 +29,9 @@ function toGroups(parts: string[]): number[] {
 
 /** The eight 16-bit groups of an IPv6 address written with `::` or in full. The address must be valid. */
 function ipv6Groups(ip: string): number[] {
-  const [head, tail] = ip.split('::');
+  const zone = ip.indexOf('%');
+  const address = zone === -1 ? ip : ip.slice(0, zone);
+  const [head, tail] = address.split('::');
   const headGroups = head ? toGroups(head.split(':')) : [];
   const tailGroups = tail ? toGroups(tail.split(':')) : [];
   const zeros = Array.from({ length: 8 - headGroups.length - tailGroups.length }, () => 0);

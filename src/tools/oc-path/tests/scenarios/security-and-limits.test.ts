@@ -64,6 +64,15 @@ it("reads a Markdown frontmatter of 100,000 keys within 5 seconds when its YAML 
   expect(ast.frontmatter).toHaveLength(100_000);
 });
 
+it("finds a field on every line of a 100,000-line JSONL file within 5 seconds", () => {
+  const raw = Array.from({ length: 100_000 }, (_, i) => `{"name":"n${i}"}`).join("\n") + "\n";
+  const ast = parseJsonl(raw);
+  const start = performance.now();
+  const matches = findOcPaths(ast, parseOcPath("oc://session.jsonl/*/name"));
+  expect(performance.now() - start).toBeLessThan(5000);
+  expect(matches).toHaveLength(100_000);
+});
+
 it("finds every key of a wide YAML map within 5 seconds", () => {
   const raw = Array.from({ length: 50_000 }, (_, i) => `k${i}: ${i}`).join("\n") + "\n";
   const ast = parseYaml(raw);

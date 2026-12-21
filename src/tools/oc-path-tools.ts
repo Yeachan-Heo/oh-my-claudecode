@@ -8,6 +8,19 @@ import { z } from "zod";
 
 const ACTIONS = ["resolve", "find", "set", "validate"] as const;
 
+const ocPathSchemaShape = {
+  action: z.enum(ACTIONS).describe("resolve, find, set or validate"),
+  address: z.string().max(4096).describe("oc:// address, for example oc://config.jsonc/plugins/github/enabled"),
+  value: z.string().optional().describe("set: the new value as text; coerced to the type of the existing value"),
+  dryRun: z.boolean().optional().describe("set: return the unified diff and leave the file unchanged"),
+  valueJson: z
+    .boolean()
+    .optional()
+    .describe("set on JSON, JSONC or JSONL: parse value as a JSON value, so a null, object or array leaf can be replaced"),
+};
+
+const ocPathInput = z.object(ocPathSchemaShape);
+
 type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
 
 function fail(message: string): ToolResult {
@@ -22,37 +35,14 @@ export const ocPathTool = {
     "set (replace the value; dryRun returns the unified diff without writing; a value carrying the masking marker is refused; " +
     "on JSONL, address oc://FILE/+ appends a line), validate (the file parses). Only inside the project root when tool paths are restricted.",
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-  schema: {
-    action: z.enum(ACTIONS).describe("resolve, find, set or validate"),
-    address: z.string().max(4096).describe("oc:// address, for example oc://config.jsonc/plugins/github/enabled"),
-    value: z.string().optional().describe("set: the new value as text; coerced to the type of the existing value"),
-    dryRun: z.boolean().optional().describe("set: return the unified diff and leave the file unchanged"),
-    valueJson: z
-      .boolean()
-      .optional()
-      .describe("set on JSON, JSONC or JSONL: parse value as a JSON value, so a null, object or array leaf can be replaced"),
-  },
+  schema: ocPathSchemaShape,
   handler: async (args: unknown): Promise<ToolResult> => {
-    const input = (args ?? {}) as {
-      action?: string;
-      address?: string;
-      value?: string;
-      dryRun?: boolean;
-      valueJson?: boolean;
-    };
-    if (typeof input.action !== "string" || !(ACTIONS as readonly string[]).includes(input.action)) {
-      return fail(`action: one of ${ACTIONS.join(", ")}.`);
+    const parsed = ocPathInput.safeParse(args ?? {});
+    if (!parsed.success) {
+      return fail(parsed.error.issues.map((issue) => `${issue.path.join(".") || "arguments"}: ${issue.message}`).join("; "));
     }
-    if (typeof input.address !== "string") {
-      return fail("address: an oc:// address string.");
-    }
+    const input = parsed.data;
     const { runOcPath } = await import("./oc-path/tool-run.js");
-    return runOcPath({
-      action: input.action as (typeof ACTIONS)[number],
-      address: input.address,
-      value: input.value,
-      dryRun: input.dryRun,
-      valueJson: input.valueJson,
-    });
+    return runOcPath(input);
   },
 };

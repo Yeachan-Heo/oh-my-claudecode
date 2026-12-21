@@ -413,7 +413,10 @@ function jsoncChildFieldText(
   if (v.kind === "string") {
     return v.value;
   }
-  if (v.kind === "number" || v.kind === "boolean") {
+  if (v.kind === "number") {
+    return v.source ?? String(v.value);
+  }
+  if (v.kind === "boolean") {
     return String(v.value);
   }
   return v.kind === "null" ? nullText : null;

@@ -80,6 +80,17 @@ describe("resolveOcPath", () => {
     const m = resolve(ast, "oc://workflow.yaml/1");
     expect(m).toMatchObject({ kind: "leaf", leafType: "string", valueText: "one", line: 2 });
   });
+
+  it.each([
+    { ast: parseJsonc('{"id":9007199254740993}'), uri: "oc://ids.json/id" },
+    { ast: parseJsonl('{"id":9007199254740993}\n'), uri: "oc://ids.jsonl/L1/id" },
+  ])("preserves the stored numeric token at $uri", ({ ast, uri }) => {
+    expect(resolve(ast, uri)).toMatchObject({
+      kind: "leaf",
+      leafType: "number",
+      valueText: "9007199254740993",
+    });
+  });
 });
 
 describe("setOcPath", () => {
