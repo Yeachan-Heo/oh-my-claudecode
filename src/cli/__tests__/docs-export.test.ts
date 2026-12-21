@@ -266,6 +266,23 @@ describe('omc docs export', () => {
     expect(existsSync(join(cwd, 'a.pptx'))).toBe(false);
   });
 
+  it('reports a renderer spawn error after the availability probe and exits 1', async () => {
+    writeExecutable(
+      bin,
+      'pandoc',
+      ['#!/bin/sh', 'if [ "$1" = "--version" ]; then /bin/rm -- "$0"; exit 0; fi', 'exit 0', ''].join('\n'),
+    );
+
+    const code = await docsExportCommand('a.md', { to: 'pptx', out: 'a.pptx' });
+
+    expect(code).toBe(1);
+    const message = vi.mocked(console.error).mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(message).toContain('pandoc failed:');
+    expect(message).toContain('ENOENT');
+    expect(vi.mocked(console.log)).not.toHaveBeenCalled();
+    expect(existsSync(join(cwd, 'a.pptx'))).toBe(false);
+  });
+
   it('reports the pandoc error and exits 1 when pandoc exits non-zero', () => {
     writeExecutable(bin, 'pandoc', ['#!/bin/sh', '[ "$1" = --version ] && exit 0', 'echo "bad input" >&2', 'exit 3', ''].join('\n'));
 

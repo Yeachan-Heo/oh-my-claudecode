@@ -1106,6 +1106,30 @@ describe('worktree-paths', () => {
       }
     });
 
+    it('preserves a sensitive workspace marker as the anchor for centralized storage', () => {
+      const repo = mkdtempSync(join(tmpdir(), 'omc-ssp-central-marker-'));
+      const previousStateDir = process.env.OMC_STATE_DIR;
+      try {
+        execSync('git init -q', { cwd: repo, stdio: 'ignore' });
+        const project = join(repo, 'projects');
+        const subdir = join(project, 'docs');
+        mkdirSync(subdir, { recursive: true });
+        writeFileSync(join(project, '.omc-workspace'), '{}');
+        process.env.OMC_STATE_DIR = join(repo, 'centralized-state');
+        clearWorktreeCache();
+
+        const paths = resolveSessionStatePaths('ralph', 'central-marker-session', subdir);
+        const workspaceRoot = getOmcRoot(project);
+        const repoRoot = getOmcRoot(repo);
+        expect(workspaceRoot).not.toBe(repoRoot);
+        expect(paths.effectiveWrite).toBe(join(workspaceRoot, 'state', 'sessions', 'central-marker-session', 'ralph-state.json'));
+      } finally {
+        if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+        else process.env.OMC_STATE_DIR = previousStateDir;
+        rmSync(repo, { recursive: true, force: true });
+      }
+    });
+
     it('resolves a validated custom filename for transient state files', () => {
       const sessionId = 'hud-cache-session';
       const fileName = 'hud-stdin-cache.json';
