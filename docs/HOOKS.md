@@ -1230,8 +1230,9 @@ Both features are off unless their variable is set; the command is not registere
 
 ## Prompt Prerequisite Switches
 
-The prompt prerequisites hook (`src/hooks/prompt-prerequisites`) reads this variable. It changes nothing unless it is set to `1`.
+The prompt prerequisites hook (`src/hooks/prompt-prerequisites`) reads these variables. Each changes nothing unless it is set to `1`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `OMC_PROMPT_PREREQUISITES_SKIP_FENCES` | (unset) | `1` ignores a heading inside a fenced code block (a backtick or tilde fence closes by the CommonMark rules), so such a heading neither starts nor ends a section. Unset, a heading inside a fence counts, as before. Skipping fences can hide a required section: a fence left open hides every later section. |
 | `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-segment absolute token without an extension, such as `/ralph` or `/Makefile`, as a slash command and not as a required file. Unset, such a token is a required file path, as before. `./Makefile` and absolute paths with more than one segment or an extension are required paths in both cases. |

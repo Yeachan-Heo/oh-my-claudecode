@@ -105,6 +105,14 @@ function maskFencedCodeBlocks(text: string): string {
     .join("\n");
 }
 
+// Opt-in, off by default: with OMC_PROMPT_PREREQUISITES_SKIP_FENCES=1 a heading inside a fenced
+// code block is not a section heading. Masking can hide required sections: a fence left open hides
+// every later section. Unset, a heading inside a fence counts, as on dev. Read at call time so tests
+// can toggle it.
+function skipFencedHeadings(): boolean {
+  return process.env.OMC_PROMPT_PREREQUISITES_SKIP_FENCES === "1";
+}
+
 function normalizePath(value: string): string {
   return value.trim().replace(/^[("'`]+/, "").replace(/[)"'`.,;:!?]+$/, "");
 }
@@ -182,7 +190,8 @@ export function parsePromptPrerequisiteSections(
   config: PromptPrerequisiteConfig,
 ): PromptPrerequisiteParseResult {
   const sections: PromptPrerequisiteSection[] = [];
-  const matches = [...maskFencedCodeBlocks(promptText).matchAll(HEADING_PATTERN)];
+  const headingSource = skipFencedHeadings() ? maskFencedCodeBlocks(promptText) : promptText;
+  const matches = [...headingSource.matchAll(HEADING_PATTERN)];
 
   for (let index = 0; index < matches.length; index += 1) {
     const match = matches[index];
