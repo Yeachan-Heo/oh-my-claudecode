@@ -245,6 +245,7 @@ const stripCode = (text) => {
     if (!open || (open[1][0] == '`' && fenceLine.slice(open[0].length).includes('`'))) return false;
     inParagraph = false;
     code = 0;
+    tag = null;
     const prefix = line.slice(0, line.length - fenceLine.length);
     const bodyLine = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
     const listMarker = bodyLine.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
@@ -259,6 +260,7 @@ const stripCode = (text) => {
     if (!raw) return false;
     inParagraph = false;
     code = 0;
+    tag = null;
     rawTag = raw[1].toLowerCase();
     rawTagItem = itemMarkerIndent(line) >= 0 ? itemMarkerIndent(line) : currentItem;
     if (new RegExp(`</${rawTag}>`, 'i').test(line.slice(raw[0].length))) { rawTag = null; rawTagItem = -1; }
@@ -274,7 +276,9 @@ const stripCode = (text) => {
   let fence = null;
   let comment = false;
   let commentItem = false;
+  let commentOwner = null;
   let code = 0;
+  let tag = null;
   let rawTag = null;
   let rawTagItem = -1;
   const itemStack = [];
@@ -288,10 +292,32 @@ const stripCode = (text) => {
     let out = '';
     let at = 0;
     while (at < line.length) {
+      if (tag) {
+        const start = at;
+        let quote = tag.quote;
+        let end = at;
+        while (end < line.length && !(line[end] === '>' && !quote)) {
+          const character = line[end];
+          if (quote) { if (character === quote) quote = ''; }
+          else if (character === '"' || character === "'") quote = character;
+          end += 1;
+        }
+        if (line[end] === '>') {
+          out += line.slice(start, end + 1);
+          at = end + 1;
+          tag = null;
+          continue;
+        }
+        out += line.slice(start);
+        tag.quote = quote;
+        return out;
+      }
       if (comment) {
         const end = line.indexOf('-->', at);
         if (end < 0) return out;
         comment = false;
+        commentItem = false;
+        commentOwner = null;
         at = end + 3;
         continue;
       }
@@ -326,6 +352,9 @@ const stripCode = (text) => {
           end += 1;
         }
         if (line[end] === '>') { out += line.slice(at, end + 1); at = end + 1; continue; }
+        out += line.slice(at);
+        tag = { quote };
+        return out;
       }
       if (line.startsWith('<!-->', at)) { at += 5; continue; }
       if (line.startsWith('<!--->', at)) { at += 6; continue; }
@@ -416,13 +445,15 @@ const stripCode = (text) => {
       currentItemCol = itemStack.length ? itemStack[itemStack.length - 1].contentCol : -1;
     }
     if (!rawBlankLine) {
-      if (newItem && commentItem) { comment = false; commentItem = false; }
-      if (depth < lastDepth) { comment = false; commentItem = false; code = 0; }
-      else if (key != lastKey) code = 0;
+      if (commentItem && !itemStack.includes(commentOwner)) { comment = false; commentItem = false; commentOwner = null; }
+      if (newItem && commentItem) { comment = false; commentItem = false; commentOwner = null; }
+      if (depth < lastDepth) { comment = false; commentItem = false; commentOwner = null; code = 0; tag = null; }
+      else if (key != lastKey) { code = 0; tag = null; }
       lastDepth = depth;
       lastKey = key;
     }
     if (code && (/^[ \t]*$/.test(line) || blockLine || newItem)) code = 0;
+    if (tag && (/^[ \t]*$/.test(line) || blockLine || newItem)) tag = null;
     // A fenced code block interrupts a paragraph, so its opener is read before an open inline-code span suppresses blocks.
     if (openFence(line)) continue;
     const rawBlank = /^[ \t]*$/.test(line);
@@ -449,8 +480,8 @@ const stripCode = (text) => {
       if (openFence(line) || openRaw(line)) { restClaimed = true; break; }
     }
     if (restClaimed) continue;
-    const blockTag = !comment && /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line);
-    if (blockTag) { inParagraph = false; code = 0; rawBlock = true; rawBlockItem = itemMarkerIndent(line) >= 0 ? itemMarkerIndent(line) : currentItem; breakBlock(); continue; }
+    const blockTag = !comment && /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[ ]+|\/?>|$)/i.test(line);
+    if (blockTag) { inParagraph = false; code = 0; tag = null; rawBlock = true; rawBlockItem = itemMarkerIndent(line) >= 0 ? itemMarkerIndent(line) : currentItem; breakBlock(); continue; }
     if (!comment && !code) {
       if (inIndented) {
         if (rawBlank || rawIndented) continue;
@@ -467,7 +498,7 @@ const stripCode = (text) => {
     }
     const hadComment = comment;
     const stripped = withoutComments(line);
-    if (!hadComment && comment && (newItem || currentItem >= 0)) commentItem = true;
+    if (!hadComment && comment && (newItem || currentItem >= 0)) { commentItem = true; commentOwner = itemStack.length ? itemStack[itemStack.length - 1] : null; }
     const contentLine = deindentLine(stripped);
     const blank = /^[ \t]*$/.test(stripped);
     const indented = codeIndented(stripped);
@@ -591,6 +622,13 @@ while (queue.length) {
     }
     const drop = analysis.markers.managedRanges.map((range) => [range.start, range.end]);
     for (const match of analysis.exactMatches) drop.push([match.start, match.end]);
+    const generatedHeaders = new Set(['<!-- User customizations -->', '<!-- User customizations (recovered from corrupted markers) -->']);
+    for (let index = 1; index < analysis.markers.lines.length; index += 1) {
+      const header = analysis.markers.lines[index];
+      const separator = analysis.markers.lines[index - 1];
+      if (!generatedHeaders.has(header.text) || separator.text != '') continue;
+      if (analysis.markers.managedRanges.some((range) => range.end === separator.start)) drop.push([separator.start, header.eolEnd]);
+    }
     const importBlocks = [...text.matchAll(/<!-- OMC:IMPORT:START -->\r?\n@CLAUDE-omc\.md\r?\n<!-- OMC:IMPORT:END -->[^\n]*\n?/g)].map((match) => [match.index, match.index + match[0].length]);
     for (const match of importBlocks) drop.push([match[0], match[1]]);
     drop.sort((left, right) => left[0] - right[0]);
