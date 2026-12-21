@@ -39,12 +39,12 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
-// code-pointers.mjs is registered twice, on UserPromptSubmit and on PreToolUse for Agent|Task. While both of its switches are off,
-// run.cjs exits before it starts the script, so each registration costs only the run.cjs process.
+// The code-pointers block is added inside skill-injector (UserPromptSubmit) and pre-tool-enforcer (PreToolUse, Agent|Task),
+// so hooks/hooks.json starts no extra node process for it, with the switches off or on.
 const EXPECTED_LINUX: Record<string, number> = {
-  UserPromptSubmit: 5, // keyword-detector and skill-injector (1 each), media-understanding (2), code-pointers (1)
+  UserPromptSubmit: 4, // keyword-detector and skill-injector (1 each), media-understanding (2)
   SessionStart: 6,
-  PreToolUse: 4, // pre-tool-enforcer, git-guardrails and computer-guard (1 each), code-pointers for Agent|Task (1)
+  PreToolUse: 3, // pre-tool-enforcer, git-guardrails and computer-guard (1 each)
   PermissionRequest: 1,
   PostToolUse: 3,
   PostToolUseFailure: 2,
@@ -57,9 +57,9 @@ const EXPECTED_LINUX: Record<string, number> = {
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
-  UserPromptSubmit: 6, // keyword-detector and skill-injector (1 each), media-understanding (3), code-pointers (1)
+  UserPromptSubmit: 5, // keyword-detector and skill-injector (1 each), media-understanding (3)
   SessionStart: 9,
-  PreToolUse: 4, // pre-tool-enforcer, git-guardrails and computer-guard (1 each), code-pointers for Agent|Task (1)
+  PreToolUse: 3, // pre-tool-enforcer, git-guardrails and computer-guard (1 each)
   PermissionRequest: 1,
   PostToolUse: 3,
   PostToolUseFailure: 3,
@@ -110,11 +110,8 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
   });
 
-  it('starts no code-pointers child while both of its switches are off', () => {
-    const script = join(REPO_ROOT, 'scripts', 'code-pointers.mjs');
-    expect(runner.codePointersPreCheck(script, {})).toBe(0);
-    expect(runner.codePointersPreCheck(script, { OMC_CODE_POINTERS: '1' })).toBeNull();
-    expect(runner.codePointersPreCheck(script, { OMC_CODE_POINTERS_AGENTS: '1' })).toBeNull();
+  it('registers no code-pointers hook: with the switches off it would cost a node process per prompt and per Agent call', () => {
+    expect(JSON.stringify(HOOKS.hooks)).not.toContain('code-pointers');
   });
 
   it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {

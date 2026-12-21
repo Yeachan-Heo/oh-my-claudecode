@@ -6,7 +6,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { POINTER_HEADER, pointerBlockWithin } from '../lib/code-index/pointers.js';
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
-const HOOK = join(REPO_ROOT, 'scripts', 'code-pointers.mjs');
+const SKILL_INJECTOR = join(REPO_ROOT, 'scripts', 'skill-injector.mjs');
+const PRE_TOOL_ENFORCER = join(REPO_ROOT, 'scripts', 'pre-tool-enforcer.mjs');
+const LIB = join(REPO_ROOT, 'scripts', 'lib', 'code-pointers.mjs');
 const PROMPT = 'Fix the retry upload backoff in the uploader';
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'Fixture',
@@ -23,8 +25,9 @@ function write(rel: string, content: string): void {
   writeFileSync(join(repo, rel), content);
 }
 
-function runHook(payload: Record<string, unknown>, env: Record<string, string>): { stdout: string; status: number | null } {
-  const result = spawnSync(process.execPath, [HOOK], {
+// The host hooks (skill-injector, pre-tool-enforcer) carry the code-pointers block; the test drives them as run.cjs does.
+function runHost(script: string, payload: Record<string, unknown>, env: Record<string, string>): { stdout: string; status: number | null } {
+  const result = spawnSync(process.execPath, [script], {
     cwd: repo,
     input: JSON.stringify({ cwd: repo, ...payload }),
     encoding: 'utf-8',
@@ -48,15 +51,15 @@ afterAll(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-describe('code-pointers hook', () => {
+describe('code-pointers in the host hooks', () => {
   beforeAll(() => {
     if (!existsSync(join(REPO_ROOT, 'dist', 'lib', 'code-index', 'pointers.js'))) {
       throw new Error('dist/lib/code-index/pointers.js is missing: run the build before this test');
     }
   });
 
-  it('adds the pointer block to a task prompt when OMC_CODE_POINTERS=1', () => {
-    const { stdout, status } = runHook({ hook_event_name: 'UserPromptSubmit', prompt: PROMPT }, { OMC_CODE_POINTERS: '1' });
+  it('adds the pointer block to a task prompt in skill-injector when OMC_CODE_POINTERS=1', () => {
+    const { stdout, status } = runHost(SKILL_INJECTOR, { hook_event_name: 'UserPromptSubmit', prompt: PROMPT }, { OMC_CODE_POINTERS: '1' });
     expect(status).toBe(0);
     const output = JSON.parse(stdout);
     expect(output.hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
@@ -64,23 +67,24 @@ describe('code-pointers hook', () => {
     expect(output.hookSpecificOutput.additionalContext).toContain('- uploads/retry.ts:1-3 retryUpload');
   });
 
-  it('does nothing while the switch is off', () => {
-    const { stdout, status } = runHook({ hook_event_name: 'UserPromptSubmit', prompt: PROMPT }, {});
+  it('adds nothing to a task prompt while OMC_CODE_POINTERS is off', () => {
+    const { stdout, status } = runHost(SKILL_INJECTOR, { hook_event_name: 'UserPromptSubmit', prompt: PROMPT }, {});
     expect(status).toBe(0);
-    expect(JSON.parse(stdout)).toEqual({ continue: true, suppressOutput: true });
+    expect(JSON.parse(stdout).hookSpecificOutput).toBeUndefined();
   });
 
   it('adds the block to the Agent prompt through updatedInput, keeping the other fields, only with OMC_CODE_POINTERS_AGENTS=1', () => {
     const toolInput = { prompt: PROMPT, subagent_type: 'executor', description: 'fix' };
-    const on = runHook({ hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: toolInput }, { OMC_CODE_POINTERS_AGENTS: '1' });
-    const updated = JSON.parse(on.stdout).hookSpecificOutput.updatedInput;
-    expect(updated.subagent_type).toBe('executor');
-    expect(updated.description).toBe('fix');
-    expect(updated.prompt.startsWith(PROMPT)).toBe(true);
-    expect(updated.prompt).toContain(POINTER_HEADER);
+    const on = runHost(PRE_TOOL_ENFORCER, { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: toolInput }, { OMC_CODE_POINTERS_AGENTS: '1' });
+    const hook = JSON.parse(on.stdout).hookSpecificOutput;
+    expect(hook.permissionDecision).toBe('allow');
+    expect(hook.updatedInput.subagent_type).toBe('executor');
+    expect(hook.updatedInput.description).toBe('fix');
+    expect(hook.updatedInput.prompt.startsWith(PROMPT)).toBe(true);
+    expect(hook.updatedInput.prompt).toContain(POINTER_HEADER);
 
-    const off = runHook({ hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: toolInput }, {});
-    expect(JSON.parse(off.stdout).hookSpecificOutput).toBeUndefined();
+    const off = runHost(PRE_TOOL_ENFORCER, { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: toolInput }, {});
+    expect(JSON.parse(off.stdout).hookSpecificOutput?.updatedInput).toBeUndefined();
   });
 });
 
@@ -90,12 +94,12 @@ describe('pointer deadline', () => {
   });
 });
 
-describe('code-pointers script', () => {
-  const source = readFileSync(HOOK, 'utf-8');
+describe('code-pointers module', () => {
+  const source = existsSync(LIB) ? readFileSync(LIB, 'utf-8') : '';
 
   it('hardens the Windows executable search before the pointer module is loaded', () => {
-    expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from '\.\/lib\/windows-search\.mjs';$/m);
-    expect(source).toMatch(/^hardenWindowsExeSearch\(\);$/m);
-    expect(source.indexOf('hardenWindowsExeSearch();')).toBeLessThan(source.indexOf("import('../dist/"));
+    expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from '\.\/windows-search\.mjs';$/m);
+    expect(source).toMatch(/^\s*hardenWindowsExeSearch\(\);$/m);
+    expect(source.indexOf('hardenWindowsExeSearch();')).toBeLessThan(source.indexOf("import('../../dist/"));
   });
 });
