@@ -389,6 +389,50 @@ describe('devcontainer LSP helpers', () => {
     expect(await mod.resolveDevContainerContext(workspaceRoot)).toBeNull();
   });
 
+  it('bounds concurrent container inspections during discovery', async () => {
+    const configFilePath = writeDevContainerConfig(workspaceRoot, '.devcontainer/devcontainer.json');
+    const containerIds = Array.from({ length: 100 }, (_, index) => `container-${index}`);
+    let activeInspections = 0;
+    let maxActiveInspections = 0;
+
+    mockExecFile.mockImplementation((command, args, _options, callback) => {
+      expect(command).toBe('docker');
+      const done = callback as (error: Error | null, stdout: string, stderr: string) => void;
+      const dockerArgs = args as string[];
+      if (dockerArgs[0] === 'ps') {
+        done(null, containerIds.join('\n'), '');
+        return { kill: vi.fn() } as never;
+      }
+      if (dockerArgs[0] === 'inspect') {
+        const containerId = dockerArgs[1];
+        activeInspections++;
+        maxActiveInspections = Math.max(maxActiveInspections, activeInspections);
+        queueMicrotask(() => {
+          activeInspections--;
+          done(null, dockerInspectResult({
+            Id: containerId,
+            State: { Running: true },
+            Config: containerId === 'container-99'
+              ? { Labels: { 'devcontainer.local_folder': workspaceRoot, 'devcontainer.config_file': configFilePath } }
+              : { Labels: {} },
+            Mounts: containerId === 'container-99'
+              ? [{ Source: workspaceRoot, Destination: DEFAULT_WORKSPACE_FOLDER }]
+              : []
+          }), '');
+        });
+        return { kill: vi.fn() } as never;
+      }
+      throw new Error(`Unexpected docker args: ${dockerArgs}`);
+    });
+
+    const mod = await import('../devcontainer.js');
+    const context = await mod.resolveDevContainerContext(workspaceRoot);
+
+    expect(context?.containerId).toBe('container-99');
+    expect(maxActiveInspections).toBeGreaterThan(1);
+    expect(maxActiveInspections).toBeLessThanOrEqual(mod.DEVCONTAINER_DOCKER_INSPECT_CONCURRENCY);
+  });
+
   it('keeps docker discovery off the event loop and bounds hung docker commands', async () => {
     vi.useFakeTimers();
     try {

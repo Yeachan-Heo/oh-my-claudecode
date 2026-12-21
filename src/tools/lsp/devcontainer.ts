@@ -17,6 +17,7 @@ const DEVCONTAINER_CONFIG_FILE_LABELS = [
   'vsch.config.file'
 ] as const;
 export const DEVCONTAINER_DOCKER_TIMEOUT_MS = 5000;
+export const DEVCONTAINER_DOCKER_INSPECT_CONCURRENCY = 4;
 
 interface DockerInspectMount {
   Source?: string;
@@ -66,7 +67,7 @@ export async function resolveDevContainerContext(workspaceRoot: string): Promise
   }
 
   let bestMatch: { score: number; context: DevContainerContext } | null = null;
-  const inspections = await Promise.all(containerIds.map(containerId => inspectContainer(containerId)));
+  const inspections = await inspectContainers(containerIds);
 
   for (const inspect of inspections) {
     if (!inspect) {
@@ -234,6 +235,21 @@ async function listRunningContainerIds(): Promise<string[]> {
     .split(/\r?\n/)
     .map(line => line.trim())
     .filter(Boolean);
+}
+
+async function inspectContainers(containerIds: string[]): Promise<Array<DockerInspectResult | null>> {
+  const inspections: Array<DockerInspectResult | null> = new Array(containerIds.length).fill(null);
+  let nextIndex = 0;
+  const workerCount = Math.min(DEVCONTAINER_DOCKER_INSPECT_CONCURRENCY, containerIds.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= containerIds.length) return;
+      inspections[index] = await inspectContainer(containerIds[index]);
+    }
+  });
+  await Promise.all(workers);
+  return inspections;
 }
 
 async function inspectContainer(containerId: string): Promise<DockerInspectResult | null> {
