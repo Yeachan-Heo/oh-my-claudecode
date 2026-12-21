@@ -139,25 +139,43 @@ function credentialPatternMatch(raw) {
   });
 }
 
+function auditComponentRefusal(rel, { allowPlans = false } = {}) {
+  if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null;
+  const folded = rel.split('/').map((part) => part.toLowerCase().replace(/[. ]+$/, ''));
+  for (let i = 0; i < folded.length; i += 1) {
+    const part = folded[i];
+    if (part === '.git' || part === '.claude') return 'component .git, .claude or .omc (shared repository state and session configuration)';
+    if (part === '.omc') {
+      if (allowPlans && i === 0 && folded[1] === 'plans') continue;
+      return 'component .git, .claude or .omc (shared repository state and session configuration)';
+    }
+  }
+  return null;
+}
+
 // Audit-specific path policy: keep the shared credential/containment protections, but permit session-written
 // OMC planning documents under .omc/plans while still excluding generated audit directories and other .omc state.
 function auditPathRefusal(raw, base, { allowPlans = false, excludeDirs = [] } = {}) {
+  const absolute = isAbsolute(raw) ? raw : resolve(base, raw);
+  const lexicalRel = relative(resolve(base), absolute).split(sep).join('/');
+  const lexicalRefusal = auditComponentRefusal(lexicalRel, { allowPlans });
+  if (lexicalRefusal) return lexicalRefusal;
   const verdict = verifyPath(raw, base);
   if (!verdict.refusal) {
     if (excludeDirs.some((dir) => isInsideDirectory(base, raw, dir))) return 'generated audit directory';
     return null;
   }
   if (!allowPlans || !/^component \.git/.test(verdict.refusal)) return verdict.refusal;
-  const absolute = isAbsolute(raw) ? raw : resolve(base, raw);
   let real;
   try { real = realpathSync(absolute); } catch { return verdict.refusal; }
   const rel = relative(resolve(base), real).split(sep).join('/');
   if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return verdict.refusal;
   if (excludeDirs.some((dir) => isInsideDirectory(base, rel, dir))) return verdict.refusal;
+  const realRefusal = auditComponentRefusal(rel, { allowPlans });
+  if (realRefusal) return realRefusal;
   const parts = rel.split('/');
   const folded = parts.map((part) => part.toLowerCase().replace(/[. ]+$/, ''));
   if (folded[0] !== '.omc' || folded[1] !== 'plans') return verdict.refusal;
-  if (folded.slice(1).some((part) => part === '.git' || part === '.claude' || part === '.omc')) return verdict.refusal;
   if (AUDIT_KEY_NAME_PATTERN.test(folded[folded.length - 1]) || credentialPatternMatch(rel)) return verdict.refusal;
   return null;
 }

@@ -11,8 +11,8 @@
 // State: one file per session, tdd-guard.json under the state root (resolveSessionStatePathsForHook). Every write takes the
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
-import { mkdirSync, readFileSync } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
@@ -148,16 +148,18 @@ const TEST_SUBCOMMANDS = new Map([
  * test's. Any other shell operator (a pipe, ||, ;, &, a subshell, a further &&) makes it not one: its exit code is not the test's.
  */
 export function isTestCommand(command) {
-  if (typeof command !== 'string' || command.trim() === '') return false;
-  const { tokens, errors } = tokenizeBash(command);
+  if (typeof command !== 'string') return false;
+  const source = command.trim();
+  if (source === '') return false;
+  const { tokens, errors } = tokenizeBash(source);
   if (errors.length > 0) return false;
   const cdPrefix = tokens.length >= 3
-    && tokens[0].type === 'word' && wordValue(tokens[0], command) === 'cd'
+    && tokens[0].type === 'word' && wordValue(tokens[0], source) === 'cd'
     && tokens[1].type === 'word'
     && tokens[2].type === 'op' && tokens[2].value === '&&';
   const body = cdPrefix ? tokens.slice(3) : tokens;
-  if (body.some((token) => token.type === 'op')) return false;
-  const words = body.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
+  if (body.some((token) => token.type === 'op' || token.type === 'redir')) return false;
+  const words = body.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
   const [first, second, third] = words;
   if (first === undefined) return false;
@@ -273,15 +275,65 @@ export function tddTaskOutputFailed(output, status) {
   return Boolean(nestedStatus && /^(?:fail(?:ed|ure)?|error)$/i.test(nestedStatus));
 }
 
-function isGoMultiPackageTestCommand(command) {
-  if (typeof command !== 'string' || !/\bgo\s+test\b/.test(command)) return false;
-  const { tokens, errors } = tokenizeBash(command);
-  if (errors.length > 0) return false;
-  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
+function goTestTargets(command) {
+  if (typeof command !== 'string' || !/\bgo\s+test\b/.test(command)) return null;
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length > 0) return null;
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
   const goIndex = words.indexOf('go');
-  if (goIndex < 0 || words[goIndex + 1] !== 'test') return false;
-  const targets = words.slice(goIndex + 2).filter((word) => !word.startsWith('-'));
+  if (goIndex < 0 || words[goIndex + 1] !== 'test') return null;
+  return words.slice(goIndex + 2).filter((word) => !word.startsWith('-'));
+}
+
+function isGoMultiPackageTestCommand(command) {
+  const targets = goTestTargets(command);
+  if (targets === null) return false;
   return targets.some((target) => target.includes('...')) || targets.length > 1;
+}
+
+function countGoPackagesUnder(directory) {
+  let count = 0;
+  const walk = (current) => {
+    let entries;
+    try { entries = readdirSync(current, { withFileTypes: true }); } catch { return; }
+    let hasGo = false;
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (entry.name === 'vendor' || entry.name === 'testdata' || entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
+        walk(join(current, entry.name));
+      } else if (entry.isFile() && entry.name.endsWith('.go')) {
+        hasGo = true;
+      }
+    }
+    if (hasGo) count += 1;
+  };
+  walk(directory);
+  return count;
+}
+
+function expectedGoPackageCount(command, cwd) {
+  const targets = goTestTargets(command);
+  if (targets === null) return 0;
+  if (targets.length === 0) return 1;
+  if (targets.some((target) => target.includes('...'))) {
+    let effectiveCwd = cwd;
+    const source = command.trim();
+    const { tokens, errors } = tokenizeBash(source);
+    if (errors.length === 0 && tokens.length >= 3
+      && tokens[0].type === 'word' && wordValue(tokens[0], source) === 'cd'
+      && tokens[1].type === 'word'
+      && tokens[2].type === 'op' && tokens[2].value === '&&') {
+      effectiveCwd = resolve(cwd, String(wordValue(tokens[1], source) ?? ''));
+    }
+    let expected = 0;
+    for (const target of targets.filter((value) => value.includes('...'))) {
+      const base = target === '...' || target === './...' ? effectiveCwd : resolve(effectiveCwd, target.replace(/\/?\.\.\.$/, ''));
+      expected += countGoPackagesUnder(base);
+    }
+    return expected;
+  }
+  return new Set(targets).size;
 }
 
 /** Stores a background test command under its task id for a later TaskOutput or output-file read. */
@@ -387,7 +439,7 @@ export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
 }
 
 /** Applies a Read of a tracked background output file in one locked transaction. */
-export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = process.cwd(), goPackageSuccess = false }) {
+export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = process.cwd(), goPackageSuccess = false, goPackageCount = 0, completedTasks = null }) {
   if (!filePath) return [];
   try {
     let applied = [];
@@ -412,8 +464,13 @@ export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = proces
       if (!matchedId || !matchedEntry) return;
       const fresh = backgroundEntryIsFresh(matchedEntry, state);
       // A multi-package `go test ./...` prints one `ok` per package before the invocation ends; keep the mapping
-      // until a terminal TaskOutput status or a failure summary establishes invocation completion.
-      if (fresh && goPackageSuccess && !failed && isGoMultiPackageTestCommand(matchedEntry.command)) return;
+      // until a completed task notification or every expected package summary establishes invocation completion.
+      if (fresh && goPackageSuccess && !failed && isGoMultiPackageTestCommand(matchedEntry.command)) {
+        const notified = completedTasks instanceof Set && completedTasks.has(matchedId);
+        const expected = expectedGoPackageCount(matchedEntry.command, cwd);
+        const got = Number.isSafeInteger(goPackageCount) && goPackageCount > 0 ? goPackageCount : 0;
+        if (!notified && got < (expected > 0 ? expected : 2)) return;
+      }
       const fields = fresh ? tddFieldsOfBash(matchedEntry.command, { failed }) : [];
       if (fresh) markBackgroundCompleted(state, matchedEntry);
       const rest = { ...tests };

@@ -554,6 +554,7 @@ const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
 // A Go `ok <package> <duration>` line is only a per-package summary; multi-package invocations may print it
 // while other packages are still running, so tdd-guard decides from the tracked command whether it completes the run.
 const TDD_BACKGROUND_GO_PACKAGE_SUCCESS = /^\s*ok\s+\S+\s+(?:\(cached\)|\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h)(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))*)(?:\s+\[[^\]]*\])?\s*$/m;
+const TDD_BACKGROUND_GO_PACKAGE_SUMMARY = /^\s*(?:ok|\?)\s+\S+/gm;
 
 // TAP streams individual `ok N - name` lines before the run ends; only a plan/tests footer plus a positive pass
 // summary is whole-run completion evidence.
@@ -574,9 +575,27 @@ function tddBackgroundReadOutcome(rawResponse, fallbackText) {
     return { ...outcome, failed: false, terminal: true, goPackageSuccess: false };
   }
   if (TDD_BACKGROUND_GO_PACKAGE_SUCCESS.test(failureText)) {
-    return { ...outcome, failed: false, terminal: true, goPackageSuccess: true };
+    const goPackageCount = (failureText.match(TDD_BACKGROUND_GO_PACKAGE_SUMMARY) ?? []).length;
+    return { ...outcome, failed: false, terminal: true, goPackageSuccess: true, goPackageCount };
   }
-  return { ...outcome, failed: false, terminal: false, goPackageSuccess: false };
+  return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0 };
+}
+
+// Completed background-task notifications are shipped inside the session transcript; parse their task ids when
+// deciding whether a multi-package Go package summary is the final invocation-level result.
+function completedBackgroundTaskIds(data, directory) {
+  const transcriptPath = resolveTranscriptPath(data.transcript_path || data.transcriptPath, directory);
+  if (!transcriptPath) return null;
+  let text;
+  try { text = readFileSync(transcriptPath, 'utf-8'); } catch { return null; }
+  const ids = new Set();
+  for (const match of text.matchAll(/<task-notification(?:\s[^>]*)?>[\s\S]*?<\/task-notification>/g)) {
+    const body = match[0];
+    const id = /<task[-_]id>\s*([^<\s]+)\s*<\/task[-_]id>/i.exec(body)?.[1];
+    const status = /<status>\s*([^<\s]+)\s*<\/status>/i.exec(body)?.[1]?.toLowerCase();
+    if (id && status === 'completed') ids.add(id);
+  }
+  return ids;
 }
 
 // A launch announcement may name only its output file; derive a stable mapping key from the output file name.
@@ -1601,7 +1620,15 @@ async function main() {
             .find((value) => typeof value === 'string' && value.trim() !== '');
           if (filePath) {
             const outcome = tddBackgroundReadOutcome(rawResponse, clippedToolOutput);
-            if (outcome.terminal) backgroundRead = { filePath, failed: outcome.failed, goPackageSuccess: outcome.goPackageSuccess === true };
+            if (outcome.terminal) {
+              backgroundRead = {
+                filePath,
+                failed: outcome.failed,
+                goPackageSuccess: outcome.goPackageSuccess === true,
+                goPackageCount: outcome.goPackageCount ?? 0,
+                completedTasks: outcome.goPackageSuccess === true ? completedBackgroundTaskIds(data, directory) : null,
+              };
+            }
           }
         } else if (TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse)) {
           fields = tddFieldsOfWrite(data, directory);
@@ -1610,7 +1637,7 @@ async function main() {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command, backgroundLaunch.outputPath);
           if (backgroundResult) tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
-          if (backgroundRead) tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory, goPackageSuccess: backgroundRead.goPackageSuccess });
+          if (backgroundRead) tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory, goPackageSuccess: backgroundRead.goPackageSuccess, goPackageCount: backgroundRead.goPackageCount, completedTasks: backgroundRead.completedTasks });
           if (fields.length > 0) recordTddFields(writePath, fields);
         }
       } catch { /* never breaks the hook */ }

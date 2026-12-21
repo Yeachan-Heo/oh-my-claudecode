@@ -305,6 +305,25 @@ describe('session audit bundle', () => {
     expect(textOf(bundle.workspace.diff)).toContain('subdirDiffMarker');
   });
 
+  it('excludes deleted files under protected directories from the audit diff', () => {
+    const repo = join(root, 'repo-protected-delete');
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, '.claude', 'settings.json'), '{"DATABASE_PASSWORD":"deletedProtectedSecret-123!"}\n');
+    git('add', '.claude/settings.json');
+    git('commit', '-q', '-m', 'protected file');
+    rmSync(join(repo, '.claude', 'settings.json'));
+    const sid = 'sess-protected-delete';
+    writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Usuń plik.' } }) + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-protected-delete') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    expect(text).not.toContain('deletedProtectedSecret-123!');
+    const bundle = JSON.parse(text);
+    expect(textOf(bundle.workspace.diff)).not.toContain('settings.json');
+  });
+
   it('snapshots session-written planning documents under .omc/plans without credentials', () => {
     const repo = join(root, 'repo-plan-artifact');
     mkdirSync(join(repo, '.omc', 'plans'), { recursive: true });

@@ -441,6 +441,30 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the explicit failed test summary records red').toBe(false);
   });
 
+  it('accepts one test command with boundary newlines but rejects a newline separator', () => {
+    editTest();
+    FAIL_BASH('\nnode --test\n', STRICT);
+    expect(preEditSource().denied, 'boundary newlines around one test command record red').toBe(false);
+  });
+
+  it('rejects a newline-separated second command', () => {
+    editTest();
+    FAIL_BASH('node --test\nfalse', STRICT);
+    expect(preEditSource().denied, 'a separator between commands is not accepted as a red run').toBe(true);
+  });
+
+  it('does not record red when a shell redirection fails before the test starts', () => {
+    editTest();
+    runHook('post-tool-use-failure.mjs', {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: 'node --test > missing/output.log' },
+      error: 'Error: Exit code 1\nbash: line 1: missing/output.log: No such file or directory',
+      is_interrupt: false,
+    }, STRICT);
+    expect(preEditSource().denied, 'a failed redirection is setup, not a red test run').toBe(true);
+  });
+
   it('does not record red when the accepted leading cd setup fails before tests run', () => {
     editTest();
     runHook('post-tool-use-failure.mjs', {
@@ -525,6 +549,38 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
       },
     }, STRICT);
     expect(preEditSource().denied, 'the Go ok summary records green').toBe(true);
+  });
+
+  it('accepts a completed multi-package Go output once all package summaries are present', () => {
+    editTest();
+    FAIL_BASH('go test ./...', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('go test ./...', 'bg-go-multi-done', STRICT);
+    READ_FILE('/tmp/bg-go-multi-done.output', 'ok  \texample.com/a\t0.002s\nok  \texample.com/b\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'all package summaries record green').toBe(true);
+  });
+
+  it('uses a completed task notification to finish a multi-package Go read', () => {
+    editTest();
+    FAIL_BASH('go test ./...', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('go test ./...', 'bg-go-multi-notified', STRICT);
+    const transcript = join(dir, 'task-notification.jsonl');
+    writeFileSync(transcript, JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: '<task-notification><task-id>bg-go-multi-notified</task-id><status>completed</status><summary>done</summary></task-notification>',
+      },
+    }) + '\n');
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: '/tmp/bg-go-multi-notified.output' },
+      tool_response: 'ok  \texample.com/a\t0.002s\n',
+      transcript_path: transcript,
+    }, STRICT);
+    expect(preEditSource().denied, 'the completed task notification records green').toBe(true);
   });
 
   it('retains a multi-package Go background mapping after one package succeeds', () => {
