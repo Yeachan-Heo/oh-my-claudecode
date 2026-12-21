@@ -11,8 +11,10 @@
  * team to pick up new routing. Enforced by runtime-v2 / scaling consumers.
  */
 
+import { isAbsolute } from 'path';
 import type {
   CanonicalTeamRole,
+  CliHome,
   KnownAgentName,
   PluginConfig,
   RoleAssignment,
@@ -20,7 +22,8 @@ import type {
   TeamRoleProvider,
   TeamRoleTier,
 } from '../shared/types.js';
-import { CANONICAL_TEAM_ROLES } from '../shared/types.js';
+import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
+import { isBuiltinAgentType } from './providers.js';
 import { normalizeDelegationRole } from '../features/delegation-routing/types.js';
 import {
   BUILTIN_EXTERNAL_MODEL_DEFAULTS,
@@ -133,13 +136,15 @@ function resolveClaudeModel(
  * an explicit non-tier model ID is passed through.
  */
 function resolveExternalModel(
-  provider: 'codex' | 'gemini' | 'grok' | 'cursor' | 'antigravity',
+  provider: Exclude<TeamRoleProvider, 'claude'>,
   raw: string | undefined,
   cfg: PluginConfig,
 ): string {
   if (typeof raw === 'string' && raw.trim().length > 0 && !isTier(raw.trim())) {
     return raw.trim();
   }
+  // A custom provider has no configured default model, so only an explicit model names one.
+  if (!isBuiltinAgentType(provider)) return '';
   const defaults = cfg.externalModels?.defaults;
   const model = (value: unknown): string | undefined => typeof value === 'string' && value.trim() ? value.trim() : undefined;
   if (provider === 'codex') {
@@ -194,8 +199,36 @@ export function resolveRoleAssignment(
     : resolveExternalModel(provider, spec?.model, cfg);
   const agent: KnownAgentName = spec?.agent ?? ROLE_TO_AGENT[canonical];
   const reasoningEffort = spec?.reasoningEffort;
+  const cliHome = spec?.account === undefined ? undefined : cliHomeOf(canonical, provider, spec.account, cfg);
 
-  return { provider, model, agent, reasoningEffort };
+  return { provider, model, agent, reasoningEffort, ...(cliHome ? { cliHome } : {}) };
+}
+
+/**
+ * Env of the worker of a role that names a CLI account: its CLI home variable only. The launch allow-lists do not carry it,
+ * so a role without an account never inherits one.
+ */
+export function cliHomeEnv(home: CliHome | undefined): Record<string, string> {
+  return home ? { [home.variable]: home.dir } : {};
+}
+
+// The CLI home of the account that a role names. loadConfig validates the same rules; this guards a config built in code.
+function cliHomeOf(role: string, provider: TeamRoleProvider, account: string, cfg: PluginConfig): CliHome {
+  const variable = isBuiltinAgentType(provider) ? CLI_HOME_VARIABLE_BY_PROVIDER[provider] : undefined;
+  if (variable === undefined) {
+    throw new Error(`[OMC] team.roleRouting.${role}.account: provider "${provider}" has no CLI home variable`);
+  }
+  if (!TEAM_CLI_ACCOUNT_ID.test(account)) {
+    throw new Error(`[OMC] team.roleRouting.${role}.account: must be an id of 1 to 64 letters, digits, _ or -`);
+  }
+  const entry = cfg.team?.accounts?.find((item) => item.id === account);
+  if (!entry) {
+    throw new Error(`[OMC] team.roleRouting.${role}.account: unknown account "${account}". Define it in team.accounts`);
+  }
+  if (!isAbsolute(entry.key.dir)) {
+    throw new Error(`[OMC] team.roleRouting.${role}.account: account "${account}" key.dir must be an absolute path`);
+  }
+  return { account, variable, dir: entry.key.dir };
 }
 
 function isCanonicalRole(value: string): value is CanonicalTeamRole {

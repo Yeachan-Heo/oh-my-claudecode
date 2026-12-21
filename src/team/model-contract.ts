@@ -7,8 +7,11 @@ import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
+import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
+import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
+import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 
-export type CliAgentType = 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
 export interface CliAgentContract {
   agentType: CliAgentType;
@@ -203,7 +206,7 @@ export function shouldUseClaudeBareMode(env: NodeJS.ProcessEnv = process.env): b
   return typeof env.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY.trim().length > 0;
 }
 
-const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
+const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   claude: {
     agentType: 'claude',
     binary: 'claude',
@@ -246,24 +249,8 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
       }
       return [...args, ...extraFlags];
     },
-    parseOutput(rawOutput: string): string {
-      // Codex outputs JSONL — extract the last assistant message
-      const lines = rawOutput.trim().split('\n').filter(Boolean);
-      for (let i = lines.length - 1; i >= 0; i--) {
-        try {
-          const parsed = JSON.parse(lines[i]);
-          if (parsed.type === 'message' && parsed.role === 'assistant') {
-            return parsed.content ?? rawOutput;
-          }
-          if (parsed.type === 'result' || parsed.output) {
-            return parsed.output ?? parsed.result ?? rawOutput;
-          }
-        } catch {
-          // not JSON, skip
-        }
-      }
-      return rawOutput.trim();
-    },
+    // Codex outputs JSONL — extract the last assistant message
+    parseOutput: parseCodexJsonlOutput,
   },
   gemini: {
     agentType: 'gemini',
@@ -349,8 +336,13 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
   },
 };
 
+/** Contract of a built-in provider or of a registered custom provider; undefined for any other name. */
+function contractFor(agentType: CliAgentType): CliAgentContract | undefined {
+  return isBuiltinAgentType(agentType) ? CONTRACTS[agentType] : getCustomProviderContract(agentType);
+}
+
 export function getContract(agentType: CliAgentType): CliAgentContract {
-  const contract = CONTRACTS[agentType];
+  const contract = contractFor(agentType);
   if (!contract) {
     throw new Error(`Unknown agent type: ${agentType}. Supported: ${Object.keys(CONTRACTS).join(', ')}`);
   }
@@ -365,7 +357,11 @@ export function getContract(agentType: CliAgentType): CliAgentContract {
 
 /** Return the provider's executable name without applying runtime policy gates. */
 export function getCliBinaryName(agentType: CliAgentType): string {
-  return CONTRACTS[agentType].binary;
+  const contract = contractFor(agentType);
+  if (!contract) {
+    throw new Error(`Unknown agent type: ${agentType}`);
+  }
+  return contract.binary;
 }
 
 function validateBinaryRef(binary: string): void {
@@ -443,12 +439,16 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
   validateTeamName(config.teamName);
   const contract = getContract(agentType);
+  // A custom provider's binary is trusted only through the same PATH check as the
+  // launch preflight: a binary that resolves into the untrusted-location list is refused.
   const binary = config.resolvedBinaryPath
     ? (() => {
         validateBinaryRef(config.resolvedBinaryPath);
         return config.resolvedBinaryPath;
       })()
-    : resolveBinaryPath(contract.binary);
+    : isBuiltinAgentType(agentType)
+      ? resolveBinaryPath(contract.binary)
+      : resolveCliBinaryPath(contract.binary);
   const args = buildLaunchArgs(agentType, config);
   return [binary, ...args];
 }
@@ -465,7 +465,19 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))) {
     throw new Error('Invalid worker launch descriptor');
   }
-  getContract(descriptor.provider as CliAgentType);
+  const provider = descriptor.provider as CliAgentType;
+  getContract(provider);
+  // A custom provider's launch is bound to the entry it was built from: resuming after the
+  // entry changed would launch a different command than the one the team recorded.
+  let providerConfigSha256: string | undefined;
+  if (!isBuiltinAgentType(provider)) {
+    if (descriptor.provider_config_sha256 !== customProviderFingerprint(provider)) {
+      throw new Error(
+        `provider_config_changed: team.customProviders.${provider} changed since this worker launched`,
+      );
+    }
+    providerConfigSha256 = descriptor.provider_config_sha256;
+  }
   const args = descriptor.provider === 'cursor'
     ? [
         '--force',
@@ -475,10 +487,11 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     : [...descriptor.args];
   return {
     schema_version: 1,
-    provider: descriptor.provider as CliAgentType,
+    provider,
     model: descriptor.model,
     binary: descriptor.binary,
     args,
+    ...(providerConfigSha256 !== undefined ? { provider_config_sha256: providerConfigSha256 } : {}),
     ...(descriptor.binary_attestation ? { binary_attestation: descriptor.binary_attestation } : {}),
   };
 }
@@ -495,6 +508,7 @@ export function buildValidatedWorkerLaunchDescriptor(
     model: config.model ?? null,
     binary,
     args: [...args, ...appendedArgs],
+    ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
 }
 
@@ -531,10 +545,18 @@ const WORKER_MODEL_ENV_ALLOWLIST = [
   'HERDR_BIN_PATH',
 ] as const;
 
+// The account session of the lead (the seven keys that provider-accounts-launch adds to its settings file, ANTHROPIC_BASE_URL is
+// in the shared list): a Claude worker of the account pool joins the same gateway session. The client token is a gateway token, not an account key.
 const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'OMC_ACCOUNT_POOL',
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
+  'OMC_ACCOUNTS_STATE_DIR',
+  'OMC_ACCOUNTS_PROFILE',
+  'OMC_ACCOUNTS_GUARD',
 ] as const;
 
 export function getWorkerEnv(
@@ -651,7 +673,9 @@ export function resolveDefaultWorkerModel(
   defaults?: ExternalModelsDefaults,
 ): string | undefined {
   if (agentType === 'claude') return resolveClaudeWorkerModel(env);
-  const providerConfigKeys: Record<Exclude<CliAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
+  // A custom provider has no configured default model; its model comes from the role routing.
+  if (!isBuiltinAgentType(agentType)) return undefined;
+  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
     codex: 'codexModel',
     gemini: 'geminiModel',
     antigravity: 'antigravityModel',

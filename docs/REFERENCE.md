@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (112 Total)](#skills-112-total)
+- [Skills (115 Total)](#skills-115-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -715,6 +715,19 @@ omc session friction report --project all --json
 - Highlights context-bloat and operator-friction indicators such as high estimated context usage, large JSONL entries, tool error rates, long idle gaps, failed agents, and hook noise
 - Supports `--limit`, `--session`, `--since`, `--project`, and `--json`
 
+### `omc memory directives`
+
+```bash
+omc memory directives list
+omc memory directives list --json
+omc memory directives remove dir-1a2b3c4d
+```
+
+- Works on the project memory of the current directory (same file as `project_memory_read`)
+- `list` prints each directive with its id and whether it is `active` or `expired`; `--json` prints the same entries as the MCP read
+- `remove <id>` deletes one directive by id and exits with 1 when the id is not found
+- Directives added with `ttl` (for example `2h`) or `expiresAt` stop applying when they expire; expired entries are removed when a new directive is added
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
@@ -745,6 +758,62 @@ omc lookout scan --strict   # exit 1 when review is recommended (for scripts)
 - Every finding carries `id`, `severity`, `confidence`, `actionable`, `evidence`, and `advice` — the same vocabulary drydock's `--check` audit documents, so a structured contract can be shared by both surfaces
 - `--json` emits the full report; exit codes: `0` for every successful non-strict scan and for strict scans without a review-recommended verdict, `1` for `--strict` with a review-recommended verdict, `2` for a usage/scan error
 - High-risk verdicts pair with approval gates and checkpoints: `omc graph run --approval-mode remote --checkpoint`, `omc checkpoint create`
+
+### `omc mcp search`
+
+Search the Smithery MCP registry by server name. Read-only: it fetches results and never writes configuration.
+
+```bash
+omc mcp search github
+omc mcp search github --limit 5 --json
+```
+
+- Up to three result pages are read; results are sorted by use count, highest first
+- Each result shows the name, description, use count, connection type, input fields from the server schema (`required`/`optional`, `sensitive`), and warnings
+- Each request times out after 15 seconds; a response larger than 2 MB is rejected
+- `--json` prints the full result list; exit code `1` when the registry answers with an error
+- `OMC_SMITHERY_API_KEY` (optional) is sent as `Authorization: Bearer <key>`
+
+### `omc mcp add`
+
+Add a Smithery server after showing its configuration and asking for confirmation.
+
+```bash
+omc mcp add @owner/server                                   # user scope, asks first
+omc mcp add @owner/server --input apiKey=... --yes          # required input, no prompt
+omc mcp add @owner/server --scope project --yes             # Claude Code project scope
+```
+
+- `--scope user` (default) adds the entry to the OMC MCP registry and syncs Claude and Codex config from it
+- `--scope project` runs `claude mcp add-json --scope project <name> <json>`; it refuses any sensitive input, because the value would go into the repository's `.mcp.json` (meant to be committed) and onto the `claude` command line (visible in `ps`). Use `--scope user` for such a server
+- The name is the server name in lowercase with dashes (`@Owner/My Server` becomes `owner-my-server`)
+- A server with inputs always runs over stdio; its input values are passed as the `--config` JSON of the Smithery CLI
+- `--input key=value` is repeatable. A missing required input, an unknown key, or a value that does not match its type (number, true/false) stops the command before anything is written
+- Sensitive input values are never printed
+- A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry, the Claude config and the Codex `config.toml` are written with mode `0600`, and a directory created for them with mode `0700`, so other local users cannot read the value from those files
+- Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
+- Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
+
+### `omc mcp servers`, `omc mcp tools`, `omc mcp call`
+
+List MCP servers and call their tools from the shell. `tools` and `call` are off unless `OMC_MCP_CALL=1` is set.
+
+```bash
+omc mcp servers --json
+OMC_MCP_CALL=1 omc mcp tools github --json
+OMC_MCP_CALL=1 omc mcp call github search_repositories query=omc --json
+OMC_MCP_CALL=1 omc mcp call docs lookup --args '{"topic":"stdio"}'
+OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
+```
+
+- Servers come from the `mcpServers` of the Claude config (`CLAUDE_MCP_CONFIG_PATH` or `~/.claude.json`) and from the project `.mcp.json`; a project server overrides a user server of the same name
+- A project `.mcp.json` server runs only with `--allow-project-servers`; without it the command exits `2`
+- `--stdio '<command line>'` (split on spaces) or `--url <url>` runs an ad hoc server under the given name without saving it
+- Transports: `command` (stdio), `url` (streamable HTTP), `type: "sse"` (SSE); `type: "ws"` is refused
+- `${VAR}` in command, args, env, url and headers is read from the environment; an unset variable exits `2`
+- `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. `--args` takes a JSON object; a key given in both is an error
+- `servers` prints names, sources and transports only, never env or header values
+- Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (the message names `claude mcp login <name>`; OMC keeps no OAuth tokens), `2` usage error or the switch is off
 
 ### `omc docs export`
 
@@ -1052,7 +1121,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (112 Total)
+## Skills (115 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1115,6 +1184,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `intent`                  | Internal requirements intake for non-engineer contributors                      | `/oh-my-claudecode:intent`                  |
 | `interrogate`             | Adversarial three-reviewer panel over a diff or design; run-proven findings, severity-merged verdict | `/oh-my-claudecode:interrogate`             |
 | `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
+| `instructions-promote`    | Propose project-memory rules for AGENTS.md or CLAUDE.md as a reviewed PR (needs `OMC_INSTRUCTIONS=1`) | `/oh-my-claudecode:instructions-promote`    |
 | `ketchup`                 | Catch up on everything since your last message, with status lines              | `/oh-my-claudecode:ketchup`                 |
 | `ketchup-video`           | Catch up like `ketchup`, as a short subtitled video of slides                  | `/oh-my-claudecode:ketchup-video`           |
 | `km`                      | Knowledge Work context mode (dev, knowledge, auto) via `omc km`; the hook note also needs `OMC_KNOWLEDGE_MODE=1` ([FEATURES](FEATURES.md#knowledge-work-context)) | `/oh-my-claudecode:km`                      |
@@ -1122,6 +1192,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `learn-codebase`          | Prime a repository by reading every text source file in full, in pages of 500 lines, resumable after compaction | `/oh-my-claudecode:learn-codebase`          |
 | `loft`                    | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions | `/oh-my-claudecode:loft`              |
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
+| `mcp-call`                | Call MCP server tools from the shell with `omc mcp`; mcporter only for OAuth, a daemon or codegen | `/oh-my-claudecode:mcp-call`             |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |
 | `minimal-prose-discipline` | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action | `/oh-my-claudecode:minimal-prose-discipline` |
 | `models`                  | Setup wizard for role-based model routing (`team.roleRouting`) and panel diversity | `/oh-my-claudecode:models`              |
@@ -1151,6 +1222,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `research`                | Investigate an open question and return grounded findings                       | `/oh-my-claudecode:research`               |
 | `screenpipe`              | Search screen (OCR) and audio history recorded by a local Screenpipe service    | `/oh-my-claudecode:screenpipe`              |
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
+| `session-audit`           | Audit the session premises in a fresh context (critic verdict)                 | `/oh-my-claudecode:session-audit`          |
 | `session-flow`            | Reorient in the current session with an evidence-backed map of its flow        | `/oh-my-claudecode:session-flow`           |
 | `sharpen`                 | Aim a task at its real objective: consumer, expert lens, done-check, non-goals | `/oh-my-claudecode:sharpen`                 |
 | `stacked-delivery`         | Deliver a queue as one linear stacked PR chain, bottom-up landing              | `/oh-my-claudecode:stacked-delivery`        |
@@ -1317,6 +1389,26 @@ Key contract points:
 - OMC stores durable goal ledgers and evidence under OMC-owned logical artifacts and `.omc/`-resolved paths, not hardcoded `.omx/` paths.
 
 ---
+
+## Team Custom Providers
+
+Set `OMC_TEAM_CUSTOM_PROVIDERS=1` to enable `team.customProviders` (default off; without it the section is ignored and one warning says so). Each entry names a CLI provider that `/team` workers can run:
+
+```jsonc
+"team": {
+  "customProviders": {
+    "mycli": { "binary": "mycli", "launchArgs": ["--yes"], "modelFlag": "--model", "outputFormat": "text" }
+  },
+  "roleRouting": { "executor": { "provider": "mycli" } }
+}
+```
+
+- `binary` (required): a bare executable name resolved on PATH. A binary that resolves into a temporary directory of the untrusted-location list is refused.
+- `installInstructions`, `launchArgs`, `modelFlag`, `effortFlag`, `promptModeFlag`, `supportsPromptMode`: how to start the CLI. A flag is one option such as `-p` or `--model`.
+- `outputFormat`: `text` (default) or `jsonl-last-message` (the last assistant message of JSON lines).
+- Names match `^[a-z][a-z0-9-]{0,30}$` and may not collide with a built-in provider.
+- A worker launch records the hash of its entry. Changing the entry makes a resume fail with `provider_config_changed`.
+- Only the user config may define `team.customProviders`. With the switch on, a project `.claude/omc.jsonc` that sets it makes `loadConfig` throw, as it does for `team.accounts`, because the project file comes from the repository and an entry names an executable that workers run. With the switch off the project section is ignored like the user one, with the same warning.
 
 ## Hooks System
 

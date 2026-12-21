@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,7 +7,10 @@ import {
   loadConfig,
   loadContextFromFiles,
   loadEnvConfig,
+  validateTeamConfig,
 } from "../loader.js";
+import type { PluginConfig } from "../../shared/types.js";
+import { getCustomProviderContract, registerCustomProviders } from "../../team/custom-providers.js";
 import { saveAndClear, restore } from "./test-helpers.js";
 
 const ALL_KEYS = [
@@ -1190,5 +1193,182 @@ describe("loadConfig() — autopilot.workflows", () => {
       "user-flow": { version: 1, stages: ["ralplan", "execution", "qa"] },
       "project-flow": { version: 1, stages: ["ralplan", "execution", "ralph", "qa"] },
     });
+  });
+});
+
+describe("team.accounts and roleRouting account (cli accounts)", () => {
+  const cliAccount = { id: "codex-2", type: "cli", key: { dir: "/home/tester/.codex-2" } };
+  const config = (team: unknown) => ({ team }) as unknown as PluginConfig;
+
+  it("accepts a cli account used by a codex role", () => {
+    expect(() => validateTeamConfig(config({
+      accounts: [cliAccount],
+      roleRouting: { critic: { provider: "codex", account: "codex-2" } },
+    }))).not.toThrow();
+  });
+
+  it("names the role account field when the account is unknown", () => {
+    expect(() => validateTeamConfig(config({
+      accounts: [cliAccount],
+      roleRouting: { critic: { provider: "codex", account: "codex-9" } },
+    }))).toThrow(/team\.roleRouting\.critic\.account/);
+  });
+
+  it("names the role account field when the provider has no CLI home variable", () => {
+    expect(() => validateTeamConfig(config({
+      accounts: [cliAccount],
+      roleRouting: { critic: { provider: "gemini", account: "codex-2" } },
+    }))).toThrow(/team\.roleRouting\.critic\.account/);
+  });
+
+  it("names the role account field when the role uses the default provider", () => {
+    expect(() => validateTeamConfig(config({
+      accounts: [cliAccount],
+      roleRouting: { critic: { account: "codex-2" } },
+    }))).toThrow(/team\.roleRouting\.critic\.account/);
+  });
+
+  it("rejects the account field on the orchestrator", () => {
+    expect(() => validateTeamConfig(config({
+      accounts: [cliAccount],
+      roleRouting: { orchestrator: { account: "codex-2" } },
+    }))).toThrow(/team\.roleRouting\.orchestrator/);
+  });
+
+  it("names the field of an unknown key in an account entry", () => {
+    expect(() => validateTeamConfig(config({
+      accounts: [{ ...cliAccount, label: "work" }],
+    }))).toThrow(/team\.accounts\.0\.label/);
+  });
+
+  it("names the field of an account type other than cli", () => {
+    expect(() => validateTeamConfig(config({
+      accounts: [{ ...cliAccount, type: "api-key" }],
+    }))).toThrow(/team\.accounts\.0\.type/);
+  });
+
+  it("names the field of a relative account directory", () => {
+    expect(() => validateTeamConfig(config({
+      accounts: [{ ...cliAccount, key: { dir: "codex-2" } }],
+    }))).toThrow(/team\.accounts\.0\.key\.dir/);
+  });
+
+  it("names the field of a duplicate account id", () => {
+    expect(() => validateTeamConfig(config({
+      accounts: [cliAccount, { ...cliAccount, key: { dir: "/home/tester/.codex-3" } }],
+    }))).toThrow(/team\.accounts\.1\.id/);
+  });
+});
+
+describe("loadConfig() — team.accounts is defined only in the user config", () => {
+  const originalCwd = process.cwd();
+  const originalConfigHome = process.env.XDG_CONFIG_HOME;
+  const cliAccount = { id: "codex-2", type: "cli", key: { dir: "/home/tester/.codex-2" } };
+  const team = {
+    accounts: [cliAccount],
+    roleRouting: { critic: { provider: "codex", account: "codex-2" } },
+  };
+  let tempDir: string;
+  let configHome: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "omc-team-accounts-config-"));
+    configHome = join(tempDir, "config");
+    process.env.XDG_CONFIG_HOME = configHome;
+    process.chdir(tempDir);
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfigHome;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("rejects team.accounts in the project config, which the repository controls", () => {
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(join(tempDir, ".claude", "omc.jsonc"), JSON.stringify({ team }));
+
+    expect(() => loadConfig()).toThrow(/project team\.accounts/);
+  });
+
+  it("accepts team.accounts in the user config", () => {
+    mkdirSync(join(configHome, "claude-omc"), { recursive: true });
+    writeFileSync(join(configHome, "claude-omc", "config.jsonc"), JSON.stringify({ team: { accounts: [cliAccount] } }));
+
+    expect(loadConfig().team?.accounts).toEqual([cliAccount]);
+  });
+});
+
+describe("loadConfig() — team.customProviders is defined only in the user config", () => {
+  const originalCwd = process.cwd();
+  const originalConfigHome = process.env.XDG_CONFIG_HOME;
+  const customProviders = { mycli: { binary: "bash", launchArgs: ["-c", "true"] } };
+  let tempDir: string;
+  let configHome: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "omc-team-custom-providers-config-"));
+    configHome = join(tempDir, "config");
+    process.env.XDG_CONFIG_HOME = configHome;
+    process.chdir(tempDir);
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "1");
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfigHome;
+    rmSync(tempDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    registerCustomProviders(undefined, {});
+  });
+
+  it("rejects team.customProviders in the project config, which the repository controls", () => {
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(join(tempDir, ".claude", "omc.jsonc"), JSON.stringify({ team: { customProviders } }));
+
+    expect(() => loadConfig()).toThrow(/project team\.customProviders/);
+  });
+
+  it("leaves the project section ignored while the switch is off", () => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "0");
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(join(tempDir, ".claude", "omc.jsonc"), JSON.stringify({ team: { customProviders } }));
+
+    expect(() => loadConfig()).not.toThrow();
+    expect(getCustomProviderContract("mycli")).toBeUndefined();
+  });
+
+  it("accepts team.customProviders in the user config", () => {
+    mkdirSync(join(configHome, "claude-omc"), { recursive: true });
+    writeFileSync(join(configHome, "claude-omc", "config.jsonc"), JSON.stringify({ team: { customProviders } }));
+
+    expect(loadConfig().team?.customProviders).toEqual(customProviders);
+  });
+});
+
+describe("team.customProviders validation in loadConfig", () => {
+  const config = (team: unknown) => ({ team }) as unknown as PluginConfig;
+
+  beforeEach(() => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "1");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    registerCustomProviders(undefined, {});
+  });
+
+  it("names the provider when a custom provider collides with a built-in one", () => {
+    expect(() => validateTeamConfig(config({
+      customProviders: { codex: { binary: "mycli" } },
+    }))).toThrow(/team\.customProviders\.codex: collides with built-in provider/);
+  });
+
+  it("accepts a well-formed custom provider entry", () => {
+    expect(() => validateTeamConfig(config({
+      customProviders: { mycli: { binary: "mycli", launchArgs: ["--yes"] } },
+    }))).not.toThrow();
   });
 });

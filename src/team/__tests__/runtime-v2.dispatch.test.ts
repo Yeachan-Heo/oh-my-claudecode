@@ -2923,6 +2923,85 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith('gemini', expect.any(Object));
   });
 
+  it('gives only the worker of a role with a CLI account its CLI home, persisted on that worker', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-cli-home-');
+    const xdgConfigHome = join(cwd, 'xdg');
+    const previousXdgConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = xdgConfigHome;
+    try {
+      // team.accounts is accepted from the user config only; the project config names the account.
+      await mkdir(join(xdgConfigHome, 'claude-omc'), { recursive: true });
+      await writeFile(join(xdgConfigHome, 'claude-omc', 'config.jsonc'), JSON.stringify({
+        team: { accounts: [{ id: 'codex-2', type: 'cli', key: { dir: '/home/tester/.codex-2' } }] },
+      }), 'utf-8');
+      await mkdir(join(cwd, '.claude'), { recursive: true });
+      await writeFile(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({
+        team: { roleRouting: { 'code-reviewer': { provider: 'codex', account: 'codex-2' } } },
+      }), 'utf-8');
+      process.chdir(cwd);
+
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await startTeamV2({
+        teamName: 'cli-home-team',
+        workerCount: 2,
+        agentTypes: ['claude'],
+        tasks: [
+          { subject: 'Review component naming', description: 'code review pass for PR' },
+          { subject: 'Executor task', description: 'apply the implementation', role: 'executor' },
+        ],
+        cwd,
+      });
+
+      const persisted = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('cli-home-team')), 'utf-8'));
+      const home = { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' };
+      const reviewer = persisted.workers.find((worker: { role?: string }) => worker.role === 'code-reviewer');
+      const other = persisted.workers.find((worker: { role?: string }) => worker.role !== 'code-reviewer');
+      expect(reviewer).toMatchObject({ worker_cli: 'codex', cli_home: home });
+      expect(other.cli_home).toBeUndefined();
+
+      const envOf = (workerName: string) => mocks.spawnWorkerInPane.mock.calls
+        .map(call => (call[2] as { envVars?: Record<string, string> } | undefined)?.envVars)
+        .find(envVars => envVars?.OMC_TEAM_WORKER === `cli-home-team/${workerName}`);
+      expect(envOf(reviewer.name)?.CODEX_HOME).toBe('/home/tester/.codex-2');
+      expect(envOf(other.name)?.CODEX_HOME).toBeUndefined();
+    } finally {
+      if (previousXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previousXdgConfigHome;
+    }
+  });
+
+  it('gives no CODEX_HOME to a codex worker without an account, even when the process has one', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-cli-home-inherit-');
+    await mkdir(join(cwd, '.claude'), { recursive: true });
+    await writeFile(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({
+      team: { roleRouting: { 'code-reviewer': { provider: 'codex' } } },
+    }), 'utf-8');
+    process.chdir(cwd);
+    const previousCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = join(cwd, 'inherited-codex-home');
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await startTeamV2({
+        teamName: 'inherited-home-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Review component naming', description: 'code review pass for PR' }],
+        cwd,
+      });
+
+      const persisted = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('inherited-home-team')), 'utf-8'));
+      expect(persisted.workers[0]).toMatchObject({ worker_cli: 'codex', role: 'code-reviewer' });
+      expect(persisted.workers[0].cli_home).toBeUndefined();
+      const spawnedEnv = mocks.spawnWorkerInPane.mock.calls
+        .map(call => (call[2] as { envVars?: Record<string, string> } | undefined)?.envVars);
+      expect(spawnedEnv).toHaveLength(1);
+      expect(spawnedEnv[0]).not.toHaveProperty('CODEX_HOME');
+    } finally {
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+    }
+  });
+
   it('routes an inferred reviewer task to a cursor worker carrying the verdict contract (issue #3880)', async () => {
     // This is the path the removed gates blocked end to end: `team.roleRouting`
     // naming cursor for a reviewer role was rejected at config load (loader) and

@@ -22,6 +22,7 @@ import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
 } from '../model-contract.js';
+import { cliHomeEnv } from '../stage-router.js';
 import type { CliAgentType } from '../model-contract.js';
 
 vi.mock('child_process', async (importOriginal) => {
@@ -621,6 +622,23 @@ describe('model-contract', () => {
       expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     });
 
+    it('passes the account session of the lead (the seven gateway keys) to a Claude worker and to no other worker', () => {
+      const session = {
+        OMC_ACCOUNT_POOL: 'anthropic',
+        OMC_ALLOW_LOOPBACK_PROXY_PORT: '41007',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007',
+        ANTHROPIC_CUSTOM_HEADERS: 'x-omc-accounts-token: client-token-0123',
+        OMC_ACCOUNTS_STATE_DIR: '/state/accounts',
+        OMC_ACCOUNTS_PROFILE: 'acme',
+        OMC_ACCOUNTS_GUARD: '{}',
+      };
+      const claude = getWorkerEnv('my-team', 'worker-1', 'claude', session);
+      expect(claude).toMatchObject(session);
+      const codex = getWorkerEnv('my-team', 'worker-1', 'codex', session);
+      expect(codex.OMC_ACCOUNT_POOL).toBeUndefined();
+      expect(codex.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+    });
+
     it('does not propagate Claude-only profile env vars to non-Claude workers', () => {
       const env = getWorkerEnv('my-team', 'worker-1', 'codex', {
         CLAUDE_CONFIG_DIR: '/home/tester/.claude-third-party',
@@ -1078,6 +1096,23 @@ describe('model-contract', () => {
           chain: [{ path: '/usr/local/bin', dev: '66305' }],
         },
       })).toThrow('Invalid worker launch descriptor');
+    });
+  });
+
+  describe('cliHomeEnv (cli account of a role)', () => {
+    const home = { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' };
+
+    it('gives the worker of a role with an account its CLI home variable', () => {
+      expect(cliHomeEnv(home)).toEqual({ CODEX_HOME: '/home/tester/.codex-2' });
+    });
+
+    it('adds nothing for a role without an account', () => {
+      expect(cliHomeEnv(undefined)).toEqual({});
+    });
+
+    it('does not carry an inherited CODEX_HOME into a role without an account', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'codex', { CODEX_HOME: '/home/tester/.codex' }, 'executor');
+      expect(env.CODEX_HOME).toBeUndefined();
     });
   });
 

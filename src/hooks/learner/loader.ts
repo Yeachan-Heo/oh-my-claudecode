@@ -9,7 +9,7 @@ import { createHash } from 'crypto';
 import { relative, normalize } from 'path';
 import { findSkillFiles } from './finder.js';
 import { parseSkillFile } from './parser.js';
-import { DEBUG_ENABLED } from './constants.js';
+import { DEBUG_ENABLED, trustProjectSkills } from './constants.js';
 import type { LearnedSkill, SkillMetadata } from './types.js';
 
 /**
@@ -23,8 +23,11 @@ function createContentHash(content: string): string {
  * Load all skills for a project.
  * Project skills override user skills with same ID.
  */
-export function loadAllSkills(projectRoot: string | null): LearnedSkill[] {
-  const candidates = findSkillFiles(projectRoot);
+export function loadAllSkills(
+  projectRoot: string | null,
+  options?: { scope?: 'project' | 'user' | 'all' }
+): LearnedSkill[] {
+  const candidates = findSkillFiles(projectRoot, options);
   const seenIds = new Map<string, LearnedSkill>();
 
   for (const candidate of candidates) {
@@ -84,7 +87,7 @@ export function findMatchingSkills(
   projectRoot: string | null,
   limit: number = 5
 ): LearnedSkill[] {
-  const skills = loadAllSkills(projectRoot);
+  const skills = loadAllSkills(projectRoot, { scope: trustProjectSkills() ? 'all' : 'user' });
   const messageLower = message.toLowerCase();
 
   const scored = skills.map(skill => {

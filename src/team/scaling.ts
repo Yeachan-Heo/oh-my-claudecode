@@ -31,7 +31,8 @@ import {
   type WorkerBinaryAttestation,
 } from "./binary-attestation.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
-import type { CanonicalTeamRole } from "../shared/types.js";
+import type { CanonicalTeamRole, CliHome } from "../shared/types.js";
+import { cliHomeEnv } from "./stage-router.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { routeTaskToRole } from "./role-router.js";
 import {
@@ -117,18 +118,11 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
+import { isKnownProvider, listKnownProviders } from "./providers.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
 const OMC_TEAM_SCALING_ENABLED_ENV = "OMC_TEAM_SCALING_ENABLED";
-const CLI_AGENT_TYPES = new Set<CliAgentType>([
-  "claude",
-  "codex",
-  "gemini",
-  "grok",
-  "cursor",
-  "antigravity",
-]);
 
 /** The read of the pane process tree for a cleanup that signals it (see capturePaneProcessTreeOfWorkerPane for what it requires of the pane). */
 const paneTreeReadOps = {
@@ -172,12 +166,12 @@ function assertScalingEnabled(env: NodeJS.ProcessEnv = process.env): void {
 }
 
 function asCliAgentType(agentType: string): CliAgentType {
-  if (CLI_AGENT_TYPES.has(agentType as CliAgentType)) {
-    return agentType as CliAgentType;
+  if (isKnownProvider(agentType)) {
+    return agentType;
   }
 
   throw new Error(
-    `Unknown agent type: ${agentType}. Supported: ${Array.from(CLI_AGENT_TYPES).join(", ")}`,
+    `Unknown agent type: ${agentType}. Supported: ${listKnownProviders().join(", ")}`,
   );
 }
 
@@ -1245,13 +1239,15 @@ export async function scaleUpOwned(
               ? resolvedRoute
               : undefined;
           let workerReasoningEffort: string | undefined;
+          let workerCliHome: CliHome | undefined;
           if (routedPair) {
             const { primary } = routedPair;
-            const primaryProvider = primary.provider as CliAgentType;
-            if (CLI_AGENT_TYPES.has(primaryProvider)) {
+            const primaryProvider = primary.provider;
+            if (isKnownProvider(primaryProvider)) {
               workerAgentType = primaryProvider;
               workerModel = primary.model;
               workerReasoningEffort = primary.reasoningEffort;
+              workerCliHome = primary.cliHome;
             }
             if (!workerModel) {
               const modelEnv =
@@ -1380,6 +1376,7 @@ export async function scaleUpOwned(
             assigned_tasks: [],
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
+            ...(workerCliHome ? { cli_home: workerCliHome } : {}),
             operational_state: "starting",
             working_dir: workerCwd,
             team_state_root: teamStateRoot,
@@ -1421,6 +1418,7 @@ export async function scaleUpOwned(
               env,
               canonical && hasExplicitOwnedRole ? canonical : undefined,
             ),
+            ...cliHomeEnv(workerCliHome),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
             OMC_TEAM_LEADER_CWD: leaderCwd,
             ...(worktree
@@ -1570,6 +1568,7 @@ export async function scaleUpOwned(
             assigned_tasks: [],
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
+            ...(workerCliHome ? { cli_home: workerCliHome } : {}),
             operational_state: "active",
             pane_id: paneId,
             launch_attempt_id: startupContext.attempt.attempt_id,
