@@ -37,6 +37,8 @@ const LAUNCHER_BIN = join(tempDir(), 'bin');
 mkdirSync(LAUNCHER_BIN, { recursive: true });
 writeFileSync(join(LAUNCHER_BIN, 'jev-session'), '');
 writeFileSync(join(LAUNCHER_BIN, 'my-launcher'), '');
+// The strict launcher grammar and the launcher-on-PATH rule (OMC_JEV_HANDOFF_STRICT=1). By default the released check runs (see the tests marked `without`).
+const STRICT = { OMC_JEV_HANDOFF_STRICT: '1' };
 
 describe('handoff module', () => {
   it('thresholds, file name, takeover marker and launcher command: defaults and configuration', () => {
@@ -66,9 +68,9 @@ describe('handoff module', () => {
   });
 
   it('isLauncherCommand: one launcher command, chains and substitutions refused', () => {
-    const env = { PATH: LAUNCHER_BIN };
+    const env = { PATH: LAUNCHER_BIN, ...STRICT };
     assert.equal(isLauncherCommand('jev-session --role worker --brief /tmp/x/HANDOFF.md --name "n (successor)"', env), true);
-    assert.equal(isLauncherCommand('/opt/bin/jev-session --role worker', { PATH: '/usr/bin' }), false); // not the launcher on PATH
+    assert.equal(isLauncherCommand('/opt/bin/jev-session --role worker', { PATH: '/usr/bin', ...STRICT }), false); // not the launcher on PATH
     assert.equal(isLauncherCommand('jev-session', env), true);
     for (const forbidden of ['rm -rf /', '  ', 'echo x | jev-session', 'jev-session x; rm -rf y']) {
       assert.equal(isLauncherCommand(forbidden, env), false, `forbidden: ${JSON.stringify(forbidden)}`);
@@ -79,8 +81,8 @@ describe('handoff module', () => {
       assert.equal(isLauncherCommand(call + bad, env), false, `forbidden: ${JSON.stringify(bad)}`);
     }
     assert.equal(isLauncherCommand(`${call}x`, env), true, 'the same call with a plain value passes');
-    assert.equal(isLauncherCommand('my-launcher --role worker', { OMC_JEV_HANDOFF_COMMAND: 'my-launcher', PATH: LAUNCHER_BIN }), true);
-    assert.equal(isLauncherCommand('jev-session --role worker', { OMC_JEV_HANDOFF_COMMAND: 'my-launcher', PATH: LAUNCHER_BIN }), false);
+    assert.equal(isLauncherCommand('my-launcher --role worker', { OMC_JEV_HANDOFF_COMMAND: 'my-launcher', PATH: LAUNCHER_BIN, ...STRICT }), true);
+    assert.equal(isLauncherCommand('jev-session --role worker', { OMC_JEV_HANDOFF_COMMAND: 'my-launcher', PATH: LAUNCHER_BIN, ...STRICT }), false);
   });
 
   it('isLauncherCommand: a path passes only when its real path is the launcher found on PATH; the arguments are the four launcher flags, once each', () => {
@@ -91,7 +93,7 @@ describe('handoff module', () => {
     mkdirSync(cwd, { recursive: true });
     writeFileSync(join(bin, 'jev-session'), '');
     writeFileSync(join(cwd, 'jev-session'), '');
-    const env = { PATH: bin };
+    const env = { PATH: bin, ...STRICT };
     assert.equal(isLauncherCommand(`${join(bin, 'jev-session')} --role worker`, env, { cwd }), true);
     assert.equal(isLauncherCommand('./jev-session --role worker', env, { cwd }), false, 'a file of the same name in the session directory');
     assert.equal(isLauncherCommand(`${join(cwd, 'jev-session')} --role worker`, env, { cwd }), false);
@@ -105,7 +107,7 @@ describe('handoff module', () => {
     assert.equal(isLauncherCommand('jev-session --role worker --name "a (b)"', env), true);
   });
 
-  it('isLauncherCommand: the bare launcher word passes only when PATH holds the launcher and no empty or relative entry', () => {
+  it('isLauncherCommand (strict): the bare launcher word passes only when PATH holds the launcher and no empty or relative entry', () => {
     const dir = tempDir();
     const bin = join(dir, 'bin');
     const cwd = join(dir, 'proj');
@@ -114,16 +116,16 @@ describe('handoff module', () => {
     writeFileSync(join(bin, 'jev-session'), '');
     writeFileSync(join(cwd, 'jev-session'), '');
     const call = 'jev-session --role worker';
-    assert.equal(isLauncherCommand(call, { PATH: bin }, { cwd }), true);
-    assert.equal(isLauncherCommand(call, { PATH: '/usr/bin' }, { cwd }), false, 'the launcher is not installed');
-    assert.equal(isLauncherCommand(call, {}, { cwd }), false, 'no PATH');
-    assert.equal(isLauncherCommand(call, { PATH: `${bin}${delimiter}` }, { cwd }), true, 'an empty entry after the launcher: the shell stops at the launcher and never reaches it');
-    assert.equal(isLauncherCommand(call, { PATH: `${delimiter}${bin}` }, { cwd }), false, 'an empty entry in front');
-    assert.equal(isLauncherCommand(call, { PATH: `.${delimiter}${bin}` }, { cwd }), false, 'a relative PATH entry');
+    assert.equal(isLauncherCommand(call, { PATH: bin, ...STRICT }, { cwd }), true);
+    assert.equal(isLauncherCommand(call, { PATH: '/usr/bin', ...STRICT }, { cwd }), false, 'the launcher is not installed');
+    assert.equal(isLauncherCommand(call, { ...STRICT }, { cwd }), false, 'no PATH');
+    assert.equal(isLauncherCommand(call, { PATH: `${bin}${delimiter}`, ...STRICT }, { cwd }), true, 'an empty entry after the launcher: the shell stops at the launcher and never reaches it');
+    assert.equal(isLauncherCommand(call, { PATH: `${delimiter}${bin}`, ...STRICT }, { cwd }), false, 'an empty entry in front');
+    assert.equal(isLauncherCommand(call, { PATH: `.${delimiter}${bin}`, ...STRICT }, { cwd }), false, 'a relative PATH entry');
   });
 
   it('isLauncherCommand: in PowerShell a word with a double quote is refused; a double-quoted value and a backslash are plain there', () => {
-    const env = { PATH: LAUNCHER_BIN };
+    const env = { PATH: LAUNCHER_BIN, ...STRICT };
     const powershell = { shell: 'powershell' };
     assert.equal(isLauncherCommand(`jev-session --role worker --name 'x" --starter C:\\evil.exe "y'`, env, powershell), false, 'a quote inside a single-quoted word');
     assert.equal(isLauncherCommand(`jev-session --role worker --name 'x"y'`, env, powershell), false);
@@ -143,7 +145,7 @@ describe('handoff module', () => {
     writeFileSync(join(elsewhere, 'planted'), '');
     symlinkSync(join(bin, 'jev-session'), join(cwd, 'jev-session'));
     symlinkSync(join(elsewhere, 'planted'), join(planted, 'jev-session'));
-    const env = { PATH: bin };
+    const env = { PATH: bin, ...STRICT };
     assert.equal(isLauncherCommand('./jev-session --role worker', env, { cwd }), true, 'a link to the launcher');
     assert.equal(isLauncherCommand('./jev-session --role worker', env, { cwd: planted }), false, 'a link to another file');
   });
@@ -158,11 +160,27 @@ describe('handoff module', () => {
     writeFileSync(join(cwd, 'jev-session'), '');
     const registered = join(cwd, 'HANDOFF.md');
     writeFileSync(registered, 'x');
-    const context = { cwd, sessionStateDir: join(dir, 'sessions', 's'), state: { handoff_path: registered }, logDir: tempDir(), env: { PATH: bin } };
+    const context = { cwd, sessionStateDir: join(dir, 'sessions', 's'), state: { handoff_path: registered }, logDir: tempDir(), env: { PATH: bin, ...STRICT } };
     assert.equal(handoffModeTools('Bash', { command: `./jev-session --role worker --brief ${registered} --name "s (successor)"` }, context), false);
     assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --name "s (successor)" --starter /tmp/evil` }, context), false);
     assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --brief /etc/hostname --name "s (successor)"` }, context), false);
     assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --name "s (successor)"` }, context), true);
+  });
+
+  it('isLauncherCommand without OMC_JEV_HANDOFF_STRICT: the released grammar; the bare word needs no launcher on PATH; an empty or relative PATH entry in front of the launcher is refused', () => {
+    const dir = tempDir();
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'jev-session'), '');
+    const call = 'jev-session --role worker';
+    assert.equal(isLauncherCommand('jev-session --role worker --brief /a --brief /b', { PATH: bin }), true, 'a repeated flag passes as released');
+    assert.equal(isLauncherCommand('jev-session --role worker --name x$y', { PATH: bin }), true, 'a dollar sign without a parenthesis passes as released');
+    assert.equal(isLauncherCommand(call, { PATH: '/usr/bin' }), true, 'the launcher is not on PATH: the shell fails, as released');
+    assert.equal(isLauncherCommand(call, { PATH: bin }), true);
+    assert.equal(isLauncherCommand(call, { PATH: `${bin}${delimiter}` }), true, 'an entry after the launcher is never reached');
+    assert.equal(isLauncherCommand(call, { PATH: `${delimiter}${bin}` }), false, 'an empty entry in front: the shell would search the working directory');
+    assert.equal(isLauncherCommand(call, { PATH: `.${delimiter}${bin}` }), false, 'a relative entry in front');
+    assert.equal(isLauncherCommand(`${join(bin, 'jev-session')} --role worker`, { PATH: `.${delimiter}${bin}` }), true, 'a path word is not searched on PATH');
   });
 
   it('modelAlias: Claude model ids to the aliases of the use marker', () => {
