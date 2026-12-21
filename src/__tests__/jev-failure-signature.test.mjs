@@ -1280,6 +1280,18 @@ describe('errorSeriesKey', () => {
     expect(exit(heredocCaseArm)).not.toBe(exit(heredocCaseArm.replace('foo  bar', 'foo bar')));
     const heredocCaseExec = 'echo banner; cat <<EOF\n$(case x in x) printf "%s" $(printf foo  bar) ;; esac)\nEOF\nfalse';
     expect(exit(heredocCaseExec)).toBe(exit(heredocCaseExec.replace('foo  bar', 'foo bar')));
+    const evenBackslashHeredoc = 'echo banner; cat <<EOF\nab\\\\\nEOF\nprintf  x\nfalse';
+    expect(exit(evenBackslashHeredoc)).toBe(exit(evenBackslashHeredoc.replace('printf  x', 'printf x')));
+    const unterminatedContinuedHeredoc = 'echo banner; cat <<EOF\nab\\\ncd  ef';
+    expect(exit(unterminatedContinuedHeredoc)).not.toBe(exit(unterminatedContinuedHeredoc.replace('cd  ef', 'cd ef')));
+    const continuationDelimiterHeredoc = 'echo banner; cat <<EOF\nx\nEO\\\nF\nprintf  x\nfalse';
+    expect(exit(continuationDelimiterHeredoc)).toBe(exit(continuationDelimiterHeredoc.replace('printf  x', 'printf x')));
+    const backtickHeredocParam = 'echo banner; printf "%s\\n" "`cat <<EOF\n\\${v:-$(printf "%s" "\\\\$(printf foo  bar)")}\nEOF\n`"; false';
+    expect(exit(backtickHeredocParam)).not.toBe(exit(backtickHeredocParam.replace('foo  bar', 'foo bar')));
+    const globProcessSub = 'echo banner; [[ x == @(<(printf x)) ]]; false';
+    expect(exit(globProcessSub)).toBe(exit('echo banner; [[ x == @(<(printf  x)) ]]; false'));
+    const quotedGlobProcessSub = 'echo banner; [[ x == @("<(printf x)") ]]; false';
+    expect(exit(quotedGlobProcessSub)).not.toBe(exit('echo banner; [[ x == @("<(printf  x)") ]]; false'));
   });
 
   it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {

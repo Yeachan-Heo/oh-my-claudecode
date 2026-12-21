@@ -344,16 +344,26 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     try {
       const parsed = tokenizeBash(command);
       const logicalHeredocEnd = (heredoc) => {
-        if (heredoc.quoted || !(heredoc.body ?? '').endsWith('\\\n')) return heredoc.end;
+        if (heredoc.quoted) return heredoc.end;
         let pos = heredoc.start;
         let lineStart = pos;
         let line = '';
         while (pos < command.length) {
-          if (command[pos] === '\\' && command[pos + 1] === '\n') {
-            pos += 2;
+          const ch = command[pos];
+          if (ch === '\\') {
+            let runEnd = pos;
+            while (runEnd < command.length && command[runEnd] === '\\') runEnd++;
+            const run = runEnd - pos;
+            if (run % 2 === 1 && command[runEnd] === '\n') {
+              line += '\\'.repeat(run - 1);
+              pos = runEnd + 1;
+              continue;
+            }
+            line += '\\'.repeat(run);
+            pos = runEnd;
             continue;
           }
-          if (command[pos] === '\n') {
+          if (ch === '\n') {
             const logicalLine = heredoc.strip ? line.replace(/^\t+/, '') : line;
             if (logicalLine === heredoc.delimiter) return lineStart;
             line = '';
@@ -361,7 +371,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             lineStart = pos;
             continue;
           }
-          line += command[pos];
+          line += ch;
           pos++;
         }
         return command.length;
@@ -1182,7 +1192,14 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         } else if (command[next] === '{') {
           const close = findSubstitutionEnd(next, '{');
           if (close < end) {
-            result += '${' + normalizeParameterChildren(next + 1, close, 'double') + '}';
+            if (backtickContext) {
+              const raw = command.slice(next + 1, close);
+              const unescaped = unescapeBacktickChild(raw);
+              const normalized = collapseShellWhitespace('"${' + unescaped + '}"', shell);
+              result += '${' + normalized.slice(3, -2) + '}';
+            } else {
+              result += '${' + normalizeParameterChildren(next + 1, close, 'double') + '}';
+            }
             j = close;
             continue;
           }
@@ -1255,6 +1272,15 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         && ch === '`' && shell === 'Bash') {
         const end = findSubstitutionEnd(i, '`');
         out += '`' + normalizeBacktickChild(command.slice(i + 1, end)) + '`';
+        i = end;
+        wordStart = false;
+        afterListOperator = false;
+        continue;
+      }
+      if ((top.globQuote === null || top.globQuote === undefined)
+        && shell === 'Bash' && (ch === '<' || ch === '>') && command[i + 1] === '(') {
+        const end = findSubstitutionEnd(i + 1, '(');
+        out += ch + '(' + normalizeChild(command.slice(i + 2, end)) + ')';
         i = end;
         wordStart = false;
         afterListOperator = false;
