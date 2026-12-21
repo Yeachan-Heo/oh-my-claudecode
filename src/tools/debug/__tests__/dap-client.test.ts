@@ -64,6 +64,8 @@ setInterval(() => {}, 1000);
 
 let work: string;
 let fakePath: string;
+let dapTmp: string;
+let savedTmpdir: string | undefined;
 const clients: DapClient[] = [];
 
 beforeAll(() => {
@@ -74,6 +76,10 @@ beforeAll(() => {
   writeFileSync(join(work, 'split-output.mjs'), SPLIT_OUTPUT);
   writeFileSync(join(work, 'many-events.mjs'), MANY_EVENTS);
   writeFileSync(join(work, 'huge-output.mjs'), HUGE_OUTPUT);
+  // Keep the socket directories of this file alone in their own tmpdir, so a parallel test cannot look like a leak.
+  dapTmp = mkdtempSync(join(tmpdir(), 'omc-dap-test-'));
+  savedTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = dapTmp;
 });
 
 afterEach(() => {
@@ -81,7 +87,10 @@ afterEach(() => {
 });
 
 afterAll(() => {
+  if (savedTmpdir === undefined) delete process.env.TMPDIR;
+  else process.env.TMPDIR = savedTmpdir;
   rmSync(work, { recursive: true, force: true });
+  rmSync(dapTmp, { recursive: true, force: true });
 });
 
 function spec(name: string, args: string[], connectMode: ConnectMode = 'stdio'): DapSpawnSpec {
@@ -109,10 +118,11 @@ function processGone(pid: number): boolean {
   } catch {
     return true;
   }
+  if (process.platform !== 'linux') return false;
   try {
     return /^\d+ \(.*\) Z /s.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
   } catch {
-    return true;
+    return false;
   }
 }
 

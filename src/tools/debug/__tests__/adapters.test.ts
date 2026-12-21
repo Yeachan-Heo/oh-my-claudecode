@@ -341,6 +341,18 @@ describe('adapter selection for an attach', () => {
     expect(resolved.executable).toBe(process.execPath);
   });
 
+  it('throws the first adapter error when every candidate is unavailable', () => {
+    const config: AdapterConfig = {
+      adapters: {
+        debugpy: spec('definitely-not-installed-xyz'),
+        dlv: spec('also-not-installed-xyz'),
+      },
+      warnings: [],
+    };
+
+    expect(() => selectAttachAdapter({ port: 5678 }, work, config)).toThrow(/debugpy needs definitely-not-installed-xyz/);
+  });
+
   it('throws when no adapter is configured for an attach', () => {
     const config: AdapterConfig = { adapters: {}, warnings: [] };
 
