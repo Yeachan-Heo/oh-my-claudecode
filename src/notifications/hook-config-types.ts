@@ -61,6 +61,8 @@ export interface HookNotificationConfig {
     "human-ask"?: HookEventConfig;
     "ask-user-question"?: HookEventConfig;
     "agent-call"?: HookEventConfig;
+    escalation?: HookEventConfig;
+    "compact-start"?: HookEventConfig;
     "cron-output"?: HookEventConfig;
   };
   /** Global default template (fallback when event has no template) */
