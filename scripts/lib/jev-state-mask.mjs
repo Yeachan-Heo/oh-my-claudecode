@@ -388,6 +388,8 @@ function lexShell(text) {
     }
     return p;
   };
+  // The `(` `{` or `'` of a `$(`, `${` or $'` opener, with escaped newlines between it and the `$` joined away
+  const dollarOpenerAt = (at, limit = n) => skipContinuations(at + 1, limit);
   const caseTerminatorEnd = (at, limit = n) => {
     if (text[at] !== ';') return -1;
     const p = skipContinuations(at + 1, limit);
@@ -595,6 +597,7 @@ function lexShell(text) {
     let braces = 1;
     while (k < limit && braces > 0) {
       const ch = text[k];
+      const opener = ch === '$' ? dollarOpenerAt(k, limit) : -1;
       if (ch === '\\') k += 2;
       else if (ch === "'") {
         k++;
@@ -604,8 +607,8 @@ function lexShell(text) {
         k = skipRawDoubleQuoted(k, limit, record);
       } else if (ch === '`') {
         k = skipRawBacktick(k, limit, record);
-      } else if (ch === '$' && text[k + 1] === "'") {
-        k += 2;
+      } else if (opener >= 0 && text[opener] === "'") {
+        k = opener + 1;
         while (k < limit) {
           if (text[k] === '\\') k += 2;
           else if (text[k] === "'") {
@@ -613,13 +616,13 @@ function lexShell(text) {
             break;
           } else k++;
         }
-      } else if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') {
-        k = skipRawArithmetic(k + 3, limit, record);
-      } else if (ch === '$' && text[k + 1] === '(') {
-        k = skipRawSub(k + 1, limit, record);
-      } else if (ch === '$' && text[k + 1] === '{') {
+      } else if (opener >= 0 && text[opener] === '(' && text[opener + 1] === '(') {
+        k = skipRawArithmetic(opener + 2, limit, record);
+      } else if (opener >= 0 && text[opener] === '(') {
+        k = skipRawSub(opener, limit, record);
+      } else if (opener >= 0 && text[opener] === '{') {
         braces++;
-        k += 2;
+        k = opener + 1;
       } else if (ch === '}') {
         braces--;
         k++;
@@ -701,7 +704,8 @@ function lexShell(text) {
       break;
     }
     if (p < at) return true;
-    if (!/[\s;&|()<>]/.test(text[p])) return false;
+    // a `)` ends an expansion or group that the next character joins, so `$(x)]]` has no closer boundary
+    if (!/[\s;&|(<>]/.test(text[p])) return false;
     let backslashes = 0;
     for (let q = p - 1; q >= at && text[q] === '\\'; q--) backslashes++;
     return backslashes % 2 === 0;
@@ -1028,17 +1032,29 @@ function lexShell(text) {
     }
     return { token, end: k };
   };
+  // The word of a function name: quoted segments (`function "foo bar"`) are one shell word, not a stop at their blanks
   const wordWithContinuationsEnd = (at, limit = n) => {
     let k = at;
     while (k < limit) {
-      if (text[k] === '\\') {
+      const ch = text[k];
+      if (ch === '\\') {
         if (text[k + 1] === '\n') { k += 2; continue; }
         if (text[k + 1] === '\r') { k += text[k + 2] === '\n' ? 3 : 2; continue; }
         if (k + 1 >= limit) return limit;
         k += 2;
         continue;
       }
-      if (/[\s;&|()<>]/.test(text[k])) break;
+      const quote = ch === '$' && text[k + 1] === "'" ? "'" : ch === "'" || ch === '"' || ch === '`' ? ch : '';
+      if (quote) {
+        k += ch === '$' ? 2 : 1;
+        while (k < limit && text[k] !== quote) {
+          if (text[k] === '\\' && k + 1 < limit) k += 2;
+          else k++;
+        }
+        if (k < limit) k++;
+        continue;
+      }
+      if (/[\s;&|()<>]/.test(ch)) break;
       k++;
     }
     return k;
@@ -1165,7 +1181,7 @@ function lexShell(text) {
     const r = skipSpace(q);
     if (r >= limit) return -1;
     if (/[{(<!]/.test(text[r]) || text[r] === '[') return q;
-    if (/^(?:if|case|for|while|until|select|time|function)\b/.test(text.slice(r))) return q;
+    if (/^(?:if|case|for|while|until|select|time|function)$/.test(scanReservedToken(r, limit).token)) return q;
     return -1;
   };
   const beforeParenIsWord = (openAt) => {
@@ -3094,14 +3110,16 @@ function lexShell(text) {
       let j = start;
       while (j < limit) {
         const c = text[j];
-        if (c === '$' && text[j + 1] === '{') {
+        const opener = c === '$' ? dollarOpenerAt(j, limit) : -1;
+        if (opener >= 0 && text[opener] === '{') {
           let depth = 1;
-          let k = j + 2;
+          let k = opener + 1;
           while (k < limit && depth > 0) {
             const d = text[k];
+            const inner = d === '$' ? dollarOpenerAt(k, limit) : -1;
             if (d === '\\') k += 2;
-            else if (d === '$' && text[k + 1] === "'") {
-              k += 2;
+            else if (inner >= 0 && text[inner] === "'") {
+              k = inner + 1;
               while (k < limit) {
                 if (text[k] === '\\') k += 2;
                 else if (text[k] === "'") { k++; break; }
@@ -3115,15 +3133,14 @@ function lexShell(text) {
               k = Math.min(skipRawDoubleQuoted(k, limit, false), limit);
             } else if (d === '`') {
               k = Math.min(skipRawBacktick(k, limit, false), limit);
-            } else if (d === '$' && text[k + 1] === '{') {
+            } else if (inner >= 0 && text[inner] === '{') {
               depth++;
-              k += 2;
-            } else if (d === '$' && text[k + 1] === '(' && text[k + 2] === '(') {
-              k = Math.min(skipRawArithmetic(k + 3, limit, false), limit);
-            } else if (d === '$' && text[k + 1] === '(') {
-              const at = k + 1;
-              if (close[at] > 0) k = close[at];
-              else k = Math.min(skipRawSub(k + 1, limit, false), limit);
+              k = inner + 1;
+            } else if (inner >= 0 && text[inner] === '(' && text[inner + 1] === '(') {
+              k = Math.min(skipRawArithmetic(inner + 2, limit, false), limit);
+            } else if (inner >= 0 && text[inner] === '(') {
+              if (close[inner] > 0) k = close[inner];
+              else k = Math.min(skipRawSub(inner, limit, false), limit);
             } else if (d === '}') {
               depth--;
               k++;
@@ -3135,14 +3152,14 @@ function lexShell(text) {
         if (WHITE.test(c) || c === ';' || c === '&' || c === '|' || c === '\r' || c === ')') break;
         if (opaque) {
           // the text of an inner shell: its quotes and escapes are not read here, the word takes the rest of the text (fail closed)
-          if (c === "'" || c === '"' || c === '\\' || c === '`' || (c === '$' && text[j + 1] === '(')) return limit;
+          if (c === "'" || c === '"' || c === '\\' || c === '`' || (opener >= 0 && text[opener] === '(')) return limit;
           j++;
         } else if (c === '\\') j += 2;
         else if (c === "'" || c === '"' || c === '`') {
           if (close[j] < 1) return limit;
           j = close[j];
-        } else if (c === '(' || (c === '$' && text[j + 1] === '(')) {
-          const at = c === '(' ? j : j + 1;
+        } else if (c === '(' || (opener >= 0 && text[opener] === '(')) {
+          const at = c === '(' ? j : opener;
           if (close[at] > 0) j = close[at];
           else if (c === '(') j++;
           else return limit;

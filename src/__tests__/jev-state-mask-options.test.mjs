@@ -1281,6 +1281,38 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(`command $(coproc $'${slash}116AME' case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`)).not.toContain(SECRET);
   });
 
+  it('reads a continued compound keyword after a coprocess name', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `command $(coproc NAME ca${slash}${newline}se x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(coproc NAME ca${slash}${newline}se x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('consumes quoted function names as complete shell words', () => {
+    for (const input of [
+      `command $(function "foo bar" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(function "foo bar" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('requires a shell-word boundary before a conditional closer', () => {
+    for (const input of [
+      `curl $([[ a == $(printf a)]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == $(printf a)]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('normalizes continued substitution openers in parameter values', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `wget --password=\${x:-$${slash}${newline}(printf %s x} ${SECRET})} https://example.com/`,
+      `bash -c 'wget --password=\${x:-$${slash}${newline}(printf %s x} ${SECRET})} https://example.com/'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('truncates ANSI-C coprocess names at a decoded NUL', () => {
     const slash = String.fromCharCode(92);
     for (const name of [`NAME${slash}0-`, `NAME${slash}x00-`, `NAME${slash}u0000-`, `NAME${slash}U00000000-`, `NAME${slash}c@-`]) {
