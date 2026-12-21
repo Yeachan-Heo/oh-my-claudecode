@@ -56,6 +56,15 @@ function compatEntryPath(lockedPath, env) {
   return join(configDir, 'skills', name, 'SKILL.md');
 }
 
+// A copied compatibility entry is managed only while it is a regular file byte-identical to its learned source.
+function isManagedCopy(sourcePath, compatPath) {
+  try {
+    return readFileSync(sourcePath).equals(readFileSync(compatPath));
+  } catch {
+    return false;
+  }
+}
+
 function readUsage(env) {
   try {
     const parsed = JSON.parse(readFileSync(join(globalOmcStateRoot(env), 'skill-curator', 'usage.json'), 'utf8'));
@@ -85,7 +94,7 @@ export function skillCuratorLockDeny(toolName, toolInput, cwd, env = process.env
     if (usage[key]?.locked !== true) return false;
     if (canonicalPath(key) === real) return true;
     const compat = compatEntryPath(key, env);
-    return compat !== null && canonicalPath(compat) === real;
+    return compat !== null && canonicalPath(compat) === real && isManagedCopy(key, compat);
   });
   if (!locked) return null;
   return `[SKILL CURATOR] "${target}" is a locked learned skill. Only the user unlocks it, with "omc skill-curator unlock <name>"; do not edit it.`;

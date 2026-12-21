@@ -3,8 +3,10 @@
 // installed and logged in. The file is written only after every gh call succeeds.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
-// Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
-// resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
+// Default FILE: repo-health/<repository>/metrics-timeseries.csv under the OMC state root, where
+// <repository> is the `<owner>__<repo>` identity from `gh repo view` (GH_REPO when set, otherwise the local
+// repository) and the state root is resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or
+// the git root). Partitioning by repository keeps sibling repositories in one workspace from sharing a series.
 // Merge windows are UTC days: the 7 days that end on --date.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
@@ -12,8 +14,8 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
-import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
@@ -63,6 +65,27 @@ function ghJson(args) {
   return JSON.parse(stdout);
 }
 
+function ghText(args) {
+  return execFileSync('gh', args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 1024 * 1024,
+  }).trim();
+}
+
+// Repository identity used to keep each repository's series separate in a shared workspace state root.
+function repositoryKey() {
+  const slug = ghText(['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner']);
+  const parts = slug.split('/');
+  if (
+    parts.length !== 2
+    || parts.some((part) => part === '.' || part === '..' || !/^[A-Za-z0-9_.-]+$/.test(part))
+  ) {
+    throw new Error(`unexpected repository from gh: ${slug}`);
+  }
+  return parts.join('__');
+}
+
 // gh returns at most `--limit` rows without saying so, so a full page means rows were left out.
 function ghList(args) {
   const rows = ghJson([...args, '--limit', GH_LIMIT]);
@@ -110,7 +133,8 @@ async function main(argv) {
   try {
     const options = parseArgs(argv);
     const row = buildRow(options.date);
-    const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', 'metrics-timeseries.csv');
+    const root = await resolveOmcStateRoot(process.cwd());
+    const out = options.out ?? join(root, 'repo-health', repositoryKey(), 'metrics-timeseries.csv');
     appendRow(out, row);
     return 0;
   } catch (error) {

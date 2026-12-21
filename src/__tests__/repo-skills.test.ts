@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -101,6 +101,9 @@ function writeFakeGh(
     esac`;
   const script = `#!/bin/sh
 case "$1 $2" in
+  "repo view")
+    printf '%s\\n' "\${FAKE_GH_REPO:-acme/demo}"
+    ;;
   "issue list")
     cat <<'EOF'
 ${JSON.stringify(issues)}
@@ -117,10 +120,10 @@ esac
   chmodSync(path, 0o755);
 }
 
-function runCollector(fakeDir: string, args: string[]) {
+function runCollector(fakeDir: string, args: string[], extraEnv: Record<string, string> = {}) {
   return spawnSync(process.execPath, [COLLECTOR, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
+    env: { ...process.env, ...extraEnv, PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
   });
 }
 
@@ -156,6 +159,56 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('runs from a standalone-copied skill directory without the repo scripts tree', () => {
+    const copiedSkill = join(root, 'standalone', 'skills', 'repo-health');
+    cpSync(join(SKILLS_DIR, 'repo-health'), copiedSkill, { recursive: true });
+    const out = join(root, 'standalone.csv');
+
+    const result = spawnSync(process.execPath, [join(copiedSkill, 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('keeps sibling repositories in a shared OMC_STATE_DIR workspace in separate series files', () => {
+    const workspace = join(root, 'shared-workspace');
+    const sharedState = join(root, 'shared-state');
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    const runIn = (cwd: string, repo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: sharedState,
+        OMC_DISABLE_MULTIREPO: '',
+        FAKE_GH_REPO: repo,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+
+    expect(runIn(repoA, 'acme/repo-a').status).toBe(0);
+    expect(runIn(repoB, 'acme/repo-b').status).toBe(0);
+
+    const series: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name === 'metrics-timeseries.csv') series.push(full);
+      }
+    };
+    walk(sharedState);
+    expect(series).toHaveLength(2);
+    for (const file of series) expect(readRows(file)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
   it('appends the next day without repeating the header', () => {
@@ -214,7 +267,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       env: { ...process.env, OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(readRows(join(repo, '.omc', 'repo-health', 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(join(repo, '.omc', 'repo-health', 'acme__demo', 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
