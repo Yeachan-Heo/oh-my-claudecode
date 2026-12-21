@@ -1698,7 +1698,8 @@ export async function observeWorkerLaunchProvider(
         || !await isWorkerLaunchAttemptAccepted(attempt)) return 'unknown';
       return 'dead';
     }
-    if (await readWorkerLaunchBinaryAttestationFailure(attempt)) {
+    const failure = await readWorkerLaunchBinaryAttestationFailureRecord(attempt);
+    if (failure && binaryAttestationFailureProvesCleanup(failure)) {
       if (decision.kind !== 'value'
         || (decision.value as Partial<WorkerLaunchDecision>).decision !== 'accepted') return 'unknown';
       return (await readJson(attempt.startedPath)).kind === 'absent' ? 'dead' : 'unknown';
@@ -1798,7 +1799,9 @@ export async function terminateWorkerLaunchProvider(
     started.kind === 'value' ? started.value as Partial<WorkerLaunchProviderStarted> : undefined,
   );
   if (started.kind === 'absent') {
-    return terminalCleanupVerified || await readWorkerLaunchBinaryAttestationFailure(attempt) !== null;
+    if (terminalCleanupVerified) return true;
+    const failure = await readWorkerLaunchBinaryAttestationFailureRecord(attempt);
+    return failure !== null && binaryAttestationFailureProvesCleanup(failure);
   }
   if (started.kind !== 'value') return false;
   const record = started.value as Partial<WorkerLaunchProviderStarted>;
@@ -2013,12 +2016,19 @@ export async function isWorkerLaunchProviderStarted(attempt: WorkerLaunchAttempt
   return (await readValidProviderStarted(attempt)) !== null;
 }
 
-export async function readWorkerLaunchBinaryAttestationFailure(attempt: WorkerLaunchAttempt): Promise<string | null> {
+async function readWorkerLaunchBinaryAttestationFailureRecord(attempt: WorkerLaunchAttempt): Promise<ReturnType<typeof parseWorkerLaunchBinaryAttestationFailure>> {
   const failure = await readJson(`${attempt.startedPath}.binary-attestation-failed`);
   if (failure.kind !== 'value') return null;
   const parsed = parseWorkerLaunchBinaryAttestationFailure(failure.value);
-  if (!parsed || !identityMatches(parsed, attempt)) return null;
-  return parsed.error;
+  return parsed && identityMatches(parsed, attempt) ? parsed : null;
+}
+
+function binaryAttestationFailureProvesCleanup(record: NonNullable<ReturnType<typeof parseWorkerLaunchBinaryAttestationFailure>>): boolean {
+  return record.provider_spawned !== true || record.cleanup_verified === true;
+}
+
+export async function readWorkerLaunchBinaryAttestationFailure(attempt: WorkerLaunchAttempt): Promise<string | null> {
+  return (await readWorkerLaunchBinaryAttestationFailureRecord(attempt))?.error ?? null;
 }
 
 function isDeterministicTransportPath(expectedPath: string, candidate: unknown, fileName: string): candidate is string {
@@ -2426,12 +2436,17 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
   // is injected after authority validation and is stripped by the gate before
   // the actual provider receives its environment.
   const providerEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
-  const publishBinaryAttestationFailure = async (message: string): Promise<void> => {
+  const publishBinaryAttestationFailure = async (
+    message: string,
+    options: { providerSpawned?: boolean; cleanupVerified?: boolean } = {},
+  ): Promise<void> => {
     const record = {
       ...identityOf(spec),
       kind: 'worker_launch_binary_attestation_failed',
       error: message,
       authority_digest: spec.authority_digest,
+      ...(options.providerSpawned ? { provider_spawned: true } : {}),
+      ...(options.cleanupVerified ? { cleanup_verified: true } : {}),
       written_at: new Date().toISOString(),
     };
     // The bootstrap must not exit without proof that no provider was created;
@@ -2946,11 +2961,14 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
             assertWorkerBinaryAttested(spec.provider, spec.binary_attestation, true);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            await publishBinaryAttestationFailure(message);
+            await publishBinaryAttestationFailure(message, { providerSpawned: true });
             const cleaned = await cleanupProvider('provider_spawn_failed');
-            return cleaned.outcome === 'provider_spawn_failed'
-              ? { outcome: 'binary_attestation_failed' as const, error: message }
-              : cleaned;
+            if (cleaned.outcome !== 'provider_spawn_failed') return cleaned;
+            await publishBinaryAttestationFailure(message, {
+              providerSpawned: true,
+              cleanupVerified: true,
+            });
+            return { outcome: 'binary_attestation_failed' as const, error: message };
           }
         }
         if (!await releaseProviderGate() || providerGateError !== null) {

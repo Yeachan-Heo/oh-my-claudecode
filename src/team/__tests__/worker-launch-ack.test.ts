@@ -2458,6 +2458,42 @@ describe('worker launch acknowledgement', () => {
     }
   });
 
+  it('does not treat a post-spawn refusal receipt as cleanup proof until supervisor cleanup is verified', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    await writeFile(launchAttempt.decisionPath, JSON.stringify({
+      ...expected,
+      kind: 'worker_launch_decision',
+      decision: 'accepted',
+      reason: 'fixture_provider_authority',
+      written_at: new Date().toISOString(),
+    }), 'utf8');
+    const receiptPath = `${launchAttempt.startedPath}.binary-attestation-failed`;
+    const receipt = {
+      ...expected,
+      kind: 'worker_launch_binary_attestation_failed',
+      error: 'worker_binary_attestation_failed:codex:binary_replaced',
+      authority_digest: 'a'.repeat(64),
+      provider_spawned: true,
+      written_at: new Date().toISOString(),
+    };
+    await writeFile(receiptPath, JSON.stringify(receipt), 'utf8');
+    await expect(readWorkerLaunchBinaryAttestationFailure(launchAttempt)).resolves.toContain('worker_binary_attestation_failed');
+    await expect(observeWorkerLaunchProvider(launchAttempt)).resolves.toBe('unknown');
+    await expect(terminateWorkerLaunchProvider(launchAttempt)).resolves.toBe(false);
+    const cleanup = vi.fn(async () => true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'launch_failed', cleanup)).resolves.toBe(false);
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(existsSync(launchAttempt.currentPath)).toBe(true);
+
+    await writeFile(receiptPath, JSON.stringify({ ...receipt, cleanup_verified: true }), 'utf8');
+    await expect(observeWorkerLaunchProvider(launchAttempt)).resolves.toBe('dead');
+    await expect(terminateWorkerLaunchProvider(launchAttempt)).resolves.toBe(true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'launch_failed', cleanup)).resolves.toBe(true);
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(existsSync(launchAttempt.currentPath)).toBe(false);
+  });
+
   it('reloads an accepted attempt only for the exact pane and provider identity', async () => {
     const launchAttempt = await attempt();
     const spec = buildWorkerLaunchBootstrapSpec(

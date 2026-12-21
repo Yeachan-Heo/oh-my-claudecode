@@ -69,6 +69,8 @@ await writeFile(
     "  kind: 'worker_launch_binary_attestation_failed';",
     '  error: string;',
     '  authority_digest: string;',
+    '  provider_spawned?: boolean;',
+    '  cleanup_verified?: boolean;',
     '  written_at: string;',
     '};',
     'export function parseWorkerLaunchBinaryAttestationFailure(value: unknown): WorkerLaunchBinaryAttestationFailure | null {',

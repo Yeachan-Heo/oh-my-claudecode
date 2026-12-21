@@ -41,6 +41,8 @@ const workerLaunchBinaryAttestationFailureSchema = z.object({
   kind: z.literal('worker_launch_binary_attestation_failed'),
   error: z.string().min(1),
   authority_digest: z.string().regex(/^[0-9a-f]{64}$/),
+  provider_spawned: z.boolean().optional(),
+  cleanup_verified: z.boolean().optional(),
   written_at: finiteTimestamp,
 });
 
@@ -88,6 +90,8 @@ export function parseWorkerLaunchBinaryAttestationFailure(value: unknown): {
   kind: 'worker_launch_binary_attestation_failed';
   error: string;
   authority_digest: string;
+  provider_spawned?: boolean;
+  cleanup_verified?: boolean;
   written_at: string;
 } | null {
   const parsed = workerLaunchBinaryAttestationFailureSchema.safeParse(value);

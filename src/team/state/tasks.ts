@@ -188,6 +188,7 @@ interface ClaimTaskDeps extends TaskReadDeps {
   taskFilePath: (teamName: string, taskId: string, cwd: string) => string;
   writeAtomic: (path: string, data: string) => Promise<void>;
   launchAttemptId?: string;
+  isClaimFenced?: () => Promise<boolean>;
 }
 
 export async function claimTask(
@@ -208,18 +209,14 @@ export async function claimTask(
   }
 
   const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
+    if (deps.isClaimFenced && await deps.isClaimFenced()) {
+      return { ok: false as const, error: 'claim_conflict' as const };
+    }
     const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
     if (!current) return { ok: false as const, error: 'task_not_found' as const };
 
     const v = deps.normalizeTask(current);
     if (expectedVersion !== null && v.version !== expectedVersion) return { ok: false as const, error: 'claim_conflict' as const };
-
-    const readinessAfterLock = await computeTaskReadiness(deps.teamName, taskId, deps.cwd, deps);
-    if (readinessAfterLock.ready === false) {
-      return { ok: false as const, error: 'blocked_dependency' as const, dependencies: readinessAfterLock.dependencies };
-    }
-
-    if (deps.isTerminalTaskStatus(v.status)) return { ok: false as const, error: 'already_terminal' as const };
     if (v.status === 'in_progress') return { ok: false as const, error: 'claim_conflict' as const };
     if (v.recovery_reservation) return { ok: false as const, error: 'claim_conflict' as const };
 

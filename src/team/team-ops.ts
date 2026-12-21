@@ -19,6 +19,8 @@ import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
+import { loadCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
+import type { CliAgentType } from './model-contract.js';
 import {
   isTerminalTeamTaskStatus,
   canTransitionTeamTaskStatus,
@@ -672,6 +674,38 @@ export async function teamUpdateTask(
   throw new Error(`Failed to acquire task update lock for task ${taskId} in team ${teamName} after ${timeoutMs}ms`);
 }
 
+async function isTeamWorkerClaimFenced(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+  launchAttemptId?: string,
+): Promise<boolean> {
+  const config = await teamReadConfig(teamName, cwd);
+  if (!config) return true;
+  const worker = config.workers.find((candidate) => candidate.name === workerName);
+  if (!worker) return true;
+  for (const recovery of [config.active_recovery, config.last_recovery]) {
+    if (
+      recovery?.worker_name === workerName &&
+      existsSync(absPath(cwd, TeamPaths.recoveryRefusalSettlement(teamName, recovery.recovery_id)))
+    ) {
+      return true;
+    }
+  }
+  if (!launchAttemptId || !worker.launch_attempt_id) return false;
+  if (launchAttemptId !== worker.launch_attempt_id) return true;
+  const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
+  if (!config.instance_id || !worker.pane_id || !provider) return true;
+  const current = await loadCurrentWorkerLaunchAttempt({
+    cwd,
+    teamName,
+    workerName,
+    instanceId: config.instance_id,
+    provider: provider as CliAgentType,
+  });
+  return current?.attempt_id !== launchAttemptId;
+}
+
 export async function teamClaimTask(
   teamName: string,
   taskId: string,
@@ -691,6 +725,7 @@ export async function teamClaimTask(
     }
   }
 
+  const launchAttemptId = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
   return claimTaskImpl(taskId, workerName, expectedVersion, {
     teamName,
     cwd,
@@ -717,7 +752,8 @@ export async function teamClaimTask(
     isTerminalTaskStatus: isTerminalTeamTaskStatus,
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
     writeAtomic,
-    launchAttemptId: process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID,
+    launchAttemptId,
+    isClaimFenced: () => isTeamWorkerClaimFenced(teamName, workerName, cwd, launchAttemptId),
   });
 }
 

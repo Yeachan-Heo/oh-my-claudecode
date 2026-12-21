@@ -204,4 +204,14 @@ describe('recovery reservation claim protocol', () => {
 
     expect(adopted[0]).toMatchObject({ ok: true, replayed: true, task: { claim: { launch_attempt_id: 'active-attempt' } } });
   });
+
+  it('rejects a claim from a worker fenced under the task lock', async () => {
+    const tasks = { '1': { ...liveTask(), status: 'pending' as const, owner: undefined, claim: undefined, version: 4 } };
+    const writes: string[] = [];
+    const d = deps(tasks, {}, writes);
+    const fenced = await claimTask('1', 'generic', 4, { ...d, isClaimFenced: async () => true });
+    expect(fenced).toEqual({ ok: false, error: 'claim_conflict' });
+    expect(writes).toEqual([]);
+    expect(tasks['1']).toMatchObject({ status: 'pending', version: 4 });
+  });
 });
