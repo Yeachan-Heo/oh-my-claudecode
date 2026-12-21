@@ -87,6 +87,7 @@ beforeEach(() => {
     headSha,
     baseSha,
     registrationNonce: 'reg-1',
+    productionCommits: [headSha],
     executionApproval: {
       mode: 'waived',
       source: 'operator-waiver',
