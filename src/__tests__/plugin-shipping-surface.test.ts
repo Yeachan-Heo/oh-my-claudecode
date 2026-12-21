@@ -146,6 +146,27 @@ describe('plugin shipping surface transaction', () => {
     );
   });
 
+  it('fails closed when a declared session coordinator bundle is absent from a clean plugin checkout', () => {
+    const fixture = createFixture();
+    writeJson(join(fixture.root, 'package.json'), {
+      name: 'fixture-plugin',
+      version: '1.0.0',
+      type: 'module',
+      main: './dist/index.js',
+      bin: { fixture: './bridge/cli.cjs' },
+      files: ['dist/index.js', 'bridge/claude-md-coordinator.cjs', 'bridge/session-coordinator-mcp.cjs'],
+    });
+    git(fixture.root, ['add', 'package.json']);
+    git(fixture.root, ['commit', '--quiet', '-m', 'declare session coordinator bundle']);
+
+    const result = run(fixture.root, 'verify');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      'required generated runtime file is missing: bridge/session-coordinator-mcp.cjs',
+    );
+  });
+
   it('fails closed when a reachable generated module is missing', () => {
     const fixture = createFixture({ includeMcpHelper: false });
 
