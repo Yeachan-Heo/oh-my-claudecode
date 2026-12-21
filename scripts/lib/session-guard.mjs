@@ -355,6 +355,8 @@ function unwrap(words) {
       index += words[index + 2]?.text === '{' ? 2 : 1;
       continue;
     }
+    // An executable word whose value is not known before the command runs may supply the wrapper name and its arguments.
+    if (words[index].opaque || EXPANDED_COMMAND.test(word)) return { unreadable: true };
     const name = executableName(word);
     if (!Object.hasOwn(WRAPPERS, name)) break;
     const wrapper = WRAPPERS[name];
@@ -416,6 +418,7 @@ function unwrap(words) {
       }
       index = at;
     }
+    if (spec.shellInput) return { words: words.slice(index), xargs, replace, shellInput: true };
   }
   if (xargs && wrapped && index >= words.length) return { unreadable: true };
   return { words: words.slice(index), xargs, replace };
@@ -485,10 +488,10 @@ function sqlCode(text, options, depth = 0) {
       while (index < text.length && text[index] !== '\n' && text[index] !== '\r') index += 1;
       continue;
     }
-    if (sqliteParameters && (char === '$' || char === ':' || char === '@') && /[A-Za-z0-9_:]/.test(text[index + 1] ?? '')) {
+    if (sqliteParameters && (char === '$' || char === ':' || char === '@') && (isSqlIdentifierStart(next) || /[0-9_:]/.test(next ?? ''))) {
       code += ' ';
       index += 2;
-      while (index < text.length && /[A-Za-z0-9_:]/.test(text[index])) index += 1;
+      while (index < text.length && (isSqlIdentifierChar(text[index]) || text[index] === ':')) index += 1;
       if (text[index] === '(') {
         index += 1;
         while (index < text.length && text[index] !== ')') index += 1;
@@ -657,9 +660,16 @@ function sqlLabel(text, dialect) {
 
 // The label of the first simple command of `words` that the careful mode asks before, or null. `heredocs`: the bodies of the here-documents.
 function classify(words, heredocs, depth, fdInputs = new Map()) {
-  const { words: rest, script, unreadable, xargs = false, replace } = unwrap(words);
+  const { words: rest, script, unreadable, xargs = false, replace, shellInput = false } = unwrap(words);
   if (unreadable) return UNREADABLE_LABEL;
   if (script !== undefined) return classifyText(script, heredocs, depth + 1, fdInputs);
+  if (shellInput) {
+    for (const text of heredocs) {
+      if (text.includes(UNDECODED)) return UNREADABLE_LABEL;
+      const label = classifyText(text, [], depth + 1, fdInputs);
+      if (label) return label;
+    }
+  }
   if (rest.length === 0) return null;
   const [command, ...argWords] = rest;
   if (command.opaque || EXPANDED_COMMAND.test(command.text)) return UNREADABLE_LABEL;
