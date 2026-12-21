@@ -130,20 +130,36 @@ describe('omc-channel server', () => {
     expect(params.meta).toEqual({ kind: 'question', file: 'b.py', line: 1 });
   });
 
-  it('truncates content to the channel byte limit on a character boundary', async () => {
+  it('splits content over the channel byte limit into complete notifications on character boundaries', async () => {
     const { server, received } = await connect();
     // One ASCII byte first, so the limit falls inside a two-byte character: a cut at the byte limit alone would split it.
     const content = `a${'\u00e9'.repeat(CHANNEL_CONTENT_MAX_BYTES)}`;
     writeFileSync(join(inbox, 'c.json'), JSON.stringify({ content, meta: { kind: 'note', file: 'c.py', line: 2 } }));
 
     await deliverChannelInbox(server, inbox);
-    await waitFor(() => received.length === 1);
+    await waitFor(() => received.length === 3);
 
-    const params = received[0].params as { content: string };
-    expect(Buffer.byteLength(params.content)).toBeLessThanOrEqual(CHANNEL_CONTENT_MAX_BYTES);
-    expect(params.content).not.toContain('\ufffd');
-    // The longest whole-character prefix: 'a' and 999 two-byte characters, 1999 bytes.
-    expect(params.content).toBe(`a${'\u00e9'.repeat(999)}`);
+    const contents = received.map((notification) => (notification.params as { content: string }).content);
+    for (const piece of contents) {
+      expect(Buffer.byteLength(piece)).toBeLessThanOrEqual(CHANNEL_CONTENT_MAX_BYTES);
+      expect(piece).not.toContain('\ufffd');
+    }
+    expect(contents.join('')).toBe(content);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['c.json']);
+  });
+
+  it('keeps a request after a line over the channel byte limit in its own notification', async () => {
+    const { server, received } = await connect();
+    const content = `${'x'.repeat(CHANNEL_CONTENT_MAX_BYTES + 200)}\n# AI! fix the request\n`;
+    writeFileSync(join(inbox, 'long.json'), JSON.stringify({ content, meta: { kind: 'action', file: 'a.py', line: 1 } }));
+
+    await deliverChannelInbox(server, inbox);
+    await waitFor(() => received.length >= 2);
+
+    const contents = received.map((notification) => (notification.params as { content: string }).content);
+    expect(contents.join('')).toBe(content);
+    expect(contents.join('')).toContain('# AI! fix the request');
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['long.json']);
   });
 
   it('sends an entry whose claim was left by a server that is no longer running', async () => {
@@ -245,6 +261,23 @@ describe('omc-channel server', () => {
     expect(await deliverChannelInbox(server, inbox)).toBe(1);
     await waitFor(() => received.length === 1);
     expect((received[0].params as { content: string }).content).toBe('fine');
+  });
+
+  it('does not reclaim a live claim just because the queued entry waited past the stale bound', async () => {
+    const first = pendingServer();
+    const second = pendingServer();
+    const queued = join(inbox, 'waited.json');
+    writeFileSync(queued, JSON.stringify({ content: 'once', meta: { kind: 'note' } }));
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(queued, old, old);
+
+    const delivery = deliverChannelInbox(first.server, inbox);
+    await waitFor(() => first.sent.length === 1);
+    expect(await deliverChannelInbox(second.server, inbox)).toBe(0);
+    expect(second.sent).toHaveLength(0);
+    first.sent[0]();
+    await delivery;
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['waited.json']);
   });
 
   it('releases a claim whose pid is alive when the claim is older than the stale bound', async () => {

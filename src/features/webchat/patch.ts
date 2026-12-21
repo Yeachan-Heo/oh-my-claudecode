@@ -21,7 +21,9 @@ import { WebchatError } from './types.js';
 const FENCE = /^(`{3,})/;
 /** The text the package shows in place of a secret (redactPatterns in scripts/provider/lib/advisor-input.cjs). */
 const MASK = '[REDACTED]';
-const PATH_LINE = /^[A-Za-z0-9._@+\-/]+$/;
+// A path line may hold valid file-name characters (spaces, route brackets and parentheses, non-ASCII); control characters,
+// the Windows-invalid characters and the path separator of another platform are not part of a path line here.
+const PATH_LINE = /^[^\u0000-\u001f\u007f:"<>|?*\\]+$/;
 const BOM = '\uFEFF';
 const SEARCH_MARKER = '<<<<<<< SEARCH';
 const DIVIDER = '=======';

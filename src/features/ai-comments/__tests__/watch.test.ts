@@ -1,5 +1,5 @@
 import { execFileSync, type SpawnSyncOptions } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -163,6 +163,91 @@ describe('startAiCommentWatch with a tmux sink', () => {
       await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
 
       expect(sentLiterals()[0]).toContain('add retry');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not watch or read a symbolic link added while the watch runs', async () => {
+    const outside = join(dir, 'outside');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'a.py'), '# outside AI!\n');
+    const delivered: string[] = [];
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => {
+        delivered.push(prompt);
+        return true;
+      },
+    });
+    try {
+      symlinkSync(outside, join(repo, 'linked'), 'dir');
+      await sleep(400);
+      expect(delivered).toEqual([]);
+
+      writeFileSync(join(outside, 'a.py'), '# outside changed AI!\n');
+      await sleep(400);
+      expect(delivered).toEqual([]);
+
+      writeFileSync(join(outside, 'b.py'), '# outside file AI!\n');
+      symlinkSync(join(outside, 'b.py'), join(repo, 'link.py'));
+      await sleep(400);
+      expect(delivered).toEqual([]);
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('sends committed and uncommitted requests as separate deliveries with their own origin', async () => {
+    writeFileSync(join(repo, 'mixed.py'), '# AI! pulled\n');
+    commit('pulled');
+    const deliveries: Array<{ prompt: string; origin: string }> = [];
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      includeCommitted: true,
+      deliver: ({ prompt, origin }) => {
+        deliveries.push({ prompt, origin });
+        return true;
+      },
+    });
+    try {
+      writeFileSync(join(repo, 'mixed.py'), '# AI! pulled\n# AI! fresh\n');
+      await waitFor(() => deliveries.length === 2);
+      const committed = deliveries.find((delivery) => delivery.origin === 'committed');
+      const uncommitted = deliveries.find((delivery) => delivery.origin === 'uncommitted');
+      expect(committed).toBeDefined();
+      expect(uncommitted).toBeDefined();
+      expect(committed!.prompt).toContain('█# AI! pulled');
+      expect(committed!.prompt).not.toContain('█# AI! fresh');
+      expect(uncommitted!.prompt).toContain('█# AI! fresh');
+      expect(uncommitted!.prompt).not.toContain('█# AI! pulled');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not mark a delivered request again in the prompt for a later request', async () => {
+    const deliveries: string[] = [];
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => {
+        deliveries.push(prompt);
+        return true;
+      },
+    });
+    try {
+      writeFileSync(join(repo, 'a.py'), '# first AI!\n');
+      await waitFor(() => deliveries.length === 1);
+      writeFileSync(join(repo, 'a.py'), '# first AI!\n# second AI!\n');
+      await waitFor(() => deliveries.length === 2);
+      expect(deliveries[1]).toContain('█# second AI!');
+      expect(deliveries[1]).not.toContain('█# first AI!');
     } finally {
       watch.close();
     }

@@ -1,6 +1,6 @@
 import { type SpawnSyncOptions, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { type Dirent, type FSWatcher, mkdirSync, readdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
+import { type Dirent, type FSWatcher, type Stats, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, watch, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { sanitizeReplyInput, sendReplyInjectionSteps } from '../../notifications/reply-listener.js';
 import { type AiComment, buildAiCommentPrompt, detectAiComments } from './detect.js';
@@ -46,6 +46,7 @@ export interface AiCommentWatchHandle {
 
 interface FileContext {
   root: string;
+  rootReal: string;
   omcRel: string;
   statePath: string;
   delivered: Delivered;
@@ -65,8 +66,15 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   const debounceMs = options.debounceMs ?? 300;
   const omcRel = relative(root, options.omcRoot);
   const statePath = join(options.omcRoot, 'state', 'watch', 'sent.json');
+  let rootReal = root;
+  try {
+    rootReal = realpathSync(root);
+  } catch {
+    // watchTree reports a root that cannot be watched.
+  }
   const context: FileContext = {
     root,
+    rootReal,
     omcRel,
     statePath,
     delivered: loadDelivered(statePath),
@@ -148,6 +156,7 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   // SKIPPED_DIRECTORY_ERRORS is skipped; any other error is thrown. A directory that an event reports (fresh) also has
   // its files read: a file written before the watch of its directory started produces no event of its own.
   const watchTree = (dir: string, rel: string, fresh: boolean): void => {
+    if (!isWithinRealRoot(rootReal, dir)) return;
     try {
       attach(dir, rel);
     } catch (error) {
@@ -173,17 +182,32 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
 
   const onChild = (dir: string, rel: string, name: string) => {
     const childRel = rel === '' ? name : join(rel, name);
-    changed.add(childRel);
-    schedule();
     const child = join(dir, name);
     unwatch(child);
-    if (!isDirectory(child) || skipDirectory(childRel, true)) return;
-    try {
-      watchTree(child, childRel, true);
-    } catch (error) {
-      if (isLimit(error as NodeJS.ErrnoException)) stopForLimit();
-      else console.error(`omc watch comments: ${childRel} is not watched: ${errorMessage(error)}`);
+    const entry = lstatOrNull(child);
+    if (entry === null) {
+      // Removed: the change clears the delivered record of a file that is gone.
+      changed.add(childRel);
+      schedule();
+      return;
     }
+    // A symbolic link is neither watched nor read: its target can lie outside the repository.
+    if (entry.isSymbolicLink()) return;
+    if (entry.isDirectory()) {
+      if (skipDirectory(childRel, true) || !isWithinRealRoot(rootReal, child)) return;
+      changed.add(childRel);
+      schedule();
+      try {
+        watchTree(child, childRel, true);
+      } catch (error) {
+        if (isLimit(error as NodeJS.ErrnoException)) stopForLimit();
+        else console.error(`omc watch comments: ${childRel} is not watched: ${errorMessage(error)}`);
+      }
+      return;
+    }
+    if (!entry.isFile() || !isWithinRealRoot(rootReal, child)) return;
+    changed.add(childRel);
+    schedule();
   };
 
   try {
@@ -231,7 +255,7 @@ function processFile(context: FileContext, rel: string): void {
   if (isUnder(rel, context.omcRel)) return;
   const { root, statePath, delivered } = context;
 
-  const content = readWatchedFile(root, rel);
+  const content = readWatchedFile(root, rel, context.rootReal);
   if (content === null) {
     // Deleted, binary or too large: it holds no comment to send, so its record is dropped.
     if (delivered.delete(rel)) saveDelivered(statePath, delivered);
@@ -257,28 +281,34 @@ function processFile(context: FileContext, rel: string): void {
     const originOf = (line: number): AiCommentOrigin => (uncommitted === 'all' || uncommitted.has(line) ? 'uncommitted' : 'committed');
     const sendable = fresh.filter(({ comment }) => context.includeCommitted || originOf(comment.line) === 'uncommitted');
     if (sendable.length > 0) {
-      // The comments a commit holds are shown as context only: they are not requests of the user.
-      const shown = comments.filter((comment) => comment.kind === 'note' || context.includeCommitted || originOf(comment.line) === 'uncommitted');
-      const trigger = sendable.find(({ comment }) => originOf(comment.line) === 'uncommitted') ?? sendable[0];
-      const prompt = buildAiCommentPrompt([{ file: rel, content, comments: shown }]);
-      let sent = false;
-      let reason = '';
-      try {
-        sent = context.deliver({ prompt, trigger: trigger.comment, origin: originOf(trigger.comment.line) });
-      } catch (error) {
-        reason = `: ${errorMessage(error)}`;
-      }
-      if (sent) {
-        for (const { key, comment } of sendable) {
-          known.add(key);
-          // What was typed or sent into the session is shown here, so a comment from a commit the user did not write is visible.
-          const tag = originOf(comment.line) === 'committed' ? ' (committed line)' : '';
-          console.log(`omc watch comments: sent ${rel}:${comment.line}${tag}: ${comment.text}`);
+      // Notes are context only. Delivered actions stay in the file's text as unmarked context, but are not marked for action again.
+      const notes = comments.filter((comment) => comment.kind === 'note');
+      // Committed and uncommitted requests go in separate deliveries: the origin says whether the session may act on the batch.
+      for (const origin of ['committed', 'uncommitted'] as const) {
+        const group = sendable.filter(({ comment }) => originOf(comment.line) === origin);
+        if (group.length === 0) continue;
+        const shown = [...notes, ...group.map(({ comment }) => comment)].sort((left, right) => left.line - right.line);
+        const trigger = group[0].comment;
+        const prompt = buildAiCommentPrompt([{ file: rel, content, comments: shown }]);
+        let sent = false;
+        let reason = '';
+        try {
+          sent = context.deliver({ prompt, trigger, origin });
+        } catch (error) {
+          reason = `: ${errorMessage(error)}`;
         }
-        recordChanged = true;
-      } else {
-        // The comments stay unrecorded, so the next change of the file delivers them again.
-        console.error(`omc watch comments: delivery of ${rel} failed${reason}; it is retried on the next change of the file`);
+        if (sent) {
+          for (const { key, comment } of group) {
+            known.add(key);
+            // What was typed or sent into the session is shown here, so a comment from a commit the user did not write is visible.
+            const tag = origin === 'committed' ? ' (committed line)' : '';
+            console.log(`omc watch comments: sent ${rel}:${comment.line}${tag}: ${comment.text}`);
+          }
+          recordChanged = true;
+        } else {
+          // The comments stay unrecorded, so the next change of the file delivers them again.
+          console.error(`omc watch comments: delivery of ${rel} failed${reason}; it is retried on the next change of the file`);
+        }
       }
     }
   }
@@ -288,12 +318,15 @@ function processFile(context: FileContext, rel: string): void {
   if (recordChanged) saveDelivered(statePath, delivered);
 }
 
-/** The text of a file to read for comments, or null when it holds none: missing, binary or too large. */
-function readWatchedFile(root: string, rel: string): string | null {
+/** The text of a file to read for comments, or null when it holds none: missing, a link, outside the root, binary or too large. */
+function readWatchedFile(root: string, rel: string, rootReal: string): string | null {
+  const absolute = join(root, rel);
+  const entry = lstatOrNull(absolute);
+  if (entry === null || !entry.isFile() || !isWithinRealRoot(rootReal, absolute)) return null;
   let size: number;
   let isFile: boolean;
   try {
-    const stats = statSync(join(root, rel));
+    const stats = statSync(absolute);
     size = stats.size;
     isFile = stats.isFile();
   } catch {
@@ -301,7 +334,12 @@ function readWatchedFile(root: string, rel: string): string | null {
   }
   if (!isFile || size > MAX_FILE_BYTES) return null;
 
-  const bytes = readFileSync(join(root, rel));
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(absolute);
+  } catch {
+    return null;
+  }
   if (bytes.includes(0)) return null; // binary file
   return bytes.toString('utf8');
 }
@@ -315,11 +353,22 @@ function listDirectory(dir: string): Dirent[] {
   }
 }
 
-function isDirectory(path: string): boolean {
+function lstatOrNull(path: string): Stats | null {
   try {
-    return statSync(path).isDirectory();
+    return lstatSync(path);
   } catch {
-    return false; // removed before it was read
+    return null; // removed before it was read
+  }
+}
+
+/** True when path resolves (through any links) inside the repository root; false when it does not exist. */
+function isWithinRealRoot(rootReal: string, path: string): boolean {
+  try {
+    const real = realpathSync(path);
+    const base = rootReal.endsWith(sep) ? rootReal : (rootReal + sep);
+    return real === rootReal || real.startsWith(base);
+  } catch {
+    return false;
   }
 }
 

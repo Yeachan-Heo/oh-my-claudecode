@@ -1,7 +1,7 @@
 import type { ServerNotification } from '@modelcontextprotocol/sdk/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { registerStandaloneShutdownHandlers, type ShutdownProcessLike } from './standalone-shutdown.js';
 
@@ -74,14 +74,20 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
       throw error;
     }
     try {
+      // The claim's mtime is its acquisition time: a rename keeps the queued file's old mtime, and a stale check on that
+      // would reclaim a live claim for an entry that waited in the inbox longer than the stale bound.
+      const acquired = new Date();
+      utimesSync(claim, acquired, acquired);
       const entry = parseInboxEntry(readFileSync(claim, 'utf8'));
       if (entry) {
-        const notification = {
-          method: CHANNEL_NOTIFICATION,
-          params: { content: truncateUtf8(entry.content, CHANNEL_CONTENT_MAX_BYTES), meta: entry.meta },
-        } as unknown as ServerNotification;
-        await server.notification(notification);
-        sent += 1;
+        for (const content of splitUtf8(entry.content, CHANNEL_CONTENT_MAX_BYTES)) {
+          const notification = {
+            method: CHANNEL_NOTIFICATION,
+            params: { content, meta: entry.meta },
+          } as unknown as ServerNotification;
+          await server.notification(notification);
+          sent += 1;
+        }
       }
     } catch (error) {
       // A failed send puts the entry back in the inbox, so the next poll sends it again.
@@ -232,12 +238,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Cuts text to at most maxBytes of UTF-8 without splitting a character. */
-function truncateUtf8(text: string, maxBytes: number): string {
-  const bytes = Buffer.from(text, 'utf8');
-  if (bytes.length <= maxBytes) return text;
-  let end = maxBytes;
-  // A continuation byte at `end` means the character starting before it was cut.
-  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
-  return bytes.subarray(0, end).toString('utf8');
+/**
+ * Splits text into pieces of at most maxBytes of UTF-8 without splitting a character. Whole lines are kept together
+ * when they fit, so a comment and its marked source line stay in one notification; a line over the limit is cut
+ * between characters. No character is dropped: every notification is a complete piece of the batch.
+ */
+function splitUtf8(text: string, maxBytes: number): string[] {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return [text];
+  const chunks: string[] = [];
+  let current = '';
+  const flush = () => {
+    if (current !== '') {
+      chunks.push(current);
+      current = '';
+    }
+  };
+  for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    if (Buffer.byteLength(current + line, 'utf8') <= maxBytes) {
+      current += line;
+      continue;
+    }
+    flush();
+    if (Buffer.byteLength(line, 'utf8') <= maxBytes) {
+      current = line;
+      continue;
+    }
+    let part = '';
+    let partBytes = 0;
+    for (const ch of line) {
+      const bytes = Buffer.byteLength(ch, 'utf8');
+      if (partBytes + bytes > maxBytes) {
+        if (part !== '') chunks.push(part);
+        part = '';
+        partBytes = 0;
+      }
+      part += ch;
+      partBytes += bytes;
+    }
+    current = part;
+  }
+  flush();
+  return chunks;
 }
