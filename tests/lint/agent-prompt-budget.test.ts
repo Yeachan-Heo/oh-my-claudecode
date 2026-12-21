@@ -11,8 +11,9 @@ const AGENTS_DIR = join(ROOT, 'agents');
 const BUDGET_BYTES: Readonly<Record<string, number>> = {
   'analyst.md': 7730,
   'architect.md': 12093,
-  // Raised for the Direction and Baseline instruction, a new part of the default prompt, net of the duplicate step 9 sentence removed.
-  'code-reviewer.md': 17974,
+  // Held at 17793, the size of this file before the review rounds change. The dev limit of 17665 needs a cut of default prompt
+  // text that is outside this change; the limit does not rise beyond the pre-change size.
+  'code-reviewer.md': 17793,
   'code-simplifier.md': 6665,
   'critic.md': 23361,
   'debugger.md': 13060,

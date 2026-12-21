@@ -231,7 +231,15 @@ describe('reviewer and architect agent prompts', () => {
   test('code-reviewer keeps coverage-first discovery by default: every finding is reported, filtering stays downstream', () => {
     const text = read('agents/code-reviewer.md');
     expect(text).toContain('- Coverage is the goal during discovery: surface every finding including low-severity and uncertain ones; do not pre-filter');
-    expect(text).toContain('The noise thresholds of Performance_Review_Mode and the TRIVIAL exclusion of Style_Review_Mode only rank findings: such a finding is still reported, with its own severity and confidence.');
+    expect(text).toContain('Report every issue you find, including low-severity and uncertain ones; filtering happens in a downstream verification stage, not here.');
+    expect(text).toContain('(Mirrors the self-audit pattern from #1335.)');
+  });
+
+  test('code-reviewer default prompt carries no text added by the review rounds change', () => {
+    const text = read('agents/code-reviewer.md');
+    expect(text).not.toContain('The noise thresholds of Performance_Review_Mode');
+    expect(text).not.toContain('Direction:');
+    expect(text).not.toContain('Baseline:');
   });
 
   test('debugger ranks newest evidence first', () => {
