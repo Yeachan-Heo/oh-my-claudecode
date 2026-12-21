@@ -946,6 +946,20 @@ omc mcp add @owner/server --scope project --yes             # Claude Code projec
 - A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry, the Claude config and the Codex `config.toml` are written with mode `0600`, and a directory created for them with mode `0700`, so other local users cannot read the value from those files
 - Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
 - Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
+### `omc tracker`
+
+Triage of a draft issue and of a regression window, read with `gh` and `git`. Off unless `OMC_TRACKER=1` is set; the commands never post to GitHub.
+
+```bash
+OMC_TRACKER=1 omc tracker dupcheck --title "Upload fails" --body-file draft.md --frames frames.txt --json
+OMC_TRACKER=1 omc tracker calibrate            # writes .omc/tracker/fit.json from duplicate-labelled issues
+OMC_TRACKER=1 omc tracker bisect --good v1.2.0 --bad HEAD --frames frames.txt
+```
+
+- `dupcheck` prints `verdict` (`duplicate_of`, `fix_in_flight`, `related`, `none`, `unknown`), `epistemic` (`uncalibrated`, `calibrated`, `degraded`, `unavailable`) and the items; without a calibration the verdict is `related` at most, unless the title overlap is at least 0.8 and a frame or error code is shared
+- `bisect` ranks first-parent commits by the files they change; the output is a ranking of candidates, not a reproduction
+- Exit codes: `0` answered; `1` gh or git failed; `2` switch off or unreadable input; `3` gh is not installed
+- The `tracker-triage` skill describes the workflow; `skills/issue-create` runs `dupcheck` before a new issue when the switch is on
 
 ### Graph approval gates (remote approvals)
 

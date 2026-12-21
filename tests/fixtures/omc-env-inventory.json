@@ -222,6 +222,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TRACKER",
+      "class": "public"
+    },
+    {
       "name": "OMC_ESCALATION_ENABLED",
       "class": "internal"
     },

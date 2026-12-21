@@ -76,6 +76,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `tdd/SKILL.md` | tdd | Test-first discipline at pre-agreed seams: tracer-bullet red/green, independent expected values, boundary-class-only substitution |
 | `map/SKILL.md` | map | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes |
 | `skillify/SKILL.md` | skillify | Extract reusable skill from session |
+| `tracker-triage/SKILL.md` | tracker-triage | Duplicate check and commit ranking with `omc tracker` (gh and git, needs `OMC_TRACKER=1`); evidence for a person, never a decision |
 | `ask/SKILL.md` | ask | Ask Claude, Codex, or Gemini via `omc ask` and capture an artifact |
 | `cancel/SKILL.md` | cancel | Cancel any active OMC mode |
 | `hud/SKILL.md` | hud | Configure HUD display |

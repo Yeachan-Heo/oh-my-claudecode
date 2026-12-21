@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (121 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (122 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 123 entries: 121 canonical skills (111 from the dev tree + aside, ui-design-qa, import-session, migrate-config, guard, pr-reviewers, session-audit, issue-create, effort, contribute-fix) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(123);
+      // 124 entries: 122 canonical skills (111 from the dev tree + aside, ui-design-qa, import-session, migrate-config, guard, pr-reviewers, session-audit, issue-create, effort, contribute-fix, tracker-triage) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(124);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -1026,8 +1026,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 121 canonical skills: 111 from the dev tree + aside, ui-design-qa, import-session, migrate-config, guard, pr-reviewers, session-audit, issue-create, effort, contribute-fix
-      expect(names).toHaveLength(121);
+      // 122 canonical skills: 111 from the dev tree + aside, ui-design-qa, import-session, migrate-config, guard, pr-reviewers, session-audit, issue-create, effort, contribute-fix, tracker-triage
+      expect(names).toHaveLength(122);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1070,8 +1070,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, agent-quality, aside, ui-design-qa, import-session, migrate-config, guard, pr-reviewers, session-audit, issue-create, effort, contribute-fix added as real skill directories (121 canonical + 2 aliases)
-      expect(names).toHaveLength(123); // 121 canonical + 2 aliases
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, agent-quality, aside, ui-design-qa, import-session, migrate-config, guard, pr-reviewers, session-audit, issue-create, effort, contribute-fix added as real skill directories (121 canonical + 2 aliases), tracker-triage added with the tracker (122 canonical + 2 aliases)
+      expect(names).toHaveLength(124); // 122 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
