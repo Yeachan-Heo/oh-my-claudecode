@@ -55,7 +55,7 @@ export const taskListLogDir = (env = process.env) => env.OMC_TASK_LIST_LOG_DIR |
 // The environment the hooks hand to the storage: without OMC_TASK_LIST_LOG_DIR the log directory is task-list under the state root the
 // project of the call resolves to (worktree, OMC_STATE_DIR and workspace marker, the root every other state file of the session uses).
 async function migrateLegacyTaskListsForHook(data, env, root, targetLogDir) {
-  if (env.OMC_TASK_LIST !== '1' || env.OMC_STATE_DIR) return;
+  if (env.OMC_TASK_LIST !== '1') return;
   const cwd = typeof data?.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
   let legacyRoot;
   try {

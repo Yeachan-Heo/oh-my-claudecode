@@ -9,11 +9,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { storeAgentResult } from '../../../scripts/lib/agent-result-store.mjs';
 import { resolveSubagentReport } from '../../hooks/subagent-tracker/report-source.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { agentResultTool } from '../agent-result-tools.js';
 
 const SAVED_SWITCH = process.env.OMC_AGENT_RESULT;
 const SAVED_SESSION = process.env.CLAUDE_CODE_SESSION_ID;
 const SAVED_HOME = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+const SAVED_STATE_DIR = process.env.OMC_STATE_DIR;
+
+function git(cwd: string, args: string[]): void {
+  execFileSync('git', args, {
+    cwd,
+    stdio: 'pipe',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@test.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@test.com',
+    },
+  });
+}
 
 type ToolReply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 const call = (args: Record<string, unknown>) => agentResultTool.handler(args) as Promise<ToolReply>;
@@ -41,6 +57,8 @@ describe('agent_result reads', () => {
     else process.env.HOME = SAVED_HOME.HOME;
     if (SAVED_HOME.USERPROFILE === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = SAVED_HOME.USERPROFILE;
+    if (SAVED_STATE_DIR === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = SAVED_STATE_DIR;
   });
 
   // Saves a result the way the SubagentStop hook does, so the tool reads what the hook writes.
@@ -167,6 +185,52 @@ describe('agent_result reads', () => {
     const listed = await call({});
     expect(listed.isError).toBeUndefined();
     expect(listed.content[0].text).toContain('ag-legacy-subdir');
+  });
+
+  it('reads centralized submodule results saved under the unnormalized cwd identity', async () => {
+    const parent = join(base, 'parent');
+    const childRepo = join(base, 'submodule-source');
+    mkdirSync(parent, { recursive: true });
+    mkdirSync(childRepo, { recursive: true });
+    git(parent, ['init', '--quiet']);
+    git(parent, ['commit', '--allow-empty', '-m', 'parent init']);
+    git(childRepo, ['init', '--quiet']);
+    git(childRepo, ['commit', '--allow-empty', '-m', 'child init']);
+    execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', childRepo, 'mysub'], {
+      cwd: parent,
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'test',
+        GIT_AUTHOR_EMAIL: 'test@test.com',
+        GIT_COMMITTER_NAME: 'test',
+        GIT_COMMITTER_EMAIL: 'test@test.com',
+      },
+    });
+    const nested = join(parent, 'mysub', 'nested');
+    mkdirSync(nested, { recursive: true });
+    process.env.OMC_STATE_DIR = join(base, 'central');
+    const legacyRoot = getOmcRoot(nested);
+    storeAgentResult(
+      legacyRoot,
+      {
+        session_id: 'sess-submodule-central',
+        cwd: nested,
+        agent_id: 'ag-submodule-central',
+        agent_type: 'oh-my-claudecode:verifier',
+        last_assistant_message: 'centralized submodule report',
+      },
+      {},
+      { resolveReport: resolveSubagentReport },
+    );
+    vi.mocked(process.cwd).mockReturnValue(nested);
+
+    const reply = await call({ id: 'ag-submodule-central' });
+    expect(reply.isError).toBeUndefined();
+    expect(reply.content[0].text).toContain('centralized submodule report');
+    const listed = await call({});
+    expect(listed.isError).toBeUndefined();
+    expect(listed.content[0].text).toContain('ag-submodule-central');
   });
 
   it('does not adopt a cwd-local display tree for a Git-less directory', async () => {

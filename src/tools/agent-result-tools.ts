@@ -65,7 +65,7 @@ function sessionsRoots(): string[] {
   const cwd = process.cwd();
   const rawCwd = resolve(cwd);
   const normalized = join(getOmcRoot(resolveResultDirectory(cwd)), 'state', 'sessions');
-  if (process.env.OMC_STATE_DIR || !getGitTopLevel(rawCwd)) return [normalized];
+  if (!getGitTopLevel(rawCwd)) return [normalized];
   const legacy = join(getOmcRoot(rawCwd), 'state', 'sessions');
   return resolve(legacy) === resolve(normalized) ? [normalized] : [normalized, legacy];
 }

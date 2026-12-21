@@ -4,7 +4,7 @@
  * scripts in a temporary HOME and log directory; no network. The MCP tool and
  * the registry opt-in are covered in task-list-tool.test.ts.
  */
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
@@ -14,6 +14,7 @@ import process from 'node:process';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { taskListTool } from '../tools/task-list-tools.ts';
+import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SCRIPTS = join(ROOT, 'scripts');
@@ -253,6 +254,70 @@ describe('task list: state hook (PostToolUse)', () => {
     expect(found.length).toBe(1);
     expect(String(found[0]).includes(join('state', 'task-list', 'lists'))).toBe(true);
     expect(existsSync(join(DOM, '.omc'))).toBe(false);
+  });
+
+  it('migrates a centralized legacy submodule list before recording an incremental task', async () => {
+    const parent = join(TMP, `sub-parent-${++counter}`);
+    const source = join(TMP, `sub-source-${++counter}`);
+    mkdirSync(parent, { recursive: true });
+    mkdirSync(source, { recursive: true });
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@test.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@test.com',
+    };
+    execFileSync('git', ['init', '--quiet'], { cwd: parent, stdio: 'pipe', env: gitEnv });
+    execFileSync('git', ['commit', '--allow-empty', '-m', 'parent init'], { cwd: parent, stdio: 'pipe', env: gitEnv });
+    execFileSync('git', ['init', '--quiet'], { cwd: source, stdio: 'pipe', env: gitEnv });
+    execFileSync('git', ['commit', '--allow-empty', '-m', 'source init'], { cwd: source, stdio: 'pipe', env: gitEnv });
+    execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', source, 'mysub'], {
+      cwd: parent,
+      stdio: 'pipe',
+      env: gitEnv,
+    });
+    const nested = join(parent, 'mysub', 'nested');
+    mkdirSync(nested, { recursive: true });
+    const central = join(TMP, `central-sub-${++counter}`);
+    const sid = session();
+    const stateEnv = envFor({ HOME: DOM, USERPROFILE: DOM, OMC_STATE_DIR: central });
+    const legacyRoot = getOmcRoot(nested, stateEnv);
+    const submoduleRoot = getGitTopLevel(nested);
+    expect(submoduleRoot).toBeTruthy();
+    const normalizedRoot = getOmcRoot(submoduleRoot, stateEnv);
+    expect(legacyRoot).not.toBe(normalizedRoot);
+
+    const legacyEnv = {
+      ...stateEnv,
+      CLAUDE_PLUGIN_ROOT: ROOT,
+      OMC_TASK_LIST_LOG_DIR: join(legacyRoot, 'state', 'task-list'),
+    };
+    const seeded = await hookViaRunner('post-tool-verifier.mjs', postToolUse(sid, 'TaskCreate', {
+      subject: 'Legacy task',
+    }, { cwd: nested, tool_response: 'Task #1 created successfully: Legacy task' }), legacyEnv);
+    expect(seeded.code).toBe(0);
+
+    const env = envFor({
+      HOME: DOM,
+      USERPROFILE: DOM,
+      OMC_STATE_DIR: central,
+      CLAUDE_PLUGIN_ROOT: ROOT,
+      OMC_TASK_LIST_LOG_DIR: undefined,
+    });
+    const added = await hookViaRunner('post-tool-verifier.mjs', postToolUse(sid, 'TaskCreate', {
+      subject: 'New task',
+    }, { cwd: nested, tool_response: 'Task #2 created successfully: New task' }), env);
+    expect(added.code).toBe(0);
+
+    const record = L.readList(sid, 'main', {
+      ...env,
+      OMC_TASK_LIST_LOG_DIR: join(normalizedRoot, 'state', 'task-list'),
+    });
+    expect(shape(record?.items)).toEqual([
+      { id: '1', content: 'Legacy task', status: 'pending' },
+      { id: '2', content: 'New task', status: 'pending' },
+    ]);
   });
 
   it('opt-in: without OMC_TASK_LIST=1 the hook writes nothing and still answers quietly', async () => {
