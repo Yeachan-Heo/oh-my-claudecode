@@ -138,8 +138,8 @@ export function secretsEnvironment(): NodeJS.ProcessEnv {
   for (const name of HELPER_NAMES) {
     const value = helper.values[name];
     if (value === undefined) continue;
-    const group = ALIAS_GROUPS.find((names) => names.includes(name)) ?? [name];
-    const setInEnv = group.some((alias) => Boolean(process.env[alias]));
+    const aliases = ALIAS_GROUPS.find((names) => names.includes(name)) ?? [];
+    const setInEnv = Boolean(process.env[name]) || aliases.some((alias) => Boolean(process.env[alias]));
     if (helper.overrideExisting || !setInEnv) merged[name] = value;
   }
   return merged;
