@@ -7,11 +7,11 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readFileSync, statSync } from 'fs';
+import { closeSync, fstatSync, lstatSync, readFileSync, statSync } from 'fs';
 import { isAbsolute, join, resolve } from 'path';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
-import { getGitTopLevel, resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
+import { probeGitTopLevel, resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 
 // A registry file is small; a larger one is refused before it is read.
@@ -109,7 +109,11 @@ export function projectSshHostsPath(workingDirectory?: string): string {
   hardenWindowsExeSearch();
   if (workingDirectory === undefined) return resolveOmcPath('ssh-hosts.json', validateWorkingDirectory());
   const resolved = resolve(workingDirectory);
-  return resolveOmcPath('ssh-hosts.json', getGitTopLevel(resolved) ?? resolved);
+  const probe = probeGitTopLevel(resolved);
+  if (probe.status === 'ok') return resolveOmcPath('ssh-hosts.json', probe.root);
+  if (probe.status === 'not_a_repository') return resolveOmcPath('ssh-hosts.json', resolved);
+  const detail = probe.status === 'git_missing' ? 'git executable not found' : probe.detail;
+  throw new Error(`workingDirectory '${workingDirectory}' git probe failed (${detail}) and was not used.`);
 }
 
 function projectSshHostsPathOrWarn(workingDirectory?: string): string | undefined {
@@ -142,7 +146,7 @@ export function readSshHostFileEntries(path: string): unknown[] {
     text = readRegistryText(path);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return [];
+    if (code === 'ENOENT' && !pathEntryExists(path)) return [];
     if (code === 'ENOTREG') throw new Error('the file is not a regular file');
     throw error;
   }
@@ -154,6 +158,15 @@ export function readSshHostFileEntries(path: string): unknown[] {
   }
   if (!Array.isArray(parsed)) throw new Error('the file must contain a JSON array');
   return parsed;
+}
+
+function pathEntryExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
 }
 
 function rawEntryName(value: unknown): string | undefined {
