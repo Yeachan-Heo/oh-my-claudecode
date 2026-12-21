@@ -253,7 +253,7 @@ export function writePlannedFile(
   }
   assertUnchangedSince(path, planned, 'file was changed after the patch was planned');
   if (planned.parent) assertDirectorySnapshotUnchanged(path, planned.parent);
-  atomicReplaceUserFileSync(path, content, planned);
+  atomicReplaceUserFileSync(path, content, planned, mode === undefined ? undefined : { mode });
 }
 
 /** Removes the file the plan read, if it is still that file. A file changed since the plan is not removed. */

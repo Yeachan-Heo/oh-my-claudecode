@@ -33,6 +33,8 @@ export interface PlannedChange {
   before: Buffer | null;
   after: string | null;
   mode: number | undefined;
+  /** Mode of the original bytes when a move replaces a deleted file; undo and rollback restore it. */
+  beforeMode?: number;
   /** The file as the plan saw it (null: absent). A write made from this plan checks the file against it. */
   planned: PlannedFile;
 }
@@ -41,6 +43,7 @@ interface FileState {
   before: Buffer | null;
   current: string | null;
   mode: number | undefined;
+  originalMode: number | undefined;
   planned: PlannedFile;
 }
 
@@ -53,7 +56,7 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
       // The descriptor is opened non-blocking and must be a regular file; its identity is taken before the bytes are
       // read, so a change between the two makes the later write refuse and a FIFO or device never blocks the planner.
       const { planned, before, mode } = readTarget(target.path, file);
-      state = { before, current: before === null ? null : decodeText(before, file), mode, planned };
+      state = { before, current: before === null ? null : decodeText(before, file), mode, originalMode: mode, planned };
       files.set(target.path, state);
     }
     return state;
@@ -65,13 +68,13 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
       if (state.current !== null) throw new PatchError(`Add File: ${op.path} already exists`);
       state.current = op.lines.length === 0 ? '' : `${op.lines.join('\n')}\n`;
     } else if (op.kind === 'delete') {
-      const target = resolve(op.path, true);
+      const target = resolve(op.path, false);
       if (target.symlink) throw new PatchError(`Delete File: ${op.path} is a symbolic link; a patch does not delete the file it points to`);
       const state = stateOf(target, op.path);
       if (state.current === null) throw new PatchError(`Delete File: ${op.path} does not exist`);
       state.current = null;
     } else {
-      const source = resolve(op.path, true);
+      const source = resolve(op.path, false);
       if (op.moveTo !== undefined && source.symlink) {
         throw new PatchError(`Move to: ${op.path} is a symbolic link; a patch does not move the file it points to`);
       }
@@ -100,7 +103,15 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
     if (state.before !== null && state.current !== null && state.before.equals(Buffer.from(state.current, 'utf8'))) {
       continue;
     }
-    changes.push({ path, before: state.before, after: state.current, mode: state.mode, planned: state.planned });
+    const beforeMode = state.before !== null && state.originalMode !== state.mode ? state.originalMode : undefined;
+    changes.push({
+      path,
+      before: state.before,
+      after: state.current,
+      mode: state.mode,
+      ...(beforeMode !== undefined ? { beforeMode } : {}),
+      planned: state.planned,
+    });
   }
   return changes;
 }

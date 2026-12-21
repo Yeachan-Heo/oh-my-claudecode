@@ -130,7 +130,7 @@ function restoreChanges(changes: PlannedChange[], root: string, restore: PatchRe
         continue;
       }
       const planned = snapshotRollbackFile(change.path, change.planned);
-      restore(change.path, change.before, change.mode, planned);
+      restore(change.path, change.before, change.beforeMode ?? change.mode, planned);
     } catch {
       stuck.push(relative(root, change.path));
     }

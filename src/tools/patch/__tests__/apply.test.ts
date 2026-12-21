@@ -501,4 +501,78 @@ describe('applyPatch', () => {
     applyPatch(patch(['*** Update File: src/app.py', '*** Move to: src/main.py', '@@', '-import os', '+import sys']), options());
     expect(statSync(join(root, 'src', 'main.py')).mode & 0o777).toBe(0o755);
   });
+
+  it('applies later update and delete operations to paths created earlier in the same patch', () => {
+    const result = applyPatch(
+      patch([
+        '*** Add File: fresh.txt',
+        '+one',
+        '*** Update File: fresh.txt',
+        '@@',
+        '-one',
+        '+two',
+        '*** Add File: temp.txt',
+        '+x',
+        '*** Delete File: temp.txt',
+      ]),
+      options(),
+    );
+    expect(result.operations).toBe(4);
+    expect(result.changes).toHaveLength(1);
+    expect(readFileSync(join(root, 'fresh.txt'), 'utf8')).toBe('two\n');
+    expect(existsSync(join(root, 'temp.txt'))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('uses the source mode when moving onto a deleted target and restores both modes on undo', () => {
+    chmodSync(join(root, 'src', 'app.py'), 0o755);
+    chmodSync(join(root, 'old.txt'), 0o644);
+    const result = applyPatch(
+      patch([
+        '*** Delete File: old.txt',
+        '*** Update File: src/app.py',
+        '*** Move to: old.txt',
+        '@@',
+        '-import os',
+        '+import sys',
+      ]),
+      options(),
+    );
+    expect(statSync(join(root, 'old.txt')).mode & 0o777).toBe(0o755);
+    expect(readFileSync(join(root, 'old.txt'), 'utf8')).toBe('import sys\nprint("Hi")\n');
+    expect(existsSync(join(root, 'src', 'app.py'))).toBe(false);
+
+    undoPatch(undoDir, result.id ?? '', resolver);
+    expect(statSync(join(root, 'old.txt')).mode & 0o777).toBe(0o644);
+    expect(readFileSync(join(root, 'old.txt'), 'utf8')).toBe('gone\n');
+    expect(statSync(join(root, 'src', 'app.py')).mode & 0o777).toBe(0o755);
+    expect(readFileSync(join(root, 'src', 'app.py'), 'utf8')).toBe('import os\nprint("Hi")\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('restores the deleted target mode when a later write fails after a move', () => {
+    chmodSync(join(root, 'src', 'app.py'), 0o755);
+    chmodSync(join(root, 'old.txt'), 0o644);
+    const failOnNew: PatchWriter = (path, content, mode, planned) => {
+      if (basename(path) === 'new.txt') throw new Error('disk full');
+      writeChange(path, content, mode, planned);
+    };
+    expect(() =>
+      applyPatch(
+        patch([
+          '*** Delete File: old.txt',
+          '*** Update File: src/app.py',
+          '*** Move to: old.txt',
+          '@@',
+          '-import os',
+          '+import sys',
+          '*** Add File: new.txt',
+          '+x',
+        ]),
+        options(failOnNew),
+      ),
+    ).toThrow(PatchError);
+    expect(statSync(join(root, 'old.txt')).mode & 0o777).toBe(0o644);
+    expect(readFileSync(join(root, 'old.txt'), 'utf8')).toBe('gone\n');
+    expect(statSync(join(root, 'src', 'app.py')).mode & 0o777).toBe(0o755);
+    expect(readFileSync(join(root, 'src', 'app.py'), 'utf8')).toBe('import os\nprint("Hi")\n');
+  });
 });

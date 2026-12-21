@@ -108,7 +108,43 @@ describe('planPatch', () => {
   });
 
   it('refuses a Delete File on a file that does not exist', () => {
-    expect(() => plan(['*** Delete File: absent.txt'])).toThrow('no such file: absent.txt');
+    expect(() => plan(['*** Delete File: absent.txt'])).toThrow('Delete File: absent.txt does not exist');
+  });
+
+  it('updates a file added earlier in the same patch', () => {
+    const changes = plan([
+      '*** Add File: fresh.txt',
+      '+one',
+      '*** Update File: fresh.txt',
+      '@@',
+      '-one',
+      '+two',
+    ]);
+    expect(changes).toHaveLength(1);
+    expect(changeOf(changes, 'fresh.txt')?.before).toBeNull();
+    expect(changeOf(changes, 'fresh.txt')?.after).toBe('two\n');
+  });
+
+  it('adds and then deletes a file in one patch without a net change', () => {
+    expect(plan(['*** Add File: fresh.txt', '+one', '*** Delete File: fresh.txt'])).toEqual([]);
+  });
+
+  it('updates the destination of a move made earlier in the same patch', () => {
+    const changes = plan([
+      '*** Update File: src/app.py',
+      '*** Move to: src/main.py',
+      '@@',
+      '-print("Hi")',
+      '+print("Hello")',
+      '*** Update File: src/main.py',
+      '@@',
+      '-import os',
+      '+import sys',
+    ]);
+    expect(changes).toHaveLength(2);
+    expect(changeOf(changes, 'src/main.py')?.before).toBeNull();
+    expect(changeOf(changes, 'src/main.py')?.after).toBe('import sys\nprint("Hello")\n');
+    expect(changeOf(changes, 'src/app.py')?.after).toBeNull();
   });
 
   it('refuses a file that is not UTF-8 text', () => {

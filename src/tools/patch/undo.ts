@@ -93,7 +93,7 @@ export function saveUndoRecord(undoDir: string, id: string, root: string, change
         writeFileSync(join(dir, copy), change.before, { mode: 0o600, flag: 'wx' });
       }
       const after = change.after === null ? null : sha256(Buffer.from(change.after, 'utf8'));
-      return { path: relative(root, change.path), copy, mode: change.mode, after };
+      return { path: relative(root, change.path), copy, mode: change.beforeMode ?? change.mode, after };
     });
     const manifest: UndoManifest = { version: 1, root, files };
     writeFileSync(join(dir, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
