@@ -1281,6 +1281,22 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(`command $(coproc $'${slash}116AME' case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`)).not.toContain(SECRET);
   });
 
+  it('normalizes a continued expansion opener in a conditional', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $([[ a == $${slash}${newline}(printf a)]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == $${slash}${newline}(printf a)]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps a subscript lookahead inside one command', () => {
+    for (const input of [
+      `echo a[; docker login --help >/dev/null; command -p redis-cli -a ${SECRET}; echo ]=b`,
+      `bash -c 'echo a[; docker login --help >/dev/null; command -p redis-cli -a ${SECRET}; echo ]=b'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('keeps a quoted reserved word as a coprocess name', () => {
     for (const input of [
       `command $(coproc "case" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,

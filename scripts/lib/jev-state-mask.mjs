@@ -679,7 +679,8 @@ function lexShell(text) {
         const open = opens.pop();
         if (!record && bracketAfter && open !== undefined) bracketAfter[open] = k + 1;
         k++;
-      } else k++;
+      } else if (ch === ';' || ch === '\n' || ch === '\r') break;
+      else k++;
     }
     if (opens.length > 0 && !record && bracketAfter) {
       for (const open of opens) bracketAfter[open] = -1;
@@ -777,6 +778,7 @@ function lexShell(text) {
     const expansionEnds = new Set();
     while (k < limit) {
       const ch = text[k];
+      const opener = ch === '$' ? dollarOpenerAt(k, limit) : -1;
       if (ch === '#' && !regexOperand && isLogicalWordBoundary(at, k)) {
         while (k < limit && text[k] !== '\n' && text[k] !== '\r') k++;
         continue;
@@ -793,8 +795,8 @@ function lexShell(text) {
         continue;
       }
       if (ch === '`') { k = skipRawBacktick(k, limit, record); continue; }
-      if (ch === '$' && text[k + 1] === "'") {
-        k += 2;
+      if (opener >= 0 && text[opener] === "'") {
+        k = opener + 1;
         while (k < limit) {
           if (text[k] === '\\') k += 2;
           else if (text[k] === "'") {
@@ -804,9 +806,9 @@ function lexShell(text) {
         }
         continue;
       }
-      if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, limit, record); expansionEnds.add(k); continue; }
-      if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, limit, record); expansionEnds.add(k); continue; }
-      if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, limit, record); continue; }
+      if (opener >= 0 && text[opener] === '(' && text[opener + 1] === '(') { k = skipRawArithmetic(opener + 2, limit, record); expansionEnds.add(k); continue; }
+      if (opener >= 0 && text[opener] === '(') { k = skipRawSub(opener, limit, record); expansionEnds.add(k); continue; }
+      if (opener >= 0 && text[opener] === '{') { k = skipRawParameter(opener + 1, limit, record); continue; }
       if (regexOperand) {
         if (ch === '[') {
           k++;
