@@ -652,7 +652,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.contextWindowExplicit = input.contextWindow !== undefined;
   for (const preset of Object.values(profile.moa.presets)) {
     for (const slot of preset.reference_models) {
-      if (slot.profile && !names.includes(slot.profile)) {
+      if (slot.profile && !Object.hasOwn(doc.profiles, slot.profile)) {
         throw new ProfileError('bad_field', `provider profile "${chosen}" moa reference names profile "${slot.profile}", which is not defined`);
       }
     }
