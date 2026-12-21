@@ -48,6 +48,10 @@ function fakeGh(clock: () => number = Date.now): { runner: GhRunner; calls: stri
       repoLabels.add(args[2]);
       return ok();
     }
+    if (cmd === 'api' && sub === '--paginate') {
+      const number = Number(/issues\/(\d+)\//.exec(args[args.length - 1])?.[1]);
+      return ok(JSON.stringify([[...(labels.get(number) ?? new Set<string>())].map((name) => ({ name }))]));
+    }
     if (cmd === 'pr' && sub === 'edit') {
       const set = labels.get(pr) ?? new Set<string>();
       if (args.includes('--add-label')) set.add(flag(args, '--add-label'));
@@ -106,6 +110,14 @@ describe('PR fleet record', () => {
     record(fake.runner, 2, 'progress');
     expect(fake.calls.filter((c) => c[0] === 'label' && c[1] === 'create')).toHaveLength(2);
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 2, lastRound: 2, takeover: true, needsHumanAt: null });
+  });
+
+  it('refuses to enroll a PR that GitHub already marks for a human', () => {
+    const fake = fakeGh();
+    fake.labels.set(12, new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
+
+    expect(() => record(fake.runner, 1, 'progress')).toThrow(/carries omc:needs-human on GitHub but has no record here/);
+    expect(readFleetState(stateDir).prs['o/r#12']).toBeUndefined();
   });
 
   it('enrolls a PR when gh reports that a fleet label already exists', () => {
@@ -217,6 +229,16 @@ describe('PR fleet record', () => {
     const retried = record(fake.runner, 4, 'progress');
     expect(retried.needsHumanAt).not.toBeNull();
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
+  it('refuses a registry whose needsHumanAt is not a timestamp', () => {
+    const fake = fakeGh();
+    record(fake.runner, 1, 'progress');
+    const state = JSON.parse(readFileSync(join(stateDir, 'pr-fleet.json'), 'utf8'));
+    state.prs['o/r#12'].needsHumanAt = '';
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    // An empty string is neither null nor a date: the round check would never escalate and the CLI would never report.
+    expect(() => record(fake.runner, 2, 'progress')).toThrow(FleetError);
   });
 
   it('surfaces a failed gh call but keeps the escalation recorded, so the next round still stops', () => {

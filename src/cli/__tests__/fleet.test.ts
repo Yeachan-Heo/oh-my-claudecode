@@ -87,7 +87,7 @@ describe('omc fleet', () => {
     const labels = [{ name: 'omc:takeover' }, { name: 'omc:needs-human' }];
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
       status: 0,
-      stdout: args[0] === 'label' && args[1] === 'list' ? JSON.stringify(labels) : '',
+      stdout: args[0] === 'api' ? '[[]]' : args[0] === 'label' && args[1] === 'list' ? JSON.stringify(labels) : '',
       stderr: '',
     }));
 
@@ -96,14 +96,14 @@ describe('omc fleet', () => {
     expect(process.exitCode).toBeUndefined();
     expect(logs).toEqual(['recorded round 1 for o/r#5: 1 rounds, 0 failed in a row']);
     const calls = vi.mocked(defaultGhRunner).mock.calls.map(([args]) => args.slice(0, 2).join(' '));
-    expect(calls).toEqual(['label create', 'label create', 'pr edit']);
+    expect(calls).toEqual(['api --paginate', 'label create', 'label create', 'pr edit']);
     const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
     expect(registry.prs['o/r#5']).toMatchObject({ repo: 'o/r', pr: 5, rounds: 1, lastVerdict: 'progress', takeover: true });
   });
 
   it('anchors the registry at the worktree root when run from a subdirectory', async () => {
     process.env.OMC_FLEET = '1';
-    vi.mocked(defaultGhRunner).mockImplementation(() => ({ status: 0, stdout: '', stderr: '' }));
+    vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({ status: 0, stdout: args[0] === 'api' ? '[[]]' : '', stderr: '' }));
     mkdirSync(join(repo, 'src'));
     process.chdir(join(repo, 'src'));
 
@@ -119,7 +119,7 @@ describe('omc fleet', () => {
     try {
       vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
         status: 0,
-        stdout: args[0] === 'pr' && args[1] === 'view' ? '{"comments":[]}' : '',
+        stdout: args[0] === 'api' ? '[[]]' : args[0] === 'pr' && args[1] === 'view' ? '{"comments":[]}' : '',
         stderr: '',
       }));
 
@@ -191,7 +191,7 @@ describe('omc fleet', () => {
     process.env.OMC_FLEET = '1';
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
       status: 0,
-      stdout: args[0] === 'pr' && args[1] === 'view' ? '{"comments":[]}' : '',
+      stdout: args[0] === 'api' ? '[[]]' : args[0] === 'pr' && args[1] === 'view' ? '{"comments":[]}' : '',
       stderr: '',
     }));
     await run('record', '--repo', 'o/r', '--pr', '5', '--round', '1', '--verdict', 'progress');

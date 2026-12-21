@@ -120,12 +120,12 @@ const fleetEntrySchema = z.object({
   lastVerdict: z.enum(FLEET_VERDICTS),
   consecutiveFailures: z.number().int().nonnegative(),
   takeover: z.boolean(),
-  armedAt: z.string(),
-  needsHumanAt: z.string().nullable(),
+  armedAt: z.string().datetime(),
+  needsHumanAt: z.string().datetime().nullable(),
   escalationApplied: z.boolean().optional(),
   generation: z.string().optional(),
   rearmPending: z.boolean().optional(),
-  releasedAt: z.string().nullable(),
+  releasedAt: z.string().datetime().nullable(),
 });
 
 const fleetStateSchema = z.object({
@@ -290,6 +290,11 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
     applyRearmLabels(ctx, input.repo, input.pr);
     storeRearmed(ctx, key, stored, ctx.now);
   } else if (!stored) {
+    // A fresh state root must not enroll a PR that GitHub already marks for a person: that would start a new budget
+    // and silently continue work the stop forbids.
+    if (readPrLabels(ctx, input.repo, input.pr).has(FLEET_NEEDS_HUMAN_LABEL)) {
+      throw new FleetError(`${key} carries ${FLEET_NEEDS_HUMAN_LABEL} on GitHub but has no record here; run omc fleet rearm before recording`);
+    }
     ensureFleetLabels(ctx, input.repo);
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
   }
