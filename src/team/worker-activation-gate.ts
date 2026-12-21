@@ -13,6 +13,7 @@ import {
   type WorkerLaunchAttempt,
 } from './worker-launch-ack.js';
 import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, terminateOwnedProcessTree } from '../platform/process-utils.js';
+import { assertWorkerBinaryAttested, type WorkerBinaryAttestation } from './binary-attestation.js';
 export interface RecoveryActivationGate {
   recoveryId: string;
   workerName: string;
@@ -23,6 +24,8 @@ export interface RecoveryActivationGate {
   runPath: string;
   launchAttempt?: WorkerLaunchAttempt;
   providerArgv: string[];
+  agentType?: string;
+  binaryAttestation?: WorkerBinaryAttestation;
   cwd: string;
   env?: NodeJS.ProcessEnv;
   pollIntervalMs?: number;
@@ -31,6 +34,7 @@ export interface RecoveryActivationGate {
 
 export type RecoveryActivationGateResult =
   | { outcome: 'ran'; exitCode: number | null; signal: NodeJS.Signals | null }
+  | { outcome: 'binary_attestation_failed'; error: string }
   | { outcome: 'activation_timeout' | 'run_timeout' | 'invalid_provider_argv' | 'provider_spawn_failed' | 'provider_cleanup_unverified' | 'superseded' };
 
 interface GateRecord {
@@ -122,6 +126,33 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
         { providerEnv },
       ),
     });
+    // Revalidate at the actual provider-spawn boundary: the owner's check ran before this gate was
+    // launched, and activation, adoption and service reconciliation can take long enough to swap the CLI.
+    if (gate.binaryAttestation) {
+      try {
+        assertWorkerBinaryAttested(gate.agentType ?? 'worker', gate.binaryAttestation, true);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await invocation.cleanup().catch(() => undefined);
+        const refusalTerminal = {
+          ...expected,
+          provider_pid: null,
+          outcome: 'binary_attestation_failed',
+          cleanup_verified: true,
+          error: message,
+          written_at: new Date().toISOString(),
+        };
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          try {
+            await writeAtomic(`${gate.runPath}.terminal`, refusalTerminal);
+            break;
+          } catch {
+            if (attempt < 4) await new Promise(resolve => setTimeout(resolve, 10 * (attempt + 1)));
+          }
+        }
+        return { outcome: 'binary_attestation_failed' as const, error: message };
+      }
+    }
     const child = spawn(invocation.command, invocation.args, {
       cwd: gate.cwd,
       env: buildProviderSpawnEnvironment(providerEnv, invocation),
