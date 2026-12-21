@@ -519,7 +519,7 @@ export async function teamCreateTask(
     // below advances past it, so the counter is not a reliable predictor of
     // the assigned id and a self-link against it may be a valid dependency
     // on the orphan. Only preflight self-links the counter can still know.
-    && !existsSync(canonicalTaskFilePath(teamName, String(preflightConfig.next_task_id), cwd))) {
+    && !taskFileCandidates(teamName, String(preflightConfig.next_task_id), cwd).some((path) => existsSync(path))) {
     validateTaskDependencies({
       ...requestedDependencies,
       id: String(preflightConfig.next_task_id),
@@ -543,11 +543,10 @@ export async function teamCreateTask(
       // Never overwrite that file: advance past it so the orphaned task
       // (potentially claimed and in progress) stays intact.
       let idNumber = revisioned.config.next_task_id ?? 1;
-      let createdTaskPath = canonicalTaskFilePath(teamName, String(idNumber), cwd);
-      while (existsSync(createdTaskPath)) {
+      while (taskFileCandidates(teamName, String(idNumber), cwd).some((path) => existsSync(path))) {
         idNumber += 1;
-        createdTaskPath = canonicalTaskFilePath(teamName, String(idNumber), cwd);
       }
+      const createdTaskPath = canonicalTaskFilePath(teamName, String(idNumber), cwd);
       const nextId = String(idNumber);
       validateTaskDependencies({
         id: nextId,
@@ -743,6 +742,10 @@ export async function teamClaimTask(
     teamName,
     cwd,
     readTask: teamReadTask,
+    claimGate: governance.plan_approval_required
+      ? async (task) => !task.requires_code_change
+        || (await teamReadTaskApproval(teamName, task.id, cwd))?.status === 'approved'
+      : undefined,
     readTeamConfig: async (tn: string, c: string) => {
       const cfg = await teamReadConfig(tn, c);
       if (!cfg) return null;
@@ -922,11 +925,21 @@ async function readLegacyMailboxJsonl(teamName: string, workerName: string, cwd:
   }
 }
 
-async function readMailbox(teamName: string, workerName: string, cwd: string): Promise<TeamMailbox> {
+async function readMailbox(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+  { failClosed = false }: { failClosed?: boolean } = {},
+): Promise<TeamMailbox> {
   const p = absPath(cwd, TeamPaths.mailbox(teamName, workerName));
-  const mailbox = await readJsonSafe<TeamMailbox>(p);
-  if (mailbox && Array.isArray(mailbox.messages)) {
-    return { worker: workerName, messages: mailbox.messages };
+  // Write paths pass failClosed: a canonical mailbox that exists but cannot be
+  // parsed or has no message array must not be replaced by a write. Read-only
+  // callers keep the legacy JSONL fallback.
+  const state = await readPersistedJson<TeamMailbox>(p);
+  if (state.kind === 'invalid' && failClosed) throw persistedStateError(p, state.cause);
+  if (state.kind === 'value') {
+    if (Array.isArray(state.value?.messages)) return { worker: workerName, messages: state.value.messages };
+    if (failClosed) throw persistedStateError(p, 'schema');
   }
   return readLegacyMailboxJsonl(teamName, workerName, cwd);
 }
@@ -965,7 +978,8 @@ function validateStrictCanonicalMailboxMessage(
   if (!isStrictCanonicalMailboxText(raw.message_id)) return { kind: 'malformed_message', messageIndex, field: 'message_id' };
   if (!isStrictCanonicalMailboxText(raw.from_worker)) return { kind: 'malformed_message', messageIndex, field: 'from_worker' };
   if (!isStrictCanonicalMailboxText(raw.to_worker)) return { kind: 'malformed_message', messageIndex, field: 'to_worker' };
-  if (!isStrictCanonicalMailboxText(raw.body)) return { kind: 'malformed_message', messageIndex, field: 'body' };
+  // The body is content, so edge whitespace is kept as written; only an empty body is malformed.
+  if (typeof raw.body !== 'string' || raw.body.trim() === '') return { kind: 'malformed_message', messageIndex, field: 'body' };
   if (!isStrictCanonicalMailboxTimestamp(raw.created_at)) return { kind: 'malformed_message', messageIndex, field: 'created_at' };
   if ('notified_at' in raw && !isStrictCanonicalMailboxTimestamp(raw.notified_at)) {
     return { kind: 'malformed_message', messageIndex, field: 'notified_at' };
@@ -1043,7 +1057,7 @@ export async function teamSendMessage(
   cwd: string,
 ): Promise<TeamMailboxMessage> {
   return withMailboxLock(teamName, toWorker, cwd, async () => {
-    const mailbox = await readMailbox(teamName, toWorker, cwd);
+    const mailbox = await readMailbox(teamName, toWorker, cwd, { failClosed: true });
     const message: TeamMailboxMessage = {
       message_id: randomUUID(),
       from_worker: fromWorker,
@@ -1098,7 +1112,7 @@ export async function teamMarkMessageDelivered(
   cwd: string,
 ): Promise<boolean> {
   return withMailboxLock(teamName, workerName, cwd, async () => {
-    const mailbox = await readMailbox(teamName, workerName, cwd);
+    const mailbox = await readMailbox(teamName, workerName, cwd, { failClosed: true });
     const msg = mailbox.messages.find((m) => m.message_id === messageId);
     if (!msg) return false;
     msg.delivered_at = new Date().toISOString();
@@ -1114,7 +1128,7 @@ export async function teamMarkMessageNotified(
   cwd: string,
 ): Promise<boolean> {
   return withMailboxLock(teamName, workerName, cwd, async () => {
-    const mailbox = await readMailbox(teamName, workerName, cwd);
+    const mailbox = await readMailbox(teamName, workerName, cwd, { failClosed: true });
     const msg = mailbox.messages.find((m) => m.message_id === messageId);
     if (!msg) return false;
     msg.notified_at = new Date().toISOString();
@@ -1153,8 +1167,18 @@ export async function teamReadTaskApproval(
   taskId: string,
   cwd: string,
 ): Promise<TaskApprovalRecord | null> {
-  const p = absPath(cwd, TeamPaths.approval(teamName, taskId));
-  return readJsonSafe<TaskApprovalRecord>(p);
+  let normalizedId: string;
+  try {
+    normalizedId = normalizeTaskId(taskId);
+  } catch {
+    return null;
+  }
+  // Approvals saved before ids were normalized may sit under the raw `task-N` name.
+  for (const name of [normalizedId, `task-${normalizedId}`]) {
+    const record = await readJsonSafe<TaskApprovalRecord>(absPath(cwd, TeamPaths.approval(teamName, name)));
+    if (record) return record;
+  }
+  return null;
 }
 
 export async function teamWriteTaskApproval(
@@ -1162,13 +1186,14 @@ export async function teamWriteTaskApproval(
   approval: TaskApprovalRecord,
   cwd: string,
 ): Promise<void> {
-  const p = absPath(cwd, TeamPaths.approval(teamName, approval.task_id));
-  await writeAtomic(p, JSON.stringify(approval, null, 2));
+  const taskId = normalizeTaskId(approval.task_id);
+  const p = absPath(cwd, TeamPaths.approval(teamName, taskId));
+  await writeAtomic(p, JSON.stringify({ ...approval, task_id: taskId }, null, 2));
 
   await teamAppendEvent(teamName, {
     type: 'approval_decision',
     worker: approval.reviewer,
-    task_id: approval.task_id,
+    task_id: taskId,
     reason: `${approval.status}: ${approval.decision_reason}`,
   }, cwd);
 }
