@@ -357,9 +357,8 @@ describe('AutopilotValidation', () => {
       recordValidationVerdict(testDir, 'security', 'APPROVED');
       recordValidationVerdict(testDir, 'quality', 'APPROVED');
 
-      // NEEDS_FIX is not a rejection, should return false
       const result = shouldRetryValidation(testDir, 3);
-      expect(result).toBe(false);
+      expect(result).toBe(true);
     });
 
     it('should handle multiple rejections', () => {
@@ -373,6 +372,19 @@ describe('AutopilotValidation', () => {
 
       const result = shouldRetryValidation(testDir, 3);
       expect(result).toBe(true);
+    });
+
+    it('should retry and report issues when a security verdict is NEEDS_FIX', () => {
+      initAutopilot(testDir, 'test idea');
+      transitionPhase(testDir, 'validation');
+      startValidationRound(testDir);
+
+      recordValidationVerdict(testDir, 'functional', 'APPROVED');
+      recordValidationVerdict(testDir, 'security', 'NEEDS_FIX', ['missing CSRF check']);
+      recordValidationVerdict(testDir, 'quality', 'APPROVED');
+
+      expect(shouldRetryValidation(testDir, 3)).toBe(true);
+      expect(getIssuesToFix(testDir)).toEqual(['[SECURITY] missing CSRF check']);
     });
   });
 
@@ -442,7 +454,7 @@ describe('AutopilotValidation', () => {
       expect(issues).toEqual([]);
     });
 
-    it('should not include NEEDS_FIX verdicts', () => {
+    it('should include issues from NEEDS_FIX verdicts', () => {
       initAutopilot(testDir, 'test idea');
       transitionPhase(testDir, 'validation');
 
@@ -450,7 +462,7 @@ describe('AutopilotValidation', () => {
       recordValidationVerdict(testDir, 'security', 'APPROVED');
 
       const issues = getIssuesToFix(testDir);
-      expect(issues).toEqual([]);
+      expect(issues).toEqual(['[FUNCTIONAL] Minor fix']);
     });
   });
 
