@@ -2027,10 +2027,16 @@ function magicKeywordRowsOf(reference: string): Array<{ phrase: string; pluginOn
 describe('keyword-detector script: review findings on dev (pasted blocks, typography, questions)', () => {
   // The template is an older build without the ralph gate, the typography patterns or the question check, so only the
   // pasted-block cases run over both shipped hooks; the other cases run on SCRIPT_PATH.
-  function detectInFreshCwd(prompt: string, sessionId: string, detectorPath = SCRIPT_PATH) {
+  // The question gate is on by default here (OMC_KEYWORD_QUESTION_GATE=1); the unset case has its own row at the end.
+  function detectInFreshCwd(
+    prompt: string,
+    sessionId: string,
+    detectorPath = SCRIPT_PATH,
+    env: NodeJS.ProcessEnv = { OMC_KEYWORD_QUESTION_GATE: '1' },
+  ) {
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-review-'));
     try {
-      const context = runKeywordDetector(prompt, cwd, sessionId, {}, detectorPath).hookSpecificOutput?.additionalContext ?? '';
+      const context = runKeywordDetector(prompt, cwd, sessionId, env, detectorPath).hookSpecificOutput?.additionalContext ?? '';
       return {
         context,
         ralphState: existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json')),
@@ -2226,6 +2232,19 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
 
   it('still starts tdd for an imperative that uses the same keyword', () => {
     expect(detectInFreshCwd('use tdd for the parser change', 'session-review-question-control').context).toContain('<tdd-mode>');
+  });
+
+  // Without OMC_KEYWORD_QUESTION_GATE=1 the question check is off, so a keyword in a question starts its mode as on dev.
+  // The env is passed per run (undefined drops an inherited value), so nothing in process.env needs restoring.
+  it.each([
+    ['unset', undefined],
+    ['0', '0'],
+  ])('starts tdd for the question "should I use tdd?" when OMC_KEYWORD_QUESTION_GATE is %s (dev behavior)', (_label, value) => {
+    const { context } = detectInFreshCwd('should I use tdd?', 'session-review-question-gate-off', SCRIPT_PATH, {
+      OMC_KEYWORD_QUESTION_GATE: value,
+    });
+
+    expect(context).toContain('<tdd-mode>');
   });
 });
 
