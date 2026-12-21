@@ -3,15 +3,17 @@
 // installed and logged in. The file is written only after every gh call succeeds.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
-// Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
+// Default FILE: repo-health/<repo-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
+// <repo-id> is derived from the repository root so sibling repositories sharing a workspace state root stay separate.
 // Merge windows are UTC days: the 7 days that end on --date. The default --date is today in UTC.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -25,6 +27,18 @@ const GH_LIMIT = '1000';
 
 function utcToday() {
   return new Date().toISOString().slice(0, 10);
+}
+
+function repoIdentity(directory) {
+  let root = resolve(directory);
+  try {
+    root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000,
+    }).trim() || root;
+  } catch {}
+  const name = basename(root).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo';
+  const hash = createHash('sha256').update(root.replace(/\\/g, '/')).digest('hex').slice(0, 8);
+  return `${name}-${hash}`;
 }
 
 function parseArgs(argv) {
@@ -108,7 +122,7 @@ async function main(argv) {
   try {
     const options = parseArgs(argv);
     const row = buildRow(options.date);
-    const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', 'metrics-timeseries.csv');
+    const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', repoIdentity(process.cwd()), 'metrics-timeseries.csv');
     appendRow(out, row);
     return 0;
   } catch (error) {

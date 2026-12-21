@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -120,10 +120,11 @@ esac
   chmodSync(path, 0o755);
 }
 
-function runCollector(fakeDir: string, args: string[]) {
+function runCollector(fakeDir: string, args: string[], cwd?: string, env: NodeJS.ProcessEnv = {}) {
   return spawnSync(process.execPath, [COLLECTOR, ...args], {
+    cwd,
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
+    env: { ...process.env, OMC_STATE_DIR: '', PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}`, ...env },
   });
 }
 
@@ -175,6 +176,22 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
   });
 
+  it('takes the middle element and rounds an odd-count unsorted median', () => {
+    const oddDir = join(root, 'gh-odd-median');
+    writeFakeGh(oddDir, {
+      open: MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'OPEN'),
+      merged: [
+        { number: 30, state: 'MERGED', createdAt: '2026-12-11T00:00:00Z', mergedAt: '2026-12-11T20:00:00Z' },
+        { number: 31, state: 'MERGED', createdAt: '2026-12-12T00:00:00Z', mergedAt: '2026-12-12T00:55:00Z' },
+        { number: 32, state: 'MERGED', createdAt: '2026-12-13T00:00:00Z', mergedAt: '2026-12-13T00:24:00Z' },
+      ],
+    });
+    const out = join(root, 'odd-median.csv');
+    const result = runCollector(oddDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,3,0.9,2']);
+  });
+
   it('exits 2 and leaves an existing file unchanged when gh fails', () => {
     const out = join(root, 'fail.csv');
     writeFileSync(out, 'OLD\n');
@@ -217,8 +234,44 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       env: { ...process.env, OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(readRows(join(repo, '.omc', 'repo-health', 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    const seriesRoot = join(repo, '.omc', 'repo-health');
+    const repoDirs = readdirSync(seriesRoot);
+    expect(repoDirs).toHaveLength(1);
+    expect(readRows(join(seriesRoot, repoDirs[0], 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('keeps separate default series for sibling repositories sharing a workspace state root', () => {
+    const workspace = join(root, 'shared-workspace');
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    expect(spawnSync('git', ['init', '-q', repoA]).status).toBe(0);
+    expect(spawnSync('git', ['init', '-q', repoB]).status).toBe(0);
+    const secondDir = join(root, 'gh-second');
+    writeFakeGh(
+      secondDir,
+      { open: [{ number: 99, state: 'OPEN', createdAt: '2026-12-15T00:00:00Z', mergedAt: null }], merged: [] },
+      [{ number: 1, labels: [] }],
+    );
+
+    const sharedState = join(root, 'shared-state');
+    const env = { OMC_STATE_DIR: sharedState };
+    const resultA = runCollector(okDir, ['--date', '2026-12-16'], repoA, env);
+    const resultB = runCollector(secondDir, ['--date', '2026-12-16'], repoB, env);
+    expect(resultA.status, resultA.stderr).toBe(0);
+    expect(resultB.status, resultB.stderr).toBe(0);
+
+    const stateDirs = readdirSync(sharedState);
+    expect(stateDirs).toHaveLength(1);
+    const seriesRoot = join(sharedState, stateDirs[0], 'repo-health');
+    const repoDirs = readdirSync(seriesRoot);
+    expect(repoDirs).toHaveLength(2);
+    const files = repoDirs.map((dir) => readRows(join(seriesRoot, dir, 'metrics-timeseries.csv')));
+    expect(files).toContainEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(files).toContainEqual([CSV_HEADER, '2026-12-16,1,1,0,,1']);
   });
 
   it('exits 2 and writes nothing for an impossible date', () => {
