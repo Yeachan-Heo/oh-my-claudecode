@@ -38,6 +38,24 @@ const FAILURE_VERDICTS: ReadonlySet<FleetVerdict> = new Set<FleetVerdict>(['bloc
 
 export class FleetError extends Error {}
 
+/** Canonicalize gh's `--repo [HOST/]OWNER/REPO` spelling; github.com is the implicit default host. */
+export function canonicalRepo(repo: string): string {
+  const parts = repo.trim().split('/');
+  if (parts.length === 2) {
+    const [owner, name] = parts;
+    if (!owner || !name) throw new FleetError(`repo must be OWNER/REPO or HOST/OWNER/REPO, got "${repo}"`);
+    return `${owner.toLowerCase()}/${name.toLowerCase()}`;
+  }
+  if (parts.length === 3) {
+    const [host, owner, name] = parts;
+    if (!host || !owner || !name) throw new FleetError(`repo must be OWNER/REPO or HOST/OWNER/REPO, got "${repo}"`);
+    const canonicalHost = host.toLowerCase();
+    const path = `${owner.toLowerCase()}/${name.toLowerCase()}`;
+    return canonicalHost === 'github.com' ? path : `${canonicalHost}/${path}`;
+  }
+  throw new FleetError(`repo must be OWNER/REPO or HOST/OWNER/REPO, got "${repo}"`);
+}
+
 /** The feature is off unless OMC_FLEET is exactly "1". */
 export function fleetEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.OMC_FLEET === '1';
@@ -132,7 +150,7 @@ const FleetStateSchema: z.ZodType<FleetState> = z.object({
 });
 
 export function prKey(repo: string, pr: number): string {
-  return `${repo}#${pr}`;
+  return `${canonicalRepo(repo)}#${pr}`;
 }
 
 function statePath(stateDir: string): string {
@@ -346,7 +364,7 @@ export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): Fleet
     const details = parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ');
     throw new FleetError(`invalid fleet round input: ${details}`);
   }
-  const input = parsed.data;
+  const input = { ...parsed.data, repo: canonicalRepo(parsed.data.repo) };
   const key = prKey(input.repo, input.pr);
   const existing = readFleetState(ctx.stateDir).prs[key];
   if (existing && existing.rearmPendingAt !== null) {
@@ -439,7 +457,8 @@ function applyRearm(ctx: FleetContext, repo: string, pr: number, key: string): F
  */
 export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {
   assertFleetEnabled(ctx);
-  const key = prKey(repo, pr);
+  const canonical = canonicalRepo(repo);
+  const key = prKey(canonical, pr);
   return withFileLockSync(
     effectsLockPath(ctx.stateDir, key),
     () => {
@@ -451,7 +470,7 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
             state.prs[key] = { ...current, rearmPendingAt: iso(ctx.now) };
           }
         });
-        return applyRearm(ctx, repo, pr, key);
+        return applyRearm(ctx, canonical, pr, key);
       } finally {
         clearEffectChildPidFile(ctx.stateDir, key);
       }

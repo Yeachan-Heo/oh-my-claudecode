@@ -290,6 +290,22 @@ describe('PR fleet record', () => {
     expect(existsSync(join(stateDir, 'pr-fleet.json'))).toBe(false);
   });
 
+  it('canonicalizes repository identities for registry and lock keys', () => {
+    const fake = fakeGh();
+    recordFleetRound(ctxWith(fake.runner), { repo: 'GitHub.com/O/R', pr: 12, round: 1, verdict: 'progress' });
+    recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 2, verdict: 'progress' });
+    const state = readFleetState(stateDir);
+    expect(Object.keys(state.prs)).toEqual(['o/r#12']);
+    expect(state.prs['o/r#12']).toMatchObject({ repo: 'o/r', rounds: 2 });
+    expect(fake.calls.filter((c) => c.includes('--repo')).every((c) => c[c.indexOf('--repo') + 1] === 'o/r')).toBe(true);
+
+    const rearmed = rearmFleetPr(ctxWith(fake.runner), 'github.com/O/R', 12);
+    expect(rearmed).toMatchObject({ repo: 'o/r', rounds: 0, rearmPendingAt: null });
+    expect(() => recordFleetRound(ctxWith(fake.runner), {
+      repo: 'not-a-repo', pr: 12, round: 1, verdict: 'progress',
+    })).toThrow(/OWNER\/REPO/);
+  });
+
   it('marks escalation pending before its gh calls so a concurrent record cannot comment twice', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
