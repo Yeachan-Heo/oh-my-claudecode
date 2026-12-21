@@ -153,7 +153,8 @@ export function compressStatsCommand(
 
 /**
  * `omc compress simulate <file>`: runs the cut on the file as a result of `--tool` (Bash by default) and prints the kind and the
- * sizes. The cut runs without a store, so nothing is written. Exit code 1 when the file cannot be read.
+ * sizes. The cut runs as a dry run, as in shadow mode: a JSON cut can name its original, and nothing is written. Exit code 1 when
+ * the file cannot be read.
  */
 export function compressSimulateCommand(file: string, options: CompressSimulateOptions): number {
   const tool = options.tool ?? DEFAULT_TOOL;
@@ -162,7 +163,7 @@ export function compressSimulateCommand(file: string, options: CompressSimulateO
   try {
     const text = readRegularFile(file);
     before = Buffer.byteLength(text, 'utf8');
-    cut = compressToolOutput({ toolName: tool, text });
+    cut = compressToolOutput({ toolName: tool, text, store: { stateRoot: getOmcRoot(), session: 'simulate', dryRun: true } });
   } catch (error) {
     console.error(`omc compress simulate: cannot cut ${file}: ${(error as Error).message}`);
     return 1;

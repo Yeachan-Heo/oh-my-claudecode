@@ -179,6 +179,57 @@ describe('compressToolOutput: diff results', () => {
     expect(result!.text).toContain(context(39));
     expect(result!.text).not.toContain(context(10));
   });
+
+  it('keeps the error and summary lines of a result that starts with a diff', () => {
+    const filler = (i: number) => `progress ${String(i).padStart(3, '0')} ${'.'.repeat(60)}`;
+    const text = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1 +1 @@',
+      '-old value',
+      '+new value',
+      ...Array.from({ length: 60 }, (_, i) => filler(i)),
+      'FAIL tests/app.test.ts > parses the header',
+      ...Array.from({ length: 60 }, (_, i) => filler(i + 60)),
+      'Tests: 3 failed, 997 passed',
+      '',
+    ].join('\n');
+    const result = compressToolOutput({ toolName: 'Bash', text });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('diff');
+    expect(result!.text).toContain('FAIL tests/app.test.ts > parses the header');
+    expect(result!.text).toContain('Tests: 3 failed, 997 passed');
+  });
+
+  it('keeps the commit header block of a git show result', () => {
+    const body = (i: number) => `context ${String(i).padStart(3, '0')} ${'.'.repeat(60)}`;
+    const text = [
+      'commit 0123456789abcdef0123456789abcdef01234567',
+      'Author: Test Author <test@example.com>',
+      'Date:   Sun Dec 20 10:00:00 2026 +0100',
+      '',
+      '    Fix the cut of diffs',
+      '',
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,80 +1,80 @@',
+      ...Array.from({ length: 80 }, (_, i) => body(i)),
+      '-old value',
+      '+new value',
+      '',
+    ].join('\n');
+    const result = compressToolOutput({ toolName: 'Bash', text });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('diff');
+    expect(result!.text).toContain('commit 0123456789abcdef0123456789abcdef01234567');
+    expect(result!.text).toContain('Author: Test Author <test@example.com>');
+    expect(result!.text).toContain('Date:   Sun Dec 20 10:00:00 2026 +0100');
+    expect(result!.text).toContain('    Fix the cut of diffs');
+  });
 });
 
 describe('compressToolOutput: refusals', () => {
@@ -207,6 +258,27 @@ describe('compressToolOutput: refusals', () => {
     } finally {
       now.mockRestore();
     }
+  });
+
+  it('returns null above 2 MiB, before any work', () => {
+    const root = makeTempDir();
+    const text = 'error line\n'.repeat(Math.ceil((2 * 1024 * 1024 + 1) / 11));
+
+    expect(compressToolOutput({ toolName: 'Bash', text, store: { stateRoot: root, session: 's' } })).toBeNull();
+    expect(readdirSync(root)).toEqual([]);
+  });
+
+  it('writes no original for a JSON cut that runs past its budget', () => {
+    const root = makeTempDir();
+    const text = JSON.stringify(Array.from({ length: 300 }, (_, i) => ({ id: i, note: 'x'.repeat(20) })));
+    const now = vi.spyOn(Date, 'now');
+    try {
+      now.mockReturnValueOnce(1_000).mockReturnValue(3_500);
+      expect(compressToolOutput({ toolName: 'Bash', text, store: { stateRoot: root, session: 's' } })).toBeNull();
+    } finally {
+      now.mockRestore();
+    }
+    expect(readdirSync(root)).toEqual([]);
   });
 });
 

@@ -292,6 +292,18 @@ describe('omc compress simulate', () => {
     expect(JSON.parse(result.out)).toMatchObject({ tool: 'Read', kind: 'none', saved: 0 });
   });
 
+  it('cuts a JSON array as the hook does, although a JSON cut names a stored original', () => {
+    const file = join(dir, 'rows.json');
+    writeFileSync(file, JSON.stringify(Array.from({ length: 1000 }, (_, i) => ({ id: i, name: `job-${i}`, status: 'ok' }))));
+
+    const result = capture(() => compressSimulateCommand(file, { json: true }));
+
+    expect(result.code).toBe(0);
+    const parsed = JSON.parse(result.out);
+    expect(parsed.kind).toBe('json');
+    expect(parsed.saved).toBeGreaterThan(0);
+  });
+
   it('fails with exit code 1 on a missing file', () => {
     const result = capture(() => compressSimulateCommand(join(dir, 'missing.log'), {}));
 
