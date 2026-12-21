@@ -372,11 +372,6 @@ export function getVoiceOrigin(): VoiceOrigin | null {
   return readDaemonState()?.voiceOrigin ?? null;
 }
 
-/** Writes one line to the reply-listener log. The voice-reply path uses it because its Stop-hook child discards stderr. */
-export function logReplyListener(message: string): void {
-  log(message);
-}
-
 /**
  * Build daemon config from notification config.
  * Derives bot tokens, channel IDs, and reply settings from getNotificationConfig().
