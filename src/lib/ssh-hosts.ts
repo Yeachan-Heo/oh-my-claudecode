@@ -9,11 +9,17 @@
 
 import { closeSync, fstatSync, readFileSync, statSync } from 'fs';
 import { isIPv6 } from 'net';
-import { isAbsolute, join } from 'path';
+import { isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
-import { resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
+import {
+  findWorkspaceRoot,
+  getGitTopLevel,
+  isSensitiveStateLocation,
+  resolveOmcPath,
+  validateWorkingDirectory,
+} from './worktree-paths.js';
 
 // A registry file is small; a larger one is refused before it is read or written.
 export const MAX_REGISTRY_BYTES = 65_536;
@@ -116,7 +122,17 @@ export function userSshHostsPath(): string {
  * Throws when there is no trusted project root.
  */
 export function projectSshHostsPath(): string {
-  return resolveOmcPath('ssh-hosts.json', validateWorkingDirectory());
+  const root = validateWorkingDirectory();
+  const workspaceAnchor = findWorkspaceRoot(root);
+  const hasWorkspaceAnchor = workspaceAnchor !== null && !isSensitiveStateLocation(workspaceAnchor);
+  if (!process.env.OMC_STATE_DIR?.trim() && !hasWorkspaceAnchor && getGitTopLevel(root) === null) {
+    throw new Error('no project root: not in a git repository or workspace');
+  }
+  const path = resolveOmcPath('ssh-hosts.json', root);
+  if (resolve(path) === resolve(userSshHostsPath())) {
+    throw new Error('the project ssh host registry resolves to the user registry');
+  }
+  return path;
 }
 
 function projectSshHostsPathOrWarn(): string | undefined {

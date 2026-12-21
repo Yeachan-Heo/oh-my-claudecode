@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
@@ -360,6 +360,17 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     expect(existsSync(userRegistryPath())).toBe(false);
   });
 
+  it('propagates ssh-keyscan stderr diagnostics and writes nothing', async () => {
+    installFake('ssh-keyscan', 'echo "keyscan diagnostic" >&2\nexit 1');
+    const confirm = vi.fn(async () => true);
+    await run(['add', 'prod', 'example.com', '--trust-host'], confirm);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('keyscan diagnostic');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(existsSync(knownHostsPath())).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
   it('writes nothing and runs no prompt when the host offers no ed25519, ecdsa or rsa key', async () => {
     writeFileSync(join(root, 'scan-output'), '# example.com:22 SSH-2.0-fake\nexample.com ssh-dss AAADSS\n');
     installFake('ssh-keyscan', `cat "${join(root, 'scan-output')}"`);
@@ -464,6 +475,17 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     await run(['add', 'prod', 'example.com', '--trust-host'], confirm);
     expect(process.exitCode).toBe(1);
     expect(errors.join('\n')).toContain('ssh-keygen failed');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(existsSync(knownHostsPath())).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('propagates ssh-keygen stderr diagnostics and writes nothing', async () => {
+    installFake('ssh-keygen', 'echo "keygen diagnostic" >&2\nexit 1');
+    const confirm = vi.fn(async () => true);
+    await run(['add', 'prod', 'example.com', '--trust-host'], confirm);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('keygen diagnostic');
     expect(confirm).not.toHaveBeenCalled();
     expect(existsSync(knownHostsPath())).toBe(false);
     expect(existsSync(userRegistryPath())).toBe(false);
@@ -650,6 +672,22 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
   });
 });
 
+describe.skipIf(!posix)('omc ssh registry lock path', () => {
+  it('reaps an aged FIFO lock path without blocking and adds the host', async () => {
+    mkdirSync(join(root, 'omc-home'), { recursive: true });
+    const lockPath = lockPathFor(userRegistryPath());
+    execFileSync('mkfifo', [lockPath]);
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, oldTime, oldTime);
+    const started = Date.now();
+    await run(['add', 'prod', 'example.com']);
+    expect(process.exitCode).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com' }]);
+    expect(existsSync(lockPath)).toBe(false);
+  });
+});
+
 describe('omc ssh scope and key options', () => {
   it('refuses an invalid --scope for add, list and remove', async () => {
     await run(['add', 'prod', 'example.com', '--scope', 'team']);
@@ -671,6 +709,28 @@ describe('omc ssh scope and key options', () => {
     await run(['list', '--scope', 'project']);
     expect(logs.join('\n')).toContain('staging');
     expect(logs.join('\n')).not.toContain('home.example.com');
+  });
+
+  it('refuses project scope outside a git repository or workspace without touching the user registry', async () => {
+    const plain = join(root, 'plain');
+    mkdirSync(plain);
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    process.chdir(plain);
+    try {
+      await run(['add', 'prod', 'example.com']);
+      await run(['add', 'staging', 'staging.example.com', '--scope', 'project']);
+      expect(process.exitCode).toBe(1);
+      expect(errors.join('\n')).toContain('no project root');
+      process.exitCode = undefined;
+      await run(['remove', 'prod', '--scope', 'project']);
+      expect(process.exitCode).toBe(1);
+      expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com' }]);
+    } finally {
+      process.chdir(repo);
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
   });
 
   it('removes a host from the project registry with --scope project and leaves the user registry alone', async () => {

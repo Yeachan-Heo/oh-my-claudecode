@@ -7,7 +7,7 @@ import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { loadSshHosts, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
+import { loadSshHosts, projectSshHostsPath, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
 
 const FIXED_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
 
@@ -197,6 +197,48 @@ describe('loadSshHosts', () => {
     mkdirSync(join(repo, '.omc', 'ssh-hosts.json'), { recursive: true });
     expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
     expect(warnings).toEqual(['ssh host registry (project) is ignored: the file is not a regular file']);
+  });
+});
+
+describe('projectSshHostsPath', () => {
+  it('requires a git repository or workspace anchor when OMC_STATE_DIR is unset', () => {
+    const plain = join(root, 'plain');
+    mkdirSync(plain);
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    process.chdir(plain);
+    try {
+      expect(() => projectSshHostsPath()).toThrow('no project root');
+    } finally {
+      process.chdir(repo);
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+
+  it('rejects project scope when it resolves to the user registry file', () => {
+    const previousHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(repo, '.omc');
+    try {
+      expect(() => projectSshHostsPath()).toThrow('resolves to the user registry');
+    } finally {
+      process.env.OMC_HOME = previousHome;
+    }
+  });
+
+  it('keeps a non-git project registry distinct when OMC_STATE_DIR is set', () => {
+    const plain = join(root, 'plain');
+    mkdirSync(plain);
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(root, 'state');
+    process.chdir(plain);
+    try {
+      expect(projectSshHostsPath()).toBe(join(root, 'state', 'non-git', 'ssh-hosts.json'));
+    } finally {
+      process.chdir(repo);
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
   });
 });
 
