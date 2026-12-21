@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
@@ -109,10 +109,12 @@ describe("voice-pending note in the prompt hook", () => {
   });
 
   it("removes only a spoken-text file of the state directory that the record names", () => {
+    speaker = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+    speaker.unref();
     // The name matches the spoken-text pattern, so only the directory check keeps this file.
     const outside = join(dir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
     writeFileSync(outside, "keep me");
-    writeFileSync(join(stateDir, "voice-speaker.pid"), `999999\n0\n${outside}\n`);
+    writeFileSync(join(stateDir, "voice-speaker.pid"), `${speaker.pid}\n0\n${outside}\n`);
     writePending(Date.now() - 5_000);
 
     runHook(true);
@@ -136,6 +138,25 @@ describe("voice-pending note in the prompt hook", () => {
     expect(isAlive(pid)).toBe(true);
     // The runner that wrote the text file is gone, so the file is orphaned either way.
     expect(existsSync(text)).toBe(false);
+  });
+
+  it("keeps a speaker record that cannot be verified, with its spoken text", () => {
+    speaker = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+    speaker.unref();
+    const record = join(stateDir, "voice-speaker.pid");
+    const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(text, "the whole reply");
+
+    // The runner whose identity lookup has not completed, and a runner that is gone.
+    for (const content of [`${speaker.pid}\npending\n${text}\n`, `999999\n0\n${text}\n`]) {
+      writeFileSync(record, content);
+      writePending(Date.now() - 5_000);
+
+      expect(runHook(true)).toContain(NOTE);
+
+      expect(readFileSync(record, "utf8")).toBe(content);
+      expect(existsSync(text)).toBe(true);
+    }
   });
 
   it("separates the note from the notes after it with a blank line", () => {

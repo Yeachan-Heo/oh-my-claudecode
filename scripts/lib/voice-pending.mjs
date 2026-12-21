@@ -21,20 +21,20 @@ const SPOKEN_TEXT_FILE = /^voice-speech-[0-9a-f-]+\.txt$/;
 /**
  * Stops the speech whose record is in stateRoot. The record is three lines: the runner's pid, its start identity,
  * and the spoken text file (src/voice/tts.ts). The speech is stopped only while the pid still has that identity:
- * a reused pid belongs to another process. The text file is removed either way, because the runner that wrote it
- * is gone once the record names a pid without that identity. A record of two lines, from before the text path was
- * recorded, has no text file to remove.
+ * a reused pid belongs to another process, and then the record and the text file are removed without a signal.
+ * A record that cannot be verified (identity `pending`, a runner that is gone or cannot be looked up) is left as it
+ * is: tts.ts blocks a replacement speech on it until the runner and its group are gone.
  */
 function interruptSpeech(stateRoot) {
   const pidPath = join(stateRoot, VOICE_SPEAKER_PID_FILE);
   if (!existsSync(pidPath)) return;
   const [pidText = '', identity = '', textPath = ''] = readFileSync(pidPath, 'utf8').split('\n');
-  rmSync(pidPath, { force: true });
   const pid = Number.parseInt(pidText, 10);
   const startIdentity = identity.trim();
-  if (Number.isInteger(pid) && pid > 0 && startIdentity !== '' && processStartIdentity(pid) === startIdentity) {
-    stopSpeechTree(pid);
-  }
+  const current = processStartIdentity(pid);
+  if (startIdentity === 'pending' || current === null || current === 'absent') return;
+  rmSync(pidPath, { force: true });
+  if (current === startIdentity) stopSpeechTree(pid);
   removeSpokenText(stateRoot, textPath.trim());
 }
 
