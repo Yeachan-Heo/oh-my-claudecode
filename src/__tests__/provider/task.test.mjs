@@ -2326,15 +2326,18 @@ process.exit(code);
       mkdirSync(metaDir, { recursive: true });
       writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
       let extraEnv = {};
+      let markerPath = null;
       if (kind === 'baseline-probe-fail') {
+        markerPath = join(f.dir, 'baseline-probe-hit');
         const wrapper = join(f.dir, 'git-wrap.cjs');
-        writeFileSync(wrapper, `#!${process.execPath}\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\nif (args[0] === 'rev-list' && args.includes('--first-parent')) process.exit(1);\nconst r = spawnSync('git', args, { stdio: 'inherit' });\nprocess.exit(r.status === null ? 1 : r.status);\n`, { mode: 0o755 });
+        writeFileSync(wrapper, `#!${process.execPath}\nconst fs = require('node:fs');\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\nif (args[0] === 'rev-list' && args.length === 3 && args[1] === '--first-parent' && args[2] === 'HEAD') { fs.writeFileSync(${JSON.stringify(markerPath)}, '1'); process.exit(1); }\nconst r = spawnSync('git', args, { stdio: 'inherit' });\nprocess.exit(r.status === null ? 1 : r.status);\n`, { mode: 0o755 });
         extraEnv = { OMC_PROVIDER_TASK_GIT_BIN: wrapper };
       }
       const expectSuccess = kind === 'integrated-rollback';
       const expectedBase = expectSuccess ? leaderSha : baseSha;
       const expectedChanges = expectSuccess ? 'changes: 1 file(s), +1/-1 lines' : 'changes: 0 file(s), +0/-0 lines';
       const rr = runSuccessResult(f, id, team, extraEnv);
+      if (markerPath) check(existsSync(markerPath), `${kind}: injected baseline probe was reached`);
       check(rr.status === 0, `${kind}: result exit ${rr.status}`);
       const w = JSON.parse(rr.stdout);
       check(typeof w.header === 'string' && w.header.includes(`base ${expectedBase.slice(0, 12)}`), `${kind}: base ${js(w.header)}`);
@@ -2439,7 +2442,7 @@ process.exit(code);
     await runCase('e0000117', 'interior-rewrite');
     await runCase('e0000118', 'later-leader-commit');
   });
-  it('(L8aw) result with a feature fast-forward, a leader merge baseline, an interior rewritten target and failed rewrite-range probes: baselines, counts and persisted verdicts', async () => {
+  it('(L8aw) result with a feature fast-forward or pull, a leader merge baseline, a skipped rebase, an interior rewritten target and failed rewrite-range probes: baselines, counts and persisted verdicts', async () => {
     const runCase = async (id, kind) => {
       const f = fixture();
       const team = `ptask-${id}-x`;
@@ -2512,6 +2515,37 @@ process.exit(code);
         check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
         check(git('merge', '-q', '--ff-only', main).status === 0, `${kind}: worker ff to integration failed`);
         check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+      } else if (kind === 'pull-fast-forward') {
+        check(git('checkout', '-q', '-b', 'feature', baseSha).status === 0, `${kind}: feature branch failed`);
+        writeFileSync(join(f.cwd, 'w.txt'), 'worker\n');
+        check(git('add', 'w.txt').status === 0, `${kind}: add feature failed`);
+        check(git('commit', '-q', '-m', 'feature impl').status === 0, `${kind}: feature commit failed`);
+        check(git('checkout', '-q', '-b', branch, baseSha).status === 0, `${kind}: worker branch failed`);
+        check(git('pull', '-q', '--no-rebase', '--ff-only', '.', 'feature').status === 0, `${kind}: pull feature failed`);
+        check(git('reflog', 'show', '--format=%gs', '-n', '1', `refs/heads/${branch}`).stdout.trim().startsWith('pull '), `${kind}: pull reflog subject failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--no-ff', '-m', 'integration merge', branch).status === 0, `${kind}: leader integration failed`);
+        check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
+        check(git('merge', '-q', '--ff-only', main).status === 0, `${kind}: worker ff to integration failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+      } else if (kind === 'rebase-skip') {
+        writeFileSync(join(f.cwd, 'a.txt'), 'upstream\n');
+        check(git('commit', '-q', '-am', 'leader').status === 0, `${kind}: leader commit failed`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', '-b', branch, baseSha).status === 0, `${kind}: worker branch failed`);
+        writeFileSync(join(f.cwd, 'a.txt'), 'worker\n');
+        check(git('commit', '-q', '-am', 'worker conflicting').status === 0, `${kind}: conflict commit failed`);
+        check(git('rebase', '--force-rebase', expectedBase).status !== 0, `${kind}: rebase did not conflict`);
+        check(git('rebase', '--skip').status === 0, `${kind}: rebase skip failed`);
+        check(git('rev-parse', 'HEAD').stdout.trim() === expectedBase, `${kind}: skipped rewrite tip is not the inherited target`);
+        writeFileSync(join(f.cwd, 'a.txt'), 'old\n');
+        check(git('commit', '-q', '-am', 'rollback').status === 0, `${kind}: rollback failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--no-ff', '-m', 'merge rollback', branch).status === 0, `${kind}: leader integration failed`);
+        check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
+        check(git('merge', '-q', '--ff-only', main).status === 0, `${kind}: worker ff to integration failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+        expectedChanges = 'changes: 1 file(s), +1/-1 lines';
       } else {
         writeFileSync(join(f.cwd, 'l.txt'), 'lead\n');
         check(git('add', 'l.txt').status === 0, `${kind}: add lead failed`);
@@ -2567,6 +2601,8 @@ process.exit(code);
     await runCase('e0000121', 'interior-rewrite-target');
     await runCase('e0000122', 'interior-probe-onto-fail');
     await runCase('e0000123', 'interior-probe-range-fail');
+    await runCase('e0000124', 'pull-fast-forward');
+    await runCase('e0000125', 'rebase-skip');
   });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();

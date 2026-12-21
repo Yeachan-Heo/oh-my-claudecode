@@ -440,15 +440,35 @@ const isLeaderImportMerge = (sha, mergeSha, leader, cwd, env, opts) => {
 };
 // A rewritten branch tip: `git rebase` and `git pull --rebase` both record `... (finish): refs/heads/<branch> onto <sha>`.
 const REWRITE_REFLOG_RE = /^(rebase \(finish\)|pull .*\(finish\)):/;
-// A merge that only brought the leader state in (a fast-forward, a sync by name, an import proven by the leader's reflog)
-// keeps the worker history on its first parent, so a chain step through it lands on the pre-merge worker tip. The
-// fast-forward wording belongs to merge actions only: in `commit (merge): <message>` the rest is the user's message.
-const isInheritedMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => {
-  if (!/^(merge |commit \(merge\):)/.test(subject)) return false;
-  if (/^merge /.test(subject) && /Fast-forward/i.test(subject) && !isLeaderSyncMergeSubject(subject, leader) && !isLeaderHistoryCommit(sha, cwd, env, opts)) return false;
-  return (/^merge /.test(subject) && (/Fast-forward|Already up to date/i.test(subject) || isLeaderSyncMergeSubject(subject, leader))) || isLeaderImportMerge(sha, mergeSha, leader, cwd, env, opts);
+// A non-rebasing pull: `pull <opts> <remote> <ref>: Fast-forward` or `...: Merge made by the 'ort' strategy.`
+const isPullAction = (subject) => /^pull /.test(subject) && !REWRITE_REFLOG_RE.test(subject);
+// The parent a pull merge imported from the other branch (the second parent of the merge commit).
+const pullImportedCommit = (sha, cwd, env, opts) => {
+  if (!SHA_RE.test(sha)) return null;
+  const r = git(['rev-list', '--parents', '-n', '1', sha], cwd, env, opts);
+  if (r.code !== 0) return null;
+  return r.out.split(/\s+/).filter(Boolean)[2] || null;
 };
-const isWorkerMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(merge |commit \(merge\):)/.test(subject) && !isInheritedMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
+// A merge or pull that only brought the leader state in (a fast-forward to leader history, a sync by name, an import
+// proven by the leader's reflog or imported parent) keeps the worker history on its first parent, so a chain step
+// through it lands on the pre-merge worker tip. The fast-forward wording belongs to merge/pull actions only: in
+// `commit (merge): <message>` the rest is the user's message.
+const isInheritedMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => {
+  const pullAction = isPullAction(subject);
+  const mergeAction = /^merge /.test(subject);
+  if (!/^(merge |commit \(merge\):)/.test(subject) && !pullAction) return false;
+  if (mergeAction || pullAction) {
+    if (/Already up to date/i.test(subject)) return true;
+    if (/Fast-forward/i.test(subject)) return isLeaderSyncMergeSubject(subject, leader) || isLeaderHistoryCommit(sha, cwd, env, opts);
+  }
+  if (mergeAction && isLeaderSyncMergeSubject(subject, leader)) return true;
+  if (pullAction) {
+    const imported = pullImportedCommit(sha, cwd, env, opts);
+    return Boolean(imported) && isLeaderHistoryCommit(imported, cwd, env, opts);
+  }
+  return isLeaderImportMerge(sha, mergeSha, leader, cwd, env, opts);
+};
+const isWorkerMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => (/^(merge |commit \(merge\):)/.test(subject) || isPullAction(subject)) && !isInheritedMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
 const isDirectWorkerReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(commit( \(amend\))?|cherry-pick|revert):/.test(subject) || isWorkerMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
 // `rebase (finish)` re-points the branch at a rewritten tip and refers back to the pre-rebase tip, which can be another
 // `rebase (finish)` or an inherited leader merge after consecutive rewrites: follow the chain to the entry that created
@@ -458,7 +478,14 @@ const isWorkerReflogEntry = (entries, index, leader, mergeSha, cwd, env, opts) =
   const entry = entries[index];
   if (!entry) return false;
   if (isDirectWorkerReflogEntry(entry.sha, entry.subject, leader, mergeSha, cwd, env, opts)) return true;
-  if (REWRITE_REFLOG_RE.test(entry.subject) || isInheritedMergeReflogEntry(entry.sha, entry.subject, leader, mergeSha, cwd, env, opts)) return isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts);
+  if (REWRITE_REFLOG_RE.test(entry.subject)) {
+    const onto = rewriteTarget(entry.subject);
+    // A rebase that skipped every conflicting commit leaves the tip at its inherited target: ownership of the
+    // discarded attempt must not propagate.
+    if (onto && entry.sha === onto) return false;
+    return isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts);
+  }
+  if (isInheritedMergeReflogEntry(entry.sha, entry.subject, leader, mergeSha, cwd, env, opts)) return isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts);
   if (/^reset: /.test(entry.subject)) {
     const target = entries.findIndex((e, i) => i > index && e.sha === entry.sha);
     return target > index && isWorkerReflogEntry(entries, target, leader, mergeSha, cwd, env, opts);
@@ -495,13 +522,7 @@ const branchTipInheritedFromLeader = (branch, branchTip, cwd, env, opts) => {
   if (!entries || entries[0].sha !== branchTip) return false;
   const leader = currentBranchName(cwd, env, opts);
   if (REWRITE_REFLOG_RE.test(entries[0].subject)) return !isWorkerReflogEntry(entries, 0, leader, branchTip, cwd, env, opts);
-  if (/^merge /.test(entries[0].subject)) {
-    const subject = entries[0].subject;
-    return isLeaderSyncMergeSubject(subject, leader)
-      || /Already up to date/i.test(subject)
-      || (/Fast-forward/i.test(subject) && isLeaderHistoryCommit(entries[0].sha, cwd, env, opts))
-      || isLeaderImportMerge(entries[0].sha, branchTip, leader, cwd, env, opts);
-  }
+  if (/^(merge |pull )/.test(entries[0].subject)) return isInheritedMergeReflogEntry(entries[0].sha, entries[0].subject, leader, branchTip, cwd, env, opts);
   if (/^commit \(merge\):/.test(entries[0].subject)) return isLeaderImportMerge(entries[0].sha, branchTip, leader, cwd, env, opts);
   return /^(reset:|branch:|pull |checkout: removing)/.test(entries[0].subject);
 };
