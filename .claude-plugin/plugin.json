@@ -91,6 +91,7 @@
     "./skills/reflect/",
     "./skills/release/",
     "./skills/remember/",
+    "./skills/repo-health/",
     "./skills/research/",
     "./skills/review/",
     "./skills/sdd/",
