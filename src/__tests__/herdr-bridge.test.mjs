@@ -7,6 +7,7 @@ import { delimiter, dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  herdrAuthorityPath,
   herdrSeqPath,
   nextSeq,
   reportHerdrHook,
@@ -68,6 +69,35 @@ function writeAuthorityRecord(record, root = stateRoot) {
   const dirPath = join(root, 'adapters', 'herdr', 'authority');
   mkdirSync(dirPath, { recursive: true });
   writeFileSync(join(dirPath, `${record.pane_id.replace(/[^A-Za-z0-9._-]+/g, '-')}.json`), JSON.stringify(record));
+}
+
+// Hold a state-file lock in another process, as a concurrent hook does, until release clears it.
+async function holdLockInAnotherProcess(filePath) {
+  const stateLockUrl = pathToFileURL(join(SCRIPTS_DIR, 'lib', 'state-lock.mjs')).href;
+  const script = `import { acquireStateFileLockSync } from ${JSON.stringify(stateLockUrl)};\n`
+    + `const lock = acquireStateFileLockSync(${JSON.stringify(filePath)}, 1);\n`
+    + "if (!lock) process.exit(2);\nprocess.stdout.write('locked\\n');\nsetInterval(() => {}, 1000);\n";
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise((resolve, reject) => {
+    let output = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      output += chunk;
+      if (output.includes('locked')) resolve();
+    });
+    child.once('error', reject);
+    child.once('exit', (code) => reject(new Error(`lock holder exited before taking the lock (code ${code})`)));
+  });
+  return {
+    release: () => new Promise((resolve) => {
+      if (child.exitCode !== null) {
+        resolve();
+        return;
+      }
+      child.once('exit', () => resolve());
+      child.kill('SIGKILL');
+    }),
+  };
 }
 
 function readSeqs() {
@@ -478,6 +508,43 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w9:p9', owner_pid: process.pid })]);
   });
 
+  it('sends no report when the pane authority lock is held elsewhere', async () => {
+    const stamp = new Date(Date.now() - 60 * 1000).toISOString();
+    writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's1', seq: 1, acquired_at: stamp, updated_at: stamp });
+    const lockHolder = await holdLockInAnotherProcess(herdrAuthorityPath(stateRoot, 'w1:p1'));
+    const env = { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.pid) };
+    try {
+      const result = await reportHerdrLifecycle(
+        'SessionStart',
+        { cwd: dir, session_id: 's2' },
+        env,
+        { stateRoot, seqLock: { attempts: 2, busyTimeoutMs: 5, processProbeTimeoutMs: 10, overallTimeoutMs: 30 } },
+      );
+      expect(result).toEqual(expect.objectContaining({ ok: false, skipped: true }));
+      expect(result.reason).toContain('authority lock');
+      expect(readArgv()).toEqual([]);
+      expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w1:p1', session_id: 's1' })]);
+    } finally {
+      await lockHolder.release();
+    }
+    // Once the lock is free, the next report hands the pane to s2 and its SessionEnd releases it.
+    await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's2' }, env, { stateRoot });
+    expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w1:p1', session_id: 's2' })]);
+    await reportHerdrLifecycle('SessionEnd', { cwd: dir, session_id: 's2', reason: 'other' }, env, { stateRoot });
+    expect(authorityRecords()).toEqual([]);
+  });
+
+  it('restores the previous authority record when a newer report fails', async () => {
+    const stamp = new Date(Date.now() - 60 * 1000).toISOString();
+    writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's1', seq: 1, acquired_at: stamp, updated_at: stamp });
+    const failing = join(dir, 'failing-herdr');
+    writeFileSync(failing, '#!/bin/sh\nexit 1\n');
+    chmodSync(failing, 0o755);
+    const result = await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's2' }, { ...PANE_ENV, HERDR_BIN_PATH: failing, OMC_SESSION_OWNER_PID: String(process.pid) }, { stateRoot });
+    expect(result.ok).toBe(false);
+    expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w1:p1', session_id: 's1', seq: 1 })]);
+  });
+
   it('does not let an earlier in-flight report overwrite a newer session claim', async () => {
     const stamp = new Date(Date.now() - 60 * 1000).toISOString();
     writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's2', seq: Date.now() + 1_000_000, acquired_at: stamp, updated_at: stamp });
@@ -550,12 +617,21 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
   function writeTeam(team, { leaderSession = 's1', createdAt = '2026-12-19T10:00:00Z', phase = 'executing' } = {}) {
     const teamDir = join(stateRoot, 'state', 'team', team);
     mkdirSync(teamDir, { recursive: true });
-    writeFileSync(join(teamDir, 'manifest.json'), JSON.stringify({ name: team, leader: { session_id: leaderSession }, created_at: createdAt }));
+    writeFileSync(join(teamDir, 'manifest.json'), JSON.stringify({ name: team, leader: { session_id: leaderSession }, created_at: createdAt, workers: [] }));
     writeFileSync(join(teamDir, 'phase-state.json'), JSON.stringify({ current_phase: phase, updated_at: createdAt }));
     return teamDir;
   }
 
-  function writeWorker(teamDir, name, status) {
+  function writeWorker(teamDir, name, status, { member = true } = {}) {
+    if (member) {
+      const manifestPath = join(teamDir, 'manifest.json');
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      const workers = Array.isArray(manifest.workers) ? manifest.workers : [];
+      if (!workers.some((worker) => worker?.name === name)) {
+        workers.push({ name });
+        writeFileSync(manifestPath, JSON.stringify({ ...manifest, workers }));
+      }
+    }
     mkdirSync(join(teamDir, 'workers', name), { recursive: true });
     writeFileSync(join(teamDir, 'workers', name, 'status.json'), JSON.stringify(status));
   }
@@ -596,6 +672,17 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-01T00:00:00Z' });
     await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
     expect(readArgv()[0]).toContain('--state working');
+  });
+
+  it('ignores a removed worker whose status directory remains after scale-down', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('t1');
+    writeWorker(teamDir, 'w1', { state: 'idle', updated_at: '2026-12-19T10:05:00Z' });
+    // w2 was force-scaled down: its status directory remains, but the manifest no longer lists it.
+    writeWorker(teamDir, 'w2', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' }, { member: false });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state working');
+    expect(readArgv()[0]).not.toContain('--state blocked');
   });
 
   it('does not roll up inside a team worker, which reports its own pane', async () => {

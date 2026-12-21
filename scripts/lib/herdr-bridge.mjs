@@ -15,7 +15,7 @@ import { createConnection } from 'node:net';
 import { dirname, isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { maskSecrets } from './jev-mask.mjs';
-import { withStateFileLockSync } from './state-lock.mjs';
+import { acquireStateFileLockSync, releaseStateFileLockSync, withStateFileLockSync } from './state-lock.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 
 export const HERDR_BRIDGE_SOURCE = 'omc:runtime';
@@ -37,6 +37,7 @@ const ABS_PATH_PATTERN = /(?:\/[^\s:]+){2,}|[a-zA-Z]:\\[^\s]+/g;
 // Hooks wait for the bridge at most this long; the report may still finish after the hook moves on.
 const HOOK_BUDGET_MS = 250;
 const SEQ_LOCK_BUSY_REASON = 'seq lock busy: no report sent';
+const AUTHORITY_LOCK_BUSY_REASON = 'authority lock busy: no report sent';
 const PANE_ID_PATTERN = /^w[0-9a-z]+:p[0-9a-z]+$/i;
 const BLOCKING_NOTIFICATIONS = new Set([
   'permission_prompt',
@@ -370,15 +371,37 @@ function sessionOwnerPid(env) {
   return Number.isSafeInteger(configured) && configured > 1 ? configured : process.ppid;
 }
 
+function acquireAuthorityLock(stateRoot, paneId, lock) {
+  return acquireStateFileLockSync(
+    herdrAuthorityPath(stateRoot, paneId),
+    lock.attempts,
+    false,
+    false,
+    lock.busyTimeoutMs,
+    lock.processProbeTimeoutMs,
+    lock.overallTimeoutMs,
+  );
+}
+
 /**
- * Record that this OMC session owns the pane. A crash of the owner is what the record lets the next SessionStart see.
- * The record carries the report sequence: an earlier report that completes after a newer one must not replace its claim.
+ * Record that this OMC session owns the pane, before its report is sent. A crash of the owner is what the record lets the
+ * next SessionStart see. The record carries the report sequence: an earlier report that claims after a newer one must not
+ * replace its claim. Returns the previous record so a failed report can restore it; `acquired` is false when the pane's
+ * authority lock is not taken.
  */
-function recordAuthority(stateRoot, { paneId, sessionId, ownerPid, seq, lock }) {
-  const path = herdrAuthorityPath(stateRoot, paneId);
-  withStateFileLockSync(path, () => {
+function claimPaneAuthority(stateRoot, { paneId, sessionId, ownerPid, seq, lock }) {
+  const held = acquireAuthorityLock(stateRoot, paneId, lock);
+  if (!held) return { acquired: false };
+  try {
+    const path = herdrAuthorityPath(stateRoot, paneId);
+    let raw = null;
+    try {
+      raw = readFileSync(path, 'utf8');
+    } catch {
+      raw = null;
+    }
     const existing = readJson(path);
-    if (Number.isFinite(existing?.seq) && existing.seq > seq) return;
+    if (Number.isFinite(existing?.seq) && existing.seq > seq) return { acquired: true, claimed: false, raw };
     const now = new Date().toISOString();
     mkdirSync(dirname(path), { recursive: true });
     atomicWriteFileSync(path, `${JSON.stringify({
@@ -390,7 +413,27 @@ function recordAuthority(stateRoot, { paneId, sessionId, ownerPid, seq, lock }) 
       acquired_at: existing?.acquired_at ?? now,
       updated_at: now,
     }, null, 2)}\n`);
-  }, false, lock.attempts, lock.busyTimeoutMs, lock.processProbeTimeoutMs, lock.overallTimeoutMs);
+    return { acquired: true, claimed: true, raw };
+  } finally {
+    releaseStateFileLockSync(held);
+  }
+}
+
+/** Restore the authority record a failed report replaced. A newer claim is left in place. */
+function restorePaneAuthority(stateRoot, { paneId, seq, claim, lock }) {
+  if (!claim.claimed) return true;
+  const held = acquireAuthorityLock(stateRoot, paneId, lock);
+  if (!held) return false;
+  try {
+    const path = herdrAuthorityPath(stateRoot, paneId);
+    const current = readJson(path);
+    if (current?.seq !== seq) return true;
+    if (claim.raw === null) rmSync(path, { force: true });
+    else atomicWriteFileSync(path, claim.raw);
+    return true;
+  } finally {
+    releaseStateFileLockSync(held);
+  }
 }
 
 /** Remove the pane's record when this session wrote it. A session never removes the record of another session. */
@@ -479,9 +522,22 @@ function subdirectories(path) {
 }
 
 /**
+ * The workers a team currently lists. The manifest is the config projection; a legacy manifest without a worker list falls
+ * back to the config file. Null means neither lists workers, so every status directory counts.
+ */
+function currentWorkerNames(teamDir, manifest) {
+  const namesFrom = (record) => {
+    if (!Array.isArray(record?.workers)) return null;
+    return new Set(record.workers.map((worker) => worker?.name).filter((name) => typeof name === 'string'));
+  };
+  return namesFrom(manifest) ?? namesFrom(readJson(join(teamDir, 'config.json')));
+}
+
+/**
  * The worker statuses of the teams this session leads: state/team/<team>/workers/<worker>/status.json. A team is read only when its
- * manifest names this session as leader and its phase is not terminal (the canonical team reader's rule). A status written before
- * its team started belongs to an older run and is not read.
+ * manifest names this session as leader and its phase is not terminal (the canonical team reader's rule). Only workers the team
+ * still lists count, so a scale-down leaves no vote behind in its remaining status directory. A status written before its team
+ * started belongs to an older run and is not read.
  */
 function readTeamWorkers(stateRoot, sessionId) {
   const teamsDir = join(stateRoot, 'state', 'team');
@@ -493,7 +549,9 @@ function readTeamWorkers(stateRoot, sessionId) {
     if (!manifest || !phase || !sessionId || manifest.leader?.session_id !== sessionId) continue;
     if (TEAM_TERMINAL_PHASES.has(phase.current_phase)) continue;
     const startedAt = Date.parse(manifest.created_at);
+    const members = currentWorkerNames(teamDir, manifest);
     for (const name of subdirectories(join(teamDir, 'workers'))) {
+      if (members && !members.has(name)) continue;
       const status = readJson(join(teamDir, 'workers', name, 'status.json'));
       if (!status) continue;
       const updatedAt = Date.parse(status.updated_at);
@@ -579,6 +637,11 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     if (seq === null) return skipped(SEQ_LOCK_BUSY_REASON);
     // Only a notification carries free text; every other state is reported without a message.
     const message = event === 'Notification' ? sanitizeMessage(payload.message) : undefined;
+    // Persist the sequenced pane handoff under the authority lock before the report is sent. A busy lock skips the report
+    // (like a busy sequence lock), and a failed report restores the previous record, so a live report never sits behind an
+    // authority record that still names the previous session.
+    const claim = claimPaneAuthority(stateRoot, { paneId, sessionId, ownerPid: sessionOwnerPid(env), seq, lock: seqLock });
+    if (!claim.acquired) return skipped(AUTHORITY_LOCK_BUSY_REASON);
     const transport = await deliver(env, {
       method: 'pane.report_agent',
       params: {
@@ -591,8 +654,18 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
       },
       cliArgs: reportArgs({ paneId, state, seq, message }),
     }, options.timeoutMs ?? CLI_TIMEOUT_MS);
-    if (transport.ok) recordAuthority(stateRoot, { paneId, sessionId, ownerPid: sessionOwnerPid(env), seq, lock: seqLock });
-    return { attempted: true, ok: transport.ok, skipped: false, reason: transport.detail, state, seq };
+    if (!transport.ok) {
+      const restored = restorePaneAuthority(stateRoot, { paneId, seq, claim, lock: seqLock });
+      return {
+        attempted: true,
+        ok: false,
+        skipped: false,
+        reason: restored ? transport.detail : `${transport.detail}; authority rollback failed`,
+        state,
+        seq,
+      };
+    }
+    return { attempted: true, ok: true, skipped: false, reason: transport.detail, state, seq };
   } catch (error) {
     return { attempted: true, ok: false, skipped: false, reason: `report threw: ${error instanceof Error ? error.message : String(error)}` };
   }
