@@ -43,20 +43,22 @@ export const archiveReadTool: ToolDefinition<typeof archiveShape> = {
         const node = findArchiveNode(archive, entryPath);
         if (!node) return singleErrorBlock(`Archive entry not found: ${args.entry ?? '/'}`);
 
+        const offset = args.offset ?? 0;
+        const limit = args.limit;
         let page: { text: string; next?: number; total: number };
         if (node.isDirectory) {
-          const text = listArchiveDirectory(archive, entryPath)
-            .map((child) => (child.isDirectory ? `${child.name}/` : `${child.name}  ${child.size} B`))
-            .join('\n');
-          page = pageText(text, args.offset ?? 0, args.limit);
+          const lines = listArchiveDirectory(archive, entryPath).map((child) =>
+            child.isDirectory ? `${child.name}/` : `${child.name}  ${child.size} B`,
+          );
+          page = pageLines(lines, offset, limit);
         } else {
           const entry = archive.entries.get(entryPath);
           if (!entry) return singleErrorBlock(`Archive entry not found: ${args.entry ?? '/'}`);
           const bytes = await entry.read();
           if (isBinary(bytes)) {
-            page = pageText(`Binary file, ${bytes.length} bytes; contents not shown.`, args.offset ?? 0, args.limit);
+            page = pageLines([`Binary file, ${bytes.length} bytes; contents not shown.`], offset, limit);
           } else {
-            page = pageText(Buffer.from(bytes).toString('utf8'), args.offset ?? 0, args.limit);
+            page = pageText(Buffer.from(bytes).toString('utf8'), offset, limit);
           }
         }
 
@@ -70,7 +72,12 @@ export const archiveReadTool: ToolDefinition<typeof archiveShape> = {
         await archive.close();
       }
     } catch (error) {
-      return singleErrorBlock(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      const text = frameUntrusted(capToolText(message, MAX_OUTPUT_BYTES), {
+        tool: 'archive_read',
+        source: args.path,
+      });
+      return singleErrorBlock(text);
     }
   },
 };
@@ -85,13 +92,12 @@ function isBinary(bytes: Uint8Array): boolean {
  * first line that was not returned, or undefined when the page reaches the end. A line that does not fit a page by
  * itself is cut, and the page moves on past it.
  */
-function pageText(
-  text: string,
+function pageLines(
+  lines: string[],
   offset: number,
   limit: number | undefined,
 ): { text: string; next?: number; total: number } {
-  const total = countLines(text);
-  const end = limit === undefined ? total : Math.min(total, offset + limit);
+  const end = limit === undefined ? lines.length : Math.min(lines.length, offset + limit);
   const kept: string[] = [];
   let bytes = 0;
   let index = 0;
@@ -136,7 +142,50 @@ function countLines(text: string): number {
   for (let at = 0; at < text.length; at++) {
     if (text.charCodeAt(at) === 10) newlines += 1;
   }
-  return text.endsWith('\n') ? newlines : newlines + 1;
+  return { text: kept.join('\n'), next: index < lines.length ? index : undefined, total: lines.length };
+}
+
+/**
+ * Pages the lines of text without first splitting the whole text into an array: an entry near the per-entry limit
+ * made mostly of newlines would otherwise create millions of line strings before the page cap applies.
+ */
+function pageText(
+  text: string,
+  offset: number,
+  limit: number | undefined,
+): { text: string; next?: number; total: number } {
+  const end = limit === undefined ? Infinity : offset + limit;
+  const kept: string[] = [];
+  let bytes = 0;
+  let total = 0;
+  let next: number | undefined;
+  let start = 0;
+  while (start < text.length) {
+    const newline = text.indexOf('\n', start);
+    const lineEnd = newline < 0 ? text.length : newline;
+    const endWithoutCr = lineEnd > start && text.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+    const index = total++;
+    if (next === undefined && index >= offset && index < end) {
+      const line = text.slice(start, endWithoutCr);
+      const size = Buffer.byteLength(line) + 1;
+      if (bytes + size > PAGE_BYTES) {
+        if (kept.length === 0) {
+          kept.push(capToolText(line, PAGE_BYTES));
+          next = index + 1;
+        } else {
+          next = index;
+        }
+      } else {
+        kept.push(line);
+        bytes += size;
+      }
+    }
+    if (newline < 0) break;
+    start = newline + 1;
+  }
+  if (next === undefined && end < total) next = end;
+  if (next !== undefined && next >= total) next = undefined;
+  return { text: kept.join('\n'), next, total };
 }
 
 export const archiveTools = [archiveReadTool];
