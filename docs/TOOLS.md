@@ -20,10 +20,12 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Wiki](#wiki) — Persistent project knowledge pages
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
+- [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
+- [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -825,6 +827,32 @@ agent_result(id="<agent_id>", structured=true)
 
 ---
 
+## Desktop
+
+Reads a desktop window through the accessibility tree and acts on one element of it. Registered only when `OMC_DESKTOP=1` is set when the MCP server starts. Linux with X11 only: it needs python3-gi, gir1.2-atspi-2.0 and AT-SPI enabled, and `xdotool` for `click` and `key`.
+
+Tools: `desktop_observe` and `desktop_act`.
+
+- `desktop_observe(window, maxDepth?)` reads the tree of a top-level window by its title. `maxDepth` (1 to 100) reads only that many levels, the window counting as level 1, so `maxDepth=2` gives the window and its children; without it the whole tree is read. The first call, or a call the tree cannot be diffed for, returns `mode: "full"` with a `reason`; later calls return `mode: "diff"` with the changed elements, or `mode: "no_change"`. An element with an action, or focusable or editable, carries a `token`.
+- `desktop_act(token, action, text?, keys?, foreground?)` acts on the element of a token from the last observation of its window. `action` is `invoke`, `focus`, `set_text` (needs `text`), `click` or `key` (needs `keys`, in xdotool syntax). A token of an element that was removed or changed is refused with `element_stale` before anything is sent. The confirmation carries `target`: the role and the name of the element acted on.
+
+Limits:
+
+- An element is identified by its position in the tree (the application and the index path), not by an object id. A token stays valid while the content at its position is unchanged, so an element that moves into the position of a removed one is acted on. `desktop_act` checks the role and the name again when it runs.
+- A text longer than 1000 characters, or a name longer than 200, is cut. The element then carries `textTruncated` or `nameTruncated` and a digest of the whole value.
+- A window of more than 2000 nodes, or one whose child or node could not be read (an application that does not answer is left out), gives `complete: false`: that tree has no tokens and is no base for a diff. Each AT-SPI call gives up after 2 s.
+- An observation over 512 KiB is refused with `too_large`; observe again with `maxDepth` to narrow it.
+- A helper that does not finish in 10 s is `backend_unavailable`. An action that does not finish in 10 s is `action_unknown`: it may have been applied, so observe before repeating it.
+- `click` and `key` act on the screen, not on the element. The input goes to whatever is at that point or to the focused window. They raise the window of the element by default (`foreground: true`); `invoke`, `focus` and `set_text` do not, unless `foreground` is set. A `click` is refused, before any input is sent, when the element is not showing, has no size, is off the screen, or is not the element on top at its centre (`write_not_applied`).
+
+```
+desktop_observe(window="Notes")
+desktop_act(token="<token>", action="set_text", text="hello")
+desktop_act(token="<token>", action="key", keys="ctrl+s")
+```
+
+---
+
 ## Skills
 
 Internal skill management tools used by the runtime to load and list available skills.
@@ -889,6 +917,28 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## SSH
+
+The ssh host registry names the hosts that the ssh tools may connect to. This section covers only the `omc ssh` commands that manage it. The tool that runs commands on these hosts is added by a later change.
+
+Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `ssh-hosts.json` in the project's OMC state root (`.omc/` in a git repository). Each entry is checked on every read. When both files name a host, the user entry wins and the project entry is skipped with a warning.
+
+### Registry commands
+
+`omc ssh` writes both registry files. `omc ssh list` reads them.
+
+```bash
+omc ssh add prod example.com --user deploy --port 2222 --key ~/.ssh/id_deploy
+omc ssh add prod example.com --trust-host       # fetch the host key, show its fingerprint, ask first
+omc ssh add staging staging.example.com --scope project
+omc ssh list
+omc ssh remove prod
+```
+
+`add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
+
+---
+
 ## Research Ledger
 
 Claim ledger for a research run. Each claim gets evidence entries and a verdict: `accepted`, `rejected`, or `uncertain`. Registered only when the `research` group is enabled with `OMC_ENABLE_TOOLS=research`.
@@ -933,6 +983,29 @@ Renders Mermaid source with beautiful-mermaid. Takes `mermaid` (up to 20000 char
 ## Repository Map
 
 Set `OMC_REPO_MAP=1` to register the `repo_map` tool on the standalone MCP server and the in-process server when the server starts. It is off by default. The tool prints the definitions of a folder (file, line, signature) ranked by how often other files use them, cut to a token budget (`budget_tokens`, default 1024, maximum 4096). Focus files and recently changed git files rank first. At most 1,000 source files are read. When a folder has more, the header says `Capped at 1000 source files: N of M read (per language counts)`: the cap is spread round-robin across the languages, each language in path order, with focus and recently changed files taken first. Parsing needs the native `@ast-grep/napi` runtime; without it the tool returns the install hint instead of an error. `OMC_DISABLE_TOOLS=repo-map` hides the tool.
+---
+
+## GitHub
+
+Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
+
+### Tool
+
+#### `github_view`
+
+Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository of the working directory is used, including its host. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
+
+The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
+
+Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUGIN_DATA`, or under the OMC state directory outside a plugin. The key includes a hash of the target host's gh credentials (the applicable `GH_TOKEN`/`GITHUB_TOKEN` or enterprise variants, the active gh token for that host when no token variable is set, and the gh `hosts.yml`), so a view read with one account is not returned for another. Without a credential source, or when the active token cannot be read, nothing is stored.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
+| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
+
 ---
 
 ## Artifacts
@@ -1087,6 +1160,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `agent-result` | `agent_result` |
+| `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
 | `repo-map` | `repo_map` |
 | `agent` | `agent_yield` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |

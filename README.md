@@ -640,7 +640,7 @@ Top personal non-fork, non-archived repos from all-time OMC contributors (100+ G
 - [@MeroZemory](https://github.com/MeroZemory) — [ida-multi-mcp](https://github.com/MeroZemory/ida-multi-mcp) (⭐ 482)
 - [@devswha](https://github.com/devswha) — [patina](https://github.com/devswha/patina) (⭐ 399)
 - [@GeiserX](https://github.com/GeiserX) — [awesome-spain](https://github.com/GeiserX/awesome-spain) (⭐ 378)
-- [@changeroa](https://github.com/changeroa) — [StyleGallery](https://github.com/changeroa/StyleGallery) (⭐ 311)
+- [@changeroa](https://github.com/changeroa) — [StyleGallery](https://github.com/changeroa/StyleGallery) (⭐ 312)
 - [@xqnode](https://github.com/xqnode) — [codex-zh-CN](https://github.com/xqnode/codex-zh-CN) (⭐ 305)
 - [@BowTiedSwan](https://github.com/BowTiedSwan) — [buildflow](https://github.com/BowTiedSwan/buildflow) (⭐ 297)
 - [@J-Pster](https://github.com/J-Pster) — [Psters_AI_Workflow](https://github.com/J-Pster/Psters_AI_Workflow) (⭐ 286)

@@ -154,6 +154,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_DESKTOP",
+      "class": "public"
+    },
+    {
       "name": "OMC_DISABLE_ALIAS_RESOLVER",
       "class": "internal"
     },
@@ -255,6 +259,14 @@
     },
     {
       "name": "OMC_GEMINI_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_SOFT_TTL_SEC",
       "class": "public"
     },
     {
@@ -446,11 +458,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_MCP_PAYLOAD_FILTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },
     {
       "name": "OMC_MIGRATE_LEGACY_STATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MISSION_BOARD_SERVE",
       "class": "public"
     },
     {
@@ -714,6 +734,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RTK_CHECK",
+      "class": "public"
+    },
+    {
       "name": "OMC_RUNTIME_CLI_PATH",
       "class": "internal"
     },
@@ -775,6 +799,10 @@
     },
     {
       "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },
     {
@@ -1006,6 +1034,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_NODE_SQLITE_LOAD_FAILURE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_REGISTRY_DIR",
       "class": "internal"
     },
@@ -1039,6 +1071,10 @@
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_TTS_CMD",
       "class": "internal"
     },
     {
