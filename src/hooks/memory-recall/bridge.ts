@@ -48,8 +48,10 @@ export async function recallForPrompt(target: HookTarget & { prompt: string }): 
 
 /** The fast answer of the prompt hook: approved items only, the same result without a worker. Null when nothing is injected. */
 export async function recallDeterministic(target: HookTarget & { prompt: string }): Promise<string | null> {
+  const deadline = Date.now() + PROMPT_BUDGET_MS;
+  const root = resolveProjectMemoryRoot(target.cwd);
   const result = await within(
-    runRecall({ root: target.cwd, sessionId: target.sessionId, prompt: target.prompt, deterministic: true }),
+    runRecall({ root, sessionId: target.sessionId, prompt: target.prompt, deterministic: true, deadline }),
     PROMPT_BUDGET_MS,
     null,
   );
@@ -67,13 +69,16 @@ export function recallWorkerGuard(env: NodeJS.ProcessEnv = process.env): boolean
 /** Starts the worker of a prompt and returns its run id. */
 export function recallAsyncStart(input: HookTarget & { prompt: string; workerScript: string; env: NodeJS.ProcessEnv }): string {
   return startRecallWorker({
-    root: input.cwd, sessionId: input.sessionId, prompt: input.prompt, workerScript: input.workerScript, env: input.env,
+    root: resolveProjectMemoryRoot(input.cwd), sessionId: input.sessionId, prompt: input.prompt,
+    workerScript: input.workerScript, env: input.env,
   });
 }
 
 /** Waits for the worker of a prompt for waitMs; `ready` with its framed text (or null) once it has settled. */
 export function recallAsyncWait(input: HookTarget & { runId: string; waitMs: number }) {
-  return waitForRecallWorker({ root: input.cwd, sessionId: input.sessionId, runId: input.runId, waitMs: input.waitMs });
+  return waitForRecallWorker({
+    root: resolveProjectMemoryRoot(input.cwd), sessionId: input.sessionId, runId: input.runId, waitMs: input.waitMs,
+  });
 }
 
 /** The worker body: settles the handle of one prompt. `envelope` frames the text as untrusted data. */
@@ -85,7 +90,7 @@ export async function recallAsyncRun(input: HookTarget & {
 }): Promise<void> {
   try {
     await runRecallWorker({
-      root: input.cwd,
+      root: resolveProjectMemoryRoot(input.cwd),
       sessionId: input.sessionId,
       prompt: input.prompt,
       runId: input.runId,
@@ -100,7 +105,7 @@ export async function recallAsyncRun(input: HookTarget & {
 /** The answer of the session's worker, delivered once. Read at PostToolUse. */
 export function recallAsyncTake(target: HookTarget): string | null {
   try {
-    return takeRecallAnswer(target.cwd, target.sessionId);
+    return takeRecallAnswer(resolveProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     return null;
   }
