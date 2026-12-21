@@ -687,6 +687,21 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     expect(result.stdout).toMatch(/X11/);
   });
 
+  it.skipIf(process.platform === 'win32')('doctor runs when the launcher is invoked through a symlinked directory', () => {
+    const sb = makeSandbox({ chrome: true });
+    const link = join(sb.root, 'linked-project');
+    symlinkSync(REPO, link);
+    const result = spawnSync(process.execPath, [join(link, 'scripts', 'browser-mcp.mjs'), 'doctor'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb),
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain('ok cdp:');
+    expect(result.stdout).toContain('ok npx:');
+  });
+
   it('doctor masks the token of an attach endpoint declared in the user config', () => {
     const sb = makeSandbox({ chrome: true });
     writeUserConfig(sb, { browser: { profiles: { remote: { mode: 'attach', cdpUrl: 'http://127.0.0.1:1/?token=SECRET' } } } });

@@ -12,8 +12,8 @@
  * scripts/lib/browser-profiles.mjs).
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { lstatSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import {
@@ -250,8 +250,17 @@ export async function main(argv, {
   throw new Error('usage: browser-mcp.mjs <run|enable|disable|doctor> [--profile <name>] [--deep]');
 }
 
-const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH;
-if (invokedDirectly) {
+// import.meta.url is the real path of this file, so argv[1] is compared through realpath: a symlinked plugin or script
+// directory on the path is still the entry. A process with no script path (node -e importing this file) is not the entry.
+function isCliEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === SCRIPT_PATH;
+  } catch {
+    return false;
+  }
+}
+
+if (isCliEntry()) {
   main(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;
