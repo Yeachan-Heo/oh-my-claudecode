@@ -23,10 +23,12 @@ import {
   restoreSkill,
   setSkillFlag,
   skillCuratorPaths,
+  usageRecordForPath,
   type CuratorSkill,
   type CurationEntry,
 } from '../../hooks/learner/curator.js';
 import { scanCuratorSkills } from '../../hooks/learner/curator-scan.js';
+import { getWorktreeRoot } from '../../lib/worktree-paths.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
 
 export interface SkillCuratorIo {
@@ -139,6 +141,7 @@ export function skillCuratorCommand(args: string[], io: SkillCuratorIo = {}): nu
 function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
   const now = io.now ?? Date.now();
   const cwd = io.cwd ?? process.cwd();
+  const projectRoot = getWorktreeRoot(cwd) ?? cwd;
   const out = io.out ?? ((line: string) => console.log(line));
   const fail = io.err ?? ((line: string) => console.error(line));
   const [command, ...rest] = args;
@@ -163,7 +166,7 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
       fail(`missing <name>\n${USAGE}`);
       return 2;
     }
-    const resolved = resolveSkill(scanCuratorSkills(cwd, 'all'), name);
+    const resolved = resolveSkill(scanCuratorSkills(projectRoot, 'all'), name);
     if (!resolved.skill) {
       fail(resolved.error ?? `no learned skill named ${name}`);
       return 1;
@@ -179,14 +182,14 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
       return 0;
 
     case 'status': {
-      const skills = scanCuratorSkills(cwd, 'all');
+      const skills = scanCuratorSkills(projectRoot, 'all');
       const usage = readSkillUsage();
       const plan = planCuration(now, skills, usage, idleClockStart(now));
       const decisions = new Map(plan.map((entry): [string, CurationEntry] => [entry.path, entry]));
       const note = idleClockNote(now);
       if (note) fail(note);
       const rows = skills.map((skill) => {
-        const record = usage[skill.path];
+        const record = usageRecordForPath(usage, skill.path);
         return {
           name: basename(skill.path, '.md'),
           path: skill.path,
@@ -213,7 +216,7 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
     }
 
     case 'run': {
-      const entries = planCuration(now, scanCuratorSkills(cwd, 'all'), readSkillUsage(), idleClockStart(now));
+      const entries = planCuration(now, scanCuratorSkills(projectRoot, 'all'), readSkillUsage(), idleClockStart(now));
       const note = idleClockNote(now);
       if (note) fail(note);
       if (flags.has('--dry-run')) {
@@ -251,7 +254,7 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
           fail(`project skills are reported only: ${skill.path}`);
           return 1;
         }
-        const usage = readSkillUsage()[skill.path];
+        const usage = usageRecordForPath(readSkillUsage(), skill.path);
         if (usage?.pinned || usage?.locked) {
           fail(`${usage.pinned ? 'pinned' : 'locked'} skills are not archived: ${skill.path}`);
           return 1;

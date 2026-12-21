@@ -4,6 +4,7 @@
  */
 
 import { createHash } from 'crypto';
+import { spawnSync } from 'child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, dirname } from 'path';
@@ -416,6 +417,25 @@ describe('omc skill-curator (sub-step c)', () => {
 
     expect(run(['archive', 'A'])).toBe(0);
     expect(readFileSync(backupA).equals(liveBytes)).toBe(true);
+  });
+
+  it('finds project skills when the command runs from a repository subdirectory', () => {
+    const projectSkill = join(projectRoot, '.omc', 'skills', 'P.md');
+    mkdirSync(join(projectRoot, '.omc', 'skills'), { recursive: true });
+    writeFileSync(projectSkill, skillText('P', 'extracted'));
+    const subdir = join(projectRoot, 'src');
+    mkdirSync(subdir, { recursive: true });
+    expect(spawnSync('git', ['init', '-q', projectRoot]).status).toBe(0);
+    const io = { now: NOW, cwd: subdir, out: (line: string) => out.push(line), err: (line: string) => err.push(line) };
+
+    out = [];
+    expect(skillCuratorCommand(['status', '--json'], io)).toBe(0);
+    const rows = JSON.parse(out.join('\n')) as Array<{ path: string; scope: string }>;
+    expect(rows.some((row) => row.scope === 'project' && row.path === projectSkill)).toBe(true);
+
+    out = [];
+    expect(skillCuratorCommand(['lock', 'P'], io)).toBe(0);
+    expect(out.join('\n')).toContain(projectSkill);
   });
 
   it('restores the latest available archive after the newest copy was purged', () => {

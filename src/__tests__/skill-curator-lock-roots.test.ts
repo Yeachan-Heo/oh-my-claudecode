@@ -2,7 +2,7 @@
  * Skill curator lock guard: the writer's global state root and the guard's root must agree outside OMC_HOME too.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -67,5 +67,37 @@ describe('skill curator lock guard state-root parity', () => {
     });
 
     expect(reason).toContain('is a locked learned skill');
+  });
+
+  it.skipIf(process.platform === 'win32')('reconciles canonical policy keys when unlocking through a symlink alias', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'skill-curator-lock-alias-'));
+    tmpDirs.push(tmp);
+    const config = join(tmp, 'config');
+    const alias = join(tmp, 'config-alias');
+    const realSkill = join(config, 'skills', 'omc-learned', 'alpha.md');
+    mkdirSync(dirname(realSkill), { recursive: true });
+    writeFileSync(realSkill, '---\nid: alpha\nname: alpha\ndescription: d\ntriggers: [x]\nsource: extracted\n---\n\n# alpha\n');
+    symlinkSync(config, alias, 'dir');
+    const aliasSkill = join(alias, 'skills', 'omc-learned', 'alpha.md');
+    const env = {
+      OMC_HOME: join(tmp, 'omc-home'),
+      OMC_SKILL_CURATOR: '1',
+      CLAUDE_CONFIG_DIR: alias,
+      HOME: join(tmp, 'home'),
+      USERPROFILE: join(tmp, 'home'),
+    };
+
+    const before = withPlatformAndEnv(process.platform, env, () => {
+      setSkillFlag(realSkill, 'locked', true, 1000);
+      return skillCuratorLockDeny('Edit', { file_path: aliasSkill }, tmp, process.env);
+    });
+    expect(before).toContain('is a locked learned skill');
+
+    const after = withPlatformAndEnv(process.platform, env, () => {
+      setSkillFlag(aliasSkill, 'locked', false, 2000);
+      expect(Object.keys(JSON.parse(readFileSync(skillCuratorPaths().usageFile, 'utf8')))).toEqual([aliasSkill]);
+      return skillCuratorLockDeny('Edit', { file_path: aliasSkill }, tmp, process.env);
+    });
+    expect(after).toBeNull();
   });
 });

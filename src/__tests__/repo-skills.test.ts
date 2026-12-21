@@ -1,4 +1,4 @@
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
@@ -276,5 +276,54 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = runCollector(okDir, ['--out', out, '--date', '2026-02-30']);
     expect(result.status).toBe(2);
     expect(existsSync(out)).toBe(false);
+  });
+
+  it('serializes CSV initialization so concurrent collectors write one header and both rows', async () => {
+    const out = join(root, 'concurrent.csv');
+    const readyDir = join(root, 'ready');
+    mkdirSync(readyDir, { recursive: true });
+    const preload = join(root, 'sync-append.cjs');
+    writeFileSync(preload, `
+      const fs = require('fs');
+      const path = require('path');
+      const realAppend = fs.appendFileSync;
+      fs.appendFileSync = function(file, data, ...rest) {
+        const readyDir = process.env.SYNC_APPEND_READY_DIR;
+        const out = process.env.SYNC_APPEND_OUT;
+        if (readyDir && out && path.resolve(String(file)) === path.resolve(out)) {
+          fs.writeFileSync(path.join(readyDir, 'ready-' + process.pid), '');
+          const deadline = Date.now() + 200;
+          while (Date.now() < deadline) {
+            if (fs.readdirSync(readyDir).filter((name) => name.startsWith('ready-')).length >= 2) break;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+          }
+        }
+        return realAppend.call(this, file, data, ...rest);
+      };
+      require('module').syncBuiltinESMExports();
+    `);
+    const env = {
+      ...process.env,
+      PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      NODE_OPTIONS: `--require=${preload}`,
+      SYNC_APPEND_READY_DIR: readyDir,
+      SYNC_APPEND_OUT: out,
+    };
+    const runOne = (date: string) => new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [COLLECTOR, '--out', out, '--date', date], { env });
+      let stderr = '';
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+      child.once('error', reject);
+      child.once('close', (code) => resolve({ code, stderr }));
+    });
+
+    const [first, second] = await Promise.all([runOne('2026-12-16'), runOne('2026-12-17')]);
+
+    expect(first.code, first.stderr).toBe(0);
+    expect(second.code, second.stderr).toBe(0);
+    const rows = readRows(out);
+    expect(rows[0]).toBe(CSV_HEADER);
+    expect(rows.filter((row) => row === CSV_HEADER)).toHaveLength(1);
+    expect(rows.slice(1).sort()).toEqual(['2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
   });
 });

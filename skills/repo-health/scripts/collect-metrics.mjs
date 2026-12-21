@@ -12,7 +12,7 @@
 // Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -24,6 +24,8 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const WINDOW_DAYS = 7;
 const GH_LIMIT = '1000';
+const LOCK_TIMEOUT_MS = 5000;
+const LOCK_STALE_MS = 30000;
 
 function localToday() {
   const now = new Date();
@@ -125,8 +127,37 @@ function buildRow(date) {
 
 function appendRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
-  const needsHeader = !existsSync(out) || statSync(out).size === 0;
-  appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
+  const lockPath = `${out}.lock`;
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  while (true) {
+    try {
+      closeSync(openSync(lockPath, 'wx'));
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${lockPath}`);
+      Atomics.wait(sleeper, 0, 0, 25);
+    }
+  }
+  try {
+    const needsHeader = !existsSync(out) || statSync(out).size === 0;
+    appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // The lock file may already be gone.
+    }
+  }
 }
 
 async function main(argv) {

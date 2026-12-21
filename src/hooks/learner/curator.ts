@@ -5,7 +5,7 @@
  * State lives under the global OMC state directory, outside every skill directory, so the skill finder never sees it.
  */
 
-import { appendFileSync, constants as fsConstants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'fs';
+import { appendFileSync, constants as fsConstants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { basename, dirname, join } from 'path';
 
@@ -43,6 +43,27 @@ export type SkillUsageMap = Record<string, SkillUsageRecord>;
 
 export function isSkillCuratorEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.OMC_SKILL_CURATOR === '1';
+}
+
+/** Real path used to match equivalent directory/symlink aliases, like the lock guard's canonicalPath. */
+function canonicalUsagePath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(canonicalUsagePath(parent), basename(path));
+  }
+}
+
+/** Finds a usage record by path or by a symlink-alias equivalent of that path. */
+export function usageRecordForPath(usage: SkillUsageMap, path: string): SkillUsageRecord | undefined {
+  const exact = usage[path];
+  if (exact) return exact;
+  const real = canonicalUsagePath(path);
+  for (const key of Object.keys(usage)) {
+    if (canonicalUsagePath(key) === real) return usage[key];
+  }
+  return undefined;
 }
 
 export function skillCuratorPaths(): {
@@ -180,7 +201,7 @@ export function planCuration(
   config: CurationConfig = DEFAULT_CURATION_CONFIG,
 ): CurationEntry[] {
   return skills.map((skill): CurationEntry => {
-    const stored = usage[skill.path];
+    const stored = usageRecordForPath(usage, skill.path);
     // A record left archived belongs to the file that was there before; a recreated skill gets a fresh idle/grace window.
     const record = stored?.state === 'archived' ? undefined : stored;
     const lastUsed = record?.lastInjected ?? null;
@@ -328,7 +349,7 @@ export function restoreSkill(archive: string, path: string, now: number): void {
   if (pathEntryExists(path)) throw new Error(`already exists: ${path}`);
   moveFile(archive, path);
   updateUsage((usage) => {
-    const record = usage[path] ?? newUsageRecord(now);
+    const record = usageRecordForPath(usage, path) ?? newUsageRecord(now);
     record.state = 'active';
     record.restoredAt = now;
     usage[path] = record;
@@ -427,16 +448,35 @@ export function setSkillFlag(
   now: number,
 ): void {
   updateUsage((usage) => {
-    const existing = usage[path];
-    const record = existing && existing.state !== 'archived' ? existing : newUsageRecord(now);
+    const real = canonicalUsagePath(path);
+    const equivalent = [path, ...Object.keys(usage).filter((key) => key !== path && canonicalUsagePath(key) === real)];
+    let base: SkillUsageRecord | undefined;
+    for (const key of equivalent) {
+      const candidate = usage[key];
+      if (!candidate || candidate.state === 'archived') continue;
+      if (!base) {
+        base = { ...candidate };
+        continue;
+      }
+      base.pinned ||= candidate.pinned;
+      base.locked ||= candidate.locked;
+      base.adopted ||= candidate.adopted;
+      base.injections = Math.max(base.injections, candidate.injections);
+      if (candidate.lastInjected !== null && (base.lastInjected === null || candidate.lastInjected > base.lastInjected)) {
+        base.lastInjected = candidate.lastInjected;
+      }
+      if ((candidate.restoredAt ?? 0) > (base.restoredAt ?? 0)) base.restoredAt = candidate.restoredAt;
+    }
+    const record = base ?? newUsageRecord(now);
     record[flag] = value;
+    for (const key of equivalent) delete usage[key];
     usage[path] = record;
   });
   appendLedger({ action: 'flag', path, at: now, flag, value });
 }
 
 export function isSkillLocked(path: string): boolean {
-  return readSkillUsage()[path]?.locked === true;
+  return usageRecordForPath(readSkillUsage(), path)?.locked === true;
 }
 
 // ---------------------------------------------------------------------------
