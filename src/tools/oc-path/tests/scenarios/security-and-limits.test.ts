@@ -5,6 +5,7 @@ import { parseJsonl } from "../../jsonl/parse.js";
 import { parseMd, parseMdItemKeyValue } from "../../parse.js";
 import { MAX_TRAVERSAL_DEPTH, OcPathError, formatOcPath, parseOcPath } from "../../oc-path.js";
 import { resolveOcPath, setOcPath } from "../../universal.js";
+import { parseYaml } from "../../yaml/parse.js";
 
 const PATH_LENGTH_LIMIT = 4096;
 const COERCION_ERROR = expect.objectContaining({ reason: "parse-error" });
@@ -61,6 +62,15 @@ it("reads a Markdown frontmatter of 100,000 keys within 5 seconds when its YAML 
   const ast = parseMd(raw);
   expect(performance.now() - start).toBeLessThan(5000);
   expect(ast.frontmatter).toHaveLength(100_000);
+});
+
+it("finds every key of a wide YAML map within 5 seconds", () => {
+  const raw = Array.from({ length: 50_000 }, (_, i) => `k${i}: ${i}`).join("\n") + "\n";
+  const ast = parseYaml(raw);
+  const start = performance.now();
+  const matches = findOcPaths(ast, parseOcPath("oc://config.yaml/*"));
+  expect(performance.now() - start).toBeLessThan(5000);
+  expect(matches).toHaveLength(50_000);
 });
 
 it("rejects multibyte paths above MAX_PATH_LENGTH bytes", () => {

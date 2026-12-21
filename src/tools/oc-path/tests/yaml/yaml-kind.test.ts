@@ -99,6 +99,13 @@ describe("YAML", () => {
     );
   });
 
+  it.each(["9007199254740993.0", "9.007199254740993e15"])(
+    "refuses a numeric spelling that rounds to an unsafe integer: %s",
+    (value) => {
+      expect(() => set("count: 1\n", "count", value)).toThrow(error("parse-error"));
+    },
+  );
+
   it("refuses a non-finite or unsafe-integer value on YAML insertion", () => {
     expect(() => set("items:\n  - 1\n", "items/+", "1e999")).toThrow(error("parse-error"));
     expect(() => set("items:\n  - 1\n", "items/+", "9007199254740995")).toThrow(error("parse-error"));

@@ -526,11 +526,8 @@ function coerceYamlValue(value: string, current: unknown): unknown {
       return undefined;
     }
     const n = Number(value);
-    if (!Number.isFinite(n)) {
-      return undefined;
-    }
-    // Number rounds an integer literal beyond 2^53; refuse it rather than write a different number.
-    if (/^-?\d+$/.test(value) && !Number.isSafeInteger(n)) {
+    // Number rounds a number it cannot hold exactly; refuse it rather than write a different number.
+    if (!Number.isFinite(n) || (Number.isInteger(n) && !Number.isSafeInteger(n))) {
       return undefined;
     }
     return n;
@@ -583,8 +580,8 @@ function coerceJsoncLeaf(valueText: string, existing: JsoncValue): JsoncValue | 
   if (existing.kind === "number") {
     const text = valueText.trim();
     const n = text === "" ? Number.NaN : Number(text);
-    // Number rounds an integer literal beyond 2^53; refuse it rather than write a different number (as YAML does).
-    if (!Number.isFinite(n) || (/^-?\d+$/.test(text) && !Number.isSafeInteger(n))) {
+    // Number rounds a number it cannot hold exactly; refuse it rather than write a different number (as YAML does).
+    if (!Number.isFinite(n) || (Number.isInteger(n) && !Number.isSafeInteger(n))) {
       return null;
     }
     return { kind: "number", value: n, ...lineExt };

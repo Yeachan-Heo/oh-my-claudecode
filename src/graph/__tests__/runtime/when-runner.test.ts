@@ -529,3 +529,58 @@ describe("when conditions with parallel branches", () => {
     expect([...executor.calls].sort()).toEqual(["a", "b", "start", "term"]);
   });
 });
+
+describe("when conditions over human-ask products", () => {
+  it("sees a human-ask answer as evidence for a downstream when condition", async () => {
+    const savedWaits = process.env.OMC_GRAPH_WAITS;
+    process.env.OMC_GRAPH_WAITS = "1";
+    try {
+      const runsRoot = makeRunsRoot();
+      const sealed = sealGraphDescriptor({
+        descriptor_version: 1,
+        run_id: "run-when-human-ask",
+        revision_id: "rev-when-human-ask",
+        goal: "when reads a human-ask product",
+        nodes: [
+          {
+            id: "ask",
+            kind: "human-ask",
+            title: "Ask",
+            prompt: "Which environment?",
+            fields: [
+              { name: "env", type: "enum", required: true, values: ["staging", "prod"] },
+            ],
+            timeout_ms: 60_000,
+          },
+          { ...executableNode("deploy", "command"), when: "products.ask.hasEvidence == 1" },
+          executableNode("term", "command"),
+        ],
+        edges: [
+          { id: "e-ask-deploy", kind: "fixed", from: "ask", to: "deploy" },
+          { id: "e-deploy-term", kind: "fixed", from: "deploy", to: "term" },
+        ],
+        entry_node_ids: ["ask"],
+        concurrency_limit: 1,
+        terminal_verification_node_id: "term",
+      });
+      const executor = new ScriptedExecutor(okOutput);
+
+      const result = await runGraph(sealed, {
+        runsRoot,
+        executors: [executor],
+        prompter: noApprovals,
+        askPrompter: {
+          open: () => Date.now() + 60_000,
+          poll: () => ({ env: "staging" }),
+          close: () => undefined,
+        },
+      });
+
+      expect(result.terminal).toBe("succeeded");
+      expect(executor.calls).toContain("deploy");
+    } finally {
+      if (savedWaits === undefined) delete process.env.OMC_GRAPH_WAITS;
+      else process.env.OMC_GRAPH_WAITS = savedWaits;
+    }
+  });
+});

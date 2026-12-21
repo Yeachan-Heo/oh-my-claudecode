@@ -1,9 +1,9 @@
 /**
  * Product facts for `when` conditions, read from the run's committed journal.
  *
- * A node's product is its last committed `succeeded` or `approved` transition,
- * excluding the transitions that a `when` condition wrote as skips. The read is
- * synchronous, so it sees every record the runner has already appended.
+ * A node's product is its last committed `succeeded`, `approved` or `answered`
+ * transition, excluding the transitions that a `when` condition wrote as skips.
+ * The read is synchronous, so it sees every record the runner has already appended.
  */
 
 import { join } from "path";
@@ -64,15 +64,23 @@ function loadProductFacts(
   const facts = new Map<string, ProductFacts>();
   for (const record of records) {
     const transition = record.transition;
-    if (transition.outcome !== "succeeded" && transition.outcome !== "approved") {
+    if (
+      transition.outcome !== "succeeded" &&
+      transition.outcome !== "approved" &&
+      transition.outcome !== "answered"
+    ) {
       continue;
     }
-    if (transition.output_summary === WHEN_SKIP_SUMMARY) {
+    if (
+      "output_summary" in transition &&
+      transition.output_summary === WHEN_SKIP_SUMMARY
+    ) {
       continue;
     }
     facts.set(transition.node_id, {
       hasEvidence: transition.evidence_refs.length > 0 ? 1 : 0,
       hasSummary:
+        "output_summary" in transition &&
         transition.output_summary !== undefined &&
         transition.output_summary.length > 0
           ? 1

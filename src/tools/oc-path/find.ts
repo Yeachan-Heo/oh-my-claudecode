@@ -36,7 +36,7 @@ import {
 } from "./oc-path.js";
 import type { OcAst, OcMatch } from "./universal.js";
 import { resolveOcPath } from "./universal.js";
-import { derefYamlNode, resolveYamlPositionalSegment } from "./yaml/resolve.js";
+import { derefYamlNode, findYamlMapPair, resolveYamlPositionalSegment } from "./yaml/resolve.js";
 
 export interface OcPathMatch {
   readonly path: OcPath;
@@ -473,10 +473,7 @@ const yamlOps: WalkOps<Node> = {
   lookup(node, key) {
     if (isMap(node)) {
       const lookupKey = unquoteSeg(key);
-      const pair = (node as { items: readonly Pair[] }).items.find((p) => {
-        const k = isScalar(p.key) ? p.key.value : p.key;
-        return String(k) === lookupKey;
-      });
+      const pair = findYamlMapPair(node, lookupKey);
       const child = derefFindNode(pair?.value);
       return child === null
         ? null
@@ -514,10 +511,7 @@ function yamlChildFieldText(node: Node, key: string): string | null {
   if (!isMap(node)) {
     return null;
   }
-  const pair = (node as { items: readonly Pair[] }).items.find((p) => {
-    const k = isScalar(p.key) ? p.key.value : p.key;
-    return String(k) === key;
-  });
+  const pair = findYamlMapPair(node, key);
   return pair === undefined ? null : yamlScalarToText(derefFindNode(pair.value));
 }
 

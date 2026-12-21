@@ -1,5 +1,5 @@
 /** Ported from openclaw extensions/oc-path/src/oc-path/yaml/resolve.ts (MIT License). */
-import { isAlias, isMap, isScalar, isSeq, type Document, type Node } from "yaml";
+import { isAlias, isMap, isScalar, isSeq, type Document, type Node, type Pair } from "yaml";
 import type { OcPath } from "../oc-path.js";
 import {
   isPositionalSeg,
@@ -34,6 +34,35 @@ export function derefYamlNode(doc: Document | undefined, node: unknown): Node | 
     return doc === undefined ? null : (node.resolve(doc) ?? null);
   }
   return (node as Node | null) ?? null;
+}
+
+/**
+ * The first pair of each key of one map, as find finds it. A find resolves every match again, so one map can be
+ * searched once per match: the index is built once per items list, and a lookup is a hash lookup.
+ */
+const mapKeyIndex = new WeakMap<readonly Pair[], ReadonlyMap<string, Pair>>();
+
+function mapKeyIndexFor(items: readonly Pair[]): ReadonlyMap<string, Pair> {
+  let index = mapKeyIndex.get(items);
+  if (index === undefined) {
+    const built = new Map<string, Pair>();
+    for (const pair of items) {
+      const key = String(isScalar(pair.key) ? pair.key.value : pair.key);
+      if (!built.has(key)) {
+        built.set(key, pair);
+      }
+    }
+    mapKeyIndex.set(items, built);
+    index = built;
+  }
+  return index;
+}
+
+export function findYamlMapPair(node: Node, key: string): Pair | undefined {
+  if (!isMap(node)) {
+    return undefined;
+  }
+  return mapKeyIndexFor(node.items).get(key);
 }
 
 function walkNode(
@@ -74,10 +103,7 @@ function walkNode(
   }
 
   if (isMap(node)) {
-    const pair = node.items.find((p) => {
-      const k = isScalar(p.key) ? p.key.value : p.key;
-      return String(k) === seg;
-    });
+    const pair = findYamlMapPair(node, seg);
     if (pair === undefined) {
       return null;
     }

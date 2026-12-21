@@ -146,7 +146,9 @@ describe("setOcPath", () => {
 
   it.each([
     [parseJsonc('{ "limit": 1 }'), "oc://openclaw.json/limit", "1e999", "parse-error"],
-    [parseJsonc('{ "limit": 1 }'), "oc://openclaw.json/limit", "9007199254740993", "parse-error"],
+    [parseJsonc('{"limit": 1 }'), "oc://openclaw.json/limit", "9007199254740993", "parse-error"],
+    [parseJsonc('{"limit": 1 }'), "oc://openclaw.json/limit", "9007199254740993.0", "parse-error"],
+    [parseJsonc('{"limit": 1 }'), "oc://openclaw.json/limit", "9.007199254740993e15", "parse-error"],
     [parseYaml("name: x\n"), "oc://X.yaml/name", "{}", "not-writable"],
     [parseMd("---\nname: x\n---\n"), "oc://X.md/[frontmatter]/name", "{}", "not-writable"],
   ])("rejects invalid JSON-value replacement at %s %s", (ast, uri, value, reason) => {
