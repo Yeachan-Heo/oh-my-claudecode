@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync } from 'fs';
+import { existsSync, writeFileSync } from 'fs';
 import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
 
@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 const { atomicWriteControl, mockFsPromises } = vi.hoisted(() => {
   const atomicWriteControl = {
     failCanonicalPath: undefined as string | undefined,
+    afterWrite: undefined as ((path: string) => void) | undefined,
     triggerReadPath: undefined as string | undefined,
     corruptSiblingPath: undefined as string | undefined,
     failOpenDirectory: undefined as string | undefined,
@@ -40,11 +41,14 @@ const { atomicWriteControl, mockFsPromises } = vi.hoisted(() => {
         data: string | Uint8Array,
         options?: Parameters<typeof actual.writeFile>[2],
       ) => {
+        const requested = atomicWriteControl.requestedPath(path);
         const target = atomicWriteControl.failCanonicalPath;
-        if (target && atomicWriteControl.requestedPath(path).startsWith(`${target}.`)) {
+        if (target && requested.startsWith(`${target}.`)) {
           throw new Error('injected_task_publication_interruption');
         }
-        return actual.writeFile(path, data, options);
+        const result = await actual.writeFile(path, data, options);
+        atomicWriteControl.afterWrite?.(requested);
+        return result;
       },
       open: async (
         path: string | URL,
@@ -7263,6 +7267,144 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(config.active_recovery).toBeUndefined();
       } finally {
         attestationFault.accept = false;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('recovers a persisted gate refusal from its durable terminal before replaying owned tasks', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('persisted-gate-refusal');
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        await mkdir(join(task2Path, '..'), { recursive: true });
+        await writeFile(task2Path, JSON.stringify({
+          id: '2',
+          subject: 'Late ordinary claim',
+          description: 'Claimed before the owner crash.',
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 1,
+          claim: {
+            owner: 'worker-1',
+            token: 'persisted-gate-claim-token',
+            leased_until: '2099-01-01T00:00:00.000Z',
+          },
+          created_at: new Date().toISOString(),
+        }));
+        const terminalPath = absPath(
+          cwd,
+          `${TeamPaths.recoveryRun(fixture.teamName, fixture.recoveryId, 'durable-gate-attempt')}.terminal`,
+        );
+        await mkdir(join(terminalPath, '..'), { recursive: true });
+        await writeFile(terminalPath, JSON.stringify({
+          recovery_id: fixture.recoveryId,
+          worker_name: 'worker-1',
+          replacement_generation: 1,
+          pane_attempt_id: 'durable-gate-attempt',
+          launch_attempt_id: 'attempt-worker-1',
+          launch_nonce: 'nonce-worker-1',
+          outcome: 'binary_attestation_failed',
+          cleanup_verified: true,
+          provider_pid: null,
+          error: 'worker_binary_attestation_failed:codex:binary_replaced',
+          written_at: new Date().toISOString(),
+        }));
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        expect(config.active_recovery).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps gate-side refusal settlement transient when claim signatures churn through every pass', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      let churning = false;
+      let churnVersion = 1;
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-settlement-churn');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        const spawnDefault = mocks.spawnOwnedWorkerInPane.getMockImplementation()!;
+        mocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (...args: unknown[]) => {
+          const spawned = await spawnDefault(...args);
+          await writeFile(task2Path, JSON.stringify({
+            id: '2',
+            subject: 'Late ordinary claim',
+            description: 'Claimed while the activation gate was waiting.',
+            status: 'in_progress',
+            owner: 'worker-1',
+            version: churnVersion,
+            claim: {
+              owner: 'worker-1',
+              token: `churn-${churnVersion}`,
+              leased_until: '2099-01-01T00:00:00.000Z',
+            },
+            created_at: new Date().toISOString(),
+          }));
+          churning = true;
+          return spawned;
+        });
+        atomicWriteControl.afterWrite = (writtenPath) => {
+          if (!churning) return;
+          if (writtenPath !== task2Path && !writtenPath.startsWith(`${task2Path}.`)) return;
+          churnVersion += 1;
+          writeFileSync(writtenPath, JSON.stringify({
+            id: '2',
+            subject: 'Late ordinary claim',
+            description: 'Claimed while the activation gate was waiting.',
+            status: 'in_progress',
+            owner: 'worker-1',
+            version: churnVersion,
+            claim: {
+              owner: 'worker-1',
+              token: `churn-${churnVersion}`,
+              leased_until: '2099-01-01T00:00:00.000Z',
+            },
+            created_at: new Date().toISOString(),
+          }));
+        };
+        mocks.recoveryGateExit = 'attestation-failed';
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(churnVersion).toBe(4);
+        expect(JSON.parse(await readFile(task2Path, 'utf8'))).toMatchObject({
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 4,
+        });
+        expect(readRecoveryOutcome(cwd, fixture.requestId)?.kind).not.toBe('final');
+        expect(JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8')).active_recovery)
+          .toMatchObject({ recovery_id: fixture.recoveryId });
+
+        churning = false;
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const settled = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(settled).toMatchObject({ status: 'pending', version: 5 });
+        expect(settled.owner).toBeUndefined();
+        expect(settled.claim).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+        expect(JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8')).active_recovery)
+          .toBeUndefined();
+      } finally {
+        churning = false;
+        atomicWriteControl.afterWrite = undefined;
+        mocks.recoveryGateExit = 'none';
         vi.unstubAllEnvs();
       }
     });

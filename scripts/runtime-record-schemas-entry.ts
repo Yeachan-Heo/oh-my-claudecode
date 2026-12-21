@@ -22,6 +22,28 @@ const recoveryGateRefusalTerminalSchema = z.object({
   written_at: z.string().refine(value => Number.isFinite(Date.parse(value))),
 });
 
+
+const exactText = z.string().min(1).refine(value => value === value.trim());
+const finiteTimestamp = z.string().refine(value => Number.isFinite(Date.parse(value)));
+const workerLaunchIdentityShape = {
+  schema_version: z.literal(1),
+  attempt_id: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i),
+  nonce: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i),
+  instance_id: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i),
+  team_name: exactText,
+  worker_name: exactText,
+  pane_id: exactText,
+  provider: z.enum(['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity']),
+  created_at: finiteTimestamp,
+};
+const workerLaunchBinaryAttestationFailureSchema = z.object({
+  ...workerLaunchIdentityShape,
+  kind: z.literal('worker_launch_binary_attestation_failed'),
+  error: z.string().min(1),
+  authority_digest: z.string().regex(/^[0-9a-f]{64}$/),
+  written_at: finiteTimestamp,
+});
+
 export function parseRecoveryPaneSplit(value: unknown): { pane_id: string | null } | null {
   const parsed = recoveryPaneSplitSchema.safeParse(value);
   return parsed.success ? parsed.data : null;
@@ -50,5 +72,24 @@ export function parseRecoveryGateRefusalTerminal(value: unknown): {
   written_at: string;
 } | null {
   const parsed = recoveryGateRefusalTerminalSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
+export function parseWorkerLaunchBinaryAttestationFailure(value: unknown): {
+  schema_version: 1;
+  attempt_id: string;
+  nonce: string;
+  instance_id: string;
+  team_name: string;
+  worker_name: string;
+  pane_id: string;
+  provider: 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  created_at: string;
+  kind: 'worker_launch_binary_attestation_failed';
+  error: string;
+  authority_digest: string;
+  written_at: string;
+} | null {
+  const parsed = workerLaunchBinaryAttestationFailureSchema.safeParse(value);
   return parsed.success ? parsed.data : null;
 }

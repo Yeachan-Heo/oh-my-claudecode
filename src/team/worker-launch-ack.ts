@@ -12,6 +12,7 @@ import { isValidTeamInstanceId, type TeamInstanceId } from './types.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
+import { parseWorkerLaunchBinaryAttestationFailure } from './runtime-record-schemas.generated.js';
 import { checkHostLoadGate } from '../lib/host-load-gate.js';
 import { isHerdrPaneId } from './pane-id.js';
 import { assertWorkerBinaryAttested, isWorkerBinaryAttestation, type WorkerBinaryAttestation } from './binary-attestation.js';
@@ -2012,36 +2013,12 @@ export async function isWorkerLaunchProviderStarted(attempt: WorkerLaunchAttempt
   return (await readValidProviderStarted(attempt)) !== null;
 }
 
-function isValidWorkerLaunchBinaryAttestationFailure(
-  value: unknown,
-): value is WorkerLaunchIdentity & {
-  kind: 'worker_launch_binary_attestation_failed';
-  error: string;
-  authority_digest: string;
-  written_at: string;
-} {
-  if (!isValidIdentity(value)) return false;
-  const record = value as Partial<{
-    kind: string;
-    error: unknown;
-    authority_digest: unknown;
-    written_at: unknown;
-  }>;
-  return record.kind === 'worker_launch_binary_attestation_failed'
-    && typeof record.error === 'string'
-    && record.error.length > 0
-    && typeof record.authority_digest === 'string'
-    && /^[0-9a-f]{64}$/.test(record.authority_digest)
-    && typeof record.written_at === 'string'
-    && Number.isFinite(Date.parse(record.written_at));
-}
-
 export async function readWorkerLaunchBinaryAttestationFailure(attempt: WorkerLaunchAttempt): Promise<string | null> {
   const failure = await readJson(`${attempt.startedPath}.binary-attestation-failed`);
-  if (failure.kind !== 'value'
-    || !isValidWorkerLaunchBinaryAttestationFailure(failure.value)
-    || !identityMatches(failure.value, attempt)) return null;
-  return failure.value.error;
+  if (failure.kind !== 'value') return null;
+  const parsed = parseWorkerLaunchBinaryAttestationFailure(failure.value);
+  if (!parsed || !identityMatches(parsed, attempt)) return null;
+  return parsed.error;
 }
 
 function isDeterministicTransportPath(expectedPath: string, candidate: unknown, fileName: string): candidate is string {

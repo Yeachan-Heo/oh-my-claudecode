@@ -16,7 +16,7 @@
  * assignTask, resumeTeam as discrete operations driven by the caller.
  */
 
-import { join, resolve } from "path";
+import { dirname, join, resolve } from "path";
 import { existsSync } from "fs";
 import {
   link,
@@ -3101,6 +3101,56 @@ async function paneProvenDead(ownership: WorkerPaneOwnership | null): Promise<bo
  */
 const unpersistedRecoveryPaneIds = new Map<string, string>();
 
+async function hasPersistedRecoveryGateRefusal(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  workerName: string,
+  replacementGeneration: number,
+): Promise<boolean> {
+  const activationRoot = dirname(
+    dirname(
+      absPath(
+        input.cwd,
+        TeamPaths.recoveryRun(input.teamName, recoveryId, "run"),
+      ),
+    ),
+  );
+  const paneAttempts = await readdir(activationRoot).catch(
+    (error: NodeJS.ErrnoException): string[] => {
+      if (error.code === "ENOENT") return [];
+      throw new Error("worker_cleanup_incomplete");
+    },
+  );
+  for (const paneAttemptId of paneAttempts) {
+    const raw = await readFile(
+      absPath(
+        input.cwd,
+        `${TeamPaths.recoveryRun(input.teamName, recoveryId, paneAttemptId)}.terminal`,
+      ),
+      "utf8",
+    ).catch((error: NodeJS.ErrnoException): string | null => {
+      if (error.code === "ENOENT") return null;
+      throw new Error("worker_cleanup_incomplete");
+    });
+    if (raw === null) continue;
+    let terminal: ReturnType<typeof parseRecoveryGateRefusalTerminal> = null;
+    try {
+      terminal = parseRecoveryGateRefusalTerminal(JSON.parse(raw));
+    } catch {
+      terminal = null;
+    }
+    if (
+      terminal &&
+      terminal.recovery_id === recoveryId &&
+      terminal.worker_name === workerName &&
+      terminal.replacement_generation === replacementGeneration &&
+      terminal.pane_attempt_id === paneAttemptId
+    )
+      return true;
+  }
+  return false;
+}
+
 async function readRecoveryPaneSplits(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
@@ -5307,6 +5357,18 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       recoveryId,
       replacementGeneration,
     );
+    if (
+      !refusalClaimSettlement &&
+      (await hasPersistedRecoveryGateRefusal(
+        input,
+        recoveryId,
+        input.workerName,
+        attempt.replacement_generation,
+      ))
+    ) {
+      refusalClaimSettlement = true;
+      await recordRecoveryRefusalSettlement(input, recoveryId);
+    }
     const originalPaneId = existingAttempt?.original_pane_id ?? worker.pane_id;
     const sagaInput: RecoverySagaInput = {
       requestId: input.requestId,
