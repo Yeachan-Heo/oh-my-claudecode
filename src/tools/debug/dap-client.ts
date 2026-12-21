@@ -224,8 +224,6 @@ export class DapClient {
   dispose(): Promise<void> {
     this.disposing ??= (async () => {
       this.close(`DAP adapter ${this.name} was disposed`);
-      this.writer.destroy();
-      this.reader.destroy();
       if (this.socketDir) rmSync(this.socketDir, { recursive: true, force: true });
       await this.stopChild();
     })();
@@ -335,6 +333,8 @@ export class DapClient {
     // The client owns the adapter, so a closed transport must not leave a live child or its pipes behind (a tcp or socket
     // adapter can keep its server running after the connection ends, and a descendant can hold stderr open).
     destroyChildPipes(this.child);
+    this.reader.destroy();
+    this.writer.destroy();
     void this.stopChild();
   }
 
@@ -489,11 +489,28 @@ async function connectWithRetry(open: () => Socket, child: ChildProcess, name: s
     const socket = open();
     try {
       await new Promise<void>((resolve, reject) => {
-        socket.once('error', reject);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          socket.destroy();
+          reject(new Error('deadline passed'));
+          return;
+        }
+        // A full accept backlog can leave connect() pending without error, so the deadline applies to the attempt itself.
+        const timer = setTimeout(() => {
+          socket.destroy();
+          reject(new Error('deadline passed'));
+        }, remaining);
+        timer.unref();
+        const onError = (error: Error): void => {
+          clearTimeout(timer);
+          reject(error);
+        };
         socket.once('connect', () => {
-          socket.off('error', reject);
+          clearTimeout(timer);
+          socket.off('error', onError);
           resolve();
         });
+        socket.once('error', onError);
       });
       return socket;
     } catch {

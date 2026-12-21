@@ -18,7 +18,7 @@ if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
 if (args.includes('--stay-after-disconnect') || args.includes('--silent-disconnect')) setInterval(() => {}, 1000);
 // A descendant that inherits stderr keeps the pipe open after this adapter exits.
 const grandchildPidFile = option('--grandchild-pid-file');
-if (grandchildPidFile !== undefined) {
+if (grandchildPidFile !== undefined && !args.includes('--hand-off-socket')) {
   spawn(
     process.execPath,
     ['-e', 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)', grandchildPidFile],
@@ -52,6 +52,15 @@ function serve(input, output) {
       case 'initialize':
         respond(request, { supportsConfigurationDoneRequest: true });
         emit('initialized');
+        if (args.includes('--hand-off-socket')) {
+          spawn(
+            process.execPath,
+            ['-e', 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)', option('--grandchild-pid-file')],
+            { stdio: ['ignore', input, 'inherit'] },
+          );
+          setTimeout(() => process.exit(0), 50);
+          return;
+        }
         if (args.includes('--close-connection')) {
           setTimeout(() => {
             input.destroy();

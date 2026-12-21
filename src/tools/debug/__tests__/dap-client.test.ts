@@ -400,6 +400,33 @@ describe('DAP client over tcp', () => {
   );
 
   it(
+    'destroys the transport on automatic closure when a descendant holds the socket',
+    async () => {
+      const pidFile = join(work, 'holder.pid');
+      const client = await start(
+        spec('handoff', [fakePath, '--port', PORT_PLACEHOLDER, '--hand-off-socket', '--grandchild-pid-file', pidFile], 'tcp'),
+      );
+      await client.request('initialize', {});
+      await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 5_000 });
+      const holder = Number(readFileSync(pidFile, 'utf8'));
+
+      try {
+        await vi.waitFor(() => expect(client.isClosed).toBe(true), { timeout: 5_000 });
+        const internals = client as unknown as { reader: { destroyed: boolean }; writer: { destroyed: boolean } };
+        expect(internals.reader.destroyed).toBe(true);
+        expect(internals.writer.destroyed).toBe(true);
+      } finally {
+        try {
+          process.kill(holder, 'SIGKILL');
+        } catch {
+          // The holder already exited.
+        }
+      }
+    },
+    10_000,
+  );
+
+  it(
     'kills an adapter that never accepts a connection and waits for it to exit',
     async () => {
       const pidFile = join(work, 'never.pid');

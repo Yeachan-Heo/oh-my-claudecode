@@ -157,10 +157,16 @@ export class DebugSession {
     if (text.length === 0) return;
     let bytes = Buffer.from(text, 'utf8');
     if (bytes.length > MAX_OUTPUT_BYTES) {
-      // Keep only the bounded tail of an oversized event, so the discarded prefix is not pinned by a subarray.
+      // Keep only the bounded tail of an oversized event, so the discarded prefix is not pinned. Older output is
+      // dropped entirely: after a character-boundary cut the tail is a contiguous suffix, and older chunks are not.
       let cut = bytes.length - MAX_OUTPUT_BYTES;
       while (cut < bytes.length && (bytes[cut] & 0xc0) === 0x80) cut++;
       bytes = Buffer.from(bytes.subarray(cut));
+      this.outputChunks = [bytes];
+      this.outputStart = 0;
+      this.outputHeadOffset = 0;
+      this.outputBytes = bytes.length;
+      return;
     }
     this.outputChunks.push(bytes);
     this.outputBytes += bytes.length;

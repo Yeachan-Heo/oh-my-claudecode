@@ -147,6 +147,17 @@ describe('debug session', () => {
     expect(session.outputText().endsWith('tail')).toBe(true);
   });
 
+  it('drops older output when an oversized event is cut on a character boundary', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'old' } });
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: '😀' + 'a'.repeat(131_069) } });
+
+    // The cut drops the 4-byte emoji, and the retained tail must not be preceded by older output.
+    expect(session.outputText()).toBe('a'.repeat(131_069));
+  });
+
   it('trims one output event larger than the cap to its newest bytes', async () => {
     const session = await DebugSession.open(spec);
     setActiveSession(session);
