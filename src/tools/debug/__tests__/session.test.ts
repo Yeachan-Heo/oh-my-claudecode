@@ -321,6 +321,19 @@ describe('debug session', () => {
     expect(currentSession()).toBeNull();
   });
 
+  it('marks the session terminated when the client closes without a DAP event', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+    session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
+
+    await session.client.dispose();
+
+    expect(session.state).toBe('terminated');
+    expect(session.stoppedThreadId).toBeUndefined();
+    expect(session.stopReason).toBeUndefined();
+    expect(session.isLive).toBe(false);
+  });
+
   it('does not leave a rejected fire-and-forget disposal unhandled', async () => {
     const session = await DebugSession.open(spec);
     setActiveSession(session);

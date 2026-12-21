@@ -611,4 +611,25 @@ describe('DAP client over a socket', () => {
 
     expect(existsSync(join(tmpdir(), created[0]))).toBe(false);
   });
+
+  it(
+    'cleans up a socket launch that never listens',
+    async () => {
+      const before = socketDirs();
+      const pidFile = join(work, 'socket-never.pid');
+      await expect(
+        spawnDapClient(
+          spec(
+            'socket-never',
+            [fakePath, '--socket', SOCKET_PLACEHOLDER, '--never-listen', '--ignore-sigterm', '--pid-file', pidFile],
+            'socket',
+          ),
+        ),
+      ).rejects.toThrow('did not accept a connection within');
+
+      expect(isRunning(adapterPid(pidFile))).toBe(false);
+      expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
+    },
+    20_000,
+  );
 });

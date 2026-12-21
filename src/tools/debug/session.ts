@@ -76,9 +76,19 @@ export class DebugSession {
   /** Start the adapter. The session routes the adapter's events to itself from the first one. */
   static async open(spec: DapSpawnSpec): Promise<DebugSession> {
     let session: DebugSession | null = null;
-    const client = await spawnDapClient(spec, { onEvent: (event) => session?.handleEvent(event) });
+    const client = await spawnDapClient(spec, {
+      onEvent: (event) => session?.handleEvent(event),
+      onClose: () => session?.handleClientClosed(),
+    });
     session = new DebugSession(spec.name, spec.cwd, client);
     return session;
+  }
+
+  /** The client closed for good: no later stop or output can arrive, so do not keep reporting a live program. */
+  private handleClientClosed(): void {
+    this.state = 'terminated';
+    this.stoppedThreadId = undefined;
+    this.stopReason = undefined;
   }
 
   touch(): void {

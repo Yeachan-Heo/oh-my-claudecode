@@ -56,6 +56,8 @@ export interface DapSpawnSpec {
 
 export interface DapClientOptions {
   onEvent?: (event: DapEvent) => void;
+  /** Called once when the transport/child closes for good, so the owner can retire its state. */
+  onClose?: () => void;
 }
 
 interface DapMessage {
@@ -98,6 +100,7 @@ export class DapClient {
   private readonly child: ChildProcess;
   private readonly socketDir: string | null;
   private readonly onEvent: ((event: DapEvent) => void) | undefined;
+  private readonly onClose: (() => void) | undefined;
   private buffer: Buffer = Buffer.alloc(0);
   private bufferStart = 0;
   private bufferEnd = 0;
@@ -131,6 +134,7 @@ export class DapClient {
     this.child = child;
     this.socketDir = socketDir;
     this.onEvent = options.onEvent;
+    this.onClose = options.onClose;
     this.stderrTail = initialStderrTail;
     reader.on('data', (chunk: Buffer) => this.handleData(chunk));
     reader.on('error', (error: Error) => this.close(`DAP transport failed: ${error.message}`));
@@ -367,6 +371,11 @@ export class DapClient {
     }
     this.pending.clear();
     for (const waiter of this.waiters.splice(0)) waiter.reject(new Error(reason));
+    try {
+      this.onClose?.();
+    } catch {
+      // An observer must not block teardown.
+    }
     // The client owns the adapter, so a closed transport must not leave a live child or its pipes behind (a tcp or socket
     // adapter can keep its server running after the connection ends, and a descendant can hold stderr open).
     destroyChildPipes(this.child);
