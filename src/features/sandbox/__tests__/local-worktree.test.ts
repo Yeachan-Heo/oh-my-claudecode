@@ -546,8 +546,10 @@ describe('local_worktree sandbox provider', () => {
     expect(Date.now() - started).toBeLessThan(2500);
     expect(existsSync(startedMarker)).toBe(true);
     // And the filter must be killed with git's process group instead of finishing on its own.
-    await new Promise((resolve) => setTimeout(resolve, 3500));
-    expect(existsSync(finishedMarker)).toBe(false);
+    if (process.platform !== 'win32' && existsSync('/usr/bin/setsid')) {
+      await new Promise((resolve) => setTimeout(resolve, 3500));
+      expect(existsSync(finishedMarker)).toBe(false);
+    }
   });
 
   it('rejects a fork of an unknown snapshot', () => {
