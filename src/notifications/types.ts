@@ -20,7 +20,16 @@ export type NotificationEvent =
   | "escalation"
   | "compact-start"
   | "human-ask"
-  | "cron-output";
+  | "cron-output"
+  | "git-commit"
+  | "git-branch"
+  | "tmux-stale"
+  | "tmux-keyword"
+  | "github-pr"
+  | "github-run"
+  | "github-status"
+  | "ws-event"
+  | "deploy-drift";
 
 /** Supported notification platforms */
 export type NotificationPlatform =
@@ -201,6 +210,15 @@ export interface NotificationConfig {
     "compact-start"?: EventNotificationConfig;
     "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;
+    "git-commit"?: EventNotificationConfig;
+    "git-branch"?: EventNotificationConfig;
+    "tmux-stale"?: EventNotificationConfig;
+    "tmux-keyword"?: EventNotificationConfig;
+    "github-pr"?: EventNotificationConfig;
+    "github-run"?: EventNotificationConfig;
+    "github-status"?: EventNotificationConfig;
+    "ws-event"?: EventNotificationConfig;
+    "deploy-drift"?: EventNotificationConfig;
   };
 }
 

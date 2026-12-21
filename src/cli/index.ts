@@ -139,6 +139,7 @@ import { mcpCommand } from './commands/mcp-registry.js';
 import { mobileCommand } from './commands/mobile.js';
 import { registerTermCommand } from './commands/term.js';
 import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
+import { eventWatchCommand } from './commands/event-watch.js';
 import { relayCommand } from './commands/relay.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
@@ -2795,6 +2796,7 @@ if (process.env.OMC_TEAM_REPORT === '1') program.addCommand(teamReportCommand())
 program.addCommand(factoryCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
+program.addCommand(eventWatchCommand());
 program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
 program.addCommand(acpCommand());

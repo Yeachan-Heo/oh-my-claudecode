@@ -484,6 +484,25 @@ export function formatAskUserQuestion(payload: NotificationPayload): string {
   return lines.join("\n");
 }
 
+const WATCH_EVENT_TITLES: Record<string, string> = {
+  "git-commit": "Git commit",
+  "git-branch": "Git branch",
+  "tmux-stale": "tmux pane unchanged",
+  "tmux-keyword": "tmux keyword",
+  "github-pr": "GitHub pull request",
+  "github-run": "GitHub workflow run",
+  "github-status": "GitHub status",
+  "ws-event": "Websocket event",
+  "deploy-drift": "Plugin deploy drift",
+};
+
+/** Event-watch notification: title, project and the detail line. */
+function formatWatchEvent(payload: NotificationPayload): string {
+  const title = WATCH_EVENT_TITLES[payload.event] ?? payload.event;
+  const head = payload.projectName ? `**${title}** (${payload.projectName})` : `**${title}**`;
+  return [head, payload.contextSummary ?? ""].filter((line) => line !== "").join("\n");
+}
+
 /**
  * Wraps arbitrary text in a code block. Plain text such as script output or a
  * human question is not Markdown: a single `_` or `*` makes Telegram's Markdown
@@ -527,6 +546,16 @@ export function formatNotification(payload: NotificationPayload): string {
       return formatAgentCall(payload);
     case "cron-output":
       return formatCronOutput(payload);
+    case "git-commit":
+    case "git-branch":
+    case "tmux-stale":
+    case "tmux-keyword":
+    case "github-pr":
+    case "github-run":
+    case "github-status":
+    case "ws-event":
+    case "deploy-drift":
+      return formatWatchEvent(payload);
     default:
       return payload.message || `Event: ${payload.event}`;
   }
