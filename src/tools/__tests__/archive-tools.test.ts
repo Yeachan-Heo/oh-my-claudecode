@@ -40,8 +40,8 @@ function crc32(data: Buffer): number {
 interface ZipSpec {
   name: string;
   data?: string;
-  /** 0 = stored, 8 = deflate. */
-  method?: 0 | 8;
+  /** 0 = stored, 8 = deflate. Any other number is written through, for the unsupported-method check. */
+  method?: number;
   /** General purpose flags; bit 0 marks the entry as encrypted. */
   flags?: number;
   /** Written in the central directory instead of the real uncompressed size. */
@@ -56,6 +56,8 @@ interface ZipSpec {
   localName?: string;
   /** Written in the local header instead of the real CRC. */
   localCrc?: number;
+  /** Written in the central directory instead of the real CRC. */
+  centralCrc?: number;
   /** Written in the local header instead of the real uncompressed size. */
   localSize?: number;
   /** Sizes go into a ZIP64 extra field of the central record; the 32-bit fields hold 0xFFFFFFFF. */
@@ -81,7 +83,7 @@ function buildZip(specs: ZipSpec[], options: { zip64?: boolean } = {}): Buffer {
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(flags, 6);
     local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(spec.localCrc ?? crc, 14);
+    local.writeUInt32LE(spec.localCrc ?? spec.centralCrc ?? crc, 14);
     local.writeUInt32LE(spec.localCompressedSize ?? stored.length, 18);
     local.writeUInt32LE(spec.localSize ?? raw.length, 22);
     local.writeUInt16LE(localName.length, 26);
@@ -101,7 +103,7 @@ function buildZip(specs: ZipSpec[], options: { zip64?: boolean } = {}): Buffer {
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(flags, 8);
     central.writeUInt16LE(spec.centralMethod ?? method, 10);
-    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(spec.centralCrc ?? crc, 16);
     central.writeUInt32LE(spec.zip64Sizes ? 0xffffffff : stored.length, 20);
     central.writeUInt32LE(spec.zip64Sizes ? 0xffffffff : (spec.centralSize ?? raw.length), 24);
     central.writeUInt16LE(name.length, 28);
@@ -218,6 +220,55 @@ describe('archive_read on a zip archive', () => {
     expect(result.text).not.toContain('hidden');
   });
 
+  it('refuses an unsupported compression method before it reads the entry data', async () => {
+    // The method is checked before the data: with a huge advertised compressed size, reading first would end in
+    // 'Invalid ZIP archive' (the data does not fit the file), not in the unsupported-method error.
+    const bzip = writeArchive(
+      'bzip.zip',
+      buildZip([
+        {
+          name: 'data.bin',
+          data: 'x',
+          method: 12,
+          flags: 8,
+          localCrc: 0,
+          localSize: 0,
+          localCompressedSize: 0,
+          zip64Sizes: true,
+          centralCompressedSize: 2 ** 50,
+        },
+      ]),
+    );
+    const result = await readTool({ path: bzip, entry: 'data.bin' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/unsupported compression method \(12\)/);
+    expect(result.text).not.toMatch(/Invalid ZIP archive/);
+  });
+
+  it('refuses a stored entry whose bytes do not match the CRC in the directory', async () => {
+    const bad = writeArchive('bad-crc-stored.zip', buildZip([{ name: 'a.txt', data: 'alpha', centralCrc: 0x12345678 }]));
+    const result = await readTool({ path: bad, entry: 'a.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/checksum/i);
+  });
+
+  it('refuses a deflated entry whose bytes do not match the CRC in the directory', async () => {
+    const bad = writeArchive(
+      'bad-crc-deflated.zip',
+      buildZip([{ name: 'a.txt', data: 'alpha', method: 8, centralCrc: 0x12345678 }]),
+    );
+    const result = await readTool({ path: bad, entry: 'a.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/checksum/i);
+  });
+
+  it('returns an entry whose bytes match the CRC in the directory', async () => {
+    const good = writeArchive('good-crc.zip', buildZip([{ name: 'a.txt', data: 'alpha', method: 8 }]));
+    const result = await readTool({ path: good, entry: 'a.txt' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('alpha');
+  });
+
   it('refuses a ZIP64 compressed size the archive cannot hold, before it allocates a buffer for it', async () => {
     // The data descriptor flag lets the local header leave the sizes at zero, so the central size is the only claim.
     const oversized = writeArchive(
@@ -273,6 +324,56 @@ describe('archive_read on a zip archive', () => {
     const plain = writeArchive('notes.rar', Buffer.from('not an archive'));
     const result = await readTool({ path: plain });
     expect(result.isError).toBe(true);
+  });
+});
+
+describe('archive_read paging', () => {
+  it('pages a newline-heavy entry without splitting the whole file', async () => {
+    const blank = writeArchive('blank-lines.zip', buildZip([{ name: 'blank.txt', data: '\n'.repeat(200_000) }]));
+    const first = await readTool({ path: blank, entry: 'blank.txt' });
+    expect(first.isError).toBe(false);
+    // One byte per line: the page stops at PAGE_BYTES and names the line it reached, of the real line count.
+    expect(first.text).toContain('of 200000]');
+    expect(first.text).toContain('next offset 31744');
+    expect(Buffer.byteLength(first.text)).toBeLessThan(32 * 1024);
+
+    const late = await readTool({ path: blank, entry: 'blank.txt', offset: 199_998, limit: 5 });
+    expect(late.isError).toBe(false);
+    expect(late.text).not.toContain('[more:');
+  });
+
+  it('pages lines by offset and limit and strips CRLF', async () => {
+    const lines = writeArchive(
+      'lines.zip',
+      buildZip([{ name: 'lines.txt', data: Array.from({ length: 11 }, (_, i) => `line${i}\r`).join('\n') }]),
+    );
+    const page = await readTool({ path: lines, entry: 'lines.txt', offset: 8, limit: 2 });
+    expect(page.isError).toBe(false);
+    expect(page.text).toContain('line8');
+    expect(page.text).toContain('line9');
+    expect(page.text).not.toContain('line10');
+    expect(page.text).toContain('[more: next offset 10 of 11]');
+    const last = await readTool({ path: lines, entry: 'lines.txt', offset: 10 });
+    expect(last.text).toContain('line10');
+    expect(last.text).not.toContain('[more:');
+    const past = await readTool({ path: lines, entry: 'lines.txt', offset: 11 });
+    expect(past.isError).toBe(false);
+    expect(past.text).not.toContain('line10');
+    expect(past.text).not.toContain('[more:');
+  });
+
+  it('cuts a single line longer than a page and moves on past it', async () => {
+    const long = writeArchive(
+      'long-line.zip',
+      buildZip([{ name: 'long.txt', data: `${'A'.repeat(40_000)}\nend\n` }]),
+    );
+    const first = await readTool({ path: long, entry: 'long.txt' });
+    expect(first.isError).toBe(false);
+    expect(first.text).toContain('A'.repeat(1000));
+    expect(first.text).toContain('bytes cut]');
+    expect(first.text).toContain('[more: next offset 1 of 2]');
+    const second = await readTool({ path: long, entry: 'long.txt', offset: 1 });
+    expect(second.text).toContain('end');
   });
 });
 

@@ -26,6 +26,25 @@ const ZIP_FLAG_ENCRYPTED = 0x0001;
 const ZIP_FLAG_DATA_DESCRIPTOR = 0x0008;
 const ZIP_FLAG_UTF8_NAME = 0x0800;
 
+// The CRC-32 table of the zip format (IEEE 802.3, the polynomial zlib uses). Built once, so a check of an entry costs
+// one pass over its bytes and no allocation.
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+/** The CRC-32 of the bytes, as the zip directory records it. */
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let at = 0; at < bytes.length; at++) crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ bytes[at]) & 0xff];
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
 export type ArchiveFormat = 'zip';
 
 /** One entry of an archive. `read` returns the bytes of a file entry. */
@@ -342,6 +361,11 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
     throw new Error(`Archive entry is encrypted and cannot be read: ${shortName(record.name)}`);
   }
   if (record.size > MAX_ENTRY_BYTES) throw entryLimitError(record.name);
+  // The method is checked before any of the data is read: a stub entry may advertise a compressed size near the
+  // archive limit, and allocating it only to refuse the method would waste the whole buffer.
+  if (record.method !== 0 && record.method !== 8) {
+    throw new Error(`Archive entry uses an unsupported compression method (${record.method}): ${shortName(record.name)}`);
+  }
 
   const local = await readExact(handle, record.localOffset, 30);
   if (local.readUInt32LE(0) !== ZIP_LOCAL_FILE) throw invalidZip();
@@ -376,10 +400,8 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
 
   if (record.method === 0) {
     if (record.compressedSize !== record.size) throw sizeMismatch(record.name);
+    if (crc32(packed) !== record.crc32) throw checksumMismatch(record.name);
     return packed;
-  }
-  if (record.method !== 8) {
-    throw new Error(`Archive entry uses an unsupported compression method (${record.method}): ${shortName(record.name)}`);
   }
   const result = (await runInWorker(
     'inflate',
@@ -388,6 +410,7 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
   )) as InflateResult;
   if ('overLimit' in result) throw entryLimitError(record.name);
   if (result.data.length !== record.size) throw sizeMismatch(record.name);
+  if (crc32(result.data) !== record.crc32) throw checksumMismatch(record.name);
   return result.data;
 }
 
@@ -405,4 +428,8 @@ function entryLimitError(name: string): Error {
 
 function sizeMismatch(name: string): Error {
   return new Error(`Archive entry does not match its size in the archive directory: ${name.slice(0, 120)}`);
+}
+
+function checksumMismatch(name: string): Error {
+  return new Error(`Archive entry does not match its checksum in the archive directory: ${shortName(name)}`);
 }
