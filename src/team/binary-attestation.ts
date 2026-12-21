@@ -195,6 +195,8 @@ export function verifyAttestation(attestation: WorkerBinaryAttestation): void {
     fresh.realpath !== attestation.realpath ||
     fresh.dev !== attestation.dev ||
     fresh.ino !== attestation.ino ||
+    fresh.uid !== attestation.uid ||
+    fresh.mode !== attestation.mode ||
     fresh.size !== attestation.size ||
     fresh.mtimeNs !== attestation.mtimeNs ||
     !sameChain
@@ -251,8 +253,9 @@ export function attestWorkerBinary(agentType: string, binaryPath: string): Worke
 export function assertWorkerBinaryAttested(
   agentType: string,
   attestation: WorkerBinaryAttestation | undefined,
+  enabled: boolean = isWorkerBinaryAttestEnabled(),
 ): void {
-  if (!isWorkerBinaryAttestEnabled()) return;
+  if (!enabled) return;
   if (!attestation) {
     throw attestationFailure(agentType, new BinaryAttestationRefusedError('attestation_missing'));
   }
