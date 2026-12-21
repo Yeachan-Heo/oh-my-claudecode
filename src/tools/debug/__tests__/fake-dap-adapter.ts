@@ -1,14 +1,16 @@
 // The fake DAP adapter that the DAP client tests run against: a Node script that speaks DAP over stdio. With
 // `--port <n>` or `--socket <path>` it speaks the same protocol over a loopback port or a unix socket it listens on, after
 // `--listen-after-ms <n>`; `--pre-connect-log-bytes <n>` writes that many bytes to stderr before it listens. `--pid-file
-// <path>` records its pid, `--hang-before-listen` stays alive without listening, and `--exit-before-listen-ms <n>` exits
-// before listening. Tests write it to a file and start it with node.
+// <path>` records its pid, `--hang-before-listen` stays alive without listening, `--exit-before-listen-ms <n>` exits
+// before listening, and `--orphan-stdout-ms <n>` leaves a child holding stdout after the adapter exits. Tests write it to
+// a file and start it with node.
 //
 // Requests it handles: initialize (answers, then emits initialized), disconnect (answers, then exits), x-exit (answers,
 // then exits at once), x-invalid-frame (writes a framed JSON null, then answers), x-reverse (answers, sends a reverse
 // request, and emits reverse-answered with the success of its answer). Any other request is answered with an error.
 
 export const FAKE_ADAPTER = String.raw`
+import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 const args = process.argv.slice(2);
@@ -84,6 +86,11 @@ const listenPort = option('--port');
 const listenSocket = option('--socket');
 const pidFile = option('--pid-file');
 if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
+const orphanStdoutMs = option('--orphan-stdout-ms');
+if (orphanStdoutMs !== undefined) {
+  spawn(process.execPath, ['-e', 'setTimeout(() => {}, ' + Number(orphanStdoutMs) + ')'], { stdio: ['ignore', 'inherit', 'inherit'] });
+  process.exit(0);
+}
 const exitBeforeListenMs = option('--exit-before-listen-ms');
 if (option('--hang-before-listen') !== undefined) {
   setInterval(() => {}, 1000);

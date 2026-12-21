@@ -417,4 +417,19 @@ describe('finding an adapter command', () => {
       setEnv('PATH', savedPath);
     }
   });
+
+  it.skipIf(process.platform === 'win32')('resolves an empty PATH entry against the requested cwd', () => {
+    const cwd = join(work, 'empty-path-cwd');
+    mkdirSync(cwd, { recursive: true });
+    const exe = join(cwd, 'fakegdb');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    const savedPath = process.env.PATH;
+    setEnv('PATH', '');
+    try {
+      expect(findExecutable('fakegdb', cwd)).toBe(exe);
+    } finally {
+      setEnv('PATH', savedPath);
+    }
+  });
 });

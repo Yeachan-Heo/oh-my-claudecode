@@ -166,6 +166,13 @@ describe('DAP client over stdio', () => {
     await expect(client.request('initialize', {})).rejects.toThrow(/exited \(code 3\).*missing module/);
   });
 
+  it('closes a connection when the adapter exits but a descendant keeps stdout open', async () => {
+    const client = await start(spec('orphan', [fakePath, '--orphan-stdout-ms', '5000']));
+
+    await expect(client.request('initialize', {})).rejects.toThrow(/exited \(code 0\)/);
+    expect(client.isClosed).toBe(true);
+  });
+
   it('keeps delivering events when the handler throws', async () => {
     const client = await startFake((event) => {
       if (event.event === 'initialized') throw new Error('handler failed');
