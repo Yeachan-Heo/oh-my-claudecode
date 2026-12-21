@@ -97,8 +97,10 @@ export interface FleetEntry {
   releasedAt: string | null;
   /** True while rearmFleetPr is finishing its label edits; the next round reconciles labels if it failed midway. */
   rearmPending?: boolean;
-  /** Operation token identifying the current repair claim. */
+  /** Operation token identifying the oldest outstanding repair claim. */
   rearmPendingToken?: string;
+  /** Additional outstanding repair claims when repairs overlap; all are retained until each finishes. */
+  repairTokens?: string[];
   /** True while a sweep's takeover-label removal is in flight; reconciliation restores/deletes the label if it failed midway. */
   releasePending?: boolean;
   /** Operation token pairing releasePending with its liveness lease. */
@@ -107,8 +109,10 @@ export interface FleetEntry {
   enrollmentPendingToken?: string;
   /** True while an escalation is in flight; needsHumanAt stays null until its label and comment complete. */
   escalationPending?: boolean;
-  /** In-flight escalation claim preserved when a rearm superseded its arm. */
+  /** In-flight escalation claim preserved when a rearm superseded its arm (legacy single-claim form). */
   supersededEscalation?: SupersededEscalationClaim;
+  /** Every in-flight escalation claim preserved when a rearm superseded its arm. */
+  supersededEscalations?: SupersededEscalationClaim[];
   /** PID of the process holding the pending escalation, so a crashed recorder can be recovered safely. */
   escalationOwnerPid?: number;
   /** Per-process-instance token, so a reused PID is not mistaken for the original recorder. */
@@ -154,11 +158,13 @@ const FleetEntrySchema = z.object({
   releasedAt: z.string().nullable(),
   rearmPending: z.boolean().optional(),
   rearmPendingToken: z.string().optional(),
+  repairTokens: z.array(z.string()).optional(),
   releasePending: z.boolean().optional(),
   releasePendingToken: z.string().optional(),
   enrollmentPendingToken: z.string().optional(),
   escalationPending: z.boolean().optional(),
   supersededEscalation: SupersededEscalationClaimSchema.optional(),
+  supersededEscalations: z.array(SupersededEscalationClaimSchema).optional(),
   escalationOwnerPid: z.number().int().optional(),
   escalationOwnerToken: z.string().optional(),
   escalationOwnerStart: z.string().optional(),
@@ -253,21 +259,59 @@ export function armIdentity(entry: Pick<FleetEntry, 'armToken' | 'armedAt'>): st
   return entry.armToken ?? entry.armedAt;
 }
 
-export function repairIdentity(entry: FleetEntry): string | undefined {
-  if (!entry.rearmPending) return undefined;
-  return entry.rearmPendingToken ?? armIdentity(entry);
+export function repairClaimTokens(entry: FleetEntry): string[] {
+  if (entry.rearmPending !== true) return [];
+  const tokens: string[] = [];
+  const add = (token: string | undefined): void => {
+    if (token !== undefined && !tokens.includes(token)) tokens.push(token);
+  };
+  add(entry.rearmPendingToken);
+  for (const token of entry.repairTokens ?? []) add(token);
+  if (tokens.length === 0) tokens.push(armIdentity(entry));
+  return tokens;
 }
 
-/** Clears the current repair claim only if it still belongs to the given operation token. */
+/** Adds an outstanding repair operation token without discarding older in-flight claims. */
+export function addRepairClaim(entry: FleetEntry, token: string): void {
+  const tokens = repairClaimTokens(entry);
+  if (!tokens.includes(token)) tokens.push(token);
+  entry.rearmPending = true;
+  entry.rearmPendingToken = tokens[0];
+  if (tokens.length > 1) entry.repairTokens = tokens;
+  else delete entry.repairTokens;
+}
+
+function removeRepairClaimToken(entry: FleetEntry, token: string | undefined): boolean {
+  const tokens = repairClaimTokens(entry);
+  const remaining = token === undefined ? [] : tokens.filter((candidate) => candidate !== token);
+  if (token !== undefined && remaining.length === tokens.length) return false;
+  if (remaining.length === 0) {
+    delete entry.rearmPending;
+    delete entry.rearmPendingToken;
+    delete entry.repairTokens;
+    delete entry.enrollmentPendingToken;
+  } else {
+    entry.rearmPendingToken = remaining[0];
+    if (remaining.length > 1) entry.repairTokens = remaining;
+    else delete entry.repairTokens;
+    if (entry.enrollmentPendingToken !== undefined && !remaining.includes(entry.enrollmentPendingToken)) {
+      delete entry.enrollmentPendingToken;
+    }
+  }
+  return true;
+}
+
+export function repairIdentity(entry: FleetEntry): string | undefined {
+  return repairClaimTokens(entry)[0];
+}
+
+/** Clears the given repair claim, or all claims when no token is passed, without discarding sibling claims. */
 export function clearRearmPending(ctx: FleetContext, key: string, token?: string): void {
   withFleetStateLock(ctx, () => {
     const state = readFleetState(ctx.stateDir);
     const current = state.prs[key];
     if (!current?.rearmPending) return;
-    if (token !== undefined && repairIdentity(current) !== token) return;
-    delete current.rearmPending;
-    delete current.rearmPendingToken;
-    delete current.enrollmentPendingToken;
+    if (!removeRepairClaimToken(current, token)) return;
     writeFleetState(ctx.stateDir, state);
   });
 }
@@ -277,12 +321,36 @@ export function clearEnrollmentPending(ctx: FleetContext, key: string, arm: stri
     const state = readFleetState(ctx.stateDir);
     const current = state.prs[key];
     if (!current?.rearmPending || current.takeover !== true || current.armToken !== arm
-      || current.enrollmentPendingToken !== arm || current.rearmPendingToken !== arm) return;
-    delete current.rearmPending;
-    delete current.rearmPendingToken;
+      || current.enrollmentPendingToken !== arm) return;
     delete current.enrollmentPendingToken;
+    removeRepairClaimToken(current, arm);
     writeFleetState(ctx.stateDir, state);
   });
+}
+
+function supersededClaimIdentity(claim: SupersededEscalationClaim): string {
+  return [claim.ownerPid, claim.ownerToken ?? '', claim.ownerStart ?? '', claim.pendingAt ?? '', claim.arm ?? ''].join('|');
+}
+
+/** All outstanding superseded escalation claims, including the legacy single-claim field. */
+export function supersededEscalationClaims(
+  entry: Pick<FleetEntry, 'supersededEscalation' | 'supersededEscalations'>,
+): SupersededEscalationClaim[] {
+  const claims: SupersededEscalationClaim[] = [];
+  const seen = new Set<string>();
+  for (const claim of [...(entry.supersededEscalation ? [entry.supersededEscalation] : []), ...(entry.supersededEscalations ?? [])]) {
+    const id = supersededClaimIdentity(claim);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    claims.push(claim);
+  }
+  return claims;
+}
+
+export function setSupersededEscalationClaims(entry: FleetEntry, claims: SupersededEscalationClaim[]): void {
+  delete entry.supersededEscalation;
+  if (claims.length === 0) delete entry.supersededEscalations;
+  else entry.supersededEscalations = claims;
 }
 
 export function activateEscalationToken(token: string): void {
@@ -371,8 +439,8 @@ export function releaseRepairLease(stateDir: string, token: string): void {
 }
 
 export function repairClaimActive(stateDir: string, entry: FleetEntry): boolean {
-  return entry.rearmPending === true && entry.rearmPendingToken !== undefined
-    && leaseFileOwnerAlive(repairLeasePath(stateDir, entry.rearmPendingToken), entry.rearmPendingToken, ACTIVE_REPAIR_TOKENS);
+  return entry.rearmPending === true && repairClaimTokens(entry).some((token) =>
+    leaseFileOwnerAlive(repairLeasePath(stateDir, token), token, ACTIVE_REPAIR_TOKENS));
 }
 
 export function escalationOwnerIdentityAlive(

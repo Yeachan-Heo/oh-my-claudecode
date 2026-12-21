@@ -3,6 +3,7 @@ import {
   FLEET_NEEDS_HUMAN_LABEL,
   FLEET_TAKEOVER_LABEL,
   FleetError,
+  addRepairClaim,
   clearRearmPending,
   createReleaseLease,
   createRepairLease,
@@ -12,6 +13,7 @@ import {
   releaseReleaseLease,
   releaseRepairLease,
   repairClaimActive,
+  repairClaimTokens,
   withFleetStateLock,
   writeFleetState,
   type FleetContext,
@@ -23,14 +25,32 @@ export function markRearmPending(ctx: FleetContext, key: string, holdLease = fal
     const state = readFleetState(ctx.stateDir);
     const current = state.prs[key];
     if (!current || current.rearmPending) return undefined;
-    current.rearmPending = true;
     const token = randomUUID();
-    current.rearmPendingToken = token;
+    addRepairClaim(current, token);
     delete current.enrollmentPendingToken;
     writeFleetState(ctx.stateDir, state);
     if (holdLease) createRepairLease(ctx.stateDir, token);
     return token;
   });
+}
+
+/** Ensures this operation owns a durable repair token before it edits labels. */
+function ensureOwnedRepairClaim(ctx: FleetContext, key: string, owned: Set<string>): void {
+  const snapshot = readFleetState(ctx.stateDir).prs[key];
+  if (!snapshot) return;
+  if (repairClaimTokens(snapshot).some((token) => owned.has(token))) return;
+  const token = randomUUID();
+  const claimed = withFleetStateLock(ctx, () => {
+    const state = readFleetState(ctx.stateDir);
+    const current = state.prs[key];
+    if (!current) return false;
+    if (repairClaimTokens(current).some((existing) => owned.has(existing))) return false;
+    addRepairClaim(current, token);
+    writeFleetState(ctx.stateDir, state);
+    createRepairLease(ctx.stateDir, token);
+    return true;
+  });
+  if (claimed) owned.add(token);
 }
 
 function adoptPendingRepairLease(ctx: FleetContext, key: string): { active?: boolean; token?: string } {
@@ -39,11 +59,18 @@ function adoptPendingRepairLease(ctx: FleetContext, key: string): { active?: boo
     const current = state.prs[key];
     if (!current?.rearmPending) return {};
     if (repairClaimActive(ctx.stateDir, current)) return { active: true };
-    const token = current.rearmPendingToken ?? randomUUID();
-    if (!current.rearmPendingToken) {
+    const tokens = repairClaimTokens(current);
+    const token = tokens[0];
+    let changed = false;
+    if (current.rearmPendingToken !== token) {
       current.rearmPendingToken = token;
-      writeFleetState(ctx.stateDir, state);
+      changed = true;
     }
+    if (current.repairTokens !== undefined) {
+      delete current.repairTokens;
+      changed = true;
+    }
+    if (changed) writeFleetState(ctx.stateDir, state);
     createRepairLease(ctx.stateDir, token);
     return { token };
   });
@@ -53,12 +80,7 @@ function adoptPendingRepairLease(ctx: FleetContext, key: string): { active?: boo
 export function removeStaleNeedsHumanLabel(ctx: FleetContext, repo: string, pr: number, key: string): void {
   if (hasActiveEscalation(readFleetState(ctx.stateDir).prs[key])) return;
   const ownedRepairArms = new Set<string>();
-  const claimRepair = () => {
-    const current = readFleetState(ctx.stateDir).prs[key];
-    if (!current || current.rearmPending) return;
-    const arm = markRearmPending(ctx, key, true);
-    if (arm !== undefined) ownedRepairArms.add(arm);
-  };
+  const claimRepair = () => ensureOwnedRepairClaim(ctx, key, ownedRepairArms);
   try {
     let converged = false;
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -130,12 +152,7 @@ export function reconcileReleasePending(ctx: FleetContext, repo: string, pr: num
 
 export function reconcileTakeoverLabel(ctx: FleetContext, repo: string, pr: number, key: string): void {
   const ownedRepairArms = new Set<string>();
-  const claimRepair = () => {
-    const current = readFleetState(ctx.stateDir).prs[key];
-    if (!current || current.rearmPending) return;
-    const arm = markRearmPending(ctx, key, true);
-    if (arm !== undefined) ownedRepairArms.add(arm);
-  };
+  const claimRepair = () => ensureOwnedRepairClaim(ctx, key, ownedRepairArms);
   try {
     let converged = false;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -183,14 +200,10 @@ export function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: numbe
     if (adopted.active) return;
     if (adopted.token !== undefined) ownedRepairArms.add(adopted.token);
   }
-  const claimRepair = () => {
-    const current = readFleetState(ctx.stateDir).prs[key];
-    if (!current || current.rearmPending) return;
-    const arm = markRearmPending(ctx, key, true);
-    if (arm !== undefined) ownedRepairArms.add(arm);
-  };
+  const claimRepair = () => ensureOwnedRepairClaim(ctx, key, ownedRepairArms);
 
   try {
+    claimRepair();
     if (!hasActiveEscalation(before)) {
       removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
     }

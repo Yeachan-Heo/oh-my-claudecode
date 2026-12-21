@@ -24,6 +24,7 @@ import {
   NEEDS_HUMAN_MARKER,
   PROCESS_START_ID,
   activateEscalationToken,
+  addRepairClaim,
   armIdentity,
   clearEnrollmentPending,
   clearRearmPending,
@@ -42,6 +43,8 @@ import {
   releaseEscalationLease,
   releaseReleaseLease,
   releaseRepairLease,
+  setSupersededEscalationClaims,
+  supersededEscalationClaims,
   updateFleetState,
   withFleetStateLock,
   writeFleetState,
@@ -141,9 +144,14 @@ function supersededOwnerAlive(ctx: FleetContext, claim: SupersededEscalationClai
   return escalationOwnerIdentityAlive(ctx.stateDir, claim.ownerPid, claim.ownerToken, claim.ownerStart);
 }
 
+function sameSupersededClaim(a: SupersededEscalationClaim, b: SupersededEscalationClaim): boolean {
+  return a.ownerPid === b.ownerPid && a.ownerToken === b.ownerToken && a.ownerStart === b.ownerStart
+    && a.pendingAt === b.pendingAt && a.arm === b.arm;
+}
+
 function escalationRecoveryNeeded(ctx: FleetContext, entry: FleetEntry): boolean {
   if (entry.escalationPending === true && !escalationOwnerAlive(ctx.stateDir, entry)) return true;
-  return entry.supersededEscalation !== undefined && !supersededOwnerAlive(ctx, entry.supersededEscalation);
+  return supersededEscalationClaims(entry).some((claim) => !supersededOwnerAlive(ctx, claim));
 }
 
 function clearOwnSupersededEscalation(ctx: FleetContext, key: string, entry: FleetEntry): void {
@@ -152,23 +160,29 @@ function clearOwnSupersededEscalation(ctx: FleetContext, key: string, entry: Fle
   withFleetStateLock(ctx, () => {
     const state = readFleetState(ctx.stateDir);
     const current = state.prs[key];
-    if (!current?.supersededEscalation || current.supersededEscalation.ownerToken !== token) return;
-    delete current.supersededEscalation;
+    if (!current) return;
+    const claims = supersededEscalationClaims(current);
+    const remaining = claims.filter((claim) => claim.ownerToken !== token);
+    if (remaining.length === claims.length) return;
+    setSupersededEscalationClaims(current, remaining);
     writeFleetState(ctx.stateDir, state);
   });
 }
 
 function recoverSupersededEscalation(ctx: FleetContext, repo: string, pr: number, key: string): FleetEntry | undefined {
   const snapshot = readFleetState(ctx.stateDir).prs[key];
-  const claim = snapshot?.supersededEscalation;
-  if (!claim || supersededOwnerAlive(ctx, claim)) return undefined;
+  if (!snapshot) return undefined;
+  const dead = supersededEscalationClaims(snapshot).filter((claim) => !supersededOwnerAlive(ctx, claim));
+  if (dead.length === 0) return undefined;
   removeStaleNeedsHumanLabel(ctx, repo, pr, key);
   withFleetStateLock(ctx, () => {
     const state = readFleetState(ctx.stateDir);
     const current = state.prs[key];
-    const latest = current?.supersededEscalation;
-    if (!latest || latest.ownerToken !== claim.ownerToken || latest.pendingAt !== claim.pendingAt) return;
-    delete current.supersededEscalation;
+    if (!current) return;
+    const claims = supersededEscalationClaims(current);
+    const remaining = claims.filter((claim) => !dead.some((candidate) => sameSupersededClaim(candidate, claim)));
+    if (remaining.length === claims.length) return;
+    setSupersededEscalationClaims(current, remaining);
     writeFleetState(ctx.stateDir, state);
   });
   return readFleetState(ctx.stateDir).prs[key] ?? snapshot;
@@ -177,7 +191,7 @@ function recoverSupersededEscalation(ctx: FleetContext, repo: string, pr: number
 function recoverPendingEscalation(ctx: FleetContext, repo: string, pr: number, key: string, preserveOnError = false): FleetEntry | undefined {
   const snapshot = readFleetState(ctx.stateDir).prs[key];
   let recovered: FleetEntry | undefined;
-  if (snapshot?.supersededEscalation && !supersededOwnerAlive(ctx, snapshot.supersededEscalation)) {
+  if (snapshot && supersededEscalationClaims(snapshot).some((claim) => !supersededOwnerAlive(ctx, claim))) {
     recovered = recoverSupersededEscalation(ctx, repo, pr, key);
   }
   const currentSnapshot = readFleetState(ctx.stateDir).prs[key];
@@ -254,23 +268,17 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
           delete current.escalationOwnerStart;
           delete current.escalationPendingAt;
           cleanupLabel = true;
-          if (!current.rearmPending) {
-            current.rearmPending = true;
-            const repairToken = randomUUID();
-            current.rearmPendingToken = repairToken;
-            ownedCleanupArm = repairToken;
-          }
+          const repairToken = randomUUID();
+          addRepairClaim(current, repairToken);
+          ownedCleanupArm = repairToken;
         }
         dirty = true;
       } else if (!preserveOnError && current && !hasActiveEscalation(current)) {
         cleanupLabel = true;
-        if (!current.rearmPending) {
-          current.rearmPending = true;
-          const repairToken = randomUUID();
-          current.rearmPendingToken = repairToken;
-          ownedCleanupArm = repairToken;
-          dirty = true;
-        }
+        const repairToken = randomUUID();
+        addRepairClaim(current, repairToken);
+        ownedCleanupArm = repairToken;
+        dirty = true;
       }
       if (dirty) writeFleetState(ctx.stateDir, state);
     });
@@ -627,19 +635,20 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
         armToken: randomUUID(),
         needsHumanAt: null,
         releasedAt: null,
-        rearmPending: true,
-        rearmPendingToken: repairToken,
       };
-      delete next.enrollmentPendingToken;
+      const claims = supersededEscalationClaims(previous);
       if (previous.escalationPending === true) {
-        next.supersededEscalation = {
+        claims.push({
           ownerPid: previous.escalationOwnerPid ?? process.pid,
           ownerToken: previous.escalationOwnerToken,
           ownerStart: previous.escalationOwnerStart,
           pendingAt: previous.escalationPendingAt,
           arm: armIdentity(previous),
-        };
+        });
       }
+      setSupersededEscalationClaims(next, claims);
+      delete next.enrollmentPendingToken;
+      addRepairClaim(next, repairToken);
       delete next.escalationPending;
       delete next.escalationOwnerPid;
       delete next.escalationOwnerToken;
