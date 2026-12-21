@@ -286,6 +286,16 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
   });
 
+  it('snapshots again while an unignored managed checkout exists', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+
+    // The managed checkout is an untracked embedded repository, but the provider owns and excludes it.
+    expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+  });
+
   it('rejects a fork of an unknown snapshot', () => {
     const provider = createLocalWorktreeProvider(repo);
     expect(codeOf(() => provider.fork('ffffffffffff'))).toBe('snapshot_not_found');

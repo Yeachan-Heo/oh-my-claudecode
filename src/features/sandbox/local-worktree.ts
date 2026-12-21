@@ -197,12 +197,13 @@ function unpublishedSubmodules(root: string, excludes: readonly string[], timeou
  * Untracked directories that are Git repositories of their own. A shadow commit records only a gitlink for one, and
  * without a .gitmodules mapping a fork has no way to fetch its contents.
  */
-function embeddedRepositories(root: string, timeoutMs?: number): string[] {
+function embeddedRepositories(root: string, excludes: readonly string[], timeoutMs?: number): string[] {
   const status = git(root, ['status', '--porcelain=v2', '-z', '--untracked-files=normal', '--ignore-submodules=none'], timeoutMs);
   const embedded: string[] = [];
   for (const record of status.split('\0')) {
     if (!record.startsWith('? ')) continue;
     const path = record.slice(2);
+    if (excludes.some((exclude) => path === exclude || path.startsWith(`${exclude}/`))) continue;
     if (existsSync(join(root, path, '.git'))) embedded.push(path);
   }
   return embedded;
@@ -341,7 +342,7 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
             `submodule worktree is at a commit its origin remote refs do not contain: ${unpublished.join(', ')}; push or fetch it, then snapshot again`,
           );
         }
-        const embedded = embeddedRepositories(root, gitTimeoutMs);
+        const embedded = embeddedRepositories(root, ownPaths, gitTimeoutMs);
         if (embedded.length > 0) {
           throw new SandboxError(
             'embedded_repository',
