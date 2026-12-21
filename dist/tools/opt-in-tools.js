@@ -5,6 +5,9 @@
 import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
+import { isAcpEnabled } from '../acp/config.js';
+import { acpTools } from './acp-tools.js';
+import { binaryTools } from './binary/tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 /** One short line per opt-in group, shown in the server instructions while the group is enabled. */
@@ -20,6 +23,8 @@ const GROUP_INSTRUCTIONS = {
     [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
     [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
     [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
+    [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
+    [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
     [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
 /**
@@ -30,16 +35,25 @@ const GROUP_INSTRUCTIONS = {
  */
 export function buildOptInTools(env = process.env) {
     return [
+        ...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : []),
+        ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+            ? tagCategory(binaryTools, TOOL_CATEGORIES.BINARY) : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
             : []),
     ];
+}
+/** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
+function groupOn(group, env = process.env) {
+    if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS))
+        return false;
+    return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }
 /**
  * Server instructions for the enabled opt-in groups: one line per enabled group, in OPT_IN_GROUPS order.
  * undefined when no opt-in group is enabled, so the default server sends no instructions.
  */
 export function optInInstructions(env = process.env) {
-    const lines = OPT_IN_GROUPS.filter((group) => isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)).map((group) => GROUP_INSTRUCTIONS[group]);
+    const lines = OPT_IN_GROUPS.filter((group) => groupOn(group, env)).map((group) => GROUP_INSTRUCTIONS[group]);
     return lines.length > 0 ? lines.join('\n') : undefined;
 }

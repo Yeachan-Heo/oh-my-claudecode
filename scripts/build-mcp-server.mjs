@@ -45,6 +45,8 @@ const buildConfig = {
   banner: { js: banner },
   define: {
     'import.meta.url': 'importMetaUrl',
+    // The CJS bundle cannot resolve ESM package specifiers at runtime; the mermaid fallback reports that it needs a build.
+    'import.meta.resolve': 'undefined',
   },
   // Prefer ESM entry points so UMD packages (e.g. jsonc-parser) get properly bundled
   mainFields: ['module', 'main'],
