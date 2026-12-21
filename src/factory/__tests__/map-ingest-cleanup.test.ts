@@ -14,7 +14,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import * as fsModule from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { defaultGhRunner, drainTrackedChild, POSIX_TRACKED_GH_SCRIPT, TRACKED_GH_SCRIPT } from '../map-ingest.js';
+import { defaultGhRunner, drainTrackedChild, POSIX_TRACKED_GH_SCRIPT, TRACKED_GH_SCRIPT, TRACKED_IDENTITY_SCRIPT } from '../map-ingest.js';
 import { acquireFileLockSync, lockPathFor } from '../../lib/file-lock.js';
 import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/index.js';
 import * as platform from '../../platform/index.js';
@@ -569,6 +569,89 @@ describe('tracked gh cleanup', () => {
         if (shell.exitCode !== null || shell.signalCode !== null) resolve();
         else shell.once('exit', () => resolve());
       });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('a timed-out POSIX identity helper cannot overwrite a replacement sidecar', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gh-posix-helper-'));
+    const pidFile = join(root, 'gh.pid');
+    writeFileSync(pidFile, 'pending');
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir);
+    const fakePowerShell = join(binDir, 'powershell');
+    writeFileSync(fakePowerShell, '#!/bin/sh\nsleep 1\necho 12345\n');
+    chmodSync(fakePowerShell, 0o755);
+    const shell = spawn('sh', ['-c', POSIX_TRACKED_GH_SCRIPT, 'omc-gh', pidFile, process.execPath, TRACKED_IDENTITY_SCRIPT], {
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH ?? ''}`,
+        OMC_FLEET_GH_TEST_PLATFORM: 'win32',
+        OMC_FLEET_GH_TOKEN: 'old-token',
+      },
+      stdio: 'ignore',
+    });
+    try {
+      let published: unknown = null;
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline) {
+        try {
+          const parsed = JSON.parse(readFileSync(pidFile, 'utf8')) as Record<string, unknown>;
+          if (parsed.pid === shell.pid && parsed.token === 'old-token') {
+            published = parsed;
+            break;
+          }
+        } catch { /* not published yet */ }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(published).toMatchObject({ pid: shell.pid, start: null, token: 'old-token' });
+      shell.kill('SIGKILL');
+      await new Promise<void>((resolve) => shell.once('exit', () => resolve()));
+      const replacement = { pid: 123456789, start: 'ticks:1', token: 'new-token' };
+      writeFileSync(pidFile, JSON.stringify(replacement));
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      expect(JSON.parse(readFileSync(pidFile, 'utf8'))).toEqual(replacement);
+    } finally {
+      try { shell.kill('SIGKILL'); } catch { /* gone */ }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('drains a timed-out POSIX identity helper before returning', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gh-posix-timeout-'));
+    const pidFile = join(root, 'gh.pid');
+    const helperMarker = join(root, 'helper.pid');
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir);
+    const fakePowerShell = join(binDir, 'powershell');
+    writeFileSync(fakePowerShell, `#!/bin/sh\necho $$ > ${JSON.stringify(helperMarker)}\nexec /bin/sleep 30\n`);
+    chmodSync(fakePowerShell, 0o755);
+    const savedEnv = {
+      PATH: process.env.PATH,
+      OMC_FLEET_GH_PID_FILE: process.env.OMC_FLEET_GH_PID_FILE,
+      OMC_FLEET_GH_TEST_PLATFORM: process.env.OMC_FLEET_GH_TEST_PLATFORM,
+    };
+    process.env.PATH = `${binDir}:${process.env.PATH ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    process.env.OMC_FLEET_GH_TEST_PLATFORM = 'win32';
+    try {
+      const result = defaultGhRunner(['--version'], { timeoutMs: 1000 });
+      expect(result.stderr).not.toContain('cleanup could not be confirmed');
+      expect(existsSync(helperMarker)).toBe(true);
+      const helperPid = Number(readFileSync(helperMarker, 'utf8').trim());
+      expect(Number.isInteger(helperPid) && helperPid > 0).toBe(true);
+      const deadline = Date.now() + 5000;
+      while (isProcessAlive(helperPid) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(isProcessAlive(helperPid)).toBe(false);
+    } finally {
+      if (savedEnv.PATH === undefined) delete process.env.PATH;
+      else process.env.PATH = savedEnv.PATH;
+      if (savedEnv.OMC_FLEET_GH_PID_FILE === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = savedEnv.OMC_FLEET_GH_PID_FILE;
+      if (savedEnv.OMC_FLEET_GH_TEST_PLATFORM === undefined) delete process.env.OMC_FLEET_GH_TEST_PLATFORM;
+      else process.env.OMC_FLEET_GH_TEST_PLATFORM = savedEnv.OMC_FLEET_GH_TEST_PLATFORM;
       rmSync(root, { recursive: true, force: true });
     }
   });

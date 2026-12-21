@@ -32,11 +32,13 @@ export interface GhRunner {
   (args: string[], options?: GhRunnerOptions): { status: number | null; stdout: string; stderr: string };
 }
 
-const TRACKED_IDENTITY_SCRIPT = [
+/** @internal Exposed for tests. */
+export const TRACKED_IDENTITY_SCRIPT = [
   "const fs = require('fs');",
   "const { spawnSync } = require('child_process');",
-  "const [pidArg, pidFile] = process.argv.slice(1);",
+  "const [pidArg, pidFile, tmpArg] = process.argv.slice(1);",
   "const pid = Number(pidArg);",
+  "const token = process.env.OMC_FLEET_GH_TOKEN || null;",
   "function startIdentity() {",
   "  const platform = process.env.OMC_FLEET_GH_TEST_PLATFORM || process.platform;",
   "  try {",
@@ -63,9 +65,8 @@ const TRACKED_IDENTITY_SCRIPT = [
   "  } catch {}",
   "  return null;",
   "}",
-  "const tmp = pidFile + '.' + pid + '.tmp';",
-  "fs.writeFileSync(tmp, JSON.stringify({ pid, start: startIdentity() }));",
-  "fs.renameSync(tmp, pidFile);",
+  "const outFile = tmpArg || (pidFile + '.' + pid + '.published.tmp');",
+  "fs.writeFileSync(outFile, JSON.stringify({ pid, start: startIdentity(), token }));",
 ].join('\n');
 
 // POSIX: publish the shell's live PID before the identity helper runs, then exec gh in place so the tracked PID is the real gh process.
@@ -75,8 +76,12 @@ export const POSIX_TRACKED_GH_SCRIPT = [
   'node_bin="$2"',
   'helper="$3"',
   'shift 3',
-  'printf \'{"pid":%s,"start":null}\' "$$" > "$pid_file.$$.tmp" && mv "$pid_file.$$.tmp" "$pid_file"',
-  '"$node_bin" -e "$helper" "$$" "$pid_file" || exit 1',
+  'token_json="null"',
+  '[ -n "$OMC_FLEET_GH_TOKEN" ] && token_json="\\"$OMC_FLEET_GH_TOKEN\\""',
+  'printf \'{"pid":%s,"start":null,"token":%s}\' "$$" "$token_json" > "$pid_file.$$.tmp" && mv "$pid_file.$$.tmp" "$pid_file" || exit 1',
+  'tmp_file="$pid_file.$$.published.tmp"',
+  '"$node_bin" -e "$helper" "$$" "$pid_file" "$tmp_file" || exit 1',
+  'mv "$tmp_file" "$pid_file" || exit 1',
   'exec gh "$@"',
 ].join('\n');
 
@@ -386,7 +391,8 @@ export const defaultGhRunner: GhRunner = (args, options) => {
       }
       return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
     }
-    // On POSIX the shell publishes its own identity and then execs gh, so no gh child can outlive it.
+    // On POSIX the shell publishes its own identity and then execs gh; drain any orphaned identity helper on failure.
+    const token = randomUUID();
     const result = spawnSync(
       'sh',
       ['-c', POSIX_TRACKED_GH_SCRIPT, 'omc-gh', pidFile, process.execPath, TRACKED_IDENTITY_SCRIPT, ...args],
@@ -396,9 +402,15 @@ export const defaultGhRunner: GhRunner = (args, options) => {
         timeout: timeoutMs,
         killSignal: 'SIGKILL',
         maxBuffer: 32 * 1024 * 1024,
+        env: { ...process.env, OMC_FLEET_GH_TOKEN: token },
       },
     );
-    markSidecarCleanupState(pidFile, false);
+    const drained = drainTrackedChild(pidFile, token, result.status !== 0 || Boolean(result.signal));
+    markSidecarCleanupState(pidFile, !drained);
+    if (!drained) {
+      const stderr = `${result.stderr ?? ''}${result.stderr ? '\n' : ''}gh child cleanup could not be confirmed`;
+      return { status: result.status && result.status !== 0 ? result.status : 1, stdout: result.stdout ?? '', stderr };
+    }
     return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
   }
   const result = spawnSync('gh', args, {
