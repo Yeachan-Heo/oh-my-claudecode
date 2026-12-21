@@ -363,6 +363,53 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['owner/repo#12']).toMatchObject({ takeover: true, needsHumanAt: active.needsHumanAt });
   });
 
+  it('keeps the earlier completed escalation on equal-priority collisions in either order', () => {
+    const at = Date.now();
+    const day = 24 * 3600_000;
+    mkdirSync(stateDir, { recursive: true });
+    const base = {
+      pr: 12, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0, takeover: true,
+      armedAt: new Date(at - 10 * day).toISOString(), releasedAt: null,
+    };
+    const earlier = { ...base, repo: 'Owner/Repo', rounds: 10, needsHumanAt: new Date(at - 6 * day).toISOString() };
+    const later = { ...base, repo: 'owner/repo', rounds: 20, needsHumanAt: new Date(at - 4 * day).toISOString() };
+    const orders = [
+      [['Owner/Repo#12', earlier], ['owner/repo#12', later]],
+      [['owner/repo#12', later], ['Owner/Repo#12', earlier]],
+    ];
+
+    for (const entries of orders) {
+      writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: Object.fromEntries(entries) }));
+      expect(readFleetState(stateDir).prs['owner/repo#12']).toMatchObject({ needsHumanAt: earlier.needsHumanAt });
+    }
+  });
+
+  it('falls back to higher rounds on equal-priority collisions in either order', () => {
+    const at = Date.now();
+    mkdirSync(stateDir, { recursive: true });
+    const base = {
+      pr: 12, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0, takeover: true,
+      armedAt: new Date(at).toISOString(), needsHumanAt: null, releasedAt: null,
+    };
+    const variants = [
+      {},
+      { escalationPending: true, escalationOwnerPid: 2_147_483_647, escalationPendingAt: new Date(at).toISOString() },
+    ];
+
+    for (const extra of variants) {
+      const lower = { ...base, repo: 'Owner/Repo', rounds: 2, ...extra };
+      const higher = { ...base, repo: 'owner/repo', rounds: 5, ...extra };
+      const orders = [
+        [['Owner/Repo#12', lower], ['owner/repo#12', higher]],
+        [['owner/repo#12', higher], ['Owner/Repo#12', lower]],
+      ];
+      for (const entries of orders) {
+        writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: Object.fromEntries(entries) }));
+        expect(readFleetState(stateDir).prs['owner/repo#12']).toMatchObject({ rounds: 5 });
+      }
+    }
+  });
+
   it('preserves an orphaned pending escalation when recorder recovery fails', () => {
     const fake = fakeGh();
     const at = Date.now();
@@ -1158,6 +1205,38 @@ describe('PR fleet sweep', () => {
       },
     } }));
   }
+
+  it('recovers a pending rearm for an auto-released PR even when both labels are gone', () => {
+    const at = NOW + 1000;
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#99': {
+        repo: 'o/r', pr: 99, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: false, armedAt: new Date(NOW - 30 * DAY).toISOString(),
+        needsHumanAt: new Date(NOW - 4 * DAY).toISOString(), releasedAt: new Date(NOW - DAY).toISOString(),
+      },
+    } }));
+    const live = new Map([[99, new Set([FLEET_NEEDS_HUMAN_LABEL])]]);
+    const base = sweepRunner(new Map(), live, []);
+    const failing: GhRunner = (args) => {
+      if (args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label')
+        && args.includes(FLEET_TAKEOVER_LABEL)) {
+        return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+      }
+      return base(args);
+    };
+
+    expect(() => rearmFleetPr(
+      { stateDir, gh: failing, settings: SETTINGS, now: at, enabled: true }, 'o/r', 99,
+    )).toThrow(/502/);
+    expect(readFleetState(stateDir).prs['o/r#99']).toMatchObject({ takeover: true, needsHumanAt: null, rearmPending: true });
+    expect(live.get(99)?.size).toBe(0);
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: base, settings: SETTINGS, now: NOW + 2000, enabled: true }, 'o/r');
+    expect(outcomes).toEqual([]);
+    expect([...(live.get(99) ?? [])]).toEqual([FLEET_TAKEOVER_LABEL]);
+    expect(readFleetState(stateDir).prs['o/r#99'].rearmPending).toBeUndefined();
+  });
 
   it('reconciles a pending rearm during a sweep', () => {
     writePendingRearm(97);

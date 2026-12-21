@@ -149,8 +149,12 @@ const FleetStateSchema = z.object({
   prs: z.record(z.string(), FleetEntrySchema),
 });
 
+function normalizedRepoKey(repo: string): string {
+  return repo.trim().toLowerCase();
+}
+
 export function prKey(repo: string, pr: number): string {
-  return `${repo.trim().toLowerCase()}#${pr}`;
+  return `${normalizedRepoKey(repo)}#${pr}`;
 }
 
 function statePath(stateDir: string): string {
@@ -698,6 +702,7 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   let listed = fetchTakeoverPrs(ctx, repo, false);
   let state = readFleetState(ctx.stateDir);
   let recoveredAny = false;
+  const listedNumbers = new Set(listed.map((pr) => pr.number));
   for (const pr of listed) {
     const key = prKey(repo, pr.number);
     const entry = state.prs[key];
@@ -714,6 +719,16 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
       } catch (error) {
         if (!(error instanceof FleetError)) throw error;
       }
+    }
+  }
+  const repoPrefix = `${normalizedRepoKey(repo)}#`;
+  for (const [key, entry] of Object.entries(state.prs)) {
+    if (!key.startsWith(repoPrefix) || listedNumbers.has(entry.pr) || !entry.rearmPending) continue;
+    try {
+      reconcilePendingRearm(ctx, repo, entry.pr, key);
+      recoveredAny = true;
+    } catch (error) {
+      if (!(error instanceof FleetError)) throw error;
     }
   }
   if (recoveredAny) {
