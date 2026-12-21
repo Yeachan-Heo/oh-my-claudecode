@@ -1304,6 +1304,7 @@ program
     process.exitCode = skillCuratorCommand(args ?? []);
   });
 
+/**
  * Memory command - inspect and remove project memory directives
  */
 const memoryCmd = program
