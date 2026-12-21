@@ -145,16 +145,16 @@ describe('PR fleet record', () => {
     expect((fake.comments.get(12) ?? []).some((comment) => comment.body.includes(NEEDS_HUMAN_MARKER))).toBe(true);
   });
 
-  it('keeps the remote escalation time when adopting a stop', () => {
+  it('restarts the release countdown when adopting a stop from another root', () => {
     const fake = fakeGh();
-    const stoppedAt = new Date(Date.now() - 5 * 24 * 3600_000).toISOString();
+    const startedAt = Date.now();
+    // An old marker comment cannot date the current stop: a rearmed generation leaves one behind.
+    fake.comments.set(12, [{ body: NEEDS_HUMAN_MARKER, createdAt: new Date(startedAt - 5 * 24 * 3600_000).toISOString() }]);
     fake.labels.set(12, new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
-    fake.comments.set(12, [{ body: NEEDS_HUMAN_MARKER, createdAt: stoppedAt }]);
 
     const entry = record(fake.runner, 1, 'progress');
 
-    // The stop keeps GitHub's age, so a sweep does not restart the release countdown after a state-root switch.
-    expect(entry.needsHumanAt).toBe(stoppedAt);
+    expect(Date.parse(entry.needsHumanAt ?? '')).toBeGreaterThanOrEqual(startedAt - 1000);
     expect(entry.rounds).toBe(0);
   });
 
@@ -539,11 +539,11 @@ describe('PR fleet rearm', () => {
     } finally {
       if (held) releaseFileLockSync(held);
     }
-    expect(readFleetState(stateDir).prs['o/r#12'].rearmPendingSince).toEqual(expect.any(String));
+    expect(readFleetState(stateDir).prs['o/r#12'].rearmPending).toBe(true);
 
     recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 1, needsHumanAt: null });
-    expect(readFleetState(stateDir).prs['o/r#12'].rearmPendingSince).toBeUndefined();
+    expect(readFleetState(stateDir).prs['o/r#12'].rearmPending).toBe(false);
   });
 
   it('rearms a stop that only GitHub records', () => {
@@ -572,14 +572,12 @@ describe('PR fleet rearm', () => {
     } finally {
       if (held) releaseFileLockSync(held);
     }
-    // Another state root escalated again after the interrupted rearm: a fresh label and a newer comment.
-    const newer = new Date(Date.now() + 60_000).toISOString();
+    // Another state root escalated again after the interrupted rearm: the label is back on the PR.
     fake.labels.get(12)?.add(FLEET_NEEDS_HUMAN_LABEL);
-    fake.comments.set(12, [...(fake.comments.get(12) ?? []), { body: NEEDS_HUMAN_MARKER, createdAt: newer }]);
 
     const entry = recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
 
-    expect(entry.needsHumanAt).toBe(newer);
+    expect(entry.needsHumanAt).not.toBeNull();
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
