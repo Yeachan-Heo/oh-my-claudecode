@@ -9,7 +9,9 @@ export declare function verifyPath(
     // win32 path can be tested on any host.
     platform?: 'aix' | 'android' | 'darwin' | 'freebsd' | 'haiku' | 'linux' | 'openbsd' | 'sunos' | 'win32' | 'cygwin' | 'netbsd';
   },
-): { real: string } | { refusal: string };export interface AdvisorCaps {
+): { real: string } | { refusal: string };
+
+export interface AdvisorCaps {
   input: number;
   fileBytes: number;
   filesTotalBytes: number;
