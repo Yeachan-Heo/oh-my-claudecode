@@ -26,6 +26,7 @@ import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -33,8 +34,10 @@ import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.m
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
+import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
@@ -2252,6 +2255,50 @@ async function attachJevDeliveryGuardMessage(data, omcRoot) {
 }
 
 /**
+ * Time envelope (opt-in: OMC_TIME_ENVELOPE=1; the zone comes from OMC_USER_TIMEZONE). The line goes to
+ * hookSpecificOutput.additionalContext, the text the model sees. It wraps console.log as the Jev delivery
+ * guard does, so both messages land in the one JSON this hook prints. Any failure leaves the hook unchanged.
+ */
+function attachTimeEnvelope(data, omcRoot) {
+  if (process.env.OMC_TIME_ENVELOPE !== '1') return;
+  let line;
+  try {
+    const now = Date.now();
+    const stateFile = timeEnvelopeFile(omcRoot, data.session_id || data.sessionId || '');
+    const previousMs = stateFile ? readPromptMs(stateFile) : null;
+    line = formatTimeEnvelope({ now, timeZone: process.env.OMC_USER_TIMEZONE, previousMs });
+    if (stateFile) writePromptMs(stateFile, now);
+  } catch { return; }
+  const print = console.log.bind(console);
+  let added = false;
+  console.log = (...args) => {
+    if (!added && typeof args[0] === 'string') {
+      try {
+        const output = JSON.parse(args[0]);
+        if (output && typeof output === 'object' && !Array.isArray(output)) {
+          addTimeLine(output, line);
+          args[0] = JSON.stringify(output);
+          added = true;
+        }
+      } catch { /* not JSON: printed as it is */ }
+    }
+    print(...args);
+  };
+}
+
+function addTimeLine(output, line) {
+  const specific = output.hookSpecificOutput;
+  if (specific && typeof specific === 'object' && !Array.isArray(specific)) {
+    specific.additionalContext = typeof specific.additionalContext === 'string' && specific.additionalContext
+      ? `${specific.additionalContext}\n${line}`
+      : line;
+  } else {
+    output.hookSpecificOutput = { hookEventName: 'UserPromptSubmit', additionalContext: line };
+  }
+  delete output.suppressOutput;
+}
+
+/**
  * Plan attestation notice (scripts/lib/plan-attestation-guard.mjs). Off unless OMC_PLAN_ATTEST_GUARD is 1: the check returns before
  * it loads anything. The notice joins the single JSON this hook prints, as additionalContext, and is printed on its own when the
  * hook prints nothing else. It counts as told only once printed. Any failure gives no notice.
@@ -2310,6 +2357,11 @@ async function main() {
     return;
   }
 
+  // Renew this session's cache-occupancy record while its owner runs, so a foreign reader does not expire an occupied root after 30 days.
+  try {
+    if (process.env.CLAUDE_PLUGIN_ROOT) renewCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, getClaudeConfigDir());
+  } catch { /* occupancy renewal is best-effort */ }
+
   // Team worker guard: prevent keyword detection inside team workers to avoid
   // infinite spawning loops (worker detects "team" -> invokes team skill -> spawns more workers)
   if (process.env.OMC_TEAM_WORKER) {
@@ -2341,6 +2393,7 @@ async function main() {
     presenceHintForPrompt = presence.line;
     commitPresenceHintForPrompt = presence.commit;
     await attachJevDeliveryGuardMessage(data, omcRoot);
+    attachTimeEnvelope(data, omcRoot);
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
     await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
@@ -2570,6 +2623,33 @@ async function main() {
     const taskSizeDetectionConfig = loadTaskSizeDetectionConfig(directory);
     const taskSizeNotice = isTaskSizeNoticeEnabled();
     const taskSizeNotes = [];
+    const taskSizeNoteCommits = [];
+    const commitTaskSizeNotes = () => {
+      for (const commit of taskSizeNoteCommits) commit();
+    };
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(directory),
+        state: readWorkContextMode(omcRoot),
+      });
+      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
+      let seenPaths = null;
+      if (safeSessionId) {
+        try {
+          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
+        } catch {
+          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
+        }
+      }
+      const workContextNotes = workContextNoteFor(seenPaths, workContext);
+      if (workContextNotes.text) {
+        taskSizeNotes.push(workContextNotes.text);
+        taskSizeNoteCommits.push(workContextNotes.commit);
+      }
+    }
 
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
@@ -2834,6 +2914,7 @@ async function main() {
       console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
+      commitTaskSizeNotes();
       return;
     }
 
@@ -2876,6 +2957,7 @@ async function main() {
         console.log(JSON.stringify(createHookOutput(
           taskSizeNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
+        commitTaskSizeNotes();
         return;
       }
     }
@@ -2899,6 +2981,7 @@ async function main() {
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      commitTaskSizeNotes();
       return;
     }
 
@@ -2909,6 +2992,7 @@ async function main() {
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      commitTaskSizeNotes();
       return;
     }
   } catch (error) {

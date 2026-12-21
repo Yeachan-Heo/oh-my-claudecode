@@ -41,6 +41,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const SAFE_CONTINUE = { continue: true, suppressOutput: true };
+// One turn ends once: the coordinator's turn_completed row is written by the first exit that ends the turn.
+let turnRecorded = false;
 // Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the
 // Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
@@ -139,6 +141,8 @@ function getSafetyTimeoutMs() {
 }
 
 function writeSafeContinue(onFlushed) {
+  // The safety exits (the watchdog, an exception in main) end the turn too, so they record it like an emitted release.
+  recordTurnEnd();
   let settled = false;
   const finish = () => {
     if (settled) return;
@@ -1864,11 +1868,16 @@ const wholeTexts = [];
 // recorded in the session coordinator's log from here, so every release path records it, not only the last one. A block never
 // ends the turn. turnEnds: false is for the one release that leaves the turn open (owned async work still running).
 let stopInput = null;
+function recordTurnEnd() {
+  if (turnRecorded || !stopInput) return;
+  turnRecorded = true;
+  recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
+}
+
 function emit(output, { turnEnds = true } = {}) {
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
-  if (turnEnds && stopInput && output?.continue === true && output.decision !== "block") {
-    recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
-  }
+  // A release (continue true) and a stop of the host (continue false) both end the turn; a block keeps it running.
+  if (turnEnds && (output?.continue === true || output?.continue === false) && output.decision !== "block") recordTurnEnd();
 }
 
 // The reviewer prompt that the bridge composes quotes the original task, the completion claim and the earlier reviewer feedback

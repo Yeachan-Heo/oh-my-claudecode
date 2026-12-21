@@ -173,6 +173,65 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect('apiKeyHelper' in withKey).toBe(false);
   });
 
+  it('an account copy written again from another install of the package keeps one guard hook', () => {
+    const dir = join(tmp.dir, 'guard-once');
+    mkdirSync(dir, { recursive: true });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const opts = { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy') };
+    const once = settings.addAccountsSession({}, { ...opts, guardPath: join(dir, 'old', 'provider-bash-guard.cjs') });
+    const again = settings.addAccountsSession(once, { ...opts, guardPath: join(dir, 'new', 'provider-bash-guard.cjs') });
+    expect(again.hooks.PreToolUse.filter((entry) => JSON.stringify(entry).includes('provider-bash-guard.cjs'))).toHaveLength(1);
+  });
+
+  it('an account copy keeps the header lines of the user; the token header is one line of the block, and disable removes only that line', () => {
+    const dir = join(tmp.dir, 'headers');
+    mkdirSync(dir, { recursive: true });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const opts = { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy'), guardPath: join(dir, 'guard.cjs') };
+    const userHeaders = 'anthropic-beta: x';
+    const once = settings.addAccountsSession({ env: { ANTHROPIC_CUSTOM_HEADERS: userHeaders } }, opts);
+    expect(once.env.ANTHROPIC_CUSTOM_HEADERS).toBe(`${userHeaders}\nx-omc-accounts-token: fixture-token`);
+    const again = settings.addAccountsSession(once, opts);
+    expect(again.env.ANTHROPIC_CUSTOM_HEADERS).toBe(once.env.ANTHROPIC_CUSTOM_HEADERS);
+    expect(settings.removeAccountsSession(again).env.ANTHROPIC_CUSTOM_HEADERS).toBe(userHeaders);
+    expect(settings.removeAccountsSession(settings.addAccountsSession({}, opts)).env).toEqual({});
+  });
+
+  it('enable over a user ANTHROPIC_BASE_URL keeps the user value in the marker; a re-enable keeps it, and disable puts it back', () => {
+    const dir = join(tmp.dir, 'base-url-restore');
+    mkdirSync(dir, { recursive: true });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const userUrl = 'https://user-gateway.example/v1';
+    const opts = { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy'), guardPath: join(dir, 'guard.cjs') };
+    const user = { env: { ANTHROPIC_BASE_URL: userUrl, KEEP: '1' } };
+    expect(settings.replacesUserBaseUrl(user, opts.baseUrl)).toBe(true);
+    const once = settings.addAccountsSession(user, opts);
+    expect(once.env.ANTHROPIC_BASE_URL).toBe(opts.baseUrl);
+    expect(once.env.OMC_ACCOUNTS_USER_BASE_URL).toBe(userUrl);
+    // the gateway address of the copy is not a user value: a re-enable on another port keeps the first user value
+    expect(settings.replacesUserBaseUrl(once, 'http://127.0.0.1:41008')).toBe(false);
+    const again = settings.addAccountsSession(once, { ...opts, baseUrl: 'http://127.0.0.1:41008', port: 41008 });
+    expect(again.env.OMC_ACCOUNTS_USER_BASE_URL).toBe(userUrl);
+    expect(again.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:41008');
+    expect(settings.removeAccountsSession(again).env).toEqual({ ANTHROPIC_BASE_URL: userUrl, KEEP: '1' });
+  });
+
+  it('enable without a user ANTHROPIC_BASE_URL, then disable: no ANTHROPIC_BASE_URL and no marker stay; a value equal to the gateway address is no user value', () => {
+    const dir = join(tmp.dir, 'base-url-none');
+    mkdirSync(dir, { recursive: true });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const baseUrl = 'http://127.0.0.1:41007';
+    const opts = { profile, baseUrl, port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy'), guardPath: join(dir, 'guard.cjs') };
+    expect(settings.replacesUserBaseUrl({}, baseUrl)).toBe(false);
+    expect(settings.replacesUserBaseUrl({ env: { ANTHROPIC_BASE_URL: baseUrl } }, baseUrl)).toBe(false);
+    const session = settings.addAccountsSession({ env: { KEEP: '1' } }, opts);
+    expect('OMC_ACCOUNTS_USER_BASE_URL' in session.env).toBe(false);
+    const same = settings.addAccountsSession({ env: { ANTHROPIC_BASE_URL: baseUrl } }, opts);
+    expect('OMC_ACCOUNTS_USER_BASE_URL' in same.env).toBe(false);
+    expect(settings.removeAccountsSession(session).env).toEqual({ KEEP: '1' });
+    expect(settings.removeAccountsSession(same).env).toEqual({});
+  });
+
   it('(13) jevWithoutCompaction: compaction:active becomes off; bare compaction becomes off; a missing entry is appended; off and empty stay; the rest keeps its order', () => {
     const cases = [
       ['all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active', 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active'],
@@ -300,5 +359,22 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(settings.managedSettingsFile({})).toBe(documented);
     expect(settings.managedSettingsFile({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: '/fixture/managed.json' })).toBe('/fixture/managed.json');
     expect(settings.managedSettingsFile({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: '  ' })).toBe(documented); // a blank override is no override
+  });
+  it('managedSettingsFiles: the base file, then every *.json file of the sibling managed-settings.d directory in name order; hidden files and other names are not host files; a missing directory holds none', () => {
+    const dir = join(tmp.dir, 'managed-drop-ins');
+    const dropIns = join(dir, 'managed-settings.d');
+    mkdirSync(dropIns, { recursive: true });
+    writeFileSync(join(dropIns, '10-team.json'), '{}');
+    writeFileSync(join(dropIns, '00-security.json'), '{}');
+    writeFileSync(join(dropIns, '.hidden.json'), '{}');
+    writeFileSync(join(dropIns, 'notes.txt'), 'not a settings file');
+    const base = join(dir, 'managed-settings.json');
+    expect(settings.managedSettingsFiles({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: base })).toEqual([
+      base,
+      join(dropIns, '00-security.json'),
+      join(dropIns, '10-team.json'),
+    ]);
+    const alone = join(tmp.dir, 'managed-none', 'managed-settings.json');
+    expect(settings.managedSettingsFiles({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: alone })).toEqual([alone]);
   });
 });
