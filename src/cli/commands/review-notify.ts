@@ -156,7 +156,7 @@ function ledgerPath(stateDir: string): string {
 }
 
 function ledgerKey(job: Job): string {
-  return `${job.pr.key}:${job.reviewer}:${job.headSha}:${job.sink.sink_instance_key}`;
+  return `${job.pr.key}:${job.reviewer.toLowerCase()}:${job.headSha}:${job.sink.sink_instance_key}`;
 }
 
 function appendLedger(stateDir: string, record: LedgerRecord): void {
