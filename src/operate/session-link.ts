@@ -60,10 +60,13 @@ function readStartMarkers(omcRoot: string): StartMarker[] {
     try {
       const raw = JSON.parse(readFileSync(join(sessionsDir, entry.name, SESSION_STARTED_MARKER_FILE), 'utf-8')) as Record<string, unknown>;
       if (typeof raw.session_id !== 'string') continue;
+      const tmuxSocket = socketOf(raw.tmux_socket);
       markers.push({
         sessionId: raw.session_id,
-        paneId: typeof raw.tmux_pane === 'string' && PANE_ID_PATTERN.test(raw.tmux_pane) ? raw.tmux_pane : null,
-        tmuxSocket: socketOf(raw.tmux_socket),
+        // A pane id names a pane only together with the socket of its tmux server. A marker without a socket predates
+        // the socket and names no pane, so it is never linked to the default server.
+        paneId: tmuxSocket !== null && typeof raw.tmux_pane === 'string' && PANE_ID_PATTERN.test(raw.tmux_pane) ? raw.tmux_pane : null,
+        tmuxSocket,
         startedAt: typeof raw.started_at === 'string' ? raw.started_at : '',
         bootId: typeof raw.boot_id === 'string' && raw.boot_id !== '' ? raw.boot_id : null,
         transcriptPath: typeof raw.transcript_path === 'string' ? raw.transcript_path : null,
