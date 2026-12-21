@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { MAX_BLOCKS_WITHOUT_PROGRESS, ProgressState, classifyTranscript, isAcknowledgedBlockedExit, normalizeSignature } from "../../scripts/lib/jev-progress.mjs";
 
 const add = (p: ProgressState, call: unknown): { progress: boolean; reason: string } => p.add(call);
@@ -185,12 +185,32 @@ describe("jev-progress module", () => {
     expect(p.state().paths).toEqual(["/p/a.md", "b.md"]);
   });
 
-  it("counts a singular test summary as a test result", () => {
+  describe("a singular test summary", () => {
+    afterEach(() => {
+      delete process.env.OMC_JEV_PROGRESS_SINGULAR_TESTS;
+    });
+
+    it("is not a test record without OMC_JEV_PROGRESS_SINGULAR_TESTS=1", () => {
+      const p = new ProgressState();
+      expect(add(p, { tool: "Bash", input: { command: "npm test" }, result: "1 test passed", ok: true }).progress).toBe(false);
+      expect(p.state().tests.passing).toBeNull();
+    });
+
+    it("is a test record with OMC_JEV_PROGRESS_SINGULAR_TESTS=1", () => {
+      process.env.OMC_JEV_PROGRESS_SINGULAR_TESTS = "1";
+      const p = new ProgressState();
+      expect(add(p, { tool: "Bash", input: { command: "npm test" }, result: "1 test passed", ok: true })).toEqual({ progress: true, reason: "test-record" });
+      expect(p.state().tests.passing).toBe(1);
+      expect(add(p, { tool: "Bash", input: { command: "npm test" }, result: "1 test failed", ok: false })).toEqual({ progress: true, reason: "test-record" });
+      expect(p.state().tests.failingMin).toBe(1);
+    });
+  });
+
+  it("keeps a backslash in a POSIX name, so that name is not the saved file with a slash", () => {
     const p = new ProgressState();
-    expect(add(p, { tool: "Bash", input: { command: "npm test" }, result: "1 test passed", ok: true })).toEqual({ progress: true, reason: "test-record" });
-    expect(p.state().tests.passing).toBe(1);
-    expect(add(p, { tool: "Bash", input: { command: "npm test" }, result: "1 test failed", ok: false })).toEqual({ progress: true, reason: "test-record" });
-    expect(p.state().tests.failingMin).toBe(1);
+    expect(add(p, { tool: "Write", input: { file_path: "/p/x\\b.md" }, ok: true })).toEqual({ progress: true, reason: "new-path" });
+    expect(add(p, { tool: "Write", input: { file_path: "/p/x/b.md" }, ok: true })).toEqual({ progress: true, reason: "new-path" });
+    expect(p.state().paths).toEqual(["/p/x\\b.md", "/p/x/b.md"]);
   });
 
   it("treats Windows separators and a drive root as the same saved file", () => {

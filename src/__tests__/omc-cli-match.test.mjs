@@ -1,15 +1,39 @@
 /**
  * The omc CLI matcher (scripts/lib/omc-cli-match.mjs) lets a subcommand through by its text only for one indivisible shell command.
- * A redirection (> >> 2> <) is shell syntax too: it must not pass the bootstrap check of the goal guard.
+ * With OMC_CLI_REDIRECTION_GUARD=1 a redirection (> >> 2> <) is shell syntax too and must not pass the bootstrap check of the goal guard.
+ * Without the switch the matcher keeps its previous behaviour, where a redirection passes.
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { matchesOmcCliSubcommand } from '../../scripts/lib/omc-cli-match.mjs';
 
 // The same subcommand patterns that scripts/pre-tool-enforcer.mjs passes for cancel and ultragoal.
 const CANCEL_CLI_SUBCOMMAND_PATTERN = /^(?:state\s+(?:clear|read|write|list-active|get-status)|cancel)(?:\s|$)/;
 const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:status|checkpoint)(?:\s|$)/;
 
-describe('matchesOmcCliSubcommand with a redirection', () => {
+describe('matchesOmcCliSubcommand without OMC_CLI_REDIRECTION_GUARD', () => {
+  afterEach(() => {
+    delete process.env.OMC_CLI_REDIRECTION_GUARD;
+  });
+
+  it('keeps the previous behaviour: a redirection still passes', () => {
+    expect(matchesOmcCliSubcommand('omc cancel > /tmp/out', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(true);
+    expect(matchesOmcCliSubcommand('omc cancel 2>/dev/null', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(true);
+  });
+
+  it('still refuses a chained command', () => {
+    expect(matchesOmcCliSubcommand('omc cancel && echo hi', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(false);
+  });
+});
+
+describe('matchesOmcCliSubcommand with a redirection and OMC_CLI_REDIRECTION_GUARD=1', () => {
+  beforeEach(() => {
+    process.env.OMC_CLI_REDIRECTION_GUARD = '1';
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_CLI_REDIRECTION_GUARD;
+  });
+
   it('still matches a plain omc cancel', () => {
     expect(matchesOmcCliSubcommand('omc cancel', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(true);
   });

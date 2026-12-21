@@ -34,6 +34,10 @@ describe('maskHighConfidenceSecrets: shapes it masks', () => {
     expect(maskHighConfidenceSecrets('redis://:hunter2zz@127.0.0.1:6379/0')).toBe('redis://:***@127.0.0.1:6379/0');
   });
 
+  it('masks the password of a URL longer than 1024 characters', () => {
+    expect(maskHighConfidenceSecrets(`clone https://deploy:${'x'.repeat(1100)}@example.com/repo.git`)).toBe('clone https://deploy:***@example.com/repo.git');
+  });
+
   it('masks a token prefix that follows an underscore', () => {
     expect(maskHighConfidenceSecrets('env_sk-abcdefghijklmnopqrstuvwx')).toBe('env_sk-***');
     expect(maskHighConfidenceSecrets(`x_${GITHUB_TOKEN}`)).toBe('x_ghp_***');

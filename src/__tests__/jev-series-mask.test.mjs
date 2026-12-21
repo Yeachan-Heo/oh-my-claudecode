@@ -228,6 +228,21 @@ describe('series mask: a lone backslash after a name is no value', () => {
   });
 });
 
+describe('series mask: a URL password longer than 1024 characters, or with a quote or a backtick in it', () => {
+  it('masks a password of 1100 characters: the rule has no length limit', () => {
+    const text = `https://ada:${'x'.repeat(1100)}@example.com`;
+    expect(cleanForJevLong(text)).toBe('https://ada:***@example.com');
+    expect(fileText(text)).toBe('https://ada:***@example.com');
+  });
+
+  it.each([
+    ['a quote', 'https://ada:pla"inword@example.com', 'https://ada:***@example.com'],
+    ['a backtick', 'https://ada:pla`inword@example.com', 'https://ada:***@example.com'],
+  ])('masks a password with %s inside, as the dev rule does', (_, text, asked) => {
+    expect(cleanForJevLong(text)).toBe(asked);
+  });
+});
+
 describe('series mask: an @ inside the password and a long line of URL starts', () => {
   it('masks a password up to the final @ when the password holds an @', () => {
     expect(cleanForJevLong('https://ada:pa@ss@example.com')).toBe('https://ada:***@example.com');
