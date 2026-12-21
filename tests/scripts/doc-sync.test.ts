@@ -256,6 +256,21 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
+  it('recognizes risky headings on ordered-list continuation lines', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      ['# Demo', '', '10. Background', '', '    ## Security', '', '    See `src/old.ts`.', ''].join('\n'),
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'ordered-list continuation heading']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
   it('recognizes risky ATX headings inside blockquotes', () => {
     const cwd = makeRepo();
     write(cwd, 'README.md', '# Demo\n\n> ## Security\n>\n> Entry point: `src/old.ts`.\n');

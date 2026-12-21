@@ -723,6 +723,38 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(existsSync(`${statePathOf(TAG)}.lock`)).toBe(false);
   });
 
+  it('fails closed when a live process holds the stale-lock reclamation guard', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    const marker = join(work, 'probe-ran.txt');
+    writeState({
+      started_at: hoursAgo(25),
+      last_delay_seconds: 7200,
+      probes: [[process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`]],
+    });
+    const stateBefore = readFileSync(statePathOf(TAG), 'utf8');
+    const lockDir = `${statePathOf(TAG)}.lock`;
+    mkdirSync(lockDir);
+    const ownerPath = join(lockDir, 'owner.json');
+    writeFileSync(
+      ownerPath,
+      JSON.stringify({ token: 'dead-owner', pid: 2_147_483_647, createdAt: new Date(0).toISOString() }),
+    );
+    const lockBefore = readFileSync(ownerPath, 'utf8');
+    const guardPath = `${lockDir}.reclaim.mutation.lock`;
+    const guardBody = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
+    writeFileSync(guardPath, guardBody);
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('timed out waiting for release-watch reclaim lock');
+    expect(r.stdout).toBe('');
+    expect(existsSync(marker)).toBe(false);
+    expect(readFileSync(statePathOf(TAG), 'utf8')).toBe(stateBefore);
+    expect(existsSync(lockDir)).toBe(true);
+    expect(readFileSync(ownerPath, 'utf8')).toBe(lockBefore);
+    expect(readFileSync(guardPath, 'utf8')).toBe(guardBody);
+  });
+
   it.skipIf(!POSIX)('recovers an aged ownerless watch lock, persists triage, and cleans up', () => {
     writeState({});
     const lockDir = `${statePathOf(TAG)}.lock`;

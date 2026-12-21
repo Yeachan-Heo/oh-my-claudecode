@@ -498,6 +498,17 @@ describe('pathfinder check-citations.mjs', () => {
     expect(cited.report).toEqual({ ok: true, problems: [] });
   });
 
+  it('reports the uncited source node in a compact open edge', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A---B["End<br/>src/a.ts:1"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+  });
+
   it('tracks non-Mermaid fences so Mermaid code samples are not parsed as diagrams', () => {
     writeArtifacts({
       flowchart: [

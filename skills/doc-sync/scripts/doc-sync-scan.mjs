@@ -224,8 +224,16 @@ function riskyHeadings(text) {
   let fenceLength = 0;
   let fenceDepth = 0;
   let fenceListIndent = 0;
+  let listIndent = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const listItem = stripListItemPrefixWithWidth(line);
+    const leadingSpaces = line.match(/^ */)[0].length;
+    if (listItem.width > 0) listIndent = listItem.width;
+    else if (line.trim() !== '' && leadingSpaces < listIndent) listIndent = 0;
+    const containerPrefixWidth =
+      listItem.width > 0 ? listItem.width : listIndent > 0 && leadingSpaces >= listIndent ? listIndent : 0;
+    const containerLine = containerPrefixWidth > 0 ? line.slice(containerPrefixWidth) : line;
     if (fenceChar !== null && fenceDepth > 0 && nodes[i].depth < fenceDepth) {
       fenceChar = null;
       fenceLength = 0;
@@ -252,17 +260,16 @@ function riskyHeadings(text) {
       }
     }
     if (fenceChar === null) {
-      const opening = stripListItemPrefixWithWidth(line);
-      const fence = opening.content.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      const fence = containerLine.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
       if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
         fenceChar = fence[1][0];
         fenceLength = fence[1].length;
         fenceDepth = nodes[i].depth;
-        fenceListIndent = opening.width;
+        fenceListIndent = containerPrefixWidth;
         continue;
       }
     }
-    const heading = stripListItemPrefix(line).match(/^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/);
+    const heading = containerLine.match(/^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/);
     if (heading) {
       riskyTitle(heading[1]);
       continue;
