@@ -21,6 +21,7 @@ export const TOOL_CATEGORIES = {
   WIKI: 'wiki',
   TASK_LIST: 'task-list',
   AGENT_RESULT: 'agent-result',
+  REPO_MAP: 'repo-map',
   SQLITE: 'sqlite',
   MERMAID: 'mermaid',
   ARCHIVE: 'archive',
@@ -33,6 +34,9 @@ export const TOOL_CATEGORIES = {
   SSH: 'ssh',
   REMOTE: 'remote',
   IMAGE: 'image',
+  DESKTOP: 'desktop',
+  AGENT: 'agent',
+  ACP: 'acp',
   BINARY: 'binary',
   ARTIFACT: 'artifact',
 } as const;
