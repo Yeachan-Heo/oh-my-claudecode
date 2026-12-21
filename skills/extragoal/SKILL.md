@@ -23,7 +23,7 @@ Run:
 omc extragoal review --base <base> --provider <codex|gemini>
 ```
 
-On plugin-only installs, where `omc` is not on PATH, replace the `omc` prefix with `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs` (the same CLI). The command builds the reviewer input itself (merge-base diff, shown line numbers, a control token, the reviewer role). Do not write the reviewer prompt, do not edit the input, do not pass the `--allow-*` flags unless the user asks.
+On plugin-only installs, where `omc` is not on PATH, replace the `omc` prefix with `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs` (the same CLI). The command builds the reviewer input itself (merge-base diff, shown line numbers, a control token, the reviewer role). Do not write the reviewer prompt, do not edit the input, do not pass `--allow-same-family` (it admits `--provider claude`, the authoring family) unless the user asks.
 
 ## Stage 2: read the exit code
 
