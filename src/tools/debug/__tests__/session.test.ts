@@ -108,6 +108,51 @@ describe('debug session', () => {
     await session.dispose();
   });
 
+  it('disconnects a terminated adapter but keeps its captured output', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'kept\n' } });
+    const request = vi.spyOn(session.client, 'request');
+
+    session.handleEvent({ event: 'terminated', body: {} });
+
+    expect(request).toHaveBeenCalledWith('disconnect', { terminateDebuggee: true }, expect.any(Number));
+    await vi.waitFor(() => expect(session.client.isClosed).toBe(true));
+    expect(session.outputText()).toBe('kept\n');
+  });
+
+  it('shutdown waits for a disposal that the idle check started', async () => {
+    vi.useFakeTimers();
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(session.client, 'request').mockImplementation(async () => {
+      await gate;
+      return {};
+    });
+
+    // The idle check starts endSession without waiting; active is cleared before the disconnect resolves.
+    vi.advanceTimersByTime(IDLE_TIMEOUT_MS + 30_000);
+    expect(currentSession()).toBeNull();
+    expect(session.client.isClosed).toBe(false);
+
+    let shutdownDone = false;
+    const shutdown = shutdownDebugSessions().then(() => {
+      shutdownDone = true;
+    });
+    await Promise.resolve();
+    expect(shutdownDone).toBe(false);
+
+    release();
+    await shutdown;
+    expect(shutdownDone).toBe(true);
+    expect(session.client.isClosed).toBe(true);
+  });
+
   it('closes an idle session after IDLE_TIMEOUT_MS without a tool call', async () => {
     vi.useFakeTimers();
     const session = await DebugSession.open(spec);

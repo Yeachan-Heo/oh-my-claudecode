@@ -19,6 +19,8 @@ const CONNECT_TIMEOUT_MS = 10_000;
 const CONNECT_RETRY_MS = 100;
 const MAX_BUFFER_BYTES = 50 * 1024 * 1024;
 const MAX_QUEUED_EVENTS = 1_000;
+/** Byte budget for events kept for a later waiter: output events already copied into the session must not fill the heap. */
+const MAX_QUEUED_EVENT_BYTES = 4 * 1024 * 1024;
 const STDERR_TAIL_CHARS = 4_096;
 /** Longest wait, once the adapter has exited or its output has ended, for the other one. A grandchild can keep a pipe open. */
 const EXIT_DRAIN_MS = 1_000;
@@ -77,6 +79,11 @@ interface Waiter {
   reject: (error: Error) => void;
 }
 
+interface QueuedEvent {
+  event: DapEvent;
+  bytes: number;
+}
+
 /** One live adapter connection. Create it with spawnDapClient. */
 export class DapClient {
   readonly name: string;
@@ -88,7 +95,8 @@ export class DapClient {
   private buffer: Buffer = Buffer.alloc(0);
   private nextSeq = 1;
   private readonly pending = new Map<number, PendingRequest>();
-  private readonly queue: DapEvent[] = [];
+  private readonly queue: QueuedEvent[] = [];
+  private queuedBytes = 0;
   private readonly waiters: Waiter[] = [];
   private stderrTail = '';
   private closed = false;
@@ -105,6 +113,7 @@ export class DapClient {
     child: ChildProcess,
     socketDir: string | null,
     options: DapClientOptions,
+    initialStderrTail = '',
   ) {
     this.name = name;
     this.reader = reader;
@@ -112,6 +121,7 @@ export class DapClient {
     this.child = child;
     this.socketDir = socketDir;
     this.onEvent = options.onEvent;
+    this.stderrTail = initialStderrTail;
     reader.on('data', (chunk: Buffer) => this.handleData(chunk));
     reader.on('error', (error: Error) => this.close(`DAP transport failed: ${error.message}`));
     reader.on('close', () => {
@@ -166,10 +176,11 @@ export class DapClient {
    * Rejects with DapTimeoutError when none comes within `timeoutMs`.
    */
   waitForEvent(names: readonly string[], timeoutMs: number): Promise<DapEvent> {
-    const index = this.queue.findIndex((event) => names.includes(event.event));
+    const index = this.queue.findIndex((queued) => names.includes(queued.event.event));
     if (index >= 0) {
-      const [event] = this.queue.splice(index, 1);
-      return Promise.resolve(event);
+      const [queued] = this.queue.splice(index, 1);
+      this.queuedBytes -= queued.bytes;
+      return Promise.resolve(queued.event);
     }
     if (this.closed) return Promise.reject(new Error(this.closeReason));
     return new Promise((resolve, reject) => {
@@ -196,7 +207,9 @@ export class DapClient {
   /** Drop queued events with these names (used before an action whose result is the next such event). */
   discardEvents(names: readonly string[]): void {
     for (let i = this.queue.length - 1; i >= 0; i--) {
-      if (names.includes(this.queue[i].event)) this.queue.splice(i, 1);
+      if (!names.includes(this.queue[i].event.event)) continue;
+      this.queuedBytes -= this.queue[i].bytes;
+      this.queue.splice(i, 1);
     }
   }
 
@@ -274,6 +287,8 @@ export class DapClient {
   }
 
   private deliver(event: DapEvent): void {
+    // Measure before the handler runs, so a handler that mutates the event cannot make this throw.
+    const bytes = Buffer.byteLength(JSON.stringify(event.body ?? null), 'utf8');
     try {
       this.onEvent?.(event);
     } catch {
@@ -285,8 +300,16 @@ export class DapClient {
       waiter.resolve(event);
       return;
     }
-    this.queue.push(event);
-    if (this.queue.length > MAX_QUEUED_EVENTS) this.queue.shift();
+    // Keep the newest events within both budgets: a verbose output event must not keep the heap growing past the cap.
+    this.queue.push({ event, bytes });
+    this.queuedBytes += bytes;
+    while (this.queue.length > MAX_QUEUED_EVENTS) this.dropOldestEvent();
+    while (this.queuedBytes > MAX_QUEUED_EVENT_BYTES && this.queue.length > 1) this.dropOldestEvent();
+  }
+
+  private dropOldestEvent(): void {
+    const dropped = this.queue.shift();
+    if (dropped) this.queuedBytes -= dropped.bytes;
   }
 
   private close(reason: string): void {
@@ -351,10 +374,12 @@ async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<
   const port = await reservePort();
   const args = spec.args.map((arg) => arg.split(PORT_PLACEHOLDER).join(String(port)));
   const child = startChild(spec.command, args, spec.cwd);
+  const startup = drainStartupPipes(child);
   try {
     const socket = await connectWithRetry(() => connect({ host: '127.0.0.1', port }), child, spec.name);
-    return new DapClient(spec.name, socket, socket, child, null, options);
+    return new DapClient(spec.name, socket, socket, child, null, options, startup.stop());
   } catch (error) {
+    startup.stop();
     child.kill();
     throw error;
   }
@@ -365,14 +390,35 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
   const socketPath = join(dir, 'dap.sock');
   const args = spec.args.map((arg) => arg.split(SOCKET_PLACEHOLDER).join(socketPath));
   const child = startChild(spec.command, args, spec.cwd);
+  const startup = drainStartupPipes(child);
   try {
     const socket = await connectWithRetry(() => connect({ path: socketPath }), child, spec.name);
-    return new DapClient(spec.name, socket, socket, child, dir, options);
+    return new DapClient(spec.name, socket, socket, child, dir, options, startup.stop());
   } catch (error) {
+    startup.stop();
     child.kill();
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
+}
+
+/**
+ * Drain the adapter's stdout and stderr from the moment it starts. A tcp or socket adapter writes its startup log before it
+ * listens, so without a reader a log larger than the pipe buffer would block it before the connection exists.
+ */
+function drainStartupPipes(child: ChildProcess): { stop: () => string } {
+  let tail = '';
+  const onStderr = (chunk: Buffer): void => {
+    tail = (tail + chunk.toString('utf8')).slice(-STDERR_TAIL_CHARS);
+  };
+  child.stderr?.on('data', onStderr);
+  child.stdout?.resume();
+  return {
+    stop: () => {
+      child.stderr?.off('data', onStderr);
+      return tail;
+    },
+  };
 }
 
 /** A free loopback port. The port is released before the adapter binds it, as in the other tcp-mode launchers. */

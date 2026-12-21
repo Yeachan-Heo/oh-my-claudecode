@@ -105,6 +105,8 @@ export class DebugSession {
       case 'terminated':
       case 'exited':
         this.state = 'terminated';
+        // The adapter can stay up until it is disconnected; dispose is idempotent and keeps the captured output.
+        void disposeSession(this);
         return;
       case 'output':
         if (typeof body.output === 'string') this.appendOutput(body.output);
@@ -163,6 +165,18 @@ export class DebugSession {
 
 let active: DebugSession | null = null;
 let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+/** Disposals that were started without an await, such as the idle check's, so shutdown can wait for them too. */
+const disposals = new Set<Promise<void>>();
+
+/** Close `session`, and keep the promise so shutdownDebugSessions can await an in-flight disposal. */
+function disposeSession(session: DebugSession): Promise<void> {
+  const disposal = session.dispose();
+  const tracked = disposal.finally(() => {
+    disposals.delete(tracked);
+  });
+  disposals.add(tracked);
+  return tracked;
+}
 
 /** The session the tools act on, or null. */
 export function currentSession(): DebugSession | null {
@@ -185,7 +199,7 @@ export function assertNoLiveSession(): void {
   if (active.isLive) {
     throw new Error(`Debug session ${active.id} is still active. Terminate it before launching another.`);
   }
-  void active.dispose();
+  void disposeSession(active);
   active = null;
 }
 
@@ -196,10 +210,10 @@ export function assertNoLiveSession(): void {
 export function setActiveSession(session: DebugSession): void {
   if (active && active !== session) {
     if (active.isLive) {
-      void session.dispose();
+      void disposeSession(session);
       throw new Error(`Debug session ${active.id} is still active. Terminate it before launching another.`);
     }
-    void active.dispose();
+    void disposeSession(active);
   }
   active = session;
   if (!cleanupTimer) {
@@ -219,12 +233,14 @@ export async function endSession(session: DebugSession): Promise<void> {
       cleanupTimer = null;
     }
   }
-  await session.dispose();
+  await disposeSession(session);
 }
 
 /**
- * Close the current session and its adapter. Nothing on this branch calls it yet: PR 12 wires it to the MCP server's stop.
+ * Close the current session and its adapter, and wait for every disposal that is still running.
+ * Nothing on this branch calls it yet: PR 12 wires it to the MCP server's stop.
  */
 export async function shutdownDebugSessions(): Promise<void> {
   if (active) await endSession(active);
+  while (disposals.size > 0) await Promise.all(disposals);
 }

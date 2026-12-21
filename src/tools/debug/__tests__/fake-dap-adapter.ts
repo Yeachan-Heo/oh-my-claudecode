@@ -7,6 +7,7 @@
 // answer). Any other request is answered with an error.
 
 export const FAKE_ADAPTER = String.raw`
+import { writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 const args = process.argv.slice(2);
 function option(name) {
@@ -75,6 +76,17 @@ function serve(input, output) {
 }
 const listenPort = option('--port');
 const listenSocket = option('--socket');
+// Flush a startup log before listening, as a native adapter would: a pipe with no reader fills and blocks this write.
+const startupLog = Number(option('--startup-log-bytes') ?? 0);
+if (startupLog > 0) {
+  const chunk = Buffer.alloc(64 * 1024, 'e');
+  let left = startupLog;
+  while (left > 0) {
+    const size = Math.min(left, chunk.length);
+    writeSync(2, size === chunk.length ? chunk : chunk.subarray(0, size));
+    left -= size;
+  }
+}
 if (listenPort !== undefined || listenSocket !== undefined) {
   setTimeout(() => {
     const server = createServer((socket) => serve(socket, socket));

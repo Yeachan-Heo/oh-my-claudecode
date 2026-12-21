@@ -64,6 +64,19 @@ process.stdout.write('Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' +
 setInterval(() => {}, 1000);
 `;
 
+// Writes many large output-like events and then a done event, with no requests: the queue must bound them by bytes.
+const MANY_BIG_EVENTS = String.raw`
+const count = Number(process.argv[2]);
+const pad = 'x'.repeat(64 * 1024);
+function send(event, body) {
+  const text = JSON.stringify({ seq: 0, type: 'event', event, body });
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' + text);
+}
+for (let i = 0; i < count; i++) send('ev', { i, pad });
+send('done', {});
+setInterval(() => {}, 1000);
+`;
+
 let work: string;
 let fakePath: string;
 const clients: DapClient[] = [];
@@ -77,6 +90,7 @@ beforeAll(() => {
   writeFileSync(join(work, 'many-events.mjs'), MANY_EVENTS);
   writeFileSync(join(work, 'huge-output.mjs'), HUGE_OUTPUT);
   writeFileSync(join(work, 'null-then-event.mjs'), NULL_THEN_EVENT);
+  writeFileSync(join(work, 'many-big-events.mjs'), MANY_BIG_EVENTS);
 });
 
 afterEach(() => {
@@ -218,6 +232,16 @@ describe('DAP client over stdio', () => {
     expect(client.isClosed).toBe(false);
   });
 
+  it('bounds the queued events by bytes, not only by count', async () => {
+    const client = await start(spec('big-events', [join(work, 'many-big-events.mjs'), '120']));
+
+    await client.waitForEvent(['done'], 10_000);
+
+    // 120 events of 64 KiB exceed the 4 MiB queue budget, so the oldest are gone well below the 1,000-event limit.
+    const first = await client.waitForEvent(['ev'], 1_000);
+    expect((first.body as { i: number }).i).toBeGreaterThan(0);
+  });
+
   it('closes the client when the adapter sends more than the buffer cap', async () => {
     const client = await start(spec('huge', [join(work, 'huge-output.mjs')]));
 
@@ -257,6 +281,18 @@ describe('DAP client over tcp', () => {
     expect(body.supportsConfigurationDoneRequest).toBe(true);
   });
 
+  it(
+    'drains a large startup log before a tcp adapter listens',
+    async () => {
+      const client = await start(
+        spec('fake-tcp-log', [fakePath, '--port', PORT_PLACEHOLDER, '--startup-log-bytes', String(1024 * 1024)], 'tcp'),
+      );
+
+      await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
+    },
+    15_000,
+  );
+
   it('keeps retrying until an adapter that starts listening late accepts the connection', async () => {
     const client = await start(
       spec('fake-tcp-late', [fakePath, '--port', PORT_PLACEHOLDER, '--listen-after-ms', '300'], 'tcp'),
@@ -272,6 +308,18 @@ describe('DAP client over a socket', () => {
 
     await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
   });
+
+  it(
+    'drains a large startup log before a socket adapter listens',
+    async () => {
+      const client = await start(
+        spec('fake-socket-log', [fakePath, '--socket', SOCKET_PLACEHOLDER, '--startup-log-bytes', String(1024 * 1024)], 'socket'),
+      );
+
+      await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
+    },
+    15_000,
+  );
 
   it('removes the socket directory on dispose', async () => {
     const before = socketDirs();
