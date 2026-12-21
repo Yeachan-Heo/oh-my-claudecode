@@ -16,6 +16,9 @@ const { join } = require('node:path');
 const { isKeyless, loadProfile, ProfileError, stateDirOf } = require('./lib/profile.cjs');
 const { readKey } = require('./lib/settings.cjs');
 const kiro = require('./lib/kiro-wire.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const PROBE_TIMEOUT_MS = 3000;
 const KIRO_TIMEOUT_MS = 10000;
