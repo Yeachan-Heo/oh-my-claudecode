@@ -9,7 +9,8 @@
 // (accept stores that decision and exits 1), slow_query (query answers unknown after 400 ms), deep_projection and
 // deep_projection_array (accept and query answer a receipt whose projection is nested too deeply), nonfinite_projection
 // (accept and query answer a receipt whose projection contains 1e400), gated_describe (describe answers once the
-// describe-gate file exists), describe_mixed_shape (describe lists the strict guarantee with a non-string element).
+// describe-gate file exists), describe_mixed_shape (describe lists the strict guarantee with a non-string element),
+// describe_string_readback (describe declares readback as the string 'false').
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -57,6 +58,8 @@ if (request.op === 'describe') {
     respond({ guarantees: 'strict_provider_acceptance_v0', readback: true });
   } else if (mode === 'describe_mixed_shape') {
     respond({ guarantees: ['strict_provider_acceptance_v0', 7], readback: true });
+  } else if (mode === 'describe_string_readback') {
+    respond({ guarantees: ['strict_provider_acceptance_v0'], readback: 'false' });
   } else if (mode === 'gated_describe') {
     const gate = join(dir, 'describe-gate');
     const respondWhenOpen = () => {
