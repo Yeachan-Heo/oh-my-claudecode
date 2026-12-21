@@ -123,26 +123,45 @@ function isTableBlockRow(content: string): boolean {
 
 const QUOTE_MARK = /^([ \t]{0,3})>\s?/;
 
-function quotePrefix(line: string): { content: string; depth: number } {
+/**
+ * Whitespace before a `>` is optional Markdown padding, not content. Only the
+ * columns an active list container claims are kept, so quoted prose stays at
+ * its own indentation while a quote inside a list keeps the list column.
+ */
+function keptQuotePad(pad: string, budget: number): string {
+  let kept = "";
+  let width = 0;
+  for (const char of pad) {
+    const next = char === "\t" ? width + 4 - (width % 4) : width + 1;
+    if (next > budget) break;
+    kept += char;
+    width = next;
+  }
+  return kept;
+}
+
+function quotePrefix(line: string, listIndent = 0): { content: string; depth: number } {
   let remaining = line;
   let preserve = "";
   let depth = 0;
   for (;;) {
     const match = QUOTE_MARK.exec(remaining);
     if (!match) return { content: preserve + remaining, depth };
-    preserve += match[1];
+    const pad = keptQuotePad(match[1], listIndent - prefixColumnWidth(preserve));
+    preserve += pad;
     remaining = remaining.slice(match[0].length);
     depth++;
   }
 }
 
-function stripQuoteDepth(line: string, maxDepth: number): string {
+function stripQuoteDepth(line: string, maxDepth: number, listIndent = 0): string {
   let remaining = line;
   let preserve = "";
   for (let depth = 0; depth < maxDepth; depth++) {
     const match = QUOTE_MARK.exec(remaining);
     if (!match) break;
-    preserve += match[1];
+    const pad = keptQuotePad(match[1], listIndent - prefixColumnWidth(preserve));
+    preserve += pad;
     remaining = remaining.slice(match[0].length);
   }
   return preserve + remaining;
@@ -170,12 +189,17 @@ function prefixColumnWidth(prefix: string): number {
 function listMarker(line: string): { contentIndent: number; content: string } | null {
   const rest = line.trimStart();
   if (HORIZONTAL_RULE.test(rest)) return null;
-  const marker = /^(?:[-*+]|\d{1,9}[.)])\s+/.exec(rest);
+  const marker = /^(?:[-*+]|\d{1,9}[.)])([ \t]+)/.exec(rest);
   if (!marker) return null;
   const leading = line.slice(0, line.length - rest.length);
+  const run = marker[1];
+  // Markdown keeps at most four columns of padding; more means the item begins with an indented code block.
+  const padding = prefixColumnWidth(run) > 4 ? run.slice(0, 1) : run;
+  const markerColumns = prefixColumnWidth(leading)
+    + prefixColumnWidth(marker[0].slice(0, marker[0].length - run.length));
   return {
-    contentIndent: prefixColumnWidth(leading + marker[0]),
-    content: rest.slice(marker[0].length),
+    contentIndent: markerColumns + prefixColumnWidth(padding),
+    content: rest.slice(marker[0].length - run.length + padding.length),
   };
 }
 
@@ -279,12 +303,18 @@ function spokenCode(code: string): string {
   return name;
 }
 
+/**
+ * Control characters cannot be spoken, and removing them before inline code is
+ * extracted keeps the placeholder character below unique, so its restoration
+ * pattern stays a fixed size whatever the reply contains.
+ */
+const UNSPEAKABLE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+
 function speakLine(line: string, phrases: Phrases): string {
-  let text = line.trim();
+  let text = line.replace(UNSPEAKABLE, "").trim();
   if (HORIZONTAL_RULE.test(text)) return "";
   const codeSpans: string[] = [];
-  let token = "\u0000";
-  while (text.includes(token)) token += "\u0000";
+  const token = "\u0000";
   const placeholder = (index: number): string => `${token}${index}${token}`;
   text = replaceMarkdownLinks(
     text
@@ -319,7 +349,8 @@ export function toSpeech(text: string, lang: string): string {
   let lastBlockBoundary = true;
 
   for (let i = 0; i < lines.length; ) {
-    const quoted = quotePrefix(lines[i]);
+    const activeListIndent = listIndents[listIndents.length - 1] ?? 0;
+    const quoted = quotePrefix(lines[i], activeListIndent);
     const content = quoted.content;
     if (content.trim() === "") {
       lastBlockBoundary = true;
@@ -330,13 +361,14 @@ export function toSpeech(text: string, lang: string): string {
     while (listIndents.length > 0 && indent < listIndents[listIndents.length - 1]) {
       listIndents.pop();
     }
-    const codeIndent = (listIndents[listIndents.length - 1] ?? 0) + 4;
+    const listIndent = listIndents[listIndents.length - 1] ?? 0;
+    const codeIndent = listIndent + 4;
     if (indent >= codeIndent && lastBlockBoundary) {
       const body: string[] = [];
       const blockQuoteDepth = quoted.depth;
       let end = i;
       while (end < lines.length) {
-        const bodyContent = stripQuoteDepth(lines[end], blockQuoteDepth);
+        const bodyContent = stripQuoteDepth(lines[end], blockQuoteDepth, listIndent);
         if (bodyContent.trim() !== "" && leadingIndentWidth(bodyContent) < codeIndent) break;
         body.push(bodyContent);
         end++;
@@ -351,8 +383,26 @@ export function toSpeech(text: string, lang: string): string {
     const list = listMarker(content);
     if (list !== null) listIndents.push(list.contentIndent);
 
+    // Markdown: more than four columns after the marker start the item with an indented code block.
+    if (list !== null && leadingIndentWidth(list.content) >= 4) {
+      const itemCodeIndent = list.contentIndent + 4;
+      const body: string[] = [list.content];
+      let end = i + 1;
+      while (end < lines.length) {
+        const bodyContent = stripQuoteDepth(lines[end], quoted.depth, list.contentIndent);
+        if (bodyContent.trim() !== "" && leadingIndentWidth(bodyContent) < itemCodeIndent) break;
+        body.push(bodyContent);
+        end++;
+      }
+      while (body.length > 0 && body[body.length - 1].trim() === "") body.pop();
+      out.push(phrases.code("", body.length));
+      lastBlockBoundary = true;
+      i = end;
+      continue;
+    }
+
     const fenceSource = list?.content ?? content;
-    const fenceContainerIndent = list !== null ? 0 : (listIndents[listIndents.length - 1] ?? 0);
+    const fenceContainerIndent = list !== null ? 0 : listIndent;
     const fenceRelativeIndent = leadingIndentWidth(fenceSource) - fenceContainerIndent;
     const fence = fenceRelativeIndent >= 0 && fenceRelativeIndent <= 3 ? parseFenceOpen(fenceSource) : null;
     if (fence) {
@@ -363,8 +413,8 @@ export function toSpeech(text: string, lang: string): string {
       let closed = false;
       i++;
       while (i < lines.length) {
-        if (fenceQuoteDepth > 0 && quotePrefix(lines[i]).depth < fenceQuoteDepth) break;
-        const lineContent = stripQuoteDepth(lines[i], fenceQuoteDepth);
+        if (fenceQuoteDepth > 0 && quotePrefix(lines[i], fenceListIndent).depth < fenceQuoteDepth) break;
+        const lineContent = stripQuoteDepth(lines[i], fenceQuoteDepth, fenceListIndent);
         const lineIndent = leadingIndentWidth(lineContent);
         if (fenceListIndent > 0 && lineContent.trim() !== "" && lineIndent < fenceListIndent) break;
         const relativeIndent = lineIndent - fenceListIndent;
@@ -384,20 +434,20 @@ export function toSpeech(text: string, lang: string): string {
       continue;
     }
 
-    const nextQuote = i + 1 < lines.length ? quotePrefix(lines[i + 1]) : null;
+    const nextQuote = i + 1 < lines.length ? quotePrefix(lines[i + 1], activeListIndent) : null;
     const nextContent = nextQuote && nextQuote.depth === quoted.depth ? nextQuote.content : "";
     if (isTableBlockRow(content) && (isBoundedTableRow(content) || isTableSeparator(nextContent))) {
       const tableListIndent = listIndents[listIndents.length - 1] ?? 0;
       let end = i;
       while (end < lines.length) {
-        const rowQuote = quotePrefix(lines[end]);
+        const rowQuote = quotePrefix(lines[end], tableListIndent);
         if (rowQuote.depth !== quoted.depth || !isTableBlockRow(rowQuote.content)) break;
         if (tableListIndent > 0 && rowQuote.content.trim() !== "" && leadingIndentWidth(rowQuote.content) < tableListIndent) {
           break;
         }
         end++;
       }
-      const rows = lines.slice(i, end).map((line) => quotePrefix(line).content);
+      const rows = lines.slice(i, end).map((line) => quotePrefix(line, tableListIndent).content);
       const hasHeader = rows.length >= 2 && isTableSeparator(rows[1]);
       out.push(phrases.table(hasHeader ? rows.length - 2 : rows.length));
       lastBlockBoundary = true;

@@ -100,6 +100,15 @@ describe("toSpeech", () => {
     );
   });
 
+  it("treats item content past the list padding as an indented code block", () => {
+    expect(toSpeech("-     const x = 1;", "en")).toBe("");
+    expect(toSpeech("Build:\n\n-     const x = 1;\n      const y = 2;\n\nDone.", "en")).toBe(
+      "Build. Code block, 2 lines. Done.",
+    );
+    // Up to four columns of padding still belong to the marker.
+    expect(toSpeech("-    Build.", "en")).toBe("Build.");
+  });
+
   it("counts bounded rows without a separator as a headerless table", () => {
     expect(toSpeech("Intro:\n| a | b |\n| 1 | 2 |\n\nOutro.", "en")).toBe(
       "Intro. Table, 2 rows. Outro.",
@@ -143,6 +152,12 @@ describe("toSpeech", () => {
     expect(
       toSpeech("- Build.\n  > ~~~ts\n  > x\n  > ~~~\n\n    Keep the logs.", "en"),
     ).toBe("Build. Code block, ts, 1 line. Keep the logs.");
+  });
+
+  it("ignores optional quote padding when measuring content indentation", () => {
+    expect(toSpeech("   >  Keep the logs.", "en")).toBe("Keep the logs.");
+    expect(toSpeech(">   >  Keep the logs.", "en")).toBe("Keep the logs.");
+    expect(toSpeech("- Build.\n\n  >   Keep the logs.", "en")).toBe("Build. Keep the logs.");
   });
 
   it("ends table collection when its list container ends", () => {
@@ -274,6 +289,14 @@ describe("toSpeech", () => {
     );
     expect(toSpeech("Call `handlers[i](event)` next", "en")).toBe(
       "Call handlers[i](event) next.",
+    );
+  });
+
+  it("keeps the inline-code placeholder bounded for control-character replies", () => {
+    expect(toSpeech("\u0000".repeat(32_768) + "Done.", "en")).toBe("Done.");
+    expect(toSpeech("\u0000".repeat(4_096), "en")).toBe("");
+    expect(toSpeech("Changed `\u0000src/a/b.ts\u0000` and \u0000 done.", "en")).toBe(
+      "Changed b.ts and done.",
     );
   });
 
