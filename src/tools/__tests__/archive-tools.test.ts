@@ -39,6 +39,8 @@ function crc32(data: Buffer): number {
 
 interface ZipSpec {
   name: string;
+  /** Raw name bytes, for a name that is not UTF-8 (the archive then leaves the UTF-8 flag clear). */
+  nameBytes?: Buffer;
   data?: string;
   /** 0 = stored, 8 = deflate. Any other number is written through, for the unsupported-method check. */
   method?: number;
@@ -73,8 +75,8 @@ function buildZip(specs: ZipSpec[], options: { zip64?: boolean } = {}): Buffer {
     const raw = Buffer.from(spec.data ?? '', 'utf8');
     const method = spec.method ?? 0;
     const stored = method === 8 ? deflateRawSync(raw) : raw;
-    const name = Buffer.from(spec.name, 'utf8');
-    const localName = Buffer.from(spec.localName ?? spec.name, 'utf8');
+    const name = spec.nameBytes ?? Buffer.from(spec.name, 'utf8');
+    const localName = spec.localName === undefined ? name : Buffer.from(spec.localName, 'utf8');
     const crc = crc32(raw);
     const flags = spec.flags ?? 0;
 
@@ -277,6 +279,7 @@ describe('archive_read on a zip archive', () => {
         {
           name: 'data.bin',
           data: 'x'.repeat(10),
+          method: 8,
           flags: 8,
           localCrc: 0,
           localSize: 0,
@@ -309,6 +312,93 @@ describe('archive_read on a zip archive', () => {
     expect(result.isError).toBe(false);
     expect(result.text).toMatch(/binary/i);
     expect(result.text).not.toContain('not text');
+  });
+
+  it('refuses an entry that declares more than the 16 MiB entry limit', async () => {
+    const declared = writeArchive(
+      'declared-too-big.zip',
+      buildZip([{ name: 'big.txt', data: 'x', centralSize: 16 * 1024 * 1024 + 1 }]),
+    );
+    const result = await readTool({ path: declared, entry: 'big.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/per-entry limit/);
+  });
+
+  it('refuses a deflated entry whose output passes the 16 MiB entry limit', async () => {
+    const bomb = writeArchive(
+      'inflate-bomb.zip',
+      buildZip([
+        {
+          name: 'bomb.txt',
+          // The directory advertises one byte; the deflate stream actually holds more than the limit.
+          data: 'x'.repeat(16 * 1024 * 1024 + 1),
+          method: 8,
+          flags: 8,
+          localCrc: 0,
+          localSize: 0,
+          localCompressedSize: 0,
+          centralSize: 1,
+        },
+      ]),
+    );
+    const result = await readTool({ path: bomb, entry: 'bomb.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/per-entry limit/);
+  });
+
+  it('refuses an archive with more than 8192 entries', async () => {
+    const many = writeArchive(
+      'many-entries.zip',
+      buildZip(Array.from({ length: 8193 }, (_, index) => ({ name: `f${index}.txt`, data: 'x' }))),
+    );
+    const result = await readTool({ path: many });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/too many entries/);
+  });
+
+  it('refuses a stored entry whose compressed size differs before it reads the payload', async () => {
+    const mismatched = writeArchive(
+      'stored-size.zip',
+      buildZip([
+        {
+          name: 'data.bin',
+          data: 'x',
+          flags: 8,
+          localCrc: 0,
+          localSize: 0,
+          localCompressedSize: 0,
+          zip64Sizes: true,
+          centralCompressedSize: 64 * 1024 * 1024,
+        },
+      ]),
+    );
+    const result = await readTool({ path: mismatched, entry: 'data.bin' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match its size/);
+  });
+
+  it('reads a ZIP64 archive with a prepended prefix', async () => {
+    const prefixed = writeArchive(
+      'prefixed-zip64.zip',
+      Buffer.concat([Buffer.from('PREFIX'), buildZip([{ name: 'a.txt', data: 'zip64 body', method: 8 }], { zip64: true })]),
+    );
+    const listing = await readTool({ path: prefixed });
+    expect(listing.isError).toBe(false);
+    expect(listing.text).toContain('a.txt');
+    const entry = await readTool({ path: prefixed, entry: 'a.txt' });
+    expect(entry.isError).toBe(false);
+    expect(entry.text).toContain('zip64 body');
+  });
+
+  it('decodes an entry name without the UTF-8 flag as CP437', async () => {
+    const nameBytes = Buffer.from([0x82, 0x2e, 0x74, 0x78, 0x74]); // 'é.txt' in CP437
+    const cp437 = writeArchive('cp437.zip', buildZip([{ name: 'é.txt', nameBytes, data: 'cp437 body' }]));
+    const listing = await readTool({ path: cp437 });
+    expect(listing.isError).toBe(false);
+    expect(listing.text).toContain('é.txt');
+    const entry = await readTool({ path: cp437, entry: 'é.txt' });
+    expect(entry.isError).toBe(false);
+    expect(entry.text).toContain('cp437 body');
   });
 
   it('refuses a file over the 256 MB archive limit before reading it', async () => {
