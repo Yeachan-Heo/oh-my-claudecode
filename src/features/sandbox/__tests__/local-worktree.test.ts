@@ -764,4 +764,53 @@ describe('local_worktree sandbox provider', () => {
       }
     });
   });
+
+  it('keeps the submodule objects a snapshot captured after the parent prunes them', () => {
+    withUnpushedSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+      // The parent drops the unpushed commit and prunes it before the first fork; the snapshot itself must pin it.
+      git(join(repo, 'modsub'), ['reset', '--hard', 'HEAD~1']);
+      git(join(repo, 'modsub'), ['reflog', 'expire', '--expire=now', '--all']);
+      git(join(repo, 'modsub'), ['gc', '--prune=now']);
+
+      const branch = provider.fork(snapshot.snapshot_id);
+      expect(readFileSync(join(branch.location, 'modsub', 'local.txt'), 'utf8')).toBe('unpushed\n');
+
+      // The last holder is gone, so the pin the snapshot took in the module is gone too.
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+      expect(provider.release(snapshot.snapshot_id)).toBe(true);
+      expect(git(join(repo, 'modsub'), ['for-each-ref', 'refs/omc/sandbox/'])).toBe('');
+    });
+  });
+
+  it('refuses a snapshot with changes to a nested module whose ignore policy is all', () => {
+    withLocalSubmodule(repo, () => {
+      const nested = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-nested-')));
+      try {
+        git(nested, ['init', '-q']);
+        git(nested, ['config', 'user.email', 'owner@example.invalid']);
+        git(nested, ['config', 'user.name', 'owner']);
+        writeFileSync(join(nested, 'n.txt'), 'nested\n');
+        git(nested, ['add', 'n.txt']);
+        git(nested, ['commit', '-q', '-m', 'init']);
+        git(join(repo, 'modsub'), ['submodule', 'add', '-q', nested, 'nested']);
+        git(join(repo, 'modsub'), ['config', 'user.email', 'owner@example.invalid']);
+        git(join(repo, 'modsub'), ['config', 'user.name', 'owner']);
+        git(join(repo, 'modsub'), ['commit', '-q', '-m', 'add nested']);
+        git(repo, ['add', 'modsub']);
+        git(repo, ['commit', '-q', '-m', 'advance submodule']);
+        // The module's own policy must not hide the change the snapshot cannot capture.
+        git(join(repo, 'modsub'), ['config', 'submodule.nested.ignore', 'all']);
+        writeFileSync(join(repo, 'modsub', 'nested', 'dirty.txt'), 'dirty\n');
+
+        const provider = createLocalWorktreeProvider(repo);
+
+        expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('submodule_dirty');
+      } finally {
+        rmSync(nested, { recursive: true, force: true });
+      }
+    });
+  });
 });

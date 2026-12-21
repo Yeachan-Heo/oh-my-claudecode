@@ -34,6 +34,8 @@ import {
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 /** How long a registry update waits for another sandbox command to finish its own. */
 const REGISTRY_LOCK_TIMEOUT_MS = 30_000;
+/** A module commit a snapshot captured is pinned here, in the module's own object store. */
+const MODULE_REF_PREFIX = 'refs/omc/sandbox/';
 
 /** The repository's own worktree: the only parent a local_worktree snapshot is taken from. */
 export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
@@ -199,23 +201,60 @@ function declaredSubmodulePaths(location: string): string[] {
   }
 }
 
+/** The captured gitlinks whose module checkout exists in this worktree, as `[path, commit]`. */
+function moduleGitlinks(root: string, tree: string): Array<readonly [string, string]> {
+  return git(root, ['ls-tree', '-r', '-z', tree])
+    .split('\0')
+    .filter((entry) => entry.startsWith('160000 '))
+    .map((entry) => {
+      const tab = entry.indexOf('\t');
+      const commit = entry.slice(0, tab).split(' ')[2] ?? '';
+      return [entry.slice(tab + 1), commit] as const;
+    })
+    .filter(([path, commit]) => commit.length > 0 && existsSync(join(root, path, '.git')));
+}
+
+/**
+ * Pins the module commits a snapshot captured in the module's own object store: the superproject's shadow commit keeps
+ * only the gitlink, so a parent reset and prune could drop the module commit before the first fork.
+ */
+function pinModuleCommits(root: string, tree: string): void {
+  for (const [path, commit] of moduleGitlinks(root, tree)) {
+    git(join(root, path), ['update-ref', `${MODULE_REF_PREFIX}${commit}`, commit]);
+  }
+}
+
+/** Drops the module pins no remaining snapshot needs; a pin that cannot be dropped costs only retention. */
+function unpinModuleCommits(root: string, nativeRef: string, registry: SandboxRegistry): void {
+  try {
+    const kept = new Set<string>();
+    for (const record of Object.values(registry.snapshots)) {
+      for (const [, commit] of moduleGitlinks(root, record.native_ref)) kept.add(commit);
+    }
+    for (const [path, commit] of moduleGitlinks(root, nativeRef)) {
+      if (kept.has(commit)) continue;
+      try {
+        git(join(root, path), ['update-ref', '-d', `${MODULE_REF_PREFIX}${commit}`]);
+      } catch {
+        // The next release retries; the pin only retains objects the module already had.
+      }
+    }
+  } catch {
+    // A snapshot tree that cannot be read here is the registry's problem, not this removal's.
+  }
+}
+
 /**
  * The gitlinks of a captured tree whose working tree differs from the captured commit. A filesystem-only snapshot keeps
  * the gitlink, so a fork would restore the committed content and not these changes. The tree is what decides, not the
  * real index: a module added but not staged is still captured by the checkpoint's own staging.
  */
 function dirtySubmodules(root: string, tree: string): string[] {
-  const gitlinks = git(root, ['ls-tree', '-r', '-z', tree])
-    .split('\0')
-    .filter((entry) => entry.startsWith('160000 '))
-    .map((entry) => entry.slice(entry.indexOf('\t') + 1));
   const dirty: string[] = [];
-  for (const path of gitlinks) {
-    const location = join(root, path);
-    // Without its own git directory the module is not checked out, and `git status` there would report the
-    // superproject's tree instead.
-    if (!existsSync(join(location, '.git'))) continue;
-    if (git(location, ['status', '--porcelain', '--untracked-files=all']).length > 0) dirty.push(path);
+  for (const [path] of moduleGitlinks(root, tree)) {
+    // A module's own ignore policy for a nested module must not hide changes the snapshot cannot capture.
+    const status = git(join(root, path), ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']);
+    if (status.length > 0) dirty.push(path);
   }
   return dirty;
 }
@@ -343,6 +382,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
               `nested repository ${embedded[0]} is not a declared submodule, so a fork cannot restore it`,
             );
           }
+          pinModuleCommits(root, tree);
           const descriptor: SandboxSnapshotDescriptor = {
             snapshot_id: shortId,
             parent_sandbox_id: handle.sandbox_id,
@@ -373,6 +413,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
             } catch {
               // The failure to report is the registration's.
             }
+            unpinModuleCommits(root, nativeRef, registry);
           }
           throw error;
         }
@@ -445,6 +486,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         if (gone) registry.pending_ref_removals.push(gone.native_ref);
         // The record is gone before the ref is: a deletion git refuses stays queued for the next command.
         save(registry);
+        if (gone) unpinModuleCommits(root, gone.native_ref, registry);
         if (flushPendingRefRemovals(root, registry, refPrefix)) save(registry);
         return true;
       });
@@ -457,6 +499,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const gone = released && found ? dropHolder(registry, found.ref, PARENT_HOLDER) : undefined;
         if (gone) registry.pending_ref_removals.push(gone.native_ref);
         if (released) save(registry);
+        if (gone) unpinModuleCommits(root, gone.native_ref, registry);
         if (flushPendingRefRemovals(root, registry, refPrefix)) save(registry);
         return released;
       });
