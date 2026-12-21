@@ -202,9 +202,9 @@ function createTelegramProxyConnection(
 function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
-  timeoutMs: number = SEND_TIMEOUT_MS,
   method: "sendMessage" | "sendDocument" = "sendMessage",
   contentType = "application/json",
+  timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions {
   const options: RequestOptions = {
     hostname: TELEGRAM_API_HOST,
@@ -452,7 +452,7 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
   const body = JSON.stringify(message);
   return new Promise<TelegramPost>((resolve) => {
     const req = httpsRequest(
-      telegramRequestOptions(Buffer.byteLength(body), botToken, timeoutMs),
+      telegramRequestOptions(Buffer.byteLength(body), botToken, "sendMessage", "application/json", timeoutMs),
       (res) => {
         // Collect response chunks to parse message_id
         const chunks: Buffer[] = [];

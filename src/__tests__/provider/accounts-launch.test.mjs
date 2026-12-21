@@ -45,7 +45,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
   afterAll(() => tmp.cleanup());
 
   // A fresh case: profile file with one oauth-token account (key file holds KEY), the pool switch as given, the settings file of the launcher.
-  function fixture({ pool = true, accounts, baseUrl = ANTHROPIC_TARGET, transport = 'gateway' } = {}) {
+  function fixture({ pool = true, accounts, baseUrl = ANTHROPIC_TARGET } = {}) {
     counter += 1;
     const dir = join(tmp.dir, `c${counter}`);
     const home = join(dir, 'home');
@@ -56,7 +56,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     const profile = {
       baseUrl,
       accounts: accounts ?? [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: keyFile } }],
-      accountPool: { enabled: pool, transport },
+      accountPool: { enabled: pool },
       stateDir: join(dir, 'state'),
       shimNames: [],
       models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' },
