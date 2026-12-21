@@ -342,7 +342,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
     }
 
     // Runs the command in this process with the given variant option; returns the exit status and what it printed.
-    function inProcess(argv, env, options) {
+    function inProcess(argv, env) {
       const printed = [];
       const capture = (chunk) => {
         printed.push(String(chunk));
