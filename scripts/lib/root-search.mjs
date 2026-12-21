@@ -6,7 +6,7 @@ import { lstatSync, readlinkSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, parse, resolve, sep } from 'path';
 import { isBroadDirectory } from './broad-directory.mjs';
-import { ansiValue, tokenizeBash, wordValue } from './shell-parse.mjs';
+import { ansiValue, decodedWordValue, tokenizeBash, wordValue } from './shell-parse.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './shell-wrappers.mjs';
 
 const ALLOW_PREFIX = 'OMC_ALLOW_ROOT_SEARCH=1';
@@ -129,6 +129,16 @@ function refusalText(root, home) {
     `Refusing to search ${what} \`${root}\`. You most likely did not mean this. Searching it walks every file below it, which can take hours to days.`,
     'Search the directory you actually need instead: the workspace (omit `path` or pass `.`), the project root, or a specific subdirectory.',
     `Only when the user explicitly asked for such a search, run it in Bash with the prefix ${ALLOW_PREFIX}, for example \`${ALLOW_PREFIX} find / -name x\`.`,
+  ].join('\n');
+}
+
+// The refusal for a command a $'...' word hides: the guard cannot read the command, its options or its paths, and a recursive
+// search of the filesystem root or the home directory must not run on a classification the guard has not made.
+function undecodedRefusal() {
+  return [
+    "Refusing to run this Bash command: a $'...' word holds escapes this guard cannot decode, so the command it runs and the directory it searches are unknown.",
+    'Write the command with printable characters instead.',
+    `Only when the user explicitly asked for such a command, run it in Bash with the prefix ${ALLOW_PREFIX}.`,
   ].join('\n');
 }
 
@@ -540,6 +550,44 @@ function setNoclobberState(words, src) {
   return state;
 }
 
+// The physical option (set -P, set -o physical) after this command: true when set, false when unset, undefined when the command does
+// not change it. Like noclobber, the state only changes when the command certainly runs.
+function setPhysicalState(words, src) {
+  let i = 0;
+  while (i < words.length) {
+    const text = wordValue(words[i], src);
+    if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text) || text === 'time') i += 1;
+    else break;
+  }
+  if (i >= words.length || commandName(wordValue(words[i], src)) !== 'set') return undefined;
+  let state;
+  for (let j = i + 1; j < words.length; j += 1) {
+    const arg = wordValue(words[j], src);
+    if (arg === '--') break;
+    if (arg === '-o' || arg === '+o') {
+      if (words[j + 1] && wordValue(words[j + 1], src) === 'physical') {
+        state = arg === '-o';
+        j += 1;
+      }
+      continue;
+    }
+    if (arg.length > 1 && (arg[0] === '-' || arg[0] === '+')) {
+      const sign = arg[0];
+      for (const letter of arg.slice(1)) {
+        if (letter === 'P') state = sign === '-';
+        else if (letter === 'o') {
+          if (words[j + 1] && wordValue(words[j + 1], src) === 'physical') {
+            state = sign === '-';
+            j += 1;
+          }
+          break;
+        }
+      }
+    }
+  }
+  return state;
+}
+
 // Whether a command is redirection-only exec (`exec < file`, `exec -c < file`), which changes the current shell's stdin for later commands.
 function redirectionOnlyExec(words, src) {
   let i = 0;
@@ -621,6 +669,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
   let conditionalNext = false;
   let blockDepth = 0;
   let noclobber = false;
+  let physical = false;
   let commandTokens = [];
   let pendingFunctionBody = false;
   const scopeStack = [];
@@ -743,7 +792,13 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     if (redirOnlyExec && !pipelineStage && !pipeNext && !backgroundCommand && execStdinChanged) {
       const uncertain = execStdinUncertain || execStdinFailed;
       const nextStdin = uncertain ? execStdinResult && execBaseStdin : execStdinResult;
-      if (groupPipes.length > 0) {
+      // The frame currentShellStdin() reads governs: a block body (if, for, while, case) runs in the current shell, so a
+      // redirection-only exec there changes the stdin of the commands that follow it in the same body.
+      const block = blockStack.length > 0 && groupPipes.length === blockStack[blockStack.length - 1].groupDepth
+        ? blockStack[blockStack.length - 1] : null;
+      if (block !== null) {
+        block.stdin = nextStdin;
+      } else if (groupPipes.length > 0) {
         const entry = groupPipes[groupPipes.length - 1];
         entry.stdin = nextStdin;
         entry.exec = nextStdin;
@@ -756,7 +811,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
       const nextScopes = [];
       for (const scope of scopes) {
         const redirection = redirectionFailure(tokensInCommand, src, scope, noclobber);
-        const next = redirection === 'failed' ? undefined : afterCd(words, src, scope);
+        const next = redirection === 'failed' ? undefined : afterCd(words, src, scope, physical);
         if (next === undefined) addScope(nextScopes, scope);
         else {
           const nextScope = next.ambiguous ? next.scope : next;
@@ -769,6 +824,8 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     for (const text of leading) if (BLOCK_ENDS.has(text)) blockDepth = Math.max(0, blockDepth - 1);
     const noclobberState = !pipelineStage && !pipeNext && !backgroundCommand && !conditional ? setNoclobberState(words, src) : undefined;
     if (noclobberState !== undefined) noclobber = noclobberState;
+    const physicalState = !pipelineStage && !pipeNext && !backgroundCommand && !conditional ? setPhysicalState(words, src) : undefined;
+    if (physicalState !== undefined) physical = physicalState;
     return null;
   };
   const skipNewlines = (from) => {
@@ -1010,7 +1067,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const redir = groupRedirValue(trailingGroupRedir(closeIndex), groupStdin);
         openGroup(redir, backgroundAfter);
         listStdin = captureStdinState();
-        scopeStack.push({ scopes, blockDepth, listScopes, execStdin, noclobber });
+        scopeStack.push({ scopes, blockDepth, listScopes, execStdin, noclobber, physical });
         listScopes = scopes;
         // Inside a subshell, commands run sequentially; a pipeline stage's subshell tracks its own cd.
         pipelineStage = false;
@@ -1026,6 +1083,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           listScopes = saved.listScopes;
           execStdin = saved.execStdin;
           noclobber = saved.noclobber;
+          physical = saved.physical;
         }
         piped = false;
         pipelineStage = false;
@@ -1068,10 +1126,25 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           end: text === 'if' ? 'fi' : text === 'case' ? 'esac' : 'done',
           background,
           stdin: redirValue === null ? baseStdin : redirValue,
+          entryStdin: baseStdin,
           groupDepth: groupPipes.length,
         });
       } else if (atStart && BLOCK_ENDS.has(text) && blockStack.length > 0 && blockStack[blockStack.length - 1].end === text) {
-        blockStack.pop();
+        // A redirection-only exec in the body may have replaced the shell's stdin, and the body may also not have run: the
+        // file-backed classification survives only when the incoming and the body's stdin are both a regular file.
+        const block = blockStack.pop();
+        const mergedStdin = block.entryStdin && block.stdin;
+        const parent = blockStack.length > 0 && groupPipes.length === blockStack[blockStack.length - 1].groupDepth
+          ? blockStack[blockStack.length - 1] : null;
+        if (parent !== null) {
+          parent.stdin = mergedStdin;
+        } else if (groupPipes.length > 0) {
+          const entry = groupPipes[groupPipes.length - 1];
+          entry.stdin = mergedStdin;
+          entry.exec = mergedStdin;
+        } else if (!block.background) {
+          execStdin = mergedStdin;
+        }
         const redirEnd = skipRedirections(ti + 1);
         ti = redirEnd - 1;
       }
@@ -1094,7 +1167,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         pendingFunctionBody = false;
         const stdinEntry = groupPipes.length > 0 ? groupPipes[groupPipes.length - 1] : null;
         functionStack.push({
-          scopes, blockDepth, listScopes, braceDepth: 1, execStdin, noclobber, stdinEntry,
+          scopes, blockDepth, listScopes, braceDepth: 1, execStdin, noclobber, physical, stdinEntry,
           entryStdin: stdinEntry?.stdin, entryExec: stdinEntry?.exec,
         });
         listScopes = scopes;
@@ -1111,6 +1184,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
             listScopes = top.listScopes;
             execStdin = top.execStdin;
             noclobber = top.noclobber;
+            physical = top.physical;
             if (top.stdinEntry !== null) {
               top.stdinEntry.stdin = top.entryStdin;
               top.stdinEntry.exec = top.entryExec;
@@ -1131,7 +1205,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         openGroup(redir, asyncGroup);
         listStdin = captureStdinState();
         braceStack.push({
-          scopes, listScopes, blockDepth, stage, execStdin, asyncGroup, noclobber,
+          scopes, listScopes, blockDepth, stage, execStdin, asyncGroup, noclobber, physical,
           conditional: conditionalNext || blockDepth > 0 || braceStack.some((frame) => frame.conditional),
           restoresStdin: redir !== null,
           redirFailed: redirStatuses.includes('failed'),
@@ -1154,6 +1228,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           blockDepth = frame.blockDepth;
           execStdin = frame.execStdin;
           noclobber = frame.noclobber;
+          physical = frame.physical;
           piped = false;
           pipelineStage = false;
         } else if (frame.redirFailed) {
@@ -1161,6 +1236,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           blockDepth = frame.blockDepth;
           execStdin = frame.execStdin;
           noclobber = frame.noclobber;
+          physical = frame.physical;
         } else if (frame.restoresStdin || frame.redirUnknown) {
           execStdin = frame.execStdin;
         } else if (groupEntry !== undefined && groupEntry.exec !== null) {
@@ -1952,12 +2028,16 @@ function isInfoMode(name, args, valued = { short: '', long: [] }) {
 // The root a Bash simple command searches, or null. A leading OMC_ALLOW_ROOT_SEARCH=1 assignment lets this one command run.
 // stdinInput: a pipe or input redirection feeds the command its input.
 function commandTarget(words, src, ctx, stdinInput) {
-  const values = words.map((word) => wordValue(word, src));
+  // Bash reads a $'...' word as its decoded value: `grep $'-\x72'` is grep -r and `$'\x72g'` is rg. A value the guard cannot
+  // decode hides the command, its options or its paths, so it is refused unless this command carries the allow prefix.
+  const values = words.map((word) => decodedWordValue(word, src));
+  const refuseUndecoded = () => ({ root: 'undecoded', reason: undecodedRefusal() });
   let allowed = false;
   let i = 0;
   for (;;) {
     if (i >= values.length) return null;
     const text = values[i];
+    if (text === null) return allowed ? null : refuseUndecoded();
     if (ASSIGNMENT.test(text)) {
       if (text === ALLOW_PREFIX) allowed = true;
       i += 1;
@@ -1978,6 +2058,7 @@ function commandTarget(words, src, ctx, stdinInput) {
       // bash -c 'script' (and -lc, -xc...) runs the script as a command line of its own. Options that take a value (-o pipefail,
       // --rcfile file...) consume the word after them; Bash keeps reading invocation options after -c, before the script word.
       if (allowed) return null;
+      if (values.slice(i + 1).some((value) => value === null)) return refuseUndecoded();
       let k = i + 1;
       let runsScript = false;
       while (k < values.length) {
@@ -2023,18 +2104,21 @@ function commandTarget(words, src, ctx, stdinInput) {
     }
     if (name === 'fd' || name === 'fdfind') {
       if (allowed) return null;
+      if (values.slice(i + 1).some((value) => value === null)) return refuseUndecoded();
       const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
       if (isInfoMode(name, args, VALUE_OPTIONS[name])) return null;
       if (isShallow(name, args)) return null;
       return fdTarget(args, VALUE_OPTIONS[name], ctx);
     }
     if (Object.hasOwn(SEARCHERS, name)) {
+      if (allowed) return null;
+      if (values.slice(i + 1).some((value) => value === null)) return refuseUndecoded();
       const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
       const searchArgs =
         name === 'grep' ? normalizeGrepArgs(args, VALUE_OPTIONS[name]) :
         name === 'ls' ? normalizeLongArgs(args, LS_LONG_OPTIONS, VALUE_OPTIONS[name]) :
         args;
-      if (allowed || isInfoMode(name, searchArgs, VALUE_OPTIONS[name]) || isShallow(name, searchArgs)) return null;
+      if (isInfoMode(name, searchArgs, VALUE_OPTIONS[name]) || isShallow(name, searchArgs)) return null;
       const operands = SEARCHERS[name](searchArgs, VALUE_OPTIONS[name]);
       if (operands === null) return null;
       if (operands.length === 0) return stdinInput && stdinSearchesInput(name, searchArgs, VALUE_OPTIONS[name]) ? null : rootAt(processCwd(ctx), ctx);
@@ -2047,6 +2131,7 @@ function commandTarget(words, src, ctx, stdinInput) {
     const spec = Object.hasOwn(GIT_WRAPPERS, name) ? GIT_WRAPPERS[name] : null;
     // A wrapper whose options are scanned (su, sg, strace...) is not read here: the command it runs is unknown.
     if (spec === null || spec.scan) return null;
+    if (values.slice(i + 1).some((value) => value === null)) return refuseUndecoded();
     const next = wrapperEnd(values, i, spec);
     // command -v/-V only queries an executable; it does not run the search.
     if (name === 'command' && values.slice(i + 1, next).some((text) => isShortCluster(text) && /[vV]/.test(text))) return null;
@@ -2098,7 +2183,7 @@ function traversableDirectory(path) {
   return true;
 }
 
-function afterCd(words, src, ctx) {
+function afterCd(words, src, ctx, shellPhysical = false) {
   let k = 0;
   while (k < words.length) {
     const text = wordValue(words[k], src);
@@ -2146,7 +2231,7 @@ function afterCd(words, src, ctx) {
   if (k >= words.length || commandName(wordValue(words[k], src)) !== 'cd') return undefined;
   const rest = words.slice(k + 1);
   const args = [];
-  let physical = false;
+  let physical = shellPhysical;
   let optionsDone = false;
   for (const word of rest) {
     const text = wordValue(word, src);

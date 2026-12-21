@@ -532,6 +532,15 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('cd -P alias/..; find . -name needle', { cwd: homeDir }))).toBe('allow');
   });
 
+  it('carries the shell physical option into cd resolution', () => {
+    expect(verdictOf(bash('set -P; cd alias/..; find . -name needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('set -o physical; cd alias/..; find . -name needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('set -P; set +P; cd alias/..; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('set -o physical; set +o physical; cd alias/..; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('set -P; cd -L alias/..; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('(set -P); cd alias/..; find . -name needle', { cwd: homeDir }))).toBe('deny');
+  });
+
   it('rejects invalid cd options and keeps the incoming cwd', () => {
     expect(verdictOf(bash(`cd --physical ${projectDir}; find . -name needle`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash(`cd --logical ${projectDir}; find . -name needle`, { cwd: homeDir }))).toBe('deny');
@@ -560,6 +569,10 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('exec < input.txt; (rg needle) < input.txt', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('false && exec < input.txt; rg needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('f() { exec < input.txt; }; rg needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; if true; then exec < /dev/null; rg needle; fi', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; while true; do exec < /dev/null; rg needle; done', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; if true; then exec < input.txt; rg needle; fi', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('exec < input.txt; if true; then exec < /dev/null; fi; rg needle', { cwd: homeDir }))).toBe('deny');
   });
 
   it('preserves stdin when a redirection-only exec fails', () => {
@@ -815,6 +828,15 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`find $'${homeDir}' -name x`))).toBe('deny');
     expect(verdictOf(bash("find $'\\x2f' -name x"))).toBe('deny');
     expect(verdictOf(bash("find $'src' -name x"))).toBe('allow');
+  });
+
+  it('decodes ANSI-C words before classifying commands and options', () => {
+    expect(verdictOf(bash(`grep $'-\\x72' needle "$HOME"`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`$'\\x72g' needle "$HOME"`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`$'\\x72g' needle src`, { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash("grep $'-\\x72' needle src", { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash("grep $'\\x80r' needle src", { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash("echo $'\\x80'", { cwd: projectDir }))).toBe('allow');
   });
 
   it('handles the Bash tilde aliases for the working directory', () => {
