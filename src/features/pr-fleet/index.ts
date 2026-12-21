@@ -531,6 +531,10 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
   if (!existing) {
     ensureFleetLabels(ctx, input.repo);
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+    if (readFleetState(ctx.stateDir).prs[key]) {
+      // A concurrent enrollment/release landed during the first label edit: reconcile the label to its latest state.
+      reconcileTakeoverLabel(ctx, input.repo, input.pr, key);
+    }
   } else {
     if (existing.rearmPending) reconcilePendingRearm(ctx, input.repo, input.pr, key);
     recoverPendingEscalation(ctx, input.repo, input.pr, key, true);
@@ -951,7 +955,7 @@ function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key:
     if (!hasActiveEscalation(current)) {
       // A rearm superseded that escalation while the restoration was in flight: durably undo the stale label.
       claimRepair();
-      removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
+      removeStaleNeedsHumanLabel(ctx, repo, pr, key);
     }
   }
 
