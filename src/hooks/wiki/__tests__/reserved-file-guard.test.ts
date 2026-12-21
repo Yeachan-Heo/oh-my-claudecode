@@ -2,10 +2,12 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
+import { existsSync, writeFileSync } from 'fs';
 import { writePageUnsafe, ensureWikiDir, withWikiLock } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import type { WikiPage } from '../types.js';
-import { writeEnvironmentUnsafe, readPage } from '../storage.js';
+import { writeEnvironmentUnsafe, readPage, deletePageUnsafe, getWikiDir, titleToSlug } from '../storage.js';
+import { ingestKnowledge } from '../ingest.js';
 
 function makePage(filename: string): WikiPage {
   return {
@@ -69,5 +71,21 @@ describe('writePageUnsafe reserved file guard', () => {
       withWikiLock(tempDir, () => writeEnvironmentUnsafe(tempDir, makePage('environment.md')));
     }).not.toThrow();
     expect(readPage(tempDir, 'environment.md')?.frontmatter.title).toBe('Test');
+  });
+
+  it.each(['index.md', 'Index.md', 'log.md', 'LOG.md', 'environment.md', 'notes.txt'])('deletePageUnsafe refuses to delete %s', (filename) => {
+    const filePath = path.join(getWikiDir(tempDir), filename);
+    writeFileSync(filePath, '# keep');
+    expect(withWikiLock(tempDir, () => deletePageUnsafe(tempDir, filename))).toBe(false);
+    expect(existsSync(filePath)).toBe(true);
+  });
+
+  it.each([
+    ['Environment', 'Staging env notes'],
+    ['Index', 'DB indexing notes'],
+    ['Log', 'Logging conventions'],
+  ])('ingests a page titled %s', (title, content) => {
+    expect(() => ingestKnowledge(tempDir, { title, content, tags: [], category: 'reference' })).not.toThrow();
+    expect(readPage(tempDir, titleToSlug(title))?.frontmatter.title).toBe(title);
   });
 });
