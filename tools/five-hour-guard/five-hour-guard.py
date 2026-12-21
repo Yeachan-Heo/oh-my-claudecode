@@ -942,6 +942,8 @@ def readonly_declared_names(words, assigned, functions=(), bash=True):
         word = words[pos]
         if pos in redirected or is_operator(word):
             continue
+        if 'IFS' in assigned and '$' in word and not isinstance(word, QuotedWord):
+            unresolved = True   # an unquoted expansion is field-split on the IFS the command gives, not only on blanks
         try:
             variants = word_pieces(word, assigned)
             values = parameter_variants(word, assigned)
@@ -2116,9 +2118,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if not quoted:
                 if token == 'case' and at_command_start:
                     case_stack.append('word')
-                elif token == 'in' and case_stack and case_stack[-1] == 'word':
+                elif case_stack and case_stack[-1] == 'word':
+                    case_stack[-1] = 'subject'   # the subject word is not the `esac` terminator
+                elif token == 'in' and case_stack and case_stack[-1] == 'subject':
                     case_stack[-1] = 'pattern'
-                elif token == 'esac' and case_stack and case_stack[-1] != 'body':
+                elif token == 'esac' and case_stack and case_stack[-1] in ('subject', 'pattern'):
                     case_stack.pop()
             if quoted:
                 at_command_start = False
@@ -2411,7 +2415,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         except Exception:
                             pass
         return moves
-    chain, moved_at, entered = moved and not defines, [], []   # for each simple command: `entered`, whether the directory of the shell is known where its words are expanded (before -C, which moves only the program it runs); whether it moves its own working directory (-C, --directory, --chdir) or a cd stands before it in its chain, or the command it is quoted in moved: the shell runs a relative path from there
+    chain, moved_at, entered = (False if startup_effects else (moved and not defines)), [], []   # for each simple command: `entered`, whether the directory of the shell is known where its words are expanded (before -C, which moves only the program it runs); whether it moves its own working directory (-C, --directory, --chdir) or a cd stands before it in its chain, or the command it is quoted in moved: the shell runs a relative path from there
     moved_dirs = []   # the known absolute directories that each simple command moves to (cd, pushd, wrapper -C): later commands may name a relative operand there
     for k, words in enumerate(simple):
         cmd_moves = []
@@ -2445,7 +2449,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             operands = [after] if after < len(words) and not bad else []
             if after + 1 < len(words) and operands:
                 operands = [after, after + 1]   # a second word after the operand is an extra argument: no known move
-            known = len(operands) == 1 and starts[k] + operands[0] < clean and is_directory(words[operands[0]], assigned) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, which stands in the text that is read as it is (`starts[k] + operands[0] < clean`), a directory, and not `pushd -n`, which changes no directory)
+            known = len(operands) == 1 and not startup_effects and starts[k] + operands[0] < clean and is_directory(words[operands[0]], assigned) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, which stands in the text that is read as it is (`starts[k] + operands[0] < clean`), a directory, and not `pushd -n`, which changes no directory; startup files may shadow cd)
             chain = counted and known and not defines   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd after `||`, a pipe or `|&` may not run or runs in a pipe, so it counts for nothing; a cd after `&&` counts only after a known cd, as `cd a && cd b` runs the second one only when the first succeeded; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
             prev_known = chain   # the next `&&` counts only after this known cd
             src_dir = msys_drive(words[operands[0]]) if counted and known and os.path.isabs(msys_drive(words[operands[0]])) and not re.search(r'[$`~{}*?[\]]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
@@ -2466,7 +2470,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             rec_bad = rec_after < len(words) and rec_after not in redir and words[rec_after].startswith('-') and len(words[rec_after]) > 1
             rec_operands = [i for i in range(rec_after, len(words)) if i not in redir and not is_operator(words[i])]
             pushd_n = words[run] == 'pushd' and any(words[i].startswith('-') and not words[i].startswith('--') and 'n' in words[i] for i in range(run + 1, len(words)) if i not in redir)
-            if not rec_bad and len(rec_operands) == 1 and not pushd_n:
+            if not startup_effects and not rec_bad and len(rec_operands) == 1 and not pushd_n:
                 for variant in parameter_variants(words[rec_operands[0]], assigned):
                     target = msys_drive(variant)
                     if os.path.isabs(target) and not re.search(r'[$`~{}*?[\]]', target) and os.path.isdir(target) and target not in cmd_moves:
@@ -2492,7 +2496,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             elif w.startswith(('--directory=', '--chdir=')):
                 if front:
                     rec_target = w.partition('=')[2]
-                ok = front and not has_unsettled(w, settled_at[k][j]) and is_directory(w.partition('=')[2], assigned)
+                ok = front and not startup_effects and not has_unsettled(w, settled_at[k][j]) and is_directory(w.partition('=')[2], assigned)
             elif front and w.startswith('-C') and len(w) > 2:
                 rec_target = w[2:]
                 ok = False
@@ -2501,14 +2505,15 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             else:
                 continue
             known_dir, unknown_dir = known_dir or ok, unknown_dir or not ok
-            if rec_target is not None:
+            if not startup_effects and rec_target is not None:
                 for variant in parameter_variants(rec_target, assigned):
                     expanded = msys_drive(variant)
                     if os.path.isabs(expanded) and not re.search(r'[$`~{}*?[\]]', expanded) and os.path.isdir(expanded) and expanded not in cmd_moves:
                         cmd_moves.append(expanded)
         moved_at.append(not unknown_dir and (chain or known_dir))
-        for nested_word in words:
-            cmd_moves.extend(nested_cwd_moves(nested_word, depth))
+        if not startup_effects:
+            for nested_word in words:
+                cmd_moves.extend(nested_cwd_moves(nested_word, depth))
         moved_dirs.append(cmd_moves)
     named = list(inherited)   # the directories that a word of the command names (cd DIR, env -C DIR, --directory DIR) and of the command it is quoted in: the shell may run a later word from there
     for words in simple:
