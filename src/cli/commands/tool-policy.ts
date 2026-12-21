@@ -146,6 +146,12 @@ export async function toolPolicyPackShow(source: string, ctx: ToolPolicyContext)
   }
 }
 
+/** `show <name-or-source>`: a path, archive or URL that is not a catalog policy name is read as a pack. */
+export async function toolPolicyShowTarget(target: string, ctx: ToolPolicyContext): Promise<number> {
+  const isPack = !policies.some((item) => item.name === target) && (/[\\/]|\.(tar\.gz|tgz)$/.test(target) || existsSync(target));
+  return isPack ? toolPolicyPackShow(target, ctx) : toolPolicyShow(target, ctx);
+}
+
 /** Deletes an installed pack and disables its policies. */
 export function toolPolicyPackRemove(name: string, ctx: ToolPolicyContext): number {
   const out = printerOf(ctx);

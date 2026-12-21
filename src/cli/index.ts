@@ -89,10 +89,9 @@ import {
   toolPolicyList,
   toolPolicyPackAdd,
   toolPolicyPackRemove,
-  toolPolicyPackShow,
   toolPolicyReview,
   toolPolicySetEnabled,
-  toolPolicyShow,
+  toolPolicyShowTarget,
   toolPolicyBacktest,
   toolPolicyStatus,
   toolPolicyTest,
@@ -1757,10 +1756,10 @@ toolPolicyCmd
   });
 
 toolPolicyCmd
-  .command('show <name>')
-  .description('Describe one policy, whether it is enabled, and its parameters')
-  .action((name: string) => {
-    process.exitCode = toolPolicyShow(name, { cwd: process.cwd() });
+  .command('show <name-or-source>')
+  .description('Describe one catalog policy, or print the manifest of a pack and whether its checksums hold; no policy file is loaded')
+  .action(async (target: string) => {
+    process.exitCode = await toolPolicyShowTarget(target, { cwd: process.cwd() });
   });
 
 toolPolicyCmd
@@ -1804,13 +1803,6 @@ toolPolicyCmd
       },
       { cwd: process.cwd() },
     );
-  });
-
-toolPolicyCmd
-  .command('show <source>')
-  .description('Print the manifest of a pack and whether its checksums hold; no policy file is loaded')
-  .action(async (source: string) => {
-    process.exitCode = await toolPolicyPackShow(source, { cwd: process.cwd() });
   });
 
 toolPolicyCmd

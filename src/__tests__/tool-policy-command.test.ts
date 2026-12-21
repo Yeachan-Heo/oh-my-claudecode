@@ -8,7 +8,7 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { toolPolicyBacktest, toolPolicyTest } from '../cli/commands/tool-policy.js';
+import { toolPolicyBacktest, toolPolicyShowTarget, toolPolicyTest } from '../cli/commands/tool-policy.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -148,6 +148,19 @@ describe('omc tool-policy backtest', () => {
     const out = (line: string) => lines.push(line);
     expect(await toolPolicyBacktest('no-such-policy', { cwd: project, days: 7, out })).toBe(1);
     expect(lines.join('\n')).toContain('unknown policy');
+  });
+});
+
+describe('omc tool-policy show', () => {
+  it('describes a catalog policy by name and reads a path as a pack', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    expect(await toolPolicyShowTarget('block-sudo', { cwd: project, home, out })).toBe(0);
+    expect(lines.join('\n')).toContain('enabled: yes');
+    expect(await toolPolicyShowTarget(join(tmp, 'no-such-pack'), { cwd: project, home, out })).toBe(1);
+    expect(lines.join('\n')).toContain('is not a directory');
+    expect(await toolPolicyShowTarget('no-such-policy', { cwd: project, home, out })).toBe(1);
+    expect(lines.join('\n')).toContain('unknown policy no-such-policy');
   });
 });
 
