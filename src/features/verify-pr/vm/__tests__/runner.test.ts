@@ -41,6 +41,7 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest 
     setGhRules(binDir, [
       { match: 'pr view', stdout: prViewJson(origin) },
       { match: 'api user', stdout: 'carol\n' },
+      { match: 'collaborators/carol/permission', stdout: '{"permission":"write"}\n' },
       { match: 'issues/7/comments', stdout: '11\n' },
     ]);
     writeFileSync(join(root, 'vmlinux'), 'kernel');
