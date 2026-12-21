@@ -78,11 +78,31 @@ class _Component:
         x, y, width, height = (int(part) for part in os.environ.get('OMC_FAKE_EXTENTS', '10,20,100,40').split(','))
         return types.SimpleNamespace(x=x, y=y, width=width, height=height)
     def get_accessible_at_point(self, x, y, coord_type):
-        # The deepest accessible at the point: the field, or the button with OMC_FAKE_HIT=other.
-        return _SAVE if os.environ.get('OMC_FAKE_HIT') == 'other' else _FIELD
+        # The deepest accessible at the point: the field, or the button with OMC_FAKE_HIT=other. With OMC_FAKE_HIT=covered
+        # the target window's own hit test still finds the field, while the screen-wide desktop hit test finds a cover.
+        hit = os.environ.get('OMC_FAKE_HIT')
+        if hit == 'other':
+            return _SAVE
+        if hit == 'covered' and self._acc is _desktop:
+            return _COVER
+        return _FIELD
+
+class _Action:
+    def __init__(self, acc):
+        self._acc = acc
+    def get_name(self, index):
+        return 'click'
+    def get_n_actions(self):
+        return 1
+    def do_action(self, index):
+        log = os.environ.get('OMC_FAKE_ACTION_LOG')
+        if log:
+            with open(log, 'a') as handle:
+                handle.write(self._acc.get_name() + '\\n')
+        return self._acc.action_ok
 
 class Accessible:
-    def __init__(self, role, name, children=(), text=None, editable=False, component=False, takes_focus=False, accepts_text=True, broken=False):
+    def __init__(self, role, name, children=(), text=None, editable=False, component=False, takes_focus=False, accepts_text=True, broken=False, has_action=False, action_ok=True):
         self._role = role
         self.broken = broken
         self._name = name
@@ -92,6 +112,8 @@ class Accessible:
         self.component = component
         self.takes_focus = takes_focus
         self.accepts_text = accepts_text
+        self.has_action = has_action
+        self.action_ok = action_ok
         self.focused = False
         self._parent = None
         for child in self._children:
@@ -117,7 +139,7 @@ class Accessible:
             flags.add(StateType.EDITABLE)
         return _States(flags)
     def get_action_iface(self):
-        return None
+        return _Action(self) if self.has_action else None
     def get_text_iface(self):
         return None if self.text is None else _Text(self)
     def get_editable_text_iface(self):
@@ -152,13 +174,15 @@ def _deep():
     return [Accessible('group', 'g1', [Accessible('group', 'g2', [Accessible('group', 'g3', [Accessible('label', 'leaf')])])])]
 
 _FIELD = _field(os.environ.get('OMC_FAKE_FIELD', ''))
-_SAVE = Accessible('push button', 'Save', broken=True)
+_ACTION = os.environ.get('OMC_FAKE_ACTION')
+_SAVE = Accessible('push button', 'Save', broken=True, has_action=_ACTION is not None, action_ok=_ACTION != 'false')
+_COVER = Accessible('push button', 'Cover')
 _WINDOW = [_SAVE, _FIELD] + _documents() + _plain() + ([None] if os.environ.get('OMC_FAKE_NULL_CHILD') else []) + _deep()
 _desktop = Accessible('desktop frame', 'desktop', [
     Accessible('application', 'Notes', [
         Accessible('frame', 'Notes window', _WINDOW, component=True),
     ]),
-] + ([_FrozenApp('application', 'Broken')] if os.environ.get('OMC_FAKE_BROKEN_APP') else []))
+] + ([_FrozenApp('application', 'Broken')] if os.environ.get('OMC_FAKE_BROKEN_APP') else []), component=True)
 
 def init():
     return None
@@ -452,6 +476,9 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
       withStandIn({}, () => backend.act({ identity: { owner: 'Notes', path: '0/0/0' }, role: 'push button', name: 'Save', action: { kind: 'invoke' }, foreground: false })),
     ).rejects.toMatchObject({ code: 'write_not_applied' });
     await expect(
+      withStandIn({ OMC_FAKE_ACTION: 'false' }, () => backend.act({ identity: { owner: 'Notes', path: '0/0/0' }, role: 'push button', name: 'Save', action: { kind: 'invoke' }, foreground: false })),
+    ).rejects.toMatchObject({ code: 'write_not_applied' });
+    await expect(
       withStandIn({}, () => backend.act({ identity: { owner: 'Notes', path: '0/0/7' }, role: 'push button', name: 'Save', action: { kind: 'invoke' }, foreground: false })),
     ).rejects.toMatchObject({ code: 'element_stale' });
     await expect(
@@ -507,6 +534,31 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     expect(status).toBe(0);
     expect(body.complete).toBe(false);
     expect((body.nodes as Array<{ role: string }>).map((node) => node.role)).toEqual(['frame', 'text']);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses an invoke when do_action returns false, and accepts one that returns true', () => {
+    const save = { identity: { owner: 'Notes', path: '0/0/0' }, role: 'push button', name: 'Save', action: { kind: 'invoke' } };
+    const refused = runHelper('act', save, '', { OMC_FAKE_ACTION: 'false' });
+    expect(refused.status).toBe(1);
+    expect(refused.body).toMatchObject({ error: 'write_not_applied', message: 'The element did not perform the action.' });
+    const done = runHelper('act', save, '', { OMC_FAKE_ACTION: 'true' });
+    expect(done.status).toBe(0);
+    expect(done.body).toEqual({ ok: true });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a click when another window covers its point on the screen, even when the target window hit test finds the element', () => {
+    rmSync(xdotoolLog(), { force: true });
+    const covered = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'click' }, foreground: true }, '', { OMC_FAKE_HIT: 'covered' });
+    expect(covered.body).toMatchObject({ error: 'write_not_applied', message: 'The element is not at the top at that point.' });
+    expect(existsSync(xdotoolLog())).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('clicks an element at the top of the screen through the desktop hit test', () => {
+    rmSync(xdotoolLog(), { force: true });
+    const clicked = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'click' }, foreground: false });
+    expect(clicked.status).toBe(0);
+    expect(clicked.body).toEqual({ ok: true });
+    expect(readFileSync(xdotoolLog(), 'utf8')).toBe('mousemove --sync 60 40 click 1\n');
   });
 
   it.skipIf(process.platform === 'win32')('refuses a click when another element is on top at its point, before xdotool runs', () => {

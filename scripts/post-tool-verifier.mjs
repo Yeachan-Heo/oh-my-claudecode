@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -1232,14 +1232,23 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
   try {
     const sessionId = data.session_id || data.sessionId;
     const hasSession = typeof sessionId === 'string' && sessionId !== '';
-    const omcRoot = await resolveOmcStateRoot(directory);
+    const inSubagent = Boolean(data.agent_id || data.agentId);
+    let sessionDir;
+    if (hasSession) {
+      try {
+        const { writePath } = await resolveSessionStatePathsForHook(directory, 'subagent-need', sessionId);
+        sessionDir = dirname(writePath);
+      } catch {
+        // An invalid session id has no state directory; a foreground result can still report its own NEED.
+      }
+    }
     const reminders = [];
     const foreground = foregroundNeed(toolName, toolInput, rawResponse);
-    if (foreground && (!hasSession || claimForegroundNeed(omcRoot, sessionId, foreground.agentId))) {
+    if (!inSubagent && foreground && (!sessionDir || claimForegroundNeed(sessionDir, foreground.agentId))) {
       reminders.push(needReminder(foreground));
     }
-    if (hasSession && !(data.agent_id || data.agentId)) {
-      for (const need of takeSubagentNeeds(omcRoot, sessionId)) reminders.push(needReminder(need));
+    if (!inSubagent && sessionDir) {
+      for (const need of takeSubagentNeeds(sessionDir)) reminders.push(needReminder(need));
     }
     return reminders.join(' | ');
   } catch {

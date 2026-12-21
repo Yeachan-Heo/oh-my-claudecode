@@ -12,6 +12,6 @@ export const NEED_START_HINT: string;
 
 export function parseNeed(text: unknown): SubagentNeedText | null;
 export function needReminder(need: { agentId: string; question: string; options?: string[] }): string;
-export function recordSubagentNeed(omcRoot: string, sessionId: string, agentId: string, need: SubagentNeedText): boolean;
-export function takeSubagentNeeds(omcRoot: string, sessionId: string): SubagentNeed[];
-export function claimForegroundNeed(omcRoot: string, sessionId: string, agentId: string): boolean;
+export function recordSubagentNeed(sessionDir: string, agentId: string, need: SubagentNeedText): boolean;
+export function takeSubagentNeeds(sessionDir: string): SubagentNeed[];
+export function claimForegroundNeed(sessionDir: string, agentId: string): boolean;

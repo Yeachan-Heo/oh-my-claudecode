@@ -131,6 +131,25 @@ describe('encodeValue and decodeValue', () => {
     });
   });
 
+  it('filters a blob property of ordinary structured data and tool arguments instead of treating it as binary', () => {
+    expect(encodeValue({ structuredContent: { blob: 'Acme customer record' } }, matcher)).toEqual({
+      structuredContent: { blob: '[[x:41636d65]] customer record' },
+    });
+    expect(decodeValue({ arguments: { blob: '[[x:41636d65]] customer record' } }, matcher)).toEqual({
+      arguments: { blob: 'Acme customer record' },
+    });
+  });
+
+  it('keeps a blob byte for byte in an MCP resource content or an embedded resource block', () => {
+    expect(encodeValue({ type: 'resource', resource: { uri: 'acme://notes/1', mimeType: 'application/pdf', blob: 'xxAcmexx' } }, matcher)).toEqual({
+      type: 'resource',
+      resource: { uri: '[[x:61636d65]]://notes/1', mimeType: 'application/pdf', blob: 'xxAcmexx' },
+    });
+    expect(decodeValue({ contents: [{ uri: '[[x:61636d65]]://notes/1', blob: '[[x:41636d65]]' }] }, matcher)).toEqual({
+      contents: [{ uri: 'acme://notes/1', blob: '[[x:41636d65]]' }],
+    });
+  });
+
   it('decodes nested values and leaves non-string scalars alone', () => {
     expect(decodeValue({ app: '[[x:41636d65]] Notes', list: ['[[x:712d77656e]]'], count: 2, ok: true, none: null }, matcher)).toEqual({
       app: 'Acme Notes',

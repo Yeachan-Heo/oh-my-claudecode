@@ -83,11 +83,13 @@ describe("needReminder", () => {
 
 describe("recordSubagentNeed and takeSubagentNeeds", () => {
   let omcRoot: string;
+  let sessionDir: string;
   let tempRoot: string;
 
   beforeEach(() => {
     tempRoot = mkdtempSync(join(tmpdir(), "subagent-need-"));
     omcRoot = join(tempRoot, ".omc");
+    sessionDir = join(omcRoot, "state", "sessions", SESSION);
   });
 
   afterEach(() => {
@@ -96,48 +98,48 @@ describe("recordSubagentNeed and takeSubagentNeeds", () => {
 
   it("keeps one pending question per agent and hands it over once", () => {
     const need = { question: "Deploy now?", options: ["yes", "no"] };
-    expect(recordSubagentNeed(omcRoot, SESSION, "a2", need)).toBe(true);
-    expect(recordSubagentNeed(omcRoot, SESSION, "a2", need)).toBe(true);
-    expect(takeSubagentNeeds(omcRoot, SESSION)).toEqual([{ agentId: "a2", question: "Deploy now?", options: ["yes", "no"] }]);
-    expect(takeSubagentNeeds(omcRoot, SESSION)).toEqual([]);
+    expect(recordSubagentNeed(sessionDir, "a2", need)).toBe(true);
+    expect(recordSubagentNeed(sessionDir, "a2", need)).toBe(true);
+    expect(takeSubagentNeeds(sessionDir)).toEqual([{ agentId: "a2", question: "Deploy now?", options: ["yes", "no"] }]);
+    expect(takeSubagentNeeds(sessionDir)).toEqual([]);
   });
 
   it.skipIf(process.platform === "win32")("writes the pending question with owner-only permissions", () => {
-    recordSubagentNeed(omcRoot, SESSION, "a2", { question: "Deploy now?", options: [] });
+    recordSubagentNeed(sessionDir, "a2", { question: "Deploy now?", options: [] });
     const file = join(omcRoot, "state", "sessions", SESSION, "subagent-need", "a2.json");
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 
   it.each(["", "../escape", "a/b", "with space"])("refuses the agent id %j without writing", (agentId) => {
-    expect(recordSubagentNeed(omcRoot, SESSION, agentId, { question: "x", options: [] })).toBe(false);
+    expect(recordSubagentNeed(sessionDir, agentId, { question: "x", options: [] })).toBe(false);
     expect(existsSync(join(omcRoot, "state"))).toBe(false);
   });
 
-  it("returns nothing for a session without pending questions or with an unsafe session id", () => {
-    expect(takeSubagentNeeds(omcRoot, SESSION)).toEqual([]);
-    expect(takeSubagentNeeds(omcRoot, "../escape")).toEqual([]);
+  it("returns nothing for a session without pending questions", () => {
+    expect(takeSubagentNeeds(sessionDir)).toEqual([]);
+    expect(takeSubagentNeeds("")).toEqual([]);
   });
 
   it("reports a foreground question once: after a hand-over, the Agent result of the same agent reports nothing", () => {
-    recordSubagentNeed(omcRoot, SESSION, "a8", { question: "Deploy?", options: [] });
-    expect(takeSubagentNeeds(omcRoot, SESSION)).toHaveLength(1);
-    expect(claimForegroundNeed(omcRoot, SESSION, "a8")).toBe(false);
+    recordSubagentNeed(sessionDir, "a8", { question: "Deploy?", options: [] });
+    expect(takeSubagentNeeds(sessionDir)).toHaveLength(1);
+    expect(claimForegroundNeed(sessionDir, "a8")).toBe(false);
   });
 
   it("lets exactly one of two foreground results report a question, and reports a question that was never recorded", () => {
-    recordSubagentNeed(omcRoot, SESSION, "a9", { question: "Deploy?", options: [] });
-    expect(claimForegroundNeed(omcRoot, SESSION, "a9")).toBe(true);
-    expect(claimForegroundNeed(omcRoot, SESSION, "a9")).toBe(false);
-    expect(claimForegroundNeed(omcRoot, SESSION, "a10")).toBe(true);
-    expect(takeSubagentNeeds(omcRoot, SESSION)).toEqual([]);
+    recordSubagentNeed(sessionDir, "a9", { question: "Deploy?", options: [] });
+    expect(claimForegroundNeed(sessionDir, "a9")).toBe(true);
+    expect(claimForegroundNeed(sessionDir, "a9")).toBe(false);
+    expect(claimForegroundNeed(sessionDir, "a10")).toBe(true);
+    expect(takeSubagentNeeds(sessionDir)).toEqual([]);
   });
 
   it("hands over nothing for a question another caller has already claimed", () => {
-    recordSubagentNeed(omcRoot, SESSION, "a7", { question: "Ship?", options: [] });
+    recordSubagentNeed(sessionDir, "a7", { question: "Ship?", options: [] });
     // The claim of a concurrent caller: the record is renamed to the hand-over marker before this caller reads it.
     const dir = join(omcRoot, "state", "sessions", SESSION, "subagent-need");
     renameSync(join(dir, "a7.json"), join(dir, "a7.handed"));
-    expect(takeSubagentNeeds(omcRoot, SESSION)).toEqual([]);
+    expect(takeSubagentNeeds(sessionDir)).toEqual([]);
   });
 });
 
@@ -148,7 +150,7 @@ describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
   let previousSwitch: string | undefined;
 
   const transcriptPath = () => join(testDir, "transcript.jsonl");
-  const pendingFile = (agentId: string) => join(testDir, ".omc", "state", "sessions", SESSION, "subagent-need", `${agentId}.json`);
+  const pendingFile = (agentId: string, sessionId = SESSION) => join(testDir, ".omc", "state", "sessions", sessionId, "subagent-need", `${agentId}.json`);
 
   function startAgent(agentId: string, agentType = "oh-my-claudecode:executor"): string {
     const output = processSubagentStart({
@@ -302,18 +304,55 @@ describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
     expect(postToolUse({ tool_name: "Read", tool_input: { file_path: "README.md" } })).not.toContain("Which DB?");
   });
 
+  it("leaves a foreground agent's question for the main conversation when PostToolUse runs inside a subagent", () => {
+    startAgent("a5");
+    stop("a5", { last_assistant_message: "NEED: Which DB? | Postgres | SQLite" });
+    expect(existsSync(pendingFile("a5"))).toBe(true);
+
+    const childContext = postToolUse({
+      tool_name: "Agent",
+      tool_input: { subagent_type: "executor", prompt: "x" },
+      tool_response: { status: "completed", agentId: "a5", content: [{ type: "text", text: "NEED: Which DB? | Postgres | SQLite" }] },
+      agent_id: "a-parent",
+    });
+    expect(childContext).not.toContain("AskUserQuestion");
+    expect(existsSync(pendingFile("a5"))).toBe(true);
+
+    const mainContext = postToolUse({ tool_name: "Read", tool_input: { file_path: "README.md" } });
+    expect(mainContext).toContain("Which DB?");
+    expect(existsSync(pendingFile("a5"))).toBe(false);
+  });
+
   it("keeps one pending question when the same agent stops twice", () => {
     startAgent("a1");
     stop("a1", { last_assistant_message: "NEED: Deploy now? | yes | no" });
     stop("a1", { last_assistant_message: "NEED: Deploy now? | yes | no" });
-    expect(takeSubagentNeeds(join(testDir, ".omc"), SESSION)).toEqual([{ agentId: "a1", question: "Deploy now?", options: ["yes", "no"] }]);
+    expect(takeSubagentNeeds(join(testDir, ".omc", "state", "sessions", SESSION))).toEqual([{ agentId: "a1", question: "Deploy now?", options: ["yes", "no"] }]);
+  });
+
+  it("keeps and hands over a question for a 129-character session id accepted by validateSessionId", () => {
+    const longSession = "s" + "x".repeat(128);
+    processSubagentStop({
+      session_id: longSession,
+      transcript_path: transcriptPath(),
+      cwd: testDir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStop",
+      agent_id: "a11",
+      last_assistant_message: "NEED: Long session? | yes | no",
+    });
+    flushPendingWrites();
+    expect(existsSync(pendingFile("a11", longSession))).toBe(true);
+    const context = postToolUse({ tool_name: "Read", tool_input: { file_path: "README.md" }, session_id: longSession });
+    expect(context).toContain("Long session?");
+    expect(existsSync(pendingFile("a11", longSession))).toBe(false);
   });
 
   it("takes the question from the handback report before last_assistant_message", () => {
     startAgent("a3");
     recordHandbackReport(join(testDir, ".omc"), SESSION, "a3", "NEED: Ship it? | yes | no");
     stop("a3", { last_assistant_message: "Done." });
-    expect(takeSubagentNeeds(join(testDir, ".omc"), SESSION)).toEqual([{ agentId: "a3", question: "Ship it?", options: ["yes", "no"] }]);
+    expect(takeSubagentNeeds(join(testDir, ".omc", "state", "sessions", SESSION))).toEqual([{ agentId: "a3", question: "Ship it?", options: ["yes", "no"] }]);
   });
 
   it("does not send a NEED report back through the completion gate, and records its question", () => {

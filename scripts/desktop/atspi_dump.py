@@ -229,10 +229,11 @@ def _window_of(acc):
     return window
 
 
-def _is_on_top_at(window, acc, point, Atspi):
-    # True when the accessible at the point is the element or one of its descendants. The window's hit test gives the
-    # deepest accessible at the point, so the element is on top there when that accessible is the element or below it.
-    component = window.get_component_iface() if window is not None else None
+def _is_on_top_at(acc, point, Atspi):
+    # True when the accessible at the screen point is the element or one of its descendants. The desktop hit test
+    # looks at every application, so another window covering the target (including an always-on-top one) is seen.
+    desktop = Atspi.get_desktop(0)
+    component = desktop.get_component_iface() if desktop is not None else None
     if component is None:
         return False
     hit = component.get_accessible_at_point(point[0], point[1], Atspi.CoordType.SCREEN)
@@ -275,14 +276,15 @@ def act(request, Atspi):
             component.grab_focus()
     # The raise is only a request to the window manager: the click goes to whatever is on top at the point, so it is sent
     # only when the element is the one on top there.
-    if kind == "click" and not _is_on_top_at(window, acc, point, Atspi):
+    if kind == "click" and not _is_on_top_at(acc, point, Atspi):
         raise HelperError("write_not_applied", "The element is not at the top at that point.")
 
     if kind == "invoke":
         action = acc.get_action_iface()
         if action is None or action.get_n_actions() == 0:
             raise HelperError("write_not_applied", "The element has no action.")
-        action.do_action(0)
+        if not action.do_action(0):
+            raise HelperError("write_not_applied", "The element did not perform the action.")
     elif kind == "focus":
         component = acc.get_component_iface()
         if component is None or not component.grab_focus():

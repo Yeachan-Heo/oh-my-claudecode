@@ -78,20 +78,29 @@ function isBinaryBlock(record: Record<string, unknown>): boolean {
   return record.type === 'image' || record.type === 'audio';
 }
 
+type MapContext = 'resourceContents' | null;
+
 /** Base64 payloads are kept whole: a term match inside one would corrupt the bytes. */
-function isBinaryField(record: Record<string, unknown>, key: string): boolean {
-  return key === 'blob' || (key === 'data' && isBinaryBlock(record));
+function isBinaryField(record: Record<string, unknown>, key: string, context: MapContext): boolean {
+  if (key === 'data') return isBinaryBlock(record);
+  // `blob` is a base64 payload only in a BlobResourceContents object (or an EmbeddedResource's resource), never in ordinary tool data.
+  return key === 'blob' && context === 'resourceContents' && typeof record.uri === 'string';
 }
 
-function mapValue(value: unknown, transform: (text: string) => string): unknown {
+function mapValue(value: unknown, transform: (text: string) => string, context: MapContext = null): unknown {
   if (typeof value === 'string') return transform(value);
-  if (Array.isArray(value)) return value.map((item) => mapValue(item, transform));
+  if (Array.isArray(value)) return value.map((item) => mapValue(item, transform, context));
   if (value !== null && typeof value === 'object') {
     const record = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(record)) {
       const outKey = PROTOCOL_KEYS.has(key) ? key : transform(key);
-      const outValue = isBinaryField(record, key) && typeof item === 'string' ? item : mapValue(item, transform);
+      const childContext: MapContext = key === 'contents' && Array.isArray(item)
+        ? 'resourceContents'
+        : key === 'resource' && record.type === 'resource' && item !== null && typeof item === 'object' && !Array.isArray(item)
+          ? 'resourceContents'
+          : null;
+      const outValue = isBinaryField(record, key, context) && typeof item === 'string' ? item : mapValue(item, transform, childContext);
       // Define the key as an own data property so an own `__proto__` key stays a field instead of changing the prototype.
       Object.defineProperty(out, outKey, { value: outValue, enumerable: true, writable: true, configurable: true });
     }
@@ -101,8 +110,8 @@ function mapValue(value: unknown, transform: (text: string) => string): unknown 
 }
 
 /**
- * Encodes every string in a payload, including object keys, except a protocol key. A base64 string under `blob`, or under
- * `data` of an image or audio block, is kept whole; an object there is filtered like any other value.
+ * Encodes every string in a payload, including object keys, except a protocol key. A base64 string under `blob` of a resource
+ * content, or under `data` of an image or audio block, is kept whole; an object there is filtered like any other value.
  */
 export function encodeValue(value: unknown, matcher: TermMatcher): unknown {
   return mapValue(value, (text) => encodeString(text, matcher));

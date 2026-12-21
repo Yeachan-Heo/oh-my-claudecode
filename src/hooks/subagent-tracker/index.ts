@@ -1082,8 +1082,16 @@ export function processSubagentStop(
   const need = sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1"
     ? parseNeed(resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input).text)
     : null;
-  // A question that could not be recorded (an unsafe id, a failed write) is not a question: the stop then goes through the gate.
-  const needRecorded = Boolean(need && sessionId && input.agent_id && recordSubagentNeed(getOmcRoot(input.cwd), sessionId, input.agent_id, need));
+  // A question that could not be recorded (an invalid session id, an unsafe agent id, a failed write) is not a question: the stop then goes through the gate.
+  let needRecorded = false;
+  if (need && sessionId && input.agent_id) {
+    try {
+      const { effectiveWrite } = resolveSessionStatePaths('subagent-need', sessionId, input.cwd);
+      needRecorded = recordSubagentNeed(dirname(effectiveWrite), input.agent_id, need);
+    } catch {
+      needRecorded = false;
+    }
+  }
 
   try {
     return withFileLockSync(lockPath, () => {

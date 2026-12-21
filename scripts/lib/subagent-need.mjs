@@ -17,12 +17,12 @@ export const NEED_START_HINT = 'You cannot ask the user. If you need a decision,
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
-function isSafeId(id) {
+function isSafeAgentId(id) {
   return typeof id === 'string' && ID_PATTERN.test(id);
 }
 
-function pendingDir(omcRoot, sessionId) {
-  return join(omcRoot, 'state', 'sessions', sessionId, 'subagent-need');
+function pendingDir(sessionDir) {
+  return join(sessionDir, 'subagent-need');
 }
 
 // The pending question of an agent is `<id>.json`. Whoever reports it first renames it to `<id>.handed`, which is an atomic
@@ -104,10 +104,10 @@ export function needReminder({ agentId, question, options = [] }) {
  * Stores the pending question of an agent, owner-only. One file per agent: a second question of the same agent replaces
  * the first. Returns false, writing nothing, when an id is unsafe or the write fails.
  */
-export function recordSubagentNeed(omcRoot, sessionId, agentId, need) {
-  if (!isSafeId(sessionId) || !isSafeId(agentId)) return false;
+export function recordSubagentNeed(sessionDir, agentId, need) {
+  if (typeof sessionDir !== 'string' || sessionDir === '' || !isSafeAgentId(agentId)) return false;
   try {
-    const file = join(pendingDir(omcRoot, sessionId), `${agentId}.json`);
+    const file = join(pendingDir(sessionDir), `${agentId}.json`);
     atomicWriteFileSync(file, JSON.stringify({ question: need.question, options: need.options }));
     return true;
   } catch {
@@ -120,9 +120,9 @@ export function recordSubagentNeed(omcRoot, sessionId, agentId, need) {
  * the record was still pending (it is claimed now), or none was recorded. Returns false when a hand-over of the main
  * conversation already reported it, so the result must not report it again.
  */
-export function claimForegroundNeed(omcRoot, sessionId, agentId) {
-  if (!isSafeId(sessionId) || !isSafeId(agentId)) return true;
-  const dir = pendingDir(omcRoot, sessionId);
+export function claimForegroundNeed(sessionDir, agentId) {
+  if (typeof sessionDir !== 'string' || sessionDir === '' || !isSafeAgentId(agentId)) return true;
+  const dir = pendingDir(sessionDir);
   try {
     renameSync(join(dir, `${agentId}.json`), handedFile(dir, agentId));
     return true;
@@ -135,9 +135,9 @@ export function claimForegroundNeed(omcRoot, sessionId, agentId) {
  * The pending questions of a session, `[{ agentId, question, options }]`. Each question is claimed by a rename before it is
  * read, so two callers never both hand it over; an unreadable question is dropped.
  */
-export function takeSubagentNeeds(omcRoot, sessionId) {
-  if (!isSafeId(sessionId)) return [];
-  const dir = pendingDir(omcRoot, sessionId);
+export function takeSubagentNeeds(sessionDir) {
+  if (typeof sessionDir !== 'string' || sessionDir === '') return [];
+  const dir = pendingDir(sessionDir);
   let names;
   try {
     names = readdirSync(dir);
@@ -147,7 +147,7 @@ export function takeSubagentNeeds(omcRoot, sessionId) {
   const needs = [];
   for (const name of names) {
     const agentId = name.endsWith('.json') ? name.slice(0, -'.json'.length) : '';
-    if (!isSafeId(agentId)) continue;
+    if (!isSafeAgentId(agentId)) continue;
     const file = join(dir, name);
     const handed = handedFile(dir, agentId);
     try {
