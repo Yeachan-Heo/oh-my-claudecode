@@ -1,11 +1,11 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startObserverInBackground } from '../../scripts/lib/observer-launch.mjs';
-import { closeEvents, insertObservation, openEvents, pendingEvents } from '../../scripts/lib/observation-store.mjs';
+import { closeEvents, eventsDbPath, insertObservation, memRowId, openEvents, pendingEvents } from '../../scripts/lib/observation-store.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 // The hook scripts run as real processes, with a payload on stdin and the environment of the test: the sandbox home and
@@ -27,6 +27,8 @@ describe('observation hooks as processes', () => {
   let home: string;
   let proj: string;
   const savedStateDir = process.env.OMC_STATE_DIR;
+  const savedHome = process.env.HOME;
+  const savedUserProfile = process.env.USERPROFILE;
 
   beforeEach(() => {
     delete process.env.OMC_STATE_DIR;
@@ -35,11 +37,19 @@ describe('observation hooks as processes', () => {
     proj = join(root, 'proj');
     mkdirSync(home);
     mkdirSync(proj);
+    // A project without git keeps its state under the home folder. The test reads that state with the same home as the hook
+    // processes (which get HOME from runHook), so both sides see one events database.
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
   });
 
   afterEach(() => {
     if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = savedStateDir;
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedUserProfile;
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -93,6 +103,30 @@ describe('observation hooks as processes', () => {
       cwd: proj,
     }, { OMC_OBSERVATIONS: '1', HOME: home });
 
+    expect(out).toContain('auth token rotation');
+  });
+
+  it('session start lists the observations of the project with the mem ids of its events database', async () => {
+    // A project with a .git entry is a workspace for session start; its state root is <project>/.omc, the same in both processes.
+    execFileSync('git', ['init', '-q'], { cwd: proj });
+    const omcRoot = await resolveOmcStateRoot(proj);
+    const db = openEvents(omcRoot)!;
+    let id = 0;
+    try {
+      id = insertObservation(db, 's1', 1000, { type: 'decision', title: 'auth token rotation', narrative: '', files: '', concepts: '' });
+    } finally {
+      closeEvents(db);
+    }
+
+    // The background flag keeps session start from starting the observer (a model call) or any other background child.
+    const out = runHook('session-start.mjs', { hook_event_name: 'SessionStart', source: 'startup', cwd: proj }, {
+      OMC_OBSERVATIONS: '1',
+      OMC_HOOK_BACKGROUND_CHILD: '1',
+      HOME: home,
+    });
+
+    expect(out).toContain('[OBSERVATION INDEX]');
+    expect(out).toContain(`${memRowId('observation', eventsDbPath(omcRoot), id)} | `);
     expect(out).toContain('auth token rotation');
   });
 
