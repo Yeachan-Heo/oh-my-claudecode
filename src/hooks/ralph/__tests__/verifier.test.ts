@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -24,13 +24,33 @@ afterEach(() => {
 });
 
 describe('ralph verifier criteria revision', () => {
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+
+  beforeEach(() => {
+    // A directory outside git keeps its OMC state under the home directory. Give each test its own
+    // home so the PRD does not land in, or get read from, a $HOME/.omc shared with other test files.
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    const home = tempRoot();
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+  });
+
+  afterEach(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+  });
+
   it('binds a story verification to the story revision when the story has no governingCriteriaRevision field', () => {
     const root = tempRoot();
     const prd = createPrd('project', 'branch', 'task', [
       { id: 'US-001', title: 'S1', description: 'D', acceptanceCriteria: ['C1'], priority: 1 },
     ]);
     const story = prd.userStories[0]!;
-    writePrd(root, prd);
+    expect(writePrd(root, prd)).toBe(true);
 
     const state = startVerification(root, 'US-001 complete', 'task', 'architect', undefined, story);
 
