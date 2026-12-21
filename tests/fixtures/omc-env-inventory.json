@@ -114,6 +114,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CODEGRAPH_BIN",
+      "class": "public"
+    },
+    {
       "name": "OMC_CODEX_DEFAULT_MODEL",
       "class": "public"
     },
@@ -771,6 +775,10 @@
     },
     {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SKILL_CURATOR",
       "class": "public"
     },
     {
