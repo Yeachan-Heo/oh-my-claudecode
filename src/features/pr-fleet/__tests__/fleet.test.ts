@@ -170,6 +170,49 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 1, needsHumanAt: null });
   });
 
+  it('follows a rearm that happened after its own completion write failed', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    let held: ReturnType<typeof acquireFileLockSync> = null;
+    const runner: GhRunner = (args) => {
+      const result = fake.runner(args);
+      // The label and comment land; only the registry write that marks them applied fails.
+      if (!held && args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        held = acquireFileLockSync(lockPathFor(join(stateDir, 'pr-fleet.json')));
+      }
+      return result;
+    };
+    try {
+      expect(() => recordFleetRound({ ...ctxWith(runner), stateLockTimeoutMs: 20 }, { repo: 'o/r', pr: 12, round: 8, verdict: 'progress' })).toThrow('Failed to acquire file lock');
+    } finally {
+      if (held) releaseFileLockSync(held);
+    }
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ needsHumanAt: expect.any(String), escalationApplied: false });
+
+    // A person rearms in another state root: the label goes, the comment stays.
+    fake.labels.get(12)?.delete(FLEET_NEEDS_HUMAN_LABEL);
+
+    const entry = record(fake.runner, 9, 'progress');
+    expect(entry.needsHumanAt).toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#12'].rounds).toBe(1);
+  });
+
+  it('does not post a second comment when another state root finished the notification', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    const failing: GhRunner = (args) =>
+      args[0] === 'pr' && args[1] === 'comment' ? { status: 1, stdout: '', stderr: 'comment forbidden' } : fake.runner(args);
+    expect(() => record(failing, 8, 'progress')).toThrow(/comment forbidden/);
+    expect(fake.comments.get(12) ?? []).toHaveLength(0);
+
+    // Another state root finishes the notification under its own generation.
+    fake.comments.set(12, [{ body: `${NEEDS_HUMAN_MARKER}\n<!-- omc-fleet escalation:elsewhere -->`, createdAt: new Date(Date.now() + 60_000).toISOString() }]);
+
+    record(fake.runner, 9, 'progress');
+    expect(fake.comments.get(12)).toHaveLength(1);
+  });
+
   it('enrolls a PR when gh reports that a fleet label already exists', () => {
     const fake = fakeGh();
     // The label list is capped at 200 and can miss a label that exists, so the create call is what reports it.

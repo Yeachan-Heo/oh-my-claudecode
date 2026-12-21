@@ -242,20 +242,28 @@ function escalationMarker(generation: string): string {
   return `<!-- omc-fleet escalation:${generation} -->`;
 }
 
-/** True when a comment carrying the marker exists (the marker is the once-per-escalation key). */
-function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string): boolean {
-  const view = parseJson<{ comments?: Array<{ body?: string }> }>(
+/** True when a comment carrying the marker exists, optionally only one written since `since`. */
+function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, since?: string | null): boolean {
+  const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
     run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'comments']),
     `pr view ${repo}#${pr}`,
   );
-  return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker));
+  const sinceMs = since ? Date.parse(since) : Number.NEGATIVE_INFINITY;
+  return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
 }
 
-function escalate(ctx: FleetContext, entry: FleetEntry): void {
+/**
+ * Adds the stop's label and, when it is missing, one comment. A retry looks for any needs-human comment written since
+ * this stop was recorded — another state root may have finished the notification under its own generation.
+ */
+function escalate(ctx: FleetContext, entry: FleetEntry, retry: boolean): void {
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
   // Legacy entries predate the generation field; their armedAt still gives the marker a stable value.
   const marker = escalationMarker(entry.generation ?? entry.armedAt);
-  if (!markerCommentSince(ctx, entry.repo, entry.pr, marker)) {
+  const alreadyNotified = retry
+    ? markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.needsHumanAt)
+    : markerCommentSince(ctx, entry.repo, entry.pr, marker);
+  if (!alreadyNotified) {
     const body = [
       NEEDS_HUMAN_MARKER,
       marker,
@@ -305,12 +313,12 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
     if (labels.has(FLEET_NEEDS_HUMAN_LABEL) && (!stored || stored.needsHumanAt === null)) {
       const adopted = adoptRemoteEscalation(ctx, key, input.repo, input.pr, ctx.now);
       // The other root may have added the label but lost its comment: finish that escalation here.
-      return adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted);
+        return adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted, true);
     }
-    if (stored && stored.needsHumanAt !== null && stored.escalationApplied !== false && !labels.has(FLEET_NEEDS_HUMAN_LABEL)) {
-      // A completed escalation whose label is gone was rearmed somewhere: this registry follows. A half-applied one
-      // (escalationApplied false) keeps its stop, so the failed label or comment still gets its retry.
-      storeRearmed(ctx, key, stored, ctx.now);
+    if (stored && stored.needsHumanAt !== null && !labels.has(FLEET_NEEDS_HUMAN_LABEL)) {
+      // A stop whose comment is on GitHub but whose label is gone was rearmed elsewhere: this registry follows.
+      // A stop that never reached GitHub keeps its record, so the failed label or comment still gets its retry.
+      if (latestEscalationCommentAt(ctx, input.repo, input.pr) !== null) storeRearmed(ctx, key, stored, ctx.now);
     }
     if (!stored) {
       ensureFleetLabels(ctx, input.repo);
@@ -360,14 +368,14 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   }
   if (entry.needsHumanAt !== null && entry.escalationApplied === false) {
     // An earlier escalation could not finish its GitHub calls; its timestamp is not proof that they ran.
-    return applyEscalation(ctx, key, entry);
+    return applyEscalation(ctx, key, entry, true);
   }
   return entry;
 }
 
 /** Runs the escalation's GitHub calls, then records that they completed; a throw leaves the flag for the retry. */
-function applyEscalation(ctx: FleetContext, key: string, entry: FleetEntry): FleetEntry {
-  escalate(ctx, entry);
+function applyEscalation(ctx: FleetContext, key: string, entry: FleetEntry, retry = false): FleetEntry {
+  escalate(ctx, entry, retry);
   return updateFleetState(ctx, (state) => {
     state.prs[key] = { ...(state.prs[key] ?? entry), escalationApplied: true };
     return state.prs[key];
