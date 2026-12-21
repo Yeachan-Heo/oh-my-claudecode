@@ -115,12 +115,15 @@ function lstatIdentity(entryPath: string): SocketIdentity {
 /** Removes entryPath only if it still names the inode this daemon created. */
 function removeOwnedEntry(entryPath: string | undefined, identity: SocketIdentity | undefined): void {
   if (!entryPath || !identity) return;
+  let stat: fs.Stats;
   try {
-    const stat = fs.lstatSync(entryPath);
-    if (stat.dev === identity.dev && stat.ino === identity.ino) fs.rmSync(entryPath, { force: true });
-  } catch {
-    // Missing or replaced entries are not ours to remove.
+    stat = fs.lstatSync(entryPath);
+  } catch (error) {
+    // A missing entry is already clean; any other lookup failure must not be mistaken for a completed removal.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
   }
+  if (stat.dev === identity.dev && stat.ino === identity.ino) fs.rmSync(entryPath, { force: true });
 }
 
 /** Serializes Unix startup in the socket directory itself, independent of TMPDIR and pid-file paths. */
@@ -388,7 +391,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
         resolve();
       });
     });
-  let stagedSocketPath: string | undefined;
+  let stagedRecordPath: string | undefined;
   let listenerIdentity: SocketIdentity | undefined;
   let reclaimedStale = false;
   const startUnix = async (): Promise<void> => {
@@ -398,17 +401,21 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       throw new Error(`an LSP daemon already answers at ${options.socketPath}`);
     }
     fs.rmSync(options.socketPath, { force: true });
-    // Node unlinks the pathname passed to listen() when the server closes. Bind a private staging name and publish it
-    // only after setup, so closing this listener can never remove a replacement socket that another daemon published.
-    // Record the absolute path: recovery may run from another cwd and must resolve the retained socket in this directory.
-    const stagingPath = path.resolve(stagingSocketPath(options.socketPath));
-    stagedSocketPath = stagingPath;
-    pidRecord.staging = { path: stagingPath };
+    // Node unlinks the pathname passed to listen() when the server closes. Bind a private staging name and publish it only
+    // after setup, so closing this listener can never remove a replacement socket that another daemon published. Bind the
+    // address the caller chose, so a relative endpoint keeps its own pathname budget, but record it absolute: recovery may
+    // run from another cwd and must resolve the retained socket in this directory.
+    const stagingPath = stagingSocketPath(options.socketPath);
+    const stagingRecordPath = path.resolve(stagingPath);
+    stagedRecordPath = stagingRecordPath;
+    // A bare relative name such as `.0` is a valid port number to listen(), so prefix it to stay a socket path.
+    const stagingBindPath = path.isAbsolute(stagingPath) ? stagingPath : `.${path.sep}${stagingPath}`;
+    pidRecord.staging = { path: stagingRecordPath };
     writePidRecord(options.pidPath, pidRecord);
-    await listen(stagingPath);
+    await listen(stagingBindPath);
     const identity = lstatIdentity(stagingPath);
     listenerIdentity = identity;
-    pidRecord.staging = { path: stagingPath, dev: identity.dev, ino: identity.ino };
+    pidRecord.staging = { path: stagingRecordPath, dev: identity.dev, ino: identity.ino };
     writePidRecord(options.pidPath, pidRecord);
     server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
     fs.chmodSync(stagingPath, 0o600);
@@ -429,7 +436,11 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     const wasListening = server.listening;
     if (wasListening) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      removeOwnedEntry(stagedSocketPath, listenerIdentity);
+      try {
+        removeOwnedEntry(stagedRecordPath, listenerIdentity);
+      } catch {
+        // The start failure stays the reported error; a retained staging entry is still reclaimed by a later start.
+      }
     }
     if (ownsPidFile(options.pidPath)) {
       if (!reclaimedStale && stalePid?.staging) writePidRecord(options.pidPath, stalePid);
@@ -464,7 +475,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
         if (ownsPidFile(options.pidPath)) {
           if (process.platform !== 'win32') {
             // A failed unlink when the listener closed can leave the staging pathname behind, and only its inode proves it is ours.
-            removeOwnedEntry(stagedSocketPath, listenerIdentity);
+            removeOwnedEntry(stagedRecordPath, listenerIdentity);
             removeOwnedEntry(options.socketPath, listenerIdentity);
           }
           fs.rmSync(options.pidPath, { force: true });

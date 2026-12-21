@@ -393,4 +393,75 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
     expect(fs.existsSync(paths.socketPath)).toBe(false);
     expect(fs.existsSync(paths.pidPath)).toBe(false);
   });
+
+  it('keeps staging recovery metadata when a teardown removal fails', async () => {
+    const paths = pathsIn('teardown-removal-failure');
+    cryptoControl.bytes = [0];
+    const onExit = vi.fn();
+    const server = await serve(paths, [hoverTool()], onExit);
+    const record = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as {
+      staging?: { path?: string };
+    };
+    const stagingPath = record.staging?.path as string;
+
+    lockControl.failShutdown = 1;
+    await expect(server.close()).rejects.toThrow('process_identity_lock_timeout');
+    // The listener already unlinked its staging name; restore that retained entry so teardown has to remove it.
+    fs.linkSync(paths.socketPath, stagingPath);
+    fsControl.failRm.set(
+      stagingPath,
+      Object.assign(new Error('staging removal failed'), { code: 'EIO' }),
+    );
+
+    await expect(server.close()).rejects.toThrow('staging removal failed');
+    expect(onExit).not.toHaveBeenCalled();
+    expect(fs.existsSync(paths.pidPath)).toBe(true);
+    expect(fs.existsSync(stagingPath)).toBe(true);
+
+    await server.close();
+
+    expect(onExit).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(stagingPath)).toBe(false);
+    expect(fs.existsSync(paths.socketPath)).toBe(false);
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
+  });
+
+  it('binds a relative socket path within its own pathname budget', async () => {
+    const paths = pathsIn('relative-long-cwd');
+    const previousCwd = process.cwd();
+    let longDir = paths.dir;
+    while (longDir.length < 130) {
+      longDir = path.join(longDir, 'd'.repeat(40));
+      fs.mkdirSync(longDir);
+    }
+    cryptoControl.bytes = [0];
+    process.chdir(longDir);
+    try {
+      const server = await serve(
+        { dir: longDir, socketPath: 'ss', pidPath: path.join(longDir, 'd.pid') },
+        [hoverTool()],
+      );
+      const record = JSON.parse(fs.readFileSync(path.join(longDir, 'd.pid'), 'utf8')) as {
+        staging?: { path?: string };
+      };
+      expect(path.isAbsolute(record.staging?.path as string)).toBe(true);
+      expect(fs.existsSync(path.join(longDir, 'ss'))).toBe(true);
+
+      const connection = await connect({
+        dir: longDir,
+        socketPath: 'ss',
+        pidPath: path.join(longDir, 'd.pid'),
+      });
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+        content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+      });
+
+      await server.close();
+
+      expect(fs.existsSync(path.join(longDir, 'ss'))).toBe(false);
+      expect(fs.existsSync(path.join(longDir, 'd.pid'))).toBe(false);
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
 });
