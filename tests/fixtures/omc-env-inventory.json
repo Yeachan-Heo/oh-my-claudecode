@@ -1202,10 +1202,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_TRUST_PROJECT_SKILLS",
-      "class": "public"
-    },
-    {
       "name": "OMC_TTS_API_KEY",
       "class": "public"
     },
@@ -1219,6 +1215,10 @@
     },
     {
       "name": "OMC_TTS_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
     },
     {

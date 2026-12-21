@@ -36,6 +36,7 @@ export interface MediaJob {
 export const MEDIA_KINDS: readonly MediaKind[];
 export const TERMINAL_STATES: readonly MediaJobState[];
 export const MUSIC_REUSE_WINDOW_MS: number;
+export const STALE_JOB_MARGIN_MS: number;
 export function jobsDirOf(omcRoot: string): string;
 export function requestHashOf(kind: MediaKind, prompt: string): string;
 export function readJob(omcRoot: string, id: unknown): MediaJob | null;
@@ -48,10 +49,11 @@ export function createJob(
 ): MediaJob;
 export function listJobs(omcRoot: string, kind?: MediaKind): MediaJob[];
 export function undeliveredSummary(omcRoot: string, limit?: number): string | null;
+export function reportUndelivered(omcRoot: string, limit?: number): string | null;
 export function findReusableJob(
   omcRoot: string,
   kind: MediaKind,
   prompt: string,
   now?: number,
-  options?: MediaRequestOptions,
+  options?: { candidates?: string[]; liveMs?: number; options?: MediaRequestOptions },
 ): MediaJob | undefined;
