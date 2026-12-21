@@ -1,6 +1,6 @@
 ---
 name: eval-integrity
-description: Audit someone else's evaluation (A/B test, LLM judge, holdout, benchmark) for integrity. Returns PASS, FAIL, or INCONCLUSIVE with evidence and does not edit files: Write, Edit, and NotebookEdit are disallowed, Bash is not restricted. Invoke manually with the evaluation to audit.
+description: Audit someone else's evaluation (A/B test, LLM judge, holdout, benchmark) for integrity. Returns PASS, FAIL, or INCONCLUSIVE with evidence and does not edit files (Write, Edit, and NotebookEdit are disallowed; Bash is not restricted). Invoke manually with the evaluation to audit.
 argument-hint: "[path, run, or description of the evaluation]"
 disallowed-tools: Write Edit NotebookEdit
 disable-model-invocation: true

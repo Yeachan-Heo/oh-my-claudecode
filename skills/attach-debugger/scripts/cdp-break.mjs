@@ -11,6 +11,9 @@
 // Exit codes: 0 success, 1 runtime failure (connection, timeout, CDP error), 2 usage error.
 
 import { closeSync, openSync, writeFileSync, writeSync } from 'node:fs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const MAX_VALUE_CHARS = 2048;
