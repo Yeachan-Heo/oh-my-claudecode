@@ -122,6 +122,17 @@ describe('effect_commit', () => {
     expect(callCounts(c).accept).toBe(1);
   });
 
+  it('ignores strict rules for other effect kinds during qualification', async () => {
+    const c = freshCase();
+    setMode(c, 'unqualified');
+    const rules: EffectRule[] = [{ tool: 'Bash', match: 'deploy', effect_kind: 'deploy', require: 'strict' }];
+
+    expect(
+      await effectCommit({ effect_kind: 'release', effect_id: 'e42', args: { tag: 'v1' } }, c.options({ rules })),
+    ).toMatchObject({ ok: true, decision: 'accepted' });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
   it('reports binding_conflict when another caller settles the key during qualification', async () => {
     const c = freshCase();
     setMode(c, 'gated_describe');
