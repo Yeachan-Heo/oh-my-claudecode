@@ -119,6 +119,21 @@ function calledWith(argvFile: string): string[] | undefined {
   return existsSync(argvFile) ? (JSON.parse(readFileSync(argvFile, 'utf8')) as string[]) : undefined;
 }
 
+/** True while the process exists and is not a zombie (signal 0 still succeeds for a zombie on Linux). */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat[stat.lastIndexOf(')') + 2] !== 'Z';
+  } catch {
+    return true;
+  }
+}
+
 describe('codegraph tool registration', () => {
   it('is read-only', () => {
     expect(codegraphTool.annotations).toEqual({ readOnlyHint: true });
@@ -441,7 +456,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     const { file, descendantPidFile } = launcherCli('deadline');
     await expect(runCodegraphCli(file, [], dir, 300)).rejects.toThrow(/timed out/);
     const pid = Number(readFileSync(descendantPidFile, 'utf8'));
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
   });
 
   it('kills the descendants of a launcher on MCP shutdown', async () => {
@@ -452,7 +467,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     killActiveCodegraphChildren();
     await running;
     const pid = Number(readFileSync(descendantPidFile, 'utf8'));
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
   });
 
   it('kills the descendants of a launcher that exits before them', async () => {
@@ -461,7 +476,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     const result = await runCodegraphCli(file, [], dir);
     expect(result.code).toBe(0);
     const pid = Number(readFileSync(descendantPidFile, 'utf8'));
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
   });
 
   it('kills a running query through the Windows taskkill branch and its startup-error fallback', async () => {
@@ -478,7 +493,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     killActiveCodegraphChildren('win32');
     await running;
     const pid = Number(readFileSync(pidFile, 'utf8'));
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
   });
 
   it('kills a running query when the in-process SDK host calls process.exit()', async () => {
@@ -509,7 +524,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     const launcherPid = Number(readFileSync(launcherPidFile, 'utf8'));
     const descendantPid = Number(readFileSync(descendantPidFile, 'utf8'));
     try {
-      await vi.waitFor(() => expect(() => process.kill(descendantPid, 0)).toThrow(), { timeout: 3000 });
+      await vi.waitFor(() => expect(processAlive(descendantPid)).toBe(false), { timeout: 3000 });
     } finally {
       for (const pid of [launcherPid, descendantPid]) {
         try {
@@ -630,8 +645,8 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
       // The CodeGraph tree dies immediately, before the 5 s force-exit fallback.
       await vi.waitFor(
         () => {
-          expect(() => process.kill(descendantPid!, 0)).toThrow();
-          expect(() => process.kill(launcherPid!, 0)).toThrow();
+          expect(processAlive(descendantPid!)).toBe(false);
+          expect(processAlive(launcherPid!)).toBe(false);
         },
         { timeout: 3000 },
       );
@@ -648,7 +663,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
         });
       });
       expect(exitCode).toBe(1);
-      expect(() => process.kill(descendantPid!, 0)).toThrow();
+      expect(processAlive(descendantPid!)).toBe(false);
     } finally {
       child.kill('SIGKILL');
       for (const pid of [bridgePid, launcherPid, descendantPid]) {
@@ -699,7 +714,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(exitCode).toBe(0);
     const pid = Number(readFileSync(pidFile, 'utf8'));
     try {
-      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+      await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
     } finally {
       try {
         process.kill(pid, 'SIGKILL');
@@ -754,8 +769,8 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
       host.kill(signal);
       await vi.waitFor(
         () => {
-          expect(() => process.kill(descendantPid!, 0)).toThrow();
-          expect(() => process.kill(launcherPid!, 0)).toThrow();
+          expect(processAlive(descendantPid!)).toBe(false);
+          expect(processAlive(launcherPid!)).toBe(false);
         },
         { timeout: 3000 },
       );
@@ -895,8 +910,8 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
       expect(await exitPromise).toEqual({ code: 0, signal: null });
       await vi.waitFor(
         () => {
-          expect(() => process.kill(descendantPid!, 0)).toThrow();
-          expect(() => process.kill(launcherPid!, 0)).toThrow();
+          expect(processAlive(descendantPid!)).toBe(false);
+          expect(processAlive(launcherPid!)).toBe(false);
         },
         { timeout: 3000 },
       );
@@ -933,7 +948,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
       await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 3000 });
       pid = Number(readFileSync(pidFile, 'utf8'));
       killActiveCodegraphChildren('win32');
-      await vi.waitFor(() => expect(() => process.kill(pid!, 0)).toThrow(), { timeout: 3000 });
+      await vi.waitFor(() => expect(processAlive(pid!)).toBe(false), { timeout: 3000 });
     } finally {
       if (pid !== undefined) {
         try {
@@ -962,7 +977,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     const result = await running;
     expect(result.stderr).toContain('terminated by signal SIGKILL');
     const pid = Number(readFileSync(pidFile, 'utf8'));
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
   });
 
   it('rejects a CLI that writes more than 8 MiB to stdout, so the answer is never held whole', async () => {
@@ -990,7 +1005,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     chmodSync(file, 0o755);
     await expect(runCodegraphCli(file, [], dir)).rejects.toThrow(/output is too large/);
     const pid = Number(readFileSync(pidFile, 'utf8'));
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
   });
 
   it('reports an oversized CLI answer as a bounded error, not as output', async () => {
@@ -1024,7 +1039,7 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     await expect(runCodegraphCli(file, [], dir, 300)).rejects.toThrow(/timed out/);
     expect(Date.now() - started).toBeLessThan(5000);
     const pid = Number(readFileSync(pidFile, 'utf8'));
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
   });
 
   it('resolves a signal termination as a diagnostic run, not as a raw error', async () => {
