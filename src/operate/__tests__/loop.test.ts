@@ -375,6 +375,17 @@ describe('pane classes and their repairs', () => {
     expect(receiptWhenRespawned).toBe(true);
   });
 
+  it('does not send the continuation to a respawned pane whose claude is not running', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    vi.mocked(providerRunningInPane).mockReturnValue(false);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    const done = await run(newState({ maxIterations: 2, restart: true }));
+    expect(done.status).toBe('blocked');
+    expect(done.reason).toContain('not running');
+    expect(sentTexts()).toEqual([]);
+  });
+
   it('blocks a restart when the transcript cannot be fingerprinted, since the receipt would prove nothing', async () => {
     vi.mocked(isPaneAlive).mockReturnValue(false);
     scriptPanes([{ content: '' }]);
