@@ -1412,6 +1412,32 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('recognizes bracket-style arithmetic before heredocs', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(a=$[1<<2]${newline}printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(a=$[1<<2]${newline}printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('normalizes continued substitutions in skipped command bodies', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `echo \${x:-$(curl $${slash}${newline}(printf https://example.com/; :) -U user:${SECRET})}`,
+      `bash -c 'echo \${x:-$(curl $${slash}${newline}(printf https://example.com/; :) -U user:${SECRET})}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('joins continued ANSI-C heredoc openers before reading delimiters', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(cat <<$${slash}${newline}'EOF'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}`,
+      `bash -c 'curl $(cat <<$${slash}${newline}'EOF'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('restores command position after an arithmetic for header', () => {
     for (const input of [
       `command $(for ((i=0;i<1;i++)) do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,

@@ -970,9 +970,14 @@ function lexShell(text) {
           continue;
         }
       }
-      if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, end, true); continue; }
-      if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, end, true); continue; }
-      if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, end, true); continue; }
+      if (ch === '$') {
+        const opener = dollarOpenerAt(k, end);
+        const arith = arithmeticOpenAt(opener, end);
+        if (arith >= 0) { k = Math.min(skipRawArithmetic(arith + 1, end, true), end); continue; }
+        if (opener < end && text[opener] === '(') { k = Math.min(skipRawSub(opener, end, true), end); continue; }
+        if (opener < end && text[opener] === '{') { k = Math.min(skipRawParameter(opener + 1, end, true), end); continue; }
+        if (opener < end && text[opener] === '[') { k = Math.min(skipRawSubscript(opener + 1, end, false), end); continue; }
+      }
       if (ch === '@' || ch === '?' || ch === '*' || ch === '+' || ch === '!') {
         const next = skipContinuations(k + 1, end);
         if (next < end && text[next] === '(') {
@@ -1277,22 +1282,23 @@ function lexShell(text) {
     let hasDelim = false;
     while (k < n) {
       const d = text[k];
+      const dOpener = d === '$' ? dollarOpenerAt(k, n) : -1;
       if (d === '\\' && (text[k + 1] === '\n' || text[k + 1] === '\r')) {
         k += 2;
         continue;
       }
-      if (d === '$' && text[k + 1] === '(') {
+      if (d === '$' && dOpener < n && text[dOpener] === '(') {
         hasDelim = true;
-        const after = text[k + 2] === '('
-          ? Math.min(skipRawArithmetic(k + 3, n, false), n)
-          : Math.min(skipRawParen(k + 2, n, false), n);
+        const after = text[dOpener + 1] === '('
+          ? Math.min(skipRawArithmetic(dOpener + 2, n, false), n)
+          : Math.min(skipRawParen(dOpener + 1, n, false), n);
         delim += text.slice(k, after);
         k = after;
         continue;
       }
-      if (d === '$' && text[k + 1] === '{') {
+      if (d === '$' && dOpener < n && text[dOpener] === '{') {
         hasDelim = true;
-        const after = Math.min(skipRawParameter(k + 2, n, false), n);
+        const after = Math.min(skipRawParameter(dOpener + 1, n, false), n);
         delim += text.slice(k, after);
         k = after;
         continue;
@@ -1312,9 +1318,9 @@ function lexShell(text) {
         k += 2;
         continue;
       }
-      if (d === '$' && text[k + 1] === "'") {
+      if (d === '$' && dOpener < n && text[dOpener] === "'") {
         quoted = true;
-        k += 2;
+        k = dOpener + 1;
         let truncated = false;
         const bytes = [];
         const pushText = (value) => pushUtf8Bytes(bytes, value);
@@ -1390,9 +1396,9 @@ function lexShell(text) {
         if (text[k] === "'") k++;
         continue;
       }
-      if (d === '$' && text[k + 1] === '"') {
+      if (d === '$' && dOpener < n && text[dOpener] === '"') {
         quoted = true;
-        k += 2;
+        k = dOpener + 1;
         while (k < n && text[k] !== '"') {
           if (text[k] === '\\' && k + 1 < n) {
             const next = text[k + 1];
@@ -1639,6 +1645,11 @@ function lexShell(text) {
     if (c === '$') {
       dollar = i;
       const p = skipContinuations(i + 1, n);
+      if (p < n && text[p] === '[') {
+        consumeWord(state);
+        i = Math.min(skipRawSubscript(p + 1, n, false), n);
+        continue;
+      }
       if (p < n && text[p] === '(') {
         const q = skipContinuations(p + 1, n);
         if (q < n && text[q] === '(') {
@@ -2316,6 +2327,12 @@ function lexShell(text) {
           j = Math.min(skipParameter(p + 1), end);
           continue;
         }
+        if (p < end && text[p] === '[') {
+          atWordStart = false;
+          commandStart = false;
+          j = Math.min(skipRawSubscript(p + 1, end, false), end);
+          continue;
+        }
         if (p < end && text[p] === '(') {
           const q = skipContinuations(p + 1, end);
           if (q < end && text[q] === '(') {
@@ -2369,22 +2386,24 @@ function lexShell(text) {
         let quoted = false;
         while (k < end) {
           const d = text[k];
+          const dOpener = d === '$' ? dollarOpenerAt(k, end) : -1;
           if (d === '\\' && (text[k + 1] === '\n' || text[k + 1] === '\r')) {
             k += 2;
             continue;
           }
-          if (d === '$' && text[k + 1] === '(') {
+          if (d === '$' && dOpener < end && text[dOpener] === '(') {
             hasDelim = true;
-            const after = text[k + 2] === '('
-              ? Math.min(skipArithmetic(k + 3, 2), end)
-              : Math.min(flatCloseParen(k + 1, end, escapedQuotes, serializedNewlines) + 1, end);
+            const second = skipContinuations(dOpener + 1, end);
+            const after = second < end && text[second] === '('
+              ? Math.min(skipArithmetic(second + 1, 2), end)
+              : Math.min(flatCloseParen(dOpener, end, escapedQuotes, serializedNewlines) + 1, end);
             delim += text.slice(k, after);
             k = after;
             continue;
           }
-          if (d === '$' && text[k + 1] === '{') {
+          if (d === '$' && dOpener < end && text[dOpener] === '{') {
             hasDelim = true;
-            const after = Math.min(skipParameter(k + 2), end);
+            const after = Math.min(skipParameter(dOpener + 1), end);
             delim += text.slice(k, after);
             k = after;
             continue;
@@ -2425,9 +2444,9 @@ function lexShell(text) {
             }
             continue;
           }
-          if (d === '$' && text[k + 1] === '"') {
+          if (d === '$' && dOpener < end && text[dOpener] === '"') {
             quoted = true;
-            k += 2;
+            k = dOpener + 1;
             while (k < end && text[k] !== '"') {
               if (text[k] === '\\' && k + 1 < end) {
                 const next = text[k + 1];
@@ -2448,9 +2467,9 @@ function lexShell(text) {
             if (text[k] === '"') k++;
             continue;
           }
-          if (d === '$' && text[k + 1] === "'") {
+          if (d === '$' && dOpener < end && text[dOpener] === "'") {
             quoted = true;
-            k += 2;
+            k = dOpener + 1;
             let truncated = false;
             const bytes = [];
             const pushText = (value) => pushUtf8Bytes(bytes, value);
