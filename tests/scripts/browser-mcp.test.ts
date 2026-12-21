@@ -13,7 +13,7 @@ import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -589,29 +589,6 @@ describe('launcher files work without node_modules', () => {
 
   afterAll(() => {
     rmSync(plain, { recursive: true, force: true });
-  });
-
-  it('the launcher loads and reports its usage line', () => {
-    const result = spawnSync(process.execPath, [join(plain, 'scripts', 'browser-mcp.mjs')], {
-      cwd: plain,
-      encoding: 'utf8',
-    });
-    expect(result.stderr).toContain('usage: browser-mcp.mjs');
-    expect(result.stderr).not.toContain('ERR_MODULE_NOT_FOUND');
-  });
-
-  it('a missing ws module rejects the dialog guard start instead of failing the module load', () => {
-    const guardUrl = pathToFileURL(join(plain, 'scripts', 'lib', 'browser-dialog-guard.mjs')).href;
-    const script = `const { startDialogGuard } = await import(${JSON.stringify(guardUrl)});
-startDialogGuard({ wsUrl: 'ws://127.0.0.1:9/devtools/browser/x' }).then(
-  () => console.log('attached'),
-  (error) => console.log(error.code),
-);`;
-    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-      cwd: plain,
-      encoding: 'utf8',
-    });
-    expect(result.stdout.trim()).toBe('ERR_MODULE_NOT_FOUND');
   });
 
   it('without node_modules the launcher stops at load, so no browser runs without the dialog guard', () => {

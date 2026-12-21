@@ -9,6 +9,7 @@ import { accessSync, constants, readFileSync, existsSync, statSync } from 'node:
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { parse as parseJsonc } from 'jsonc-parser';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
@@ -57,27 +58,13 @@ function normalizeProfile(name, raw) {
 }
 
 /**
- * Read JSONC without a dependency: a leading BOM, // and block comments, and trailing commas before
- * } or ] are removed outside string literals, then the text is parsed as JSON.
- */
-function parseJsonc(text) {
-  const withoutComments = text
-    .replace(/^\uFEFF/, '')
-    .replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (match, string) => string ?? ' ');
-  return JSON.parse(withoutComments.replace(/("(?:\\.|[^"\\])*")|,(\s*[}\]])/g, (match, string, close) => string ?? close));
-}
-
-/**
  * Parse the text of an omc.jsonc file into a Map of profile name to normalized profile.
  * The default profile DEFAULT_PROFILE_NAME always exists (managed, headless) unless the file redefines it.
  */
 export function loadBrowserProfiles(text) {
-  let config;
-  try {
-    config = text.trim() ? parseJsonc(text) : {};
-  } catch {
-    throw new Error('omc.jsonc is not valid JSONC');
-  }
+  const errors = [];
+  const config = text.trim() ? parseJsonc(text, errors, { allowTrailingComma: true }) : {};
+  if (errors.length > 0) throw new Error(`omc.jsonc is not valid JSONC (error code ${errors[0].error})`);
   const declared = config?.browser?.profiles ?? {};
   const profiles = new Map();
   profiles.set(DEFAULT_PROFILE_NAME, normalizeProfile(DEFAULT_PROFILE_NAME, {}));

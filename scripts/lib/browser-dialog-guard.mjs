@@ -7,6 +7,8 @@
  * browser_handle_dialog) is rejected after DIALOG_TIMEOUT_MS, so a page cannot block the browser forever.
  * `auto_dismiss` and `auto_accept` answer at once.
  */
+import WebSocket from 'ws';
+
 export const DIALOG_TIMEOUT_MS = 300_000;
 
 function defaultSchedule(fn, ms) {
@@ -18,17 +20,14 @@ function defaultSchedule(fn, ms) {
  * Connect to the browser WebSocket and attach to its pages. Resolves with `{ close }` once attached.
  * `schedule(fn, ms)` returns a cancel function; tests inject a fake clock through it.
  */
-export async function startDialogGuard({
+export function startDialogGuard({
   wsUrl,
   policy = 'must_respond',
   timeoutMs = DIALOG_TIMEOUT_MS,
   schedule = defaultSchedule,
-  WebSocketImpl: injectedWebSocket,
+  WebSocketImpl = WebSocket,
   onFailure = () => {},
 }) {
-  // ws is imported only when the guard starts: a missing package rejects this start, and the
-  // launcher then runs without the guard, instead of failing while the module loads.
-  const WebSocketImpl = injectedWebSocket ?? (await import('ws')).default;
   return new Promise((resolveStart, rejectStart) => {
     const socket = new WebSocketImpl(wsUrl);
     const timers = new Map();
