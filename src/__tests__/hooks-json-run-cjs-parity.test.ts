@@ -26,7 +26,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache';
+type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal';
 interface Scenario {
   id: string;
   script: string;
@@ -34,6 +34,8 @@ interface Scenario {
   payload: Record<string, unknown>;
   seed?: Seed[];
   env?: Record<string, string>;
+  // Substrings the run's stdout must hold (a scenario whose output must not be empty).
+  expectOut?: string[];
   // What the direct run must show, for a scenario whose parity alone would also hold when both runs fail the same way.
   check?: (direct: Outcome) => void;
 }
@@ -66,6 +68,9 @@ const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason:
 const STATIC_STDIN_ONLY = new Set(['workflow-drift-guard.mjs', 'code-simplifier.mjs']);
 
 const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
+  // The pool journal of an account session: one change of this session, which the notice hooks show (their state directory is $HOME/acc).
+  'accounts-journal': (home) =>
+    write(join(home, 'acc', 'journal.jsonl'), `${JSON.stringify({ t: new Date(Date.now() - 86_400_000).toISOString(), session: SESSION_ID, from: 'a', to: 'b', model: null, reason: 'benched', reset: null, source: 'select' })}\n`),
   // A fresh update-check cache keeps session-start from querying the npm registry,
   // whose answer within its 2 s timeout would otherwise decide what the cache holds.
   'update-cache': (home) =>
@@ -144,6 +149,15 @@ const SCENARIOS: Scenario[] = [
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
   { id: 'ac-stop', script: 'auto-check.mjs', args: ['stop'], env: { OMC_AUTO_CHECK: '1' }, payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
+  // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
+  { id: 'an-stop', script: 'accounts-notice.mjs', args: ['stop'], payload: stop('Done.') },
+  { id: 'an-prompt', script: 'accounts-notice.mjs', args: ['prompt'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
+  { id: 'an-failure', script: 'accounts-notice.mjs', args: ['failure'], payload: { hook_event_name: 'StopFailure', session_id: 'sess-1', error: 'rate_limit' } },
+  // Inside an account session (OMC_ACCOUNTS_STATE_DIR under the sandbox home) the same hooks print the change of the session: run.cjs and direct execution must agree on the text.
+  { id: 'an-stop-change', script: 'accounts-notice.mjs', args: ['stop'], seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: stop('Done.'), expectOut: ['account changed from a to b'] },
+  { id: 'an-prompt-change', script: 'accounts-notice.mjs', args: ['prompt'], seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' }, expectOut: ['account changed from a to b'] },
+  // StopFailure answers with the terminal sequences (OSC 777, BEL) as JSON, so ESC and BEL appear in the stdout text as the escapes \\u001b and \\u0007.
+  { id: 'an-failure-session', script: 'accounts-notice.mjs', args: ['failure'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'StopFailure', session_id: SESSION_ID, error: 'rate_limit' }, expectOut: ['\\u001b]777;', '\\u0007'] },
 ];
 
 // Commands that run.cjs routes through a Worker thread, derived from run.cjs itself.
@@ -261,7 +275,7 @@ function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome 
       CLAUDE_PLUGIN_DATA: join(home, '.claude', 'plugins', 'data', 'oh-my-claudecode-omc'),
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
-      ...scenario.env,
+      ...Object.fromEntries(Object.entries(scenario.env ?? {}).map(([name, value]) => [name, value.split('$HOME').join(home)])),
     };
     execFileSync('git', ['init', '-q'], { cwd: proj, env });
     execFileSync('git', ['add', '-A'], { cwd: proj, env });
@@ -360,6 +374,7 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
   it.each(SCENARIOS.map(scenario => [scenario.id, scenario] as const))('%s: run.cjs matches direct execution', (_id, scenario) => {
     const run = outcome(scenario, 'run');
     expect(run.stderr).not.toMatch(RUN_TIMEOUT_MARKER);
+    for (const text of scenario.expectOut ?? []) expect(run.stdout).toContain(text);
     expect(run).toEqual(outcome(scenario, 'direct'));
   }, 60_000);
 

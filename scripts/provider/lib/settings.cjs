@@ -8,6 +8,7 @@
 
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { homedir } = require('node:os');
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { providerEnv } = require('./env.cjs');
@@ -24,6 +25,7 @@ const COMMAND_NAMES = Object.freeze([
   'provider-team',
   'provider-task',
   'provider-slot-hold',
+  'provider-accounts-launch',
   'provider-local-service',
   'provider-quota',
   'provider-quota-guard',
@@ -166,6 +168,96 @@ function addProvider(settings, opts) {
   const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
   hooks.PreToolUse = [...existing, { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath), timeout: 10 }] }];
   next.hooks = hooks;
+  return next;
+}
+
+// The env keys of an account session: the launcher writes them, the disable of a settings copy removes them. ANTHROPIC_CUSTOM_HEADERS is handled
+// by its own rule (the token header is one newline-separated line of the header block, the user's lines stay). OMC_ACCOUNTS_USER_BASE_URL is the user's
+// ANTHROPIC_BASE_URL that the gateway address replaced: disable writes it back (see removeAccountsSession).
+const ACCOUNT_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_GUARD', 'OMC_ACCOUNTS_USER_BASE_URL'];
+const TOKEN_HEADER = 'x-omc-accounts-token:';
+// The header lines of an env value without the account token line.
+const userHeaderLines = (value) => (typeof value === 'string' ? value.split('\n').filter((line) => line.trim() !== '' && !line.trim().startsWith(TOKEN_HEADER)) : []);
+// The guard script of this package. A copy written from another install path names the same script, so the entries are matched by its name.
+const GUARD_SCRIPT = 'provider-bash-guard.cjs';
+// True when a PreToolUse entry runs the guard of this package.
+const isGuardEntry = (entry) => Array.isArray(entry?.hooks) && entry.hooks.some((h) => h && typeof h.command === 'string' && h.command.includes(GUARD_SCRIPT));
+// The name of a session copy: the launcher writes `session-<pid>.json` for a start without --settings and removes it when that process ends.
+// A background start (--bg) without --settings writes `background-<pid>.json` instead: a named copy that is kept, so it is not a session copy here.
+const SESSION_COPY_NAME = /^session-(\d+)\.json$/;
+
+// The env block of a settings object, or an empty object when it has none.
+const envOf = (settings) => (settings?.env && typeof settings.env === 'object' && !Array.isArray(settings.env) ? settings.env : {});
+
+// True when the settings hold a user ANTHROPIC_BASE_URL that an account session replaces. The address of an account copy (its pool marker is set) is not
+// a user value, and an address equal to the gateway address is not one either.
+function replacesUserBaseUrl(settings, baseUrl) {
+  const env = envOf(settings);
+  return typeof env.ANTHROPIC_BASE_URL === 'string' && env.ANTHROPIC_BASE_URL !== '' && env.ANTHROPIC_BASE_URL !== baseUrl && env.OMC_ACCOUNT_POOL !== 'anthropic';
+}
+
+// Adds an account session to a settings object: the env block gets the seven keys (the gateway address, the client token as a header, the pool
+// marker and its port, the accounts directory, the profile name that the notice hook restarts the gateway with, the guard configuration) and the guard hook,
+// plus OMC_ACCOUNTS_USER_BASE_URL when the user had a different ANTHROPIC_BASE_URL (the value is kept for disable). No model mapping, provider marker, shim
+// PATH or apiKeyHelper is set; the env keys that the file already holds stay. The account key never reaches this function. The guard hook is added once:
+// an earlier guard entry of the same command is replaced, so a copy that is written again keeps one.
+function addAccountsSession(settings, opts) {
+  const { profile, baseUrl, port, token, accountsDir, proxyDir, guardPath } = opts;
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const before = envOf(next);
+  // The user's address: the one this start replaces, or else the one an earlier account session of this copy kept (its own gateway address is not a user value).
+  const userBaseUrl = replacesUserBaseUrl(next, baseUrl) ? before.ANTHROPIC_BASE_URL : (before.OMC_ACCOUNT_POOL === 'anthropic' ? before.OMC_ACCOUNTS_USER_BASE_URL : undefined);
+  next.env = {
+    ...before,
+    // The gateway address replaces the user's ANTHROPIC_BASE_URL (the session must reach the gateway); the user's header lines stay in front of the token line.
+    ANTHROPIC_BASE_URL: baseUrl,
+    ANTHROPIC_CUSTOM_HEADERS: [...userHeaderLines(before.ANTHROPIC_CUSTOM_HEADERS), `${TOKEN_HEADER} ${token}`].join('\n'),
+    OMC_ACCOUNT_POOL: 'anthropic',
+    OMC_ALLOW_LOOPBACK_PROXY_PORT: String(port),
+    OMC_ACCOUNTS_STATE_DIR: accountsDir,
+    OMC_ACCOUNTS_PROFILE: profile.name,
+    OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(accountsDir, proxyDir), [proxyDir], { accountSession: true }),
+  };
+  if (typeof userBaseUrl === 'string' && userBaseUrl !== '') next.env.OMC_ACCOUNTS_USER_BASE_URL = userBaseUrl;
+  else delete next.env.OMC_ACCOUNTS_USER_BASE_URL;
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
+  const command = guardCommand(guardPath);
+  const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  hooks.PreToolUse = [...existing.filter((entry) => !isGuardEntry(entry)), { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command, timeout: 10 }] }];
+  next.hooks = hooks;
+  return next;
+}
+
+// Writes a settings copy (0600) through a temporary file in the same directory and a rename: a session that reads the copy while it is written never sees half of
+// it. The launcher and the account command (enable, disable) both write copies this way, under the accounts lock.
+function writeSettingsCopy(file, data) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  try {
+    renameSync(tmp, file);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch { /* already gone */ }
+    throw error;
+  }
+}
+
+// The inverse of addAccountsSession: the account keys and the guard hook are removed; the rest of the object stays. The user's ANTHROPIC_BASE_URL goes back
+// when the copy kept one, and no ANTHROPIC_BASE_URL is left when the user had none. A hook list left empty is dropped.
+function removeAccountsSession(settings) {
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  if (next.env && typeof next.env === 'object' && !Array.isArray(next.env)) {
+    const kept = userHeaderLines(next.env.ANTHROPIC_CUSTOM_HEADERS);
+    const userBaseUrl = next.env.OMC_ACCOUNTS_USER_BASE_URL;
+    for (const key of ACCOUNT_ENV_KEYS) delete next.env[key];
+    if (typeof userBaseUrl === 'string' && userBaseUrl !== '') next.env.ANTHROPIC_BASE_URL = userBaseUrl;
+    if (kept.length > 0) next.env.ANTHROPIC_CUSTOM_HEADERS = kept.join('\n');
+  }
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : null;
+  if (hooks && Array.isArray(hooks.PreToolUse)) {
+    hooks.PreToolUse = hooks.PreToolUse.filter((entry) => !isGuardEntry(entry));
+    if (hooks.PreToolUse.length === 0) delete hooks.PreToolUse;
+    if (Object.keys(hooks).length === 0) delete next.hooks;
+  }
   return next;
 }
 
@@ -493,6 +585,20 @@ function managedSettingsFile(env = process.env) {
   if (process.platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
   return '/etc/claude-code/managed-settings.json';
 }
+// The managed settings files of the host: the file of managedSettingsFile, then every *.json file of the sibling managed-settings.d directory in name order,
+// which the host merges above the base file. Hidden files (a name that starts with a dot) and names not ending in .json are ignored, as the host ignores
+// them. A missing directory holds none; any other error reading it throws, so a start that cannot see every managed file is refused like one that cannot
+// read the base file.
+function managedSettingsFiles(env = process.env) {
+  const base = managedSettingsFile(env);
+  const dropIns = join(dirname(base), 'managed-settings.d');
+  let names;
+  try { names = readdirSync(dropIns); } catch (e) {
+    if (e && e.code === 'ENOENT') return [base];
+    throw new Error(`managed settings directory ${dropIns} cannot be read (${(e && e.code) || 'error'}); make it readable or remove it`);
+  }
+  return [base, ...names.filter((name) => name.endsWith('.json') && !name.startsWith('.')).sort().map((name) => join(dropIns, name))];
+}
 
 // Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
 // in their order and duplicates included (a rule list is judged last match wins, see
@@ -555,20 +661,67 @@ function jevWithoutCompaction(value) {
 // Regular expression source that matches `text` literally.
 const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
-// JSON for OMC_PROVIDER_GUARD: the guard reads its lists from here. The patterns that protect the files of the profile are built here:
-// the key file, the profiles file and the settings copies directory (matched by name, so `~/...`, `$HOME/...` and a relative name after `cd` are
-// covered too; a key file with a very generic name also blocks commands that merely contain that name), followed by the configured patterns.
-function guardEnv(profile) {
-  const derived = [];
-  for (const file of [...accountsOf(profile).map((entry) => entry.key.file), profile.file]) {
-    if (typeof file === 'string' && file) derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
+// The patterns of a directory as the guard reads it: the absolute path, and the `~`, `$HOME` and `${HOME}` forms when it lies under the home directory.
+function dirPatterns(dir) {
+  const forms = [escapeRegExp(dir)];
+  const home = (process.env.HOME || homedir()).replace(/\/+$/, '');
+  if (home && dir.startsWith(`${home}/`)) {
+    const rest = dir.slice(home.length);
+    forms.push(escapeRegExp(`~${rest}`), escapeRegExp(`$HOME${rest}`), escapeRegExp(`\${HOME}${rest}`));
   }
-  derived.push('worker-settings', 'git-baseline'); // the copies of the session settings and the git baselines of the workers (the integrity check reads them)
+  return forms;
+}
+
+// The extra patterns of an account session's guard. The gateway client token and the settings copies (which carry the same token) are named by their
+// directories, in the absolute and home forms (the copies are under the accounts directory, which the guard also covers by path). A relative name is
+// matched only after a `cd` to the state directory or to the accounts directory, so a project file such as src/app/accounts/settings/page.tsx or a word
+// like x-client-token is ordinary work.
+function accountGuardPatterns(accountsDir, proxyDir) {
+  const cdTo = (dir) => `cd\\s+(?:${dirPatterns(dir).join('|')})\\s*(?:&&|;)\\s*[^;&|\\n]*?`;
+  const name = '(?<![A-Za-z0-9_./-])';
+  return [
+    ...dirPatterns(proxyDir),
+    `${cdTo(dirname(accountsDir))}${name}(?:accounts/settings/|proxy/client-token)`,
+    `${cdTo(accountsDir)}${name}settings/`,
+  ];
+}
+
+// The patterns of a key file in an account session: its key directory (absolute and home forms, and the relative name keys/<profile>/<id>, so a command
+// that cd's there or names it is refused). The name is not matched by a basename: a key file called `token` must not refuse `grep token src`. A key file
+// directly under a keys directory names no directory below it, so its relative name would be the bare word `keys`: it gets its absolute forms only.
+const keyFilePatterns = (file) => {
+  const at = file.lastIndexOf('/keys/');
+  if (at < 0) return dirPatterns(file);
+  const below = file.slice(at + '/keys/'.length, file.lastIndexOf('/'));
+  if (below === '') return dirPatterns(file);
+  const dir = file.slice(0, file.lastIndexOf('/'));
+  return [...dirPatterns(dir), `(^|[^A-Za-z0-9_./-])${escapeRegExp(file.slice(at + 1, file.lastIndexOf('/')))}(?![A-Za-z0-9_-])`];
+};
+
+// JSON for OMC_PROVIDER_GUARD or OMC_ACCOUNTS_GUARD: the guard reads its lists from here. The patterns that protect the files of the profile are built here:
+// the key file and the profiles file. A worker's guard (the executor) matches them by basename, so `~/...`, `$HOME/...` and a relative name after `cd` are
+// covered too (a key file with a very generic name also blocks commands that merely contain that name). An account session is the user's own session: it
+// matches the absolute and home forms of the files and the relative name of the key directory, and the file tools reach the files through protectedFiles.
+// The settings copies directory is matched by name in both. Then `extra` (the account session's proxy patterns), then the configured patterns.
+function guardEnv(profile, extra = [], dirs = [], { accountSession = false } = {}) {
+  const derived = [];
+  const files = [];
+  const keyFiles = accountsOf(profile).map((entry) => entry.key.file);
+  for (const file of [...keyFiles, profile.file]) {
+    if (typeof file === 'string' && file) {
+      if (accountSession) derived.push(...(keyFiles.includes(file) ? keyFilePatterns(file) : dirPatterns(file)));
+      else derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
+      files.push(file);
+    }
+  }
+  if (!accountSession) derived.push('worker-settings', 'git-baseline'); // the copies of the session settings and the git baselines of the workers (the integrity check reads them)
   return JSON.stringify({
     blockedCommands: profile.guard.blockedCommands,
     allowedCommands: profile.guard.allowedCommands,
-    extraProtectedPatterns: [...derived, ...profile.guard.extraProtectedPatterns],
+    extraProtectedPatterns: [...derived, ...extra, ...profile.guard.extraProtectedPatterns],
     extraProtectedPaths: profile.guard.extraProtectedPaths,
+    protectedFiles: files, // an account session: the file tools must not reach these through a parent directory
+    protectedDirs: dirs, // and not through a parent or a child of these directories
   });
 }
 
@@ -584,6 +737,12 @@ module.exports = {
   readKey,
   guardCommand,
   addProvider,
+  addAccountsSession,
+  replacesUserBaseUrl,
+  writeSettingsCopy,
+  SESSION_COPY_NAME,
+  removeAccountsSession,
+  ACCOUNT_ENV_KEYS,
   sweepCopies,
   shimDir,
   installShims,
@@ -596,6 +755,7 @@ module.exports = {
   projectRestrictions,
   settingsReadRules,
   managedSettingsFile,
+  managedSettingsFiles,
   addProjectRestrictions,
   anchorProjectRules,
   anchorProjectRulesFor,

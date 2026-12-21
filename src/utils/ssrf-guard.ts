@@ -243,7 +243,7 @@ function isAllowedLoopbackProxyUrl(urlString: string, port: number | undefined):
   if (parsed.protocol !== 'http:') return false;
   const hostname = parsed.hostname.toLowerCase();
   if (hostname !== '127.0.0.1' && hostname !== 'localhost') return false;
-  if (parsed.port !== String(port)) return false;
+  if ((parsed.port || '80') !== String(port)) return false; // protocol is http here: an empty port is the default 80
   if (parsed.username || parsed.password) return false;
   const pathLower = parsed.pathname.toLowerCase();
   return !DANGEROUS_PATHS.some((dangerous) => pathLower.startsWith(dangerous));

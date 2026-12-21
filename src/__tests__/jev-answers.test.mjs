@@ -133,6 +133,27 @@ describe('Noul script side and TypeScript client agree', () => {
   });
 });
 
+describe('answers the local decision server marks truncated', () => {
+  // The server marks an answer whose state it cut to the token limit. Every reader reads it as no answer, so a caller keeps
+  // its heuristic; the same answer without the mark reads as before.
+  it('reads a truncated noul as unreadable on every path, and the same answer unmarked as before', () => {
+    const cut = { type: 'noul', noul: 0.9, truncated: true };
+    expect(noulProbability(cut)).toBeUndefined();
+    expect(noulAsBoolean(cut)).toBeNull();
+    expect(noulAnswerIsYes(cut)).toBe(false);
+    expect(scriptSaysYes(cut)).toBe(false);
+    expect(comparePair(true, cut)).toBeNull();
+    expect(noulAnswerIsYes({ ...cut, truncated: false })).toBe(true);
+  });
+
+  it('reads a truncated choice and score as unreadable', () => {
+    expect(choiceOf({ type: 'choice', choice: 'Opus', truncated: true })).toBeUndefined();
+    expect(choiceOf({ type: 'choice', choice: 'Opus', truncated: false })).toBe('opus');
+    expect(scoreOf({ type: 'score', score: 2, truncated: true }, 0, 4)).toBeUndefined();
+    expect(scoreOf({ type: 'score', score: 2, truncated: false }, 0, 4)).toBe(2);
+  });
+});
+
 describe('Choice and Score readers', () => {
   it('reads a choice in lower case and nothing else', () => {
     expect(choiceOf({ type: 'choice', choice: 'Opus' })).toBe('opus');

@@ -1,6 +1,16 @@
-oh-my-claudecode third-party notices
+Third-party notices
 
 This file lists third-party material whose text or data is used in this repository, as required by the licenses of that material.
+
+aider (https://github.com/Aider-AI/aider), Apache License 2.0
+  The repository map in src/tools/repo-map-tools.ts follows the ranking described
+  in aider's repository map article: files are nodes of a graph linked by the
+  names they use, ranked with a personalised PageRank, cut to a token budget.
+  The code is written for this project; no code or text was copied.
+
+hermes-agent (https://github.com/NousResearch/hermes-agent), MIT License
+  The agent-quality skill (skills/agent-quality/SKILL.md) is adapted from the
+  troubleshooting guide in hermes-agent, rewritten for Claude Code and OMC commands.
 
 Security patterns (scripts/lib/security-patterns.mjs)
   Source:    anthropics/claude-plugins-official, plugins/security-guidance/hooks/patterns.py
