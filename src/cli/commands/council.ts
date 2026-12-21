@@ -79,6 +79,7 @@ function nonNegativeInt(raw: string | undefined, fallback: number): number {
 interface CouncilSettings {
   enabled: boolean;
   rosterSpec: string | undefined;
+  providerProbe: boolean;
   requireContext: boolean;
   limits: { max: number; providerDefault: number; providerMax: Record<string, number> };
   chairFallbackMax: number;
@@ -91,6 +92,7 @@ function readCouncilSettings(env: NodeJS.ProcessEnv): CouncilSettings {
   return {
     enabled: env.OMC_COUNCIL === '1',
     rosterSpec: env.OMC_COUNCIL_ROSTER,
+    providerProbe: env.OMC_COUNCIL_PROVIDER_PROBE === '1',
     requireContext: env.OMC_COUNCIL_REQUIRE_CONTEXT === '1',
     limits: {
       max: positiveInt(env.OMC_COUNCIL_MAX_PARALLEL, 2),
@@ -157,8 +159,8 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
 
   const flags = options.flags ?? {};
   const panelRequested = PANEL_FLAG_KEYS.some((key) => flags[key] !== undefined);
-  // --providers names the panel seats, so the roster is not needed for them.
-  const roster = panelRequested && flags.providers !== undefined ? [] : resolveRoster(settings.rosterSpec, env);
+  // With OMC_COUNCIL_PROVIDER_PROBE=1, --providers names the panel seats, so the roster is not needed for them.
+  const roster = settings.providerProbe && panelRequested && flags.providers !== undefined ? [] : resolveRoster(settings.rosterSpec, env);
   if (typeof roster === 'string') return fail(2, `[council] ${roster}`);
   const resolved = resolveMode(flags, roster.length);
   if (typeof resolved === 'string') return fail(2, `[council] ${resolved}`);
@@ -182,9 +184,11 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
     const providers = flags.providers ?? roster;
     const unknownProvider = providers.filter((provider) => !COUNCIL_PROVIDERS.includes(provider));
     if (unknownProvider.length > 0) return fail(2, `[council] unknown council provider: ${unknownProvider.join(', ')}. Expected: ${COUNCIL_PROVIDERS.join(', ')}.`);
-    // Each seat named by --providers needs its CLI installed; the roster probe does not cover these names.
-    const notInstalled = (flags.providers ?? []).filter((provider) => spawnSync(provider, ['--version'], { env, stdio: 'ignore', windowsHide: true }).status !== 0);
-    if (notInstalled.length > 0) return fail(2, `[council] provider not installed: ${notInstalled.join(', ')}. Install it or drop it from --providers.`);
+    // With OMC_COUNCIL_PROVIDER_PROBE=1, each seat named by --providers needs its CLI installed; the roster probe does not cover these names.
+    if (settings.providerProbe) {
+      const notInstalled = (flags.providers ?? []).filter((provider) => spawnSync(provider, ['--version'], { env, stdio: 'ignore', windowsHide: true }).status !== 0);
+      if (notInstalled.length > 0) return fail(2, `[council] provider not installed: ${notInstalled.join(', ')}. Install it or drop it from --providers.`);
+    }
     plan = planPanel({
       goal: flags.goal ?? 'advice',
       depth: flags.depth ?? 'standard',

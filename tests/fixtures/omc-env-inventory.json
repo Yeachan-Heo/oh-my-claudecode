@@ -178,6 +178,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_COUNCIL_PROVIDER_PROBE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_COUNCIL_QUOTE_VERIFY",
       "class": "internal"
     },

@@ -38,7 +38,7 @@ Ask several models the same question, let them critique each other, check their 
 - `--depth quick|standard|deep`: `quick` is advice and the chair; `standard` adds critique; `deep` adds revision. Default `standard`.
 - `--members 3|5|7`: number of seats. Default 3. Seats cycle through the providers given.
 - `--persona <name>`: persona for the next seats, repeatable or comma-separated. Veto roles are `verifier`, `red-team`, `security`, `legal`, `finance` and `medical`; each ratifies the chair synthesis.
-- `--providers <list>`: comma-separated providers for the seats, overriding the roster.
+- `--providers <list>`: comma-separated providers for the seats, overriding the roster. With `OMC_COUNCIL_PROVIDER_PROBE=1` each name must have its CLI installed (exit 2 otherwise) and the roster is not resolved; without it, names are not probed.
 - `--max-calls N`: refuse a panel whose planned provider calls exceed N before any call is made. Chair fallbacks (`OMC_COUNCIL_CHAIR_FALLBACK_MAX`, default 1) are not counted, so a run can make that many calls more. Default 20.
 - `--research-first`: the first seat lists the facts to check before the advice phase; those notes go to every seat.
 - `--dry-run`: stop after the preflight. Exit 0 with the call count; no provider is called.

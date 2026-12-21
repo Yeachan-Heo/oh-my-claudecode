@@ -10,6 +10,7 @@ All variables are read by the `omc council` command. The worker receives the res
 | --- | --- | --- |
 | `OMC_COUNCIL` | unset (off) | Must be `1` to run a round. Anything else exits 1. |
 | `OMC_COUNCIL_ROSTER` | providers whose CLI answers `--version` | Comma-separated seats from `codex`, `gemini`, `claude`. Seat letters follow this order. |
+| `OMC_COUNCIL_PROVIDER_PROBE` | off | `1` makes each `--providers` name answer `--version` before planning (exit 2 otherwise) and skips the roster when `--providers` is given. Unset, `--providers` picks the seats only and the roster is resolved as before. |
 | `OMC_COUNCIL_MAX_PARALLEL` | `2` | Maximum seats running at once, across all providers. |
 | `OMC_COUNCIL_PROVIDER_MAX_PARALLEL` | `1` | Maximum concurrent calls per provider. |
 | `OMC_COUNCIL_MAX_PARALLEL_CODEX`, `_GEMINI`, `_CLAUDE` | value of `OMC_COUNCIL_PROVIDER_MAX_PARALLEL` | Per-provider override. |
