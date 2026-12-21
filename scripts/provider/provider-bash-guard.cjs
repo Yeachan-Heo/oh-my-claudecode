@@ -1441,10 +1441,17 @@ function shellHeredocBodies(command, depth = 0) {
   };
   // The word the shell runs after quote decoding: ANSI-C spans ($'bash') and quoted words are decoded before the program is compared with the shell names.
   const receiverWord = (word) => decodeAnsiC(word).replace(/\$(["'])/g, '$1').replace(/["'\\]/g, '');
+  // A shell without -c reads its script from standard input; source and its . alias do too when their file is standard input (`source /dev/stdin <<EOF`).
+  const readsStdinScript = (words) => {
+    const info = programWordInfo(words);
+    if (SHELLS.has(info.name)) return !shellHasCommandOption(words);
+    if (info.name !== 'source' && info.name !== '.') return false;
+    return words.slice(info.index + 1).some((w) => w === '/dev/stdin' || w === '/dev/fd/0' || w === '/proc/self/fd/0');
+  };
   const commandsReadScript = (inner) => {
     for (const segment of inner.split(/[\n;&|{}()]+/)) {
       const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean)).map(receiverWord);
-      if (SHELLS.has(programWord(words)) && !shellHasCommandOption(words)) return true;
+      if (readsStdinScript(words)) return true;
     }
     return false;
   };
@@ -1466,7 +1473,7 @@ function shellHeredocBodies(command, depth = 0) {
     }
     if (/(?:^|\s)(?:fi|done|esac)$/.test(receiver)) return { words: [receiver], shell: commandsReadScript(receiver) };
     const words = withoutRedirects(trimmed.split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean)).map(receiverWord);
-    return { words, shell: SHELLS.has(programWord(words)) && !shellHasCommandOption(words) };
+    return { words, shell: readsStdinScript(words) };
   };
   // the receiver is the command of the statement, before the operator or, when the redirect leads the statement (<<'EOF' bash), behind its delimiter word
   const receives = (before, after) => {

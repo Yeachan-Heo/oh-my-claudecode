@@ -1061,6 +1061,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "script --command='echo changed > .git/config' /dev/null", "flock lock -c 'echo changed > .git/config'", "env -S 'bash -c \"echo changed > .git/config\"'",
       "watch -n 1 'echo changed > .git/config'", "su -c 'echo changed > .git/config' root", "runuser -u root -c 'echo changed > .git/config'",
       "$'bash' <<'EOF'\ncp src .git/config\nEOF", `bash <<<"echo \\#; cp src .git/config"`, `bash <<<'echo \\#; cp src .git/config'`, `$'ba\\x73h' <<'EOF'\ncp src .git/config\nEOF`,
+      "source /dev/stdin <<'EOF'\ncp src .git/config\nEOF", ". /dev/stdin <<'EOF'\ncp src .git/config\nEOF", "ionice -c 2 bash -c 'echo changed > .git/config'",
     ])).toEqual([]);
     expect(passedOf([
       'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
@@ -1081,6 +1082,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "bash -s -- -c <<'EOF'\necho hi\nEOF", "script -q -c 'ls' /dev/null", "flock lock -c 'ls'",
       "watch -n 1 'ls'", "su -c 'ls' root", "runuser -u root -c 'ls'",
       "$'bash' <<'EOF'\necho hi\nEOF", `bash <<<"echo \\#; ls"`,
+      "source /dev/stdin <<'EOF'\necho hi\nEOF", ". /dev/stdin <<'EOF'\necho hi\nEOF", "ionice -c 2 bash -c 'ls'",
     ])).toEqual([]);
   });
 });
