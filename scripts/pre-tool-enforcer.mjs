@@ -2055,7 +2055,7 @@ function normalizePhase(value) {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim().toLowerCase() : '';
 }
 
-function isUltragoalTerminalState(state, directory) {
+function isUltragoalTerminalState(state, omcRoot) {
   if (!state || typeof state !== 'object') return true;
   if (state.active === false) return true;
   if (typeof state.completed_at === 'string' && state.completed_at.length > 0) return true;
@@ -2064,7 +2064,7 @@ function isUltragoalTerminalState(state, directory) {
   const phase = normalizePhase(state.current_phase ?? state.phase ?? state.status);
   if (phase && ULTRAGOAL_TERMINAL_PHASES.has(phase)) return true;
 
-  const plan = readJsonFile(join(directory, '.omc', 'ultragoal', 'goals.json'));
+  const plan = readJsonFile(join(omcRoot, 'ultragoal', 'goals.json'));
   if (!plan || typeof plan !== 'object') return false;
   if (plan.aggregateCompletion?.status === 'complete') return true;
   if (!Array.isArray(plan.goals) || plan.goals.length === 0) return false;
@@ -2089,7 +2089,7 @@ function readSessionModeState(stateDir, mode, sessionId) {
   return { state: null, path: '' };
 }
 
-function getExpectedUltragoalObjective(state, directory) {
+function getExpectedUltragoalObjective(state, omcRoot) {
   const candidates = [
     state?.claude_goal_objective,
     state?.claudeGoalObjective,
@@ -2103,7 +2103,7 @@ function getExpectedUltragoalObjective(state, directory) {
     if (typeof value === 'string' && value.trim()) return value.trim();
   }
 
-  const plan = readJsonFile(join(directory, '.omc', 'ultragoal', 'goals.json'));
+  const plan = readJsonFile(join(omcRoot, 'ultragoal', 'goals.json'));
   if (typeof plan?.claudeObjective === 'string' && plan.claudeObjective.trim()) return plan.claudeObjective.trim();
   if (typeof plan?.aggregateCompletion?.objective === 'string' && plan.aggregateCompletion.objective.trim()) {
     return plan.aggregateCompletion.objective.trim();
@@ -2296,27 +2296,27 @@ function isUltragoalBootstrapTool(toolName, toolInput) {
 
 // The ultragoal state of the session while a run is active in this project, otherwise null. A state awaiting the user's
 // confirmation is not an active run.
-function activeUltragoalState(stateDir, directory, sessionId) {
+function activeUltragoalState(stateDir, directory, sessionId, omcRoot) {
   const state = readSessionModeState(stateDir, 'ultragoal', sessionId).state;
   if (!state?.active) return null;
   if (isStaleModeState(state)) return null;
   if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
-  if (isUltragoalTerminalState(state, directory)) return null;
+  if (isUltragoalTerminalState(state, omcRoot)) return null;
   if (isAwaitingConfirmation(state)) return null;
   return state;
 }
 
-function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, data) {
+function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, data, omcRoot) {
   transcriptOverLimit = false; // set again by readBoundedTranscript when the transcript is over the bound
   if (process.env.ALLOW_ULTRAGOAL_WITHOUT_GOAL === '1') return null;
   const toolName = data.tool_name || data.toolName || '';
   const toolInput = data.toolInput || data.tool_input || {};
   if (isUltragoalBootstrapTool(toolName, toolInput)) return null;
   if (isCancelSkillBootstrapTool(toolName, toolInput)) return null;
-  const state = activeUltragoalState(stateDir, directory, sessionId);
+  const state = activeUltragoalState(stateDir, directory, sessionId, omcRoot);
   if (!state) return null;
 
-  const expected = getExpectedUltragoalObjective(state, directory);
+  const expected = getExpectedUltragoalObjective(state, omcRoot);
   const actual = extractClaudeGoalSnapshot(data, sessionId, directory);
   // With the text cleaning switch on the deny reason shows the expected objective cleaned and not cut, so the objectives are
   // compared in their cleaned form: a goal typed from that text matches an expected objective that contains a removed character.
@@ -2355,13 +2355,13 @@ const ULTRAGOAL_ASK_GUARD_MARK = 'ultragoal-ask-guard.json';
 // `omc ultragoal record-user-blocker` call leaves the mark (post-tool-verifier.mjs), which admits one question and is then removed.
 // A refusal happens only with OMC_JEV_STOP_PROGRESS=1 (the Stop release it is paired with). Without it the question passes and
 // the refusal is logged as `would-deny` in the journal.
-function evaluateUltragoalAskGuard(stateDir, directory, sessionId, data) {
+function evaluateUltragoalAskGuard(stateDir, directory, sessionId, data, omcRoot) {
   if (!isDenialSwitchOn('OMC_ULTRAGOAL_ASK_GUARD')) return null;
   const toolName = data.tool_name || data.toolName || '';
   if (toolName !== 'AskUserQuestion') return null;
   if (!isValidSessionId(sessionId)) return null;
   if (data.agent_id || data.agentId) return null; // a subagent passes
-  if (!activeUltragoalState(stateDir, directory, sessionId)) return null;
+  if (!activeUltragoalState(stateDir, directory, sessionId, omcRoot)) return null;
 
   const toolInput = data.toolInput || data.tool_input || {};
   const questionCount = Array.isArray(toolInput.questions) ? toolInput.questions.length : 0;
@@ -3571,7 +3571,7 @@ async function main() {
     }
     if (handoffBefore.context) { handoffContext = handoffBefore.context; handoffDeliver = handoffBefore.deliver ?? null; }
 
-    const ultragoalDenyReason = evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, data);
+    const ultragoalDenyReason = evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, data, omcRoot);
     if (ultragoalDenyReason) {
       // Handoff mode replaces the denial when readBoundedTranscript recognised the size overflow: a subagent passes with a
       // journal row, a main session gets the handoff tools or the "hand the session over" denial (through the denial counter
@@ -3801,7 +3801,7 @@ async function main() {
     // Opt-in ultragoal question guard (OMC_ULTRAGOAL_ASK_GUARD=1). It runs before the question contract below, so a refused question
     // leaves no notice behind.
     if (toolName === 'AskUserQuestion') {
-      const askGuardRefusal = evaluateUltragoalAskGuard(stateDir, directory, sessionId, data);
+      const askGuardRefusal = evaluateUltragoalAskGuard(stateDir, directory, sessionId, data, omcRoot);
       if (askGuardRefusal) {
         const askGuardReason = denialReasonWithCounter('ultragoal-ask', askGuardRefusal, data, stateDir);
         // A null reason is a release by the denial counter: the question goes on to the user.

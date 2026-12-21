@@ -25,7 +25,7 @@
 
 import { existsSync, readFileSync, mkdirSync } from "fs";
 import { join } from "path";
-import { getOmcRoot } from "../../lib/worktree-paths.js";
+import { getOmcRoot, resolveSessionStateAnchor } from "../../lib/worktree-paths.js";
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
 import { lockPathFor, withFileLockSync } from "../../lib/file-lock.js";
 
@@ -122,14 +122,14 @@ function keepInsideNote(content: string): string {
  * Get the path to notepad.md in .omc subdirectory
  */
 export function getNotepadPath(directory: string): string {
-  return join(getOmcRoot(directory), NOTEPAD_FILENAME);
+  return join(getOmcRoot(resolveSessionStateAnchor(directory)), NOTEPAD_FILENAME);
 }
 
 /**
  * Initialize notepad.md if it doesn't exist
  */
 export function initNotepad(directory: string): boolean {
-  const omcDir = getOmcRoot(directory);
+  const omcDir = getOmcRoot(resolveSessionStateAnchor(directory));
   if (!existsSync(omcDir)) {
     try {
       mkdirSync(omcDir, { recursive: true });

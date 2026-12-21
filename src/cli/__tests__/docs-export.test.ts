@@ -254,6 +254,18 @@ describe('omc docs export', () => {
     expect(existsSync(join(bin, 'args.txt'))).toBe(false);
   });
 
+  it('exits 1 and reports a renderer that exits zero without writing the output', async () => {
+    writeExecutable(bin, 'pandoc', ['#!/bin/sh', '[ "$1" = "--version" ] && exit 0', 'exit 0', ''].join('\n'));
+
+    const code = await docsExportCommand('a.md', { to: 'pptx', out: 'a.pptx' });
+
+    expect(code).toBe(1);
+    const message = vi.mocked(console.error).mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(message).toContain('pandoc finished without writing');
+    expect(vi.mocked(console.log)).not.toHaveBeenCalled();
+    expect(existsSync(join(cwd, 'a.pptx'))).toBe(false);
+  });
+
   it('reports the pandoc error and exits 1 when pandoc exits non-zero', () => {
     writeExecutable(bin, 'pandoc', ['#!/bin/sh', '[ "$1" = --version ] && exit 0', 'echo "bad input" >&2', 'exit 3', ''].join('\n'));
 

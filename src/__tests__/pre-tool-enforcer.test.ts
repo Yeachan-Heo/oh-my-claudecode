@@ -391,6 +391,43 @@ describe('Codex PreToolUse output contract (issue #4488)', () => {
   });
 });
 
+describe('pre-tool-enforcer ultragoal plan anchor', () => {
+  let repo: string;
+  let docs: string;
+
+  beforeEach(() => {
+    repo = makeGitTemp('pre-tool-enforcer-ultragoal-anchor-');
+    docs = join(repo, 'docs');
+    mkdirSync(docs, { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  it('reads a completed ultragoal plan from the repository anchor when cwd is a subdirectory', () => {
+    const sessionId = 'ultragoal-subdir-complete';
+    writeJson(join(repo, '.omc', 'state', 'sessions', sessionId, 'ultragoal-state.json'), {
+      active: true,
+      session_id: sessionId,
+      project_path: docs,
+      last_checked_at: new Date().toISOString(),
+    });
+    writeJson(join(repo, '.omc', 'ultragoal', 'goals.json'), {
+      goals: [{ id: 'g1', status: 'complete', objective: 'done' }],
+    });
+
+    const output = runPreToolEnforcer({
+      tool_name: 'Read',
+      cwd: docs,
+      session_id: sessionId,
+      tool_input: { file_path: join(repo, 'a.ts') },
+    });
+    const hookSpecificOutput = output.hookSpecificOutput as Record<string, unknown> | undefined;
+    expect(hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+});
+
 describe('pre-tool-enforcer fallback gating (issue #970)', () => {
   let tempDir: string;
 

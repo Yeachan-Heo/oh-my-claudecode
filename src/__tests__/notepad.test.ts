@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -157,6 +158,26 @@ describe('Notepad Module', () => {
   });
 
   describe('setPriorityContext', () => {
+    it('anchors notepad reads and writes at the git root from a subdirectory', () => {
+      const savedStateDir = process.env.OMC_STATE_DIR;
+      delete process.env.OMC_STATE_DIR;
+      try {
+        const repo = join(testDir, 'repo');
+        const docs = join(repo, 'docs');
+        mkdirSync(docs, { recursive: true });
+        execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+
+        expect(setPriorityContext(docs, 'remembered note').success).toBe(true);
+        expect(getNotepadPath(docs)).toBe(join(repo, '.omc', 'notepad.md'));
+        expect(existsSync(join(repo, '.omc', 'notepad.md'))).toBe(true);
+        expect(getPriorityContext(docs)).toContain('remembered note');
+        expect(existsSync(join(docs, '.omc'))).toBe(false);
+      } finally {
+        if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+        else process.env.OMC_STATE_DIR = savedStateDir;
+      }
+    });
+
     it('should set priority context', () => {
       const result = setPriorityContext(testDir, 'Important discovery');
 
