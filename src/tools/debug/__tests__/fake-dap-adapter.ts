@@ -14,6 +14,7 @@ const args = process.argv.slice(2);
 if (args.includes('--ignore-sigterm')) process.on('SIGTERM', () => undefined);
 const pidFile = option('--pid-file');
 if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
+if (args.includes('--stay-after-disconnect')) setInterval(() => {}, 1000);
 function option(name) {
   const at = args.indexOf(name);
   return at >= 0 ? args[at + 1] : undefined;
@@ -50,7 +51,7 @@ function serve(input, output) {
         return;
       case 'disconnect':
         respond(request, {});
-        setTimeout(() => process.exit(0), 20);
+        if (!args.includes('--stay-after-disconnect')) setTimeout(() => process.exit(0), 20);
         return;
       case 'x-exit':
         respond(request, {});
@@ -97,7 +98,10 @@ if (startupLog > 0) {
     left -= size;
   }
 }
-if (listenPort !== undefined || listenSocket !== undefined) {
+if (args.includes('--never-listen')) {
+  // Start, write the pid, and stay up without ever accepting a connection.
+  setInterval(() => {}, 1000);
+} else if (listenPort !== undefined || listenSocket !== undefined) {
   setTimeout(() => {
     const server = createServer((socket) => serve(socket, socket));
     if (listenPort !== undefined) server.listen(Number(listenPort), '127.0.0.1');

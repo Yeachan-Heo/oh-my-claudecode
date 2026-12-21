@@ -142,10 +142,12 @@ export class DebugSession {
         .request('disconnect', { terminateDebuggee }, DISCONNECT_TIMEOUT_MS)
         .catch(() => undefined);
     }
-    this.client.dispose();
+    await this.client.dispose();
   }
 
   private appendOutput(text: string): void {
+    // An empty chunk would add an array entry that contributes no bytes, so the cap below would never prune it.
+    if (text.length === 0) return;
     this.outputChunks.push(text);
     this.outputBytes += Buffer.byteLength(text);
     while (this.outputBytes > MAX_OUTPUT_BYTES) {

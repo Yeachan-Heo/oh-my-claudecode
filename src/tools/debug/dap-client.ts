@@ -339,24 +339,8 @@ export class DapClient {
   }
 
   private stopChild(): Promise<void> {
-    this.stoppingChild ??= this.terminateChild();
+    this.stoppingChild ??= stopChildProcess(this.child);
     return this.stoppingChild;
-  }
-
-  private terminateChild(): Promise<void> {
-    if (this.child.pid === undefined || this.child.exitCode !== null || this.child.signalCode !== null) {
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      const force = setTimeout(() => this.child.kill('SIGKILL'), CHILD_KILL_GRACE_MS);
-      force.unref();
-      const onExit = (): void => {
-        clearTimeout(force);
-        resolve();
-      };
-      this.child.once('exit', onExit);
-      if (!this.child.kill() && (this.child.exitCode !== null || this.child.signalCode !== null)) onExit();
-    });
   }
 
   /** Ends the connection once the reader and the child are both done, or after EXIT_DRAIN_MS when they are not. */
@@ -414,7 +398,7 @@ async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<
     return new DapClient(spec.name, socket, socket, child, null, options, startup.stop());
   } catch (error) {
     startup.stop();
-    child.kill();
+    await stopChildProcess(child);
     throw error;
   }
 }
@@ -430,10 +414,28 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
     return new DapClient(spec.name, socket, socket, child, dir, options, startup.stop());
   } catch (error) {
     startup.stop();
-    child.kill();
+    await stopChildProcess(child);
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
+}
+
+/**
+ * Stop a child that a DapClient has not taken ownership of: SIGTERM, then SIGKILL after the grace period. Resolves when
+ * the process exits, so a failed launch does not leave an unreachable adapter running.
+ */
+function stopChildProcess(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const force = setTimeout(() => child.kill('SIGKILL'), CHILD_KILL_GRACE_MS);
+    force.unref();
+    const onExit = (): void => {
+      clearTimeout(force);
+      resolve();
+    };
+    child.once('exit', onExit);
+    if (!child.kill() && (child.exitCode !== null || child.signalCode !== null)) onExit();
+  });
 }
 
 /**

@@ -340,6 +340,21 @@ describe('DAP client over tcp', () => {
     10_000,
   );
 
+  it(
+    'kills an adapter that never accepts a connection and waits for it to exit',
+    async () => {
+      const pidFile = join(work, 'never.pid');
+      await expect(
+        spawnDapClient(
+          spec('never', [fakePath, '--port', PORT_PLACEHOLDER, '--never-listen', '--ignore-sigterm', '--pid-file', pidFile], 'tcp'),
+        ),
+      ).rejects.toThrow('did not accept a connection');
+
+      expect(isRunning(adapterPid(pidFile))).toBe(false);
+    },
+    20_000,
+  );
+
   it('keeps retrying until an adapter that starts listening late accepts the connection', async () => {
     const client = await start(
       spec('fake-tcp-late', [fakePath, '--port', PORT_PLACEHOLDER, '--listen-after-ms', '300'], 'tcp'),

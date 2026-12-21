@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -17,10 +17,21 @@ import { FAKE_ADAPTER } from './fake-dap-adapter.js';
 
 let work: string;
 let spec: DapSpawnSpec;
+let fakePath: string;
+
+/** Whether the process is alive; signal 0 checks existence without sending a signal. */
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 beforeAll(() => {
   work = mkdtempSync(join(tmpdir(), 'omc-debug-session-'));
-  const fakePath = join(work, 'fake-adapter.mjs');
+  fakePath = join(work, 'fake-adapter.mjs');
   writeFileSync(fakePath, FAKE_ADAPTER);
   spec = { name: 'fake', command: process.execPath, args: [fakePath], cwd: work, connectMode: 'stdio' };
 });
@@ -136,6 +147,38 @@ describe('debug session', () => {
     await vi.waitFor(() => expect(session.client.isClosed).toBe(true));
     expect(session.outputText()).toContain('after exit\n');
   });
+
+  it('does not retain empty output chunks', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    for (let i = 0; i < 10_000; i++) {
+      session.handleEvent({ event: 'output', body: { category: 'stdout', output: '' } });
+    }
+
+    expect(session.outputText()).toBe('');
+    // White-box: an empty chunk would sit in this array forever, because it adds nothing to outputBytes.
+    expect((session as unknown as { outputChunks: string[] }).outputChunks).toHaveLength(0);
+  });
+
+  it(
+    'waits for the adapter process when it stays up after an acknowledged disconnect',
+    async () => {
+      const pidFile = join(work, 'stay.pid');
+      const session = await DebugSession.open({
+        ...spec,
+        name: 'stay',
+        args: [fakePath, '--stay-after-disconnect', '--ignore-sigterm', '--pid-file', pidFile],
+      });
+      await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+
+      await session.dispose();
+
+      expect(isRunning(pid)).toBe(false);
+    },
+    10_000,
+  );
 
   it('shutdown waits for a disposal that the idle check started', async () => {
     vi.useFakeTimers();
