@@ -2517,7 +2517,6 @@ program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
 program.addCommand(acpCommand());
-program.addCommand(sshCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(mobileCommand());
 
