@@ -30,9 +30,10 @@
 
 ## 핵심 메인테이너
 
-| 역할          | 이름        | GitHub                                         |
-| ------------- | ----------- | ---------------------------------------------- |
-| 창시자 & 리드 | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo) |
+| 역할            | 이름        | GitHub                                                   |
+| --------------- | ----------- | -------------------------------------------------------- |
+| 창시자 & 리드   | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo)           |
+| 핵심 메인테이너 | Malric      | [@maciejdrazkowski](https://github.com/maciejdrazkowski) |
 
 ## 앰배서더
 
