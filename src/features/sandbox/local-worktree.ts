@@ -165,12 +165,26 @@ function materializeSubmodules(root: string, location: string): void {
   if (!existsSync(join(location, '.gitmodules'))) return;
   for (const path of declaredSubmodulePaths(location)) {
     const source = join(root, path);
-    const reference = existsSync(join(source, '.git')) ? ['--reference', source] : [];
+    const borrowed = existsSync(join(source, '.git'));
     // `--checkout` overrides a `submodule.<name>.update` strategy such as `none`, which would skip the module silently.
+    const reference = borrowed ? ['--reference', source] : [];
     git(location, ['submodule', 'update', '--init', '--checkout', ...reference, '--', path]);
+    if (borrowed) retainBorrowedObjects(join(location, path));
   }
   // Nested modules have no checkout here to borrow from; their own remotes carry their commits.
   git(location, ['submodule', 'update', '--init', '--recursive', '--checkout']);
+}
+
+/**
+ * A `--reference` clone borrows the parent's objects through an alternates file, which the parent may reset or prune
+ * while the branch lives. Repacking copies the borrowed objects into the module's own store, and the alternates file
+ * goes with the borrowing.
+ */
+function retainBorrowedObjects(module: string): void {
+  const alternates = resolve(module, git(module, ['rev-parse', '--git-path', 'objects/info/alternates']));
+  if (!existsSync(alternates)) return;
+  git(module, ['repack', '-a', '-d', '-q']);
+  rmSync(alternates, { force: true });
 }
 
 /** The submodule paths a checkout's `.gitmodules` declares. */
@@ -186,19 +200,17 @@ function declaredSubmodulePaths(location: string): string[] {
 }
 
 /**
- * Submodules whose working tree differs from their recorded commit. A filesystem-only snapshot keeps the gitlink, so a
- * fork would restore the committed content and not these changes.
+ * The gitlinks of a captured tree whose working tree differs from the captured commit. A filesystem-only snapshot keeps
+ * the gitlink, so a fork would restore the committed content and not these changes. The tree is what decides, not the
+ * real index: a module added but not staged is still captured by the checkpoint's own staging.
  */
-function dirtySubmodules(root: string): string[] {
-  const listing = git(root, ['submodule', 'status', '--recursive']);
-  if (!listing) return [];
+function dirtySubmodules(root: string, tree: string): string[] {
+  const gitlinks = git(root, ['ls-tree', '-r', '-z', tree])
+    .split('\0')
+    .filter((entry) => entry.startsWith('160000 '))
+    .map((entry) => entry.slice(entry.indexOf('\t') + 1));
   const dirty: string[] = [];
-  for (const line of listing.split('\n')) {
-    const match = /^([-+U ])?[0-9a-f]{40,64}\s+(.+?)(?:\s+\([^)]*\))?$/.exec(line);
-    // `-` marks a submodule that is not initialized: it has no working tree of its own to capture.
-    if (match?.[1] === '-') continue;
-    const path = match?.[2];
-    if (!path) continue;
+  for (const path of gitlinks) {
     const location = join(root, path);
     // Without its own git directory the module is not checked out, and `git status` there would report the
     // superproject's tree instead.
@@ -309,18 +321,21 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       // the same shadow commit, so a release that ran between the two could delete that very ref, and the update would
       // then register a snapshot whose commit no longer exists.
       return update((registry) => {
-        // A fork restores only the committed gitlink of a submodule, so a snapshot of a submodule with local changes
-        // would report a filesystem it never captured.
-        const dirty = dirtySubmodules(root);
-        if (dirty.length > 0) {
-          throw new SandboxError('submodule_dirty', `submodule ${dirty[0]} has uncommitted changes, which a filesystem-only snapshot cannot capture`);
-        }
         const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths, refPrefix });
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
         try {
           const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
+          // A fork restores only the committed gitlink of a submodule, so a snapshot of a module with local changes
+          // would report a filesystem it never captured.
+          const dirty = dirtySubmodules(root, tree);
+          if (dirty.length > 0) {
+            throw new SandboxError(
+              'submodule_dirty',
+              `submodule ${dirty[0]} has uncommitted changes, which a filesystem-only snapshot cannot capture`,
+            );
+          }
           const embedded = embeddedRepositories(root, tree);
           if (embedded.length > 0) {
             throw new SandboxError(

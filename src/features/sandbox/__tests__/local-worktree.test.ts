@@ -86,6 +86,39 @@ function withLocalSubmodule(repo: string, run: () => void): void {
   });
 }
 
+/** Adds a submodule whose current commit exists only in the parent's checkout: it is never pushed to its origin. */
+function withUnpushedSubmodule(repo: string, run: () => void): void {
+  withFileProtocol(() => {
+    const upstream = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-upstream-')));
+    const work = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-subwork-')));
+    try {
+      git(upstream, ['init', '-q', '--bare', join(upstream, 'origin.git')]);
+      git(work, ['clone', '-q', join(upstream, 'origin.git'), join(work, 'repo')]);
+      const source = join(work, 'repo');
+      git(source, ['config', 'user.email', 'owner@example.invalid']);
+      git(source, ['config', 'user.name', 'owner']);
+      writeFileSync(join(source, 's.txt'), 'pushed\n');
+      git(source, ['add', 's.txt']);
+      git(source, ['commit', '-q', '-m', 'init']);
+      git(source, ['push', '-q', 'origin', 'HEAD']);
+
+      git(repo, ['submodule', 'add', '-q', join(upstream, 'origin.git'), 'modsub']);
+      const module = join(repo, 'modsub');
+      git(module, ['config', 'user.email', 'owner@example.invalid']);
+      git(module, ['config', 'user.name', 'owner']);
+      writeFileSync(join(module, 'local.txt'), 'unpushed\n');
+      git(module, ['add', 'local.txt']);
+      git(module, ['commit', '-q', '-m', 'local']);
+      git(repo, ['add', 'modsub']);
+      git(repo, ['commit', '-q', '-m', 'advance submodule']);
+      run();
+    } finally {
+      rmSync(upstream, { recursive: true, force: true });
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+}
+
 describe('local_worktree sandbox provider', () => {
   let repo: string;
 
@@ -683,39 +716,51 @@ describe('local_worktree sandbox provider', () => {
   });
 
   it('materializes a submodule at an unpushed local commit', () => {
+    withUnpushedSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      expect(readFileSync(join(branch.location, 'modsub', 'local.txt'), 'utf8')).toBe('unpushed\n');
+    });
+  });
+
+  it('keeps the submodule objects a fork borrowed from the parent', () => {
+    withUnpushedSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      // The parent drops the unpushed commit and prunes it; the branch must not depend on the parent's object store.
+      git(join(repo, 'modsub'), ['reset', '--hard', 'HEAD~1']);
+      git(join(repo, 'modsub'), ['reflog', 'expire', '--expire=now', '--all']);
+      git(join(repo, 'modsub'), ['gc', '--prune=now']);
+
+      expect(git(join(branch.location, 'modsub'), ['status', '--porcelain'])).toBe('');
+      expect(readFileSync(join(branch.location, 'modsub', 'local.txt'), 'utf8')).toBe('unpushed\n');
+    });
+  });
+
+  it('refuses a snapshot of a newly added submodule with uncommitted changes', () => {
     withFileProtocol(() => {
-      const upstream = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-upstream-')));
-      const work = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-subwork-')));
+      const source = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-submodule-')));
       try {
-        git(upstream, ['init', '-q', '--bare', join(upstream, 'origin.git')]);
-        git(work, ['clone', '-q', join(upstream, 'origin.git'), join(work, 'repo')]);
-        const source = join(work, 'repo');
+        git(source, ['init', '-q']);
         git(source, ['config', 'user.email', 'owner@example.invalid']);
         git(source, ['config', 'user.name', 'owner']);
-        writeFileSync(join(source, 's.txt'), 'pushed\n');
+        writeFileSync(join(source, 's.txt'), 'submodule\n');
         git(source, ['add', 's.txt']);
         git(source, ['commit', '-q', '-m', 'init']);
-        git(source, ['push', '-q', 'origin', 'HEAD']);
-
-        // The module commits locally and the commit never reaches its origin.
-        git(repo, ['submodule', 'add', '-q', join(upstream, 'origin.git'), 'modsub']);
-        git(join(repo, 'modsub'), ['config', 'user.email', 'owner@example.invalid']);
-        git(join(repo, 'modsub'), ['config', 'user.name', 'owner']);
-        git(repo, ['commit', '-q', '-m', 'add submodule']);
-        writeFileSync(join(repo, 'modsub', 'local.txt'), 'unpushed\n');
-        git(join(repo, 'modsub'), ['add', 'local.txt']);
-        git(join(repo, 'modsub'), ['commit', '-q', '-m', 'local']);
-        git(repo, ['add', 'modsub']);
-        git(repo, ['commit', '-q', '-m', 'advance submodule']);
+        git(repo, ['submodule', 'add', '-q', source, 'modsub']);
+        // The gitlink and `.gitmodules` stay out of the real index, but the checkpoint stages them anyway.
+        git(repo, ['reset', '-q']);
+        writeFileSync(join(repo, 'modsub', 'dirty.txt'), 'dirty\n');
 
         const provider = createLocalWorktreeProvider(repo);
-        const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
-        const branch = provider.fork(snapshot.snapshot_id);
 
-        expect(readFileSync(join(branch.location, 'modsub', 'local.txt'), 'utf8')).toBe('unpushed\n');
+        expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('submodule_dirty');
       } finally {
-        rmSync(upstream, { recursive: true, force: true });
-        rmSync(work, { recursive: true, force: true });
+        rmSync(source, { recursive: true, force: true });
       }
     });
   });
