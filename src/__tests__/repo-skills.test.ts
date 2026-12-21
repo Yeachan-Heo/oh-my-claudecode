@@ -427,6 +427,43 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     },
   );
 
+  it.skipIf(process.platform === 'win32' || spawnSync('python3', ['--version']).status !== 0)(
+    'removes a newly created CSV after a partial first append and allows retry',
+    () => {
+      const ghDir = join(root, 'gh-no-log');
+      mkdirSync(ghDir, { recursive: true });
+      const ghScript = `#!/bin/sh
+case "$1 $2" in
+  "repo view") printf '{"nameWithOwner":"acme/default","url":"https://github.com/acme/default"}\n';;
+  "issue list") printf '${JSON.stringify(ISSUES)}\\n';;
+  "pr list") case "$*" in *"--state merged"*) printf '[]\\n';; *) printf '${JSON.stringify(THREE_OPEN_PRS)}\\n';; esac;;
+  *) exit 1;;
+esac
+`;
+      writeFileSync(join(ghDir, 'gh'), ghScript);
+      chmodSync(join(ghDir, 'gh'), 0o755);
+      const out = join(root, 'absent-partial.csv');
+      const limit = 70;
+      const code = [
+        'import os, resource',
+        `resource.setrlimit(resource.RLIMIT_FSIZE, (${limit}, ${limit}))`,
+        `os.execvp('node', ['node', ${JSON.stringify(COLLECTOR)}, '--out', ${JSON.stringify(out)}, '--date', '2026-12-16'])`,
+      ].join('\n');
+      const failed = spawnSync('python3', ['-c', code], {
+        encoding: 'utf8',
+        env: { ...process.env, OMC_STATE_DIR: '', GH_REPO: '', PATH: `${ghDir}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      expect(failed.status).toBe(2);
+      expect(failed.stderr).toContain('EFBIG');
+      expect(existsSync(out)).toBe(false);
+      expect(existsSync(`${out}.lock`)).toBe(false);
+      expect(existsSync(`${out}.lock.reap`)).toBe(false);
+      const retry = runCollector(ghDir, ['--out', out, '--date', '2026-12-16']);
+      expect(retry.status, retry.stderr).toBe(0);
+      expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    },
+  );
+
   it('exits 2 without querying lists or touching output when repo resolution fails or is incomplete', () => {
     const out = join(root, 'repo-view-failure.csv');
     writeFileSync(out, 'OLD\n');
