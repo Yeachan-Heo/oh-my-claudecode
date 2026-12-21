@@ -446,4 +446,46 @@ describe('tracked gh cleanup', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform !== 'linux')('enforces the Windows child deadline while the identity probe blocks', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-win-identity-deadline-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const marker = join(root, 'gh-ran');
+    writeFileSync(join(bin, 'gh'), [
+      '#!/usr/bin/env node',
+      "const fs = require('fs');",
+      `setTimeout(() => { fs.writeFileSync(${JSON.stringify(marker)}, 'ran'); process.exit(0); }, 300);`,
+    ].join('\n'));
+    chmodSync(join(bin, 'gh'), 0o755);
+    writeFileSync(join(bin, 'powershell'), [
+      '#!/usr/bin/env node',
+      "setTimeout(() => process.stdout.write('123456789'), 500);",
+    ].join('\n'));
+    chmodSync(join(bin, 'powershell'), 0o755);
+    const pidFile = join(root, 'gh.pid');
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    const oldPlatform = process.env.OMC_FLEET_GH_TEST_PLATFORM;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    process.env.OMC_FLEET_GH_TEST_PLATFORM = 'win32';
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    try {
+      const result = defaultGhRunner(['--version'], { timeoutMs: 100 });
+      expect(result.status).not.toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      if (oldPlatform === undefined) delete process.env.OMC_FLEET_GH_TEST_PLATFORM;
+      else process.env.OMC_FLEET_GH_TEST_PLATFORM = oldPlatform;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
