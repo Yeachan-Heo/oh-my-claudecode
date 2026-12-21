@@ -5,7 +5,7 @@
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
 // Default FILE: repo-health/<repo-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
-// <repo-id> is derived from GH_REPO when set or the repository root, so different repositories sharing a state root stay separate.
+// <repo-id> is derived from the gh-selected GitHub repository (host/owner/name), so different repositories sharing a state root stay separate.
 // Merge windows are UTC days: the 7 days that end on --date. The default --date is today in UTC.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
@@ -13,7 +13,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -29,21 +29,19 @@ function utcToday() {
   return new Date().toISOString().slice(0, 10);
 }
 
-function repoIdentity(directory) {
-  const ghRepo = process.env.GH_REPO?.trim();
-  if (ghRepo) {
-    const name = ghRepo.replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo';
-    const hash = createHash('sha256').update(ghRepo.toLowerCase()).digest('hex').slice(0, 8);
-    return `${name}-${hash}`;
+function resolveGhRepo() {
+  const info = ghJson(['repo', 'view', '--json', 'nameWithOwner,url']);
+  if (typeof info?.nameWithOwner !== 'string' || typeof info?.url !== 'string') {
+    throw new Error('gh repo view returned an incomplete repository');
   }
-  let root = resolve(directory);
-  try {
-    root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000,
-    }).trim() || root;
-  } catch {}
-  const name = basename(root).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo';
-  const hash = createHash('sha256').update(root.replace(/\\/g, '/')).digest('hex').slice(0, 8);
+  const host = new URL(info.url).host;
+  return { spec: `${host}/${info.nameWithOwner}`, host, nameWithOwner: info.nameWithOwner };
+}
+
+function repoIdentity(repo) {
+  const normalized = `${repo.host}/${repo.nameWithOwner}`.toLowerCase();
+  const name = normalized.replace(/[^a-z0-9_-]/g, '_') || 'repo';
+  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 8);
   return `${name}-${hash}`;
 }
 
@@ -98,13 +96,13 @@ function median(sorted) {
   return String(Math.round(value * 10) / 10);
 }
 
-function buildRow(date) {
+function buildRow(date, repoSpec) {
   const { start, end, startDay } = windowBounds(date);
-  const issues = ghList(['issue', 'list', '--state', 'open', '--json', 'number,labels']);
-  const openPulls = ghList(['pr', 'list', '--state', 'open', '--json', 'number']);
+  const issues = ghList(['issue', 'list', '--state', 'open', '--json', 'number,labels', '--repo', repoSpec]);
+  const openPulls = ghList(['pr', 'list', '--state', 'open', '--json', 'number', '--repo', repoSpec]);
   // merged: is a day range filter; the exact UTC window is applied below on mergedAt.
   const mergedPulls = ghList([
-    'pr', 'list', '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt',
+    'pr', 'list', '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt', '--repo', repoSpec,
   ]);
   const merged = mergedPulls.filter((pull) => {
     if (!pull.mergedAt) return false;
@@ -118,6 +116,31 @@ function buildRow(date) {
   return [date, issues.length, openPulls.length, merged.length, median(hours), untriaged].join(',');
 }
 
+function isStaleLock(lockPath) {
+  try {
+    return Date.now() - statSync(lockPath).mtimeMs > 30000;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+function reclaimStaleLock(lockPath) {
+  const reapPath = `${lockPath}.reap`;
+  try {
+    const fd = openSync(reapPath, 'wx');
+    closeSync(fd);
+  } catch (error) {
+    if (error.code === 'EEXIST') return;
+    throw error;
+  }
+  try {
+    if (isStaleLock(lockPath)) unlinkSync(lockPath);
+  } finally {
+    try { unlinkSync(reapPath); } catch {}
+  }
+}
+
 function acquireFileLock(lockPath) {
   const deadline = Date.now() + 5000;
   const waitState = new Int32Array(new SharedArrayBuffer(4));
@@ -128,9 +151,7 @@ function acquireFileLock(lockPath) {
       return;
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      try {
-        if (Date.now() - statSync(lockPath).mtimeMs > 30000) unlinkSync(lockPath);
-      } catch {}
+      if (isStaleLock(lockPath)) reclaimStaleLock(lockPath);
       if (Date.now() >= deadline) throw new Error(`timed out waiting for lock: ${lockPath}`);
       Atomics.wait(waitState, 0, 0, 10);
     }
@@ -152,8 +173,9 @@ function appendRow(out, row) {
 async function main(argv) {
   try {
     const options = parseArgs(argv);
-    const row = buildRow(options.date);
-    const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', repoIdentity(process.cwd()), 'metrics-timeseries.csv');
+    const repo = resolveGhRepo();
+    const row = buildRow(options.date, repo.spec);
+    const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', repoIdentity(repo), 'metrics-timeseries.csv');
     appendRow(out, row);
     return 0;
   } catch (error) {

@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -91,6 +91,7 @@ function writeFakeGh(
   mkdirSync(dir, { recursive: true });
   const prBody = (rows: unknown[]) => `cat <<'EOF'\n${JSON.stringify(rows)}\nEOF`;
   const argsLog = join(dir, 'args.log');
+  const repoViewFile = join(dir, 'repo-view.json');
   const prOutput = pulls === null
     ? 'exit 1'
     : `case "$*" in
@@ -104,6 +105,15 @@ function writeFakeGh(
   const script = `#!/bin/sh
 printf '%s\\n' "$*" >> '${argsLog}'
 case "$1 $2" in
+  "repo view")
+    if [ -n "$GH_REPO" ]; then
+      printf '{"nameWithOwner":"%s","url":"https://github.com/%s"}\\n' "$GH_REPO" "$GH_REPO"
+    elif [ -f '${repoViewFile}' ]; then
+      cat '${repoViewFile}'
+    else
+      printf '{"nameWithOwner":"acme/default","url":"https://github.com/acme/default"}\\n'
+    fi
+    ;;
   "issue list")
     cat <<'EOF'
 ${JSON.stringify(issues)}
@@ -120,18 +130,22 @@ esac
   chmodSync(path, 0o755);
 }
 
+function setFakeGhRepo(dir: string, host: string, nameWithOwner: string): void {
+  writeFileSync(join(dir, 'repo-view.json'), JSON.stringify({ nameWithOwner, url: `https://${host}/${nameWithOwner}` }));
+}
+
 function runCollector(fakeDir: string, args: string[], cwd?: string, env: NodeJS.ProcessEnv = {}) {
   return spawnSync(process.execPath, [COLLECTOR, ...args], {
     cwd,
     encoding: 'utf8',
-    env: { ...process.env, OMC_STATE_DIR: '', PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}`, ...env },
+    env: { ...process.env, OMC_STATE_DIR: '', GH_REPO: '', PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}`, ...env },
   });
 }
 
 function runCollectorAsync(fakeDir: string, args: string[]) {
   return new Promise<{ status: number | null; stderr: string }>((resolvePromise, reject) => {
     const child = spawn(process.execPath, [COLLECTOR, ...args], {
-      env: { ...process.env, OMC_STATE_DIR: '', PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, OMC_STATE_DIR: '', GH_REPO: '', PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     let stderr = '';
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
@@ -244,7 +258,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
       cwd: sub,
       encoding: 'utf8',
-      env: { ...process.env, OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, OMC_STATE_DIR: '', GH_REPO: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
     const seriesRoot = join(repo, '.omc', 'repo-health');
@@ -263,17 +277,21 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     writeFileSync(join(workspace, '.omc-workspace'), '{}');
     expect(spawnSync('git', ['init', '-q', repoA]).status).toBe(0);
     expect(spawnSync('git', ['init', '-q', repoB]).status).toBe(0);
-    const secondDir = join(root, 'gh-second');
+    const ghA = join(root, 'gh-ws-a');
+    const ghB = join(root, 'gh-ws-b');
+    writeFakeGh(ghA, { open: THREE_OPEN_PRS, merged: [] });
+    setFakeGhRepo(ghA, 'github.com', 'acme/repo-a');
     writeFakeGh(
-      secondDir,
+      ghB,
       { open: [{ number: 99, state: 'OPEN', createdAt: '2026-12-15T00:00:00Z', mergedAt: null }], merged: [] },
       [{ number: 1, labels: [] }],
     );
+    setFakeGhRepo(ghB, 'github.com', 'acme/repo-b');
 
     const sharedState = join(root, 'shared-state');
     const env = { OMC_STATE_DIR: sharedState };
-    const resultA = runCollector(okDir, ['--date', '2026-12-16'], repoA, env);
-    const resultB = runCollector(secondDir, ['--date', '2026-12-16'], repoB, env);
+    const resultA = runCollector(ghA, ['--date', '2026-12-16'], repoA, env);
+    const resultB = runCollector(ghB, ['--date', '2026-12-16'], repoB, env);
     expect(resultA.status, resultA.stderr).toBe(0);
     expect(resultB.status, resultB.stderr).toBe(0);
 
@@ -313,22 +331,91 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(rows).toHaveLength(9);
   });
 
-  it('namespaces the default series by GH_REPO when it selects another repository', () => {
+  it('times out on a fresh lock without changing output and preserves the foreign lock', () => {
+    const out = join(root, 'locked.csv');
+    writeFileSync(out, 'OLD\n');
+    const lock = `${out}.lock`;
+    writeFileSync(lock, '');
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('timed out waiting for lock');
+    expect(readFileSync(out, 'utf8')).toBe('OLD\n');
+    expect(existsSync(lock)).toBe(true);
+    rmSync(lock, { force: true });
+  });
+
+  it('reclaims a stale lock and cleans up both lock files', () => {
+    const out = join(root, 'stale.csv');
+    const lock = `${out}.lock`;
+    writeFileSync(lock, '');
+    const past = new Date(Date.now() - 31000);
+    utimesSync(lock, past, past);
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(`${lock}.reap`)).toBe(false);
+  });
+
+  it('recovers one stale lock across concurrent runs without losing rows', async () => {
+    const out = join(root, 'stale-concurrent.csv');
+    const lock = `${out}.lock`;
+    writeFileSync(lock, '');
+    const past = new Date(Date.now() - 31000);
+    utimesSync(lock, past, past);
+    const results = await Promise.all(
+      Array.from({ length: 4 }, () => runCollectorAsync(okDir, ['--out', out, '--date', '2026-12-16'])),
+    );
+    for (const result of results) expect(result.status, result.stderr).toBe(0);
+    const rows = readRows(out);
+    expect(rows.filter((row) => row === CSV_HEADER)).toHaveLength(1);
+    expect(rows).toHaveLength(5);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(`${lock}.reap`)).toBe(false);
+  });
+
+  it('namespaces the default series by GH_REPO and passes it to every query', () => {
     const repo = join(root, 'gh-repo-override');
     mkdirSync(repo, { recursive: true });
     expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
-    const resultA = runCollector(okDir, ['--date', '2026-12-16'], repo, { GH_REPO: 'acme/alpha' });
-    const resultB = runCollector(okDir, ['--date', '2026-12-16'], repo, { GH_REPO: 'acme/beta' });
+    const ghDir = join(root, 'gh-repo-override-gh');
+    writeFakeGh(ghDir, { open: THREE_OPEN_PRS, merged: [] });
+    const resultA = runCollector(ghDir, ['--date', '2026-12-16'], repo, { GH_REPO: 'acme/alpha' });
+    const resultB = runCollector(ghDir, ['--date', '2026-12-16'], repo, { GH_REPO: 'acme/beta' });
     expect(resultA.status, resultA.stderr).toBe(0);
     expect(resultB.status, resultB.stderr).toBe(0);
     const seriesRoot = join(repo, '.omc', 'repo-health');
     const repoDirs = readdirSync(seriesRoot).sort();
     expect(repoDirs).toHaveLength(2);
-    expect(repoDirs.some((dir) => dir.startsWith('acme_alpha-'))).toBe(true);
-    expect(repoDirs.some((dir) => dir.startsWith('acme_beta-'))).toBe(true);
+    expect(repoDirs.some((dir) => dir.startsWith('github_com_acme_alpha-'))).toBe(true);
+    expect(repoDirs.some((dir) => dir.startsWith('github_com_acme_beta-'))).toBe(true);
     for (const dir of repoDirs) {
       expect(readRows(join(seriesRoot, dir, 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     }
+    const args = readFileSync(join(ghDir, 'args.log'), 'utf8').trim().split('\n');
+    for (const line of args.filter((entry) => !entry.startsWith('repo view'))) {
+      expect(line).toContain('--repo github.com/acme/');
+    }
+  });
+
+  it('namespaces by the gh-selected repository including host when GH_REPO is unset', () => {
+    const repo = join(root, 'gh-selected-repo');
+    mkdirSync(repo, { recursive: true });
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    const ghDir = join(root, 'gh-selected');
+    writeFakeGh(ghDir, { open: THREE_OPEN_PRS, merged: [] });
+    setFakeGhRepo(ghDir, 'github.com', 'acme/alpha');
+    expect(runCollector(ghDir, ['--date', '2026-12-16'], repo).status).toBe(0);
+    setFakeGhRepo(ghDir, 'ghe.example.com', 'acme/alpha');
+    expect(runCollector(ghDir, ['--date', '2026-12-16'], repo).status).toBe(0);
+    const seriesRoot = join(repo, '.omc', 'repo-health');
+    const repoDirs = readdirSync(seriesRoot).sort();
+    expect(repoDirs).toHaveLength(2);
+    expect(repoDirs.some((dir) => dir.startsWith('github_com_acme_alpha-'))).toBe(true);
+    expect(repoDirs.some((dir) => dir.startsWith('ghe_example_com_acme_alpha-'))).toBe(true);
+    const args = readFileSync(join(ghDir, 'args.log'), 'utf8').trim().split('\n');
+    expect(args.filter((line) => line.includes('--repo github.com/acme/alpha'))).toHaveLength(3);
+    expect(args.filter((line) => line.includes('--repo ghe.example.com/acme/alpha'))).toHaveLength(3);
   });
 
   it('exits 2 and writes nothing for an impossible date', () => {
