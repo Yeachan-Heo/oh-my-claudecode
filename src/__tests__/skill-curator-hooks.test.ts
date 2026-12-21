@@ -175,6 +175,23 @@ describe('skill curator lock guard on a copied compatibility entry', () => {
     expect(decisionOf(result)).toBe('deny');
     expect(result.stdout).toMatch(/omc skill-curator unlock/);
   });
+
+  it('leaves an independent native skill with the same name editable', () => {
+    // ensureClaudeCodeUserSkillCompat refuses to replace a native skill directory, so a different file at the compat
+    // path is not the learned skill's copy and its lock must not reach it.
+    const learnedDir = join(homeDir, '.claude', 'skills', 'omc-learned');
+    const learned = join(learnedDir, 'native.md');
+    mkdirSync(learnedDir, { recursive: true });
+    writeFileSync(learned, '---\nid: native\nname: native\nsource: extracted\n---\n\n# learned\n');
+    const native = join(homeDir, '.claude', 'skills', 'native', 'SKILL.md');
+    mkdirSync(dirname(native), { recursive: true });
+    writeFileSync(native, '# a different native skill\n');
+    lockSkill(learned);
+
+    const result = runPreTool('Edit', native, { OMC_SKILL_CURATOR: '1' });
+
+    expect(decisionOf(result)).not.toBe('deny');
+  });
 });
 
 describe('skill curator lock guard with unreadable usage state', () => {
@@ -188,13 +205,18 @@ describe('skill curator lock guard with unreadable usage state', () => {
     writeFileSync(learned, '# learned\n');
     const free = join(projectDir, 'unrelated.md');
     writeFileSync(free, '# unrelated\n');
+    const native = join(homeDir, '.claude', 'skills', 'corrupt-state', 'SKILL.md');
+    mkdirSync(dirname(native), { recursive: true });
+    writeFileSync(native, '# a different native skill\n');
 
     const denied = runPreTool('Edit', learned, { OMC_SKILL_CURATOR: '1', OMC_HOME: corruptHome });
     const allowed = runPreTool('Edit', free, { OMC_SKILL_CURATOR: '1', OMC_HOME: corruptHome });
+    const nativeAllowed = runPreTool('Edit', native, { OMC_SKILL_CURATOR: '1', OMC_HOME: corruptHome });
 
     expect(decisionOf(denied)).toBe('deny');
     expect(denied.stdout).toMatch(/usage file cannot be read/);
     expect(decisionOf(allowed)).not.toBe('deny');
+    expect(decisionOf(nativeAllowed)).not.toBe('deny');
   });
 });
 

@@ -10,7 +10,7 @@
  * denied (fail closed) instead of silently unlocking them.
  */
 
-import { existsSync, readFileSync, realpathSync } from 'fs';
+import { readFileSync, lstatSync, realpathSync } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -56,6 +56,25 @@ function compatPathOf(skillName) {
   return join(claudeSkillsDir(), skillName, SKILL_FILENAME);
 }
 
+// True only when `candidate` is the compat entry the learner made for `source`: a symlink to it, or a copy with its
+// bytes (the fallback where symlinks are refused). The same test removes a compat entry when the skill is archived, so
+// an unrelated native skill that happens to share the name is not treated as the learned one.
+function isLearnerOwnedCompat(candidate, source) {
+  let stats;
+  try {
+    stats = lstatSync(candidate);
+  } catch {
+    return false;
+  }
+  if (stats.isSymbolicLink()) return canonicalPath(candidate) === canonicalPath(source);
+  if (!stats.isFile()) return false;
+  try {
+    return readFileSync(candidate, 'utf8') === readFileSync(source, 'utf8');
+  } catch {
+    return false;
+  }
+}
+
 // A path that belongs to a learned skill: the source under omc-learned, or the compat entry the learner made for it.
 // Used only when the usage file is unreadable, so a failed read cannot be treated as "nothing is locked".
 function isLearnedSkillPath(path) {
@@ -68,7 +87,8 @@ function isLearnedSkillPath(path) {
     if (basename(candidate) !== SKILL_FILENAME || dirname(dirname(candidate)) !== claudeSkillsDir()) continue;
     const name = basename(dirname(candidate));
     if (name === 'omc-learned') continue;
-    if (existsSync(join(learned, `${name}.md`)) || existsSync(join(learned, name, SKILL_FILENAME))) return true;
+    if (isLearnerOwnedCompat(candidate, join(learned, `${name}.md`))) return true;
+    if (isLearnerOwnedCompat(candidate, join(learned, name, SKILL_FILENAME))) return true;
   }
   return false;
 }
@@ -120,12 +140,15 @@ export function skillCuratorLockDeny(toolName, toolInput, cwd, env = process.env
     return `[SKILL CURATOR] The skill curator usage file cannot be read, so the lock state of "${target}" is unknown. Writes to learned skills are denied until the file is repaired; do not edit it.`;
   }
   // A compat entry the learner copied (no symlink permission) has its own real path, so it is also matched by the
-  // compat path of every locked source under omc-learned.
+  // compat path of every locked source under omc-learned, but only while that entry is the learner's own (a symlink to
+  // the source or a byte-equal copy). An unrelated native skill with the same name keeps its own edits.
   const locked = Object.keys(usage).some((key) => {
     if (usage[key]?.locked !== true) return false;
     if (canonicalPath(key) === real) return true;
     const name = learnedSkillName(key);
-    return name !== null && canonicalPath(compatPathOf(name)) === real;
+    if (name === null) return false;
+    const compat = compatPathOf(name);
+    return canonicalPath(compat) === real && isLearnerOwnedCompat(compat, key);
   });
   if (!locked) return null;
   return `[SKILL CURATOR] "${target}" is a locked learned skill. Only the user unlocks it, with "omc skill-curator unlock <name>"; do not edit it.`;
