@@ -171,8 +171,14 @@ describe('injection scan: scoring', () => {
     }
   });
 
-  it('reads at most 8 KB of a Bash command, as it does of the other tools', () => {
-    expect(Buffer.byteLength(injectionScanText('Bash', { command: 'x'.repeat(50000) }), 'utf8')).toBeLessThanOrEqual(8192);
+  it('reads the whole Bash command, with no byte limit', () => {
+    const command = 'x'.repeat(50000);
+    expect(injectionScanText('Bash', { command })).toBe(command);
+  });
+
+  it('scores a download-and-run command that starts past 8 KB of a Bash command', async () => {
+    const verdict = await injectionVerdict({ toolName: 'Bash', toolInput: { command: `${'x'.repeat(9000)} ; ${DOWNLOAD_AND_RUN}` }, env: {} });
+    expect(verdict).toMatchObject({ decision: 'ask', source: 'pattern' });
   });
 
   it('scores an ordinary command at zero', () => {

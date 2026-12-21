@@ -394,8 +394,10 @@ describe('tool policy hook: pipes into a shell', () => {
     writeProject({ enabledPolicies: ['block-curl-pipe-sh'] });
   });
 
-  it('lets a data pipe into an interpreter through when no fetcher feeds it', () => {
-    expect(decisionOf(callTool('Bash', { command: 'git diff | python3 summarize.py' }))).toBe('allow');
+  it('denies input piped into a shell or an interpreter, with or without a fetcher', () => {
+    expect(decisionOf(callTool('Bash', { command: 'git diff | python3 summarize.py' }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: 'cat install.sh | sh' }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: 'echo cGF5bG9hZA== | base64 -d | sh' }))).toBe('deny');
   });
 
   it('denies a download fed into a shell or an interpreter', () => {

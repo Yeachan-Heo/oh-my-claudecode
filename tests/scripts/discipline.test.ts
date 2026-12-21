@@ -153,7 +153,7 @@ describe('edits that count', () => {
 });
 
 describe('the discipline gate in the end gates', () => {
-  it('blocks a completion claim, and releases a re-entrant Stop and a message that asks a question', () => {
+  it('blocks a completion claim, a re-entrant Stop and a message that asks a question, until MAX_BLOCKS_PER_EDIT blocks', () => {
     const omcRoot = join(dir, 'omc');
     const path = join(omcRoot, 'state', 'sessions', SID, 'discipline.json');
     mkdirSync(join(omcRoot, 'state', 'sessions', SID), { recursive: true });
@@ -171,8 +171,9 @@ describe('the discipline gate in the end gates', () => {
         ...overrides,
       });
       expect(gate({})).toMatchObject({ decision: 'block' });
-      expect(gate({ reentry: true })).toBeNull();
-      expect(gate({ data: { last_assistant_message: 'Done with the change, shall I run the tests?' } })).toBeNull();
+      expect(gate({ reentry: true })).toMatchObject({ decision: 'block' });
+      expect(gate({ data: { last_assistant_message: 'Done with the change, shall I run the tests?' } })).toMatchObject({ decision: 'block' });
+      expect(gate({})).toBeNull();
     } finally {
       if (saved === undefined) delete process.env.OMC_DISCIPLINE;
       else process.env.OMC_DISCIPLINE = saved;
