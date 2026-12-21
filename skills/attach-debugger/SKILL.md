@@ -53,7 +53,7 @@ node "${CLAUDE_SKILL_DIR}/scripts/cdp-break.mjs" --port PORT --break 'app\.js$:4
 - tsx: start the script with `node --inspect-brk --import tsx ./file.ts` so the inspector attaches to the process that runs the code.
 - Ports in use: use `--inspect=0` and read the chosen port from stderr. Do not kill another process to free a port.
 - Paused process: a paused target does not serve requests. Resume it or stop it when the probe ends.
-- Heap snapshot: the target must be running; a process still held by `--inspect-brk` never answers the snapshot request, so start it with `--inspect=0`.
+- Heap snapshot: the probe resumes a target paused by `--inspect-brk` before it takes the snapshot, so the code that runs before the snapshot runs first.
 
 ## Boundaries
 

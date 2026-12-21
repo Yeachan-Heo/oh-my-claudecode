@@ -244,6 +244,9 @@ async function runHeapSnapshot(cdp, file) {
       writeSync(fd, chunk);
       bytes += Buffer.byteLength(chunk);
     });
+    // A target paused by --inspect-brk does not run, and does not answer the snapshot request, until it is
+    // resumed. Resume it the same way runBreak does; this is a no-op for a target that is already running.
+    await cdp.send('Runtime.runIfWaitingForDebugger');
     await cdp.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
   } finally {
     closeSync(fd);
