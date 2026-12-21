@@ -91,6 +91,35 @@ function isSparseCheckout(toplevel: string): boolean {
   }
 }
 
+/** Splits `git -z` output into records without decoding the paths. */
+function splitNul(buffer: Buffer): Buffer[] {
+  const records: Buffer[] = [];
+  let start = 0;
+  for (let index = 0; index < buffer.length; index++) {
+    if (buffer[index] === 0) {
+      records.push(buffer.subarray(start, index));
+      start = index + 1;
+    }
+  }
+  if (start < buffer.length) records.push(buffer.subarray(start));
+  return records;
+}
+
+/**
+ * Copies the skip-worktree bits of the real index into the temporary index. Without them, `git add --sparse`
+ * treats the unmaterialized files of a sparse checkout as deletions.
+ */
+function copySkipWorktree(toplevel: string, env: NodeJS.ProcessEnv): void {
+  const paths: Buffer[] = [];
+  for (const record of splitNul(gitBytes(["ls-files", "-v", "-z"], { cwd: toplevel }))) {
+    // "S <path>" marks a skip-worktree entry; other tags carry no flag this checkpoint needs.
+    if (record[0] === 0x53 && record[1] === 0x20) paths.push(record.subarray(2));
+  }
+  if (paths.length === 0) return;
+  const input = Buffer.concat(paths.flatMap((path) => [path, Buffer.from([0])]));
+  gitBytes(["update-index", "--skip-worktree", "-z", "--stdin"], { cwd: toplevel, env, input });
+}
+
 /**
  * Snapshot the whole working tree (including untracked non-ignored files)
  * as a shadow commit and store it under refs/omc/checkpoints/.
@@ -108,18 +137,19 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
   try {
     const tmpIndexEnv = { ...process.env, GIT_INDEX_FILE: join(tmpIndexDir, "index") };
     // Seed the temporary index with the real index's entries (path, mode and
-    // blob, without stat data or flags) so `git add -A` sees tracked files as
-    // tracked. From an empty index it skips tracked files that match an
-    // ignore rule and submodules that are not checked out, and records
-    // executables and symlinks as plain files when core.fileMode or
-    // core.symlinks is false. Without stat data or assume-unchanged bits,
-    // every tracked file is still read from the worktree.
+    // blob, without stat data) so `git add -A` sees tracked files as tracked.
+    // From an empty index it skips tracked files that match an ignore rule and
+    // submodules that are not checked out, and records executables and symlinks
+    // as plain files when core.fileMode or core.symlinks is false. Without stat
+    // data or assume-unchanged bits, every tracked file is still read from the
+    // worktree; skip-worktree bits are copied next so sparse entries stay put.
     const trackedEntries = gitBytes(["ls-files", "--stage", "-z"], { cwd: toplevel });
     gitBytes(["update-index", "-z", "--index-info"], {
       cwd: toplevel,
       env: tmpIndexEnv,
       input: trackedEntries,
     });
+    copySkipWorktree(toplevel, tmpIndexEnv);
     git(["add", "-A", ...(isSparseCheckout(toplevel) ? ["--sparse"] : []), "--"], { cwd: toplevel, env: tmpIndexEnv });
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, so removal from the index is the form that works whatever the ignore rules say. A sparse checkout keeps

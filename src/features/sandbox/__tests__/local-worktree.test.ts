@@ -160,6 +160,22 @@ describe('local_worktree sandbox provider', () => {
     expect(paths).toEqual(['a.txt', 'b.txt']);
   });
 
+  it('keeps tracked files outside a sparse checkout cone in the snapshot', () => {
+    mkdirSync(join(repo, 'omit'));
+    writeFileSync(join(repo, 'omit', 'o.txt'), 'omitted\n');
+    git(repo, ['add', 'omit/o.txt']);
+    git(repo, ['commit', '-q', '-m', 'add omit']);
+    git(repo, ['sparse-checkout', 'set', '--no-cone', '/a.txt']);
+    expect(existsSync(join(repo, 'omit', 'o.txt'))).toBe(false);
+    expect(git(repo, ['ls-files', '-v', 'omit/o.txt']).startsWith('S')).toBe(true);
+
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    const paths = git(repo, ['ls-tree', '-r', '--name-only', snapshot.rootfs_digest]).split('\n').sort();
+    expect(paths).toEqual(['a.txt', 'b.txt', 'omit/o.txt']);
+  });
+
   it('rejects a fork of an unknown snapshot', () => {
     const provider = createLocalWorktreeProvider(repo);
     expect(codeOf(() => provider.fork('ffffffffffff'))).toBe('snapshot_not_found');
