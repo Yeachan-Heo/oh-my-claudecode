@@ -1,6 +1,6 @@
 /**
  * `prepare`: pins a PR round on the host. It reads the PR head through gh, checks the execution approval
- * (host and vm need one; container does not), clones the PR head into the round, snapshots the comment ids,
+ * (host and vm need one; container does not; waived needs a reason and no approval), clones the PR head into the round, snapshots the comment ids,
  * and writes context.json with the executionApproval object. The digest of context.json is returned so the
  * checker and the publisher can compare the host-held copy with the artifacts.
  */
@@ -11,7 +11,7 @@ import { isAbsolute, join } from 'node:path';
 import { assertRepo, ghApiJson, runGh } from './gh.js';
 import { ensureWatchState, loadWatchState, registerRound, type WatchState } from './watch.js';
 
-export const EXECUTION_MODES = ['container', 'vm', 'host'] as const;
+export const EXECUTION_MODES = ['container', 'vm', 'host', 'waived'] as const;
 export type ExecutionMode = (typeof EXECUTION_MODES)[number];
 
 export interface PrepareOptions {
@@ -22,6 +22,8 @@ export interface PrepareOptions {
   trustPrHead?: boolean;
   /** Permalink of an approval comment: `https://github.com/<repo>/pull/<n>#issuecomment-<id>`. */
   approval?: string;
+  /** Why no host or vm approval is needed; required for waived, where no PR code runs on the host. */
+  reason?: string;
   /** Where context.json is written. */
   contextOut: string;
   /** Git URL of the repository; defaults to its GitHub URL. */
@@ -159,6 +161,11 @@ function resolveApproval(options: PrepareOptions, head: string, round: number, s
   const { execution, pr, trustPrHead, approval } = options;
   if (execution === 'container') {
     return { mode: 'container', source: 'container-recipe', basis: 'isolation-gate', by: 'omc', permission: 'container', head, round, reason: 'container execution' };
+  }
+  if (execution === 'waived') {
+    const reason = options.reason?.trim();
+    if (!reason) throw new Error('waived execution needs --reason: say where the PR code runs instead of the host');
+    return { mode: 'waived', source: 'operator-waiver', basis: 'no-host-execution', by: 'omc', permission: 'none', head, round, reason };
   }
   if (trustPrHead) {
     const by = runGh(['api', 'user', '--jq', '.login']).trim();

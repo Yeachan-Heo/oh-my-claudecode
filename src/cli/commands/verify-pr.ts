@@ -6,11 +6,12 @@
 import type { Command } from 'commander';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { getBuiltinSkill } from '../../features/builtin-skills/skills.js';
 import { checkRound, sha256Hex } from '../../features/verify-pr/check.js';
 import { prepareRound, watchStateDir, type ExecutionMode, EXECUTION_MODES, type PrepareContext } from '../../features/verify-pr/prepare.js';
 import { startContainer, execInContainer, scanArtifacts, removeContainer } from '../../features/verify-pr/container.js';
+import { DEFAULT_MIRROR, JAVA_IMAGE, JavaRefusal, parseArm, runBattery, seedArm } from '../../features/verify-pr/java.js';
 import { publishRound } from '../../features/verify-pr/publish.js';
 import { completeHead, releaseWatch, restartWatch, registerRound, runWatchGate } from '../../features/verify-pr/watch.js';
 import { defaultLedgerPath } from '../../features/verification-ledger/ledger.js';
@@ -42,6 +43,21 @@ function readContext(path: string): PrepareContext {
   return JSON.parse(readFileSync(path, 'utf8')) as PrepareContext;
 }
 
+function parseRuntime(value: string): 'docker' | 'podman' {
+  if (value !== 'docker' && value !== 'podman') throw new Error('--runtime must be docker or podman');
+  return value;
+}
+
+/** Runs a Java action: a refusal prints its message and returns its exit code; any other error returns 1. */
+async function javaAction(run: () => number | Promise<number>): Promise<number> {
+  try {
+    return await run();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return error instanceof JavaRefusal ? error.exitCode : 1;
+  }
+}
+
 function skillDigest(): string {
   return sha256Hex(getBuiltinSkill('verify-pr')?.template ?? '');
 }
@@ -66,12 +82,13 @@ export function verifyPrCommand(program: Command): Command {
     .command('prepare <pr>')
     .description('Pin a PR head into a round and write context.json')
     .requiredOption('--repo <owner/repo>', 'repository of the PR (always explicit)')
-    .requiredOption('--execution <mode>', 'container, vm or host')
+    .requiredOption('--execution <mode>', 'container, vm, host or waived')
     .option('--trust-pr-head', 'accept the PR head as trusted on this host (host and vm only)')
     .option('--approval <permalink>', 'approval comment permalink (host and vm only)')
+    .option('--reason <text>', 'where the PR code runs instead of the host (waived only)')
     .requiredOption('--context-out <file>', 'where to write context.json')
     .option('--watch', 'register the round with the watch gate first')
-    .action(guarded(async (pr: string, options: { repo: string; execution: string; trustPrHead?: boolean; approval?: string; contextOut: string; watch?: boolean }) => {
+    .action(guarded(async (pr: string, options: { repo: string; execution: string; trustPrHead?: boolean; approval?: string; reason?: string; contextOut: string; watch?: boolean }) => {
       const omcRoot = getOmcRoot();
       const result = prepareRound({
         pr: Number(pr),
@@ -79,6 +96,7 @@ export function verifyPrCommand(program: Command): Command {
         execution: parseMode(options.execution),
         trustPrHead: options.trustPrHead,
         approval: options.approval,
+        reason: options.reason,
         contextOut: options.contextOut,
         omcRoot,
         cacheRoot: join(homedir(), '.cache', 'omc-verify', 'repo-cache'),
@@ -185,6 +203,55 @@ export function verifyPrCommand(program: Command): Command {
       }
       return runWatchGate({ stateDir, pr: number, repo: options.repo, once: options.once, print: (line) => console.log(line) });
     }));
+
+  const java = group
+    .command('java')
+    .description('Java profile: a Maven repository seeded per arm in a container, and the offline battery (waived rounds only)');
+
+  java
+    .command('seed <dir>')
+    .description('Seed the Maven repository of one arm from its sanitized copy in a container')
+    .requiredOption('--context <file>', 'context.json of a waived round')
+    .requiredOption('--arm <arm>', 'head or base')
+    .option('--image <ref>', 'container image, pinned by digest', JAVA_IMAGE)
+    .option('--mirror <url>', 'https Maven mirror the seed settings name', DEFAULT_MIRROR)
+    .option('--runtime <runtime>', 'docker or podman', 'docker')
+    .action(guarded((dir: string, options: { context: string; arm: string; image: string; mirror: string; runtime: string }) => javaAction(() => {
+      const marker = seedArm({
+        roundDir: resolve(dir),
+        context: readContext(options.context),
+        arm: parseArm(options.arm),
+        runtime: parseRuntime(options.runtime),
+        image: options.image,
+        mirror: options.mirror,
+      });
+      console.log(`seeded ${marker.arm} at ${marker.sha}`);
+      return 0;
+    })));
+
+  java
+    .command('battery <dir> [mavenArgs...]')
+    .description('Run Maven offline with --network none against the seeded repository of one arm (read-only unless --row)')
+    .requiredOption('--context <file>', 'context.json of a waived round')
+    .requiredOption('--arm <arm>', 'head or base')
+    .option('--row <name>', 'a writing row: runs on its own read-write copy of the repository')
+    .option('--image <ref>', 'container image, pinned by digest', JAVA_IMAGE)
+    .option('--runtime <runtime>', 'docker or podman', 'docker')
+    .option('--timeout <seconds>', 'time limit for the command', '600')
+    .action(guarded((dir: string, mavenArgs: string[], options: { context: string; arm: string; row?: string; image: string; runtime: string; timeout: string }) => javaAction(() => {
+      const result = runBattery({
+        roundDir: resolve(dir),
+        context: readContext(options.context),
+        arm: parseArm(options.arm),
+        runtime: parseRuntime(options.runtime),
+        image: options.image,
+        timeoutSec: Number(options.timeout),
+        mavenArgs,
+        writableRow: options.row,
+      });
+      console.log(`log: logs/${result.logFile} exit ${result.exitCode}`);
+      return result.exitCode;
+    })));
 
   return group;
 }

@@ -56,5 +56,6 @@ that render them exist, but `publish` does not call them.
 - `references/artifact-contract.md`: the files a round must contain and their shapes.
 - `references/method.md`: A/B cells, expected failures, the mutation matrix.
 - `references/container.md`: the container recipe and what it does not protect against.
+- `references/java-container.md`: the Java profile for Maven PRs: a seeded repository per arm and the offline battery (waived rounds).
 - `references/watch.md`: the watch gate, the Monitor loop, and its operations.
 - `references/hard-rules.md`: the rules the checker enforces and the rules it cannot.

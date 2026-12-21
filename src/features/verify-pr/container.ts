@@ -24,6 +24,8 @@ const FORWARDED_ENV = ['PATH', 'LANG'];
 const HOST_FILES = new Set(['boundary.json', 'boundary-gate.json', 'comments-before.json', 'context.json']);
 /** Machine-validated counts: the checker parses them and their keys (such as `pass`) read as credentials to the masker. */
 const STRUCTURED_FILES = new Set(['assertions.json', 'mutations.json']);
+/** Round directories that hold PR code or a copy of it, not artifacts: the clone and the Java source and seed copies. */
+const CODE_DIRS = /^(clone|java-src-(head|base)|m2repo-[a-z0-9-]+)$/;
 const SECRET_ENV = /^(ANTHROPIC_|GH_TOKEN$|GITHUB_TOKEN$)|_API_KEY$|_TOKEN$|_SECRET$/;
 
 export interface ContainerGate {
@@ -48,7 +50,7 @@ export function scrubbedEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Pro
   return env;
 }
 
-function runtimeCall(runtime: ContainerRuntime, args: readonly string[], input?: string, timeoutMs?: number) {
+export function runtimeCall(runtime: ContainerRuntime, args: readonly string[], input?: string, timeoutMs?: number) {
   return spawnSync(runtime, [...args], {
     encoding: 'utf8',
     env: scrubbedEnv(),
@@ -160,7 +162,7 @@ function listFiles(dir: string, root: string): string[] {
   for (const entry of readdirSync(dir)) {
     const path = join(dir, entry);
     if (statSync(path).isDirectory()) {
-      if (path !== join(root, 'clone')) files.push(...listFiles(path, root));
+      if (!(dir === root && CODE_DIRS.test(entry))) files.push(...listFiles(path, root));
     } else {
       files.push(path);
     }
