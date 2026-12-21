@@ -318,6 +318,20 @@ describe('omc attention switch and HUD cache', () => {
     expect(claimAttentionRefresh(join(repo, 'sub'))).toBe(true);
   });
 
+  it('keeps a stamp a fraction of a millisecond ahead of the clock inside the window', () => {
+    const now = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      expect(claimAttentionRefresh(repo)).toBe(true);
+      const stamp = `${attentionCachePath(repo)}.refresh`;
+      const ahead = (now + 0.5) / 1000;
+      utimesSync(stamp, ahead, ahead);
+      expect(claimAttentionRefresh(repo)).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('starts a refresh again once the window has run out, and when the stamp lies in the future', () => {
     expect(claimAttentionRefresh(repo)).toBe(true);
     const stamp = `${attentionCachePath(repo)}.refresh`;

@@ -337,7 +337,8 @@ export function attentionCachePath(cwd: string): string {
 export function claimAttentionRefresh(cwd: string): boolean {
   const stamp = `${attentionCachePath(cwd)}.refresh`;
   try {
-    const age = Date.now() - statSync(stamp).mtimeMs;
+    // Date.now() is whole milliseconds; a stamp in the same millisecond must not read as a negative age.
+    const age = Date.now() - Math.floor(statSync(stamp).mtimeMs);
     if (age >= 0 && age < ATTENTION_REFRESH_MS) return false;
   } catch {
     // No claim yet.
