@@ -64,7 +64,7 @@ describe('alias-retirement registry', () => {
     }
   });
 
-  it('built-in loader exposes 103 entries (101 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+  it('built-in loader exposes 119 entries (117 canonical + 2 aliases) after the 5.0.0 retirement', () => {
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -104,19 +104,32 @@ describe('alias-retirement registry', () => {
     // directory; this is an addition, not an alias retirement.
     // Raised 87 -> 88 canonical when accounts (r2/kd-07) and task-list (#5629)
     // shipped as real skill directories; additions, not alias retirements.
-    // Raised 88 -> 89 canonical when goal-draft shipped as a real skill
+    // Raised 88 -> 91 canonical when agent-topology, standup and video-pipeline
+    // shipped as real skill directories; additions, not alias retirements.
+    // Raised 91 -> 94 canonical when co-change, blue-green-deploy and pr-program
+    // shipped as real skill directories; additions, not alias retirements.
+    // Raised 94 -> 95 canonical when goal-draft shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 89 -> 91 canonical when co-change and blue-green-deploy shipped as
-    // real skill directories; additions, not alias retirements.
-    // Raised 91 -> 92 canonical when pr-program shipped as a real skill
-    // directory; an addition, not an alias retirement.
-    // Raised 92 -> 93 canonical when agent-quality (manual skill) shipped as a real skill directory; an addition, not an alias retirement.
-    // Raised 93 -> 95 canonical when compress-file and session-audit shipped; raised 95 -> 97 when extragoal and council shipped; raised 97 -> 100 when km, doc-delivery and whats-new shipped; raised 100 -> 101 when media-gen shipped. All additions, not alias retirements.
+    // Raised 95 -> 97 canonical when agent-quality and actions-audit (manual
+    // skills) shipped as real skill directories; additions, not alias retirements.
+    // Raised 97 -> 100 canonical when repo-health, data-analysis and
+    // bot-webhook-ui shipped as real skill directories; additions, not alias
+    // retirements.
+    // Raised 100 -> 111 canonical when km, doc-delivery, whats-new,
+    // learn-codebase, beads, doc-sync, release-watch, plan-clusters,
+    // design-audit, pathfinder and screenpipe shipped as real skill
+    // directories; additions, not alias retirements.
+    // Raised 111 -> 112 canonical when guard shipped as a real skill directory;
+    // an addition, not an alias retirement.
+    // Raised 112 -> 116 canonical when compress-file, session-audit, extragoal and council
+    // shipped as real skill directories; additions, not alias retirements.
+    // Raised 116 -> 117 canonical when media-gen shipped as a real skill directory;
+    // an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(103);
+    expect(all).toHaveLength(119);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(101);
+    expect(canonical).toHaveLength(117);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

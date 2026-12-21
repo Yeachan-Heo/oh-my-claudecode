@@ -37,9 +37,10 @@ const visionDescribeSchema = {
 
 async function describeFile({ path, question, pages }: { path: string; question?: string; pages?: string }): Promise<string> {
   const file = resolveToolFile(path, { insideProject: false });
-  // The size is read before the file, so a large file is never loaded.
-  const { size } = await stat(file);
-  if (size > MAX_FILE_BYTES) throw new Error(`file too large: ${size} bytes, the limit is 20 MB`);
+  // The kind and the size are read before the file, so a large file, or a pipe or device that has no size, is never read.
+  const stats = await stat(file);
+  if (!stats.isFile()) throw new Error('not a regular file: vision_describe reads files only');
+  if (stats.size > MAX_FILE_BYTES) throw new Error(`file too large: ${stats.size} bytes, the limit is 20 MB`);
   const bytes = await readFile(file);
   const model = process.env.OMC_VISION_MODEL;
   if (bytes.subarray(0, PDF_SIGNATURE.length).equals(PDF_SIGNATURE)) {

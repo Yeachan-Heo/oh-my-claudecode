@@ -126,6 +126,52 @@ function isSafeWorkspaceRoot(workspaceRoot) {
 }
 
 /**
+ * The anchored .omc root of a directory inside a workspace or a git project, or null outside both. Synchronous, and it never
+ * reads the plugin distribution: the synchronous callers (the tool pruning record) use it directly.
+ *
+ * @param {string} directory - Worktree root directory
+ * @returns {string|null} Absolute path to the .omc root, or null when the directory is neither in a workspace nor in git
+ */
+export function anchoredOmcRootSync(directory) {
+  const customDir = process.env.OMC_STATE_DIR;
+  const workspaceRoot = findWorkspaceRoot(directory);
+  if (customDir) {
+    if (workspaceRoot) return join(customDir, workspaceIdentifier(workspaceRoot));
+    const gitRoot = probeGitRoot(directory);
+    if (!gitRoot) return null;
+    const primaryRoot = primaryGitRoot(gitRoot);
+    let source = primaryRoot;
+    try { source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot; } catch {}
+    const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+    return join(customDir, `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`);
+  }
+  if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return join(workspaceRoot, '.omc');
+  const gitRoot = probeGitRoot(directory);
+  if (!gitRoot) return null;
+  // Mirror the canonical resolver: a Git submodule's state lives in the
+  // superproject's .omc, not the submodule checkout. The inline fallback
+  // otherwise returns <superproject>/sub/.omc where getOmcRoot returns
+  // <superproject>/.omc, splitting the state tree.
+  let top = gitRoot;
+  try {
+    const superproject = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
+    if (superproject) top = superproject;
+  } catch {}
+  return join(top, '.omc');
+}
+
+/**
+ * Resolve the .omc root directory, respecting OMC_STATE_DIR.
+ *
+ * @param {string} directory - Worktree root directory
+ * @returns {Promise<string>} Absolute path to the .omc root
+ */
+function resolveDistStateRoot(directory, mod) {
+  const resolveRoot = process.env.OMC_STATE_DIR ? mod.getGitTopLevel : mod.getWorktreeRoot;
+  return (typeof resolveRoot === 'function' ? resolveRoot(directory) : null) ?? directory;
+}
+
+/**
  * Resolve the .omc root directory, respecting OMC_STATE_DIR.
  *
  * @param {string} directory - Worktree root directory
@@ -136,40 +182,17 @@ export async function resolveOmcStateRoot(directory) {
   if (pluginRoot) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
-      const { getOmcRoot } = await import(pathToFileURL(distPath).href);
-      return getOmcRoot(directory);
+      const mod = await import(pathToFileURL(distPath).href);
+      return mod.getOmcRoot(resolveDistStateRoot(directory, mod));
     }
   }
 
   // Inline fallback: preserve the canonical non-git identity used by the
   // TypeScript resolver when the generated distribution is unavailable.
+  const anchored = anchoredOmcRootSync(directory);
+  if (anchored !== null) return anchored;
   const customDir = process.env.OMC_STATE_DIR;
-  if (customDir) {
-    const workspaceRoot = findWorkspaceRoot(directory);
-    if (workspaceRoot) return join(customDir, workspaceIdentifier(workspaceRoot));
-    const gitRoot = probeGitRoot(directory);
-    if (!gitRoot) return join(customDir, 'non-git');
-    const primaryRoot = primaryGitRoot(gitRoot);
-    let source = primaryRoot;
-    try { source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot; } catch {}
-    const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
-    return join(customDir, `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`);
-  }
-  const workspaceRoot = findWorkspaceRoot(directory);
-  if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return join(workspaceRoot, '.omc');
-  const gitRoot = probeGitRoot(directory);
-  if (gitRoot) {
-    // Mirror the canonical resolver: a Git submodule's state lives in the
-    // superproject's .omc, not the submodule checkout. The inline fallback
-    // otherwise returns <superproject>/sub/.omc where getOmcRoot returns
-    // <superproject>/.omc, splitting the state tree.
-    let top = gitRoot;
-    try {
-      const superproject = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
-      if (superproject) top = superproject;
-    } catch {}
-    return join(top, '.omc');
-  }
+  if (customDir) return join(customDir, 'non-git');
   const home = resolve(homedir());
   return join(home, '.omc');
 }
@@ -181,17 +204,26 @@ export async function resolveOmcStateRoot(directory) {
  * @param {string} directory - Worktree root directory
  * @param {string} stateName - State name (e.g., "ralph", "ultrawork")
  * @param {string} [sessionId] - Optional session identifier
- * @param {{fileName?: string}} [options] - Optional exact JSON filename.
+ * @param {{fileName?: string, omcRoot?: string, hashInvalidSessionId?: boolean}} [options] - Optional exact JSON filename, explicit OMC root, or session ID hashing.
  * @returns {Promise<{readPath: string, writePath: string, sessionScopedPath: string|null, legacyPath: string}>} Unbranded paths
  */
 export async function resolveSessionStatePathsForHook(directory, stateName, sessionId, options = {}) {
+  // The guard's extended options are implemented by the inline resolver below so plugin checkouts with an older generated
+  // dist/lib/worktree-paths.js and source-only/fallback runs agree on the same state path.
+  const extendedOptions = options.omcRoot !== undefined || options.hashInvalidSessionId === true;
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  if (pluginRoot) {
+  const distPath = pluginRoot && !extendedOptions ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
+  if (distPath && existsSync(distPath)) {
     try {
-      const { resolveSessionStatePaths } = await import(
+      const mod = await import(
         pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
       );
-      const result = resolveSessionStatePaths(stateName, sessionId, directory, options);
+      const result = mod.resolveSessionStatePaths(
+        stateName,
+        sessionId,
+        resolveDistStateRoot(directory, mod),
+        options,
+      );
       return {
         readPath: result.effectiveRead,
         writePath: result.effectiveWrite,
@@ -204,20 +236,56 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   }
 
   // Inline fallback: basic session-scoped path derivation (production always uses dist above)
-  const omcRoot = await resolveOmcStateRoot(directory);
+  if (options.omcRoot !== undefined && (typeof options.omcRoot !== 'string' || options.omcRoot.trim() === '')) {
+    throw new Error('Invalid omcRoot: must be a non-empty path');
+  }
+  const omcRoot = options.omcRoot !== undefined ? resolve(options.omcRoot) : await resolveOmcStateRoot(directory);
   if (options.fileName !== undefined
     && (options.fileName.trim() !== options.fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(options.fileName))) {
     throw new Error(`Invalid session state filename: ${options.fileName}`);
   }
   const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
   const fileName = options.fileName ?? `${normalizedName}.json`;
-  const legacy = join(omcRoot, 'state', options.fileName ?? `${normalizedName}.json`);
+  const legacy = join(omcRoot, 'state', fileName);
   if (!sessionId) {
     return { readPath: legacy, writePath: legacy, sessionScopedPath: null, legacyPath: legacy };
   }
-  const sessionScoped = join(omcRoot, 'state', 'sessions', sessionId, fileName);
+  let resolvedSessionId = sessionId;
+  if (options.hashInvalidSessionId === true) {
+    try {
+      validateSessionId(resolvedSessionId);
+    } catch {
+      resolvedSessionId = createHash('sha256').update(String(resolvedSessionId)).digest('hex');
+    }
+  } else {
+    validateSessionId(resolvedSessionId);
+  }
+  const sessionScoped = join(omcRoot, 'state', 'sessions', resolvedSessionId, fileName);
   // effectiveRead probes the session-scoped file first and falls back to the
   // legacy path when it does not exist yet (mirrors resolveSessionStatePaths).
   const readPath = existsSync(sessionScoped) ? sessionScoped : legacy;
   return { readPath, writePath: sessionScoped, sessionScopedPath: sessionScoped, legacyPath: legacy };
+}
+
+/**
+ * The project-scoped skills directory `<project>/.omc/skills`, the committable exception to the state root (docs/CLAUDE.md).
+ * It ignores OMC_STATE_DIR and keeps a project without git in its own directory, unlike resolveOmcStateRoot.
+ *
+ * @param {string} project - Project memory root
+ * @returns {string} The skills directory of the project
+ */
+export function projectSkillsDir(project) {
+  return join(resolve(project), '.omc', 'skills');
+}
+
+const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+
+function validateSessionId(sessionId) {
+  if (!sessionId) throw new Error('Session ID cannot be empty');
+  if (sessionId.includes('..') || sessionId.includes('/') || sessionId.includes('\\')) {
+    throw new Error(`Invalid session ID: path traversal not allowed (${sessionId})`);
+  }
+  if (!SESSION_ID_PATTERN.test(sessionId)) {
+    throw new Error(`Invalid session ID: must be alphanumeric with hyphens/underscores, max 256 chars (${sessionId})`);
+  }
 }

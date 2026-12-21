@@ -153,11 +153,16 @@ function runCodexbar(provider: string, days: number | undefined): unknown {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'inherit'],
       windowsHide: true,
+      timeout: 60_000,
+      maxBuffer: 64 * 1024 * 1024,
     });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
       throw new Error('codexbar not found on PATH. Install the CodexBar CLI, or pass --input <file>.');
     }
+    if (code === 'ENOBUFS') throw new Error('codexbar cost output is larger than 64 MiB; narrow it with --days.');
+    if (code === 'ETIMEDOUT') throw new Error('codexbar cost did not answer within 60 s.');
     const status = (error as { status?: number | null }).status;
     throw new Error(`codexbar cost failed (exit ${status ?? 'unknown'}).`);
   }

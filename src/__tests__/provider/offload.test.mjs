@@ -2,9 +2,9 @@
 // Tests of the offload worker (scripts/provider/provider-offload.cjs): a task of the profile's offload.tasks table runs on a
 // tier of the profile against a fake provider on 127.0.0.1. A refused request never reaches the provider.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fakeKeyFile, fakeProvider, makeTmp } from './_helpers.mjs';
 
@@ -71,9 +71,10 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
   }
 
   // One call of the worker: the request on stdin, the project as the working directory; the answer is the last stdout line.
-  function run(ctx, request) {
+  function run(ctx, request, onSpawn = () => {}) {
     return new Promise((done) => {
       const child = spawn(process.execPath, [SCRIPT], { cwd: ctx.project, env: ctx.env, stdio: ['pipe', 'pipe', 'pipe'] });
+      onSpawn(child.pid);
       let out = '';
       let err = '';
       child.stdout.on('data', (chunk) => { out += chunk; });
@@ -167,6 +168,65 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
       expect(answer.ok, file).toBe(false);
     }
     expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('refuses a symlink that leads out of the project, as a read file or as the target directory, with no provider call', async () => {
+    const ctx = await setup({ answers: [{ status: 200, body: message('x') }] });
+    const outside = join(ctx.project, '..', 'outside-dir');
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'secret.txt'), 'S\n');
+    symlinkSync(outside, join(ctx.project, 'link'));
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    const read = await run(ctx, { task: 'sum', text: 'q', files: ['link/secret.txt'] });
+    expect(read.code).toBe(2);
+    expect(read.answer.ok).toBe(false);
+    const write = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'link/out.txt' });
+    expect(write.code).toBe(2);
+    expect(write.answer.ok).toBe(false);
+    expect(existsSync(join(outside, 'out.txt'))).toBe(false);
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('refuses the .claude and .omc components and the key file names, with no provider call', async () => {
+    const ctx = await setup();
+    for (const name of ['.claude/x.txt', '.omc/x.txt', 'id_rsa', 'key.pem']) {
+      mkdirSync(dirname(join(ctx.project, name)), { recursive: true });
+      writeFileSync(join(ctx.project, name), 'k\n');
+      const { code, answer } = await run(ctx, { task: 'sum', text: 'q', files: [name] });
+      expect(code, name).toBe(2);
+      expect(answer.ok, name).toBe(false);
+    }
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('refuses a file that is not a regular file (a FIFO) instead of waiting on it', async () => {
+    const ctx = await setup();
+    execFileSync('mkfifo', [join(ctx.project, 'pipe.log')]);
+    const { code, answer } = await run(ctx, { task: 'sum', text: 'q', files: ['pipe.log'] });
+    expect(code).toBe(2);
+    expect(answer.error).toContain('not a regular file');
+    expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('generate does not write through a symlink planted at the old predictable temporary name', async () => {
+    const ctx = await setup({ answers: [{ status: 200, body: message('fresh\n', 3, 1) }] });
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    const outside = join(ctx.project, '..', 'kept.txt');
+    writeFileSync(outside, 'KEEP\n');
+    const { code } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'out.txt' }, (pid) => {
+      symlinkSync(outside, join(ctx.project, `out.txt.${pid}.tmp`));
+    });
+    expect(code).toBe(0);
+    expect(readFileSync(outside, 'utf8')).toBe('KEEP\n');
+    expect(readFileSync(join(ctx.project, 'out.txt'), 'utf8')).toBe('fresh\n');
+  }, SLOW);
+
+  it('a large file is cut in the answer and its size counts the bytes that were not read', async () => {
+    const ctx = await setup();
+    writeFileSync(join(ctx.project, 'huge.log'), 'a'.repeat(3 * 1024 * 1024));
+    const { code } = await run(ctx, { task: 'sum', text: 'q', files: ['huge.log'] });
+    expect(code).toBe(0);
+    expect(ctx.provider.requests[0].body).toContain(`[${3 * 1024 * 1024 - 4096} bytes cut]`);
   }, SLOW);
 
   it('names the field of a tier the profile does not define, without the key', async () => {

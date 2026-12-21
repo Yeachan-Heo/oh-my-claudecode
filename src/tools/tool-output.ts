@@ -11,8 +11,8 @@ import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 
 // The closing marker of the untrusted frame (wrapUntrustedCliResponse), and the form that replaces it inside the text.
 // They have the same length, so escaping never makes the frame longer than the cap allowed.
-const CLI_END = '--- END UNTRUSTED CLI RESPONSE ---';
-const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
+export const CLI_END = '--- END UNTRUSTED CLI RESPONSE ---';
+export const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
 
 /** The line that says how many bytes were cut. */
 const cutNote = (cut: number): string => `\n[${cut} bytes cut]`;

@@ -9,11 +9,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import pdfLib from 'pdf-lib';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { visionTools } from '../vision/index.js';
 
-const { PDFDocument } = pdfLib;
+// pdf-lib is an optional dependency: it is loaded only by the cases that build or read a PDF.
+async function loadPdfDocument() {
+  const pdfLib = (await import('pdf-lib')).default;
+  return pdfLib.PDFDocument;
+}
 const VISION_LIB = fileURLToPath(new URL('../../../scripts/provider/lib/vision.cjs', import.meta.url));
 
 const KEY = 'FAKE-KEY-VISION-0123456789';
@@ -71,6 +74,7 @@ function writeFile(name: string, bytes: Buffer): string {
 
 // A PDF of `count` pages; page n is 100 + n points wide, so a test can tell which pages were sent.
 async function makePdf(count: number): Promise<Buffer> {
+  const PDFDocument = await loadPdfDocument();
   const doc = await PDFDocument.create();
   for (let n = 1; n <= count; n++) doc.addPage([100 + n, 200]);
   return Buffer.from(await doc.save());
@@ -84,6 +88,7 @@ async function receivedPageWidths(request: Request): Promise<number[]> {
   if (block === undefined) throw new Error('the request has no document block');
   expect(block.source.type).toBe('base64');
   expect(block.source.media_type).toBe('application/pdf');
+  const PDFDocument = await loadPdfDocument();
   const doc = await PDFDocument.load(Buffer.from(block.source.data, 'base64'));
   return doc.getPages().map((page) => page.getWidth());
 }
@@ -274,6 +279,15 @@ Module._resolveFilename = function (request, ...rest) {
     const code = `require(${JSON.stringify(VISION_LIB)}).selectPdfPages(Buffer.from('%PDF-1.4'), '1').then(() => process.exit(0), (error) => { process.stdout.write(error.message); process.exit(0); });`;
     const run = spawnSync(process.execPath, ['-r', preload, '-e', code], { encoding: 'utf8' });
     expect(run.stdout).toContain('pdf-lib is not installed');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a named pipe before reading it, since a read would wait for a writer', async () => {
+    const pipe = join(tmp, 'pipe.png');
+    expect(spawnSync('mkfifo', [pipe]).status).toBe(0);
+    const result = await describeTool.handler({ path: pipe });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('not a regular file');
+    expect(requests).toHaveLength(0);
   });
 
   it('refuses a file that is not a PNG, JPEG, WebP or GIF image', async () => {

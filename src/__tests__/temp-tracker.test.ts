@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -80,11 +81,26 @@ describe('classifyTempFile', () => {
 
     expect(classifyTempFile(makeFile('test_c.py', join(root, 'claude-1000')))).toBeNull();
 
-    const scratch = join(root, 'work', 'scratch-dir');
-    const inScratch = makeFile('test_s.py', scratch);
-    expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
+    // The session scratchpad lives under a claude-* tree of the temp root, so the segment rule is what excludes it.
+    const scratchpad = makeFile('test_s.py', join(root, 'claude-1000', 'session', 'scratchpad'));
+    expect(classifyTempFile(scratchpad, { tmpRoot: root })).toBeNull();
 
-    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
+    // The alternative root exists and the file is real and outside it, so only the isInside rule refuses it.
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    const outside = makeFile('test_d.py');
+    expect(classifyTempFile(outside, { tmpRoot: elsewhere })).toBeNull();
+    // Control: the same file is tracked when its real parent is the temp root.
+    expect(classifyTempFile(outside, { tmpRoot: join(root, 'work') })?.category).toBe('test');
+  });
+
+  it('refuses a test file that lies outside the temp root, and tracks the same file when the root is its parent', () => {
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere, { recursive: true });
+    const outside = makeFile('test_o.py', join(root, 'outside'));
+
+    expect(classifyTempFile(outside, { tmpRoot: elsewhere })).toBeNull();
+    expect(classifyTempFile(outside, { tmpRoot: root })?.category).toBe('test');
   });
 
   it('rejects a file in the project directory under the temp root, and a file below a .git directory', () => {
@@ -195,6 +211,48 @@ describe('sweepTempCleanup', () => {
     expect(entriesOf('sA')).toHaveLength(0);
   });
 
+  it('drops a row whose file was removed before the sweep, without throwing', () => {
+    const file = makeFile('test_gone.py');
+    const real = realpathSync(file);
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    rmSync(file);
+
+    expect(() => sweepTempCleanup({ stateDir, endingSessionId: 'sA' })).not.toThrow();
+
+    expect(entriesOf('sA')).toHaveLength(0);
+    expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toContain(`DROPPED ${real} missing`);
+  });
+
+  it('keeps the target of a tracked file that a symlink replaced, and drops the row', () => {
+    const file = makeFile('test_link.py');
+    const real = realpathSync(file);
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    const outside = makeFile('keep.py', join(root, 'outside'));
+    rmSync(file);
+    symlinkSync(outside, file);
+
+    sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(existsSync(outside)).toBe(true);
+    expect(entriesOf('sA')).toHaveLength(0);
+    expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toContain(`DROPPED ${real} not a regular file`);
+  });
+
+  it('keeps the file behind a tracked directory that a symlink replaced, and drops the row', () => {
+    const dir = join(root, 'work', 'dir');
+    const file = makeFile('test_moved.py', dir);
+    const real = realpathSync(file);
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    renameSync(dir, join(root, 'work', 'dir-real'));
+    symlinkSync(join(root, 'work', 'dir-real'), dir);
+
+    sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(existsSync(join(root, 'work', 'dir-real', 'test_moved.py'))).toBe(true);
+    expect(entriesOf('sA')).toHaveLength(0);
+    expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toContain(`DROPPED ${real} path moved`);
+  });
+
   it('deletes temp files older than eight days and keeps the ones tracked one day ago', () => {
     const old = makeFile('tmp_old.txt');
     const fresh = makeFile('tmp_new.txt');
@@ -286,6 +344,19 @@ describe('session end', () => {
 
     expect(existsSync(file)).toBe(false);
     expect(outcome).toHaveProperty('tempCleanup');
+  });
+
+  it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {
+    const project = join(root, 'project-track');
+    initProject(project);
+    const file = makeFile('test_track.py');
+    trackTempFile({ stateDir: join(project, '.omc', 'state'), sessionId: 'sTrack', filePath: file });
+
+    process.env.OMC_TEMP_CLEANUP = 'track';
+    const outcome = await runForegroundSessionEndCleanup(project, 'sTrack', false);
+
+    expect(existsSync(file)).toBe(true);
+    expect(outcome).not.toHaveProperty('tempCleanup');
   });
 
   it('leaves tracked files alone with the switch off', async () => {

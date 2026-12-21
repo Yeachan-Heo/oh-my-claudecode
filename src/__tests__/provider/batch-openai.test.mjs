@@ -2,9 +2,10 @@
 // Batch engine, OpenAI-compatible wire: the CLI runs as a child against a loopback fake of the Files and Batches API.
 // The fake keeps every request; the engine uploads one JSONL file and creates one batch per attempt.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { spawn } from 'node:child_process';
+import { fork, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,7 @@ import { makeTmp, writeProfile } from './_helpers.mjs';
 
 const CLI = fileURLToPath(new URL('../../../scripts/provider/provider-batch.cjs', import.meta.url));
 const ADVISORY = fileURLToPath(new URL('../../../scripts/lib/batch-autocollect.mjs', import.meta.url));
+const SESSION_ADVISORY = fileURLToPath(new URL('../../../scripts/lib/session-advisory.mjs', import.meta.url));
 const ENDPOINT = '/v1/chat/completions';
 const KEY_ENV = 'OMC_TEST_BATCH_KEY';
 const KEY = 'sk-test-placeholder-openai';
@@ -63,7 +65,14 @@ function serve(state) {
         return;
       }
       const one = path.match(/^\/v1\/batches\/([^/]+)$/);
-      if (req.method === 'GET' && one && state.batches[one[1]]) { send(200, batchView(one[1])); return; }
+      if (req.method === 'GET' && one && state.batches[one[1]]) {
+        // delayStatus[id] holds the next status answer of that batch for that many milliseconds (a slow provider).
+        const wait = state.delayStatus[one[1]] ?? 0;
+        delete state.delayStatus[one[1]];
+        if (wait > 0) setTimeout(() => send(200, batchView(one[1])), wait);
+        else send(200, batchView(one[1]));
+        return;
+      }
       const cancel = path.match(/^\/v1\/batches\/([^/]+)\/cancel$/);
       if (req.method === 'POST' && cancel && state.batches[cancel[1]]) {
         state.batches[cancel[1]].status = 'cancelling';
@@ -191,7 +200,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     project = join(tmp.dir, 'project');
     mkdirSync(project, { recursive: true });
     for (const name of ['a', 'b', 'c']) writeFileSync(join(project, `${name}.md`), `source ${name}\n`);
-    state = { upload: 'accept', create: 'accept', nextId: 1, files: {}, batches: {}, outputs: {}, hits: [], origin: null };
+    state = { upload: 'accept', create: 'accept', nextId: 1, files: {}, batches: {}, outputs: {}, hits: [], origin: null, delayStatus: {} };
     closeServer = await serve(state);
     // batch.baseUrl is the API root, as OpenAI-compatible endpoints are configured: the wire appends /files and /batches.
     const { file } = writeProfile(tmp.dir, { batch: { baseUrl: `${state.origin}/v1`, wireApi: 'openai-compatible', apiKeyEnv: KEY_ENV } });
@@ -248,12 +257,10 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect(out.stdout).toContain('adopted batch');
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before + 1);
     expect(hitsOf(state, 'POST', '/v1/files').length).toBe(beforeUploads + 1);
-    ctx.unknownBatch = lastBatch();
-    complete(ctx.unknownBatch, [outputLine('u#1', { content: 'U-OUT' })]);
+    complete(lastBatch(), [outputLine('u#1', { content: 'U-OUT' })]);
     const settled = await run(['collect', task], { cwd: project, env });
     expect(settled.stdout).toContain('1 delivered');
     expect(hitsOf(state, 'POST', '/v1/batches').length).toBe(before + 1);
-    ctx.unknownTask = task;
   });
 
   it('a lost upload answer with no batch behind it is held, never adopted from another batch', async () => {
@@ -299,12 +306,18 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   });
 
   it('clean deletes the remote input and output files of a settled task', async () => {
-    const task = ctx.unknownTask;
-    const before = Object.keys(state.files).length;
+    const real = await submit('plan-clean.json', plan([{ id: 'c', source: 'a.md', target: 'clean/own-c.md' }]));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    const batchId = lastBatch();
+    const inputFile = state.batches[batchId].input_file_id;
+    complete(batchId, [outputLine('c#1', { content: 'C-OWN' })]);
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
+    expect(state.files[inputFile]).toBeDefined();
     const out = await run(['clean', task], { cwd: project, env });
     expect(out.status).toBe(0);
-    expect(Object.keys(state.files).length).toBeLessThan(before);
-    expect(state.outputs[`file-out-${ctx.unknownBatch}`]).toBeUndefined();
+    expect(state.files[inputFile]).toBeUndefined();
+    expect(state.outputs[`file-out-${batchId}`]).toBeUndefined();
   });
 
   it('the advisory line on session start: one line for a ready task, nothing without tasks, nothing with AUTOCOLLECT=0', async () => {
@@ -343,7 +356,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     // SessionStart advisories run only in a workspace: the project carries the .omc-workspace marker.
     writeFileSync(join(project, '.omc-workspace'), '');
     const payload = { hook_event_name: 'SessionStart', session_id: 'batch-session', source: 'startup', cwd: project };
-    const sessionEnv = { ...env, HOME: join(tmp.dir, 'session-home') };
+    const sessionEnv = { ...env, HOME: join(tmp.dir, 'session-home'), OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9' };
     delete sessionEnv.OMC_BATCH_AUTOCOLLECT;
 
     const off = { ...sessionEnv };
@@ -357,6 +370,96 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect(on?.systemMessage).toMatch(/task [0-9a-f]{16}: 1 delivered/);
     expect(readFileSync(join(project, 'session/s.md'), 'utf8')).toBe('S-OUT');
   });
+
+  it('SessionStart does not kill its collect at the budget: a slow collect finishes after the hook returned and the task settles', async () => {
+    const fresh = await submit('plan-slow.json', plan([{ id: 'z', source: 'a.md', target: 'slow/z.md' }]));
+    expect(fresh.status).toBe(0);
+    complete(lastBatch(), [outputLine('z#1', { content: 'Z-OUT' })]);
+    const payload = { hook_event_name: 'SessionStart', session_id: 'batch-slow', source: 'startup', cwd: project };
+    const slowEnv = { ...env, HOME: join(tmp.dir, 'slow-home'), OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9' };
+    delete slowEnv.OMC_BATCH_AUTOCOLLECT;
+    // The status answer comes 2.5 s after the request: the collect outlives the 2 s budget, and it ends inside the child's hard bound
+    // (3 budgets from the message).
+    state.delayStatus[lastBatch()] = 2500;
+    const hook = await sessionStart(payload, { cwd: project, env: slowEnv });
+    expect(String(hook?.systemMessage ?? '')).not.toContain('delivered');
+    const target = join(project, 'slow/z.md');
+    const taskDir = join(tmp.dir, 'state', 'batch', taskOf(fresh.stdout));
+    const lock = join(taskDir, 'lock');
+    const until = Date.now() + 15000;
+    while ((!existsSync(target) || existsSync(lock)) && Date.now() < until) await new Promise((done) => setTimeout(done, 100));
+    expect(readFileSync(target, 'utf8')).toBe('Z-OUT');
+    // The collect wrote its record and released the task lock before it ended: no lock is left for the next command.
+    expect(existsSync(lock)).toBe(false);
+    expect(JSON.parse(readFileSync(join(taskDir, 'task.json'), 'utf8')).attempts.at(-1).state).toBe('collected');
+  }, 30000);
+
+  it('the SessionStart collect skips a task another command holds, with no line for the user', async () => {
+    const { batchAutocollectLine } = await import(ADVISORY);
+    const held = await submit('plan-busy.json', plan([{ id: 'k', source: 'a.md', target: 'busy/k.md' }]));
+    expect(held.status).toBe(0);
+    const task = taskOf(held.stdout);
+    complete(lastBatch(), [outputLine('k#1', { content: 'K-OUT' })]);
+    // A live holder on this host: this test process.
+    const lock = join(tmp.dir, 'state', 'batch', task, 'lock');
+    writeFileSync(lock, `${JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() })}\n`);
+    try {
+      expect(await batchAutocollectLine({ directory: project, env: { ...env } })).toBeNull();
+      expect(existsSync(join(project, 'busy/k.md'))).toBe(false);
+      // The manual collect of every ready task still reports the busy task.
+      const manual = await run(['collect', '--all-ready', '--project'], { cwd: project, env });
+      expect(manual.stdout).toContain(`task ${task}: not collected`);
+      expect(manual.stdout).toContain('task is busy');
+    } finally {
+      rmSync(lock, { force: true });
+    }
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
+  });
+
+  it('the SessionStart collect starts no task after its deadline', async () => {
+    const { batchAutocollectLine } = await import(ADVISORY);
+    const late = await submit('plan-deadline.json', plan([{ id: 'd', source: 'a.md', target: 'deadline/d.md' }]));
+    expect(late.status).toBe(0);
+    const task = taskOf(late.stdout);
+    complete(lastBatch(), [outputLine('d#1', { content: 'D-OUT' })]);
+    const mark = state.hits.length;
+    expect(await batchAutocollectLine({ directory: project, env: { ...env }, budgetMs: 0 })).toBeNull();
+    expect(state.hits.length).toBe(mark);
+    expect(existsSync(join(project, 'deadline/d.md'))).toBe(false);
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
+  });
+
+  it('the SessionStart child stops at its hard bound: a collect still waiting on the provider does not outlive it', async () => {
+    const hard = await submit('plan-hard.json', plan([{ id: 'x', source: 'a.md', target: 'hard/x.md' }]));
+    expect(hard.status).toBe(0);
+    const task = taskOf(hard.stdout);
+    const batchId = lastBatch();
+    complete(batchId, [outputLine('x#1', { content: 'X-OUT' })]);
+    // The status answer comes twenty seconds late. The child has a 4 s budget, so its hard exit is 12 s after the message. The
+    // test waits for the child's status request, then requires the child to exit well before the late answer.
+    state.delayStatus[batchId] = 20000;
+    const mark = state.hits.length;
+    const statusPath = `/v1/batches/${batchId}`;
+    const statusSeen = () => state.hits.slice(mark).some((h) => h.method === 'GET' && h.path === statusPath);
+    const child = fork(SESSION_ADVISORY, [], { env: { ...env }, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], execArgv: [] });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((done) => child.once('exit', (code, signal) => done({ code, signal, at: Date.now() })));
+    child.send({ step: 'batch', options: { directory: project }, deadline: Date.now() + 4000, budgetMs: 4000 });
+    const until = Date.now() + 30000;
+    while (!statusSeen() && Date.now() < until) await new Promise((done) => setTimeout(done, 100));
+    const requested = Date.now();
+    const seen = state.hits.slice(mark).map((h) => `${h.method} ${h.path}`);
+    const outcome = await Promise.race([exited, new Promise((done) => setTimeout(() => done(null), 15000))]);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    expect(statusSeen(), `no status request from the child; requests: ${seen.join(', ')}; stderr: ${stderr}`).toBe(true);
+    expect(outcome, `the child still ran 15 s after its status request; stderr: ${stderr}`).not.toBeNull();
+    expect(outcome.at - requested).toBeLessThan(15000);
+    expect(existsSync(join(project, 'hard/x.md'))).toBe(false);
+    // The killed holder left its lock behind; the next command takes over the orphan lock and settles the task.
+    expect(existsSync(join(tmp.dir, 'state', 'batch', task, 'lock'))).toBe(true);
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
+  }, 60000);
 
   it('a batch that ends without an output file settles its items: failed, expired, cancelled, and completed with only an error file', async () => {
     const endings = [['failed', {}], ['expired', {}], ['cancelled', {}], ['completed', { errors: [errorLine('e#1', 'bad line')] }]];
@@ -481,6 +584,35 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const checked = await run(['check'], { cwd: project, env: overridden });
     expect(checked.status, checked.stderr).toBe(0);
     expect(checked.stdout).toContain('accepted the key');
+  });
+
+  it('OMC_BATCH_PROVIDER, OMC_BATCH_BASE_URL and OMC_BATCH_API_KEY_ENV replace the batch wire, endpoint and key variable of the profile', async () => {
+    const batchProfile = (dir, batch) => {
+      const { file } = writeProfile(dir);
+      const doc = JSON.parse(readFileSync(file, 'utf8'));
+      doc.profiles.acme.batch = batch;
+      writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+      return file;
+    };
+    const noWire = batchProfile(join(tmp.dir, 'override-wire'), { baseUrl: null, wireApi: null, apiKeyEnv: KEY_ENV });
+    const unset = await run(['check'], { cwd: project, env: { ...env, OMC_PROVIDER_PROFILES_FILE: noWire } });
+    expect(unset.status).not.toBe(0);
+    const wired = await run(['check'], {
+      cwd: project,
+      env: { ...env, OMC_PROVIDER_PROFILES_FILE: noWire, OMC_BATCH_PROVIDER: 'openai-compatible', OMC_BATCH_BASE_URL: `${state.origin}/v1` },
+    });
+    expect(wired.status, wired.stderr).toBe(0);
+    expect(wired.stdout).toContain('accepted the key');
+
+    const keyless = batchProfile(join(tmp.dir, 'override-key'), { baseUrl: `${state.origin}/v1`, wireApi: 'openai-compatible', apiKeyEnv: null });
+    const missingVar = await run(['check'], {
+      cwd: project,
+      env: { ...env, OMC_PROVIDER_PROFILES_FILE: keyless, OMC_BATCH_API_KEY_ENV: 'OMC_TEST_BATCH_KEY_UNSET' },
+    });
+    expect(missingVar.status).not.toBe(0);
+    const named = await run(['check'], { cwd: project, env: { ...env, OMC_PROVIDER_PROFILES_FILE: keyless, OMC_BATCH_API_KEY_ENV: KEY_ENV } });
+    expect(named.status, named.stderr).toBe(0);
+    expect(state.hits.at(-1).auth).toBe(`Bearer ${KEY}`);
   });
 });
 

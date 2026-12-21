@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { spawn } from 'child_process';
+import { once } from 'events';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { toolpruneCommand } from '../toolprune.js';
-import { TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
+import { TOOLPRUNE_CANDIDATES, toolPruneRecordPath } from '../../../../scripts/lib/toolprune.mjs';
 
 const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
 const NOW = Math.floor(Date.now() / 1000);
@@ -101,13 +103,13 @@ describe('omc toolprune', () => {
 
     expect(await run(['apply'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', LSP_RENAME]);
-    const state = JSON.parse(readFileSync(join(project, '.omc', 'state', 'toolprune.json'), 'utf8'));
+    const state = JSON.parse(readFileSync(toolPruneRecordPath(project), 'utf8'));
     expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
 
     // restore needs no switch: it only undoes what apply added.
     expect(await run(['restore'], {})).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch']);
-    expect(existsSync(join(project, '.omc', 'state', 'toolprune.json'))).toBe(false);
+    expect(existsSync(toolPruneRecordPath(project))).toBe(false);
   });
 
   it('restore under mode apply says the next quiet start writes the rules again', async () => {
@@ -134,6 +136,26 @@ describe('omc toolprune', () => {
     expect(printed).toContain('mode: off');
     expect(printed).toContain('quiet: no');
     expect(existsSync(join(project, '.claude'))).toBe(false);
+  });
+
+  it('names the project by CLAUDE_PROJECT_DIR when the call comes from a subdirectory', () => {
+    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 600)));
+    expect(toolpruneCommand(['status'], { env: { CLAUDE_PROJECT_DIR: project }, cwd: join(project, 'sub'), statsFile })).toBe(0);
+    expect(logs.join('\n')).toContain('quiet: no');
+  });
+
+  it.skipIf(process.platform !== 'linux')('names the project by the working directory of CLAUDE_PID when CLAUDE_PROJECT_DIR is unset, so a cd in the shell does not move it', async () => {
+    // The session process keeps its directory when the Bash tool runs `cd`; the CLI call inherits CLAUDE_PID from the session.
+    const repo = realpathSync(project);
+    writeFileSync(statsFile, JSON.stringify(statsFor(repo, 6, 600)));
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { cwd: repo, stdio: 'ignore' });
+    try {
+      await once(child, 'spawn');
+      expect(toolpruneCommand(['status'], { env: { CLAUDE_PID: String(child.pid) }, cwd: join(repo, 'sub'), statsFile })).toBe(0);
+      expect(logs.join('\n')).toContain('quiet: no');
+    } finally {
+      child.kill();
+    }
   });
 
   it('prints usage and exits 1 for an unknown subcommand', async () => {

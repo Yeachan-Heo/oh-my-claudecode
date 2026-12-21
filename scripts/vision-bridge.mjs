@@ -10,14 +10,15 @@
 import { Buffer } from 'node:buffer';
 import { pathToFileURL } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
-import { describePdfPages, describeWithProfile, mainModelReadsImages } from './provider/lib/vision.cjs';
-import { loadProfile } from './provider/lib/profile.cjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 // The untrusted frame of frameUntrusted (src/tools/tool-output.ts). The hook runs without the compiled sources, so the same text is here.
-const CLI_END = '--- END UNTRUSTED CLI RESPONSE ---';
-const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
+export const CLI_END = '--- END UNTRUSTED CLI RESPONSE ---';
+export const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
 
 /**
  * The image of a Read result as { media_type, data } (the image block form), or null when the result has another shape.
@@ -65,13 +66,18 @@ export async function visionReplacement(data, env = process.env) {
   const image = imageOfReadResult(data.tool_response);
   const pdf = image === null ? pdfOfReadResult(data.tool_response) : null;
   if (image === null && pdf === null) return null;
+  // The provider modules load only past the switch and the shape checks, so a Read that is kept costs no module load.
+  const { loadProfile } = await import('./provider/lib/profile.cjs');
   let profile;
   try {
     ({ profile } = loadProfile(env));
   } catch {
     return null;
   }
-  if (mainModelReadsImages(profile)) return null;
+  // Only a default model that declares vision: false is replaced; an unset flag keeps the result.
+  const tier = profile.models[profile.models.default] ?? profile.models.sonnet;
+  if (tier.vision !== false) return null;
+  const { describePdfPages, describeWithProfile } = await import('./provider/lib/vision.cjs');
   const model = env.OMC_VISION_MODEL;
   let description;
   if (image !== null) {

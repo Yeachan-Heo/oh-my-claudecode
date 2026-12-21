@@ -1,13 +1,17 @@
+/* global process */
 /**
  * Tests for scripts/lib/toolprune.mjs: the proposal of tools a project never uses, the deny rules written to
  * .claude/settings.local.json, the quiet window before SessionStart writes them, and the refusals.
  */
 
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { dirname, join } from 'path';
+import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
+import { spawn } from 'child_process';
+import { once } from 'events';
 
 import {
   TOOLPRUNE_CANDIDATES,
@@ -19,8 +23,11 @@ import {
   applyToolPruneAtSessionStart,
   restoreTools,
   toolPruneMode,
+  toolPruneRecordPath,
+  toolPruneProjectKey,
   toolPruneThresholds,
 } from '../../scripts/lib/toolprune.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
 const LSP_RENAME = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
@@ -238,6 +245,159 @@ describe('applyToolPruneAtSessionStart', () => {
       expect(existsSync(join(repo, '.claude'))).toBe(false);
     });
   });
+
+  it('keys the quiet check by CLAUDE_PROJECT_DIR when the call comes from a subdirectory: a live session of the project blocks the write', () => {
+    withTempDir((repo) => {
+      const sub = join(repo, 'src');
+      const statsFile = join(repo, 'stats.json');
+      // The quiet sessions were recorded under the subdirectory; the live one under the project root.
+      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+      stats.sessions.live = session(repo, { Read: 1 }, 600);
+      writeFileSync(statsFile, JSON.stringify(stats));
+      expect(applyToolPruneAtSessionStart(sub, { env: { ...APPLY, CLAUDE_PROJECT_DIR: repo }, statsFile, nowSec: NOW })).toBeNull();
+      expect(existsSync(join(sub, '.claude'))).toBe(false);
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
+    });
+  });
+});
+
+describe('toolPruneProjectKey', () => {
+  it('names the project by CLAUDE_PROJECT_DIR, not by the directory of a call', () => {
+    expect(toolPruneProjectKey('/p/src', { CLAUDE_PROJECT_DIR: '/p' })).toBe('/p');
+    expect(toolPruneProjectKey('/p/src', {})).toBe('/p/src');
+  });
+
+  it.skipIf(process.platform !== 'linux')('names the project by the working directory of CLAUDE_PID when CLAUDE_PROJECT_DIR is unset', async () => {
+    // Claude Code exports CLAUDE_PID to the Bash tool but not CLAUDE_PROJECT_DIR; a `cd` moves the shell, not the session process.
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), 'toolprune-pid-')));
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { cwd: repo, stdio: 'ignore' });
+    try {
+      await once(child, 'spawn');
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: String(child.pid) })).toBe(repo);
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: String(child.pid), CLAUDE_PROJECT_DIR: '/p' })).toBe('/p');
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: 'abc' })).toBe(join(repo, 'src'));
+    } finally {
+      child.kill();
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+// Runs fn with OMC_STATE_DIR set to stateDir (null: unset), then restores the variable.
+async function withStateDir(stateDir, fn) {
+  const previous = process.env.OMC_STATE_DIR;
+  if (stateDir === null) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = stateDir;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previous;
+  }
+}
+
+async function withTempBase(fn) {
+  const base = mkdtempSync(join(tmpdir(), 'toolprune-location-'));
+  try {
+    return await fn(base);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+describe('the ownership record location', () => {
+  it('two projects outside git keep separate records, also with OMC_STATE_DIR set', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), () => {
+      const one = join(base, 'one');
+      const two = join(base, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      expect(applyTools(one, ['NotebookEdit']).ok).toBe(true);
+      expect(applyTools(two, [LSP_RENAME]).ok).toBe(true);
+      expect(dirname(toolPruneRecordPath(one))).toBe(join(one, '.omc', 'state', 'toolprune'));
+      expect(existsSync(toolPruneRecordPath(one))).toBe(true);
+      expect(existsSync(toolPruneRecordPath(two))).toBe(true);
+
+      expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      const twoSettings = JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8'));
+      expect(twoSettings.permissions.deny).toEqual([LSP_RENAME]);
+      expect(restoreTools(two)).toMatchObject({ ok: true, removed: [LSP_RENAME] });
+    }));
+  });
+
+  it('a project inside git keeps its record under the anchored state root, not in the project tree', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), async () => {
+      const project = join(base, 'app');
+      mkdirSync(project);
+      execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
+      expect(applyTools(project, ['NotebookEdit']).ok).toBe(true);
+
+      const record = toolPruneRecordPath(project);
+      expect(dirname(record)).toBe(join(await resolveOmcStateRoot(project), 'state', 'toolprune'));
+      expect(existsSync(record)).toBe(true);
+      expect(existsSync(join(project, '.omc'))).toBe(false);
+      expect(restoreTools(project)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      expect(existsSync(record)).toBe(false);
+    }));
+  });
+});
+
+describe('one record per project under a shared anchored root', () => {
+  // Two projects under one anchored root. The second is restored: its own rule goes, the user's entry with the same name stays,
+  // and the first project still has its rule, so restoring it removes that rule.
+  async function assertRecordsStayApart(one, two) {
+    mkdirSync(join(two, '.claude'), { recursive: true });
+    writeFileSync(join(two, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['NotebookEdit'] } }));
+    expect(applyTools(one, ['NotebookEdit'])).toMatchObject({ ok: true, added: ['NotebookEdit'] });
+    expect(applyTools(two, [LSP_RENAME])).toMatchObject({ ok: true, added: [LSP_RENAME] });
+    // Both records sit under the anchored root, in two files: one per project.
+    expect(dirname(toolPruneRecordPath(one))).toBe(join(await resolveOmcStateRoot(one), 'state', 'toolprune'));
+    expect(toolPruneRecordPath(two)).not.toBe(toolPruneRecordPath(one));
+
+    expect(restoreTools(two)).toMatchObject({ ok: true, removed: [LSP_RENAME] });
+    expect(JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
+    expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+    expect(JSON.parse(readFileSync(join(one, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
+  }
+
+  it('two projects in one git repository, without OMC_STATE_DIR', async () => {
+    await withTempBase((base) => withStateDir(null, async () => {
+      const repo = join(base, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'ignore' });
+      const one = join(repo, 'one');
+      const two = join(repo, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      await assertRecordsStayApart(one, two);
+    }));
+  });
+
+  it('two projects in one git repository, with OMC_STATE_DIR set', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), async () => {
+      const repo = join(base, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'ignore' });
+      const one = join(repo, 'one');
+      const two = join(repo, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      await assertRecordsStayApart(one, two);
+    }));
+  });
+
+  it('two projects in one .omc-workspace, with OMC_STATE_DIR set', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), async () => {
+      const workspace = join(base, 'workspace');
+      mkdirSync(workspace);
+      writeFileSync(join(workspace, '.omc-workspace'), '');
+      const one = join(workspace, 'one');
+      const two = join(workspace, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      await assertRecordsStayApart(one, two);
+    }));
+  });
 });
 
 describe('applyTools and restoreTools', () => {
@@ -255,14 +415,14 @@ describe('applyTools and restoreTools', () => {
       const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterApply.model).toBe('opus');
       expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', LSP_RENAME]);
-      const state = JSON.parse(readFileSync(join(repo, '.omc', 'state', 'toolprune.json'), 'utf8'));
+      const state = JSON.parse(readFileSync(toolPruneRecordPath(repo), 'utf8'));
       expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
 
       expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_RENAME] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(toolPruneRecordPath(repo))).toBe(false);
     });
   });
 
@@ -284,13 +444,33 @@ describe('applyTools and restoreTools', () => {
       expect(result.ok).toBe(false);
       expect(result.message).toContain('settings.local.json');
       expect(readFileSync(settingsPath, 'utf8')).toBe(broken);
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(toolPruneRecordPath(repo))).toBe(false);
+    });
+  });
+
+  it('refuses when the record cannot be written, and writes no settings', () => {
+    withTempDir((repo) => {
+      // A file where the record's state directory belongs: the record cannot be written.
+      writeFileSync(join(repo, '.omc'), 'a file where the state directory belongs');
+      expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
     });
   });
 
   it('applies nothing when there is nothing new to add', () => {
     withTempDir((repo) => {
       expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
+
+  it('changes no settings when the ownership record cannot be written', () => {
+    withTempDir((repo) => {
+      // A file where the state directory should be: the record cannot be written, so the settings must not change either.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      const result = applyTools(repo, ['NotebookEdit']);
+      expect(result.ok).toBe(false);
       expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
     });
   });

@@ -20,12 +20,15 @@ const SSRF_GUARD_URL = new URL('../../dist/utils/ssrf-guard.js', import.meta.url
 
 export const DEFAULT_MAX_BYTES = 16 * MIB;
 export const DEFAULT_TIMEOUT_MS = 300_000;
+// One HTTP request (a start, a poll or a download) may take this long, so a stalled connection cannot hang the worker.
+const HTTP_REQUEST_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 export const MUSIC_MIN_TIMEOUT_MS = 120_000;
 export const DEFAULT_FAL_BASE_URL = 'https://queue.fal.run';
 export const PROVIDER_NAMES = ['fal', 'command', 'gateway', 'letta'];
 
 const KINDS = ['video', 'music'];
 const MAX_RETRIES = 5;
+const MAX_REDIRECTS = 3;
 const COMMAND_OUTPUT_LIMIT = MIB;
 const ERROR_EXCERPT_CHARS = 300;
 
@@ -41,6 +44,12 @@ const EXTENSIONS = {
   'audio/mp4': 'm4a',
   'audio/ogg': 'ogg',
 };
+
+// The abort signal of one HTTP request: the request timeout, and the caller's signal when there is one.
+function requestSignal(signal) {
+  const timeout = AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 function isLoopbackHost(hostname) {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
@@ -163,22 +172,31 @@ function falKeyOf(env) {
 }
 
 /**
- * An HTTP failure with its status. A 429 or a 5xx reply may succeed when the same request is sent again, so it is
- * retryable. The message carries the status only.
+ * An HTTP failure with its status. The caller says whether the same request may be sent again. A Retry-After in seconds
+ * becomes retryAfterMs; an HTTP date is ignored. The message carries the status only.
  */
-function httpError(message, status) {
-  return Object.assign(new Error(message), { status, retryable: status === 429 || status >= 500 });
+function httpError(message, response, retryable) {
+  const seconds = Number(response.headers.get('retry-after'));
+  return Object.assign(new Error(message), {
+    status: response.status,
+    retryable,
+    retryAfterMs: seconds > 0 ? seconds * 1000 : undefined,
+  });
 }
 
-/** One fal queue request. A non-2xx reply throws with the status only, so the key never reaches a message. */
-async function falRequest(url, key, body) {
+/**
+ * One fal queue request. A non-2xx reply throws with the status only, so the key never reaches a message. Only a 429 may be
+ * sent again: a 5xx can come after fal accepted the request, and a repeat would bill the render twice.
+ */
+async function falRequest(url, key, body, signal) {
   if (!isAllowedMediaUrl(url)) throw new Error('fal returned a URL that is not allowed');
   const response = await fetch(url, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { authorization: `Key ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body,
+    signal: requestSignal(signal),
   });
-  if (!response.ok) throw httpError(`fal request failed (${response.status})`, response.status);
+  if (!response.ok) throw httpError(`fal request failed (${response.status})`, response, response.status === 429);
   try {
     return await response.json();
   } catch {
@@ -191,23 +209,23 @@ const falAdapter = {
   available(kind, config, env) {
     return falKeyOf(env) !== '' && Boolean(config.models[kind].fal);
   },
-  async start({ kind, prompt, config, env }) {
+  async start({ kind, prompt, config, env, signal }) {
     const model = config.models[kind].fal;
     if (!model) throw new Error(`fal has no model for ${kind}: set media.models.${kind}.fal`);
-    const reply = await falRequest(`${config.falBaseUrl}/${model}`, falKeyOf(env), JSON.stringify({ prompt }));
+    const reply = await falRequest(`${config.falBaseUrl}/${model}`, falKeyOf(env), JSON.stringify({ prompt }), signal);
     if (typeof reply.status_url !== 'string' || typeof reply.response_url !== 'string') {
       throw new Error('fal reply has no status_url or response_url');
     }
     return { statusUrl: reply.status_url, responseUrl: reply.response_url };
   },
-  async poll(handle, { env }) {
-    const reply = await falRequest(handle.statusUrl, falKeyOf(env));
+  async poll(handle, { env, signal }) {
+    const reply = await falRequest(handle.statusUrl, falKeyOf(env), undefined, signal);
     if (reply.status === 'COMPLETED') return { state: 'done' };
     if (reply.status === 'IN_QUEUE' || reply.status === 'IN_PROGRESS') return { state: 'running' };
     return { state: 'failed', error: `fal status ${String(reply.status)}` };
   },
-  async download(handle, { env, kind, config }) {
-    const output = await falRequest(handle.responseUrl, falKeyOf(env));
+  async download(handle, { env, kind, config, signal }) {
+    const output = await falRequest(handle.responseUrl, falKeyOf(env), undefined, signal);
     const url = kind === 'video' ? output?.video?.url : (output?.audio?.url ?? output?.audio_file?.url);
     if (typeof url !== 'string') throw new Error('fal output has no media URL');
     return { url, trustedBase: config.falBaseUrl };
@@ -225,13 +243,15 @@ function videoPath(id) {
  * claude-code-router fusion/video-generation.md (MIT). No text is copied from it. The reply field names are not verified
  * against a live gateway.
  */
-async function gatewayRequest(base, method, path, body) {
+async function gatewayRequest(base, method, path, body, signal) {
   const response = await fetch(`${base}/${path}`, {
     method,
     headers: body === undefined ? {} : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: requestSignal(signal),
   });
-  if (!response.ok) throw httpError(`gateway request failed (${response.status})`, response.status);
+  const retryable = response.status === 429 || response.status >= 500;
+  if (!response.ok) throw httpError(`gateway request failed (${response.status})`, response, retryable);
   if (method === 'DELETE') return {};
   try {
     return await response.json();
@@ -245,27 +265,29 @@ const gatewayAdapter = {
   available(kind, config) {
     return config.gatewayBaseUrl !== undefined && config.models[kind].gateway !== undefined;
   },
-  async start({ kind, prompt, idempotencyKey, config }) {
+  async start({ kind, prompt, idempotencyKey, config, signal }) {
     const model = config.models[kind].gateway;
     if (!model) throw new Error(`gateway has no model for ${kind}: set media.models.${kind}.gateway`);
-    const reply = await gatewayRequest(config.gatewayBaseUrl, 'POST', 'videos/generations', {
-      model,
-      prompt,
-      idempotency_key: idempotencyKey,
-    });
+    const reply = await gatewayRequest(
+      config.gatewayBaseUrl,
+      'POST',
+      'videos/generations',
+      { model, prompt, idempotency_key: idempotencyKey },
+      signal,
+    );
     if (typeof reply.id !== 'string' || reply.id === '') throw new Error('gateway reply has no id');
     return { base: config.gatewayBaseUrl, id: reply.id };
   },
-  async poll(handle) {
-    const reply = await gatewayRequest(handle.base, 'GET', videoPath(handle.id));
+  async poll(handle, { signal } = {}) {
+    const reply = await gatewayRequest(handle.base, 'GET', videoPath(handle.id), undefined, signal);
     if (reply.status === 'completed') return { state: 'done' };
     if (reply.status === 'failed' || reply.status === 'cancelled') {
       return { state: 'failed', error: `gateway status ${reply.status}` };
     }
     return { state: 'running' };
   },
-  async download(handle) {
-    const reply = await gatewayRequest(handle.base, 'GET', videoPath(handle.id));
+  async download(handle, { signal } = {}) {
+    const reply = await gatewayRequest(handle.base, 'GET', videoPath(handle.id), undefined, signal);
     if (typeof reply.url !== 'string') throw new Error('gateway output has no media URL');
     return { url: reply.url, trustedBase: handle.base };
   },
@@ -370,22 +392,32 @@ function fileTypeOf(contentType, name) {
 
 /**
  * A URL output is fetched when the adapter's own origin serves it (the fal or gateway base the operator configured). Any other
- * output must be an https URL that validateUrlForSSRF (src/utils/ssrf-guard.ts) accepts. The guard is loaded from dist/ when
- * a download needs it.
+ * output must be an https URL that validateUrlForSSRF (src/utils/ssrf-guard.ts) accepts. That check reads the host name only and
+ * does not resolve it, so a public name that points at a private address passes it. The guard is loaded from dist/ when a
+ * download needs it; a missing build fails the download with ssrf_guard_missing.
  */
 async function isDownloadAllowed(url, trustedBase) {
   if (trustedBase !== undefined && sameOrigin(url, trustedBase)) return true;
   if (!isAllowedMediaUrl(url) || new URL(url).protocol !== 'https:') return false;
-  const { validateUrlForSSRF } = await import(SSRF_GUARD_URL);
+  const { validateUrlForSSRF } = await loadSsrfGuard();
   return validateUrlForSSRF(url).allowed;
+}
+
+async function loadSsrfGuard() {
+  try {
+    return await import(SSRF_GUARD_URL);
+  } catch {
+    throw Object.assign(new Error('The SSRF guard is not built: run npm run build.'), { code: 'ssrf_guard_missing' });
+  }
 }
 
 /**
  * Writes the output under `destBase` plus its extension. A URL is fetched and a local file is copied; either one is refused
  * above `maxBytes` with code too_large, and then no file is left. The write is atomic (temp, rename). Returns the path with
- * the MIME type, the size and the SHA-256 of the saved bytes.
+ * the MIME type, the size and the SHA-256 of the saved bytes. A redirect is followed by hand: every target passes the same check
+ * as the first URL, up to MAX_REDIRECTS hops. An abort of `signal` stops the request.
  */
-export async function saveDownload(download, destBase, maxBytes) {
+export async function saveDownload(download, destBase, maxBytes, signal) {
   mkdirSync(dirname(destBase), { recursive: true });
   let bytes;
   let fileType;
@@ -394,13 +426,26 @@ export async function saveDownload(download, destBase, maxBytes) {
     bytes = readFileSync(download.file);
     fileType = fileTypeOf(undefined, download.file);
   } else {
-    if (!(await isDownloadAllowed(download.url, download.trustedBase))) {
-      throw new Error('The output URL is not allowed.');
+    let url = download.url;
+    let response;
+    for (let redirects = 0; ; redirects += 1) {
+      if (!(await isDownloadAllowed(url, download.trustedBase))) {
+        throw new Error('The output URL is not allowed.');
+      }
+      // The provider's headers go only to its own origin, so the key never reaches another host, also after a redirect.
+      const sendHeaders =
+        download.headers !== undefined && download.trustedBase !== undefined && sameOrigin(url, download.trustedBase);
+      response = await fetch(url, {
+        redirect: 'manual',
+        signal: requestSignal(signal),
+        ...(sendHeaders ? { headers: download.headers } : {}),
+      });
+      const location = response.headers.get('location');
+      if (response.status < 300 || response.status > 399 || location === null) break;
+      await response.body?.cancel().catch(() => undefined);
+      if (redirects === MAX_REDIRECTS) throw new Error('The output URL redirects too often.');
+      url = new URL(location, url).href;
     }
-    // The provider's headers go only to its own origin, so the key never reaches another host.
-    const sendHeaders =
-      download.headers !== undefined && download.trustedBase !== undefined && sameOrigin(download.url, download.trustedBase);
-    const response = await fetch(download.url, sendHeaders ? { headers: download.headers } : undefined);
     if (!response.ok) throw new Error(`download failed (${response.status})`);
     if (Number(response.headers.get('content-length') ?? 0) > maxBytes) {
       await response.body?.cancel().catch(() => undefined);
@@ -422,7 +467,7 @@ export async function saveDownload(download, destBase, maxBytes) {
       }
     }
     bytes = Buffer.concat(chunks);
-    fileType = fileTypeOf(response.headers.get('content-type'), new URL(download.url).pathname);
+    fileType = fileTypeOf(response.headers.get('content-type'), new URL(url).pathname);
   }
   const dest = `${destBase}.${fileType.ext}`;
   const temp = `${dest}.${process.pid}.${randomUUID()}.part`;

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 
-import { adoptRecoveryReservations, claimTask, releaseTaskClaim, requeueRecoveredTask } from '../state/tasks.js';
+import { adoptRecoveryReservations, claimTask, releaseRecoveryReservation, releaseTaskClaim, requeueRecoveredTask } from '../state/tasks.js';
 import type { RecoveryTaskTransitionDeps } from '../state/tasks.js';
 import type { TeamTaskV2 } from '../types.js';
 
@@ -11,9 +11,12 @@ const checkpoint = { schema_version: 1 as const, team_name: teamName, task_id: '
 const liveTask = (): TeamTaskV2 => ({ id: '1', subject: 'Recover', description: 'task', status: 'in_progress', owner: 'dead-worker', version: 3, claim: { owner: 'dead-worker', token, leased_until: '2099-01-01T00:00:00.000Z' } } as TeamTaskV2);
 const recoveryInput = { recoveryId: 'recovery', requestId: 'request', taskId: '1', replacementWorker: 'replacement', replacementGeneration: 2, adoptionTokenHash: 'adoption-hash' };
 
-function deps(tasks: Record<string, TeamTaskV2>, sidecars: Record<string, any> = {}, writes: string[] = []): RecoveryTaskTransitionDeps {
+function deps(tasks: Record<string, TeamTaskV2>, sidecars: Record<string, any> = {}, writes: string[] = [], activeRecovery?: { recovery_id: string; worker_name: string }): RecoveryTaskTransitionDeps {
   return {
-    teamName, cwd: '/unused', readTeamConfig: async () => ({ workers: [{ name: 'dead-worker' }, { name: 'replacement' }, { name: 'generic' }] }),
+    teamName, cwd: '/unused', readTeamConfig: async () => ({
+      workers: [{ name: 'dead-worker' }, { name: 'replacement' }, { name: 'generic' }],
+      ...(activeRecovery ? { active_recovery: activeRecovery } : {}),
+    }),
     readTask: async (_team, id) => tasks[id] ?? null,
     withTaskClaimLock: async (_team, _id, _cwd, fn) => ({ ok: true as const, value: await fn() }),
     normalizeTask: (value) => value as TeamTaskV2, isTerminalTaskStatus: () => false, taskFilePath: (_team, id) => id,
@@ -104,6 +107,84 @@ describe('recovery reservation claim protocol', () => {
     expect(replay.map((result) => result.ok && result.replayed)).toEqual([true, true]);
   });
 
+  it('releases an adopted claim back to the queue and rejects another recovery adoption', async () => {
+    const adoption = {
+      recovery_id: 'recovery', request_id: 'request', continuation_sequence: 4,
+      checkpoint_path: '/checkpoint', checkpoint_hash: 'checkpoint-hash',
+      replacement_worker: 'replacement', replacement_generation: 2,
+      adopted_at: '2026-01-01T00:00:00.000Z',
+    };
+    const adoptedTask: TeamTaskV2 = {
+      ...liveTask(),
+      owner: 'replacement',
+      claim: { owner: 'replacement', token: 'replacement-token', leased_until: '2099-01-01T00:00:00.000Z' },
+      recovery_adoption: adoption,
+    };
+    const tasks = { '1': adoptedTask };
+    expect(await releaseRecoveryReservation('1', 'other-recovery', deps(tasks))).toEqual({ ok: false, error: 'claim_conflict' });
+    expect(tasks['1']).toMatchObject({ status: 'in_progress', recovery_adoption: adoption });
+
+    await expect(releaseRecoveryReservation('1', 'recovery', deps(tasks))).resolves.toMatchObject({
+      ok: true,
+      task: { status: 'pending', owner: undefined, claim: undefined, recovery_reservation: undefined, recovery_adoption: undefined, version: adoptedTask.version + 1 },
+    });
+    expect(tasks['1'].recovery_adoption).toBeUndefined();
+    await expect(releaseRecoveryReservation('1', 'recovery', deps(tasks))).resolves.toMatchObject({ ok: true });
+  });
+
+  it('releases historical worker adoptions during refusal settlement but rejects an unrelated active recovery adoption', async () => {
+    const historicalAdoption = {
+      recovery_id: 'earlier-recovery', request_id: 'earlier-request', continuation_sequence: 4,
+      checkpoint_path: '/checkpoint', checkpoint_hash: 'checkpoint-hash',
+      replacement_worker: 'replacement', replacement_generation: 1,
+      adopted_at: '2026-01-01T00:00:00.000Z',
+    };
+    const historicalTask: TeamTaskV2 = {
+      ...liveTask(),
+      owner: 'replacement',
+      claim: { owner: 'replacement', token: 'replacement-token', leased_until: '2099-01-01T00:00:00.000Z' },
+      recovery_adoption: historicalAdoption,
+    };
+    const unrelatedTasks = { '1': historicalTask };
+    expect(await releaseRecoveryReservation('1', 'recovery', deps(unrelatedTasks, {}, [], {
+      recovery_id: 'earlier-recovery', worker_name: 'replacement',
+    }), 'replacement')).toEqual({ ok: false, error: 'claim_conflict' });
+    expect(unrelatedTasks['1']).toMatchObject({ status: 'in_progress', recovery_adoption: historicalAdoption });
+
+    const tasks = { '1': historicalTask };
+    await expect(releaseRecoveryReservation('1', 'recovery', deps(tasks, {}, [], {
+      recovery_id: 'recovery', worker_name: 'replacement',
+    }), 'replacement')).resolves.toMatchObject({
+      ok: true,
+      task: { status: 'pending', owner: undefined, claim: undefined, recovery_reservation: undefined, recovery_adoption: undefined, version: historicalTask.version + 1 },
+    });
+    expect(tasks['1'].recovery_adoption).toBeUndefined();
+  });
+
+  it('leaves terminal adopted tasks settled instead of returning them to the queue', async () => {
+    const adoption = {
+      recovery_id: 'recovery', request_id: 'request', continuation_sequence: 4,
+      checkpoint_path: '/checkpoint', checkpoint_hash: 'checkpoint-hash',
+      replacement_worker: 'replacement', replacement_generation: 2,
+      adopted_at: '2026-01-01T00:00:00.000Z',
+    };
+    for (const status of ['completed', 'failed'] as const) {
+      const terminalTask: TeamTaskV2 = {
+        ...liveTask(),
+        status,
+        owner: 'replacement',
+        claim: undefined,
+        result: status === 'completed' ? 'done' : undefined,
+        error: status === 'failed' ? 'boom' : undefined,
+        completed_at: '2026-01-01T00:05:00.000Z',
+        recovery_adoption: adoption,
+      };
+      const tasks = { '1': terminalTask };
+      await expect(releaseRecoveryReservation('1', 'recovery', deps(tasks))).resolves.toEqual({ ok: true, task: terminalTask });
+      expect(tasks['1']).toEqual(terminalTask);
+    }
+  });
+
   it('rebinds a replayed adoption to the active replacement launch attempt', async () => {
     const task: TeamTaskV2 = {
       ...liveTask(),
@@ -122,5 +203,15 @@ describe('recovery reservation claim protocol', () => {
     }, { ...deps(tasks), launchAttemptId: 'active-attempt' });
 
     expect(adopted[0]).toMatchObject({ ok: true, replayed: true, task: { claim: { launch_attempt_id: 'active-attempt' } } });
+  });
+
+  it('rejects a claim from a worker fenced under the task lock', async () => {
+    const tasks = { '1': { ...liveTask(), status: 'pending' as const, owner: undefined, claim: undefined, version: 4 } };
+    const writes: string[] = [];
+    const d = deps(tasks, {}, writes);
+    const fenced = await claimTask('1', 'generic', 4, { ...d, isClaimFenced: async () => true });
+    expect(fenced).toEqual({ ok: false, error: 'claim_conflict' });
+    expect(writes).toEqual([]);
+    expect(tasks['1']).toMatchObject({ status: 'pending', version: 4 });
   });
 });

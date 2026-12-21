@@ -103,6 +103,7 @@ const BUDGET_BYTES: Record<string, number> = {
 let savedHome: string | undefined;
 let savedOmcHome: string | undefined;
 let savedXdgConfigHome: string | undefined;
+let savedClaudeConfigDir: string | undefined;
 let savedCwd: string;
 let emptyHome: string;
 
@@ -117,6 +118,9 @@ beforeAll(() => {
   process.env.HOME = emptyHome;
   process.env.OMC_HOME = join(emptyHome, 'omc-home');
   delete process.env.XDG_CONFIG_HOME;
+  // The media config is read from the Claude config dir: an empty one, so a developer's settings do not change the budget.
+  savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = join(emptyHome, 'claude-config');
   process.chdir(emptyHome);
 });
 
@@ -128,6 +132,8 @@ afterAll(() => {
   else process.env.OMC_HOME = savedOmcHome;
   if (savedXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
   else process.env.XDG_CONFIG_HOME = savedXdgConfigHome;
+  if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
   rmSync(emptyHome, { recursive: true, force: true });
 });
 

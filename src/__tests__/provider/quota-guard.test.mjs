@@ -123,6 +123,18 @@ describe.skipIf(process.platform === 'win32')('provider quota guard', () => {
     expect(existsSync(join(bare.dir, 'pool'))).toBe(false);
   }, 60_000);
 
+  it('(2a) quota.adapter clawrouter-usage: exit 2 with a message before any round, nothing written (the guard reads no 5 h or weekly window)', () => {
+    const dir = join(tmp.dir, 'w2a');
+    mkdirSync(join(dir, 'pool'), { recursive: true });
+    const { env } = writeProfile(dir, { quota: { adapter: 'clawrouter-usage', url: QUOTA_URL, stopPattern: MARKER, pool: { dir: join(dir, 'pool') } } });
+    mkdirSync(env.HOME, { recursive: true });
+    const r = spawnSync(process.execPath, [GUARD, '--once'], { encoding: 'utf8', env });
+    expect(r.status, js({ s: r.status, e: r.stderr })).toBe(2);
+    expect(r.stderr).toMatch(/clawrouter-usage/);
+    expect(existsSync(join(dir, 'pool', 'PAUSE'))).toBe(false);
+    expect(existsSync(join(dir, 'pool', 'STOP'))).toBe(false);
+  }, 60_000);
+
   it('(2) profile without a key source: exit 2 before any round, nothing written', () => {
     const dir = join(tmp.dir, 'w2');
     mkdirSync(dir, { recursive: true });

@@ -51,6 +51,28 @@ function bashBlocks(fragment: string): string[] {
   return out;
 }
 
+describe('scientist prompt: one read-only rule in five places', () => {
+  const RULE =
+    'Python runs only through python_repl or research_exec, never through Bash; neither writes project files, and research_exec output goes to the run notebook in the omc state directory.';
+  const text = read('agents/scientist.md');
+  const section = (tag: string): string => {
+    const start = text.indexOf(`<${tag}>`);
+    expect(start).toBeGreaterThanOrEqual(0);
+    return text.slice(start, text.indexOf(`</${tag}>`, start));
+  };
+
+  test.each(['Role', 'Constraints', 'Failure_Modes_To_Avoid', 'Final_Checklist'])(
+    'the %s section states the rule',
+    (tag) => {
+      expect(section(tag)).toContain(RULE);
+    },
+  );
+
+  test('the agent description in src/agents/scientist.ts states the rule', () => {
+    expect(read('src/agents/scientist.ts')).toContain(RULE);
+  });
+});
+
 describe('git-master agent prompt', () => {
   const text = read('agents/git-master.md');
 
@@ -371,8 +393,9 @@ describe('omc-doctor skill', () => {
     expect(fix).toContain('.omc/cache-occupancy/');
     expect(fix).toContain('Paths are compared after resolving symlinks one link at a time, and every link on the way is protected');
     expect(fix).toContain('more than 40 links or a loop counts as unresolvable');
-    expect(fix).toContain('a record is ignored only when its owner is proven gone');
-    expect(fix).toContain('an old date alone never ignores a record, and this command never deletes one');
+    expect(fix).toContain('a local record is ignored only when its owner is proven gone');
+    expect(fix).toContain('is ignored only once its `updatedAt` is more than 30 days old');
+    expect(fix).toContain('an old date alone never ignores a local record, and this command never deletes one');
     expect(fix).toContain('the `installPath` of any other plugin or `OMC_PLUGIN_ROOT` or `CLAUDE_PLUGIN_ROOT` points into it');
     expect(fix).toContain('`OMC_PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT` naming different directories');
     expect(fix).toContain('the two variables are compared after resolving links and by filesystem identity');
