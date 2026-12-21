@@ -3,13 +3,14 @@
 // when OMC_SESSION_GUARD=1 (see lib/session-guard.mjs). The session is CLAUDE_CODE_SESSION_ID. Exit 0 on success, 2 when the
 // command, the session or the directory is missing or wrong; a failed run leaves the state as it was.
 //
-// Usage: session-guard-cli.mjs guard <dir> | careful | freeze <dir> | unfreeze | off | status. A bare <dir> is `guard <dir>`.
+// Usage: session-guard-cli.mjs guard <dir> | careful | freeze <dir> | unfreeze | off | status. A bare <dir> is `guard <dir>`. The directory is
+// one argument: a path with a space must be quoted, and a split path exits 2 instead of freezing its first word.
 // The hook reads the state only when OMC_SESSION_GUARD=1 is set in the environment that started Claude Code; the output says so when it is not.
 
 import process from 'node:process';
-import { realpathSync, statSync } from 'fs';
-import { resolve } from 'path';
-import { guardStateRoot, readGuardState, removeGuardState, writeGuardState } from './lib/session-guard.mjs';
+import { statSync } from 'fs';
+import { guardOmcRoot, readGuardState, removeGuardState, writeGuardState } from './lib/session-guard.mjs';
+import { walkKernelPath } from './lib/kernel-path.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -18,17 +19,21 @@ const USAGE = 'usage: session-guard-cli.mjs guard <dir> | careful | freeze <dir>
 
 class UsageError extends Error {}
 
-// The directory that a freeze names: its real path, which must exist and be a directory. The path walker of the hook resolves
-// paths with realpathSync.native too, so both compare the same spelling of a directory.
+// The directory that a freeze names: its real path, which must exist and be a directory. The hook's kernel path walker
+// resolves the raw path component by component, so a `..` after a symlink goes to the parent of the link target too.
 function frozenDirectory(dir) {
   if (typeof dir !== 'string' || dir === '') throw new UsageError(USAGE);
-  let real;
-  try {
-    real = realpathSync.native(resolve(process.cwd(), dir));
-  } catch {
-    throw new UsageError(`no such directory: ${dir}`);
+  const real = walkKernelPath(dir, process.cwd(), true);
+  let stats = null;
+  if (real !== null) {
+    try {
+      stats = statSync(real);
+    } catch {
+      stats = null;
+    }
   }
-  if (!statSync(real).isDirectory()) throw new UsageError(`not a directory: ${dir}`);
+  if (stats === null) throw new UsageError(`no such directory: ${dir}`);
+  if (!stats.isDirectory()) throw new UsageError(`not a directory: ${dir}`);
   return real;
 }
 
@@ -38,32 +43,34 @@ function describe(state) {
 }
 
 // Runs one command against the state of the session and returns the lines to print.
-function run(command, args, sessionId, stateDir) {
-  const existing = readGuardState(stateDir, sessionId);
-  const set = (careful, freeze) => {
+async function run(command, args, sessionId, omcRoot) {
+  const existing = await readGuardState(omcRoot, sessionId);
+  const set = async (careful, freeze) => {
     if (!careful && freeze === null) {
-      removeGuardState(stateDir, sessionId);
+      await removeGuardState(omcRoot, sessionId);
       return describe(null);
     }
     const state = { careful, freeze, since: existing?.since ?? new Date().toISOString() };
-    writeGuardState(stateDir, sessionId, state);
+    await writeGuardState(omcRoot, sessionId, state);
     return describe(state);
   };
   switch (command) {
     case 'guard': {
+      if (args.length > 1) throw new UsageError(USAGE);
       const freeze = frozenDirectory(args[0]);
       return set(true, freeze);
     }
     case 'careful':
       return set(true, existing?.freeze ?? null);
     case 'freeze': {
+      if (args.length > 1) throw new UsageError(USAGE);
       const freeze = frozenDirectory(args[0]);
       return set(existing?.careful ?? false, freeze);
     }
     case 'unfreeze':
       return set(existing?.careful ?? false, null);
     case 'off':
-      removeGuardState(stateDir, sessionId);
+      await removeGuardState(omcRoot, sessionId);
       return describe(null);
     case 'status':
       return describe(existing);
@@ -84,7 +91,7 @@ async function main(argv) {
   if (!command) throw new UsageError(USAGE);
   const sessionId = process.env.CLAUDE_CODE_SESSION_ID ?? '';
   if (sessionId === '') throw new UsageError('CLAUDE_CODE_SESSION_ID is not set: run the guard from a Claude Code session');
-  for (const line of [...run(command, args, sessionId, guardStateRoot()), ...switchWarning()]) process.stdout.write(`${line}\n`);
+  for (const line of [...(await run(command, args, sessionId, guardOmcRoot())), ...switchWarning()]) process.stdout.write(`${line}\n`);
 }
 
 main(process.argv.slice(2)).catch((error) => {

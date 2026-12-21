@@ -14,13 +14,14 @@ import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
-import { carefulLabel, freezeVerdict, guardStateRoot, readGuardState } from './lib/session-guard.mjs';
+import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
+import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { evaluateAgentHeavyPreflight } from './lib/pre-tool-enforcer-preflight.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { readDedupDenial } from './lib/read-dedup.mjs';
@@ -50,6 +51,7 @@ import { securityPatternDenial, securityPatternsBlocking } from './lib/security-
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { isBroadDirectory } from './lib/broad-directory.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -151,7 +153,7 @@ function isAccountPoolGateway(baseUrl) {
   if (!(port >= 1 && port <= 65535)) return false;
   try {
     const url = new URL(String(baseUrl).trim());
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }
@@ -1217,7 +1219,7 @@ function pointerCwdRoot(directory, env = process.env) {
     } catch {
       // A home directory that cannot be resolved is compared as written.
     }
-    return real === parse(real).root || isPathInDirectory(home, real) ? { broad: real } : { root: real };
+    return isBroadDirectory(real, home) ? { broad: real } : { root: real };
   } catch {
     return {};
   }
@@ -2884,7 +2886,7 @@ let contentRuleContext = null;
 function withContentRuleContext(output) {
   if (!contentRuleContext || !output || typeof output !== 'object') return output;
   const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
-  // A refusal in any form (a deny, the `decision: block` of the agent-heavy preflight, a stop) keeps the rules for the next call.
+  // A refusal in any form (a deny, a stop) keeps the rules for the next call.
   if (hookOutput.permissionDecision === 'deny' || output.decision === 'block' || output.continue === false) return output;
   const { text, commit } = contentRuleContext;
   contentRuleContext = null;
@@ -3277,6 +3279,18 @@ function planWritePathAllowed(filePath, cwd) {
     && planEntryAllowed(walkKernelPath(target, cwd, false), nativePlansDir);
 }
 
+// The switch files of lib/tool-policy.mjs (scopePath): the project, the local and the user file, and the two directories of custom
+// policy files (tool-policy-custom.mjs). Same paths, kept here so that the catalog module stays unloaded while none of them exists.
+function toolPolicyFilesExist(cwd) {
+  return [
+    join(cwd, '.omc', 'tool-policies.json'),
+    join(cwd, '.omc', 'tool-policies.local.json'),
+    join(homedir(), '.omc', 'tool-policies.json'),
+    join(cwd, '.omc', 'tool-policies'),
+    join(homedir(), '.omc', 'tool-policies'),
+  ].some((path) => existsSync(path));
+}
+
 // One row of a guard's log: <point>.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev.
 function appendGuardLogRow(data, toolName, stateDir, point, row) {
   try {
@@ -3613,6 +3627,11 @@ async function main() {
     return;
   }
 
+  // Renew this session's cache-occupancy record while its owner runs, so a foreign reader does not expire an occupied root after 30 days.
+  try {
+    if (process.env.CLAUDE_PLUGIN_ROOT) renewCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, getClaudeConfigDir());
+  } catch { /* occupancy renewal is best-effort */ }
+
   let data = {};
   let input = '';
   try {
@@ -3656,7 +3675,7 @@ async function main() {
     // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
     // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
-    const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? readGuardState(guardStateRoot(), sessionId) : null;
+    const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
       const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
       const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
@@ -3758,6 +3777,27 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
+    // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
+    // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
+    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
+      try {
+        const { rootSearchTarget } = await import('./lib/root-search.mjs');
+        const rootHit = rootSearchTarget(toolName, data.tool_input ?? data.toolInput, {
+          cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
+        });
+        if (rootHit) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('root-search', rootHit.reason, data, stateDir),
+            },
+          }, data);
+          return;
+        }
+      } catch { /* fail-open */ }
+    }
 
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
     const tddDeny = await evaluateTddGuard(toolName, data, directory);
@@ -3766,6 +3806,7 @@ async function main() {
       emitPreToolUseOutput(tddDeny, data);
       return;
     }
+
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -3787,9 +3828,11 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
-    // Opt-in tool policy catalog (lib/tool-policy.mjs): the policies that a .omc/tool-policies*.json file or ~/.omc/tool-policies.json
-    // enables decide the call. OMC_TOOL_POLICIES=0 turns it off. Fail-open: an error here leaves the hook as without the catalog.
-    if (process.env.OMC_TOOL_POLICIES !== '0') {
+    // Opt-in tool policies (lib/tool-policy.mjs): the catalog and pack policies that a .omc/tool-policies*.json file or
+    // ~/.omc/tool-policies.json enables, and the trusted custom policy files, decide the call. OMC_TOOL_POLICIES=0 turns it off. The
+    // module is imported only when one of those files or directories exists. Fail-open: an error here leaves the hook as without it.
+    const toolPolicyCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    if (process.env.OMC_TOOL_POLICIES !== '0' && toolPolicyFilesExist(toolPolicyCwd)) {
       try {
         const { evaluateToolPolicies } = await import('./lib/tool-policy.mjs');
         const verdict = await evaluateToolPolicies({
@@ -3797,9 +3840,9 @@ async function main() {
           toolInput: data.toolInput || data.tool_input || {},
           payload: data,
           sessionId,
-          cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
+          cwd: toolPolicyCwd,
           permissionMode: typeof data.permission_mode === 'string' ? data.permission_mode : '',
-          careful: sessionId !== '' && process.env.OMC_SESSION_GUARD === '1' && readGuardState(stateDir, sessionId)?.careful === true,
+          careful: sessionGuard?.careful === true,
           stateDir,
         });
         if (verdict?.decision === 'deny' || verdict?.decision === 'ask') {
@@ -4167,13 +4210,16 @@ async function main() {
     if (toolName === 'AskUserQuestion') {
       try {
         const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-        if (pluginRoot) {
+        const notifySessionId = data.session_id || data.sessionId || '';
+        // An off-record session sends nothing out. The built notification module is the file this hook loads, so the
+        // check is made here, before the question text is handed to it.
+        if (pluginRoot && !offRecordMarkedSync(notifySessionId)) {
           const { notify } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'index.js')).href);
 
           const toolInput = data.toolInput || data.tool_input || {};
           const questions = toolInput.questions || [];
           const questionText = questions.map(q => q.question || '').filter(Boolean).join('; ') || 'User input requested';
-          const sessionId = data.session_id || data.sessionId || '';
+          const sessionId = notifySessionId;
 
           // Fire and forget - don't block tool execution
           notify('ask-user-question', {
@@ -4189,10 +4235,8 @@ async function main() {
 
     const todoStatus = await getTodoStatus(directory, data);
 
-    // Force-agent-delegation: symmetric to evaluateAgentHeavyPreflight. Where
-    // preflight blocks Task/Agent spawning when context is exhausted, this
-    // evaluator blocks raw Read/Edit/Write/Grep/Glob when configured rules
-    // indicate the work should be delegated to a specialised agent. Default OFF
+    // Force-agent-delegation: blocks raw Read/Edit/Write/Grep/Glob when configured
+    // rules indicate the work should be delegated to a specialised agent. Default OFF
     // — only fires when `.omc/config.json` has `routing.forceDelegation.enforce`.
     const delegationBlock = evaluateForceAgentDelegation({
       toolName,
@@ -4200,8 +4244,7 @@ async function main() {
       loadOmcConfig,
     });
     if (delegationBlock) {
-      // Force-delegation preflight returns `{ decision: 'block', reason }` to
-      // match the agent-heavy preflight contract. Translate to the
+      // Force-delegation returns `{ decision: 'block', reason }`. Translate to the
       // Claude Code hookSpecificOutput shape (`permissionDecision: 'deny'`).
       emitPreToolUseOutput({
         continue: true,
@@ -4238,6 +4281,36 @@ async function main() {
       }
     }
 
+    // Opt-in injection scan (OMC_INJECTION_SCAN=on, injection-scan.mjs): a call whose text scores at or above the threshold is asked about,
+    // or denied in bypassPermissions and dontAsk, where no question reaches anyone. The log keeps the identifier, never the text.
+    if (injectionScanEnabled()) {
+      const verdict = await injectionVerdict({
+        toolName,
+        toolInput: data.toolInput || data.tool_input || {},
+        permissionMode: data.permission_mode,
+      });
+      if (verdict) {
+        appendGuardLogRow(data, toolName, stateDir, 'injection-scan', {
+          decision: verdict.decision,
+          id: verdict.id,
+          source: verdict.source,
+          score: verdict.score,
+          error: verdict.error,
+        });
+        if (verdict.decision !== 'pass') {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: verdict.decision,
+              permissionDecisionReason: verdict.reason,
+            },
+          }, data);
+          return;
+        }
+      }
+    }
+
     // Read budget (issue #4054): enforce the <Context_Budget> rule that has only
     // existed as prose in agents/explore.md. A full-file Read of an oversized file
     // is warned once and denied afterwards; targeted reads, small files,
@@ -4271,36 +4344,6 @@ async function main() {
       return;
     }
 
-    // Opt-in injection scan (OMC_INJECTION_SCAN=on, injection-scan.mjs): a call whose text scores at or above the threshold is asked about,
-    // or denied in bypassPermissions and dontAsk, where no question reaches anyone. The log keeps the identifier, never the text.
-    if (injectionScanEnabled()) {
-      const verdict = await injectionVerdict({
-        toolName,
-        toolInput: data.toolInput || data.tool_input || {},
-        permissionMode: data.permission_mode,
-      });
-      if (verdict) {
-        appendGuardLogRow(data, toolName, stateDir, 'injection-scan', {
-          decision: verdict.decision,
-          id: verdict.id,
-          source: verdict.source,
-          score: verdict.score,
-          error: verdict.error,
-        });
-        if (verdict.decision !== 'pass') {
-          emitPreToolUseOutput({
-            continue: true,
-            hookSpecificOutput: {
-              hookEventName: 'PreToolUse',
-              permissionDecision: verdict.decision,
-              permissionDecisionReason: verdict.reason,
-            },
-          }, data);
-          return;
-        }
-      }
-    }
-
     // Opt-in security patterns (OMC_SECURITY_PATTERNS=block, security-patterns.mjs): a write whose new text or path trips a rule is denied
     // with the rule name and its fix hint.
     if (securityPatternsBlocking()) {
@@ -4315,20 +4358,6 @@ async function main() {
             permissionDecisionReason: `[SECURITY PATTERN ${securityHit.name}] ${securityHit.hint}`,
           },
         }, data);
-        return;
-      }
-    }
-
-    if (toolName === 'Task' || toolName === 'Agent') {
-      const rawTranscriptPath = data.transcript_path || data.transcriptPath || '';
-      const transcriptPath = resolveTranscriptPath(rawTranscriptPath, directory);
-      const preflightBlock = evaluateAgentHeavyPreflight({
-        toolName,
-        transcriptPath,
-      });
-      if (preflightBlock) {
-        preflightBlock.reason = denialReasonWithCounter('agent-heavy-preflight', preflightBlock.reason, data, stateDir);
-        emitPreToolUseOutput(preflightBlock, data);
         return;
       }
     }

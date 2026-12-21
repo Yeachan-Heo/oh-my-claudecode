@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { findSessionForPane, panePid, startClaudeSession, verifySessionLink } from '../session-link.js';
-import { fakeClock, makeRepo, writeMarker } from './helpers.js';
+import { findSessionForPane, panePid, respawnPane, startClaudeSession, verifySessionLink } from '../session-link.js';
+import { fakeClock, makeRepo, TEST_TMUX_SOCKET, writeMarker } from './helpers.js';
 
 vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../cli/tmux-utils.js')>();
@@ -17,6 +17,11 @@ const REPO_ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '.
 const SESSION_START = join(REPO_ROOT, 'scripts', 'session-start.mjs');
 
 const tmuxExecMock = vi.mocked(tmuxExec);
+
+/** The arguments of a tmux call without its `-S <socket>` prefix. */
+function withoutSocket(args: string[]): string[] {
+  return args[0] === '-S' ? args.slice(2) : args;
+}
 
 describe('SessionStart marker carries the tmux pane', () => {
   let repo: string;
@@ -32,7 +37,7 @@ describe('SessionStart marker carries the tmux pane', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  function runSessionStart(sessionId: string, transcriptPath: string, tmuxPane: string | undefined): void {
+  function runSessionStart(sessionId: string, transcriptPath: string, tmuxPane: string | undefined, tmux?: string): void {
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (value !== undefined) env[key] = value;
@@ -40,9 +45,11 @@ describe('SessionStart marker carries the tmux pane', () => {
     delete env.OMC_STATE_DIR;
     delete env.CLAUDE_PLUGIN_ROOT;
     delete env.TMUX_PANE;
+    delete env.TMUX;
     env.HOME = home;
     env.USERPROFILE = home;
     if (tmuxPane !== undefined) env.TMUX_PANE = tmuxPane;
+    if (tmux !== undefined) env.TMUX = tmux;
     execFileSync(process.execPath, [SESSION_START], {
       cwd: repo,
       input: JSON.stringify({
@@ -60,11 +67,19 @@ describe('SessionStart marker carries the tmux pane', () => {
 
   it('writes tmux_pane and transcript_path from TMUX_PANE into the marker', () => {
     const transcript = join(repo, 'transcript-7.jsonl');
-    runSessionStart('sess-pane-7', transcript, '%7');
+    runSessionStart('sess-pane-7', transcript, '%7', '/tmp/tmux-1000/default,4242,0');
     const markerPath = join(getOmcRoot(repo), 'state', 'sessions', 'sess-pane-7', 'session-started.json');
     const marker = JSON.parse(readFileSync(markerPath, 'utf-8')) as Record<string, unknown>;
     expect(marker.tmux_pane).toBe('%7');
     expect(marker.transcript_path).toBe(transcript);
+  });
+
+  it('records the tmux server socket from TMUX next to the pane, since a pane id repeats on another server', () => {
+    runSessionStart('sess-pane-socket', join(repo, 'transcript-socket.jsonl'), '%7', '/tmp/tmux-1000/work,4242,0');
+    const markerPath = join(getOmcRoot(repo), 'state', 'sessions', 'sess-pane-socket', 'session-started.json');
+    const marker = JSON.parse(readFileSync(markerPath, 'utf-8')) as Record<string, unknown>;
+    expect(marker.tmux_pane).toBe('%7');
+    expect(marker.tmux_socket).toBe('/tmp/tmux-1000/work');
   });
 
   it('omits tmux_pane when the session has no tmux pane', () => {
@@ -73,6 +88,14 @@ describe('SessionStart marker carries the tmux pane', () => {
     expect(existsSync(markerPath)).toBe(true);
     const marker = JSON.parse(readFileSync(markerPath, 'utf-8')) as Record<string, unknown>;
     expect(marker).not.toHaveProperty('tmux_pane');
+  });
+
+  it('omits tmux_pane when TMUX names no tmux server, since a pane id alone does not say which server it is on', () => {
+    runSessionStart('sess-no-socket', join(repo, 'transcript-nosock.jsonl'), '%7');
+    const markerPath = join(getOmcRoot(repo), 'state', 'sessions', 'sess-no-socket', 'session-started.json');
+    const marker = JSON.parse(readFileSync(markerPath, 'utf-8')) as Record<string, unknown>;
+    expect(marker).not.toHaveProperty('tmux_pane');
+    expect(marker).not.toHaveProperty('tmux_socket');
   });
 });
 
@@ -84,8 +107,10 @@ describe('session link', () => {
     repo = makeRepo('session-link');
     omcRoot = getOmcRoot(repo);
     tmuxExecMock.mockReset();
-    tmuxExecMock.mockImplementation((args: string[]) => {
-      if (args[0] === 'display-message') return '4242\n';
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
+      const body = args[0] === '-S' ? args.slice(2) : args;
+      if (body[0] === 'display-message') return '4242\n';
       throw new Error(`unexpected tmux call: ${args.join(' ')}`);
     });
   });
@@ -96,8 +121,21 @@ describe('session link', () => {
     const found = findSessionForPane(omcRoot, '%7');
     expect(found).toEqual({
       ok: true,
-      link: { paneId: '%7', panePid: '4242', sessionId: 'sess-b', transcriptPath: '/t/b.jsonl' },
+      link: { paneId: '%7', panePid: '4242', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-b', transcriptPath: '/t/b.jsonl' },
     });
+  });
+
+  it('does not link a marker that names a pane but no tmux socket, since it predates the socket and the pane id alone names no server', () => {
+    const dir = join(omcRoot, 'state', 'sessions', 'sess-legacy');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'session-started.json'),
+      JSON.stringify({ session_id: 'sess-legacy', started_at: new Date().toISOString(), tmux_pane: '%7', transcript_path: '/t/l.jsonl' }),
+    );
+    const found = findSessionForPane(omcRoot, '%7');
+    expect(found.ok).toBe(false);
+    expect(found.ok ? '' : found.reason).toContain('no session start marker');
+    expect(tmuxExecMock).not.toHaveBeenCalledWith(expect.arrayContaining(['display-message']), expect.anything());
   });
 
   it('blocks with a reason when no start marker names the pane', () => {
@@ -109,14 +147,14 @@ describe('session link', () => {
 
   it('verifies that the marker still names the pane and the pane pid is the saved one', () => {
     writeMarker(omcRoot, 'sess-v', { tmux_pane: '%7' });
-    const link = { paneId: '%7', panePid: '4242', sessionId: 'sess-v', transcriptPath: null };
+    const link = { paneId: '%7', panePid: '4242', tmuxSocket: null, sessionId: 'sess-v', transcriptPath: null };
     expect(verifySessionLink(omcRoot, link)).toEqual({ ok: true });
     expect(panePid('%7')).toBe('4242');
   });
 
   it('refuses to continue when the pane pid changed', () => {
     writeMarker(omcRoot, 'sess-pid', { tmux_pane: '%7' });
-    const link = { paneId: '%7', panePid: '5555', sessionId: 'sess-pid', transcriptPath: null };
+    const link = { paneId: '%7', panePid: '5555', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-pid', transcriptPath: null };
     const check = verifySessionLink(omcRoot, link);
     expect(check.ok).toBe(false);
     expect(check.ok ? '' : check.reason).toContain('pane pid');
@@ -125,14 +163,15 @@ describe('session link', () => {
   it('refuses to continue when the marker now names another session for the pane', () => {
     writeMarker(omcRoot, 'sess-old', { tmux_pane: '%7', started_at: '2026-01-01T00:00:00.000Z' });
     writeMarker(omcRoot, 'sess-new', { tmux_pane: '%7', started_at: '2026-01-02T00:00:00.000Z' });
-    const link = { paneId: '%7', panePid: '4242', sessionId: 'sess-old', transcriptPath: null };
+    const link = { paneId: '%7', panePid: '4242', tmuxSocket: null, sessionId: 'sess-old', transcriptPath: null };
     const check = verifySessionLink(omcRoot, link);
     expect(check.ok).toBe(false);
     expect(check.ok ? '' : check.reason).toContain('sess-new');
   });
 
   it('starts a session in a new pane with --session-id when claude supports the flag (drogi B)', async () => {
-    tmuxExecMock.mockImplementation((args: string[]) => {
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
       if (args[0] === 'display-message') return '4242\n';
       if (args[0] === 'new-window') {
         const command = args[args.length - 1];
@@ -141,6 +180,7 @@ describe('session link', () => {
         writeMarker(omcRoot, sessionId, { tmux_pane: '%9', transcript_path: '/t/new.jsonl' });
         return '%9\n';
       }
+      if (args[0] === 'set-option') return '';
       throw new Error(`unexpected tmux call: ${args.join(' ')}`);
     });
     const started = await startClaudeSession({
@@ -160,13 +200,15 @@ describe('session link', () => {
   });
 
   it('starts plain claude without the flag and takes the session id from the marker when the flag is missing', async () => {
-    tmuxExecMock.mockImplementation((args: string[]) => {
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
       if (args[0] === 'display-message') return '4242\n';
       if (args[0] === 'new-window') {
         expect(args[args.length - 1]).toBe('claude');
         writeMarker(omcRoot, 'sess-flagless', { tmux_pane: '%9' });
         return '%9\n';
       }
+      if (args[0] === 'set-option') return '';
       throw new Error(`unexpected tmux call: ${args.join(' ')}`);
     });
     const started = await startClaudeSession({
@@ -181,9 +223,11 @@ describe('session link', () => {
   });
 
   it('blocks when no start marker for the new pane appears within 30 s', async () => {
-    tmuxExecMock.mockImplementation((args: string[]) => {
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
       if (args[0] === 'display-message') return '4242\n';
       if (args[0] === 'new-window') return '%9\n';
+      if (args[0] === 'set-option') return '';
       throw new Error(`unexpected tmux call: ${args.join(' ')}`);
     });
     const clock = fakeClock();
@@ -197,5 +241,85 @@ describe('session link', () => {
     });
     expect(started.ok).toBe(false);
     expect(started.ok ? '' : started.reason).toContain('no session start marker within 30 s');
+  });
+
+  it('keeps the pane of a session it starts after claude exits, so a restart can respawn it', async () => {
+    const calls: string[][] = [];
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
+      calls.push(args);
+      if (args[0] === 'display-message') return '4242\n';
+      if (args[0] === 'new-window') {
+        writeMarker(omcRoot, 'sess-kept', { tmux_pane: '%9' });
+        return '%9\n';
+      }
+      if (args[0] === 'set-option') return '';
+      throw new Error(`unexpected tmux call: ${args.join(' ')}`);
+    });
+    const started = await startClaudeSession({
+      cwd: repo,
+      omcRoot,
+      claudeHelp: () => 'Usage: claude [options]\n',
+      ...fakeClock(),
+      timeoutMs: 30_000,
+      pollMs: 1000,
+    });
+    expect(started).toMatchObject({ ok: true, link: { paneId: '%9', sessionId: 'sess-kept' } });
+    expect(calls).toContainEqual(['set-option', '-w', '-t', '%9', 'remain-on-exit', 'on']);
+  });
+
+  it('checks only the marker when the pid is not checked, so a dead pane tmux no longer reports still passes', () => {
+    writeMarker(omcRoot, 'sess-dead', { tmux_pane: '%7' });
+    tmuxExecMock.mockImplementation(() => {
+      throw new Error("can't find pane %7");
+    });
+    const link = { paneId: '%7', panePid: '4242', tmuxSocket: null, sessionId: 'sess-dead', transcriptPath: null };
+    expect(verifySessionLink(omcRoot, link, { checkPid: false })).toEqual({ ok: true });
+  });
+
+  it('reads the pid on the tmux server the marker names: the pane id alone does not say which server', () => {
+    writeMarker(omcRoot, 'sess-socket', { tmux_pane: '%7', tmux_socket: '/tmp/tmux-1000/work' });
+    const found = findSessionForPane(omcRoot, '%7');
+    expect(found.ok).toBe(true);
+    expect(tmuxExecMock).toHaveBeenCalledWith(
+      ['-S', '/tmp/tmux-1000/work', 'display-message', '-t', '%7', '-p', '#{pane_pid}'],
+      expect.anything(),
+    );
+  });
+
+  it('ignores a start marker from an earlier boot when it links a pane (path A)', () => {
+    writeMarker(omcRoot, 'sess-old-boot', { tmux_pane: '%7', boot_id: '00000000-0000-4000-8000-000000000000' });
+    const found = findSessionForPane(omcRoot, '%7');
+    expect(found.ok).toBe(false);
+    expect(found.ok ? '' : found.reason).toContain('no session start marker');
+  });
+
+  it('does not take a marker written before the new pane was launched (path B)', async () => {
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
+      const body = args[0] === '-S' ? args.slice(2) : args;
+      if (body[0] === 'display-message') return '4242\n';
+      if (body[0] === 'new-window') {
+        writeMarker(omcRoot, 'sess-stale-pane', { tmux_pane: '%9', started_at: '2026-01-01T00:00:00.000Z' });
+        return '%9\n';
+      }
+      if (body[0] === 'set-option') return '';
+      throw new Error(`unexpected tmux call: ${args.join(' ')}`);
+    });
+    const started = await startClaudeSession({
+      cwd: repo,
+      omcRoot,
+      claudeHelp: () => 'Usage: claude [options]\n',
+      ...fakeClock(Date.parse('2026-06-01T00:00:00Z')),
+      timeoutMs: 30_000,
+      pollMs: 1000,
+    });
+    expect(started.ok).toBe(false);
+    expect(started.ok ? '' : started.reason).toContain('no session start marker within 30 s');
+  });
+
+  it('refuses to resume a session id that is not a plain identifier, since it is typed into a shell', () => {
+    expect(() => respawnPane('%7', 'sess; rm -rf ~')).toThrow('refusing to resume session id');
+    expect(tmuxExecMock).not.toHaveBeenCalled();
   });
 });
