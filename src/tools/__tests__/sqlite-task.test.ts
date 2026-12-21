@@ -219,6 +219,22 @@ describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
     });
   });
 
+  run('falls back to the text key when the integer is outside SQLites 64-bit range', () => {
+    const path = fixture(`int64-key-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE bigany (id ANY PRIMARY KEY, v TEXT) STRICT; INSERT INTO bigany VALUES ('9223372036854775808', 'beyond'); " +
+          "CREATE TABLE biguntyped (id PRIMARY KEY, v); INSERT INTO biguntyped VALUES ('9223372036854775808', 'beyond');",
+      );
+    });
+    for (const table of ['bigany', 'biguntyped']) {
+      expect(runSqliteOperation({ op: 'row', path, table, key: '9223372036854775808' }, engines)).toEqual({
+        kind: 'row',
+        columns: ['id', 'v'],
+        row: ['9223372036854775808', 'beyond'],
+      });
+    }
+  });
+
   run('reads a WITHOUT ROWID table by its text primary key, and returns null for a missing key', () => {
     const path = fixture(`wr-${engine}.db`, (db) => {
       db.exec("CREATE TABLE wr (code TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO wr VALUES ('A1', 'alpha');");

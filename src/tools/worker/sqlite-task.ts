@@ -159,15 +159,26 @@ function coerceLookupValue(key: string, type: string): Binding {
   return key;
 }
 
+/** SQLite integer values are signed 64-bit; a larger key can be bound only as text. */
+const INT64_MIN = -(2n ** 63n);
+const INT64_MAX = 2n ** 63n - 1n;
+
+function isInt64Key(key: string): boolean {
+  const trimmed = key.trim();
+  if (!/^-?\d+$/.test(trimmed)) return false;
+  const value = BigInt(trimmed);
+  return value >= INT64_MIN && value <= INT64_MAX;
+}
+
 /**
  * The values to try, in order, for a primary key lookup. A column with no declared type, a BLOB type, or `ANY` (a STRICT
- * table gives it no affinity) does not match an integer against the text '2'. So an integer-looking key is tried as an
- * integer first, then as text.
+ * table gives it no affinity) does not match an integer against the text '2'. So an integer-looking key within SQLite's
+ * signed 64-bit range is tried as an integer first, then as text.
  */
 function lookupCandidates(key: string, type: string): Binding[] {
   const normalized = type.trim().toUpperCase();
   const noAffinity = normalized === '' || normalized === 'ANY' || normalized.includes('BLOB');
-  if (noAffinity && /^-?\d+$/.test(key.trim())) {
+  if (noAffinity && isInt64Key(key)) {
     return [coerceIntegerKey(key, `Primary key '${key}'`), key];
   }
   return [coerceLookupValue(key, type)];
