@@ -6,7 +6,8 @@
 // /dev/random, /dev/urandom, /dev/stdout, /dev/stderr, /dev/tty, /dev/fd/N, /dev/tcp/... and /dev/udp/... and reads from /dev as the
 // source of cp, install and ln stay allowed (/dev/stdin, other terminals and serial ports are refused: a write can reach something real).
 // The scanner (bash-write-targets.mjs) lists the write targets of the command; this module keeps those under /dev, following the symbolic
-// links of the file system, and refuses the first one. A text the scanner cannot read to its end is refused whole.
+// links of the file system, and refuses the first one. A text the scanner cannot read to its end (a nest past MAX_NESTING, an ambiguous
+// arithmetic end, an ambiguous here-document delimiter, or a nested here-document whose body was not read) is refused whole.
 // Every function is fail-open at the call site: the hook catches anything thrown.
 //
 // Also refused with a path under /dev: mkfs*, mke2fs, wipefs (erasing forms), fdisk, sfdisk, gdisk and parted (not their listing forms),
