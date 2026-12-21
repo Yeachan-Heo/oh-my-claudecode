@@ -199,6 +199,37 @@ describe('omc policy accept and watch', () => {
     writePolicy(POLICY);
     expect(await policyWatchCommand({ cwd: root, once: true, evidence: evidence() })).toBe(2);
   });
+
+  it('watch prints a second, different drift that leaves the exit code at 1', async () => {
+    writePolicy(POLICY);
+    policyAcceptCommand({ cwd: root, evidence: evidence() });
+    writeRepoFile('.claude/settings.local.json', { permissions: { defaultMode: 'bypassPermissions' } });
+    const run = policyWatchCommand({ cwd: root, intervalMs: 10, evidence: evidence() });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    writeRepoFile('.claude/settings.local.json', { permissions: { defaultMode: 'acceptEdits' } });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    process.emit('SIGINT');
+    expect(await run).toBe(130);
+    expect(logged.filter((line) => line.includes('policy/attestation-hash-mismatch'))).toHaveLength(2);
+  });
+
+  it('watch stops on SIGTERM with 143 and leaves no SIGTERM listener behind', async () => {
+    writePolicy(POLICY);
+    policyAcceptCommand({ cwd: root, evidence: evidence() });
+    const before = process.listenerCount('SIGTERM');
+    const run = policyWatchCommand({ cwd: root, intervalMs: 60_000, evidence: evidence() });
+    process.emit('SIGTERM');
+    expect(await run).toBe(143);
+    expect(process.listenerCount('SIGTERM')).toBe(before);
+  });
+
+  it('watch rejects an --interval-ms that is not a positive whole number, with exit 2', async () => {
+    const saved = process.exitCode;
+    await buildPolicyCommand().parseAsync(['watch', '--interval-ms', '0'], { from: 'user' });
+    expect(process.exitCode).toBe(2);
+    process.exitCode = saved;
+    expect(logged.join('\n')).toContain('--interval-ms must be a positive whole number');
+  });
 });
 
 describe('omc policy fix', () => {
@@ -229,5 +260,35 @@ describe('omc policy fix', () => {
     expect(policyFixCommand({ cwd: root, apply: true, evidence: evidence() })).toBe(1);
     expect(existsSync(join(root, '.claude', 'settings.local.json'))).toBe(false);
     expect(logged.join('\n')).toContain('policy/mcp-denied-server');
+  });
+
+  it('apply keeps the unrelated keys of an existing settings.local.json', () => {
+    writePolicy('{ "mcp": { "servers": { "deny": ["untrusted"] } } }');
+    writeRepoFile('.mcp.json', { mcpServers: { untrusted: { command: 'run-untrusted' } } });
+    writeRepoFile('.claude/settings.local.json', { env: { KEEP: '1' }, permissions: { allow: ['Bash(ls)'] }, enabledPlugins: { 'x@m': true } });
+    expect(policyFixCommand({ cwd: root, apply: true, evidence: evidence() })).toBe(0);
+    const local = JSON.parse(readFileSync(join(root, '.claude', 'settings.local.json'), 'utf8'));
+    expect(local).toEqual({
+      env: { KEEP: '1' },
+      permissions: { allow: ['Bash(ls)'] },
+      enabledPlugins: { 'x@m': true },
+      disabledMcpjsonServers: ['untrusted'],
+    });
+  });
+
+  it('apply refuses a settings.local.json that is not a JSON object, with exit 2, and leaves it as it was', () => {
+    writePolicy('{ "mcp": { "servers": { "deny": ["untrusted"] } } }');
+    writeRepoFile('.mcp.json', { mcpServers: { untrusted: { command: 'run-untrusted' } } });
+    writeRepoFile('.claude/settings.local.json', ['not', 'an', 'object']);
+    expect(policyFixCommand({ cwd: root, apply: true, evidence: evidence() })).toBe(2);
+    expect(readFileSync(join(root, '.claude', 'settings.local.json'), 'utf8')).toBe(JSON.stringify(['not', 'an', 'object']));
+  });
+});
+
+describe('omc policy check, OMC security switches', () => {
+  it('reads the switches of the policy directory, not of the working directory', () => {
+    writePolicy('{ "omc": { "requireSecurity": ["restrictToolPaths"] } }');
+    writeRepoFile('.claude/omc.jsonc', { security: { restrictToolPaths: true } });
+    expect(check()).toBe(0);
   });
 });

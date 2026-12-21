@@ -27,6 +27,23 @@ describe('policy compare', () => {
     expect(findings.map((finding) => finding.checkId)).toEqual(['policy/policy-conformance-weaker']);
   });
 
+  it('reports an empty MCP or plugin allow-list in the file as weaker, because it allows every server', () => {
+    expect(comparePolicies({ mcp: { servers: { allow: ['docs'] } } }, { mcp: { servers: { allow: [] } } }).map((finding) => finding.ocPath))
+      .toEqual(['policy.jsonc:mcp.servers.allow']);
+    expect(comparePolicies({ plugins: { allow: ['tidy'] } }, { plugins: { allow: [] } }).map((finding) => finding.checkId))
+      .toEqual(['policy/policy-conformance-weaker']);
+  });
+
+  it('gives no finding when the base MCP or plugin allow-list is empty, because it allows every server', () => {
+    expect(comparePolicies({ mcp: { servers: { allow: [] } } }, { mcp: { servers: { allow: ['docs'] } } })).toEqual([]);
+    expect(comparePolicies({ plugins: { allow: [] } }, { plugins: { allow: ['tidy'] } })).toEqual([]);
+  });
+
+  it('keeps an empty allowModes list in the base as approving nothing, so a file that adds a mode is weaker', () => {
+    const findings = comparePolicies({ permissions: { allowModes: [] } }, { permissions: { allowModes: ['plan'] } });
+    expect(findings.map((finding) => finding.checkId)).toEqual(['policy/policy-conformance-weaker']);
+  });
+
   it('accepts a file that is stricter than the base', () => {
     expect(comparePolicies({ permissions: { allowModes: ['default', 'plan'] } }, { permissions: { allowModes: ['plan'] } })).toEqual([]);
   });

@@ -36,3 +36,9 @@ describe('sha256', () => {
     expect(sha256('')).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
   });
 });
+
+describe('stableStringify with code-unit key order', () => {
+  it('sorts keys by UTF-16 code unit, so upper case comes first whatever the locale', () => {
+    expect(stableStringify({ b: 1, B: 2, a: 3 }, 'code-unit')).toBe('{\n  "B": 2,\n  "a": 3,\n  "b": 1\n}');
+  });
+});

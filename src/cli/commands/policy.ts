@@ -10,7 +10,7 @@ import { Command } from 'commander';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { clearSecurityConfigCache, getSecurityConfig } from '../../lib/security-config.js';
+import { getSecurityConfig } from '../../lib/security-config.js';
 import { ACCEPTED_RELATIVE_PATH, writeAcceptedState } from '../../policy/attestation.js';
 import { checkPolicy } from '../../policy/check.js';
 import { comparePolicies } from '../../policy/compare.js';
@@ -140,12 +140,14 @@ export async function policyWatchCommand(options: PolicyWatchOptions): Promise<n
     process.on('SIGINT', onInt);
     process.on('SIGTERM', onTerm);
     try {
-      let last: number | null = null;
+      let last: string | null = null;
       while (loop.stopped === null) {
         const result = compareWithAccepted(cwd, options.evidence);
-        if (result.code !== last) {
+        // A different drift can keep the code and the lines, so the attestation hash is part of the comparison.
+        const key = JSON.stringify([result.code, result.attestationHash ?? null, result.lines]);
+        if (key !== last) {
           for (const line of result.lines) console.log(line);
-          last = result.code;
+          last = key;
         }
         await new Promise<void>((resolveTick) => {
           const timer = setTimeout(resolveTick, interval);
@@ -185,8 +187,7 @@ export function policyFixCommand(options: PolicyFixOptions): number {
       return 1;
     }
     const evidence = collectEvidence({ cwd, ...options.evidence });
-    clearSecurityConfigCache();
-    const findings = checkPolicy(file.policy, evidence, { security: getSecurityConfig });
+    const findings = checkPolicy(file.policy, evidence, { security: () => getSecurityConfig(cwd) });
     const plan = planFixes(file.policy, findings, evidence);
     for (const change of plan.changes) console.log(`fix: ${describeChange(change)} in ${LOCAL_SETTINGS_RELATIVE_PATH}`);
     printFindings(plan.manual, false);
@@ -200,11 +201,13 @@ export function policyFixCommand(options: PolicyFixOptions): number {
     }
     if (plan.changes.length > 0) {
       const localPath = join(cwd, LOCAL_SETTINGS_RELATIVE_PATH);
-      const current: JsonObject = existsSync(localPath)
-        ? (JSON.parse(readFileSync(localPath, 'utf8')) as JsonObject)
-        : {};
+      const existing: unknown = existsSync(localPath) ? JSON.parse(readFileSync(localPath, 'utf8')) : {};
+      if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) {
+        console.error(`policy: ${LOCAL_SETTINGS_RELATIVE_PATH} must hold a JSON object; nothing was written`);
+        return 2;
+      }
       mkdirSync(dirname(localPath), { recursive: true });
-      atomicWriteJsonSync(localPath, applyFixChanges(current, plan.changes));
+      atomicWriteJsonSync(localPath, applyFixChanges(existing as JsonObject, plan.changes));
       console.log(`policy fix: wrote ${LOCAL_SETTINGS_RELATIVE_PATH}`);
     }
     const remaining = evaluatePolicyState(cwd, options.evidence)?.findings ?? [];

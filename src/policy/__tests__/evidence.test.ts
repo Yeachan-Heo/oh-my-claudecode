@@ -89,6 +89,11 @@ describe('policy evidence, MCP servers', () => {
     expect(server?.ocPath).toBe('claude-json.local:mcpServers.docs');
   });
 
+  it('reads a server under a project key that spells the same path with backslashes', () => {
+    write(claudeJson, { projects: { [cwd.replace(/\//g, '\\')]: { mcpServers: { docs: { type: 'stdio', command: 'docs' } } } } });
+    expect(collect().mcpServers.find((entry) => entry.name === 'docs')?.ocPath).toBe('claude-json.local:mcpServers.docs');
+  });
+
   it('reads a top-level server of ~/.claude.json as the user scope', () => {
     write(claudeJson, { mcpServers: { global: { type: 'http', url: 'https://example.invalid/mcp' } } });
     const server = collect().mcpServers.find((entry) => entry.name === 'global');

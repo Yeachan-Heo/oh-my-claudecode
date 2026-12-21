@@ -29,6 +29,13 @@ describe('readEnvLines', () => {
     });
   });
 
+  it('drops the quotes of a quoted value that is followed by an inline comment', () => {
+    expect(readEnvLines('TELEGRAM_BOT_TOKEN="123:ABC" # rotated 2026-12\nOMC_B=\'x\' # note\n')).toEqual({
+      TELEGRAM_BOT_TOKEN: '123:ABC',
+      OMC_B: 'x',
+    });
+  });
+
   it('keeps ${VAR} text as written and skips values that are only spaces', () => {
     expect(readEnvLines('OMC_A=${HOME}\nOMC_B=   \nOMC_C="  "\n')).toEqual({ OMC_A: '${HOME}' });
   });
