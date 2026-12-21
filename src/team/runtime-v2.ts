@@ -4003,6 +4003,8 @@ async function finalizeRecoveryPastDeadline(
         return null;
       // Reservations are written before the phase records them. Tasks that
       // cannot be read leave the decision to the executor.
+      // Pending refusal settlement and ordinary owned claims still need cleanup.
+      if (await hasRecoveryRefusalSettlement(input, recoveryId)) return null;
       const tasks = await teamListTasks(input.teamName, input.cwd).catch(
         () => null,
       );
@@ -4011,7 +4013,9 @@ async function finalizeRecoveryPastDeadline(
         tasks.some(
           (task) =>
             task.recovery_reservation?.recovery_id === recoveryId ||
-            task.recovery_adoption?.recovery_id === recoveryId,
+            task.recovery_adoption?.recovery_id === recoveryId ||
+            (task.status === "in_progress" &&
+              task.owner === input.workerName),
         )
       )
         return null;
@@ -5355,6 +5359,50 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         throw new Error("runtime_owner_fence_lost");
       }
       return current.config;
+    };
+    const releaseRefusalOwnedClaims = async (
+      targetRecoveryId: string,
+      workerName: string,
+    ): Promise<boolean> => {
+      const signature = (task: TeamTask): string =>
+        `${task.version ?? 1}:${task.owner ?? ""}:${task.claim?.token ?? ""}`;
+      const listOwned = async (): Promise<TeamTask[]> => {
+        await ensureFence();
+        const tasks = await teamListTasks(input.teamName, input.cwd);
+        return tasks.filter(
+          (task) =>
+            task.recovery_reservation?.recovery_id === targetRecoveryId ||
+            task.recovery_adoption?.recovery_id === targetRecoveryId ||
+            (task.status === "in_progress" && task.owner === workerName),
+        );
+      };
+      const released = new Map<string, string>();
+      let pending = new Map<string, TeamTask>();
+      for (let pass = 0; pass < 3; pass += 1) {
+        for (const task of await listOwned()) pending.set(task.id, task);
+        for (const task of pending.values()) {
+          const current = signature(task);
+          if (released.get(task.id) === current) continue;
+          await ensureFence();
+          const result = await teamReleaseRecoveryReservation(
+            input.teamName,
+            input.cwd,
+            task.id,
+            targetRecoveryId,
+            workerName,
+          );
+          if (!result.ok) return false;
+          released.set(task.id, current);
+        }
+        const changed = new Map<string, TeamTask>();
+        for (const task of await listOwned()) {
+          if (released.get(task.id) !== signature(task))
+            changed.set(task.id, task);
+        }
+        if (changed.size === 0) return true;
+        pending = changed;
+      }
+      return false;
     };
     let committedReplacementLiveness: WorkerPaneLiveness | null = null;
 
@@ -7034,16 +7082,13 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               );
               if (gateSettled !== "worker_binary_attestation_failed")
                 throw new Error(gateSettled);
-              for (const continuation of continuations) {
-                await ensureFence();
-                const released = await teamReleaseRecoveryReservation(
-                  input.teamName,
-                  input.cwd,
-                  continuation.taskId,
+              if (
+                !(await releaseRefusalOwnedClaims(
                   sagaInput.recoveryId,
-                );
-                if (!released.ok) throw new Error("worker_cleanup_incomplete");
-              }
+                  sagaInput.workerName,
+                ))
+              )
+                throw new Error("worker_cleanup_incomplete");
               throw new Error(terminal.error);
             }
           }
