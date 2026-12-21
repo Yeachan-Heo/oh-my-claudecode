@@ -131,13 +131,24 @@ function isSafeWorkspaceRoot(workspaceRoot) {
  * @param {string} directory - Worktree root directory
  * @returns {Promise<string>} Absolute path to the .omc root
  */
+function resolveDistStateRoot(directory, mod) {
+  const resolveRoot = process.env.OMC_STATE_DIR ? mod.getGitTopLevel : mod.getWorktreeRoot;
+  return (typeof resolveRoot === 'function' ? resolveRoot(directory) : null) ?? directory;
+}
+
+/**
+ * Resolve the .omc root directory, respecting OMC_STATE_DIR.
+ *
+ * @param {string} directory - Worktree root directory
+ * @returns {Promise<string>} Absolute path to the .omc root
+ */
 export async function resolveOmcStateRoot(directory) {
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (pluginRoot) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
-      const { getOmcRoot } = await import(pathToFileURL(distPath).href);
-      return getOmcRoot(directory);
+      const mod = await import(pathToFileURL(distPath).href);
+      return mod.getOmcRoot(resolveDistStateRoot(directory, mod));
     }
   }
 
@@ -175,23 +186,46 @@ export async function resolveOmcStateRoot(directory) {
 }
 
 /**
+ * The root of the TDD guard's own files (<root>/tdd-guard: rules.json, instructions.md) for a directory. Inside a git repository or a
+ * workspace the root is the state root of that project (resolveOmcStateRoot). Outside both there is no project to share, so the root is
+ * the .omc of the directory itself, and two directories outside git never read one rules.json. It is never the home state root.
+ *
+ * @param {string} directory - Directory the hook runs in
+ * @returns {Promise<string>} Absolute path of the root that holds tdd-guard/
+ */
+export async function resolveTddRulesRoot(directory) {
+  const workspaceRoot = findWorkspaceRoot(directory);
+  const inProject = (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) || probeGitRoot(directory);
+  return inProject ? resolveOmcStateRoot(directory) : join(directory, '.omc');
+}
+
+/**
  * Resolve session-scoped state paths for a given directory, state name, and session ID.
  * Delegates to resolveSessionStatePaths() in dist/lib/worktree-paths.js.
  *
  * @param {string} directory - Worktree root directory
  * @param {string} stateName - State name (e.g., "ralph", "ultrawork")
  * @param {string} [sessionId] - Optional session identifier
- * @param {{fileName?: string}} [options] - Optional exact JSON filename.
+ * @param {{fileName?: string, omcRoot?: string, hashInvalidSessionId?: boolean}} [options] - Optional exact JSON filename, explicit OMC root, or session ID hashing.
  * @returns {Promise<{readPath: string, writePath: string, sessionScopedPath: string|null, legacyPath: string}>} Unbranded paths
  */
 export async function resolveSessionStatePathsForHook(directory, stateName, sessionId, options = {}) {
+  // The guard's extended options are implemented by the inline resolver below so plugin checkouts with an older generated
+  // dist/lib/worktree-paths.js and source-only/fallback runs agree on the same state path.
+  const extendedOptions = options.omcRoot !== undefined || options.hashInvalidSessionId === true;
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  if (pluginRoot) {
+  const distPath = pluginRoot && !extendedOptions ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
+  if (distPath && existsSync(distPath)) {
     try {
-      const { resolveSessionStatePaths } = await import(
+      const mod = await import(
         pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
       );
-      const result = resolveSessionStatePaths(stateName, sessionId, directory, options);
+      const result = mod.resolveSessionStatePaths(
+        stateName,
+        sessionId,
+        resolveDistStateRoot(directory, mod),
+        options,
+      );
       return {
         readPath: result.effectiveRead,
         writePath: result.effectiveWrite,
@@ -204,20 +238,56 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   }
 
   // Inline fallback: basic session-scoped path derivation (production always uses dist above)
-  const omcRoot = await resolveOmcStateRoot(directory);
+  if (options.omcRoot !== undefined && (typeof options.omcRoot !== 'string' || options.omcRoot.trim() === '')) {
+    throw new Error('Invalid omcRoot: must be a non-empty path');
+  }
+  const omcRoot = options.omcRoot !== undefined ? resolve(options.omcRoot) : await resolveOmcStateRoot(directory);
   if (options.fileName !== undefined
     && (options.fileName.trim() !== options.fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(options.fileName))) {
     throw new Error(`Invalid session state filename: ${options.fileName}`);
   }
   const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
   const fileName = options.fileName ?? `${normalizedName}.json`;
-  const legacy = join(omcRoot, 'state', options.fileName ?? `${normalizedName}.json`);
+  const legacy = join(omcRoot, 'state', fileName);
   if (!sessionId) {
     return { readPath: legacy, writePath: legacy, sessionScopedPath: null, legacyPath: legacy };
   }
-  const sessionScoped = join(omcRoot, 'state', 'sessions', sessionId, fileName);
+  let resolvedSessionId = sessionId;
+  if (options.hashInvalidSessionId === true) {
+    try {
+      validateSessionId(resolvedSessionId);
+    } catch {
+      resolvedSessionId = createHash('sha256').update(String(resolvedSessionId)).digest('hex');
+    }
+  } else {
+    validateSessionId(resolvedSessionId);
+  }
+  const sessionScoped = join(omcRoot, 'state', 'sessions', resolvedSessionId, fileName);
   // effectiveRead probes the session-scoped file first and falls back to the
   // legacy path when it does not exist yet (mirrors resolveSessionStatePaths).
   const readPath = existsSync(sessionScoped) ? sessionScoped : legacy;
   return { readPath, writePath: sessionScoped, sessionScopedPath: sessionScoped, legacyPath: legacy };
+}
+
+/**
+ * The project-scoped skills directory `<project>/.omc/skills`, the committable exception to the state root (docs/CLAUDE.md).
+ * It ignores OMC_STATE_DIR and keeps a project without git in its own directory, unlike resolveOmcStateRoot.
+ *
+ * @param {string} project - Project memory root
+ * @returns {string} The skills directory of the project
+ */
+export function projectSkillsDir(project) {
+  return join(resolve(project), '.omc', 'skills');
+}
+
+const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+
+function validateSessionId(sessionId) {
+  if (!sessionId) throw new Error('Session ID cannot be empty');
+  if (sessionId.includes('..') || sessionId.includes('/') || sessionId.includes('\\')) {
+    throw new Error(`Invalid session ID: path traversal not allowed (${sessionId})`);
+  }
+  if (!SESSION_ID_PATTERN.test(sessionId)) {
+    throw new Error(`Invalid session ID: must be alphanumeric with hyphens/underscores, max 256 chars (${sessionId})`);
+  }
 }

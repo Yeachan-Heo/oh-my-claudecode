@@ -33,11 +33,14 @@ Bring the review surface into one list a human (or a fix lane) can act on.
    number) so resolved threads beyond the first page can actually be folded.
    When the `github_view` tool is available (`github` in `OMC_ENABLE_TOOLS`), it can replace only the top-level
    `gh pr view --comments` call: call `github_view` with `kind: "pr"`, `number: <n>`, `repo: <OWNER/REPO>`,
-   `comments: true` and `refresh: true`. Without `refresh` the tool can return a stored view up to 7 days old, and it
-   cuts the text at 40 KB. Its text has no comment ids, no `in_reply_to_id` and no side or outdated marker, so do not
-   use it for the inline review comments. Those still come from `gh api` with every page read (`--paginate`), and the
-   reply structure and the thread state (`isResolved`, GraphQL) are fetched as described. The review bodies
-   (`--json reviews`) are fetched as described too.
+   `comments: true`, `inlineComments: false` and `refresh: true`. Without `refresh` the tool can return a stored view
+   up to 7 days old, and it cuts the text at 40 KB; if the result reports `[N bytes cut]`, fall back to
+   `gh pr view <n> -R <OWNER/REPO> --comments` for the top-level text because trailing comments may be missing.
+   `inlineComments: false` skips the tool's own inline fetch so the same endpoint is not paginated twice. The tool's
+   text has no comment ids, no `in_reply_to_id` and no side or outdated marker, so do not use it for the inline review
+   comments. Those still come from `gh api` with every page read (`--paginate`), and the reply structure and the thread
+   state (`isResolved`, GraphQL) are fetched as described. The review bodies (`--json reviews`) are fetched as
+   described too.
 2. **Dedupe into threads**: one thread per root comment, replies nested;
    an overall review body that requests changes is its own thread (state,
    author, body) even when it carries no inline comments; resolved threads
