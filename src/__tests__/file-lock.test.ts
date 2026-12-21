@@ -4,9 +4,14 @@ vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
   return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
 });
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return { ...actual, openSync: vi.fn(actual.openSync) };
+});
 import { spawn } from 'child_process';
 import * as childProcess from 'child_process';
 import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, utimesSync } from 'fs';
+import * as fsModule from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { getProcessStartIdentitySync } from '../platform/index.js';
@@ -287,6 +292,33 @@ describe('file-lock', () => {
         Object.defineProperty(process, 'platform', originalPlatform);
         identitySpy.mockRestore();
         spawnSyncMock.mockClear();
+      }
+    });
+
+    it('should recheck the child fence after acquiring the lock', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      const openSyncMock = fsModule.openSync as unknown as ReturnType<typeof vi.fn>;
+      const actualOpen = openSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      let injected = false;
+      openSyncMock.mockImplementation((...args: unknown[]) => {
+        if (!injected && args[0] === lockPath) {
+          injected = true;
+          writeFileSync(childPidFile, JSON.stringify({
+            pid: process.pid,
+            start: getProcessStartIdentitySync(process.pid),
+            cleanupPending: true,
+          }));
+        }
+        return actualOpen(...args);
+      });
+      try {
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        expect(injected).toBe(true);
+        expect(existsSync(lockPath)).toBe(false);
+      } finally {
+        openSyncMock.mockImplementation(actualOpen);
       }
     });
 

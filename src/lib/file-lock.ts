@@ -245,7 +245,7 @@ function tryAcquireSync(
   // A tracked effect child still owns this lock even if the lock file was released after an unconfirmed cleanup.
   if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return null;
 
-  try {
+  const createLock = (): FileLockHandle | null => {
     const fd = openSync(
       lockPath,
       fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
@@ -259,7 +259,17 @@ function tryAcquireSync(
       try { unlinkSync(lockPath); } catch { /* best effort */ }
       throw writeErr;
     }
+    // Recheck under the lock we just created: a child fence published between the preflight and open must win.
+    if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) {
+      try { closeSync(fd); } catch { /* already closed */ }
+      try { unlinkSync(lockPath); } catch { /* best effort */ }
+      return null;
+    }
     return { fd, path: lockPath };
+  };
+
+  try {
+    return createLock();
   } catch (err: unknown) {
     if (
       err &&
@@ -276,20 +286,7 @@ function tryAcquireSync(
         }
         // Immediately retry a single time after reaping stale lock
         try {
-          const fd = openSync(
-            lockPath,
-            fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
-            0o600,
-          );
-          try {
-            const payload = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
-            writeSync(fd, payload, null, "utf-8");
-          } catch (writeErr) {
-            try { closeSync(fd); } catch { /* already closed */ }
-            try { unlinkSync(lockPath); } catch { /* best effort */ }
-            throw writeErr;
-          }
-          return { fd, path: lockPath };
+          return createLock();
         } catch {
           // Another process won the race — lock is legitimately held
           return null;
