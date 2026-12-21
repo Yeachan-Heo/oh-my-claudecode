@@ -260,6 +260,66 @@ describe('LspClient disk-backed document refresh', () => {
     }
   });
 
+  it('invalidates importers when the changed dependency is refreshed directly', async () => {
+    vi.useFakeTimers();
+    const workspace = tempWorkspace();
+    const importer = join(workspace, 'a.ts');
+    const dependency = join(workspace, 'b.ts');
+    writeFileSync(importer, "import { value } from './b';\nexport const probe: string = value;\n");
+    writeFileSync(dependency, "export const value = 'old';\n");
+    const stdin = Object.assign(new EventEmitter(), { write: vi.fn(() => true) });
+    const client = new LspClient(workspace, SERVER_CONFIG);
+    (client as unknown as { process: { stdin: typeof stdin } }).process = { stdin };
+    const state = client as unknown as {
+      diagnostics: Map<string, unknown[]>;
+      handleNotification: (notification: Record<string, unknown>) => void;
+    };
+    const importerUri = pathToFileURL(importer).href;
+
+    try {
+      for (const file of [importer, dependency]) {
+        const opening = client.openDocument(file);
+        await vi.advanceTimersByTimeAsync(100);
+        await opening;
+      }
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri: importerUri, version: 1, diagnostics: [] },
+      });
+      expect(client.getDiagnostics(importer)).toEqual([]);
+
+      writeFileSync(dependency, "export const value = 'fresh';\n");
+      await client.openDocument(dependency);
+      expect(state.diagnostics.has(importerUri)).toBe(false);
+
+      let settled = false;
+      const waiting = client.waitForDiagnostics(importer, 5_000).then(() => {
+        settled = true;
+      });
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      expect(settled).toBe(false);
+
+      const diagnostic = {
+        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+        severity: 1,
+        message: 'type error',
+      };
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri: importerUri, version: 2, diagnostics: [diagnostic] },
+      });
+      await waiting;
+
+      expect(settled).toBe(true);
+      expect(client.getDiagnostics(importer)).toEqual([diagnostic]);
+    } finally {
+      vi.useRealTimers();
+      rmSync(workspace, { recursive: true });
+    }
+  });
+
   it('preserves fresh diagnostics published while a dependency refresh is blocked', async () => {
     vi.useFakeTimers();
     const workspace = tempWorkspace();

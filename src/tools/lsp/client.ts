@@ -1013,11 +1013,17 @@ export class LspClient {
    * their server clients, so a document another session opened must not keep its stale snapshot when
    * the file has changed. Unchanged documents keep their existing version and diagnostics.
    */
-  private async refreshOpenDocument(
-    filePath: string,
-    key: string,
-    onBeforeNotification?: () => void
-  ): Promise<boolean> {
+  private invalidateOpenDocumentDiagnostics(excludeHostUri?: string): void {
+    const excludedKey = excludeHostUri === undefined ? undefined : uriKey(excludeHostUri);
+    for (const hostUri of this.openDocuments.values()) {
+      const diagnosticKey = uriKey(hostUri);
+      if (diagnosticKey === excludedKey) continue;
+      this.diagnostics.delete(diagnosticKey);
+      this.invalidatedDiagnostics.add(diagnosticKey);
+    }
+  }
+
+  private async refreshOpenDocument(filePath: string, key: string): Promise<boolean> {
     const sentText = this.openTexts.get(key);
     const hostUri = this.openDocuments.get(key);
     if (sentText === undefined || hostUri === undefined) return false;
@@ -1035,9 +1041,10 @@ export class LspClient {
     const version = (this.openVersions.get(key) ?? OPEN_DOCUMENT_VERSION) + 1;
     const previousVersion = this.openVersions.get(key);
 
-    // Diagnostics for the old content are stale until the server publishes for the new version. The text and version are
-    // updated before the write is queued so a concurrent request snapshot and outbound write order agree with them.
-    onBeforeNotification?.();
+    // Diagnostics for the old content are stale until the server publishes for the new version. Other open documents
+    // may import this one, so invalidate their cached entries before the change notification as well. The text and
+    // version are updated before the write is queued so a concurrent request snapshot and outbound write order agree.
+    this.invalidateOpenDocumentDiagnostics(hostUri);
     this.diagnostics.delete(uriKey(hostUri));
     this.invalidatedDiagnostics.delete(uriKey(hostUri));
     this.openTexts.set(key, content);
@@ -1101,15 +1108,6 @@ export class LspClient {
    */
   async refreshOpenDocuments(skipFilePath?: string): Promise<void> {
     const skipKey = skipFilePath === undefined ? undefined : documentKey(skipFilePath);
-    // A changed retained document can alter diagnostics for any open importer. Invalidate every retained document's
-    // current cached entry before each change notification; a later diagnostics query requests a fresh publication.
-    const invalidateStaleDiagnostics = () => {
-      for (const hostUri of this.openDocuments.values()) {
-        const diagnosticKey = uriKey(hostUri);
-        this.diagnostics.delete(diagnosticKey);
-        this.invalidatedDiagnostics.add(diagnosticKey);
-      }
-    };
     for (const key of [...this.openDocuments.keys()]) {
       if (key === skipKey) continue;
       await this.queueDocumentOperation(key, async () => {
@@ -1117,11 +1115,11 @@ export class LspClient {
         if (hostUri === undefined) return;
         const filePath = fileURLToPath(hostUri);
         if (!existsSync(filePath)) {
-          invalidateStaleDiagnostics();
+          this.invalidateOpenDocumentDiagnostics(hostUri);
           await this.closeTransientDocument(filePath);
           return;
         }
-        await this.refreshOpenDocument(filePath, key, invalidateStaleDiagnostics);
+        await this.refreshOpenDocument(filePath, key);
       });
     }
   }
