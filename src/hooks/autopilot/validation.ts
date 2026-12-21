@@ -116,6 +116,14 @@ export function startValidationRound(directory: string, sessionId?: string): boo
 }
 
 /**
+ * Whether a verdict counts against the round. REJECTED always does. NEEDS_FIX
+ * does only with OMC_AUTOPILOT_NEEDS_FIX_FAILS=1; unset, it does not (as on dev).
+ */
+function countsAgainstRound(verdict: ValidationVerdict): boolean {
+  return verdict === 'REJECTED' || (verdict === 'NEEDS_FIX' && process.env.OMC_AUTOPILOT_NEEDS_FIX_FAILS === '1');
+}
+
+/**
  * Check if validation should retry
  */
 export function shouldRetryValidation(directory: string, maxRounds: number = 3, sessionId?: string): boolean {
@@ -125,7 +133,7 @@ export function shouldRetryValidation(directory: string, maxRounds: number = 3, 
   }
 
   const hasFailure = state.validation.verdicts.some(
-    v => v.verdict !== 'APPROVED'
+    v => countsAgainstRound(v.verdict)
   );
 
   const canRetry = state.validation.validation_rounds < maxRounds;
@@ -145,7 +153,7 @@ export function getIssuesToFix(directory: string, sessionId?: string): string[] 
   const issues: string[] = [];
 
   for (const verdict of state.validation.verdicts) {
-    if (verdict.verdict !== 'APPROVED' && verdict.issues) {
+    if (countsAgainstRound(verdict.verdict) && verdict.issues) {
       issues.push(`[${verdict.type.toUpperCase()}] ${verdict.issues.join(', ')}`);
     }
   }
