@@ -1790,8 +1790,14 @@ function sedExpressionParts(script) {
       const delim = text[i + 1];
       if (!delim || delim === '\\' || delim === '\n' || delim === '\r') { i++; continue; }
       i += 2;
-      if (!skipToDelimiter(delim, true) || !skipToDelimiter(delim)) break;
+      if (!skipToDelimiter(delim, true)) break;
+      const replacementStart = i;
+      if (!skipToDelimiter(delim)) break;
+      const replacement = text.slice(replacementStart, i - 1);
+      const flagsStart = i;
       while (i < text.length && !space(text[i]) && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r' && text[i] !== 'w' && text[i] !== 'W') i++;
+      const flags = text.slice(flagsStart, i);
+      if (flags.includes('e') && replacement.trim()) commands.push(replacement.trim()); // GNU sed s///e runs the pattern space, here the literal replacement text
       if (text[i] === 'w' || text[i] === 'W') { i++; readFilename(); } // the filename extends to the end of the command, including spaces
       continue;
     }
@@ -1968,28 +1974,32 @@ function writeCheckText(command, depth = 0) {
       inWord = false;
       continue;
     }
-    if (ch === '$' && source[i + 1] === "'") {
-      let end = i + 2;
-      while (end < source.length) {
-        if (source[end] === '\\') { end += 2; continue; }
-        if (source[end] === "'") break;
-        end++;
+    if (ch === '$') {
+      let quoteAt = i + 1;
+      while (source[quoteAt] === '\\' && source[quoteAt + 1] === '\n') quoteAt += 2; // Bash removes a continuation between $ and its quote
+      if (source[quoteAt] === "'") {
+        let end = quoteAt + 1;
+        while (end < source.length) {
+          if (source[end] === '\\') { end += 2; continue; }
+          if (source[end] === "'") break;
+          end++;
+        }
+        if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
+        const value = decodeAnsiCBody(source.slice(quoteAt + 1, end)).replace(/\u0000[\s\S]*$/, ''); // Bash ends the word at the first decoded NUL ($'-n\0e' passes -n), so the flags a program reads are the text before it
+        out += value.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : protectQuoted(value);
+        i = end;
+        inWord = true;
+        continue;
       }
-      if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
-      const value = decodeAnsiCBody(source.slice(i + 2, end)).replace(/\u0000[\s\S]*$/, ''); // Bash ends the word at the first decoded NUL ($'-n\0e' passes -n), so the flags a program reads are the text before it
-      out += value.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : protectQuoted(value);
-      i = end;
-      inWord = true;
-      continue;
-    }
-    if (ch === '$' && source[i + 1] === '"') { // locale quoting ($"bash") is a double-quoted word: the $ is not part of the program name
-      const end = doubleQuoteEnd(source, i + 1);
-      if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
-      const content = source.slice(i + 2, end);
-      out += content.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : doubleQuotedText(content, depth);
-      i = end;
-      inWord = true;
-      continue;
+      if (source[quoteAt] === '"') { // locale quoting ($"bash") is a double-quoted word: the $ is not part of the program name
+        const end = doubleQuoteEnd(source, quoteAt);
+        if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
+        const content = source.slice(quoteAt + 1, end);
+        out += content.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : doubleQuotedText(content, depth);
+        i = end;
+        inWord = true;
+        continue;
+      }
     }
     if (ch === '`') {
       let end = i + 1;
