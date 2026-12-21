@@ -554,6 +554,46 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_PUBLISH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_EXCLUDE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_GBRAIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_NOTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GBRAIN_BIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GBRAIN_SLUG_PREFIX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTION_AUTO_CREATE_PROPERTIES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTION_DATABASE_ID",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTION_TOKEN",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },

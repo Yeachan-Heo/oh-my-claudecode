@@ -853,6 +853,8 @@ omc memory import --from codex --dir <folder> --preview | --sections 1,3 | --con
 - `claude-auto` reads the Claude Code auto memory of the project (or the `autoMemoryDirectory` setting). A source whose real path leaves the projects directory is refused.
 - `watch` reads Markdown files from the folders named in `OMC_MEMORY_WATCH_ROOTS` (separated by the platform path separator). Hidden names, links and files over 64 KiB are skipped; sources are never written.
 - `mem0` and `supermemory` read the provider's HTTP API with `MEM0_API_KEY` or `SUPERMEMORY_API_KEY`. Nothing is sent before the namespace and the key are checked.
+- `gbrain` reads the pages of a gbrain brain through the `gbrain` command (`OMC_GBRAIN_BIN`). Preview by default; `--apply` takes in up to 50 pages (`--limit`, or `--all`). See [MEMORY-PUBLISH.md](MEMORY-PUBLISH.md).
+- `omc memory publish obsidian|drain` publishes wiki pages to an Obsidian vault and drains the queue of the sinks switched on with `OMC_MEMORY_PUBLISH`. See [MEMORY-PUBLISH.md](MEMORY-PUBLISH.md).
 - `codex` reads a Codex memory folder. `--condense` makes one claude call per pack of 8 sections, up to `--max-calls` (default 32) and a 512000-token budget; `--retry` resumes without calling the packs already done.
 - Imported items are wiki pages tagged `imported`; a repeat import stores nothing new.
 

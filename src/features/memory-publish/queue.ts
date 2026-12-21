@@ -1,0 +1,142 @@
+/**
+ * The memory publish queue. A stored wiki page or a new project note becomes one JSON file under
+ * `<omcRoot>/state/memory-publish/queue/`, named `<ms>-<random>.json`. The file lists the sinks that still have to receive it.
+ * Hook processes are short, so the queue lives on disk: an entry outlives the process that wrote it. Each file is written through a
+ * temporary file and a rename, so a drain never reads half an entry. Publishing is off unless `OMC_MEMORY_PUBLISH=1`.
+ */
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { startPublishDrain } from './drainer.js';
+
+export const PUBLISH_SINK_NAMES = ['obsidian', 'gbrain', 'notion'] as const;
+export type PublishSinkName = (typeof PUBLISH_SINK_NAMES)[number];
+
+/** Entries kept on disk per project. Past this the oldest entry is dropped and the drop is logged. */
+export const PUBLISH_QUEUE_MAX = 1000;
+
+const QUEUE_FILE = /^\d{13}-[0-9a-f]{12}\.json$/;
+
+export interface PublishEntry {
+  /** Absolute root of the project the item belongs to. */
+  project: string;
+  /** Key of the item in its project: a wiki filename such as `auth.md`, or `note-<digest>` for a project note. */
+  key: string;
+  kind: 'wiki' | 'note';
+  title: string;
+  /** The Markdown body, without frontmatter. */
+  body: string;
+  tags: string[];
+  sources: string[];
+  /** ISO time the item was stored. */
+  created: string;
+  /** Sinks that still have to receive the entry. */
+  sinks: PublishSinkName[];
+}
+
+/** Whether publishing is on for a project: `OMC_MEMORY_PUBLISH=1` and the project is not in `OMC_MEMORY_PUBLISH_EXCLUDE` (a path or a name). */
+export function publishEnabled(project: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.OMC_MEMORY_PUBLISH !== '1') return false;
+  const excluded = (env.OMC_MEMORY_PUBLISH_EXCLUDE ?? '').split(',').map(part => part.trim()).filter(Boolean);
+  return !excluded.includes(project) && !excluded.includes(basename(project));
+}
+
+/** The sinks whose own switch is on. */
+export function enabledSinks(env: NodeJS.ProcessEnv = process.env): PublishSinkName[] {
+  const sinks: PublishSinkName[] = [];
+  if ((env.OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT ?? '').trim() !== '') sinks.push('obsidian');
+  if (env.OMC_MEMORY_PUBLISH_GBRAIN === '1') sinks.push('gbrain');
+  if (env.OMC_MEMORY_PUBLISH_NOTION === '1') sinks.push('notion');
+  return sinks;
+}
+
+export function publishQueueDir(project: string): string {
+  return join(getOmcRoot(project), 'state', 'memory-publish', 'queue');
+}
+
+/** The queue file names of a project, oldest first. */
+export function listPublishQueue(project: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(publishQueueDir(project));
+  } catch {
+    return [];
+  }
+  return names.filter(name => QUEUE_FILE.test(name)).sort();
+}
+
+/** The entry in one queue file, or null when the file is not an entry. */
+export function readPublishEntry(dir: string, name: string): PublishEntry | null {
+  try {
+    const parsed = JSON.parse(readFileSync(join(dir, name), 'utf8')) as Partial<PublishEntry>;
+    if (typeof parsed.key !== 'string' || typeof parsed.project !== 'string' || !Array.isArray(parsed.sinks)) return null;
+    return parsed as PublishEntry;
+  } catch {
+    return null;
+  }
+}
+
+let lastStamp = 0;
+
+/** Strictly increasing millisecond stamp within this process, so names sort in the order of their writes. */
+function nextStamp(): string {
+  lastStamp = Math.max(Date.now(), lastStamp + 1);
+  return String(lastStamp).padStart(13, '0');
+}
+
+function trimQueue(dir: string): void {
+  const names = readdirSync(dir).filter(name => QUEUE_FILE.test(name)).sort();
+  for (const name of names.slice(0, Math.max(0, names.length - PUBLISH_QUEUE_MAX))) {
+    rmSync(join(dir, name), { force: true });
+    console.error(`[memory-publish] queue full (${PUBLISH_QUEUE_MAX} entries), dropped the oldest entry ${name}`);
+  }
+}
+
+/**
+ * Queues entries for the sinks that are switched on. Nothing is written when publishing is off, the project is excluded or no sink
+ * is on. A failed queue write is logged and never reaches the caller: the page or note is already stored.
+ */
+export function enqueuePublish(project: string, entries: Omit<PublishEntry, 'sinks'>[], env: NodeJS.ProcessEnv = process.env): void {
+  const sinks = enabledSinks(env);
+  if (entries.length === 0 || sinks.length === 0 || !publishEnabled(project, env)) return;
+  try {
+    const dir = publishQueueDir(project);
+    mkdirSync(dir, { recursive: true });
+    for (const entry of entries) {
+      const name = `${nextStamp()}-${randomBytes(6).toString('hex')}.json`;
+      atomicWriteFileSync(join(dir, name), `${JSON.stringify({ ...entry, sinks })}\n`);
+    }
+    trimQueue(dir);
+    startPublishDrain(project, env);
+  } catch (error) {
+    console.error(`[memory-publish] could not queue ${entries.length} entries: ${error instanceof Error ? error.message : 'unknown error'}`);
+  }
+}
+
+export interface ProjectNote {
+  timestamp: number;
+  source: string;
+  category: string;
+  content: string;
+}
+
+/** The key of a project note: a digest of the note, so the same note always gets the same key. */
+export function projectNoteKey(note: ProjectNote): string {
+  return `note-${createHash('sha256').update(`${note.timestamp}\n${note.source}\n${note.category}\n${note.content}`).digest('hex').slice(0, 16)}`;
+}
+
+/** A project note as the publish queue sees it. */
+export function projectNoteEntry(project: string, note: ProjectNote): Omit<PublishEntry, 'sinks'> {
+  return {
+    project,
+    key: projectNoteKey(note),
+    kind: 'note',
+    title: note.content.split('\n')[0].slice(0, 120) || note.category,
+    body: note.content,
+    tags: [note.category],
+    sources: [note.source],
+    created: Number.isFinite(note.timestamp) ? new Date(note.timestamp).toISOString() : '',
+  };
+}

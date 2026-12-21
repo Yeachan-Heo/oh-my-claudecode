@@ -11,6 +11,7 @@ import { atomicWriteJson } from '../../lib/atomic-write.js';
 import { realpathSync } from 'fs';
 import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import { lockPathFor, withFileLock, type FileLockOptions } from '../../lib/file-lock.js';
+import { enqueuePublish, projectNoteEntry, projectNoteKey, publishEnabled } from '../../features/memory-publish/queue.js';
 
 /**
  * Get the path to the project memory file
@@ -105,13 +106,27 @@ export async function saveProjectMemory(projectRoot: string, memory: ProjectMemo
   try {
     // Ensure .omc directory exists
     await fs.mkdir(omcDir, { recursive: true });
+    const added = publishEnabled(projectRoot) ? await newCustomNotes(memoryPath, memory) : [];
 
     // Write memory file atomically to prevent corruption on crash
     await atomicWriteJson(memoryPath, memory);
+    enqueuePublish(projectRoot, added.map(note => projectNoteEntry(projectRoot, note)));
   } catch (error) {
     // Silently fail - we don't want to break the session
     console.error('Failed to save project memory:', error);
   }
+}
+
+/** The notes of `memory` that the file at `memoryPath` does not hold yet. An unreadable file holds none. */
+async function newCustomNotes(memoryPath: string, memory: ProjectMemory): Promise<ProjectMemory['customNotes']> {
+  let held = new Set<string>();
+  try {
+    const previous = parseProjectMemory(await fs.readFile(memoryPath, 'utf-8'));
+    held = new Set((previous?.customNotes ?? []).map(note => projectNoteKey(note)));
+  } catch {
+    // No file yet: every note is new.
+  }
+  return memory.customNotes.filter(note => !held.has(projectNoteKey(note)));
 }
 
 /** Default lock options for project memory operations */

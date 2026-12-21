@@ -18,6 +18,7 @@ import { existsSync, readFileSync, readdirSync, unlinkSync, mkdirSync } from 'fs
 import { join, resolve, sep } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { enqueuePublish } from '../../features/memory-publish/queue.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescapeYamlString, unquoteYamlScalar } from '../../utils/frontmatter.js';
 import {
@@ -282,6 +283,16 @@ export function writePageUnsafe(root: string, page: WikiPage): void {
   const filePath = safeWikiPath(wikiDir, page.filename);
   if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
   atomicWriteFileSync(filePath, serializePage(page));
+  enqueuePublish(root, [{
+    project: root,
+    key: page.filename,
+    kind: 'wiki',
+    title: page.frontmatter.title,
+    body: page.content,
+    tags: page.frontmatter.tags,
+    sources: page.frontmatter.sources,
+    created: page.frontmatter.created,
+  }]);
 }
 
 /** Delete a wiki page. MUST be called inside withWikiLock. */

@@ -1,0 +1,125 @@
+/**
+ * Drains the publish queue into the sinks. Each sink runs its own loop over the entries that name it, oldest first. The entry files are
+ * rewritten or removed only after every loop has finished, so two loops never edit one file.
+ */
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import {
+  listPublishQueue,
+  publishQueueDir,
+  readPublishEntry,
+  type PublishEntry,
+  type PublishSinkName,
+} from './queue.js';
+
+/** Retries after the first attempt of one entry. */
+export const PUBLISH_MAX_RETRIES = 5;
+/** First wait before a retry, doubled on each attempt. */
+export const PUBLISH_BASE_BACKOFF_MS = 1_000;
+/** Ceiling on one backoff wait. */
+export const PUBLISH_MAX_BACKOFF_MS = 60_000;
+/** A Retry-After hint is honored up to this, then clamped. */
+export const PUBLISH_MAX_RETRY_AFTER_MS = 5 * 60_000;
+
+export type PublishResult =
+  | { kind: 'done' }
+  | { kind: 'skip'; reason: string }
+  | { kind: 'retry'; reason: string; retryAfterMs?: number }
+  | { kind: 'stop'; reason: string };
+
+export interface PublishSink {
+  readonly name: PublishSinkName;
+  publish(entry: PublishEntry): Promise<PublishResult>;
+}
+
+export interface DrainOptions {
+  sleep?: (ms: number) => Promise<void>;
+  log?: (line: string) => void;
+  maxRetries?: number;
+}
+
+export interface DrainReport {
+  published: number;
+  skipped: number;
+  /** A sink that stopped, with the reason. Its entries stay queued. */
+  stopped: Partial<Record<PublishSinkName, string>>;
+}
+
+const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Publishes the queued entries with the given sinks. An entry leaves the queue once no sink still names it. */
+export async function drainPublishQueue(project: string, sinks: PublishSink[], options: DrainOptions = {}): Promise<DrainReport> {
+  const sleep = options.sleep ?? defaultSleep;
+  const log = options.log ?? (line => console.error(line));
+  const maxRetries = options.maxRetries ?? PUBLISH_MAX_RETRIES;
+  const dir = publishQueueDir(project);
+  const names = listPublishQueue(project);
+  const entries = new Map<string, PublishEntry>();
+  for (const name of names) {
+    const entry = readPublishEntry(dir, name);
+    if (entry) entries.set(name, entry);
+    else {
+      rmSync(join(dir, name), { force: true });
+      log(`[memory-publish] removed an unreadable queue file ${name}`);
+    }
+  }
+
+  const report: DrainReport = { published: 0, skipped: 0, stopped: {} };
+  // outcome[sink][name]: 'done' or 'skip' once the sink is finished with the entry.
+  const outcomes = new Map<PublishSinkName, Map<string, 'done' | 'skip'>>();
+
+  await Promise.all(sinks.map(async sink => {
+    const finished = new Map<string, 'done' | 'skip'>();
+    outcomes.set(sink.name, finished);
+    for (const [name, entry] of entries) {
+      if (!entry.sinks.includes(sink.name)) continue;
+      const outcome = await publishWithRetry(sink, entry, maxRetries, sleep, log);
+      if (outcome.kind === 'stop') {
+        report.stopped[sink.name] = outcome.reason;
+        log(`[memory-publish] ${sink.name} stopped: ${outcome.reason}; the remaining entries stay queued`);
+        return;
+      }
+      finished.set(name, outcome.kind);
+    }
+  }));
+
+  for (const [name, entry] of entries) {
+    const remaining = entry.sinks.filter(sink => !outcomes.get(sink)?.has(name));
+    for (const sink of entry.sinks) {
+      const outcome = outcomes.get(sink)?.get(name);
+      if (outcome === 'done') report.published += 1;
+      if (outcome === 'skip') report.skipped += 1;
+    }
+    if (remaining.length === 0) {
+      rmSync(join(dir, name), { force: true });
+    } else if (remaining.length !== entry.sinks.length) {
+      atomicWriteFileSync(join(dir, name), `${JSON.stringify({ ...entry, sinks: remaining })}\n`);
+    }
+  }
+  return report;
+}
+
+async function publishWithRetry(
+  sink: PublishSink,
+  entry: PublishEntry,
+  maxRetries: number,
+  sleep: (ms: number) => Promise<void>,
+  log: (line: string) => void,
+): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'stop'; reason: string }> {
+  for (let attempt = 0; ; attempt++) {
+    const result = await sink.publish(entry);
+    if (result.kind === 'done') return { kind: 'done' };
+    if (result.kind === 'stop') return { kind: 'stop', reason: result.reason };
+    if (result.kind === 'skip') {
+      log(`[memory-publish] ${sink.name} skipped ${entry.key}: ${result.reason}`);
+      return { kind: 'skip' };
+    }
+    if (attempt >= maxRetries) {
+      log(`[memory-publish] ${sink.name} gave up on ${entry.key} after ${maxRetries} retries: ${result.reason}`);
+      return { kind: 'skip' };
+    }
+    const backoff = Math.min(PUBLISH_BASE_BACKOFF_MS * 2 ** attempt, PUBLISH_MAX_BACKOFF_MS);
+    await sleep(result.retryAfterMs !== undefined ? Math.min(result.retryAfterMs, PUBLISH_MAX_RETRY_AFTER_MS) : backoff);
+  }
+}

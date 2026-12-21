@@ -1,0 +1,193 @@
+/**
+ * The publish queue: entries on disk, the drain with its retries, and the hooks that queue a stored page or note.
+ */
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writePage } from '../../../hooks/wiki/storage.js';
+import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
+import type { ProjectMemory } from '../../../hooks/project-memory/types.js';
+import { drainPublishQueue, type PublishResult, type PublishSink } from '../drain.js';
+import {
+  PUBLISH_QUEUE_MAX,
+  enabledSinks,
+  enqueuePublish,
+  listPublishQueue,
+  publishQueueDir,
+  type PublishEntry,
+} from '../queue.js';
+
+vi.mock('../drainer.js', async importOriginal => ({ ...(await importOriginal<typeof import('../drainer.js')>()), startPublishDrain: () => {} }));
+
+let project: string;
+
+function entry(key: string, overrides: Partial<PublishEntry> = {}): Omit<PublishEntry, 'sinks'> {
+  return {
+    project,
+    key,
+    kind: 'wiki',
+    title: `Title of ${key}`,
+    body: `Body of ${key}`,
+    tags: ['auth'],
+    sources: ['session-1'],
+    created: '2026-12-18T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function fakeSink(name: PublishEntry['sinks'][number], results: PublishResult[] = []): PublishSink & { calls: string[] } {
+  const calls: string[] = [];
+  return {
+    name,
+    calls,
+    async publish(item) {
+      calls.push(item.key);
+      return results.shift() ?? { kind: 'done' };
+    },
+  };
+}
+
+const noSleep = async (_ms: number): Promise<void> => {};
+
+beforeEach(() => {
+  project = mkdtempSync(join(tmpdir(), 'omc-publish-queue-'));
+  // A git repository gives each fixture its own state root; a plain directory shares one with every other plain directory.
+  execFileSync('git', ['init', '-q', project]);
+  vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
+  vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', '/unused/vault');
+  vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', '');
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  rmSync(project, { recursive: true, force: true });
+});
+
+describe('publish queue hooks', () => {
+  it('queues both stored wiki pages, one file each, for the sinks that are switched on', () => {
+    writePage(project, { filename: 'auth.md', frontmatter: { title: 'Auth', tags: ['auth'], created: '2026-12-18T00:00:00.000Z', updated: '2026-12-18T00:00:00.000Z', sources: [], links: [], category: 'architecture', confidence: 'high', schemaVersion: 1 }, content: 'Tokens live in cookies.\n' });
+    writePage(project, { filename: 'billing.md', frontmatter: { title: 'Billing', tags: [], created: '2026-12-18T00:00:00.000Z', updated: '2026-12-18T00:00:00.000Z', sources: [], links: [], category: 'reference', confidence: 'high', schemaVersion: 1 }, content: 'Invoices monthly.\n' });
+    const names = listPublishQueue(project);
+    expect(names).toHaveLength(2);
+    const queued = names.map(name => JSON.parse(readFileSync(join(publishQueueDir(project), name), 'utf8')) as PublishEntry);
+    expect(queued.map(item => item.key).sort()).toEqual(['auth.md', 'billing.md']);
+    expect(queued[0].sinks).toEqual(['obsidian']);
+  });
+
+  it('writes no queue directory while publishing is off', () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH', '');
+    writePage(project, { filename: 'auth.md', frontmatter: { title: 'Auth', tags: [], created: '2026-12-18T00:00:00.000Z', updated: '2026-12-18T00:00:00.000Z', sources: [], links: [], category: 'reference', confidence: 'high', schemaVersion: 1 }, content: 'x\n' });
+    expect(existsSync(publishQueueDir(project))).toBe(false);
+  });
+
+  it('skips an excluded project by path or by name', () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', `other,${project}`);
+    enqueuePublish(project, [entry('a.md')]);
+    expect(existsSync(publishQueueDir(project))).toBe(false);
+  });
+
+  it('queues a new project note and not a note that was already saved', async () => {
+    const note = { timestamp: 1_700_000_000_000, source: 'manual' as const, category: 'decision', content: 'Use SQLite.' };
+    const memory = { version: '1.0.0', projectRoot: project, lastScanned: Date.now(), customNotes: [note], userDirectives: [], hotPaths: [] } as unknown as ProjectMemory;
+    await saveProjectMemory(project, memory);
+    expect(listPublishQueue(project)).toHaveLength(1);
+    const again = { ...memory, customNotes: [note, { ...note, content: 'Use Postgres.', timestamp: 1_700_000_100_000 }] } as ProjectMemory;
+    await saveProjectMemory(project, again);
+    const names = listPublishQueue(project);
+    expect(names).toHaveLength(2);
+    const last = JSON.parse(readFileSync(join(publishQueueDir(project), names[1]), 'utf8')) as PublishEntry;
+    expect(last.kind).toBe('note');
+    expect(last.body).toBe('Use Postgres.');
+  });
+});
+
+describe('enqueuePublish', () => {
+  it('queues a sink list taken from the switches that are on', () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_GBRAIN', '1');
+    expect(enabledSinks()).toEqual(['obsidian', 'gbrain']);
+    enqueuePublish(project, [entry('a.md')]);
+    const queued = JSON.parse(readFileSync(join(publishQueueDir(project), listPublishQueue(project)[0]), 'utf8')) as PublishEntry;
+    expect(queued.sinks).toEqual(['obsidian', 'gbrain']);
+  });
+
+  it('keeps 50 entries written in parallel batches, one file per entry', () => {
+    for (let batch = 0; batch < 5; batch++) {
+      enqueuePublish(project, Array.from({ length: 10 }, (_, index) => entry(`page-${batch}-${index}.md`)));
+    }
+    expect(listPublishQueue(project)).toHaveLength(50);
+  });
+
+  it('drops the oldest entry past the cap and logs it', () => {
+    enqueuePublish(project, Array.from({ length: PUBLISH_QUEUE_MAX + 1 }, (_, index) => entry(`page-${index}.md`)));
+    expect(listPublishQueue(project)).toHaveLength(PUBLISH_QUEUE_MAX);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('dropped the oldest entry'));
+  });
+
+  it('keeps the write of the page when the queue cannot be written', () => {
+    writeFileSync(join(project, '.omc'), 'not a directory');
+    expect(() => enqueuePublish(project, [entry('a.md')])).not.toThrow();
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('could not queue'));
+  });
+});
+
+describe('drainPublishQueue', () => {
+  it('publishes every entry once and empties the queue', async () => {
+    enqueuePublish(project, [entry('a.md'), entry('b.md')]);
+    const sink = fakeSink('obsidian');
+    await drainPublishQueue(project, [sink], { sleep: noSleep });
+    expect(sink.calls).toEqual(['a.md', 'b.md']);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
+  it('retries a failing sink with waits of 1 s and 2 s', async () => {
+    enqueuePublish(project, [entry('a.md')]);
+    const sink = fakeSink('obsidian', [{ kind: 'retry', reason: 'busy' }, { kind: 'retry', reason: 'busy' }]);
+    const waits: number[] = [];
+    await drainPublishQueue(project, [sink], { sleep: async ms => { waits.push(ms); } });
+    expect(sink.calls).toHaveLength(3);
+    expect(waits).toEqual([1000, 2000]);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
+  it('honours Retry-After and gives up after the retry limit', async () => {
+    enqueuePublish(project, [entry('a.md')]);
+    const hint: PublishResult = { kind: 'retry', reason: 'slow', retryAfterMs: 0 };
+    const sink = fakeSink('obsidian', Array.from({ length: 10 }, () => hint));
+    const waits: number[] = [];
+    await drainPublishQueue(project, [sink], { sleep: async ms => { waits.push(ms); } });
+    expect(sink.calls).toHaveLength(6);
+    expect(waits).toEqual([0, 0, 0, 0, 0]);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
+  it('stops a sink on a stop result and keeps its entries queued', async () => {
+    enqueuePublish(project, [entry('a.md'), entry('b.md')]);
+    const sink = fakeSink('obsidian', [{ kind: 'stop', reason: 'gbrain binary missing' }]);
+    await drainPublishQueue(project, [sink], { sleep: noSleep });
+    expect(sink.calls).toEqual(['a.md']);
+    expect(listPublishQueue(project)).toHaveLength(2);
+  });
+
+  it('keeps an entry for a sink that was not given to this drain', async () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_GBRAIN', '1');
+    enqueuePublish(project, [entry('a.md')]);
+    const sink = fakeSink('obsidian');
+    await drainPublishQueue(project, [sink], { sleep: noSleep });
+    expect(listPublishQueue(project)).toHaveLength(1);
+    const remaining = JSON.parse(readFileSync(join(publishQueueDir(project), listPublishQueue(project)[0]), 'utf8')) as PublishEntry;
+    expect(remaining.sinks).toEqual(['gbrain']);
+  });
+
+  it('removes an unreadable queue file and publishes the rest', async () => {
+    enqueuePublish(project, [entry('a.md')]);
+    writeFileSync(join(publishQueueDir(project), '9999999999999-000000000000.json'), '{not json');
+    const sink = fakeSink('obsidian');
+    await drainPublishQueue(project, [sink], { sleep: noSleep });
+    expect(sink.calls).toEqual(['a.md']);
+    expect(readdirSync(publishQueueDir(project))).toEqual([]);
+  });
+});

@@ -87,6 +87,7 @@ import { sessionImportCommand } from './commands/session-import.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
+import { registerMemoryPublishCommands } from './commands/memory-publish.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import {
   backupCompareCommand,
@@ -1552,6 +1553,7 @@ memorySkillsCmd
 
 registerMemoryCorpusCommand(memoryCmd);
 registerMemoryBundleCommands(memoryCmd);
+registerMemoryPublishCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 
 memorySkillsCmd
