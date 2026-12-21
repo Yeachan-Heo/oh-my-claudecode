@@ -2345,6 +2345,20 @@ async function spawnV2Worker(
       };
       throw enriched;
     }
+    if (isWorkerBinaryAttestationRefusal(error)) {
+      if (!(await settleOwnedPaneTermination(ownership))) {
+        const enriched =
+          error instanceof Error
+            ? (error as StartupLaunchError)
+            : (new Error(String(error)) as StartupLaunchError);
+        enriched.unresolvedLaunch = {
+          name: opts.workerName,
+          paneId,
+          provider: opts.agentType,
+        };
+        throw enriched;
+      }
+    }
     throw error;
   }
   const inboxTriggerMessage = buildStartupInboxTrigger(
@@ -2994,6 +3008,11 @@ function workerBinaryAttestationRefused(
   }
 }
 
+function isPublishedRecoveryPaneSplitMarker(name: string): boolean {
+  if (!name.endsWith(".json")) return false;
+  return isSafeRecoveryRequestId(name.slice(0, -".json".length));
+}
+
 /**
  * Whether this recovery has a split marker, i.e. a pane it split and has not yet proven stopped or carried. Null when
  * the marker directory cannot be read for a reason other than ENOENT, which keeps the caller's failure transient.
@@ -3009,7 +3028,7 @@ async function recoveryPaneSplitsExist(
       TeamPaths.recoveryPaneSplits(input.teamName, recoveryId),
     ),
   ).then(
-    (markers) => markers.length > 0,
+    (markers) => markers.some(isPublishedRecoveryPaneSplitMarker),
     (error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? false : null),
   );
 }
@@ -3167,6 +3186,7 @@ async function readRecoveryPaneSplits(
   if (!names) return null;
   const splits: Array<{ paneAttemptId: string; paneId: string }> = [];
   for (const name of names) {
+    if (!isPublishedRecoveryPaneSplitMarker(name)) continue;
     const text = await readFile(join(dir, name), "utf8").catch(() => null);
     if (text === null) return null;
     let record: unknown;
@@ -3178,7 +3198,7 @@ async function readRecoveryPaneSplits(
     const splitRecord = parseRecoveryPaneSplit(record);
     if (!splitRecord) return null;
     const markerPath = join(dir, name);
-    const paneAttemptId = name.replace(/\.json$/, "");
+    const paneAttemptId = name.slice(0, -".json".length);
     const paneId =
       splitRecord.pane_id ??
       unpersistedRecoveryPaneIds.get(markerPath) ??

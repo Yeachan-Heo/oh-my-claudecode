@@ -6060,6 +6060,97 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('settles a post-split refusal surface before startup rollback on cmux', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        cwd = await mkdtempFixture('omc-runtime-v2-binary-attest-split-');
+        const binDir = join(cwd, 'bin');
+        const binaryPath = join(binDir, 'codex');
+        await mkdir(binDir, { recursive: true });
+        await writeFile(binaryPath, '#!/bin/sh\nexit 0\n', 'utf-8');
+        await chmod(binaryPath, 0o755);
+        await chmod(binDir, 0o755);
+        modelContractMocks.resolveValidatedBinaryPath.mockReturnValue(binaryPath);
+        mocks.createTeamSession.mockResolvedValueOnce({
+          sessionName: 'cmux:workspace-1',
+          leaderPaneId: 'cmux-leader-1',
+          workerPaneIds: [],
+          sessionMode: 'split-pane',
+        });
+        mocks.cmuxSplitPaneId = 'cmux-worker-1';
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          const split = await splitDefault(...args);
+          await writeFile(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n', 'utf-8');
+          await chmod(`${binaryPath}.new`, 0o755);
+          await rename(`${binaryPath}.new`, binaryPath);
+          return split;
+        });
+        const { startTeamV2 } = await import('../runtime-v2.js');
+        await expect(startTeamV2({
+          teamName: 'dispatch-team',
+          workerCount: 1,
+          agentTypes: ['codex'],
+          tasks: [{ subject: 'Dispatch test', description: 'Attest the split pane.' }],
+          cwd,
+        })).rejects.toThrow('worker_binary_attestation_failed:codex:binary_replaced');
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(
+          expect.objectContaining({ provider: 'cmux', paneId: 'cmux-worker-1' }),
+        );
+        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('retains a post-split refusal surface when its settlement cannot be verified', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        cwd = await mkdtempFixture('omc-runtime-v2-binary-attest-split-unsettled-');
+        const binDir = join(cwd, 'bin');
+        const binaryPath = join(binDir, 'codex');
+        await mkdir(binDir, { recursive: true });
+        await writeFile(binaryPath, '#!/bin/sh\nexit 0\n', 'utf-8');
+        await chmod(binaryPath, 0o755);
+        await chmod(binDir, 0o755);
+        modelContractMocks.resolveValidatedBinaryPath.mockReturnValue(binaryPath);
+        mocks.createTeamSession.mockResolvedValueOnce({
+          sessionName: 'cmux:workspace-1',
+          leaderPaneId: 'cmux-leader-1',
+          workerPaneIds: [],
+          sessionMode: 'split-pane',
+        });
+        mocks.cmuxSplitPaneId = 'cmux-worker-1';
+        mocks.getWorkerLiveness.mockResolvedValue('alive');
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          const split = await splitDefault(...args);
+          await writeFile(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n', 'utf-8');
+          await chmod(`${binaryPath}.new`, 0o755);
+          await rename(`${binaryPath}.new`, binaryPath);
+          return split;
+        });
+        const { startTeamV2 } = await import('../runtime-v2.js');
+        await expect(startTeamV2({
+          teamName: 'dispatch-team',
+          workerCount: 1,
+          agentTypes: ['codex'],
+          tasks: [{ subject: 'Dispatch test', description: 'Retain the unverified surface.' }],
+          cwd,
+        })).rejects.toThrow(/^worker_cleanup_incomplete$/);
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('dispatch-team')), 'utf8'));
+        expect(config.workers[0]).toMatchObject({ name: 'worker-1', pane_id: 'cmux-worker-1' });
+        const evidence = JSON.parse(await readFile(absPath(cwd, TeamPaths.root('dispatch-team') + '/startup-failure.json'), 'utf8'));
+        expect(evidence.rollback_error).toBe('worker_cleanup_incomplete:worker-1:missing_launch_attempt_id');
+        expect(evidence.launch_attempts).toContainEqual(
+          expect.objectContaining({ worker: 'worker-1', pane_id: 'cmux-worker-1', provider: 'codex' }),
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('ends a codex recovery whose binary was replaced after the worker launched with worker_binary_attestation_failed', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
@@ -7327,6 +7418,63 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it.each([
+      { label: 'recovery-id', overrides: { recovery_id: 'foreign-recovery-id' } },
+      { label: 'worker-name', overrides: { worker_name: 'worker-2' } },
+      { label: 'replacement-generation', overrides: { replacement_generation: 2 } },
+      { label: 'pane-attempt-directory', overrides: { pane_attempt_id: 'foreign-gate-attempt' } },
+    ])('does not settle from a foreign persisted gate refusal terminal ($label)', async ({ label, overrides }) => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery(`foreign-gate-${label}`);
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        await mkdir(join(task2Path, '..'), { recursive: true });
+        await writeFile(task2Path, JSON.stringify({
+          id: '2',
+          subject: 'Late ordinary claim',
+          description: 'Claimed before the owner crash.',
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 1,
+          claim: {
+            owner: 'worker-1',
+            token: `foreign-gate-claim-${label}`,
+            leased_until: '2099-01-01T00:00:00.000Z',
+          },
+          created_at: new Date().toISOString(),
+        }));
+        const terminalPath = absPath(
+          cwd,
+          `${TeamPaths.recoveryRun(fixture.teamName, fixture.recoveryId, 'durable-gate-attempt')}.terminal`,
+        );
+        await mkdir(join(terminalPath, '..'), { recursive: true });
+        await writeFile(terminalPath, JSON.stringify({
+          recovery_id: fixture.recoveryId,
+          worker_name: 'worker-1',
+          replacement_generation: 1,
+          pane_attempt_id: 'durable-gate-attempt',
+          launch_attempt_id: 'attempt-worker-1',
+          launch_nonce: 'nonce-worker-1',
+          outcome: 'binary_attestation_failed',
+          cleanup_verified: true,
+          provider_pid: null,
+          error: 'worker_binary_attestation_failed:codex:binary_replaced',
+          written_at: new Date().toISOString(),
+          ...overrides,
+        }));
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'recovery_checkpoint_missing' });
+        expect(existsSync(absPath(cwd, TeamPaths.recoveryRefusalSettlement(fixture.teamName, fixture.recoveryId)))).toBe(false);
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'in_progress', owner: 'worker-1' });
+        expect(task.claim).toBeDefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('keeps gate-side refusal settlement transient when claim signatures churn through every pass', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       let churning = false;
@@ -7652,6 +7800,33 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
         expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
         expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('ignores unpublished temporary split markers when refusing attestation', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('temp-split-marker');
+        await replaceCodexBinary(binaryPath);
+        const splitDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitDir, { recursive: true });
+        const tempMarker = join(
+          splitDir,
+          'abandoned-gate-attempt.json.1234.00000000-0000-4000-8000-000000000000.tmp',
+        );
+        await writeFile(tempMarker, '{"schema_version":1,"pane_id":', 'utf8');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(existsSync(tempMarker)).toBe(true);
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
       } finally {
         vi.unstubAllEnvs();
       }
