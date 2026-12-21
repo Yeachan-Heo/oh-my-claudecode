@@ -1267,6 +1267,19 @@ describe('errorSeriesKey', () => {
     expect(exit(heredocPatternLiteral)).not.toBe(exit(heredocPatternLiteral.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
     const heredocValueNormalized = "echo banner; v='$(printf foo  bar)x'; cat <<EOF\n${v:-$(printf foo  bar)}\nEOF\nfalse";
     expect(exit(heredocValueNormalized)).toBe(exit(heredocValueNormalized.replace(':-$(printf foo  bar)', ':-$(printf foo bar)')));
+    const backtickHeredocInner = 'echo banner; printf "%s\\n" "`cat <<EOF\n\\$(printf "%s" "\\\\$(printf foo  bar)")\nEOF\n`"; false';
+    expect(exit(backtickHeredocInner)).not.toBe(exit(backtickHeredocInner.replace('foo  bar', 'foo bar')));
+    const ambiguousHeredoc = 'echo banner; cat <<EOF\nab\\\nEOF\nfoo  bar\nEOF\nfalse';
+    expect(exit(ambiguousHeredoc)).not.toBe(exit(ambiguousHeredoc.replace('foo  bar', 'foo bar')));
+    expect(exit(ambiguousHeredoc)).toBe(exit(ambiguousHeredoc.replace('echo banner;', 'echo   banner;')));
+    const ambiguousStripHeredoc = 'echo banner; cat <<-EOF\nab\\\n\tEOF\nfoo  bar\n\tEOF\nfalse';
+    expect(exit(ambiguousStripHeredoc)).not.toBe(exit(ambiguousStripHeredoc.replace('foo  bar', 'foo bar')));
+    const heredocParamProcSub = 'echo banner; unset v; cat <<EOF\n${v:-<(printf x)}\nEOF\nfalse';
+    expect(exit(heredocParamProcSub)).not.toBe(exit(heredocParamProcSub.replace('printf x', 'printf  x')));
+    const heredocCaseArm = 'echo banner; cat <<EOF\n$(case x in x) printf "%s" \'$(printf foo  bar)\' ;; esac)\nEOF\nfalse';
+    expect(exit(heredocCaseArm)).not.toBe(exit(heredocCaseArm.replace('foo  bar', 'foo bar')));
+    const heredocCaseExec = 'echo banner; cat <<EOF\n$(case x in x) printf "%s" $(printf foo  bar) ;; esac)\nEOF\nfalse';
+    expect(exit(heredocCaseExec)).toBe(exit(heredocCaseExec.replace('foo  bar', 'foo bar')));
   });
 
   it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {

@@ -343,10 +343,34 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   } else {
     try {
       const parsed = tokenizeBash(command);
+      const logicalHeredocEnd = (heredoc) => {
+        if (heredoc.quoted || !(heredoc.body ?? '').endsWith('\\\n')) return heredoc.end;
+        let pos = heredoc.start;
+        let lineStart = pos;
+        let line = '';
+        while (pos < command.length) {
+          if (command[pos] === '\\' && command[pos + 1] === '\n') {
+            pos += 2;
+            continue;
+          }
+          if (command[pos] === '\n') {
+            const logicalLine = heredoc.strip ? line.replace(/^\t+/, '') : line;
+            if (logicalLine === heredoc.delimiter) return lineStart;
+            line = '';
+            pos++;
+            lineStart = pos;
+            continue;
+          }
+          line += command[pos];
+          pos++;
+        }
+        return command.length;
+      };
       for (const heredoc of parsed.heredocs) {
         if (heredoc.end > heredoc.start) {
-          literalSpans.set(heredoc.start, heredoc.end);
-          if (!heredoc.quoted) unquotedHeredocSpans.set(heredoc.start, heredoc.end);
+          const hEnd = logicalHeredocEnd(heredoc);
+          literalSpans.set(heredoc.start, hEnd);
+          if (!heredoc.quoted) unquotedHeredocSpans.set(heredoc.start, hEnd);
         }
       }
       const joinedLiteral = (token) => (token.type === 'word'
@@ -612,6 +636,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
                 backtickHeredocSpans.add(hStart);
               }
             }
+            for (const heredocPart of heredoc.parts ?? []) visitPart(heredocPart, childToCommand, false);
           }
           scanList(part.tokens, childToCommand);
         } else {
@@ -623,10 +648,14 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
               literalSpans.set(hStart, hEnd);
               if (!heredoc.quoted) unquotedHeredocSpans.set(hStart, hEnd);
             }
+            for (const heredocPart of heredoc.parts ?? []) visitPart(heredocPart, toCommand, false);
           }
         }
         if (Array.isArray(part.parts)) for (const nested of part.parts) visitPart(nested, toCommand, false);
       };
+      for (const heredoc of parsed.heredocs) {
+        for (const heredocPart of heredoc.parts ?? []) visitPart(heredocPart, (pos) => pos, false);
+      }
       scanList(parsed.tokens, (pos) => pos);
     } catch {
       // Unreadable shell text is still normalized as plain words.
@@ -1145,14 +1174,15 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           const close = findSubstitutionEnd(next, '(');
           if (close < end) {
             const raw = command.slice(next + 1, close);
-            result += '$(' + (command[next + 1] === '(' ? normalizeArithmeticChild(raw) : normalizeChild(raw)) + ')';
+            const childRaw = backtickContext ? unescapeBacktickChild(raw) : raw;
+            result += '$(' + (command[next + 1] === '(' ? normalizeArithmeticChild(childRaw) : normalizeChild(childRaw)) + ')';
             j = close;
             continue;
           }
         } else if (command[next] === '{') {
           const close = findSubstitutionEnd(next, '{');
           if (close < end) {
-            result += '${' + normalizeParameterChildren(next + 1, close) + '}';
+            result += '${' + normalizeParameterChildren(next + 1, close, 'double') + '}';
             j = close;
             continue;
           }
