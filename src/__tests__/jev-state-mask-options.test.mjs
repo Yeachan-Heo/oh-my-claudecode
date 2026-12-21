@@ -1313,6 +1313,21 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('normalizes continued parentheses of a function declaration', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `command $(f(${slash}${newline}) case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(f(${slash}${newline}) case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps process substitution bounds out of quoted heredoc data', () => {
+    const newline = String.fromCharCode(10);
+    const input = `curl $(cat >/dev/null <<'EOF'${newline}<(case x in)${newline}EOF${newline}printf https://example.com/${newline}) -U user:${SECRET}`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('truncates ANSI-C coprocess names at a decoded NUL', () => {
     const slash = String.fromCharCode(92);
     for (const name of [`NAME${slash}0-`, `NAME${slash}x00-`, `NAME${slash}u0000-`, `NAME${slash}U00000000-`, `NAME${slash}c@-`]) {

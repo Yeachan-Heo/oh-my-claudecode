@@ -390,6 +390,16 @@ function lexShell(text) {
   };
   // The `(` `{` or `'` of a `$(`, `${` or $'` opener, with escaped newlines between it and the `$` joined away
   const dollarOpenerAt = (at, limit = n) => skipContinuations(at + 1, limit);
+  // A run of blanks whose escaped newlines are joined away, as Bash reads `f(\` newline `)` and `f()` alike
+  const blanksWithContinuations = (from, to, blanks = /[ \t\n\r]/) => {
+    for (let p = from; p < to;) {
+      if (blanks.test(text[p])) { p++; continue; }
+      const next = skipContinuations(p, to);
+      if (next === p) return false;
+      p = next;
+    }
+    return true;
+  };
   const caseTerminatorEnd = (at, limit = n) => {
     if (text[at] !== ';') return -1;
     const p = skipContinuations(at + 1, limit);
@@ -892,12 +902,12 @@ function lexShell(text) {
       if (ch === '<' || ch === '>') {
         const p = skipContinuations(k + 1, end);
         if (p < end && text[p] === '(') {
-          open(GROUP, p);
-          const close = flatCloseParen(p, end, false, false);
-          if (close < end && text[close] === ')') {
-            recordNestedSubs(p + 1, close);
-            shut(close);
-            k = close + 1;
+          const closeAt = flatCloseParen(p, end, false, false);
+          if (closeAt < end && text[closeAt] === ')') {
+            open(GROUP, p);
+            recordNestedSubs(p + 1, closeAt);
+            shut(closeAt);
+            k = closeAt + 1;
           } else {
             k = end;
           }
@@ -1662,7 +1672,7 @@ function lexShell(text) {
         state.commandStart = true;
         state.atWordStart = true;
       } else if (kind === SUB || kind === GROUP) {
-        const isFunction = kind === GROUP && !state.arrayData && state.groupOpen >= 0 && /^\s*$/.test(text.slice(state.groupOpen + 1, i))
+        const isFunction = kind === GROUP && !state.arrayData && state.groupOpen >= 0 && blanksWithContinuations(state.groupOpen + 1, i)
           && beforeParenIsWord(state.groupOpen);
         shut(i);
         if (shellStates.length > 1) shellStates.pop();
@@ -2600,7 +2610,7 @@ function lexShell(text) {
         inArrayData = saved ? Boolean(saved.parentArrayData) : false;
         if (saved?.substitution && pendingHeredocs.length > 1) pendingHeredocs.pop();
         if (depth === 0) return j;
-        const isFunction = saved && !saved.substitution && !saved.arrayEntry && !saved.dataGroup && saved.openAt > 0 && /^[ \t]*$/.test(text.slice(saved.openAt + 1, j))
+        const isFunction = saved && !saved.substitution && !saved.arrayEntry && !saved.dataGroup && saved.openAt > 0 && blanksWithContinuations(saved.openAt + 1, j, /[ \t]/)
           && beforeParenIsWord(saved.openAt);
         if (isFunction) {
           commandStart = true;
