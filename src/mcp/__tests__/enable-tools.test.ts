@@ -138,11 +138,8 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
   const GROUPS_WITHOUT_TOOLS = [
     'sqlite',
-    'archive',
     'conflict',
     'telegram',
-    'codegraph',
-    'hindsight',
     'ssh',
     'image',
   ];
