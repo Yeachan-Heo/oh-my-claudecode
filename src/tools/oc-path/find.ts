@@ -3,7 +3,7 @@
  * Ported from openclaw extensions/oc-path/src/oc-path/find.ts (MIT License): the JSON, JSONC and JSONL walkers.
  */
 
-import { isAlias, isMap, isScalar, isSeq, type Document, type Node, type Pair } from "yaml";
+import { isMap, isScalar, isSeq, type Document, type Node, type Pair } from "yaml";
 import type { AstBlock, AstItem, MdAst } from "./ast.js";
 import { walkMdFrontmatter } from "./find-md-frontmatter.js";
 import type { OnMatch, Slot, SlotSub, WalkContext } from "./find-types.js";
@@ -92,7 +92,6 @@ export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[]
       if (ast.doc.contents !== null) {
         yamlDoc = ast.doc;
         yamlWalkVisits = 0;
-        yamlAliasTargets = new Map();
         try {
           yamlOps.walk(ast.doc.contents, subs, 0, [], context);
         } finally {
@@ -431,9 +430,6 @@ let yamlDoc: Document | undefined;
  */
 const MAX_YAML_WALK_VISITS = 100_000;
 let yamlWalkVisits = 0;
-/** The target of each alias node, resolved once per findOcPaths call (yaml resolves an alias by scanning the document). */
-let yamlAliasTargets = new Map<unknown, Node | null>();
-
 /** derefYamlNode for the yaml walker; every visited child counts against the per-call budget. */
 function derefFindNode(node: unknown): Node | null {
   yamlWalkVisits += 1;
@@ -443,15 +439,7 @@ function derefFindNode(node: unknown): Node | null {
       "OC_PATH_WALK_LIMIT",
     );
   }
-  if (!isAlias(node)) {
-    return derefYamlNode(yamlDoc, node);
-  }
-  let target = yamlAliasTargets.get(node);
-  if (target === undefined) {
-    target = derefYamlNode(yamlDoc, node);
-    yamlAliasTargets.set(node, target);
-  }
-  return target;
+  return derefYamlNode(yamlDoc, node);
 }
 
 const yamlOps: WalkOps<Node> = {
@@ -526,7 +514,12 @@ function yamlScalarToText(value: unknown): string | null {
   if (typeof scalar === "string") {
     return scalar;
   }
-  if (typeof scalar === "number" || typeof scalar === "boolean") {
+  if (typeof scalar === "number") {
+    // Number rounds an unsafe integer; compare predicates against the token the document spells, as JSONC does.
+    const unsafe = !Number.isFinite(scalar) || (Number.isInteger(scalar) && !Number.isSafeInteger(scalar));
+    return unsafe && value.source !== undefined ? value.source : String(scalar);
+  }
+  if (typeof scalar === "boolean") {
     return String(scalar);
   }
   if (scalar === null) {

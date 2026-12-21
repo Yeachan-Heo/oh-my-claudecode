@@ -29,9 +29,28 @@ export function resolveYamlOcPath(ast: YamlAst, path: OcPath): YamlOcPathMatch |
   return walkNode(ast.doc, ast.doc.contents, segments, 0, []);
 }
 
+/**
+ * Alias targets cached per document: yaml resolves an alias by scanning the document, so re-resolving the same alias
+ * for every find match would cost one document scan per match.
+ */
+const aliasTargetsByDoc = new WeakMap<Document, WeakMap<object, Node | null>>();
+
 export function derefYamlNode(doc: Document | undefined, node: unknown): Node | null {
   if (isAlias(node)) {
-    return doc === undefined ? null : (node.resolve(doc) ?? null);
+    if (doc === undefined) {
+      return null;
+    }
+    let targets = aliasTargetsByDoc.get(doc);
+    if (targets === undefined) {
+      targets = new WeakMap();
+      aliasTargetsByDoc.set(doc, targets);
+    }
+    let target = targets.get(node);
+    if (target === undefined) {
+      target = node.resolve(doc) ?? null;
+      targets.set(node, target);
+    }
+    return target;
   }
   return (node as Node | null) ?? null;
 }

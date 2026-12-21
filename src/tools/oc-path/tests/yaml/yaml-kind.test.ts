@@ -228,4 +228,19 @@ describe("YAML", () => {
     const matches = findOcPaths(ast, path("**/label"));
     expect(matches.map(({ path: p }) => p.section)).toEqual(["root", "root.self"]);
   });
+
+  it("resolves an alias once per document when finding its children", () => {
+    const keys = Array.from({ length: 2000 }, (_, i) => `  k${i}: ${i}`).join("\n");
+    const ast = parseYaml(`defaults: &d\n${keys}\ncopy: *d\n`);
+    const alias = ast.doc.get("copy", true) as { resolve: (doc: unknown) => unknown };
+    const original = alias.resolve.bind(alias);
+    let scans = 0;
+    alias.resolve = (doc: unknown) => {
+      scans += 1;
+      return original(doc);
+    };
+    const matches = findOcPaths(ast, path("copy/*"));
+    expect(matches).toHaveLength(2000);
+    expect(scans).toBe(1);
+  });
 });

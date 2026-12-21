@@ -330,6 +330,19 @@ describe("numeric predicates", () => {
   });
 });
 
+describe("YAML unsafe numeric predicates", () => {
+  const ast = parseYaml(
+    "rows:\n  - id: 9007199254740993\n    name: big\n  - id: 9007199254740992\n    name: rounded\n",
+  );
+
+  it("compares unsafe integers by their source token, not the rounded number", () => {
+    expect(leafValues(find(ast, "oc://config.yaml/rows/[id=9007199254740993]/name"))).toEqual(["big"]);
+    expect(leafValues(find(ast, "oc://config.yaml/rows/[id=9007199254740992]/name"))).toEqual([
+      "rounded",
+    ]);
+  });
+});
+
 describe("findOcPaths — Markdown", () => {
   const md = parseMd("## Tools\n\n- foo: a\n- foo: b\n- bar: c\n");
 
