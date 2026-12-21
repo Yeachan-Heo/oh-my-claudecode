@@ -72,7 +72,8 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
   });
 
   it('appends the next day without repeating the header', () => {
-    const out = join(root, 'first.csv');
+    const out = join(root, 'append-next-day.csv');
+    writeFileSync(out, `${CSV_HEADER}\n2026-12-16,4,3,0,,2\n`);
     const result = runCollector(okDir, ['--out', out, '--date', '2026-12-17']);
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
@@ -151,6 +152,22 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
+  });
+
+  it('excludes merged responses with missing or exclusive-end timestamps', () => {
+    const excludeDir = join(root, 'gh-exclude-merged');
+    writeFakeGh(excludeDir, {
+      open: [],
+      merged: [
+        { number: 40, state: 'MERGED', createdAt: '2026-12-10T00:00:00Z', mergedAt: '2026-12-10T05:00:00Z' },
+        { number: 41, state: 'MERGED', createdAt: '2026-12-15T00:00:00Z', mergedAt: '2026-12-17T00:00:00Z' },
+        { number: 42, state: 'MERGED', createdAt: '2026-12-15T00:00:00Z', mergedAt: null },
+      ],
+    });
+    const out = join(root, 'exclude-merged.csv');
+    const result = runCollector(excludeDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,0,1,5,2']);
   });
 
   it('uses the middle value for an odd number of merged pull requests', () => {
@@ -698,6 +715,31 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(seriesA)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(readRows(seriesB)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(seriesA).not.toBe(seriesB);
+  });
+
+  it('defaults to the local date when --date is omitted', () => {
+    const out = join(root, 'default-date.csv');
+    const argsLog = join(root, 'default-date.log');
+    const wrapper = join(root, 'fixed-clock.mjs');
+    writeFileSync(
+      wrapper,
+      `const RealDate = Date;\nclass FixedDate extends RealDate {\n  constructor(...args) {\n    if (args.length === 0) super('2026-12-16T12:00:00Z');\n    else super(...args);\n  }\n  static now() { return new RealDate('2026-12-16T12:00:00Z').getTime(); }\n}\nglobalThis.Date = FixedDate;\nawait import(${JSON.stringify(pathToFileURL(COLLECTOR).href)});\n`,
+    );
+    const result = spawnSync(process.execPath, [wrapper, '--out', out], {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        TZ: 'UTC',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    const lines = readFileSync(argsLog, 'utf8').split('\n');
+    expect(lines.find((line) => line.startsWith('pr list ') && line.includes('--state merged')))
+      .toContain('--search merged:2026-12-10..2026-12-16');
   });
 
   it('exits 2 for malformed dates and invalid timestamps without querying gh', () => {
