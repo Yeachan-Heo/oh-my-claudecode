@@ -63,6 +63,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 |-----------|-------|---------|
 | `ai-slop-cleaner/SKILL.md` | ai-slop-cleaner | Regression-safe cleanup workflow for AI-generated code slop |
 | `agent-doc-discipline/SKILL.md` | agent-doc-discipline | Writing-time discipline for agent-facing documents |
+| `actions-audit/SKILL.md` | actions-audit | Manual audit of staged scripts and GitHub Actions workflows: 18-point checklist, fixes only the staged diff, ends with [APPROVED] or [REJECTED] |
 | `drydock/SKILL.md` | drydock | Shipyard harness scaffold: 4-pillar shared environment, two faces seeded on day one (CLAUDE.md + GLOSSARY.md), other surfaces on first use, with --check drift audit |
 | `harbor/SKILL.md` | harbor | Shipyard intake gate: sweeps external issues and PRs, verifies claims, hands the maintainer a signature docket |
 | `loft/SKILL.md` | loft | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions prose cannot settle |
@@ -89,6 +90,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `remember/SKILL.md` | remember | Review reusable project knowledge and decide what belongs in project memory, notepad, or durable docs |
 | `self-improve/SKILL.md` | self-improve | Autonomous evolutionary code improvement engine with tournament selection |
 | `wiki/SKILL.md` | wiki | LLM Wiki — persistent markdown knowledge base that compounds across sessions |
+| `standup/SKILL.md` | standup | Cross-branch standup: one explore agent per worktree or PR talks in a shared room file until the branches agree on one consolidation plan; read-only |
 
 ### Domain Skills
 

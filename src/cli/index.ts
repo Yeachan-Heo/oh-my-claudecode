@@ -47,6 +47,7 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
@@ -66,6 +67,7 @@ import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { moaCommand, MOA_HELP } from './commands/moa.js';
 import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
   teleportCommand,
@@ -86,6 +88,7 @@ import { intakeCommand } from './commands/intake.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1144,6 +1147,8 @@ waitCmd
     });
   });
 
+program.addCommand(escalateCommand());
+
 
 /**
  * Teleport command - Quick worktree creation
@@ -1517,6 +1522,9 @@ planCmd
     planAttestCommand(file, options);
   });
 
+// Named Claude Code sessions driven from the shell (omc term run, init, info).
+registerTermCommand(program);
+
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
 
@@ -1821,6 +1829,21 @@ program
   .addHelpText('after', `\n${TOOLPRUNE_HELP}`)
   .action((args: string[]) => {
     process.exitCode = toolpruneCommand(args ?? []);
+  });
+
+/**
+ * Mixture-of-agents presets of the provider proxy (claude-moa-<preset>)
+ */
+program
+  .command('moa')
+  .description('Mixture-of-agents presets of the provider proxy')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'moa subcommand arguments')
+  .addHelpText('after', `\n${MOA_HELP}`)
+  .action((args: string[]) => {
+    moaCommand(args ?? []);
   });
 
 /**
