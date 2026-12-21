@@ -572,7 +572,11 @@ async function reclaimStaleLock(lock: string, deadline: number): Promise<void> {
   }
 }
 
-async function withFileLock<T>(dir: string, file: string, fn: () => T): Promise<T> {
+interface LockFence {
+  owned(): boolean;
+}
+
+async function withFileLock<T>(dir: string, file: string, fn: (fence: LockFence) => T): Promise<T> {
   const lock = join(dir, `${file}.lock`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
@@ -593,8 +597,17 @@ async function withFileLock<T>(dir: string, file: string, fn: () => T): Promise<
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
     if (locked) {
+      const fence: LockFence = {
+        owned: () => {
+          try {
+            return readFileSync(lock, 'utf8') === token;
+          } catch {
+            return false;
+          }
+        },
+      };
       try {
-        return fn();
+        return fn(fence);
       } finally {
         await releaseOwnedLock(lock, token);
       }
@@ -614,7 +627,7 @@ async function withFileLock<T>(dir: string, file: string, fn: () => T): Promise<
 async function publishIfLatest(dir: string, file: string, claim: FetchClaim, text: string): Promise<boolean> {
   if (latestFetch.get(file) !== claim.seq) return false;
   try {
-    return await withFileLock(dir, file, () => {
+    return await withFileLock(dir, file, (fence) => {
       // Another process may have published a later-started fetch while this one was running; never roll it back.
       const existing = readStoredView(dir, file);
       const existingStarted = existing?.fetchStartedAt ?? existing?.fetchedAt;
@@ -628,6 +641,8 @@ async function publishIfLatest(dir: string, file: string, claim: FetchClaim, tex
           return false;
         }
       }
+      // A paused owner may have lost its expired lock to a reclaimer; do not write through a stale fence.
+      if (!fence.owned()) return false;
       writeStoredView(dir, file, { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, fetchOrder: claim.order, text });
       return true;
     });

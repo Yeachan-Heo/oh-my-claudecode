@@ -293,6 +293,55 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(existsSync(reap)).toBe(false);
   });
 
+  it('bounds expired-sweep lock timeout and preserves the contended record', async () => {
+    process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = '1';
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    writeFileSync(
+      path,
+      JSON.stringify({ fetchedAt: T0, fetchStartedAt: T0, fetchOrder: '1', text: 'expired contended record' }),
+    );
+    vi.setSystemTime(T0 + 2 * 60 * 60 * 1000);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    writeFileSync(lock, 'held-writer', { mode: 0o600 });
+    const started = performance.now();
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const elapsed = performance.now() - started;
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(result.isError).toBeFalsy();
+    expect(elapsed).toBeGreaterThan(1_500);
+    expect(elapsed).toBeLessThan(7_000);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('could not remove a stored view: timed out waiting for the view cache lock'),
+    );
+    const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
+    expect(stored.text).toBe('expired contended record');
+  });
+
+  it('reports expiry removal failures to stderr and still returns the live result', async () => {
+    process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = '1';
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    rmSync(path, { force: true });
+    mkdirSync(path);
+    writeFileSync(join(path, 'keep'), 'contended');
+    vi.setSystemTime(T0 + 2 * 60 * 60 * 1000);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const started = performance.now();
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const elapsed = performance.now() - started;
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(result.isError).toBeFalsy();
+    expect(elapsed).toBeLessThan(2_000);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('could not remove a stored view:'));
+    expect(readFileSync(join(path, 'keep'), 'utf8')).toBe('contended');
+  });
+
   it('bounds the main-lock wait and preserves the live result without overwriting the contended record', async () => {
     await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
     const [file] = cachedFiles();
