@@ -35,7 +35,7 @@ export interface NotifySendOptions {
 
 export interface NotifySendDeps {
   config: NotificationConfig | null;
-  /** Checks a --file path and returns the path to read; a refusal throws. Absent: the path is read as given. */
+  /** Checks a --file path and returns the path to read; a refusal throws. Used only when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1. */
   checkFile?(path: string): string;
   readFile(path: string): string;
   readStdin(): Promise<string>;
@@ -82,7 +82,7 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
       body = options.message;
     } else if (options.file !== undefined) {
       if (options.file === '-' && deps.stdinIsTTY) return refuse('no message: stdin is a terminal and no text was given.');
-      body = options.file === '-' ? await deps.readStdin() : deps.readFile(deps.checkFile ? deps.checkFile(options.file) : options.file);
+      body = options.file === '-' ? await deps.readStdin() : deps.readFile(filePathToRead(options.file, deps));
     } else if (deps.stdinIsTTY) {
       return refuse('no message: pass a message, --file, or pipe the text on stdin.');
     } else {
@@ -133,6 +133,11 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
     return { code: sent ? 0 : 1, stdout: [JSON.stringify({ results: jsonResults })], stderr };
   }
   return { code: sent ? 0 : 1, stdout: options.quiet ? [] : stdout, stderr };
+}
+
+/** The --file path to read: checked against the project only when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1, else read as given. */
+function filePathToRead(path: string, deps: NotifySendDeps): string {
+  return deps.checkFile && process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT === '1' ? deps.checkFile(path) : path;
 }
 
 async function readAllStdin(): Promise<string> {
