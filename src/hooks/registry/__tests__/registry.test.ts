@@ -208,10 +208,14 @@ describe('hook registry — selection and ordering', () => {
     );
     expect(bashPermission.map((e) => e.entrypoint)).toEqual([
       'permission-handler.mjs',
+      'session-events.mjs',
     ]);
     expect(
-      selectApplicableEntries(registry, 'PermissionRequest', 'Edit'),
-    ).toEqual([]);
+      selectApplicableEntries(registry, 'PermissionRequest', 'Edit').map((e) => e.entrypoint),
+    ).toEqual(['session-events.mjs']);
+    expect(
+      selectApplicableEntries(registry, 'Notification', 'idle_prompt').map((e) => e.entrypoint),
+    ).toEqual(['session-events.mjs']);
   });
 
   it('treats a pipe-separated matcher as a list of tool names', () => {
