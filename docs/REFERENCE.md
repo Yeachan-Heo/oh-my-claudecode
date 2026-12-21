@@ -1531,6 +1531,16 @@ stopomc
 
 > **Note**: `render_mermaid` is registered only when `mermaid` is named in `OMC_ENABLE_TOOLS` (default off). The result is capped at 16 KB and each successful render writes `.omc/artifacts/mermaid/<hash>.txt`. See [MCP Tools — Mermaid](./TOOLS.md#mermaid) for arguments, limits and the artifact footer.
 
+### Hindsight Tools (opt-in)
+
+| Tool                | Status                           | Description |
+| ------------------- | -------------------------------- | ----------- |
+| `hindsight_recall`  | ✅ Implemented (off by default) | Searches the Hindsight memory bank for memories that match a query and returns them as framed untrusted text. |
+| `hindsight_retain`  | ✅ Implemented (off by default) | Stores a memory in the Hindsight bank, with an optional context. |
+| `hindsight_reflect` | ✅ Implemented (off by default) | Asks the Hindsight server to answer a question from the stored memories and returns the answer as framed untrusted text. |
+
+> **Note**: The Hindsight tools are registered only when the opt-in `hindsight` group is enabled with `OMC_ENABLE_TOOLS=hindsight` and `OMC_HINDSIGHT_URL` names the server (`OMC_HINDSIGHT_API_KEY`, `OMC_HINDSIGHT_BANK` and `OMC_HINDSIGHT_TIMEOUT_MS` are optional). See [MCP Tools — Hindsight](./TOOLS.md#hindsight) for configuration, limits and the 8 MiB reply cap; `OMC_DISABLE_TOOLS=hindsight` hides the tools again.
+
 ### CodeGraph Tool (opt-in)
 
 | Tool        | Status                         | Description                                                                                                                                                    |
