@@ -1753,6 +1753,20 @@ function settledStep(step) {
   return step.catch(() => null);
 }
 
+// Notice that switches wait for a decision. dist/notifications/index.js exports an async wrapper that checks
+// OMC_WHATS_NEW_NOTICE before loading the whats-new feature, so the optional dependency graph stays lazy while the notice
+// is off. The env check comes first here too, so the module is not loaded while the notice is off. Importing the barrel does
+// not read the ledger, which the whats-new test pins. A failure adds nothing.
+async function whatsNewNoticeMessage() {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
+  try {
+    const mod = await import(pathToFileURL(join(__dirname, '..', 'dist', 'notifications', 'index.js')).href);
+    return typeof mod.whatsNewNotice === 'function' ? await mod.whatsNewNotice() : '';
+  } catch {
+    return '';
+  }
+}
+
 async function projectMemorySummaryMessage(directory, projectMemoryModules) {
   try {
     const summary = await resolveProjectMemorySummary(directory, projectMemoryModules);
@@ -1812,6 +1826,7 @@ async function main() {
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
+        await whatsNewNoticeMessage(),
         beads,
       ].filter(Boolean));
       if (additionalContext || noWorkspaceMessage) {
@@ -2349,7 +2364,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);

@@ -54,6 +54,9 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { kmCommand } from './commands/km.js';
+import { docsExportCommand } from './commands/docs-export.js';
+import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
 import {
   jevOnnxDownloadCommand,
   jevOnnxInstallRuntimeCommand,
@@ -241,6 +244,23 @@ program
   .addHelpText('after', `\n${ASK_USAGE}`)
   .action(async (args: string[]) => {
     await askCommand(args || []);
+  });
+
+// Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
+const docsCmd = program
+  .command('docs')
+  .description('Document tools');
+
+docsCmd
+  .command('export <file>')
+  .description('Export a Markdown file to PPTX, DOCX, PDF or Markdown with a local pandoc')
+  .requiredOption('--to <format>', 'Output format: pptx, docx, pdf or md')
+  .option('--out <path>', 'Output file; its extension must match --to (default: next to the input)')
+  .option('--reference-doc <file>', 'Reference document for the pptx or docx styles')
+  .option('--force', 'Replace an existing output file')
+  .addHelpText('after', `\nRequires pandoc on PATH. PDF also needs typst (preferred) or xelatex.\nExamples:\n  $ omc docs export notes.md --to pptx\n  $ omc docs export notes.md --to pdf --out out/notes.pdf --force`)
+  .action((file: string, options: { to: string; out?: string; referenceDoc?: string; force?: boolean }) => {
+    process.exit(docsExportCommand(file, options));
   });
 
 
@@ -1534,6 +1554,77 @@ planCmd
   .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
   .action((file: string, options: { checkboxOnly?: boolean }) => {
     planAttestCommand(file, options);
+  });
+
+// Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
+const kmCmd = program
+  .command('km')
+  .description('Knowledge Work context mode of this project: dev, knowledge or auto');
+
+kmCmd
+  .command('on')
+  .description('Use the knowledge context for this project')
+  .addHelpText('after', `
+Examples:
+  $ omc km on                                   Store the knowledge mode`)
+  .action(() => {
+    process.exit(kmCommand('on'));
+  });
+
+kmCmd
+  .command('off')
+  .description('Use the dev context for this project')
+  .addHelpText('after', `
+Examples:
+  $ omc km off                                  Store the dev mode`)
+  .action(() => {
+    process.exit(kmCommand('off'));
+  });
+
+kmCmd
+  .command('auto')
+  .description('Decide the context from each prompt and the project files')
+  .addHelpText('after', `
+Examples:
+  $ omc km auto                                 Store the auto mode`)
+  .action(() => {
+    process.exit(kmCommand('auto'));
+  });
+
+kmCmd
+  .command('status')
+  .description('Show the stored mode and whether OMC_KNOWLEDGE_MODE is on')
+  .addHelpText('after', `
+Examples:
+  $ omc km status                               Show the mode and the switch`)
+  .action(() => {
+    process.exit(kmCommand('status'));
+  });
+
+// Switches that wait for a decision (features/whats-new): list them, or record the answer.
+const whatsNewCmd = program
+  .command('whats-new')
+  .description('List switches that wait for your decision, or record on|off|later for one')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc whats-new                         List the switches that wait for a decision
+  $ omc whats-new --json                  Output the list as JSON
+  $ omc whats-new record OMC_JEV on       Write the switch to settings.json and stop asking`)
+  .action(async (_options, command) => {
+    const result = whatsNewList({ json: command.optsWithGlobals().json ?? false });
+    (result.exitCode === 0 ? console.log : console.error)(result.output);
+    process.exit(result.exitCode);
+  });
+
+whatsNewCmd
+  .command('record <id> <decision>')
+  .description('Record your answer for one switch: on (writes it to settings.json), off, or later')
+  .option('--force', 'With on: overwrite the value the switch already has in settings.json')
+  .action(async (id: string, decision: string, options: { force?: boolean }) => {
+    const result = whatsNewRecord({ id, decision, force: options.force === true });
+    (result.exitCode === 0 ? console.log : console.error)(result.output);
+    process.exit(result.exitCode);
   });
 
 // Named Claude Code sessions driven from the shell (omc term run, init, info).
