@@ -8,23 +8,16 @@
 
 import { createHash, randomBytes } from 'crypto';
 import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from 'fs';
-import { homedir } from 'os';
-import { join, resolve } from 'path';
-import { runGhProcess } from './gh-process.js';
+import { join } from 'path';
+import { credentialAuthKey, normalizeGhHost, resolveAuth, type ViewCredential } from './github-view-auth.js';
 import { atomicWriteJsonSync } from './atomic-write.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 
+export { credentialAuthKey, normalizeGhHost };
+export type { ViewCredential };
 
 export type ViewKind = 'issue' | 'pr' | 'pr-diff';
 export type ViewStatus = 'fresh' | 'stale' | 'miss' | 'disabled';
-
-export interface ViewCredential {
-  /** The highest-precedence token variable for the target host; the fetch subprocess is bound to this token. */
-  variable: 'GH_TOKEN' | 'GH_ENTERPRISE_TOKEN';
-  token: string;
-  /** The resolved target host, pinned as GH_HOST so an unqualified repository cannot drift to another host. */
-  host: string;
-}
 
 export interface ViewRequest {
   repo: string;
@@ -56,9 +49,6 @@ interface StoredView {
 const DEFAULT_SOFT_TTL_SEC = 300;
 const DEFAULT_HARD_TTL_SEC = 7 * 24 * 60 * 60;
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
-const GH_TOKEN_TIMEOUT_MS = 5_000;
-const PUBLIC_TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN'] as const;
-const ENTERPRISE_TOKEN_VARIABLES = ['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
 const VIEW_FILE = /^[0-9a-f]{64}\.json$/;
 
 let lastSweepAt: number | undefined;
@@ -87,323 +77,6 @@ function hardTtlMs(): number {
 function cacheDir(): string {
   const pluginData = process.env.CLAUDE_PLUGIN_DATA;
   return pluginData ? join(pluginData, 'github-cache') : getGlobalOmcStatePath('github-cache');
-}
-
-function ghConfigDir(cwd: string): string {
-  if (process.env.GH_CONFIG_DIR) return resolve(cwd, process.env.GH_CONFIG_DIR);
-  if (process.env.XDG_CONFIG_HOME) return join(resolve(cwd, process.env.XDG_CONFIG_HOME), 'gh');
-  const appData = process.env.AppData ?? process.env.APPDATA;
-  if (process.platform === 'win32' && appData) return join(resolve(cwd, appData), 'GitHub CLI');
-  return join(homedir(), '.config', 'gh');
-}
-
-function readHostsFile(cwd: string): string | undefined {
-  try {
-    return readFileSync(join(ghConfigDir(cwd), 'hosts.yml'), 'utf8');
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * The token of the active gh account when the target host has no token environment variable. gh may keep the token in
- * the system keyring, so the hosts file alone does not identify the credential: a replaced token must change the
- * fingerprint.
- */
-async function activeGhToken(host: string, cwd: string): Promise<string | undefined> {
-  try {
-    const stdout = await runGhProcess(['auth', 'token', '--hostname', host], {
-      timeoutMs: GH_TOKEN_TIMEOUT_MS,
-      maxBufferBytes: 1024 * 1024,
-      cwd,
-    });
-    const token = stdout.trim();
-    return token || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * gh's canonical host: subdomains of github.com and github.localhost use the base host, and a ghe.com tenant keeps
- * its first tenant label (the last three labels). Ports, trailing dots and other hosts are left as they are.
- */
-export function normalizeGhHost(host: string): string {
-  const lower = host.toLowerCase();
-  if (lower === 'github.com' || lower.endsWith('.github.com')) return 'github.com';
-  if (lower === 'github.localhost' || lower.endsWith('.github.localhost')) return 'github.localhost';
-  if (lower.endsWith('.ghe.com')) {
-    const labels = lower.split('.');
-    return labels.slice(-3).join('.');
-  }
-  return lower;
-}
-
-/** The host key of a top-level YAML mapping line, with comments and quoted keys handled. */
-function yamlTopLevelKey(line: string): string | undefined {
-  if (!line || /^\s/.test(line) || line.startsWith('#') || line === '---' || line === '...') return undefined;
-  let key = '';
-  let index = 0;
-  const quote = line[0];
-  if (quote === '"') {
-    index = 1;
-    let closed = false;
-    while (index < line.length) {
-      if (line[index] === '\\') {
-        index += 2;
-        continue;
-      }
-      if (line[index] === '"') {
-        closed = true;
-        break;
-      }
-      index += 1;
-    }
-    if (!closed) return undefined;
-    const raw = line.slice(0, index + 1);
-    try {
-      const decoded: unknown = JSON.parse(raw);
-      if (typeof decoded !== 'string') return undefined;
-      key = decoded;
-    } catch {
-      // YAML-only escape in a double-quoted key: treat as unsupported and disable reuse
-      return undefined;
-    }
-    index += 1;
-    while (line[index] === ' ' || line[index] === '\t') index += 1;
-    if (line[index] !== ':') return undefined;
-    index += 1;
-  } else if (quote === "'") {
-    index = 1;
-    let closed = false;
-    while (index < line.length) {
-      const ch = line[index];
-      if (ch === "'") {
-        if (line[index + 1] === "'") {
-          key += "'";
-          index += 2;
-          continue;
-        }
-        index += 1;
-        closed = true;
-        break;
-      }
-      key += ch;
-      index += 1;
-    }
-    if (!closed) return undefined;
-    while (line[index] === ' ' || line[index] === '\t') index += 1;
-    if (line[index] !== ':') return undefined;
-    index += 1;
-  } else {
-    const separator = line.search(/:(?:[ \t]|$)/);
-    if (separator <= 0) return undefined;
-    key = line.slice(0, separator).trimEnd();
-    index = separator + 1;
-  }
-  if (!key || key.startsWith('#') || !/^[\w.-]+(?::\d+)?$/.test(key)) return undefined;
-  return key;
-}
-
-function jsonTopLevelKeys(text: string): string[] | undefined {
-  let index = 0;
-  const skipSpace = (): void => {
-    while (/\s/.test(text[index] ?? '')) index += 1;
-  };
-  const scanString = (): string | undefined => {
-    const start = index;
-    if (text[index] !== '"') return undefined;
-    index += 1;
-    while (index < text.length) {
-      if (text[index] === '\\') {
-        index += 2;
-        continue;
-      }
-      if (text[index] === '"') {
-        index += 1;
-        try {
-          const value: unknown = JSON.parse(text.slice(start, index));
-          return typeof value === 'string' ? value : undefined;
-        } catch {
-          return undefined;
-        }
-      }
-      index += 1;
-    }
-    return undefined;
-  };
-  skipSpace();
-  if (text[index] !== '{') return undefined;
-  index += 1;
-  const keys: string[] = [];
-  skipSpace();
-  if (text[index] === '}') return keys;
-  for (;;) {
-    skipSpace();
-    const key = scanString();
-    if (key === undefined) return undefined;
-    keys.push(key);
-    skipSpace();
-    if (text[index] !== ':') return undefined;
-    index += 1;
-    let depth = 0;
-    for (;;) {
-      skipSpace();
-      const ch = text[index];
-      if (ch === undefined) return undefined;
-      if (ch === '"') {
-        if (scanString() === undefined) return undefined;
-        continue;
-      }
-      if (ch === '{' || ch === '[') {
-        depth += 1;
-        index += 1;
-        continue;
-      }
-      if (ch === '}' || ch === ']') {
-        if (depth === 0) {
-          if (ch === '}') return keys;
-          return undefined;
-        }
-        depth -= 1;
-        index += 1;
-        continue;
-      }
-      if (ch === ',' && depth === 0) {
-        index += 1;
-        break;
-      }
-      index += 1;
-    }
-  }
-}
-
-/**
- * The top-level host names of a gh hosts.yml document. A compact JSON root mapping is supported; any other
- * unsupported YAML form returns undefined so that credential reuse is disabled rather than guessed.
- */
-function configuredHosts(hosts: string): string[] | undefined {
-  const text = hosts.replace(/^\uFEFF/, '');
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-  let flowText = trimmed;
-  while (/^---(\s|$)/.test(flowText)) flowText = flowText.slice(3).trimStart();
-  if (flowText.startsWith('{')) {
-    try {
-      const parsed: unknown = JSON.parse(flowText);
-      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const keys = jsonTopLevelKeys(flowText);
-        if (keys === undefined || new Set(keys).size !== keys.length) return undefined;
-        return keys.map(normalizeGhHost);
-      }
-    } catch {
-      // unsupported flow-style YAML: fall through to disable reuse
-    }
-    return undefined;
-  }
-  if (flowText.startsWith('[')) return undefined;
-  const lines = text.split(/\r?\n/);
-  const entries: Array<{ indent: number; text: string }> = [];
-  let hasContent = false;
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    const trimmedStart = line.trimStart();
-    if (!trimmedStart || trimmedStart.startsWith('#')) continue;
-    const marker = /^(---|\.\.\.)(?=\s|$)/.exec(trimmedStart);
-    if (marker) {
-      const rest = trimmedStart.slice(3).trim();
-      if (rest && !rest.startsWith('#')) return undefined;
-      if (hasContent) {
-        if (marker[1] === '---') return undefined;
-        const hasMore = lines.slice(index + 1).some((next) => {
-          const trimmedNext = next.trimStart();
-          return trimmedNext && !trimmedNext.startsWith('#');
-        });
-        if (hasMore) return undefined;
-      }
-      continue;
-    }
-    hasContent = true;
-    entries.push({ indent: line.length - trimmedStart.length, text: trimmedStart });
-  }
-  if (entries.length === 0) return [];
-  const rootIndent = Math.min(...entries.map((entry) => entry.indent));
-  const names: string[] = [];
-  for (const entry of entries) {
-    if (entry.indent > rootIndent) continue;
-    const key = yamlTopLevelKey(entry.text);
-    if (key === undefined) return undefined;
-    names.push(normalizeGhHost(key));
-  }
-  return names;
-}
-
-/** gh's default host: GH_HOST, else the only configured host in hosts.yml, else github.com. */
-function defaultGhHost(hosts: string[]): string {
-  if (process.env.GH_HOST) return normalizeGhHost(process.env.GH_HOST);
-  return hosts.length === 1 ? hosts[0] : 'github.com';
-}
-
-/** The host of a `[HOST/]OWNER/REPO` repository, or gh's default host when none is given. */
-function targetHost(repo: string | undefined, hosts: string[]): string {
-  const parts = repo?.split('/') ?? [];
-  if (parts.length === 3 && parts[0]) return normalizeGhHost(parts[0]);
-  return defaultGhHost(hosts);
-}
-
-/** gh treats github.com, its ghe.com subdomains and github.localhost as public hosts; all others are Enterprise. */
-function isPublicHost(host: string): boolean {
-  const normalized = normalizeGhHost(host);
-  return normalized === 'github.com' || normalized === 'github.localhost' || normalized.endsWith('.ghe.com');
-}
-
-interface ResolvedAuth {
-  key: string;
-  credential: ViewCredential;
-}
-
-async function resolveAuth(repo?: string, cwd = process.cwd()): Promise<ResolvedAuth | undefined> {
-  const hostsFile = readHostsFile(cwd);
-  const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
-  if (configured === undefined) return undefined;
-  const host = targetHost(repo, configured);
-  const parts = [`host:${host}`];
-  let found = false;
-  let effective: { name: string; value: string } | undefined;
-  const variables = isPublicHost(host) ? PUBLIC_TOKEN_VARIABLES : ENTERPRISE_TOKEN_VARIABLES;
-  for (const name of variables) {
-    const value = process.env[name];
-    if (value) {
-      found = true;
-      effective = { name, value };
-      parts.push(`${name}=${value}`);
-      break;
-    }
-  }
-  if (hostsFile !== undefined) {
-    found = true;
-    parts.push(`hosts:${hostsFile}`);
-  }
-  if (!found) return undefined;
-  let token = effective?.value;
-  if (token === undefined) {
-    token = await activeGhToken(host, cwd);
-    if (token === undefined) return undefined;
-    parts.push(`token:${token}`);
-  }
-  const key = createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-  const variable = isPublicHost(host) ? 'GH_TOKEN' : 'GH_ENTERPRISE_TOKEN';
-  return { key, credential: { variable, token, host } };
-}
-
-/**
- * Fingerprint of the gh credentials of the requested repository host, or undefined when there is none, and then
- * nothing is stored. It hashes the target host, its effective token variable or active token from gh, and the gh hosts
- * file, so a stored view is handed out only to the same credentials. Without a token that can be included, reuse is
- * disabled.
- */
-export async function credentialAuthKey(repo?: string, cwd = process.cwd()): Promise<string | undefined> {
-  return (await resolveAuth(repo, cwd))?.key;
 }
 
 /** The file that holds one view: a hash of `authKey|owner/name|kind|number|comments|inlineComments`. */
@@ -650,11 +323,15 @@ function releaseReaperLock(lock: string, token: string): void {
   }
 }
 
-async function releaseOwnedLock(lock: string, token: string): Promise<void> {
+async function releaseOwnedLock(
+  lock: string,
+  token: string,
+  deadline = performance.now() + LOCK_TIMEOUT_MS,
+): Promise<void> {
   let reaperToken: string | undefined;
   let reaperError: unknown;
   try {
-    reaperToken = await acquireReaperLock(lock, performance.now() + LOCK_TIMEOUT_MS);
+    reaperToken = await acquireReaperLock(lock, deadline);
   } catch (error) {
     // A failed reaper acquisition must not abandon the main lock: while this process is alive no other writer can
     // reclaim a lock that carries its PID, so remove our own lock directly instead of disabling persistence.
@@ -717,7 +394,7 @@ async function withFileLock<T>(
       try {
         return fn(fence);
       } finally {
-        await releaseOwnedLock(lock, token);
+        await releaseOwnedLock(lock, token, deadline);
       }
     }
     try {
@@ -754,17 +431,14 @@ async function publishIfLatest(dir: string, file: string, claim: FetchClaim, tex
       }
       // A paused owner may have lost its expired lock to a reclaimer; do not write through a stale fence.
       if (!fence.owned()) return false;
-      if (
-        !writeStoredView(
-          dir,
-          file,
-          { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, fetchOrder: claim.order, text },
-          fence,
-        )
-      ) {
-        return false;
-      }
-      return writeStoredOrder(dir, file, { startedAt: claim.startedAt, order: claim.order }, fence);
+      // Persist the ordering fence before the payload so a failure cannot leave an unfenced cached view.
+      if (!writeStoredOrder(dir, file, { startedAt: claim.startedAt, order: claim.order }, fence)) return false;
+      return writeStoredView(
+        dir,
+        file,
+        { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, fetchOrder: claim.order, text },
+        fence,
+      );
     });
   } catch (error) {
     console.error(`github_view: the view was not stored: ${message(error)}`);
