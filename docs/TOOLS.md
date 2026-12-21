@@ -20,8 +20,15 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Wiki](#wiki) — Persistent project knowledge pages
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
+- [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
+- [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
+- [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
+- [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
+- [Archive](#archive) — Lists and reads zip archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
+- [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
+- [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -812,12 +819,56 @@ Final report of a subagent, saved by the SubagentStop hook. Registered only when
 
 Tool: `agent_result`.
 
-Without `id`, lists the saved results. With `id`, returns `limit` characters (default 4000) of the report from `offset`; the footer gives the next offset. `query` reads one field of the first JSON in the report, e.g. `items.0.n`.
+Without `id`, lists the saved results. With `id`, returns `limit` characters (default 4000) of the report from `offset`; the footer gives the next offset. `query` reads one field of the first JSON in the report, e.g. `items.0.n`. `structured: true` returns the value the agent yielded through `agent_yield` (with `OMC_AGENT_YIELD=1`) instead of the report; `query` then reads into that value.
 
 ```
 agent_result()
 agent_result(id="<agent_id>", offset=4000)
 agent_result(id="<agent_id>", query="items.0.n")
+agent_result(id="<agent_id>", structured=true)
+```
+
+---
+
+## CodeGraph
+
+Questions about the project's code graph, answered by the local [CodeGraph](https://github.com/colbymchenry/codegraph) CLI. Registered only when `OMC_ENABLE_TOOLS` names the `codegraph` group. The tool is read-only: it never indexes, so run `codegraph init` in the project first. It runs the `codegraph` executable from `PATH`, or the one named by `OMC_CODEGRAPH_BIN`, which must be the absolute path of an existing executable file. Each run has a 60-second limit. On Windows the CLI must be a native `codegraph.exe`: an npm `.cmd` shim cannot be started without a shell. A `.cmd` or `.bat` named by `OMC_CODEGRAPH_BIN` is refused, and a `codegraph` on `PATH` that is only a shim is reported as not installed.
+
+### Tool
+
+#### `codegraph`
+
+Operations: `explore` (context for a question), `search` (symbol search, `limit` from 1 to 100, default 10), `callers` and `callees` (`limit` from 1 to 100, default 20, the CLI default; a cut list says how many exist), `impact` (blast radius of changing a symbol; a cut result is marked as partial), and `status` (index health). A symbol the CLI does not know is returned as the CLI's own text. `callers`, `callees`, `impact`, `search` and `explore` need `target`. `maxFiles` (1 to 100) caps the source files that `explore` includes. Answers are capped at 24 KB and marked as untrusted data.
+
+```
+codegraph(op="callers", target="parseConfig")
+codegraph(op="status")
+```
+
+---
+
+## Desktop
+
+Reads a desktop window through the accessibility tree and acts on one element of it. Registered only when `OMC_DESKTOP=1` is set when the MCP server starts. Linux with X11 only: it needs python3-gi, gir1.2-atspi-2.0 and AT-SPI enabled, and `xdotool` for `click` and `key`.
+
+Tools: `desktop_observe` and `desktop_act`.
+
+- `desktop_observe(window, maxDepth?)` reads the tree of a top-level window by its title. `maxDepth` (1 to 100) reads only that many levels, the window counting as level 1, so `maxDepth=2` gives the window and its children; without it the whole tree is read. The first call, or a call the tree cannot be diffed for, returns `mode: "full"` with a `reason`; later calls return `mode: "diff"` with the changed elements, or `mode: "no_change"`. An element with an action, or focusable or editable, carries a `token`.
+- `desktop_act(token, action, text?, keys?, foreground?)` acts on the element of a token from the last observation of its window. `action` is `invoke`, `focus`, `set_text` (needs `text`), `click` or `key` (needs `keys`, in xdotool syntax). A token of an element that was removed or changed is refused with `element_stale` before anything is sent. The confirmation carries `target`: the role and the name of the element acted on.
+
+Limits:
+
+- An element is identified by its position in the tree (the application and the index path), not by an object id. A token stays valid while the content at its position is unchanged, so an element that moves into the position of a removed one is acted on. `desktop_act` checks the role and the name again when it runs.
+- A text longer than 1000 characters, or a name longer than 200, is cut. The element then carries `textTruncated` or `nameTruncated` and a digest of the whole value.
+- A window of more than 2000 nodes, or one whose child or node could not be read (an application that does not answer is left out), gives `complete: false`: that tree has no tokens and is no base for a diff. Each AT-SPI call gives up after 2 s.
+- An observation over 512 KiB is refused with `too_large`; observe again with `maxDepth` to narrow it.
+- A helper that does not finish in 10 s is `backend_unavailable`. An action that does not finish in 10 s is `action_unknown`: it may have been applied, so observe before repeating it.
+- `click` and `key` act on the screen, not on the element. The input goes to whatever is at that point or to the focused window. They raise the window of the element by default (`foreground: true`); `invoke`, `focus` and `set_text` do not, unless `foreground` is set. A `click` is refused, before any input is sent, when the element is not showing, has no size, is off the screen, or is not the element on top at its centre (`write_not_applied`).
+
+```
+desktop_observe(window="Notes")
+desktop_act(token="<token>", action="set_text", text="hello")
+desktop_act(token="<token>", action="key", keys="ctrl+s")
 ```
 
 ---
@@ -883,6 +934,148 @@ deepinit_manifest(action="check")
 ```
 
 Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable incremental AGENTS.md regeneration instead of full re-scans.
+
+---
+
+## Hindsight
+
+Memory tools over a Hindsight memory server. They are registered only when the `hindsight` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). They need `OMC_HINDSIGHT_URL`: without it, each call returns an error that names the variable.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_HINDSIGHT_URL` | none (required) | Base URL of the server. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+| `OMC_HINDSIGHT_API_KEY` | none | Sent as `Authorization: Bearer`. Masked in error text. |
+| `OMC_HINDSIGHT_BANK` | project identifier | Memory bank. The default is the project identifier with each character outside `[A-Za-z0-9_-]` replaced by `-`, so two projects with the same directory name get different banks. |
+| `OMC_HINDSIGHT_TIMEOUT_MS` | `30000` | Request timeout in milliseconds. A request without an answer in time is an error. |
+
+### Tools
+
+#### `hindsight_recall`
+
+Searches the bank for memories that match a query. The matches are returned as untrusted text, cut to 8 KB.
+
+#### `hindsight_retain`
+
+Stores a memory in the bank, with an optional context.
+
+#### `hindsight_reflect`
+
+Asks the server to answer a question from the memories in the bank. The answer is returned as untrusted text, cut to 8 KB.
+
+A reply larger than 8 MiB is an error. Memories are only read and written when a tool is called: nothing is recalled or saved automatically.
+
+---
+
+## Archive
+
+Reads zip archives without unpacking them to disk. Opt-in: registered only when `archive` is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)).
+
+### Tool
+
+#### `archive_read`
+
+Lists and reads a zip archive. A zip is read from its central directory only, and an entry is inflated when it is read. Entry paths that are absolute or climb out with `..` are refused, encrypted entries are refused on read, and binary entries return only their size. Archives over 256 MB are refused, and so are archives with more than 8192 entries.
+
+A text file or a listing is paged. A page holds at most 32 KB and ends with a line that names the `offset` to continue from. `offset` and `limit` choose the first line or listing index and the most lines returned.
+
+```
+archive_read(path="dist/build.zip")
+archive_read(path="dist/build.zip", entry="docs/readme.txt")
+archive_read(path="dist/build.zip", entry="docs/readme.txt", offset=200, limit=50)
+```
+
+---
+
+## SSH
+
+The ssh host registry names the hosts that the ssh tools may connect to. This section covers only the `omc ssh` commands that manage it. The tool that runs commands on these hosts is added by a later change.
+
+Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `ssh-hosts.json` in the project's OMC state root (`.omc/` in a git repository). Each entry is checked on every read. When both files name a host, the user entry wins and the project entry is skipped with a warning.
+
+### Registry commands
+
+`omc ssh` writes both registry files. `omc ssh list` reads them.
+
+```bash
+omc ssh add prod example.com --user deploy --port 2222 --key ~/.ssh/id_deploy
+omc ssh add prod example.com --trust-host       # fetch the host key, show its fingerprint, ask first
+omc ssh add staging staging.example.com --scope project
+omc ssh list
+omc ssh remove prod
+```
+
+`add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
+
+---
+
+## Research Ledger
+
+Claim ledger for a research run. Each claim gets evidence entries and a verdict: `accepted`, `rejected`, or `uncertain`. Registered only when the `research` group is enabled with `OMC_ENABLE_TOOLS=research`.
+
+### Storage Path
+
+```
+.omc/research/runs/<researchSessionID>/ledger.json
+```
+
+The first write creates the file for its `researchSessionID`; no run start is needed. Each write reads and writes the file under a lock, so parallel calls keep all their entries.
+
+### Tool
+
+#### `research_ledger`
+
+One tool with an `op` field:
+
+- `claim`: adds a claim with `claim`, `confidence`, `unknowns`, `evidenceNeeded`, `counterexampleQueries`, `sourceConflictPolicy`, `dropCondition`, and `verifierChecks`. At least one `counterexampleQueries` entry is required. Returns the `claimId` (`c1`, `c2`, ...).
+- `evidence`: adds an entry to the claim `claimId` with `source`, `confidence`, `verdict` (`support`, `contradict`, or `uncertain`), and an optional `note`.
+- `evaluate`: gives the verdict of `claimId`, or of every claim when `claimId` is omitted, and stores it with its time.
+- `status`: counts the claims by verdict.
+
+Verdict rules: a claim without evidence is `uncertain`. A claim that only counterexamples contradict is `rejected`. A support and a contradiction together are `rejected`. A `dropCondition` that names a counterexample, a conflict, or an unresolved item rejects the claim when a matching entry exists. Otherwise an `uncertain` entry leaves the claim `uncertain`, and a claim with a supporting entry is `accepted`.
+
+Limits: 200 claims, 2000 evidence entries, 2000 characters per text field, 20 items per list. The `evaluate` output is shown in full up to 2 KB; a longer one is replaced by a count summary and the path of the ledger file.
+
+---
+
+## Mermaid
+
+Renders a Mermaid diagram to plain text for the terminal. Opt-in: registered only when `mermaid` is named in `OMC_ENABLE_TOOLS`.
+
+### Tool
+
+#### `render_mermaid`
+
+Renders Mermaid source with beautiful-mermaid. Takes `mermaid` (up to 20000 characters) and an optional `config` (`useAscii`, `paddingX`, `paddingY`, `boxBorderPadding`; the spacing values are 0 to 20). The renderer runs in the tool worker with a 15 second limit. The arguments are checked before the render: a diagram over the limit or a spacing value out of range returns an error. The result is capped at 16 KB; the full text is saved to `.omc/artifacts/mermaid/<hash>.txt`, and the last line of the result gives that path. The header line of the diagram must stand alone: `graph LR; A --> B` is rejected, `graph LR` followed by a newline is accepted.
+
+---
+
+## Repository Map
+
+Set `OMC_REPO_MAP=1` to register the `repo_map` tool on the standalone MCP server and the in-process server when the server starts. It is off by default. The tool prints the definitions of a folder (file, line, signature) ranked by how often other files use them, cut to a token budget (`budget_tokens`, default 1024, maximum 4096). Focus files and recently changed git files rank first. At most 1,000 source files are read. When a folder has more, the header says `Capped at 1000 source files: N of M read (per language counts)`: the cap is spread round-robin across the languages, each language in path order, with focus and recently changed files taken first. Parsing needs the native `@ast-grep/napi` runtime; without it the tool returns the install hint instead of an error. `OMC_DISABLE_TOOLS=repo-map` hides the tool.
+---
+
+## GitHub
+
+Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
+
+### Tool
+
+#### `github_view`
+
+Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository of the working directory is used, including its host. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
+
+The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
+
+Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUGIN_DATA`, or under the OMC state directory outside a plugin. The key includes a hash of the target host's gh credentials (the applicable `GH_TOKEN`/`GITHUB_TOKEN` or enterprise variants, the active gh token for that host when no token variable is set, and the gh `hosts.yml`), so a view read with one account is not returned for another. Without a credential source, or when the active token cannot be read, nothing is stored.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
+| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
 
 ---
 
@@ -962,10 +1155,58 @@ While a group is enabled, the server sends one instructions line for it.
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
-| `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
+| `research` | `research_ledger` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `acp` | `acp_run` (also needs `OMC_ACP=1`) |
+| `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+
+### Binary analysis (`binary`)
+
+The `binary` group analyzes a file with Ghidra. It needs a Ghidra install (`GHIDRA_INSTALL_DIR`), a JDK 17 or later and `pyghidra` for `python3`; `omc doctor binary` checks the three. `binary_open` analyzes a file and makes it the current binary; the other tools work on it. The Ghidra project files are kept in the OMC state directory (`state/binary`). `binary_edit` renames a function, comments an address or retypes a function return type. `binary_script` runs Python in Ghidra, and the read-only role guard refuses both writing tools.
+
+#### `binary_open`
+
+Analyze a binary with Ghidra and make it the current binary.
+
+```
+binary_open(path="firmware.bin")
+```
+
+The project id is made from the file name, the path and the content of the binary. Opening the same unchanged file again reuses its project. Opening a rebuilt file at the same path starts a new project, which Ghidra analyzes again, and removes the project files of the old content. Ghidra never answers from the analysis of a file that has changed.
+
+#### `binary_list`
+
+List the functions, strings, imports or xrefs of the current binary.
+
+```
+binary_list(kind="functions")
+```
+
+#### `binary_get`
+
+Show the decompiled code (`view="decompile"`, the default) or the disassembly (`view="disasm"`) of one function.
+
+```
+binary_get(name="main", view="decompile")
+```
+
+#### `binary_edit`
+
+Rename a function, comment an address, or retype a function return type. Give exactly one of `rename`, `comment` or `retype`.
+
+```
+binary_edit(name="FUN_00101000", rename="parse_header")
+```
+
+#### `binary_script`
+
+Run Python in the Ghidra worker on the current binary. The script can change the project.
+
+```
+binary_script(code="print(currentProgram.getName())")
+```
 
 ## Disabling Tool Groups
 
@@ -990,8 +1231,13 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `agent-result` | `agent_result` |
+| `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
+| `repo-map` | `repo_map` |
+| `agent` | `agent_yield` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+| `acp` | `acp_run` |
+| `binary` | all `binary_*` tools |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

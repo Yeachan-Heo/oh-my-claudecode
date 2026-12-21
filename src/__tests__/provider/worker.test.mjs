@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { makeTmp, writeProfile, waitProcessGone, PLACEHOLDER_KEY } from './_helpers.mjs';
+import { makeTmp, writeProfile, waitProcessGone, PLACEHOLDER_KEY, stubProxyProcess } from './_helpers.mjs';
 
 const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
 const PROVIDER_DIR = fileURLToPath(new URL('../../../scripts/provider/', import.meta.url));
@@ -125,6 +125,66 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     }
     expect(required.has('windows-search.cjs')).toBe(true);
     expect([...required].filter((file) => !existsSync(join(dir, '..', 'lib', file)))).toEqual([]);
+  });
+
+  it('(1b) a profile with the account pool on, a subscription account and no gateway: exit 3, the key file is not read, claude not called, a row with the refusal', () => {
+    const f = fixture({ apiKey: undefined, accountPool: { enabled: true }, accounts: [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: '/nonexistent/main.token' } }] });
+    const r = f.run({ ...TEAM });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toMatch(/subscription account/);
+    expect(r.called).toBe(false);
+    expect(r.stderr).not.toContain('/nonexistent');
+    expect(f.rows().at(-1)?.result).toBe('aborted-bad-config');
+  });
+
+  it('(1c) a profile with the account pool on, an api-key account and a subscription account, no gateway: refused the same way (exit 3, claude not called), so the refusal covers every account of the profile', () => {
+    const f = fixture({ apiKey: undefined, accountPool: { enabled: true }, accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: '/nonexistent/main.key' } }, { id: 'spare', label: 'spare', type: 'oauth-token', key: { file: '/nonexistent/spare.token' } }] });
+    const r = f.run({ ...TEAM });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toMatch(/subscription account/);
+    expect(r.called).toBe(false);
+  });
+
+  it('(1d) a mixed profile (an api-key account and a subscription account) with the account pool off: the refusal does not apply, the worker start is unchanged', () => {
+    const keyFile = join(tmp.dir, 'pool-off-main.token');
+    writeFileSync(keyFile, PLACEHOLDER_KEY, { mode: 0o600 });
+    const spareFile = join(tmp.dir, 'pool-off-spare.token');
+    writeFileSync(spareFile, 'SPARE-OAUTH-KEY-0123456789\n', { mode: 0o600 });
+    const f = fixture({ apiKey: undefined, accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: keyFile } }, { id: 'spare', label: 'spare', type: 'oauth-token', key: { file: spareFile } }] });
+    const r = f.run({ ...TEAM });
+    expect(r.stderr).not.toMatch(/subscription account/);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(JSON.stringify(f.settingsOf(r))).not.toContain('SPARE-OAUTH-KEY');
+    expect(f.rows().some((row) => row.result === 'aborted-bad-config')).toBe(false);
+  });
+
+  it('(1e) a profile with the account pool on, a subscription account and a running gateway: the worker starts through the gateway (exit 0, claude called, a loopback address, the key absent from the settings copy and the output)', async () => {
+    const keyFile = join(tmp.dir, 'pool-on-gateway.token');
+    writeFileSync(keyFile, 'FAKE-SUBSCRIPTION-KEY-0123456789\n', { mode: 0o600 });
+    const f = fixture({ apiKey: undefined, accountPool: { enabled: true }, accounts: [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: keyFile } }] });
+    const stub = stubProxyProcess(join(f.dir, 'stub'));
+    try {
+      const proxy = join(f.state, 'proxy');
+      mkdirSync(proxy, { recursive: true, mode: 0o700 });
+      writeFileSync(join(proxy, 'proxy.pid'), `${stub.pid}\n`);
+      writeFileSync(join(proxy, 'proxy.port'), '41779\n');
+      writeFileSync(join(proxy, 'proxy.target'), 'https://api.anthropic.com\n');
+      writeFileSync(join(proxy, 'client-token'), 'client-token-0123456789\n', { mode: 0o600 });
+      const r = f.run({ ...TEAM });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+      expect(r.stderr).not.toMatch(/subscription account/);
+      const settings = f.settingsOf(r);
+      expect(settings.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:41779');
+      expect(JSON.stringify(settings)).not.toContain('FAKE-SUBSCRIPTION-KEY');
+      expect(r.stdout + r.stderr).not.toContain('FAKE-SUBSCRIPTION-KEY');
+      // The claude process gets the client token of the gateway in ANTHROPIC_AUTH_TOKEN, never the subscription key
+      expect(r.auth).toBe('client-token-0123456789');
+      expect(r.auth).not.toContain('FAKE-SUBSCRIPTION-KEY');
+    } finally {
+      await stub.stop();
+    }
   });
 
   it('(2) executor worker: --settings with the provider env, marker, PATH with the shims, Bash guard, --session-id, an event row with the provider, the key only in the process env (not in the file, the log or the output)', () => {
