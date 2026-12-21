@@ -351,7 +351,7 @@ describe('local_worktree sandbox provider', () => {
         otherProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
         const foreignRef = git(join(other, 'modsub'), ['for-each-ref', '--format=%(refname)', 'refs/omc/sandbox/']);
         expect(foreignRef).not.toBe('');
-        const commit = foreignRef.replace('refs/omc/sandbox/', '');
+        const commit = foreignRef.split('/').pop()!;
         const otherStore = join(other, '.git', 'modules', 'modsub');
         const provider = createLocalWorktreeProvider(repo);
         for (const store of [relative(join(repo, '.git'), otherStore), otherStore]) {
@@ -399,6 +399,40 @@ describe('local_worktree sandbox provider', () => {
       } finally {
         rmSync(lockPath, { force: true });
       }
+    });
+  });
+  it('refuses a snapshot when a submodule edit is marked assume-unchanged', () => {
+    withLocalSubmodule(repo, () => {
+      writeFileSync(join(repo, 'modsub', 's.txt'), 'edited\n');
+      git(join(repo, 'modsub'), ['update-index', '--assume-unchanged', 's.txt']);
+      expect(git(join(repo, 'modsub'), ['status', '--porcelain', '--ignore-submodules=none'])).toBe('');
+      const provider = createLocalWorktreeProvider(repo);
+
+      expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('submodule_dirty');
+    });
+  });
+  it('keeps a submodule registry pin when the superproject snapshot is released', () => {
+    withNestedUnpushedSubmodule(repo, () => {
+      const superProvider = createLocalWorktreeProvider(repo);
+      const subProvider = createLocalWorktreeProvider(join(repo, 'modsub'));
+      const superSnapshot = superProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const subSnapshot = subProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const nested = join(repo, 'modsub', 'nested');
+      const refs = () =>
+        git(nested, ['for-each-ref', '--format=%(refname)', 'refs/omc/sandbox/'])
+          .split('\n')
+          .filter(Boolean);
+      expect(refs()).toHaveLength(2);
+
+      expect(superProvider.release(superSnapshot.snapshot_id)).toBe(true);
+      expect(refs()).toHaveLength(1);
+
+      git(nested, ['reset', '--hard', 'HEAD~1']);
+      git(nested, ['reflog', 'expire', '--expire=now', '--all']);
+      git(nested, ['gc', '--prune=now']);
+      const branch = subProvider.fork(subSnapshot.snapshot_id);
+
+      expect(readFileSync(join(branch.location, 'nested', 'local.txt'), 'utf8')).toBe('nested unpushed\n');
     });
   });
 });

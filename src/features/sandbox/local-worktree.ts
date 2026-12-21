@@ -5,7 +5,8 @@
 
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, lstatSync, realpathSync, rmSync } from 'fs';
+import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
@@ -36,9 +37,6 @@ import {
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 /** How long a registry update waits for another sandbox command to finish its own. */
 const REGISTRY_LOCK_TIMEOUT_MS = 30_000;
-/** A module commit a snapshot captured is pinned here, in the module's own object store. */
-const MODULE_REF_PREFIX = 'refs/omc/sandbox/';
-
 /** The repository's own worktree: the only parent a local_worktree snapshot is taken from. */
 export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
   sandbox_id: 'worktree',
@@ -67,15 +65,31 @@ function retentionRefPrefix(registryKey: string): string {
   return `refs/omc/sandboxes/${registryKey}/`;
 }
 
+/** The refs that keep this registry's module snapshot commits reachable in a module's own object store. */
+function moduleRefPrefix(registryKey: string): string {
+  return `refs/omc/sandbox/${registryKey}/`;
+}
+
 /** Whether `path` is strictly below `parent`. */
 function isInside(parent: string, path: string): boolean {
   const rel = relative(parent, path);
   return rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..';
 }
 
-function git(cwd: string, args: readonly string[]): string {
+function git(
+  cwd: string,
+  args: readonly string[],
+  options: { env?: NodeJS.ProcessEnv; input?: string } = {},
+): string {
   try {
-    return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER_BYTES, windowsHide: true }).trim();
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
+      windowsHide: true,
+      ...(options.env ? { env: options.env } : {}),
+      ...(options.input !== undefined ? { input: options.input } : {}),
+    }).trim();
   } catch (error) {
     const detail = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message;
     throw new SandboxError('git_failed', `git ${args[0]} failed: ${detail}`);
@@ -266,6 +280,7 @@ function pinModuleCommits(
   tree: string,
   repoGitDir: string,
   store: string,
+  modulePrefix: string,
   readGitDir?: string,
 ): ModulePin[] {
   const names = new Map(declaredSubmodules(root, tree, readGitDir).map(([name, path]) => [path, name]));
@@ -276,21 +291,21 @@ function pinModuleCommits(
     const module = canonicalPath(moduleGitDir(source));
     const pinStore = relative(canonicalPath(repoGitDir), module);
     if (resolveModuleStore(repoGitDir, pinStore) === undefined) continue;
-    git(repoGitDir, ['--git-dir', module, '--work-tree', module, 'update-ref', `${MODULE_REF_PREFIX}${commit}`, commit]);
+    git(repoGitDir, ['--git-dir', module, '--work-tree', module, 'update-ref', `${modulePrefix}${commit}`, commit]);
     pins.push({ store: pinStore, commit });
     // Nested declarations and gitlinks live in the module's own git directory, which survives a deinitialized checkout.
-    pins.push(...pinModuleCommits(join(root, path), `${commit}^{tree}`, repoGitDir, module, module));
+    pins.push(...pinModuleCommits(join(root, path), `${commit}^{tree}`, repoGitDir, module, modulePrefix, module));
   }
   return pins;
 }
 
 /** Deletes one module pin through the repository's own module stores; returns whether the pin is gone from the queue. */
-function removeModulePin(repoGitDir: string, pin: ModulePin): boolean {
+function removeModulePin(repoGitDir: string, modulePrefix: string, pin: ModulePin): boolean {
   const module = resolveModuleStore(repoGitDir, pin.store);
   // A store outside this repository's modules is never touched; dropping it from the queue keeps it retryable no more.
   if (module === undefined) return true;
   try {
-    git(repoGitDir, ['--git-dir', module, '--work-tree', module, 'update-ref', '-d', `${MODULE_REF_PREFIX}${pin.commit}`]);
+    git(repoGitDir, ['--git-dir', module, '--work-tree', module, 'update-ref', '-d', `${modulePrefix}${pin.commit}`]);
     return true;
   } catch {
     return false;
@@ -298,10 +313,15 @@ function removeModulePin(repoGitDir: string, pin: ModulePin): boolean {
 }
 
 /** Drops the pins no remaining snapshot needs; a pin that cannot be dropped costs only retention. */
-function unpinModuleCommits(repoGitDir: string, pins: readonly ModulePin[], keep: ReadonlySet<string>): void {
+function unpinModuleCommits(
+  repoGitDir: string,
+  modulePrefix: string,
+  pins: readonly ModulePin[],
+  keep: ReadonlySet<string>,
+): void {
   for (const pin of pins) {
     if (keep.has(pinKey(pin))) continue;
-    removeModulePin(repoGitDir, pin);
+    removeModulePin(repoGitDir, modulePrefix, pin);
   }
 }
 
@@ -320,7 +340,7 @@ function queueModulePinRemovals(registry: SandboxRegistry, pins: readonly Module
  * the next command; a pin a live snapshot needs again is left alone and dropped from the queue. Returns whether the
  * queue changed.
  */
-function flushPendingModulePinRemovals(repoGitDir: string, registry: SandboxRegistry): boolean {
+function flushPendingModulePinRemovals(repoGitDir: string, modulePrefix: string, registry: SandboxRegistry): boolean {
   const keep = keptModulePins(Object.values(registry.snapshots));
   let changed = false;
   registry.pending_module_pin_removals = registry.pending_module_pin_removals.filter((pin) => {
@@ -328,7 +348,7 @@ function flushPendingModulePinRemovals(repoGitDir: string, registry: SandboxRegi
       changed = true;
       return false;
     }
-    if (removeModulePin(repoGitDir, pin)) {
+    if (removeModulePin(repoGitDir, modulePrefix, pin)) {
       changed = true;
       return false;
     }
@@ -355,6 +375,29 @@ function moduleGitDir(source: string): string {
 }
 
 /**
+ * Whether a module checkout differs from its captured commit. A temporary index seeded from the commit tree has no
+ * assume-unchanged or skip-worktree flags, so `git status` cannot let an edited file marked `--assume-unchanged` pass
+ * as clean; skip-worktree flags are copied from the real index so a sparse checkout's absent files are not deletions.
+ */
+function moduleHasChanges(checkout: string, tree: string): boolean {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'omc-sandbox-module-index-'));
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: join(tmpDir, 'index') };
+    git(checkout, ['read-tree', tree], { env });
+    const skipped: string[] = [];
+    for (const entry of git(checkout, ['ls-files', '-v', '-z']).split('\0')) {
+      if (entry.length >= 3 && entry[1] === ' ' && entry[0].toUpperCase() === 'S') skipped.push(entry.slice(2));
+    }
+    if (skipped.length > 0) {
+      git(checkout, ['update-index', '--skip-worktree', '-z', '--stdin'], { env, input: `${skipped.join('\0')}\0` });
+    }
+    return git(checkout, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { env }).length > 0;
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
  * The gitlinks of a captured tree whose working tree differs from the captured commit. A filesystem-only snapshot keeps
  * the gitlink, so a fork would restore the committed content and not these changes. The tree is what decides, not the
  * real index: a module added but not staged is still captured by the checkpoint's own staging.
@@ -365,8 +408,7 @@ function dirtySubmodules(root: string, tree: string, gitDir?: string, prefix = '
     const checkout = join(root, path);
     if (!existsSync(join(checkout, '.git'))) continue;
     // A module's own ignore policy for a nested module must not hide changes the snapshot cannot capture.
-    const status = git(checkout, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']);
-    if (status.length > 0) dirty.push(`${prefix}${path}`);
+    if (moduleHasChanges(checkout, `${commit}^{tree}`)) dirty.push(`${prefix}${path}`);
     // Git does not propagate the override into nested status subprocesses, so check every captured module itself.
     dirty.push(...dirtySubmodules(checkout, `${commit}^{tree}`, moduleStore(checkout), `${prefix}${path}/`));
   }
@@ -447,6 +489,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const registryKey = registryKeyFor(root);
   const registryPath = registryPathFor(root);
   const refPrefix = retentionRefPrefix(registryKey);
+  const modulePrefix = moduleRefPrefix(registryKey);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
   const repoGitDir = moduleStore(root);
   // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch. A path below a
@@ -498,7 +541,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
               `nested repository ${embedded[0]} is not a declared submodule, so a fork cannot restore it`,
             );
           }
-          modulePins = pinModuleCommits(root, tree, repoGitDir, repoGitDir);
+          modulePins = pinModuleCommits(root, tree, repoGitDir, repoGitDir, modulePrefix);
           const descriptor: SandboxSnapshotDescriptor = {
             snapshot_id: shortId,
             parent_sandbox_id: handle.sandbox_id,
@@ -537,7 +580,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
             } catch {
               // The failure to report is the registration's.
             }
-            unpinModuleCommits(repoGitDir, modulePins, keptModulePins(Object.values(registry.snapshots)));
+            unpinModuleCommits(repoGitDir, modulePrefix, modulePins, keptModulePins(Object.values(registry.snapshots)));
           }
           throw error;
         }
@@ -598,7 +641,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const branch = Object.hasOwn(registry.branches, branchIsolationId) ? registry.branches[branchIsolationId] : undefined;
         if (!branch) {
           // A removal that failed earlier is retried here, also when there is no branch left to remove.
-          const pinsChanged = flushPendingModulePinRemovals(repoGitDir, registry);
+          const pinsChanged = flushPendingModulePinRemovals(repoGitDir, modulePrefix, registry);
           if (flushPendingRefRemovals(root, registry, refPrefix) || pinsChanged) save(registry);
           return false;
         }
@@ -614,7 +657,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         }
         // The record is gone before the ref is: a deletion git refuses stays queued for the next command.
         save(registry);
-        const pinsChanged = flushPendingModulePinRemovals(repoGitDir, registry);
+        const pinsChanged = flushPendingModulePinRemovals(repoGitDir, modulePrefix, registry);
         if (flushPendingRefRemovals(root, registry, refPrefix) || pinsChanged) save(registry);
         return true;
       });
@@ -630,7 +673,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           queueModulePinRemovals(registry, gone.module_pins);
         }
         if (released) save(registry);
-        const pinsChanged = flushPendingModulePinRemovals(repoGitDir, registry);
+        const pinsChanged = flushPendingModulePinRemovals(repoGitDir, modulePrefix, registry);
         if (flushPendingRefRemovals(root, registry, refPrefix) || pinsChanged) save(registry);
         return released;
       });
