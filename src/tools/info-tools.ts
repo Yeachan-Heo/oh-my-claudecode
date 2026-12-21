@@ -21,6 +21,8 @@ import { capToolText, frameUntrusted } from './tool-output.js';
 
 const SECTIONS = ['version', 'paths', 'env', 'tools', 'permission', 'modes', 'hooks', 'lsp'] as const;
 type Section = (typeof SECTIONS)[number];
+/** The order of the report: the long lists come last, so the byte cap cuts them and not the hooks or the LSP. */
+const REPORT_ORDER: readonly Section[] = ['version', 'paths', 'permission', 'modes', 'hooks', 'lsp', 'env', 'tools'];
 
 const TITLES: Record<Section, string> = {
   version: 'Version',
@@ -39,7 +41,7 @@ const MAX_BYTES = 6000;
 const PERMISSION_FILE = 'permission-mode.json';
 /** The variables the report lists. */
 const SHOWN_ENV = /^(OMC_|ANTHROPIC_|CLAUDE_)/;
-const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD/i;
+const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER|HEADER|PRIVATE/i;
 const MAX_VALUE_CHARS = 200;
 const META = { tool: 'omc_info', source: 'harness state' };
 
@@ -84,7 +86,9 @@ const RENDERERS: Record<Section, () => Promise<string>> = {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([name, value]) => {
         if (SECRET_NAME.test(name)) return `${name}=<set>`;
-        const shown = value.length > MAX_VALUE_CHARS ? `${value.slice(0, MAX_VALUE_CHARS)}...` : value;
+        // The password of a URL (scheme://user:password@host) is masked; the rest of the value is shown.
+        const safe = value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/i, '$1<masked>@');
+        const shown = safe.length > MAX_VALUE_CHARS ? `${safe.slice(0, MAX_VALUE_CHARS)}...` : safe;
         return `${name}=${shown}`;
       });
     return lines.length > 0 ? lines.join('\n') : 'none set';
@@ -174,7 +178,7 @@ export const omcInfoTool: ToolDef = {
         content: [{ type: 'text', text: `Unknown section ${String(section)}. Use one of: ${SECTIONS.join(', ')}.` }],
       };
     }
-    const sections: readonly Section[] = section === undefined ? SECTIONS : [section as Section];
+    const sections: readonly Section[] = section === undefined ? REPORT_ORDER : [section as Section];
     const text = await buildReport(sections);
     // The frame counts against the cap: the text is cut first, then framed.
     const frameBytes = Buffer.byteLength(frameUntrusted('', META));

@@ -9,6 +9,7 @@ import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { closeAllSkillMcp, skillMcpTools } from '../skill-mcp.js';
+import { FileOAuthProvider, oauthSessionFor } from '../skill-mcp-oauth.js';
 import { buildAllTools, buildListToolsResponse, type ToolDef } from '../tool-registry.js';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'tests', 'fixtures', 'skill-mcp', 'echo-server.mjs');
@@ -127,6 +128,19 @@ describe('skill MCP servers', () => {
     expect(textOf(unknownServer)).toContain('other');
     const badName = await call.handler({ skill: '../fx', server: 'echo', tool: 'echo', arguments: { text: 'x' } });
     expect(badName.isError).toBe(true);
+    expect(startCount()).toBe(0);
+  });
+
+  it('reports a server name that only names a property of Object as an unknown server', async () => {
+    writeSkill(userSkills(), 'fx', { echo: echoServer() });
+    const result = await toolNamed('skill_mcp_call').handler({
+      skill: 'fx',
+      server: 'constructor',
+      tool: 'echo',
+      arguments: { text: 'x' },
+    });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('has no MCP server constructor');
     expect(startCount()).toBe(0);
   });
 });
@@ -544,4 +558,62 @@ describe('skill MCP server with OAuth', () => {
       await web.close();
     }
   }, 30_000);
+
+  it('refuses a redirect with a wrong or a missing state, and the next call still asks for authorization', async () => {
+    const web = await startOAuthWebServer();
+    try {
+      writeSkill(join(root, 'claude', 'skills'), 'fx', { secure: { type: 'http', url: web.url } });
+      const call = toolNamed('skill_mcp_call');
+      const args = { skill: 'fx', server: 'secure', tool: 'echo', arguments: { text: 'hi' } };
+
+      const first = await call.handler(args);
+      const authorize = new URL(textOf(first).match(/https?:\/\/\S+\/authorize\S*/)?.[0] ?? '');
+      const redirect = new URL(authorize.searchParams.get('redirect_uri') ?? '');
+
+      const wrong = await fetch(`${redirect.href}?code=attacker-code&state=not-the-state`);
+      expect(wrong.status).not.toBe(200);
+      const missing = await fetch(`${redirect.href}?code=attacker-code`);
+      expect(missing.status).not.toBe(200);
+
+      const again = await call.handler(args);
+      expect(again.isError).toBe(true);
+      expect(textOf(again)).toMatch(/https?:\/\/\S+\/authorize\S*/);
+    } finally {
+      await web.close();
+    }
+  }, 30_000);
+
+  it('does not give the token of one skill server or URL to another', async () => {
+    const serverUrl = 'https://good.example/mcp';
+    const session = await oauthSessionFor('a_:b', serverUrl);
+    session.provider.saveTokens({ access_token: 'tok-good', token_type: 'Bearer' });
+
+    expect((await oauthSessionFor('a_:b', serverUrl)).provider.tokens()?.access_token).toBe('tok-good');
+    expect((await oauthSessionFor('a:_b', serverUrl)).provider.tokens()).toBeUndefined();
+    expect((await oauthSessionFor('a_:b', 'https://evil.example/mcp')).provider.tokens()).toBeUndefined();
+  });
+
+  it('does not reuse a client registration whose redirect is another listener port', () => {
+    const file = join(root, 'registration.json');
+    const registered = new FileOAuthProvider(file, 'http://127.0.0.1:41001/callback');
+    registered.saveClientInformation({
+      client_id: 'omc-test-client',
+      redirect_uris: ['http://127.0.0.1:41001/callback'],
+    });
+    expect(registered.clientInformation()?.client_id).toBe('omc-test-client');
+
+    const later = new FileOAuthProvider(file, 'http://127.0.0.1:41002/callback');
+    expect(later.clientInformation()).toBeUndefined();
+  });
+
+  it('accepts a redirect only with the state of its own authorization request', () => {
+    const provider = new FileOAuthProvider(join(root, 'state.json'), 'http://127.0.0.1:41001/callback');
+    expect(provider.acceptsState(null)).toBe(false);
+
+    const state = provider.state();
+    provider.redirectToAuthorization(new URL(`https://auth.example/authorize?state=${state}`));
+    expect(provider.acceptsState(state)).toBe(true);
+    expect(provider.acceptsState('not-the-state')).toBe(false);
+    expect(provider.acceptsState(null)).toBe(false);
+  });
 });

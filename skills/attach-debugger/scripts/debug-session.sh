@@ -4,7 +4,7 @@
 #
 #   debug-session.sh start <name> '<command>'   start the target; prints the session name
 #   debug-session.sh send <name> <line...>      type each line into the session, then Enter
-#   debug-session.sh capture <name>             print the screen of this session only
+#   debug-session.sh capture <name>             print the screen of this session only (with its history once the command has exited)
 #   debug-session.sh stop <name>                kill the session; safe to run after an error
 #
 # Exit codes: 0 success, 1 tmux or session failure, 2 usage error,
@@ -58,7 +58,8 @@ case "$cmd" in
     [ $# -eq 1 ] || usage
     [ -z "$(find_session)" ] || die "$name is already running; stop it first" 1
     session="$SOCKET-$name-$(date +%Y%m%d%H%M%S)"
-    tmx new-session -d -s "$session" -c "$PWD" "$1" || die "could not start $session" 1
+    # remain-on-exit is set in the same tmux call, so a command that exits at once keeps its screen for capture.
+    tmx new-session -d -s "$session" -c "$PWD" "$1" \; set-option -t "$session" remain-on-exit on || die "could not start $session" 1
     # If anything after the session exists fails, kill it so no debugger is left behind.
     trap 'tmx kill-session -t "$session" 2>/dev/null || true' ERR
     printf '%s\n' "$session"
@@ -77,7 +78,13 @@ case "$cmd" in
     [ $# -eq 0 ] || usage
     session=$(find_session)
     [ -n "$session" ] || die "no session named $name" 1
-    tmx capture-pane -p -t "$session"
+    # When tmux draws the "Pane is dead" line, it scrolls the screen one line, so the first lines of a
+    # finished command move into history. A dead pane is captured with its history; a live one is unchanged.
+    if [ "$(tmx display-message -p -t "$session" '#{pane_dead}')" = 1 ]; then
+      tmx capture-pane -p -S - -t "$session"
+    else
+      tmx capture-pane -p -t "$session"
+    fi
     ;;
   stop)
     [ $# -eq 0 ] || usage

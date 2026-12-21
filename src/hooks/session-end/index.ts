@@ -19,7 +19,6 @@ import {
   sweepAgentResults,
 } from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
-import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 
@@ -439,6 +438,9 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
         /^\.hud-call-counts\.json\.tmp\./,
         /^hud-call-counts\.json\.rollback\./,
       ];
+      // Directories of the ending session only: the pending subagent questions (scripts/lib/subagent-need.mjs), one file per
+      // agent. These are removed with their contents; the file patterns above remove files only.
+      const endingSessionDirPatterns = [/^subagent-need$/];
       const isEndingSession = (sid: string): boolean =>
         typeof endingSessionId === 'string'
         && endingSessionId.length > 0
@@ -454,10 +456,16 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
             const activePatterns = isEndingSession(sid)
               ? [...crossSessionSafePatterns, ...endingSessionOnlyPatterns]
               : crossSessionSafePatterns;
+            const activeDirPatterns = isEndingSession(sid) ? endingSessionDirPatterns : [];
 
             const sessionFiles = fs.readdirSync(sessionDir);
             for (const file of sessionFiles) {
-              if (activePatterns.some(p => p.test(file))) {
+              if (activeDirPatterns.some(p => p.test(file))) {
+                try {
+                  fs.rmSync(path.join(sessionDir, file), { recursive: true, force: true });
+                  filesRemoved++;
+                } catch (_error) { /* ignore */ }
+              } else if (activePatterns.some(p => p.test(file))) {
                 try {
                   fs.unlinkSync(path.join(sessionDir, file));
                   filesRemoved++;
@@ -951,8 +959,6 @@ function deferredSessionEndSnapshot(directory: string, sessionId: string): { met
 }
 
 export async function runSessionEndCallbacks(directory: string, sessionId: string, idempotencyKey?: string, strict = false): Promise<void> {
-  // An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off).
-  if (isOffRecordEgress({ sessionId })) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const profileName = process.env.OMC_NOTIFY_PROFILE;
   const config = getNotificationConfig(profileName);
@@ -962,7 +968,6 @@ export async function runSessionEndCallbacks(directory: string, sessionId: strin
 }
 
 export async function runSessionEndNotifications(directory: string, sessionId: string, strict = false): Promise<void> {
-  if (isOffRecordEgress({ sessionId })) return;
   const profileName = process.env.OMC_NOTIFY_PROFILE;
   const config = getNotificationConfig(profileName);
   if (!config || !hasExplicitNotificationConfig(profileName)) return;
@@ -972,7 +977,6 @@ export async function runSessionEndNotifications(directory: string, sessionId: s
 }
 
 export async function runSessionEndOpenClaw(directory: string, sessionId: string, strict = false): Promise<void> {
-  if (isOffRecordEgress({ sessionId })) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const outcome = await runSessionEndDeferredAction({ name: 'openclaw-wake', class: 'best-effort', payload: { enabled: process.env.OMC_OPENCLAW === '1', reason: metrics.reason, sessionId }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'openclaw-wake', class: 'best-effort', payload: {}, budgetMs: 2_000 } });
   if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped') throw new Error(`openclaw-wake-${outcome.status}`);

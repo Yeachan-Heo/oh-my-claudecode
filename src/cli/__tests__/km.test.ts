@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -45,6 +46,45 @@ describe('omc km', () => {
 
     expect(kmCommand('auto', { cwd: dir, env: env('1') })).toBe(0);
     expect(storedMode()).toBe('auto');
+  });
+
+  it('on preserves the literal submodule identity when OMC_STATE_DIR is set', () => {
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@test.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@test.com',
+    };
+    execFileSync('git', ['init', '--quiet'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '--allow-empty', '-m', 'init'], { cwd: dir, stdio: 'pipe', env: gitEnv });
+    const subRepo = mkdtempSync(join(tmpdir(), 'omc-km-sub-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: subRepo, stdio: 'pipe' });
+      execFileSync('git', ['commit', '--allow-empty', '-m', 'init'], { cwd: subRepo, stdio: 'pipe', env: gitEnv });
+      execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', subRepo, 'mysub'], {
+        cwd: dir,
+        stdio: 'pipe',
+      });
+      const submodule = join(dir, 'mysub');
+      const submoduleState = join(getOmcRoot(submodule, env()), 'state', 'work-context.json');
+      const parentState = join(getOmcRoot(dir, env()), 'state', 'work-context.json');
+
+      expect(kmCommand('on', { cwd: submodule, env: env('1') })).toBe(0);
+      expect(JSON.parse(readFileSync(submoduleState, 'utf8')).mode).toBe('knowledge');
+      expect(existsSync(parentState)).toBe(false);
+    } finally {
+      rmSync(subRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('on stores the mode at the git root when run from a subdirectory without OMC_STATE_DIR', () => {
+    execFileSync('git', ['init', '--quiet'], { cwd: dir, stdio: 'pipe' });
+    const subdir = join(dir, 'docs');
+    mkdirSync(subdir);
+    expect(kmCommand('on', { cwd: subdir, env: { OMC_KNOWLEDGE_MODE: '1' } })).toBe(0);
+    expect(existsSync(join(subdir, '.omc'))).toBe(false);
+    expect(JSON.parse(readFileSync(join(dir, '.omc', 'state', 'work-context.json'), 'utf8'))).toEqual({ mode: 'knowledge' });
   });
 
   it('on leaves a state file that already says knowledge exactly as it is', () => {

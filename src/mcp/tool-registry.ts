@@ -31,7 +31,6 @@ import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
-import { outputTools } from '../tools/output-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -42,6 +41,7 @@ import { extManagerTools, getExtTools, isExtManagerEnabled } from './ext-manager
 import { skillMcpTools } from './skill-mcp.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
+import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
 
 /** Minimal tool definition shape shared across all tool families. */
 export interface ToolDef {
@@ -95,6 +95,8 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_AGENT_RESULT === '1'
       ? [{ ...(agentResultTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT_RESULT }]
       : []),
+    // Opt-in: the desktop tools are registered only when OMC_DESKTOP=1 is set when the server starts.
+    ...(desktopToolsEnabled(env) ? (desktopTools as unknown as ToolDef[]) : []),
     // Opt-in: the repo_map tool is registered only when OMC_REPO_MAP=1 is set when the server starts.
     ...(env.OMC_REPO_MAP === '1'
       ? [{ ...(repoMapTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPO_MAP }]
@@ -102,10 +104,6 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the agent_yield tool is registered only when OMC_AGENT_YIELD=1 is set when the server starts.
     ...(env.OMC_AGENT_YIELD === '1'
       ? [{ ...(agentYieldTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT }]
-      : []),
-    // Opt-in: the output tools are registered only when OMC_OUTPUT_INDEX=1 is set when the server starts.
-    ...(env.OMC_OUTPUT_INDEX === '1'
-      ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
       : []),
     // Opt-in: the extension manager and the tools it has enabled are registered only when OMC_EXT_MANAGER=1 is set when the server starts.
     ...(isExtManagerEnabled(env)
@@ -124,12 +122,22 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
 export const allTools: ToolDef[] = buildAllTools();
 
 /**
- * Names of the built-in tools: every opt-in group, the task list and the agent-result tool included, the loaded custom tools
+ * Names of the built-in tools: every opt-in group and every tool behind its own switch included, the loaded custom tools
  * left out. A custom tool may not take one of these names. The shared-memory tools are reserved whatever the config says:
  * agents.sharedMemory.enabled leaves them out of the list, not their names out of the reserved set.
  */
 export function builtinToolNames(): Set<string> {
-  const env = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','), OMC_TASK_LIST: '1', OMC_AGENT_RESULT: '1', OMC_SKILL_MCP: '1' };
+  const env = {
+    OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','),
+    OMC_TASK_LIST: '1',
+    OMC_AGENT_RESULT: '1',
+    OMC_ACP: '1',
+    OMC_DESKTOP: '1',
+    OMC_REPO_MAP: '1',
+    OMC_AGENT_YIELD: '1',
+    OMC_EXT_MANAGER: '1',
+    OMC_SKILL_MCP: '1',
+  };
   const custom = new Set(getCustomTools().map((tool) => tool.name));
   const names = [...buildAllTools(env), ...(sharedMemoryTools as unknown as ToolDef[])].map((tool) => tool.name);
   return new Set(names.filter((name) => !custom.has(name)));

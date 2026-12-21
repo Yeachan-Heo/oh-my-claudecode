@@ -41,6 +41,14 @@ const OPENAI_ONLY_OPTIONS = [
   'frame_duration_ms',
 ] as const;
 
+/** The options each provider does not take. A call that sets one is refused before any request is sent. */
+const UNSUPPORTED_OPTIONS: Record<ImageProviderName, ReadonlyArray<keyof ImageArgs>> = {
+  openai: [],
+  gemini: ['image_size'],
+  openrouter: ['image_size'],
+  alibaba: ['aspect_ratio'],
+};
+
 const ok = (text: string): ToolResult => ({ content: [{ type: 'text', text }] });
 
 function providerFor(name: ImageProviderName): ImageProvider {
@@ -107,6 +115,10 @@ export const generateImageTool: ToolDef = {
           throw new Error(`These options are only supported for the openai provider: ${used.join(', ')}.`);
         }
       }
+      const unsupported = UNSUPPORTED_OPTIONS[config.provider].filter((name) => input.data[name] !== undefined);
+      if (unsupported.length > 0) {
+        throw new Error(`These options are not supported by the ${config.provider} provider: ${unsupported.join(', ')}.`);
+      }
       // With gif, the provider draws a PNG sprite sheet of the frames, and the GIF is cut from it.
       const gif = input.data.gif;
       const requestArgs: ImageArgs = gif ? { ...input.data, output_format: 'png', count: 1 } : input.data;
@@ -131,6 +143,13 @@ export const generateImageTool: ToolDef = {
       if (gif) {
         const sheet = result.images[0];
         if (!sheet) throw new Error('The provider returned no sprite sheet.');
+        if (sheet.mimeType !== 'image/png') {
+          // The request was paid for, so the sheet is kept and its path is named in the error.
+          const kept = saveImage(sheet);
+          throw new Error(
+            `${config.provider} returned a ${sheet.mimeType} sprite sheet, not a PNG, so no GIF was made. The sheet is saved at ${kept}.`,
+          );
+        }
         const bytes = gifFromSpriteSheet(Buffer.from(sheet.data, 'base64'), gif.frame_count, gif.frame_duration_ms);
         const path = saveArtifact(bytes, 'gif');
         return ok(`Generated an animated GIF with ${config.provider} (${config.model}), ${gif.frame_count} frames:\n${path}${prose}`);

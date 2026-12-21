@@ -87,6 +87,17 @@ describe.skipIf(!HAS_LIVE_TOOLS)('debug-session.sh live pdb session', () => {
     const has = spawnSync('tmux', ['-L', SOCKET, 'has-session', '-t', session]);
     expect(has.status).not.toBe(0);
   });
+
+  it('keeps the screen of a command that exits at once, so its last output can be read', async () => {
+    const started = run(['start', 't3', `python3 -c "print('boom-marker'); raise SystemExit(3)"`]);
+    expect(started.status).toBe(0);
+    startedNames.push('t3');
+    const session = started.stdout.trim();
+
+    await waitFor(() => spawnSync('tmux', ['-L', SOCKET, 'list-panes', '-t', session, '-F', '#{pane_dead}'], { encoding: 'utf8' }).stdout.trim() === '1');
+    expect(screen('t3')).toContain('boom-marker');
+    expect(run(['stop', 't3']).status).toBe(0);
+  });
 });
 
 describe('attach-debugger SKILL.md live session', () => {

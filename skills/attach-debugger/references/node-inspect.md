@@ -38,13 +38,13 @@ tmux capture-pane -p -t dbg | tail -40
 
 ## Vitest
 
-Vitest runs test files in worker processes, which a parent inspector does not see. Run one file with parallelism off, and let `NODE_OPTIONS` pass the inspector flag to the child:
+Vitest runs test files in worker processes, which a parent inspector does not see. Pass the inspector flag to Vitest itself, with one file, parallelism off and the forks pool:
 
 ```bash
-NODE_OPTIONS='--inspect-brk=0' npx vitest run --no-file-parallelism src/feature.test.ts
+npx vitest run --inspect-brk --no-file-parallelism --pool=forks src/feature.test.ts
 ```
 
-The inspector port is printed on stderr. Attach with `cdp-break.mjs` on that port. If the breakpoint never hits, the code ran in a worker the inspector did not attach to; check the pool option of your Vitest version rather than guessing.
+Do not put `--inspect-brk` in `NODE_OPTIONS`. That flag reaches every Node process in the chain (npx, Vitest and each worker), and each one pauses at its start and waits for a client. The port that matters is the test worker's, printed on stderr; attach `cdp-break.mjs` to that one. If the breakpoint never hits, the code ran in a worker the inspector did not attach to; check the pool option of your Vitest version rather than guessing.
 
 ## tsx
 

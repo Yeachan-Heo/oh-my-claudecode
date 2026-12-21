@@ -5,6 +5,7 @@
  * client registration are kept in a 0600 file under the OMC config root, never in logs or in the model context.
  */
 
+import { createHash, randomUUID } from 'crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
 import { dirname } from 'path';
@@ -62,8 +63,11 @@ export class FileOAuthProvider implements OAuthClientProvider {
     };
   }
 
+  /** A registration whose redirect is another listener's port is not returned, so the SDK registers this listener again. */
   clientInformation(): OAuthClientInformationFull | undefined {
-    return this.read().clientInformation;
+    const information = this.read().clientInformation;
+    if (information && !information.redirect_uris.includes(this.redirect)) return undefined;
+    return information;
   }
 
   saveClientInformation(information: OAuthClientInformationFull): void {
@@ -92,9 +96,15 @@ export class FileOAuthProvider implements OAuthClientProvider {
     return this.verifier;
   }
 
-  /** Whether a redirect with this state is the one this flow asked for (a flow without a state accepts any). */
+  /** The state of the next authorization request; the SDK puts it in the address and the browser returns it. */
+  state(): string {
+    this.expectedState = randomUUID();
+    return this.expectedState;
+  }
+
+  /** Whether a redirect with this state answers the pending request. Without a pending request nothing is accepted. */
   acceptsState(state: string | null): boolean {
-    return this.expectedState === null || state === this.expectedState;
+    return this.expectedState !== null && state === this.expectedState;
   }
 
   private read(): StoredState {
@@ -125,8 +135,10 @@ interface OpenSession extends OAuthSession {
 
 const sessions = new Map<string, Promise<OpenSession>>();
 
-function tokenFile(key: string): string {
-  return getGlobalOmcConfigPath('mcp-oauth', `${key.replace(':', '__')}.json`);
+/** The token file of one skill server at one URL. A hash of both keeps names apart and a token bound to its URL. */
+function tokenFile(key: string, serverUrl: string): string {
+  const digest = createHash('sha256').update(`${key}\n${serverUrl}`).digest('hex');
+  return getGlobalOmcConfigPath('mcp-oauth', `${digest}.json`);
 }
 
 /** Answers the browser's redirect: the code goes to the SDK, which exchanges it for tokens. The text is never echoed. */
@@ -170,7 +182,7 @@ async function openSession(key: string, serverUrl: string): Promise<OpenSession>
   const { port } = listener.address() as AddressInfo;
   const redirect = `http://127.0.0.1:${port}/callback`;
   const session: OpenSession = {
-    provider: new FileOAuthProvider(tokenFile(key), redirect),
+    provider: new FileOAuthProvider(tokenFile(key, serverUrl), redirect),
     serverUrl,
     redirect,
     close: () =>
@@ -188,14 +200,13 @@ async function openSession(key: string, serverUrl: string): Promise<OpenSession>
  * of the server and closes with closeOAuthSessions.
  */
 export async function oauthSessionFor(key: string, serverUrl: string): Promise<OAuthSession> {
-  let pending = sessions.get(key);
+  const id = `${key}\n${serverUrl}`;
+  let pending = sessions.get(id);
   if (!pending) {
     pending = openSession(key, serverUrl);
-    sessions.set(key, pending);
+    sessions.set(id, pending);
   }
-  const session = await pending;
-  session.serverUrl = serverUrl;
-  return session;
+  return await pending;
 }
 
 /** Closes every redirect listener. Called when the skill MCP servers close. */

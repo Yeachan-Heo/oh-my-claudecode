@@ -13,7 +13,6 @@ import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { devUnwrap, parseGetopt, perlInPlaceFiles, sedInPlaceFiles } from './dev-guard.mjs';
 import { longOption } from './shell-wrappers.mjs';
-import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
 
 export const ROLE_BASH_GUARD_MODES = ['off', 'shadow', 'deny'];
 export const ROLE_BASH_GUARD_PROFILES = ['readonly', 'verify'];
@@ -295,7 +294,7 @@ const LSP_RENAME_TOOL = /(^|__)lsp_rename$/;
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers it refuses.
 export function roleGuardsTool(profile, toolName) {
-  if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell' || SANDBOX_TOOL_PATTERN.test(toolName)) return true;
+  if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell') return true;
   return profile === 'readonly' && (
     toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
@@ -308,15 +307,6 @@ export function roleGuardsTool(profile, toolName) {
 export function evaluateRoleToolCall(profile, toolName, toolInput) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
     return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
-  }
-  if (SANDBOX_TOOL_PATTERN.test(toolName)) {
-    // The bash runs of a sandbox call are read under the profile; python and node runs are judged by the sandbox guard.
-    for (const run of sandboxRuns(toolName, toolInput)) {
-      if (run.language !== 'bash') continue;
-      const verdict = evaluateRoleBash(run.code, profile);
-      if (!verdict.ok) return verdict;
-    }
-    return ALLOW;
   }
   if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
   if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);

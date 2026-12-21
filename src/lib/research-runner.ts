@@ -32,6 +32,19 @@ export class ResearchRunnerTimeoutError extends Error {
   }
 }
 
+/**
+ * The reply of the code passed the size limit. The process has been killed, so its state is lost. The reply arrives as
+ * one line, so the limit is checked while the line is received, before the server buffers all of it.
+ */
+export class ResearchRunnerOutputError extends Error {
+  constructor(readonly limitBytes: number) {
+    super(
+      `the output of the code passed ${limitBytes / (1024 * 1024)} MiB and the interpreter was stopped, so its state is lost`,
+    );
+    this.name = 'ResearchRunnerOutputError';
+  }
+}
+
 /** No Python interpreter could be started. */
 export class ResearchRunnerStartError extends Error {
   constructor(message: string) {
@@ -50,9 +63,13 @@ interface Runner {
   nextId: number;
   pending: Map<number, Pending>;
   stderrTail: string;
+  /** Bytes of the reply line being received, without its newline. */
+  lineBytes: number;
 }
 
 const STDERR_TAIL_CHARS = 2000;
+// A reply above this size stops the interpreter. A cell keeps 1 MiB of each stream, so the rest is discarded anyway.
+const REPLY_MAX_BYTES = 16 * 1024 * 1024;
 const runners = new Map<string, Runner>();
 let exitHookInstalled = false;
 
@@ -118,6 +135,23 @@ function onLine(runner: Runner, line: string): void {
   pending.resolve(reply);
 }
 
+/** Counts the bytes of the reply line being received. A line over the limit stops the interpreter at once. */
+function countReplyBytes(runner: Runner, chunk: Buffer): void {
+  let start = 0;
+  for (;;) {
+    const newline = chunk.indexOf(0x0a, start);
+    runner.lineBytes += (newline < 0 ? chunk.length : newline) - start;
+    if (runner.lineBytes > REPLY_MAX_BYTES) {
+      failRunner(runner, new ResearchRunnerOutputError(REPLY_MAX_BYTES));
+      runner.child.kill('SIGKILL');
+      return;
+    }
+    if (newline < 0) return;
+    runner.lineBytes = 0;
+    start = newline + 1;
+  }
+}
+
 function startRunner(projectRoot: string): Runner {
   const python = resolveResearchPython(projectRoot);
   const child = spawn(python, [getResearchRunnerScriptPath()], {
@@ -125,11 +159,12 @@ function startRunner(projectRoot: string): Runner {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
-  const runner: Runner = { child, nextId: 1, pending: new Map(), stderrTail: '' };
+  const runner: Runner = { child, nextId: 1, pending: new Map(), stderrTail: '', lineBytes: 0 };
   child.stderr.setEncoding('utf-8');
   child.stderr.on('data', (chunk: string) => {
     runner.stderrTail = (runner.stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
   });
+  child.stdout.on('data', (chunk: Buffer) => countReplyBytes(runner, chunk));
   createInterface({ input: child.stdout }).on('line', (line) => onLine(runner, line));
   child.on('error', (error: NodeJS.ErrnoException) => failRunner(runner, startFailure(error, python)));
   child.stdin.on('error', (error) => failRunner(runner, error));
@@ -172,8 +207,8 @@ export function executeInResearchRunner(
   return new Promise<RunnerReply>((resolve, reject) => {
     const timer = setTimeout(() => {
       active.pending.delete(id);
-      void terminate(researchSessionID, active);
-      reject(new ResearchRunnerTimeoutError(timeoutMs));
+      // Rejects once the killed process has exited, so the caller never sees a process that is still alive.
+      void terminate(researchSessionID, active).finally(() => reject(new ResearchRunnerTimeoutError(timeoutMs)));
     }, timeoutMs);
     active.pending.set(id, {
       resolve: (reply) => {
@@ -192,8 +227,9 @@ export function executeInResearchRunner(
 async function terminate(researchSessionID: string, runner: Runner): Promise<void> {
   detach(runner);
   const { child } = runner;
+  // A process that never started (no pid: the interpreter was not found) has no exit event to wait for.
   const exited =
-    child.exitCode !== null || child.signalCode !== null
+    child.pid === undefined || child.exitCode !== null || child.signalCode !== null
       ? Promise.resolve()
       : new Promise<void>((resolve) => child.once('exit', () => resolve()));
   child.kill('SIGKILL');

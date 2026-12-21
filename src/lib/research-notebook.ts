@@ -103,23 +103,36 @@ export interface ExecutionRecord {
 }
 
 /**
+ * Text kept in one cell: stdout, stderr, the error message and the traceback. Longer text is cut, because every later
+ * call rewrites the whole notebook.
+ */
+const CELL_OUTPUT_MAX_CHARS = 1024 * 1024;
+
+function capCellOutput(text: string): string {
+  if (text.length <= CELL_OUTPUT_MAX_CHARS) return text;
+  return `${text.slice(0, CELL_OUTPUT_MAX_CHARS)}\n[truncated ${text.length - CELL_OUTPUT_MAX_CHARS} characters]`;
+}
+
+/**
  * The cell of one execution. stdout is a stream output. A failed run adds an error output. stderr of a successful run
  * is not a stream output (it would count as a failure); it stays in the cell metadata.
  */
-export function executionCell(record: ExecutionRecord): NotebookCell {
+export function executionCell(input: ExecutionRecord): NotebookCell {
+  const stdout = capCellOutput(input.stdout);
+  const stderr = capCellOutput(input.stderr);
   const outputs: NotebookOutput[] = [];
-  if (record.stdout.length > 0) outputs.push({ output_type: 'stream', name: 'stdout', text: record.stdout });
-  if (!record.success) {
+  if (stdout.length > 0) outputs.push({ output_type: 'stream', name: 'stdout', text: stdout });
+  if (!input.success) {
     outputs.push({
       output_type: 'error',
-      ename: record.error?.name ?? 'Error',
-      evalue: record.error?.message ?? record.stderr,
-      traceback: record.error?.traceback ? record.error.traceback.split('\n') : [],
+      ename: input.error?.name ?? 'Error',
+      evalue: capCellOutput(input.error?.message ?? stderr),
+      traceback: input.error?.traceback ? capCellOutput(input.error.traceback).split('\n') : [],
     });
   }
-  const omc: Record<string, unknown> = { source: record.source };
-  if (record.stderr.length > 0) omc.stderr = record.stderr;
-  return { cell_type: 'code', id: randomUUID(), execution_count: null, metadata: { omc }, source: record.code, outputs };
+  const omc: Record<string, unknown> = { source: input.source };
+  if (stderr.length > 0) omc.stderr = stderr;
+  return { cell_type: 'code', id: randomUUID(), execution_count: null, metadata: { omc }, source: input.code, outputs };
 }
 
 export function timeoutCell(source: ExecutionRecord['source'], code: string, timeoutSeconds: number): NotebookCell {

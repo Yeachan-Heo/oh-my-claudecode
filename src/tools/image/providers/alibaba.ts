@@ -17,21 +17,20 @@ interface AlibabaReply {
   };
 }
 
-/** The size class of wan image generation for the two sizes that map onto it: 1K or 2K. */
+/**
+ * The size class of wan image generation. Only 1024x1024 maps onto a class without losing its orientation: the 2K class
+ * is the same for 1536x1024 and 1024x1536, so those sizes are refused rather than sent without their orientation.
+ */
 function sizeClass(imageSize: ImageOptions['imageSize']): string | undefined {
-  switch (imageSize) {
-    case '1024x1024':
-      return '1K';
-    case '1536x1024':
-    case '1024x1536':
-      return '2K';
-    default:
-      return undefined;
-  }
+  if (imageSize === undefined) return undefined;
+  if (imageSize === '1024x1024') return '1K';
+  throw new Error(
+    `alibaba takes only image_size 1024x1024: the 2K size class cannot keep the orientation of ${imageSize}.`,
+  );
 }
 
 export const alibabaImageProvider: ImageProvider = {
-  defaultBaseUrl: 'https://token-plan.ap-southeast-1.maas.aliyuncs.com',
+  defaultBaseUrl: 'https://dashscope-intl.aliyuncs.com',
 
   async generate(call: ProviderCall, signal: AbortSignal): Promise<ProviderResult> {
     const content = [

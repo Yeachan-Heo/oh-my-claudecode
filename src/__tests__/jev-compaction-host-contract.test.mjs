@@ -19,6 +19,8 @@ const RELATIVE_IMPORT = /^\s*import\s+(?:[^;'"]*?\bfrom\s+)?(['"])(\.[^'"]+)\1/g
 const MODULE_LOAD = /^\s*import\s|\bimport\s*\(|\bexport\s*(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\b/m;
 // Any Node API: a node: specifier in any quote style, require, the Buffer global, or a property of process.
 const NODE_API = /['"`]node:|\brequire\b|\bBuffer\b|\bprocess\./;
+// A handler registration whose callback is a named function, optionally after an options object.
+const REGISTRATION = /\bon\(\s*'[^']+'\s*,\s*(?:\{[^}]*\}\s*,\s*)?([A-Za-z_$][\w$]*)\s*\)/g;
 
 describe('jev-compaction hooks module: host contract', () => {
   it('the module imports only relative plugin files, and each one holds no import and no Node API', () => {
@@ -36,9 +38,11 @@ describe('jev-compaction hooks module: host contract', () => {
 
   it('every handler the module registers is a function declared at the top level of the file', () => {
     const source = read(HOOK);
-    const handlers = [...source.matchAll(/\bon\(\s*'[^']+'\s*,\s*(?:\{[^}]*\}\s*,\s*)?([A-Za-z_$][\w$]*)\s*\)/g)].map((m) => m[1]);
-    expect(handlers.length).toBeGreaterThan(3);
-    for (const name of handlers) {
+    const calls = source.match(/\bon\(/g) ?? [];
+    const registrations = [...source.matchAll(REGISTRATION)];
+    expect(calls.length).toBeGreaterThan(3);
+    expect(registrations.length, 'an on() call passes something other than a named function').toBe(calls.length);
+    for (const [, name] of registrations) {
       expect(source, `${name} is not declared in the module`).toMatch(new RegExp(`^(?:async )?function\\*? ?${name}\\(`, 'm'));
     }
   });

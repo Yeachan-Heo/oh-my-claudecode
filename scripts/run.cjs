@@ -958,19 +958,19 @@ function gitGuardrailsPreCheck() {
 // while OMC_JEV_POOL=1 (their own skip guards then skip everything but the release).
 // Returns 0 to exit without starting the hook, or null to run it.
 const JEV_POOL_RELEASE_HOOKS = new Set(['subagent-tracker.mjs', 'post-tool-use-failure.mjs']);
+// The account notice prints only inside an account session. Outside one (OMC_ACCOUNTS_STATE_DIR unset or blank) it exits here, so the notice's own node process does not start.
+// The runner's node process has already started for these hooks in every session: that process is the cost the registration in hooks/hooks.json adds for every user.
+function accountsNoticePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'accounts-notice.mjs') return null;
+  return String(env.OMC_ACCOUNTS_STATE_DIR ?? '').trim() === '' ? 0 : null;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
   if (name === 'git-guardrails.mjs') return null;
   if (JEV_POOL_RELEASE_HOOKS.has(name) && String(env.OMC_JEV_POOL ?? '').trim() === '1') return null;
   return 0;
-}
-
-// post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
-// The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
-function grepContextPreCheck(targetPath, env = process.env) {
-  if (basename(targetPath) !== 'post-tool-grep-context.mjs') return null;
-  return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
 }
 
 async function runWorker(targetPath, manifestHook, timeoutMs) {
@@ -1108,7 +1108,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1175,7 +1175,7 @@ module.exports = {
   resolveGenericChildCommand,
   resolveGenericChildStdio,
   disableOmcPreCheck,
-  grepContextPreCheck,
+  accountsNoticePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

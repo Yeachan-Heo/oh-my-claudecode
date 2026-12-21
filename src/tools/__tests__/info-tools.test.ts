@@ -10,9 +10,10 @@ import { buildAllTools, getEnabledTools } from '../../mcp/tool-registry.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 
 // The surface is read from the capability command; 40 tools keep the report within its byte cap.
+const surface = vi.hoisted(() => ({ count: 40 }));
 vi.mock('../../cli/commands/capabilities.js', () => ({
   collectCapabilitySurface: () => ({
-    tools: Array.from({ length: 40 }, (_, index) => ({
+    tools: Array.from({ length: surface.count }, (_, index) => ({
       name: `surface_tool_${index}`,
       description: 'A tool of the surface, described in a sentence of its own.',
       inputSchema: { type: 'object', properties: {}, required: [] },
@@ -20,7 +21,15 @@ vi.mock('../../cli/commands/capabilities.js', () => ({
   }),
 }));
 
-const KEYS = ['OMC_DISABLE_TOOLS', 'OMC_ENABLE_TOOLS', 'OMC_SESSION_ID', 'OMC_STATE_DIR', 'ANTHROPIC_API_KEY'] as const;
+const KEYS = [
+  'OMC_DISABLE_TOOLS',
+  'OMC_ENABLE_TOOLS',
+  'OMC_SESSION_ID',
+  'OMC_STATE_DIR',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'ANTHROPIC_BASE_URL',
+] as const;
 
 let saved: Record<string, string | undefined>;
 let stateRoot: string;
@@ -87,6 +96,28 @@ describe('omc_info report', () => {
     const text = await report();
     expect(Buffer.byteLength(text)).toBeLessThan(6000);
     expect(text).toContain('surface_tool_39');
+  });
+
+  it('keeps the hooks and LSP sections and the byte cap with several hundred tools on the surface', async () => {
+    surface.count = 400;
+    try {
+      const text = await report();
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(6000);
+      expect(text).toContain('## Hooks');
+      expect(text).toContain('## LSP');
+    } finally {
+      surface.count = 40;
+    }
+  });
+
+  it('masks variables whose names look like credentials, and the password in a URL', async () => {
+    process.env.ANTHROPIC_CUSTOM_HEADERS = 'Authorization: Bearer abc123';
+    process.env.ANTHROPIC_BASE_URL = 'https://user:pw987@gateway.example';
+    const text = await report({ section: 'env' });
+    expect(text).toContain('ANTHROPIC_CUSTOM_HEADERS=<set>');
+    expect(text).not.toContain('abc123');
+    expect(text).toContain('ANTHROPIC_BASE_URL=https://<masked>@gateway.example');
+    expect(text).not.toContain('pw987');
   });
 
   it('reports the permission mode that the hook recorded for the session', async () => {

@@ -6,7 +6,6 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { Buffer } from 'node:buffer';
 import process from 'node:process';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
@@ -28,16 +27,13 @@ import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
-import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue } from './lib/tool-output-redact.mjs';
-import { compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, storeOriginal } from './lib/tool-output-compress.mjs';
-import { runCommandFilter } from './lib/command-filters/index.mjs';
-import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { computerUseEnabled } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
-import { toolPruneMode } from './lib/toolprune.mjs';
+import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
+import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 
@@ -300,7 +296,8 @@ function updateStats(toolName, sessionId, projectRoot) {
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
-  if (typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
+  // Set once: a later call that ran after a `cd` must not move the session to another project.
+  if (!session.project && typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
 
   const sessionEntries = Object.entries(stats.sessions);
   if (sessionEntries.length > MAX_SESSION_STATS) {
@@ -1220,161 +1217,118 @@ function listReplyOutput(text) {
   return { updatedToolOutput: [{ type: 'text', text }] };
 }
 
+// The question of a foreground agent: the Agent result whose first text block starts with `NEED: ...`. A background
+// launch has no report yet; its question comes with the SubagentStop of the agent.
+function foregroundNeed(toolName, toolInput, rawResponse) {
+  if (!isAgentDelegationTool(toolName) || isBackgroundToolInvocation(toolInput)) return null;
+  if (!isRecord(rawResponse) || rawResponse.status === 'async_launched') return null;
+  if (typeof rawResponse.agentId !== 'string' || rawResponse.agentId === '') return null;
+  const block = Array.isArray(rawResponse.content)
+    ? rawResponse.content.find((item) => isRecord(item) && item.type === 'text' && typeof item.text === 'string')
+    : undefined;
+  const need = parseNeed(block?.text);
+  return need ? { agentId: rawResponse.agentId, ...need } : null;
+}
+
+// The reminders of the agent questions (OMC_SUBAGENT_QUESTIONS=1), each reported once. A foreground agent's question is
+// also recorded when the agent stops; this result reports it unless a hand-over of the main conversation already did. The questions of background
+// agents that ended since the last PostToolUse of the main conversation are handed over here; a PostToolUse inside an
+// agent leaves them for the parent.
+async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, maxChars = Infinity) {
+  // Best-effort, like the other opt-in steps: a failure here (for example an unresolvable state root) must not drop the
+  // rest of the hook's output, the masked tool output above all.
+  try {
+    const sessionId = data.session_id || data.sessionId;
+    const hasSession = typeof sessionId === 'string' && sessionId !== '';
+    const inSubagent = Boolean(data.agent_id || data.agentId);
+    let sessionDir;
+    if (hasSession) {
+      try {
+        const { writePath } = await resolveSessionStatePathsForHook(directory, 'subagent-need', sessionId);
+        sessionDir = dirname(writePath);
+      } catch {
+        // An invalid session id has no state directory; a foreground result can still report its own NEED.
+      }
+    }
+    const reminders = [];
+    let used = 0;
+    const pushReminder = (reminder) => {
+      const cost = reminder.length + (reminders.length > 0 ? 3 : 0);
+      if (used + cost > maxChars) return false;
+      reminders.push(reminder);
+      used += cost;
+      return true;
+    };
+    const foreground = foregroundNeed(toolName, toolInput, rawResponse);
+    if (!inSubagent && foreground) {
+      const reminder = needReminder(foreground);
+      // Claim only what fits: an overflow question stays pending for a later PostToolUse instead of being lost.
+      if (reminder.length <= maxChars && (!sessionDir || claimForegroundNeed(sessionDir, foreground.agentId))) {
+        pushReminder(reminder);
+      }
+    }
+    if (!inSubagent && sessionDir) {
+      const remaining = maxChars === Infinity
+        ? Infinity
+        : Math.max(0, maxChars - used - (reminders.length > 0 ? 3 : 0));
+      for (const need of takeSubagentNeeds(sessionDir, remaining)) reminders.push(needReminder(need));
+    }
+    return reminders.join(' | ');
+  } catch {
+    return '';
+  }
+}
+
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
-
-// Tools whose result OMC_COMPRESS_OUTPUT cuts. OMC_COMPRESS_TOOLS adds names (an mcp__ tool only by that list).
-const COMPRESS_DEFAULT_TOOLS = ['Bash', 'WebFetch', 'Grep', 'Glob'];
-
-// The compression mode: `on` for OMC_COMPRESS_OUTPUT=1, `shadow` for `shadow`, null otherwise.
-function compressMode() {
-  const value = process.env.OMC_COMPRESS_OUTPUT;
-  return value === '1' ? 'on' : value === 'shadow' ? 'shadow' : null;
-}
-
-function compressTools() {
-  const extra = (process.env.OMC_COMPRESS_TOOLS || '').split(',').map((name) => name.trim()).filter(Boolean);
-  return new Set([...COMPRESS_DEFAULT_TOOLS, ...extra]);
-}
-
-const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-
-// The text of a result and the key it sits under (null for a string result). Any other shape is unknown and is not cut.
-function resultText(toolName, value) {
-  if (typeof value === 'string') return { text: value, key: null };
-  if (toolName === 'Bash' && isPlainObject(value) && typeof value.stdout === 'string') return { text: value.stdout, key: 'stdout' };
-  return null;
-}
-
-// The command of a Bash call, or null. The input is either the object of the call or its command text.
-function bashCommand(data) {
-  const input = data.tool_input || data.toolInput || {};
-  if (typeof input === 'string') return input;
-  return typeof input.command === 'string' ? input.command : null;
-}
-
-/**
- * Cuts the text of a masked result. A Bash result goes first through the filter of its command (scripts/lib/command-filters/,
- * rule id in the saving), then through the generic compressor. In `on` mode the masked original goes to
- * `<stateRoot>/state/compress/<session>/`, the cut text (with its marker) replaces the text in `composed.updatedToolOutput`,
- * and the saving is added to `composed.savings`. In `shadow` mode only the saving is added. Throws on a failure;
- * composeToolOutput keeps the result as it was then.
- */
-function compressResult(composed, toolName, value, data, mode, stateRoot) {
-  const shape = resultText(toolName, value);
-  if (!shape || isCompressedOutput(shape.text)) return;
-  if (mode === 'on' && !stateRoot) throw new Error('tool-result compression needs a state root');
-  const session = data.session_id || data.sessionId || 'unknown';
-  const before = Buffer.byteLength(shape.text, 'utf8');
-  const filter = toolName === 'Bash' ? runCommandFilter(bashCommand(data), shape.text) : null;
-  // The generic compressor takes a filtered text as its input; its original is stored below, so it gets no store here.
-  const cut = compressToolOutput({
-    toolName,
-    text: filter ? filter.text : shape.text,
-    store: mode === 'on' && !filter ? { stateRoot, session } : null,
-  });
-  if (!filter && !cut) return;
-
-  const kind = cut ? cut.kind : 'filter';
-  let text = cut ? cut.text : filter.text;
-  const saving = (after) => ({
-    ts: new Date().toISOString(),
-    session,
-    agent: data.agent_id || data.agentId || null,
-    tool: toolName,
-    kind,
-    rule: filter ? filter.id : null,
-    before,
-    after,
-    shadow: mode === 'shadow',
-  });
-
-  if (mode === 'shadow') {
-    composed.savings.push(saving(Buffer.byteLength(text, 'utf8')));
-    return;
-  }
-
-  // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
-  const sha12 = process.env.OMC_OUTPUT_INDEX === '1'
-    ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text: shape.text })
-    : null;
-  // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
-  if (kind !== 'json') {
-    const { path } = storeOriginal(stateRoot, session, shape.text);
-    const compressedBytes = Buffer.byteLength(text, 'utf8');
-    text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
-  }
-  composed.updatedToolOutput = shape.key === null ? text : { ...value, [shape.key]: text };
-  composed.savings.push(saving(Buffer.byteLength(text, 'utf8')));
-}
 
 /**
  * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_COMPUTER=1 the element tree of a computer-use
  * result is cut first (computer-observe.mjs). (2) The text of the content rules (OMC_CONTENT_RULES) is added to the message; the
  * rules read the original result, which the caller passes in `contentRules` already matched. (3) With OMC_REDACT_TOOL_OUTPUT=1 the
- * message, now with that text, is masked with the profile of the result. (4) With OMC_COMPRESS_OUTPUT the masked result is cut (see
- * compressResult) after masking. Each part is skipped on its own failure, with a notice and a log row, and the other parts still
- * apply: a failed cut keeps the result as it was. Returns `{ message, updatedToolOutput, rows, savings }`; `rows` are the redaction
- * log rows and `savings` the savings log rows, both written by the caller. The replacement of the tool result is present only when
- * the computer cut, the masking or the cut changed something. A tool in NO_REPLACE keeps its result and gets a notice
- * instead. `contentRules` is `{ text, commit }` or null; commit runs once the text is part of the message. `stateRoot` is the OMC
- * state root, needed by `on` mode.
+ * message, now with that text, is masked with the profile of the result. (4) The replacement of the tool result is present only
+ * when the cut or the masking changed something. Each part is skipped on its own failure, with a notice and a log row, and the
+ * other parts still apply. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller writes.
+ * A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs once
+ * the text is part of the message.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null } = {}) {
+  const composed = { message, updatedToolOutput: undefined, rows: [] };
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
-  const composed = { message: text, updatedToolOutput: undefined, rows: [], savings: [] };
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
   const observed = computerUseEnabled()
     ? observeComputerResult(toolName, rawResponse)
     : { changed: false, value: rawResponse };
-  const redactOn = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
-  const mode = compressMode();
-  if (!redactOn && !mode) {
+  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') {
     if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = replacementValue(toolName, observed.value);
+    composed.message = text;
     return composed;
   }
 
   const notices = [];
-  // Masking serves the replacement and the cut: the cut text and its stored original hold only masked text.
-  let masked = null;
   try {
-    masked = redactToolResponse(toolName, observed.value, { budgetMs });
-    if (redactOn && NO_REPLACE.has(toolName)) {
-      if (masked.changed) {
+    const result = redactToolResponse(toolName, observed.value, { budgetMs });
+    if (NO_REPLACE.has(toolName)) {
+      if (result.changed) {
         notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
-        composed.rows.push({ tool_name: toolName, size: masked.chars, reason: 'no-replace' });
+        composed.rows.push({ tool_name: toolName, size: result.chars, reason: 'no-replace' });
       }
-    } else if (redactOn) {
-      if (masked.unscanned > 0) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
-      if (masked.changed || observed.changed) composed.updatedToolOutput = masked.value;
-    } else if (observed.changed && !NO_REPLACE.has(toolName)) {
-      composed.updatedToolOutput = replacementValue(toolName, observed.value);
+    } else {
+      if (result.unscanned > 0) composed.rows.push({ tool_name: toolName, size: result.unscanned, reason: 'budget' });
+      if (result.changed || observed.changed) composed.updatedToolOutput = result.value;
     }
   } catch {
-    masked = null;
-    if (redactOn) {
-      notices.push(REDACT_FAILED_NOTICE);
-      composed.rows.push({ tool_name: toolName, reason: 'error' });
-    }
+    notices.push(REDACT_FAILED_NOTICE);
+    composed.rows.push({ tool_name: toolName, reason: 'error' });
   }
 
-  if (mode && masked && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
-    try {
-      compressResult(composed, toolName, masked.value, data, mode, stateRoot);
-    } catch {
-      // fail-open: the result stays as it was, with the masking replacement if masking changed it
-    }
+  try {
+    composed.message = maskHighConfidenceSecrets(text);
+  } catch {
+    if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
   }
-
-  if (redactOn) {
-    try {
-      composed.message = maskHighConfidenceSecrets(text);
-    } catch {
-      if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
-    }
-    composed.message = combineMessages(composed.message, ...notices);
-  }
+  composed.message = combineMessages(composed.message, ...notices);
   return composed;
 }
 
@@ -1480,8 +1434,9 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error).
-    if ((process.env.OMC_JEV || '').includes('compaction')) {
+    // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error). A write that reported a failure
+    // changed no file and resolves no error, so it is not recorded.
+    if ((process.env.OMC_JEV || '').includes('compaction') && !structuredWriteFailure) {
       try {
         (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data, process.env, listRecord);
       } catch { /* never breaks the hook */ }
@@ -1526,8 +1481,8 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
-    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -1541,8 +1496,7 @@ async function main() {
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
-      // An off-record session (OMC_OFF_RECORD=1) writes no memory.
-      if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory);
+      processRememberTags(clippedToolOutput, directory);
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
@@ -1586,7 +1540,6 @@ async function main() {
         if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
       } catch { /* the content rules are skipped for this call */ }
     }
-
     // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
     // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
     if (tddStateOn()) {
@@ -1601,27 +1554,46 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // Generate contextual message, then compose it with the tool result (masking and cutting, see composeToolOutput)
-    const stateRootForCompose = compressMode() ? await resolveOmcStateRoot(directory).catch(() => null) : null;
+    // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
+    const baseMessage = combineMessages(
+      generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
+        wasTruncated,
+        rawLength: toolOutput.length,
+        structuredWriteSuccess,
+        structuredWriteFailure,
+        toolInput,
+      }),
+      pageRecoveryHint,
+      await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+    );
+    // Build response - use hookSpecificOutput.additionalContext for PostToolUse
+    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);
+    // cleanHookOutput bounds additionalContext to HOOK_OUTPUT_MAX_CHARS. Pending questions are claimed only up to the
+    // room left beside the rest of this answer, so a question that a bound would cut was never marked as handed over.
+    const needMessageBudget = contextText
+      ? Math.max(
+          0,
+          contextText.HOOK_OUTPUT_MAX_CHARS
+            - baseMessage.length
+            - (contentRules?.text?.length ?? 0)
+            - (listOutput?.additionalContext?.length ?? 0)
+            - (yieldMessage?.length ?? 0)
+            - 11
+            - 1024,
+        )
+      : Infinity;
     const composed = composeToolOutput(
       data,
       combineMessages(
-        generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
-          wasTruncated,
-          rawLength: toolOutput.length,
-          structuredWriteSuccess,
-          structuredWriteFailure,
-          toolInput,
-        }),
-        pageRecoveryHint,
-        await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+        baseMessage,
+        process.env.OMC_SUBAGENT_QUESTIONS === '1'
+          ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
+          : '',
       ),
-      { contentRules, stateRoot: stateRootForCompose },
+      { contentRules },
     );
 
-    // Build response - use hookSpecificOutput.additionalContext for PostToolUse
-    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);
     const response = { continue: true };
     const hookOutput = {};
     const additionalContext = [combineMessages(composed.message, listOutput?.additionalContext), yieldMessage].filter(Boolean).join('\n\n');
@@ -1641,13 +1613,6 @@ async function main() {
       try {
         const stateRoot = await resolveOmcStateRoot(directory);
         appendRedactRows(join(stateRoot, 'state', 'tool-output-redact', 'redact.jsonl'), composed.rows);
-      } catch { /* best-effort */ }
-    }
-
-    // The savings log holds sizes and names, never the text. Its write never breaks the hook.
-    if (stateRootForCompose && composed.savings.length > 0) {
-      try {
-        appendSavingsRows(savingsLogPath(stateRootForCompose), composed.savings);
       } catch { /* best-effort */ }
     }
 

@@ -19,7 +19,12 @@
           "status": { "enum": ["PASS", "FAIL", "UNVERIFIED", "N/A"] },
           "screenshot": { "type": "string" },
           "reason": { "enum": ["blocked_capability", "element_absent", "not_reached"] }
-        }
+        },
+        "allOf": [
+          { "if": { "properties": { "status": { "enum": ["PASS", "FAIL"] } }, "required": ["status"] }, "then": { "required": ["screenshot"] } },
+          { "if": { "properties": { "status": { "const": "UNVERIFIED" } }, "required": ["status"] }, "then": { "required": ["reason"] } },
+          { "if": { "properties": { "status": { "const": "N/A" } }, "required": ["status"] }, "then": { "required": ["reason"] } }
+        ]
       }
     },
     "findings": {
@@ -34,5 +39,8 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    { "if": { "properties": { "assessment": { "const": "GOOD" } }, "required": ["assessment"] }, "then": { "properties": { "checklist": { "type": "array", "items": { "type": "object", "properties": { "status": { "not": { "const": "FAIL" } } } } } } } }
+  ]
 }

@@ -50,7 +50,6 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'fs';
 import { extname, isAbsolute, join, relative, resolve } from 'path';
 import { globToRegExp } from './glob.mjs';
-import { skeletonLanguage } from './code-skeleton.mjs';
 
 const STATE_FILENAME = 'read-budget-warnings.json';
 const WARNING_RETENTION_SECONDS = 6 * 3600;
@@ -330,7 +329,6 @@ function denyReason(displayPath, measurement, maxLines, maxBytes) {
  * @param {object} [args.env=process.env] - Environment for the off switch/threshold.
  * @param {Function} [args.loadOmcConfig] - Resolved OMC config loader.
  * @param {string} [args.cwd=process.cwd()] - Directory used to resolve relative paths.
- * @param {boolean} [args.allowSkeleton=true] - `false` keeps the warn-then-deny gate even when OMC_READ_SKELETON=1.
  * @returns {null | { decision: 'block' | 'warn', reason: string, path: string, lineCount: number,
  *   byteSize: number, trigger: 'bytes' | 'lines' }}
  */
@@ -341,7 +339,6 @@ export function evaluateReadBudget({
   env = process.env,
   loadOmcConfig,
   cwd = process.cwd(),
-  allowSkeleton = true,
 } = {}) {
   if (!toolName) return null;
   if ((env.OMC_READ_BUDGET || '').trim().toLowerCase() === 'off') return null;
@@ -384,12 +381,6 @@ export function evaluateReadBudget({
   };
   const warn = { decision: 'warn', reason: warnReason(displayPath, measurement, maxLines, maxBytes), ...base };
   const block = { decision: 'block', reason: denyReason(displayPath, measurement, maxLines, maxBytes), ...base };
-
-  // OMC_READ_SKELETON=1: a full Read of a covered source file is redirected to its skeleton by the caller, which falls back to
-  // the gate below when the file has nothing to elide.
-  if (allowSkeleton && env.OMC_READ_SKELETON?.trim() === '1' && READ_TOOL_NAMES.has(toolName) && skeletonLanguage(absolutePath) !== null) {
-    return { decision: 'skeleton', reason: '', ...base };
-  }
 
   if (mode === 'warn') return warn;
   if (mode === 'deny') return block;

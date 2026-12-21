@@ -1,6 +1,0 @@
-CONTAINER ID   IMAGE                       COMMAND                  CREATED        STATUS                   PORTS                                         NAMES
-3f9a1c2b7d41   postgres:16-alpine          "docker-entrypoint.s…"   3 hours ago    Up 3 hours (healthy)     0.0.0.0:5432->5432/tcp, :::5432->5432/tcp     omc-db
-8b2e7d6a5c10   redis:7.2-alpine            "docker-entrypoint.s…"   3 hours ago    Up 3 hours               0.0.0.0:6379->6379/tcp, :::6379->6379/tcp     omc-cache
-a14c9e0f3b28   ghcr.io/example/api:2.4.1   "/app/start.sh"          2 days ago     Up 2 days                0.0.0.0:8080->8080/tcp, :::8080->8080/tcp     omc-api
-d7e5b0a9c4f1   ghcr.io/example/web:2.4.1   "nginx -g 'daemon of…"   2 days ago     Up 2 days                0.0.0.0:3000->80/tcp                          omc-web
-5c0b8f1e2a77   prom/prometheus:v2.53.0     "/bin/prometheus --c…"   5 days ago     Exited (0) 5 days ago                                                   omc-metrics-old

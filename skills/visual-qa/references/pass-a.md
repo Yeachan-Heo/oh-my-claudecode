@@ -9,7 +9,7 @@ Give a verdict for each item in `checklist.md` under G, H, I, and J: G1, G2, H1,
 ## Also check
 
 - Behaviour visible in the captures: the states shown in the before and after sets, and what changed between them.
-- The design system: when `DESIGN.md` exists, check the captures against its tokens for color, spacing, and type scale. When it is missing, the affected F and B items are UNVERIFIED with reason `blocked_capability`, not PASS.
+- The design system: when `DESIGN.md` exists, check the captures against its tokens for color, spacing, and type scale.
 
 ## Output
 

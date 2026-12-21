@@ -289,7 +289,7 @@ const CWD_MS = 200;
 // Up to BATCH * MAX_REQUESTS = 240 results are scored per compaction. A 40-question request took
 // 1.4-2.9 s against the production endpoint; the deadlines leave room for a slow answer and keep the
 // whole decision under TOTAL_MS, after which the built-in summary runs instead.
-const BATCH = 40;
+export const BATCH = 40;
 const MAX_REQUESTS = 6;
 const REQUEST_MS = 6000;
 // The window of Jev for the questions about blocks: the size in BYTES of the request body (UTF-8). The API refused a body of about 66 KB and took 56 KB, so 40000 stays
@@ -906,7 +906,6 @@ export async function readConfig($) {
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
-    OMC_OFF_RECORD: await $.env.get('OMC_OFF_RECORD'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -1045,8 +1044,6 @@ export async function readConfig($) {
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     bindingDir: stateDir ? `${stateDir}/compaction-binding` : undefined,
-    // The off-record markers (scripts/lib/off-record-gate.mjs writes them): read only with OMC_OFF_RECORD=1.
-    offRecordDir: String(env.OMC_OFF_RECORD ?? '').trim() === '1' && stateDir ? `${stateDir}/off-record` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -1637,15 +1634,6 @@ const refusedKey = (sessionId, agentId) => `${sessionId ?? ''}|${agentId ?? 'mai
 async function sessionIdOf($) {
   const read = await withDeadline($, Promise.resolve().then(() => $.session.id()), HOST_MS);
   return typeof read.value === 'string' ? read.value : undefined;
-}
-
-// Whether the session is off-record (OMC_OFF_RECORD=1 and its marker exists): then nothing of it is sent. Fails closed: a session
-// that cannot be named or a marker that cannot be read counts as off-record.
-async function offRecordSession($, cfg) {
-  if (!cfg.offRecordDir) return false;
-  const sessionId = await sessionIdOf($);
-  if (!sessionId) return true;
-  try { return await $.fs.exists(`${cfg.offRecordDir}/${safeName(sessionId)}`); } catch { return true; }
 }
 
 // No request goes out: paused after a failure, breaker open, OMC_JEV_MAX_REQUESTS used up, the
@@ -4463,12 +4451,14 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
   for (const s of still) pending.slots.delete(s);
 }
 
-// Score 0-1 from an answer on the four levels (0-3), else undefined.
+// Score 0-1 from an answer on the four levels (0-3), else undefined. An answer the local server marked truncated has no score.
 function scoreOf(answer) {
   const max = COMPACTION_HOOK.main.criteria.length - 1;
   const s = answerScore(answer, 0, max);
   return s === undefined ? undefined : s / max;
 }
+// The score of one answer, for the tests of the truncated mark.
+export const scoreOfAnswer = (answer) => scoreOf(answer);
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
 // once per process through $.fs from the module's own URL, else from CLAUDE_PLUGIN_ROOT/hooks; null when neither can be read. A running
@@ -5869,7 +5859,7 @@ const jsonBytes = (text) => (text ? utf8Bytes(JSON.stringify(text)) : 0);
 // `shared` the wording and the levels stand once in the state of a request (`block_assessment`) and the question of a block names the block and the short names of the levels.
 const BLOCK_LEVEL_NAMES = COMPACTION_HOOK.blocks.levels.map((what) => what.split(':')[0]);
 const sharedWording = (text) => text.replace(/\bthe block\b/, 'the block named in the question');
-function blockQuestion(name, mode = 'full') {
+export function blockQuestion(name, mode = 'full') {
   if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replaceAll('<NAME>', () => name), criteria: BLOCK_LEVEL_NAMES };
   return {
     type: 'score',
@@ -6400,7 +6390,6 @@ async function fillBeforeCompaction($, cfg, messages) {
 async function backgroundBlockVerdicts($, cfg) {
   const state = session.blockBackground;
   if (state.busy || Date.now() - state.at < BLOCK_BACKGROUND_GAP_MS) return;
-  if (await offRecordSession($, cfg)) return;
   state.busy = true;
   state.stop = false;
   state.at = Date.now();
@@ -8742,8 +8731,6 @@ async function compact($, e, next) {
   let cfg;
   try { cfg = await readConfig($); } catch { return passThrough(); }
   if (cfg.mode === 'off') return passThrough();
-  // An off-record session sends nothing and leaves no record: the event passes on as with the point off.
-  if (await offRecordSession($, cfg)) return passThrough();
   // An active point replaces the summary, so a summary computed ahead of time would be wasted; while
   // the breaker is open the summary will run, so the host may compute it ahead.
   if (e.trigger === 'precompute') return cfg.mode === 'active' && !(await blockedReason($, cfg, Date.now(), e.agentId)) ? { skip: 'jev-compaction replaces the summary' } : next(e);
@@ -8870,8 +8857,6 @@ async function ownThreshold($, e, next) {
     }
     const cfg = session.cachedConfig;
     if (cfg.mode !== 'active' || cfg.atPercent === undefined || (await blockedReason($, cfg, Date.now(), undefined))) return result;
-    // An off-record session sends nothing: no verdicts, no checkpoint and no request of this threshold (offRecordSession).
-    if (await offRecordSession($, cfg)) return result;
     const usage = await $.session.usage();
     const tokens = usage?.context?.tokens;
     if (!Number.isFinite(tokens) || tokens <= 0) return result;

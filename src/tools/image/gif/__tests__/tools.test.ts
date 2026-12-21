@@ -2,9 +2,9 @@
  * make_gif and gif_frames: the frame and sheet inputs, the 2-16 frame and 1024 px limits, the frame delay, the project
  * paths, and a round trip from frames to a GIF and back to PNG frames. The project root is a temporary directory.
  */
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeGif } from '../decode.js';
 import { encodeGif } from '../encode.js';
@@ -13,6 +13,7 @@ import { gifFramesTool, makeGifTool } from '../tools.js';
 import type { RgbaImage } from '../rgba.js';
 
 let projectRoot = '';
+let outsideRoot = '';
 
 vi.mock('../../../../lib/worktree-paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../../lib/worktree-paths.js')>();
@@ -38,10 +39,12 @@ function textOf(result: ToolResult): string {
 
 beforeEach(() => {
   projectRoot = mkdtempSync(join(tmpdir(), 'omc-gif-tools-'));
+  outsideRoot = mkdtempSync(join(tmpdir(), 'omc-gif-outside-'));
 });
 
 afterEach(() => {
   rmSync(projectRoot, { recursive: true, force: true });
+  rmSync(outsideRoot, { recursive: true, force: true });
 });
 
 describe('make_gif', () => {
@@ -136,6 +139,35 @@ describe('make_gif', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('outside the project root');
   });
+
+  it('refuses a frame that is a symbolic link to a file outside the project', async () => {
+    const outside = join(outsideRoot, 'outside.png');
+    writeFileSync(outside, encodePng(solid(2, 2, [1, 2, 3])));
+    symlinkSync(outside, join(projectRoot, 'link.png'));
+    const result = await makeGifTool.handler({ frames: ['link.png', 'link.png'], out: 'x.gif' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('outside the project');
+  });
+
+  it('refuses a spritesheet that is a symbolic link to a file outside the project', async () => {
+    const outside = join(outsideRoot, 'sheet.png');
+    writeFileSync(outside, encodePng(solid(4, 2, [1, 2, 3])));
+    symlinkSync(outside, join(projectRoot, 'sheet.png'));
+    const result = await makeGifTool.handler({ spritesheet: 'sheet.png', cols: 2, out: 'x.gif' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('outside the project');
+  });
+
+  it('refuses an output file that is a symbolic link, and leaves the file it points to unchanged', async () => {
+    const png = writePng('a.png', solid(2, 2, [1, 2, 3]));
+    const victim = join(outsideRoot, 'victim.gif');
+    writeFileSync(victim, 'keep');
+    symlinkSync(victim, join(projectRoot, 'out.gif'));
+    const result = await makeGifTool.handler({ frames: [png, png], out: 'out.gif' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('symbolic link');
+    expect(readFileSync(victim, 'utf8')).toBe('keep');
+  });
 });
 
 describe('gif_frames', () => {
@@ -178,8 +210,127 @@ describe('gif_frames', () => {
     expect(textOf(result)).toContain('2-16 frames');
   });
 
-  it('refuses a GIF that is not in the project', async () => {
-    const result = await gifFramesTool.handler({ path: '../missing.gif', out_dir: 'frames' });
+  it('refuses a GIF that is outside the project, by a relative path or an absolute one', async () => {
+    writeFileSync(
+      join(outsideRoot, 'anim.gif'),
+      encodeGif(
+        [solid(2, 2, [255, 0, 0]), solid(2, 2, [0, 255, 0])].map((image) => ({ image, delayMs: 100 })),
+        0,
+      ),
+    );
+    const relative = await gifFramesTool.handler({ path: `../${basename(outsideRoot)}/anim.gif`, out_dir: 'frames' });
+    expect(relative.isError).toBe(true);
+    expect(textOf(relative)).toContain('outside the project');
+    const absolute = await gifFramesTool.handler({ path: join(outsideRoot, 'anim.gif'), out_dir: 'frames' });
+    expect(absolute.isError).toBe(true);
+    expect(textOf(absolute)).toContain('outside the project');
+    expect(readdirSync(projectRoot)).not.toContain('frames');
+  });
+
+  it('refuses a GIF that is a symbolic link to a file outside the project', async () => {
+    writeFileSync(
+      join(outsideRoot, 'anim.gif'),
+      encodeGif(
+        [solid(2, 2, [255, 0, 0]), solid(2, 2, [0, 255, 0])].map((image) => ({ image, delayMs: 100 })),
+        0,
+      ),
+    );
+    symlinkSync(join(outsideRoot, 'anim.gif'), join(projectRoot, 'link.gif'));
+    const result = await gifFramesTool.handler({ path: 'link.gif', out_dir: 'frames' });
     expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('outside the project');
+  });
+
+  it('refuses an out_dir above the project, and an out_dir that is a symbolic link outside it', async () => {
+    writeFileSync(
+      join(projectRoot, 'anim.gif'),
+      encodeGif(
+        [solid(2, 2, [255, 0, 0]), solid(2, 2, [0, 255, 0])].map((image) => ({ image, delayMs: 100 })),
+        0,
+      ),
+    );
+    const above = await gifFramesTool.handler({ path: 'anim.gif', out_dir: '../out' });
+    expect(above.isError).toBe(true);
+    expect(textOf(above)).toContain('outside the project');
+    symlinkSync(outsideRoot, join(projectRoot, 'linked'));
+    const linked = await gifFramesTool.handler({ path: 'anim.gif', out_dir: 'linked' });
+    expect(linked.isError).toBe(true);
+    expect(textOf(linked)).toContain('outside the project');
+    expect(readdirSync(outsideRoot)).toEqual([]);
+  });
+
+  it('refuses a frame file that links outside the project, and leaves the linked file unchanged', async () => {
+    writeFileSync(
+      join(projectRoot, 'anim.gif'),
+      encodeGif(
+        [solid(2, 2, [255, 0, 0]), solid(2, 2, [0, 255, 0])].map((image) => ({ image, delayMs: 100 })),
+        0,
+      ),
+    );
+    mkdirSync(join(projectRoot, 'frames'));
+    const victim = join(outsideRoot, 'victim.png');
+    writeFileSync(victim, 'keep');
+    symlinkSync(victim, join(projectRoot, 'frames', 'sheet.png'));
+    const result = await gifFramesTool.handler({ path: 'anim.gif', out_dir: 'frames' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('symbolic link');
+    expect(readFileSync(victim, 'utf8')).toBe('keep');
+    expect(readdirSync(join(projectRoot, 'frames'))).toEqual(['sheet.png']);
+  });
+
+  it('refuses a GIF whose logical screen is over 1024 pixels on a side, before it decodes the frames', async () => {
+    writeFileSync(
+      join(projectRoot, 'huge.gif'),
+      Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x3b]),
+    );
+    const result = await gifFramesTool.handler({ path: 'huge.gif', out_dir: 'frames' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('1024 pixels on a side');
+  });
+
+  it('refuses a folder below a symbolic link to outside the project before it creates any folder', async () => {
+    writeFileSync(
+      join(projectRoot, 'anim.gif'),
+      encodeGif(
+        [solid(2, 2, [255, 0, 0]), solid(2, 2, [0, 255, 0])].map((image) => ({ image, delayMs: 100 })),
+        0,
+      ),
+    );
+    symlinkSync(outsideRoot, join(projectRoot, 'linked'));
+    const frames = await gifFramesTool.handler({ path: 'anim.gif', out_dir: 'linked/newdir' });
+    expect(frames.isError).toBe(true);
+    expect(textOf(frames)).toContain('outside the project');
+    writePng('a.png', solid(2, 2, [1, 2, 3]));
+    writePng('b.png', solid(2, 2, [1, 2, 3]));
+    const gif = await makeGifTool.handler({ frames: ['a.png', 'b.png'], out: 'linked/newdir/x.gif' });
+    expect(gif.isError).toBe(true);
+    expect(textOf(gif)).toContain('outside the project');
+    expect(readdirSync(outsideRoot)).toEqual([]);
+  });
+
+  it('refuses an output file that is a hard link to a file outside the project, and leaves that file unchanged', async () => {
+    const victim = join(outsideRoot, 'victim.gif');
+    writeFileSync(victim, 'keep');
+    linkSync(victim, join(projectRoot, 'out.gif'));
+    const result = await makeGifTool.handler({
+      frames: [writePng('a.png', solid(2, 2, [1, 2, 3])), writePng('b.png', solid(2, 2, [1, 2, 3]))],
+      out: 'out.gif',
+    });
+    expect(result.isError).toBe(true);
+    expect(readFileSync(victim, 'utf8')).toBe('keep');
+  });
+
+  it('refuses a PNG frame over 1024 pixels on a side from its header, before it decodes the pixels', async () => {
+    // A PNG signature and an IHDR chunk of 1025 by 1 pixels, with no image data after it.
+    const header = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from([0, 0, 0, 13]),
+      Buffer.from('IHDR'),
+      Buffer.from([0, 0, 4, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]),
+    ]);
+    writeFileSync(join(projectRoot, 'wide.png'), header);
+    const result = await makeGifTool.handler({ frames: ['wide.png', 'wide.png'], out: 'x.gif' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('1024');
   });
 });

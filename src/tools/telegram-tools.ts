@@ -24,7 +24,7 @@ const FRAME_OVERHEAD = Buffer.byteLength(frameUntrusted('', FRAME_META), 'utf8')
 
 const telegramSendFileSchema = {
   path: z.string().min(1).describe('Project file: relative to the project root, or absolute inside it.'),
-  caption: z.string().max(1024).optional().describe('Caption, up to 1024 chars.'),
+  caption: z.string().max(1024).optional().describe('Caption, up to 1024 characters.'),
 };
 const argsSchema = z.object(telegramSendFileSchema);
 
@@ -77,7 +77,7 @@ export const telegramTools: ToolDef[] = [
   {
     name: TOOL_NAME,
     description:
-      'Send a project file to the Telegram chat as a document. Needs OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_CHAT_ID, or the notification config. Refused: files under .git, .omc or .claude, .env*, *.pem, id_rsa*, or over 50 MiB; other secret files are not.',
+      'Send a project file to the Telegram chat as a document. Needs Telegram configured (OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_CHAT_ID, or the notification config). Files under .git, .omc and .claude, .env*, *.pem and id_rsa* files, and files over 50 MiB, are refused; other secret files are not.',
     annotations: { openWorldHint: true },
     schema: telegramSendFileSchema,
     handler,

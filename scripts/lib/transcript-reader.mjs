@@ -3,7 +3,7 @@
 //
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
 // Each record gives one entry per content block:
-//   { ts, role, model, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent, line }
+//   { ts, role, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent }
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
 // such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
 // written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.

@@ -91,6 +91,22 @@ describe('generate_image: gif', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('refuses a sheet that is not a PNG, names the provider and the mime type, and keeps the sheet', async () => {
+    process.env.OMC_IMAGE_PROVIDER = 'gemini';
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'image/jpeg', data: jpeg.toString('base64') } }] } }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const result = await generateImageTool.handler({ subject: 'a bouncing ball', gif: {} });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('gemini');
+    expect(textOf(result)).toContain('image/jpeg');
+    expect(textOf(result)).toContain('saved at');
+  });
+
   it('refuses a frame_count above 16, before any request', async () => {
     const result = await generateImageTool.handler({ subject: 'a fox', gif: { frame_count: 17 } });
     expect(result.isError).toBe(true);

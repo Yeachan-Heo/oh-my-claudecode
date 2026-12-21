@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { fakeKeyFile, makeTmp } from './_helpers.mjs';
@@ -435,5 +436,111 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
       }).on('error', fail);
     });
     expect(JSON.parse(health).routes).toBe(0);
+  });
+
+  it('(f) a CRLF stream names the virtual model id in its first event, and a stream that ends before its first blank line is rewritten too', async () => {
+    const crlf = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('event: message_start\r\ndata: {"type":"message_start","message":{"id":"m1","model":"acme-small","content":[]}}\r\n\r\n');
+      res.end('event: content_block_delta\r\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\r\n\r\n');
+    });
+    const crlfCase = newCase('answers-crlf', {});
+    setRoute(crlfCase, { model: 'acme-small' });
+    const crlfPort = await startGateway(crlfCase, crlf.url);
+    const answer = await post(crlfPort, JSON.stringify(text('crlf')), 'sess-crlf');
+    expect(answer.text.startsWith('event: message_start\r\ndata: {"type":"message_start","message":{"id":"m1","model":"omc-auto","content":[]}}\r\n\r\n')).toBe(true);
+    expect(answer.text).toContain('"text":"hi"');
+
+    const open = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('event: message_start\ndata: {"type":"message_start","message":{"id":"m2","model":"acme-small","content":[]}}\n');
+    });
+    const openCase = newCase('answers-open', {});
+    setRoute(openCase, { model: 'acme-small' });
+    const openPort = await startGateway(openCase, open.url);
+    const unterminated = await post(openPort, JSON.stringify(text('open')), 'sess-open');
+    expect(unterminated.text).toBe('event: message_start\ndata: {"type":"message_start","message":{"id":"m2","model":"omc-auto","content":[]}}\n');
+  });
+
+  it('(f) a routed stream keeps a correct Content-Length when the rewrite changes its length, shorter or longer', async () => {
+    for (const [name, model] of [['shorter', 'acme-small'], ['longer', 'x']]) {
+      const body = `event: message_start\ndata: {"type":"message_start","message":{"id":"m3","model":"${model}","content":[]}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n`;
+      const fixed = await fakeProvider((record, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'content-length': String(Buffer.byteLength(body)) });
+        res.end(body);
+      });
+      const c = newCase(`length-${name}`, {});
+      setRoute(c, { model: 'acme-small' });
+      const port = await startGateway(c, fixed.url);
+      const answer = await post(port, JSON.stringify(text(name)), `sess-len-${name}`);
+      expect(answer.status).toBe(200);
+      expect(answer.text).toBe(body.replace(`"model":"${model}"`, '"model":"omc-auto"'));
+    }
+  });
+
+  it('(f) a routed request that falls back to a translated profile names the virtual model id in the answer', async () => {
+    const main = await fakeProvider((record, res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '251000' });
+      res.end('{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}');
+    });
+    const backup = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'gpt-5', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 1 } }));
+    });
+    const c = newCase('fallback-xlate', {});
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
+    const translated = { wireApi: 'chat-completions' };
+    doc.profiles.backup = {
+      baseUrl: `${backup.url}/v1`,
+      accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: fakeKeyFile(join(c.dir, 'backup-key'), 'FAKE-KEY-GAMMA-0003') } }],
+      models: { opus: { id: 'gpt-5', ...translated }, sonnet: { id: 'gpt-5', ...translated }, haiku: { id: 'gpt-mini', ...translated }, default: 'sonnet' },
+      stateDir: join(c.dir, 'state-backup'),
+      accountPool: { enabled: true },
+    };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, main.url);
+    const answer = await post(port, JSON.stringify(text('fallback')), 'sess-fb');
+    expect(answer.status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+    expect(backup.seen[0].url).toBe('/v1/chat/completions');
+    expect(JSON.parse(answer.text).model).toBe(VIRTUAL);
+  });
+
+  // The method check of the router: only a POST to the messages path is routed (the gateway case is covered by the unit below).
+  it('(f) the router routes a POST and passes a GET with a virtual model id in its body without calling the module', async () => {
+    const dir = makeTmp('provider-router-method-');
+    try {
+      let calls = 0;
+      const mod = { route: async () => { calls += 1; return { model: 'acme-small' }; } };
+      const router = createRequire(import.meta.url)('../../../scripts/provider/lib/router.cjs');
+      const r = router.createRouter({
+        stateDir: join(dir.dir, 'state'), mod, virtualModels: [VIRTUAL], timeoutMs: 1000, models: MODELS, logger: { line: () => {} },
+      });
+      const body = Buffer.from(JSON.stringify({ model: VIRTUAL, max_tokens: 16, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'get' }] }));
+      expect(await r.route(body, { method: 'GET', pathOnly: '/v1/messages', session: 'sess-get' })).toBeNull();
+      expect(calls).toBe(0);
+      expect(await r.route(body, { method: 'POST', pathOnly: '/v1/messages', session: 'sess-get' })).not.toBeNull();
+      expect(calls).toBe(1);
+    } finally {
+      dir.cleanup();
+    }
+  });
+
+  it('(c) a state file left half-written by a stopped gateway is deleted when the gateway starts', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('prune-tmp', {});
+    setRoute(c, { model: 'acme-small' });
+    let port = await startGateway(c, fake.url);
+    expect((await post(port, JSON.stringify(text('a')), 'sess-live')).status).toBe(200);
+    const orphan = join(c.stateDir, 'route', 'sess-gone.json.4242.tmp');
+    writeFileSync(orphan, '{"at":1');
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 3600_000);
+    utimesSync(orphan, eightDaysAgo, eightDaysAgo);
+    await run(['stop', '--state-dir', c.stateDir], c.env);
+    port = await startGateway(c, fake.url);
+    expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(join(c.stateDir, 'route', 'sess-live.json'))).toBe(true);
   });
 });

@@ -43,10 +43,10 @@ Check the certificate name, the issuer chain, and the expiry date. An expired or
 Decode the token's claims without verifying its signature, only to read `exp`, `aud`, `iss`, and `scope`. Verification belongs to the server.
 
 ```bash
-printf '%s' "$API_TOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+printf '%s' "$API_TOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | jq '{exp,iat,aud,iss,scope,scp}'
 ```
 
-Pad the segment with `=` if `base64` complains. Do not paste the decoded claims if they name a person; summarize them. An expired `exp` explains a 401 without any code change.
+Pad the segment with `=` if `base64` complains. The filter needs `jq` and prints only the technical claims; the rest of the payload, which may name a person, stays out of the output. An expired `exp` explains a 401 without any code change.
 
 Send the token with the header form the API documents, reading the value from the variable:
 
@@ -56,7 +56,11 @@ curl -sS -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/json" htt
 
 ## Layer 5: request format
 
-Compare what you sent with the documented contract: method, path, query encoding, `Content-Type`, body schema, and required headers. Print the request with `curl -v` into a file and redact the header values before sharing it.
+Compare what you sent with the documented contract: method, path, query encoding, `Content-Type`, body schema, and required headers. Capture the request with `curl -v` and redact the credential headers in the same pipeline, so the live token never reaches a file:
+
+```bash
+curl -sS -v -o /dev/null -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/json" https://api.example.test/v1/me 2>&1 | sed -E 's/(authorization|cookie): .*/\1: <redacted>/I' > request.txt
+```
 
 ## Layer 6: response parsing
 

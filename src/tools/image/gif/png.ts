@@ -110,6 +110,15 @@ function unfilter(raw: Buffer, width: number, height: number, channels: number):
 }
 
 /** Decodes a PNG file to RGBA. Palette alpha (tRNS) and a colour key on gray or RGB images are applied. */
+/** The width and height of a PNG, read from its IHDR chunk without decoding the pixels; null when the bytes are not a PNG. */
+export function pngSize(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24 || !Buffer.from(bytes.subarray(0, 8)).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    return null;
+  }
+  const view = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return { width: view.readUInt32BE(16), height: view.readUInt32BE(20) };
+}
+
 export function decodePng(bytes: Uint8Array): RgbaImage {
   const chunks = readChunks(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
   const header = chunks.find((chunk) => chunk.type === 'IHDR');

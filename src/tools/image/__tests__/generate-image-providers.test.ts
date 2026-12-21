@@ -5,12 +5,13 @@
 import { EventEmitter } from 'node:events';
 import https from 'node:https';
 import type { IncomingMessage } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateImageTool } from '../tool.js';
+import { imageInput } from '../schema.js';
 import { isExternalLLMDisabled } from '../../../lib/security-config.js';
 
 let projectRoot = '';
@@ -107,6 +108,24 @@ describe('generate_image: Gemini', () => {
     expect(textOf(result)).toContain('Blocked: SAFETY');
   });
 
+  it('sends a project file as an inlineData part before the text', async () => {
+    writeFileSync(join(projectRoot, 'source.png'), PNG_BYTES);
+    fetchMock.mockResolvedValueOnce(
+      json({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'image/png', data: PNG_B64 } }] } }] }),
+    );
+    await generateImageTool.handler({ subject: 'a fox', input_images: ['source.png'] });
+    const parts = bodyOf(0).contents[0].parts;
+    expect(parts[0]).toEqual({ inlineData: { mimeType: 'image/png', data: PNG_B64 } });
+    expect(parts.at(-1)).toEqual({ text: 'a fox.' });
+  });
+
+  it('refuses image_size, which gemini does not take as a pixel size, before any request', async () => {
+    const result = await generateImageTool.handler({ subject: 'a fox', image_size: '1024x1024' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('not supported by the gemini provider: image_size');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('refuses a reply part whose bytes are not an image', async () => {
     fetchMock.mockResolvedValueOnce(
       json({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'image/png', data: Buffer.from('text').toString('base64') } }] } }] }),
@@ -144,9 +163,53 @@ describe('generate_image: OpenRouter', () => {
     expect(textOf(result)).toContain('Generated 1 image(s) with openrouter');
   });
 
+  it('asks for image output and sends the aspect ratio as image_config', async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({ choices: [{ message: { content: 'done', images: [{ image_url: { url: `data:image/png;base64,${PNG_B64}` } }] } }] }),
+    );
+    const result = await generateImageTool.handler({ subject: 'a fox', aspect_ratio: '16:9' });
+    expect(result.isError).toBeUndefined();
+    expect(bodyOf(0).modalities).toEqual(['image', 'text']);
+    expect(bodyOf(0).image_config).toEqual({ aspect_ratio: '16:9' });
+  });
+
+  it('refuses a reply that carries no image', async () => {
+    fetchMock.mockResolvedValueOnce(json({ choices: [{ message: { content: 'I cannot draw that.' } }] }));
+    const result = await generateImageTool.handler({ subject: 'a fox' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('OpenRouter returned no image.');
+  });
+
+  it('names the error of a reply that carries an error object', async () => {
+    fetchMock.mockResolvedValueOnce(json({ error: { message: 'model does not support image output' } }));
+    const result = await generateImageTool.handler({ subject: 'a fox' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('model does not support image output');
+  });
+
+  it('refuses image_size, which openrouter does not take, before any request', async () => {
+    const result = await generateImageTool.handler({ subject: 'a fox', image_size: '1024x1024' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('not supported by the openrouter provider: image_size');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('sends a project file as an image_url part after the text', async () => {
+    writeFileSync(join(projectRoot, 'source.png'), PNG_BYTES);
+    fetchMock.mockResolvedValueOnce(
+      json({ choices: [{ message: { images: [{ image_url: { url: `data:image/png;base64,${PNG_B64}` } }] } }] }),
+    );
+    await generateImageTool.handler({ subject: 'a fox', input_images: ['source.png'] });
+    const content = bodyOf(0).messages[0].content;
+    expect(content[0]).toEqual({ type: 'text', text: 'a fox.' });
+    expect(content[1]).toEqual({ type: 'image_url', image_url: { url: `data:image/png;base64,${PNG_B64}` } });
+  });
+
   it('keeps a model id that already names a provider', async () => {
     setProvider('openrouter', 'acme/image-model');
-    fetchMock.mockResolvedValueOnce(json({ choices: [{ message: { content: 'none', images: [] } }] }));
+    fetchMock.mockResolvedValueOnce(
+      json({ choices: [{ message: { content: 'done', images: [{ image_url: { url: `data:image/png;base64,${PNG_B64}` } }] } }] }),
+    );
     await generateImageTool.handler({ subject: 'a fox' });
     expect(bodyOf(0).model).toBe('acme/image-model');
   });
@@ -165,12 +228,44 @@ describe('generate_image: Alibaba', () => {
     expect(result.isError).toBeUndefined();
     const [url] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe(
-      'https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
+      'https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
     );
     expect(bodyOf(0).model).toBe('wan2.7-image');
     expect(bodyOf(0).parameters).toEqual({ n: 1, watermark: false, size: '1K' });
     expect(request).toHaveBeenCalledTimes(1);
     expect(textOf(result)).toContain('Generated 1 image(s) with alibaba');
+  });
+
+  it('sends a project file as an image part before the text', async () => {
+    writeFileSync(join(projectRoot, 'source.png'), PNG_BYTES);
+    fetchMock.mockResolvedValueOnce(json({ output: { choices: [{ message: { content: [{ text: 'ok' }] } }] } }));
+    await generateImageTool.handler({ subject: 'a fox', input_images: ['source.png'] });
+    const content = bodyOf(0).input.messages[0].content;
+    expect(content[0]).toEqual({ image: `data:image/png;base64,${PNG_B64}` });
+    expect(content.at(-1)).toEqual({ text: 'a fox.' });
+  });
+
+  it('refuses aspect_ratio, which alibaba does not take, before any request', async () => {
+    const result = await generateImageTool.handler({ subject: 'a fox', aspect_ratio: '16:9' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('not supported by the alibaba provider: aspect_ratio');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses a landscape image_size, which the 2K size class cannot keep, before any request', async () => {
+    const result = await generateImageTool.handler({ subject: 'a fox', image_size: '1536x1024' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('1536x1024');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('names the key variable and OMC_IMAGE_BASE_URL when no key is set', async () => {
+    delete process.env.OMC_IMAGE_API_KEY;
+    delete process.env.DASHSCOPE_API_KEY;
+    const result = await generateImageTool.handler({ subject: 'a fox' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('DASHSCOPE_API_KEY');
+    expect(textOf(result)).toContain('OMC_IMAGE_BASE_URL');
   });
 
   it('names the code and the message of a Bailian error', async () => {
@@ -188,6 +283,10 @@ describe('generate_image: provider selection and options', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('openai, gemini, openrouter, alibaba');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('has no svg output: the schema refuses output_format svg', () => {
+    expect(imageInput.safeParse({ subject: 'a fox', output_format: 'svg' }).success).toBe(false);
   });
 
   it('refuses an OpenAI-only option for another provider before any request', async () => {

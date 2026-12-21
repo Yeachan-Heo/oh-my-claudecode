@@ -3,6 +3,7 @@ import {
   applyOps,
   compileFind,
   joinLines,
+  moveDestination,
   parseFind,
   parseHashline,
   parseInput,
@@ -38,6 +39,19 @@ describe('snapshotTag', () => {
   });
 });
 
+describe('line layouts', () => {
+  it('splits empty text and joins both empty layouts', () => {
+    expect(splitLines('')).toEqual({ lines: [], trailingNewline: false, eol: '\n' });
+    expect(joinLines([], { trailingNewline: false, eol: '\n' })).toBe('');
+    expect(joinLines([], { trailingNewline: true, eol: '\n' })).toBe('');
+  });
+
+  it('inserts into an empty file and deletes a whole file', () => {
+    expect(hashlineOps('', ['PUT <1:', '+x'])).toBe('x');
+    expect(hashlineOps('a\nb\n', ['CUT 1.=2'])).toBe('');
+  });
+});
+
 describe('hashline operations', () => {
   it('replaces one line from a PUT with a + body', () => {
     expect(hashlineOps('1\n2\n3\n', ['PUT 2.=2:', '+dwa'])).toBe('1\ndwa\n3\n');
@@ -63,6 +77,14 @@ describe('hashline operations', () => {
     expect(errorCode(() => hashlineOps('1\n2\n3\n', ['PUT 9.=9:', '+x']))).toBe('out_of_range');
   });
 
+  it('refuses a negative, fractional or past-end insertion gap with out_of_range', () => {
+    for (const gap of [-1, 0.5, 2]) {
+      expect(errorCode(() => applyOps(['a'], [{ type: 'insert', gap, body: ['x'] }])), String(gap)).toBe(
+        'out_of_range',
+      );
+    }
+  });
+
   it('refuses an edit that changes nothing with no_change', () => {
     expect(errorCode(() => hashlineOps('1\n2\n3\n', ['PUT 2.=2:', '+2']))).toBe('no_change');
   });
@@ -78,6 +100,17 @@ describe('hashline operations', () => {
     expect(parseHashline(['PUT >$:', '+x']).ops).toEqual([{ type: 'insert', gap: 'end', body: ['x'] }]);
   });
 
+  it('refuses PUT >0 because PUT >N means after line N and line numbers start at 1', () => {
+    expect(errorCode(() => parseHashline(['PUT >0:', '+x']))).toBe('parse');
+    expect(parseHashline(['PUT >1:', '+x']).ops).toEqual([{ type: 'insert', gap: 1, body: ['x'] }]);
+  });
+
+  it('refuses zero and reversed hashline coordinates with parse', () => {
+    for (const row of ['PUT 0.=1:', 'PUT 2.=1:', 'PUT 1.=0:', 'PUT <0:', 'CUT 0.=1', 'PUT 0*:', 'CUT 0*']) {
+      expect(errorCode(() => parseHashline([row])), row).toBe('parse');
+    }
+  });
+
   it('refuses an insert that falls inside a changed range with overlap, and allows one at its edge', () => {
     const lines = ['1', '2', '3'];
     expect(errorCode(() => applyOps(lines, [
@@ -90,6 +123,41 @@ describe('hashline operations', () => {
     ])).toEqual(['1', 'y', 'x', '3']);
   });
 
+  it('appends large replacement and insert bodies without spreading them into a call', () => {
+    const body = Array.from({ length: 200_000 }, (_, index) => `r${index}`);
+    const out = applyOps(['a'], [
+      { type: 'range', a: 0, b: 1, body },
+      { type: 'insert', gap: 1, body },
+    ]);
+    expect(out).toHaveLength(400_000);
+    expect(out[0]).toBe('r0');
+    expect(out[199_999]).toBe('r199999');
+    expect(out[200_000]).toBe('r0');
+  });
+
+  it('aggregates many inserts at the same gap without copying the accumulated body', () => {
+    const count = 40_000;
+    const ops = Array.from({ length: count }, () => ({ type: 'insert' as const, gap: 0, body: ['x'] }));
+    expect(applyOps(['a'], ops)).toHaveLength(count + 1);
+  });
+
+  it('validates many insert boundaries without an all-pairs scan', () => {
+    const count = 50_000;
+    const lines = Array.from({ length: count }, (_, index) => `l${index}`);
+    const ops = Array.from({ length: count }, (_, index) => [
+      { type: 'range' as const, a: index, b: index + 1, body: ['x'] },
+      { type: 'insert' as const, gap: index + 1, body: ['y'] },
+    ]).flat();
+    expect(applyOps(lines, ops)).toHaveLength(2 * count);
+  });
+
+  it('reads a + body that contains a Unicode line separator', () => {
+    const lineSeparator = String.fromCharCode(0x2028);
+    const paragraphSeparator = String.fromCharCode(0x2029);
+    expect(hashlineOps('a\n', ['PUT 1.=1:', `+${lineSeparator}x`])).toBe(`${lineSeparator}x\n`);
+    expect(hashlineOps('a\n', ['PUT 1.=1:', `+x${paragraphSeparator}y`])).toBe(`x${paragraphSeparator}y\n`);
+  });
+
   it('parses a block operation but refuses it in applyOps until the caller resolves it', () => {
     expect(parseHashline(['CUT 2*']).ops).toEqual([{ type: 'block', line: 2, cut: true, body: [] }]);
     expect(parseHashline(['PUT 2*:', '+x']).ops).toEqual([{ type: 'block', line: 2, cut: false, body: ['x'] }]);
@@ -100,6 +168,11 @@ describe('hashline operations', () => {
     expect(parseHashline(['MV new.txt']).mv).toBe('new.txt');
     expect(parseHashline(['MV "a b.txt"']).mv).toBe('a b.txt');
     expect(errorCode(() => parseHashline(['MV a.txt', 'MV b.txt']))).toBe('parse');
+  });
+
+  it('trims and unquotes the destination of MV through moveDestination', () => {
+    expect(moveDestination('  "a b.txt"  ')).toBe('a b.txt');
+    expect(moveDestination('plain.txt')).toBe('plain.txt');
   });
 
   it('refuses an empty PUT, an unknown line and a body row outside a PUT with parse', () => {
@@ -134,8 +207,44 @@ describe('find operations', () => {
     expect(findEdit('foo\nfoobar\n', '@@:open a\n@@:find\nfoo\n@@:repn\nbar')).toBe('bar\nfoobar\n');
   });
 
+  it('lets a no-op identifier replacement reach applyOps instead of reporting no_match', () => {
+    expect(errorCode(() => findEdit('foo\n', '@@:open a\n@@:find\nfoo\n@@:repn\nfoo'))).toBe('no_change');
+    expect(
+      findEdit('foo\nbar\n', '@@:open a\n@@:find\nfoo\n@@:repn\nfoo\n@@:find\nbar\n@@:rep\nbaz'),
+    ).toBe('foo\nbaz\n');
+  });
+
+  it('keeps Unicode identifier neighbors out of a bare-identifier replacement', () => {
+    const file = `foo\u00e9\n\u03b1foo\nfoo\n`;
+    expect(findEdit(file, '@@:open a\n@@:find\nfoo\n@@:repn\nbar')).toBe(`foo\u00e9\n\u03b1foo\nbar\n`);
+  });
+
+  it('treats a Unicode identifier and a $ or _ identifier as a bare identifier', () => {
+    expect(findEdit('x = caf\u00e9 + 1\ncaf\u00e9x\n', '@@:open a\n@@:find\ncaf\u00e9\n@@:repn\nbar')).toBe(
+      'x = bar + 1\ncaf\u00e9x\n',
+    );
+    expect(findEdit('foo$bar\nfoo_bar\nfoo\n', '@@:open a\n@@:find\nfoo\n@@:repn\nbaz')).toBe(
+      'foo$bar\nfoo_bar\nbaz\n',
+    );
+  });
+
+  it('refuses a bare-identifier repn with no replacement line or more than one', () => {
+    expect(errorCode(() => findEdit('foo\n', '@@:open a\n@@:find\nfoo\n@@:repn'))).toBe('parse');
+    expect(errorCode(() => findEdit('foo\n', '@@:open a\n@@:find\nfoo\n@@:repn\nx\ny'))).toBe('parse');
+  });
+
+  it('refuses a bare-identifier repn with no whole-word match with no_match', () => {
+    expect(errorCode(() => findEdit('x\n', '@@:open a\n@@:find\nfoo\n@@:repn\nbar'))).toBe('no_match');
+  });
+
   it('replaces every match of a multi-line block with @@:repn', () => {
     expect(findEdit('a\nb\na\nb\n', '@@:open a\n@@:find\na\nb\n@@:repn\nz')).toBe('z\nz\n');
+  });
+
+  it('advances the tail cursor across repeated ellipsis matches with @@:repn', () => {
+    expect(
+      findEdit('a\nX1\nb\na\nX2\nb\n', '@@:open a\n@@:find\na\n…\nb\n@@:repn\na\n…\nc'),
+    ).toBe('a\nX1\nc\na\nX2\nc\n');
   });
 
   it('deletes the block when the replacement has no body rows', () => {
@@ -150,6 +259,40 @@ describe('find operations', () => {
     expect(findEdit('a\nX\nY\nb\n', '@@:open a\n@@:find\na\n…\nb\n@@:rep\na\n…\nc')).toBe('a\nX\nY\nc\n');
   });
 
+  it('indexes the … tail once instead of rescanning the suffix for every head match', () => {
+    const rows = Array.from({ length: 4000 }, () => 'a');
+    let indexReads = 0;
+    const counted = new Proxy(rows, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) indexReads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const input = ['@@:open a', '@@:find', 'a', '…', 'b', '@@:rep', 'x'];
+    expect(errorCode(() => compileFind(counted, parseFind(input)))).toBe('no_match');
+    // A suffix scan per head reads about n²/2 lines; one tail index reads each line a constant number of times.
+    expect(indexReads).toBeLessThan(10 * rows.length);
+  });
+
+  it('keeps ellipsis captures as bounds so an ambiguous edit does not slice one per head', () => {
+    const rows = [...Array.from({ length: 4000 }, () => 'a'), 'b'];
+    let slices = 0;
+    const counted = new Proxy(rows, {
+      get(target, key, receiver) {
+        if (key === 'slice') {
+          return (start?: number, end?: number) => {
+            slices++;
+            return target.slice(start, end);
+          };
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const input = ['@@:open a', '@@:find', 'a', '…', 'b', '@@:rep', 'x'];
+    expect(errorCode(() => compileFind(counted, parseFind(input)))).toBe('ambiguous_boundary');
+    expect(slices).toBe(0);
+  });
+
   it('matches a literal header row that is escaped with a backslash', () => {
     expect(findEdit('@@:open x\n', '@@:open a\n@@:find\n\\@@:open x\n@@:rep\nQ')).toBe('Q\n');
   });
@@ -159,11 +302,42 @@ describe('find operations', () => {
     expect(errorCode(() => parseFind(['@@:open a', '@@:find', '@@:rep', 'y']))).toBe('parse');
   });
 
+  it('refuses malformed find sections with parse', () => {
+    const cases = [
+      [],
+      ['@@:open', '@@:find', 'x', '@@:rep', 'y'],
+      ['@@:open ', '@@:find', 'x', '@@:rep', 'y'],
+      ['@@:open a', 'text'],
+      ['@@:open a'],
+      ['@@:open a', '@@:rep', 'y'],
+      ['@@:open a', '@@:find', 'x', '@@:rep', 'y', '@@:rep', 'z'],
+      ['@@:open a', '@@:find', 'x', '@@:wat', 'y'],
+      ['@@:open a', '@@:find', 'x', '@@:rep', 'y', '@@:open b'],
+    ];
+    for (const body of cases) {
+      expect(errorCode(() => parseFind(body)), body.join('|')).toBe('parse');
+    }
+  });
+
   it('inserts before the match with @@:before and reads the … guards of the old and new side', () => {
     expect(findEdit('1\n2\n3\n', '@@:open a\n@@:find\n2\n@@:before\nX')).toBe('1\nX\n2\n3\n');
     expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\na\n@@:rep\nx\n…'))).toBe('parse');
     expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\na\n…\nb\n…\nc\n@@:rep\nx'))).toBe('parse');
     expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\n…\nb\n@@:rep\nx'))).toBe('parse');
+    expect(
+      errorCode(() => findEdit('a\nX\nb\n', '@@:open a\n@@:find\na\n…\nb\n@@:rep\nx\n…\n…')),
+    ).toBe('parse');
+    expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\na\n…\n@@:rep\nx'))).toBe('parse');
+  });
+
+  it('reuses an ellipsis capture in the body of @@:after', () => {
+    expect(findEdit('X\na\nY\nb\n', '@@:open a\n@@:find\na\n…\nb\n@@:after\na\n…\nc')).toBe(
+      'X\na\nY\nb\na\nY\nc\n',
+    );
+  });
+
+  it('keeps a [ row without a # as find text', () => {
+    expect(findEdit('a\n[b]\nc\n', '@@:open a\n@@:find\n[b]\n@@:rep\nz')).toBe('a\nz\nc\n');
   });
 
   it('ends a find section at a hashline header, and keeps an escaped header row as text', () => {
@@ -198,5 +372,11 @@ describe('input sections', () => {
 
   it('refuses text before the first header with parse', () => {
     expect(errorCode(() => parseInput('PUT 1.=1:\n+x'))).toBe('parse');
+  });
+
+  it('refuses a malformed, pathless or empty header with parse', () => {
+    for (const input of ['[a#AB12', '[#AB12]', '']) {
+      expect(errorCode(() => parseInput(input)), input).toBe('parse');
+    }
   });
 });

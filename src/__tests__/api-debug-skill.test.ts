@@ -27,6 +27,16 @@ describe('api-debug skill', () => {
     expect(TEXT).not.toMatch(/Bearer [A-Za-z0-9._-]{20,}/);
   });
 
+  it('prints only the technical claims of the decoded token', () => {
+    const line = TEXT.split('\n').find((text) => text.includes('base64 -d'));
+    expect(line).toContain("| jq '{exp,iat,aud,iss,scope,scp}'");
+  });
+
+  it('redacts the request headers at capture time, before they reach a file', () => {
+    const line = TEXT.split('\n').find((text) => text.includes('curl -sS -v'));
+    expect(line).toContain("| sed -E 's/(authorization|cookie): .*/\\1: <redacted>/I' > ");
+  });
+
   it('every Authorization header in the docs reads the token from $API_TOKEN', () => {
     // Line-based: a curl continued with a backslash still carries its header on one line.
     const lines = TEXT.split('\n').filter((line) => line.includes('Authorization'));

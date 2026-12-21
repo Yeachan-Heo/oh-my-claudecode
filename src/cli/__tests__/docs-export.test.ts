@@ -1,9 +1,11 @@
-import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { docsExportCommand, type DocsExportOptions } from '../commands/docs-export.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 
 // The fake pandoc records its arguments and writes the file named after -o. It uses only shell builtins,
 // because PATH holds only the fake tools while a test runs.
@@ -158,6 +160,52 @@ describe('omc docs export', () => {
     expect(code).toBe(1);
     expect(readFileSync(join(cwd, 'a.md'), 'utf8')).toBe('# Title\n\nBody.\n');
   });
+
+  it('holds the output lock across the existence check and export', async () => {
+    const script = join(work, 'export-child.mts');
+    const commandUrl = pathToFileURL(join(import.meta.dirname, '..', 'commands', 'docs-export.ts')).href;
+    writeFileSync(
+      script,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `const { docsExportCommand } = await import(${JSON.stringify(commandUrl)});`,
+        'const [input, out, ready, done] = process.argv.slice(2);',
+        "writeFileSync(ready, 'ready');",
+        "writeFileSync(done, String(docsExportCommand(input, { to: 'pptx', out })));",
+      ].join('\n'),
+    );
+    const input = join(cwd, 'a.md');
+    const out = join(cwd, 'a.pptx');
+    const ready = join(work, 'ready');
+    const done = join(work, 'done');
+    const handle = acquireFileLockSync(lockPathFor(join(realpathSync(cwd), 'a.pptx')));
+    expect(handle).not.toBeNull();
+    const child = spawn(process.execPath, ['--import', 'tsx', script, input, out, ready, done], {
+      cwd: join(import.meta.dirname, '..', '..', '..'),
+      env: { ...process.env, PATH: bin },
+      stdio: 'ignore',
+    });
+    try {
+      const deadline = Date.now() + 15_000;
+      while (!existsSync(ready) && Date.now() < deadline) await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+      expect(existsSync(ready)).toBe(true);
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 300));
+      expect(existsSync(out)).toBe(false);
+      expect(existsSync(join(bin, 'args.txt'))).toBe(false);
+    } finally {
+      releaseFileLockSync(handle!);
+    }
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(done) && Date.now() < deadline) await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+    expect(existsSync(done)).toBe(true);
+    const exitCode = await new Promise<number | null>((resolveExit) => {
+      if (child.exitCode !== null) resolveExit(child.exitCode);
+      else child.once('exit', resolveExit);
+    });
+    expect(exitCode).toBe(0);
+    expect(readFileSync(done, 'utf8')).toBe('0');
+    expect(readFileSync(out, 'utf8')).toBe('fake');
+  }, 30000);
 
   it.skipIf(!hasRealPandoc)('writes a real DOCX that starts with the zip signature', async () => {
     process.env.PATH = realPath;

@@ -23,7 +23,8 @@ interface RunnerExports {
   resolveWorkerTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
-  grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
 }
 
 const runner: RunnerExports = require('../../scripts/run.cjs');
@@ -40,32 +41,34 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
 const EXPECTED_LINUX: Record<string, number> = {
-  UserPromptSubmit: 2,
+  UserPromptSubmit: 3,
   SessionStart: 6,
   PreToolUse: 3,
   PermissionRequest: 1,
-  PostToolUse: 5,
+  PostToolUse: 3,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 10, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 11, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  StopFailure: 1,
   SessionEnd: 1,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
-  UserPromptSubmit: 2,
+  UserPromptSubmit: 3,
   SessionStart: 9,
   PreToolUse: 3,
   PermissionRequest: 1,
-  PostToolUse: 6,
+  PostToolUse: 3,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 14, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 15, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  StopFailure: 1,
   SessionEnd: 1,
 };
 
@@ -77,6 +80,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   }
   const targetPath = scriptArg.replace(PLUGIN_ROOT_VAR, REPO_ROOT);
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
+  // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
+  if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
@@ -105,16 +110,23 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
   });
 
-  it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {
-    expect(HOOKS.hooks).not.toHaveProperty('PostCompact');
+  it('the account notice exits in run.cjs outside an account session, and only there', () => {
+    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
+    expect(runner.accountsNoticePreCheck(notice, {})).toBe(0);
+    expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '   ' })).toBe(0);
+    expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '/state/accounts' })).toBeNull();
+    expect(runner.accountsNoticePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
   });
 
-  it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
-    const target = join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs');
-    expect(runner.grepContextPreCheck(target, {})).toBe(0);
-    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '0' })).toBe(0);
-    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '1' })).toBeNull();
-    expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
+  it('each registration of the account notice resolves its own timeout budget (Stop and StopFailure 5 s, UserPromptSubmit 30 s)', () => {
+    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
+    expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
+    expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
+    expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
+  });
+
+  it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {
+    expect(HOOKS.hooks).not.toHaveProperty('PostCompact');
   });
 
   it('registers only the state-checkpoint script on PreCompact', () => {

@@ -128,13 +128,16 @@ function moduleTool(spec: ModuleSpec): ToolDef {
     handler: async (args) => {
       const parsed = object.safeParse(args);
       if (!parsed.success) {
-        return errorResult(parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '));
+        return errorResult(
+          parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '),
+          spec.name,
+        );
       }
       try {
         const text = await withCallLimit(spec.name, async () => String(await spec.handler(parsed.data)));
         return { content: [{ type: 'text', text: frameCustomResult(text, spec.name) }] };
       } catch (error) {
-        return errorResult(`Error: ${error instanceof Error ? error.message : String(error)}`);
+        return errorResult(`Error: ${error instanceof Error ? error.message : String(error)}`, spec.name);
       }
     },
   };

@@ -4,7 +4,18 @@
  * write is inside the project.
  */
 
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  ftruncateSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import type { ToolDef } from '../../../mcp/tool-registry.js';
@@ -21,7 +32,7 @@ import {
   checkFrameCount,
   checkSide,
 } from './limits.js';
-import { decodePng, encodePng } from './png.js';
+import { decodePng, encodePng, pngSize } from './png.js';
 import { type RgbaImage, gridFor, joinSheet, splitSheet } from './rgba.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -52,21 +63,77 @@ function projectEntry(path: string): { root: string; target: string } {
   return { root, target };
 }
 
+/** Whether an entry exists at the path, a dangling symbolic link included. */
+function pathExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The real path of a folder inside the project, created when missing. The missing part is made under the real path of
+ * the nearest existing entry, which must lie inside the project root, so no folder is created through a symbolic link.
+ */
+function projectDir(dir: string): string {
+  let existing = dir;
+  while (!pathExists(existing)) existing = dirname(existing);
+  const real = join(resolveToolFile(existing, { insideProject: true }), relative(existing, dir));
+  mkdirSync(real, { recursive: true });
+  return real;
+}
+
 /**
  * The path of a file the tool writes, inside the project. Its folder is created, and the real folder must lie inside
  * the project root, so a symlink that leads outside is refused.
  */
 function projectOutputFile(path: string): string {
   const { target } = projectEntry(path);
-  mkdirSync(dirname(target), { recursive: true });
-  return join(resolveToolFile(dirname(target), { insideProject: true }), basename(target));
+  return join(projectDir(dirname(target)), basename(target));
 }
 
 /** The real path of a folder the tool writes into, created when missing, inside the project root. */
 function projectOutputDir(path: string): string {
   const { target } = projectEntry(path);
-  mkdirSync(target, { recursive: true });
-  return resolveToolFile(target, { insideProject: true });
+  return projectDir(target);
+}
+
+/**
+ * Decodes a PNG of the project. Its size is read from the header first, so a cell over the side limit is refused before
+ * its pixels are decoded. A grid of cols by rows gives cells of the size splitSheet cuts.
+ */
+function decodeProjectPng(bytes: Uint8Array, cols: number, rows: number): RgbaImage {
+  const size = pngSize(bytes);
+  if (size) checkSide(Math.floor(size.width / cols), Math.floor(size.height / rows));
+  return decodePng(bytes);
+}
+
+/** A symbolic link at the path, dangling or not: writing through it would change a file outside the project. */
+function isSymbolicLink(file: string): boolean {
+  try {
+    return lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Writes a file the tool owns. A symbolic link at its path is refused instead of followed, and so is a file with another
+ * name (a hard link), because either would change a file outside the project. The file is opened without following a
+ * link, so a link put in place after the check above is refused too.
+ */
+function writeOutput(file: string, bytes: Uint8Array): void {
+  if (isSymbolicLink(file)) throw new Error(`Output file is a symbolic link: ${basename(file)}`);
+  const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0));
+  try {
+    if (fstatSync(fd).nlink > 1) throw new Error(`Output file has more than one name: ${basename(file)}`);
+    ftruncateSync(fd, 0);
+    writeFileSync(fd, bytes);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 const makeGifShape = {
@@ -98,10 +165,10 @@ async function makeGif(args: unknown): Promise<ToolResult> {
     let images: RgbaImage[];
     if (framePaths !== undefined && spritesheet === undefined) {
       checkFrameCount(framePaths.length);
-      images = framePaths.map((path) => decodePng(readProjectFile(path)));
+      images = framePaths.map((path) => decodeProjectPng(readProjectFile(path), 1, 1));
     } else if (spritesheet !== undefined && framePaths === undefined) {
       checkFrameCount(cols * rows);
-      images = splitSheet(decodePng(readProjectFile(spritesheet)), cols, rows);
+      images = splitSheet(decodeProjectPng(readProjectFile(spritesheet), cols, rows), cols, rows);
       if (images[0].width === 0 || images[0].height === 0) throw new Error('The spritesheet is smaller than its grid.');
     } else {
       throw new Error('Give exactly one of frames or spritesheet.');
@@ -115,7 +182,7 @@ async function makeGif(args: unknown): Promise<ToolResult> {
       images.map((image) => ({ image, delayMs: frame_duration_ms })),
       loop,
     );
-    writeFileSync(projectOutputFile(out), bytes);
+    writeOutput(projectOutputFile(out), bytes);
     return ok(`Wrote ${out}: ${images.length} frames, ${bytes.length} bytes.`);
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
@@ -149,9 +216,13 @@ async function gifFrames(args: unknown): Promise<ToolResult> {
     checkFrameCount(gif.frames.length);
     const frames = gif.frames.map((frame) => frame.image);
     const dir = projectOutputDir(input.data.out_dir);
-    frames.forEach((frame, index) => writeFileSync(join(dir, `frame-${index + 1}.png`), encodePng(frame)));
+    // Every name is checked before the first write, so a link among them leaves no half-written set of frames.
+    for (const name of [...frames.map((_, index) => `frame-${index + 1}.png`), 'sheet.png']) {
+      if (isSymbolicLink(join(dir, name))) throw new Error(`Output file is a symbolic link: ${name}`);
+    }
+    frames.forEach((frame, index) => writeOutput(join(dir, `frame-${index + 1}.png`), encodePng(frame)));
     const { cols, rows } = gridFor(frames.length);
-    writeFileSync(join(dir, 'sheet.png'), encodePng(joinSheet(frames, cols, rows)));
+    writeOutput(join(dir, 'sheet.png'), encodePng(joinSheet(frames, cols, rows)));
     return ok(`Wrote ${frames.length} frames and sheet.png (${cols} by ${rows} cells) to ${input.data.out_dir}.`);
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));

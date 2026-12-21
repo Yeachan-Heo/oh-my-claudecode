@@ -33,6 +33,7 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { posix } from 'node:path';
 import { tokenizeBash } from './shell-parse.mjs';
+import { envSplitText } from './shell-options.mjs';
 import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 import { editFileTargets, isEditFileTool } from './edit-file-targets.mjs';
 
@@ -221,10 +222,6 @@ const DEV_OPENERS = new Set(['{', 'if', 'while', 'until']); // the words that ma
 const DEV_LEADING = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'while', 'until']);
 const baseName = (value) => String(value).replace(/\/+$/, '').split('/').pop();
 const isAssignment = (value) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
-
-// The text of env -S as the shell parser should read it: env turns a backslash and underscore into a separator of arguments (inside quotes
-// the blank stays in its argument, which the parser keeps in one word as well, so the quotes need no tracking).
-const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
 
 // [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace }, or null when nothing is left.
 // xargs: the command is fed by a pipe; replace: the replace string of xargs -I, -i or --replace. env -S TEXT is a command line of its own: it

@@ -92,6 +92,20 @@ export type {
   SlackSocketEnvelope,
 } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
+export { reescalateStale } from "./escalation.js";
+
+import { getClaudeConfigDir } from "../utils/config-dir.js";
+
+/**
+ * Session-start notice for switches that wait for a decision. The dependency-free helper under scripts/lib is loaded
+ * only when OMC_WHATS_NEW_NOTICE=1, so importing notifications never touches zod or the whats-new feature graph and
+ * enabling the switch works in plugin installs without node_modules.
+ */
+export async function whatsNewNotice(): Promise<string> {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== "1") return "";
+  const { whatsNewNotice: readNotice } = await import("../../scripts/lib/whats-new-notice.mjs");
+  return readNotice(getClaudeConfigDir(), process.env);
+}
 
 import type {
   NotificationEvent,
@@ -116,7 +130,6 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactReplyTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
-import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 
 /**
  * High-level notification function.
@@ -130,7 +143,12 @@ import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
  */
 export async function notify(
   event: NotificationEvent,
-  data: Partial<NotificationPayload> & { sessionId: string; profileName?: string },
+  data: Partial<NotificationPayload> & {
+    sessionId: string;
+    profileName?: string;
+    /** Send only to these platforms (an empty list sends nothing); omitted sends to every configured platform. */
+    platforms?: NotificationPlatform[];
+  },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
   if (process.env.OMC_NOTIFY === '0') {
@@ -138,11 +156,6 @@ export async function notify(
   }
 
   try {
-    // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off).
-    if (isOffRecordEgress({ sessionId: data.sessionId })) {
-      return null;
-    }
-
     const config = getNotificationConfig(data.profileName);
     if (!config || !isEventEnabled(config, event)) {
       return null;
@@ -288,9 +301,9 @@ export async function notify(
     }
 
     // Dispatch to all enabled platforms
-    const result = await dispatchNotifications(
-      config, event, payload, platformMessages,
-    );
+    const result = data.platforms === undefined
+      ? await dispatchNotifications(config, event, payload, platformMessages)
+      : await dispatchNotifications(config, event, payload, platformMessages, data.platforms);
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
     // a pane: a chat reply to it would otherwise be typed into that shell.

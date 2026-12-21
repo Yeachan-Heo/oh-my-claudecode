@@ -83,7 +83,7 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-
+  // 626 bytes is the telegram_send_file entry as recorded in 465f15058 (git log -S); the 26 bytes over the r3 base's 600 are unexplained.
   telegram: 626,
   codegraph: 900,
   hindsight: 1200,
@@ -92,14 +92,12 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 5000,
   acp: 900,
   binary: 2500,
-  'memory-directives': 700,
-  artifact: 1800,
-  mem: 2400,
-  sandbox: 2400,
   edit: 2600,
   debug: 3800,
   patch: 1700,
   encoding: 2000,
+  'memory-directives': 700,
+  artifact: 1800,
   info: 650,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.

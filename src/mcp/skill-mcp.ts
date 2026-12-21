@@ -132,9 +132,9 @@ export function skillMcpServers(skill: string, cwd: string = process.cwd()): Ski
 }
 
 function resolveServer(skill: string, server: string): SkillMcpServerConfig {
-  const config = skillMcpServers(skill)[server];
-  if (!config) throw new Error(`skill ${skill} has no MCP server ${server}`);
-  return config;
+  const servers = skillMcpServers(skill);
+  if (!Object.hasOwn(servers, server)) throw new Error(`skill ${skill} has no MCP server ${server}`);
+  return servers[server];
 }
 
 /** The environment of a stdio server: only PATH and HOME from this process, then the variables the skill lists. */

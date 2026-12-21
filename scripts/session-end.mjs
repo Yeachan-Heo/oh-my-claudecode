@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { readSessionEndFrame } from './lib/stdin.mjs';
-import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { isMainThread } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -25,8 +24,7 @@ export async function runSessionEndHook() {
     ]);
     const cwd = resolveToWorktreeRoot(frame.value.cwd);
     const sessionId = frame.value.session_id;
-    // An off-record session (OMC_OFF_RECORD=1) gets no wiki capture intent.
-    const intent = offRecordMarkedSync(sessionId) ? null : buildWikiSessionEndCaptureIntent({ cwd, session_id: sessionId });
+    const intent = buildWikiSessionEndCaptureIntent({ cwd, session_id: sessionId });
     sealWikiManifest(cwd, sessionId, intent ?? undefined);
   } catch (error) {
     console.error('[session-end] Wiki capture intent not sealed:', error?.message ?? error);
