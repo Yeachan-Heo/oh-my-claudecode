@@ -39,6 +39,9 @@ const ALLOWED_FRAGMENTS = [
   [new RegExp(`${TOKEN_START}\\/(?:usr\\/)?(?:local\\/)?s?bin\\/[\\w.+-]+(?![\\w/.+-])`, 'g'), 'shell'],
 ];
 
+// A full 40 or 64 character hex string is a secret. maskSecrets reads only a mixed letter-digit run, so a run of letters alone needs this check.
+const FULL_HEX_DIGEST = /\b(?:[0-9a-f]{40}|[0-9a-f]{64})\b/;
+
 function defaultRun(command, args) {
   const result = spawnSync(command, args, { encoding: 'utf-8', timeout: 5000, windowsHide: true });
   if (result.error) throw result.error;
@@ -128,7 +131,7 @@ function unredacted(text) {
   let masked = text;
   for (const [pattern, word] of ALLOWED_FRAGMENTS) masked = masked.replace(pattern, word);
   const clean = sanitizeCrashText(masked);
-  return clean.refused || clean.text !== masked || maskSecrets(text) !== text;
+  return clean.refused || clean.text !== masked || maskSecrets(text) !== text || FULL_HEX_DIGEST.test(text);
 }
 
 // The first line at which the draft, read up to that line, is no longer clean: the line that completes a fragment no single line holds.
@@ -139,7 +142,7 @@ function firstFlaggedLine(lines) {
 // The part of a flagged line that the problem names. A secret is shown masked, in the context of the lines above it, so a value
 // that starts on an earlier line is not printed.
 function shownFragment(lines, index) {
-  const masked = maskSecrets(lines.slice(0, index + 1).join('\n')).split('\n');
+  const masked = maskSecrets(lines.slice(0, index + 1).join('\n')).replace(new RegExp(FULL_HEX_DIGEST, 'g'), '***').split('\n');
   const line = masked.length === index + 1 ? masked[index] : '***';
   return line.split(/\s+/).find((part) => unredacted(part)) ?? line.trim();
 }
