@@ -1034,6 +1034,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_NODE_SQLITE_LOAD_FAILURE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_REGISTRY_DIR",
       "class": "internal"
     },

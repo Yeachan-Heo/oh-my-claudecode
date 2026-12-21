@@ -72,12 +72,21 @@ describe("speak", () => {
   });
 
   afterEach(() => {
-    process.env.PATH = savedPath;
-    if (savedHome === undefined) delete process.env.OMC_HOME;
-    else process.env.OMC_HOME = savedHome;
-    if (savedToken === undefined) delete process.env.OMC_TELEGRAM_BOT_TOKEN;
-    else process.env.OMC_TELEGRAM_BOT_TOKEN = savedToken;
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      // A test may leave a detached speaker running; end it before removing its state directory.
+      try {
+        stopSpeaking();
+      } catch {
+        // Best-effort cleanup; the temporary directory is removed below either way.
+      }
+    } finally {
+      process.env.PATH = savedPath;
+      if (savedHome === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = savedHome;
+      if (savedToken === undefined) delete process.env.OMC_TELEGRAM_BOT_TOKEN;
+      else process.env.OMC_TELEGRAM_BOT_TOKEN = savedToken;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("passes the text to the engine and keeps OMC secrets out of its environment", async () => {
