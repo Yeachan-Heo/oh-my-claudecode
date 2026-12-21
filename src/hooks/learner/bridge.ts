@@ -340,7 +340,7 @@ export function markSkillsInjected(
   const freshPaths = [...new Set(paths)].filter((path) => !existing.includes(path));
   if (freshPaths.length > 0 && isSkillCuratorEnabled()) {
     try {
-      recordSkillUsage(freshPaths, now);
+      recordSkillUsage(freshPaths, now, sessionId);
     } catch {
       // Usage counting is best-effort and must never break the injection hook.
     }

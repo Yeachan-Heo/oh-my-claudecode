@@ -4,15 +4,17 @@
 // A rerun for a date that already has a row replaces that row, so one date is one sample.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
-// Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
+// Default FILE: repo-health/<repository>-<hash>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
+// The repository directory keeps sibling repositories in a shared .omc-workspace on separate series.
 // Merge windows are UTC days: the 7 days that end on --date.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row written; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
@@ -113,11 +115,26 @@ function writeRow(out, row) {
   writeFileSync(out, `${[HEADER, ...rows].join('\n')}\n`);
 }
 
+// One directory per repository: sibling repositories under a shared .omc-workspace resolve to the same state root.
+function repositoryKey(directory) {
+  let root = directory;
+  try {
+    root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+    }).trim() || directory;
+  } catch {
+    // Not a git repository: the working directory itself identifies the series.
+  }
+  const name = basename(root).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repository';
+  return `${name}-${createHash('sha256').update(root).digest('hex').slice(0, 16)}`;
+}
+
 async function main(argv) {
   try {
     const options = parseArgs(argv);
     const row = buildRow(options.date);
-    const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', 'metrics-timeseries.csv');
+    const out = options.out
+      ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', repositoryKey(process.cwd()), 'metrics-timeseries.csv');
     writeRow(out, row);
     return 0;
   } catch (error) {

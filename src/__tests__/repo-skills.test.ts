@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -228,8 +228,42 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       env: { ...process.env, OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(readRows(join(repo, '.omc', 'repo-health', 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    const seriesRoot = join(repo, '.omc', 'repo-health');
+    const [series] = readdirSync(seriesRoot);
+    expect(series).toMatch(/^nested-repo-[0-9a-f]{16}$/);
+    expect(readRows(join(seriesRoot, series, 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('keeps a separate default series for each repository in a shared workspace', () => {
+    const workspace = join(root, 'workspace');
+    const stateDir = join(root, 'shared-state');
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    for (const name of ['alpha', 'beta']) {
+      const repo = join(workspace, name);
+      mkdirSync(repo, { recursive: true });
+      expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+      const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+        cwd: repo,
+        encoding: 'utf8',
+        env: { ...process.env, OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      expect(result.status, result.stderr).toBe(0);
+    }
+
+    const seriesRoot = readdirSync(stateDir)
+      .map((name) => join(stateDir, name, 'repo-health'))
+      .find((path) => existsSync(path));
+    expect(seriesRoot).toBeDefined();
+    const series = readdirSync(seriesRoot as string).sort();
+
+    expect(series).toHaveLength(2);
+    expect(series.map((dir) => readRows(join(seriesRoot as string, dir, 'metrics-timeseries.csv')))).toEqual([
+      [CSV_HEADER, '2026-12-16,4,3,0,,2'],
+      [CSV_HEADER, '2026-12-16,4,3,0,,2'],
+    ]);
   });
 
   it('exits 2 and writes nothing for an impossible date', () => {

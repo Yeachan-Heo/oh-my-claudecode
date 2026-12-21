@@ -10,6 +10,7 @@ import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { markSkillsInjected } from '../hooks/learner/bridge.js';
+import { lockPathFor, withFileLockSync } from '../lib/file-lock.js';
 import {
   DEFAULT_CURATION_CONFIG,
   applyCuration,
@@ -107,6 +108,20 @@ describe('usage counter (sub-step a)', () => {
 
     markSkillsInjected('s1', [path], projectRoot);
     expect(readSkillUsage()[path].injections).toBe(2);
+  });
+
+  it('does not count a second injection in the same session after the session cache expires', () => {
+    const path = writeUserSkill('long-session', 'extracted', NOW - 40 * DAY);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    try {
+      markSkillsInjected('long', [path], projectRoot);
+      now.mockReturnValue(NOW + 2 * HOUR);
+      markSkillsInjected('long', [path], projectRoot);
+    } finally {
+      now.mockRestore();
+    }
+
+    expect(readSkillUsage()[path].injections).toBe(1);
   });
 
   it('writes no usage file without OMC_SKILL_CURATOR=1', () => {
@@ -417,6 +432,19 @@ describe('restore and archive (review fix)', () => {
     expect(listArchived()).toHaveLength(2);
     expect(latestArchiveOf(a)?.archive).toBe(archiveA);
     expect(latestArchiveOf(b)?.archive).toBe(archiveB);
+  });
+
+  it('does not allocate an archive destination while another curator holds the archive lock', () => {
+    const path = writeUserSkill('contended', 'extracted', NOW - 90 * DAY);
+    const { archiveDir } = skillCuratorPaths();
+    mkdirSync(archiveDir, { recursive: true });
+
+    withFileLockSync(lockPathFor(join(archiveDir, '.archive')), () => {
+      expect(() => archiveSkill(path, NOW)).toThrow(/Failed to acquire file lock/);
+    });
+
+    expect(existsSync(path)).toBe(true);
+    expect(listArchived()).toEqual([]);
   });
 
   it('purges an archived file and records its sha256 in the ledger', () => {

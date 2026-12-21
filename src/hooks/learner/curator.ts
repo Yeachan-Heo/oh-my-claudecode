@@ -23,6 +23,9 @@ export type SkillSource = 'extracted' | 'promoted' | 'manual';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** Number of recent session IDs kept per skill for the once-per-session usage count. */
+const SESSION_IDS_LIMIT = 64;
+
 /** Usage and policy record of one learned skill, keyed by its absolute path in usage.json. */
 export interface SkillUsageRecord {
   /** Number of sessions in which the skill was injected. */
@@ -37,6 +40,11 @@ export interface SkillUsageRecord {
   state: 'active' | 'stale' | 'archived';
   /** Epoch milliseconds of the last `restore`. Idle time counts from it, so a restored skill gets a new 30-day window. */
   restoredAt?: number;
+  /**
+   * The most recent session IDs in which the skill was injected, newest last. The session cache expires after an hour,
+   * so the usage count keeps its own record and a long session does not count twice.
+   */
+  sessionIds?: string[];
 }
 
 export type SkillUsageMap = Record<string, SkillUsageRecord>;
@@ -114,18 +122,25 @@ function newUsageRecord(now: number): SkillUsageRecord {
 }
 
 /**
- * Counts one injection for each path. Called once per session and path by markSkillsInjected, and starts or continues
- * the observation run, so the idle clock has a start after the first injection.
+ * Counts one injection for each path once per session. Called by markSkillsInjected, and starts or continues the
+ * observation run, so the idle clock has a start after the first injection. Without a session ID every call counts,
+ * which keeps direct callers working.
  */
-export function recordSkillUsage(paths: string[], now: number): void {
+export function recordSkillUsage(paths: string[], now: number, sessionId?: string): void {
   if (paths.length === 0) return;
   noteObservation(now);
   updateUsage((usage) => {
     for (const path of paths) {
       const record = usage[path] ?? newUsageRecord(now);
+      const sessionIds = record.sessionIds ?? [];
+      if (sessionId !== undefined && sessionIds.includes(sessionId)) {
+        usage[path] = record;
+        continue;
+      }
       record.injections += 1;
       record.lastInjected = now;
       record.state = 'active';
+      if (sessionId !== undefined) record.sessionIds = [...sessionIds, sessionId].slice(-SESSION_IDS_LIMIT);
       usage[path] = record;
     }
   });
@@ -321,18 +336,24 @@ export function setUsageState(path: string, state: SkillUsageRecord['state']): v
 export function archiveSkill(path: string, now: number): string {
   const { archiveDir } = skillCuratorPaths();
   const sha256 = sha256Hex(readFileSync(path));
-  let target = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
-  for (let suffix = 1; existsSync(target); suffix += 1) {
-    target = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
-  }
-  moveFile(path, target);
-  try {
-    appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
-  } catch (error) {
-    // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
-    moveFile(target, path);
-    throw error;
-  }
+  mkdirSync(archiveDir, { recursive: true });
+  // Allocation, move and ledger row are one critical section: two curators archiving the same file name at the same
+  // stamp would otherwise both see the destination as absent and the second move would overwrite the first archive.
+  const target = withFileLockSync(lockPathFor(join(archiveDir, '.archive')), () => {
+    let candidate = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
+    for (let suffix = 1; existsSync(candidate); suffix += 1) {
+      candidate = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
+    }
+    moveFile(path, candidate);
+    try {
+      appendLedger({ action: 'archive', path, archive: candidate, sha256, at: now });
+    } catch (error) {
+      // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
+      moveFile(candidate, path);
+      throw error;
+    }
+    return candidate;
+  }, { timeoutMs: 2000 });
   // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
   const compatName = omcLearnedCompatName(path);
   if (compatName !== null) {
