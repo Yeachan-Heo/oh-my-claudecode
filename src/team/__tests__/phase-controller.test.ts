@@ -27,8 +27,15 @@ describe('inferPhase', () => {
       task('completed', { permanentlyFailed: true }),
       task('completed', { permanentlyFailed: true }),
     ];
-    // All are permanentlyFailed with default maxRetries=3, retryCount=0 → has retries → fixing
-    expect(inferPhase(tasks)).toBe('fixing');
+    // permanentlyFailed tasks have no retries left, so nothing is pending and the team is failed
+    expect(inferPhase(tasks)).toBe('failed');
+  });
+
+  it('permanentlyFailed task without retry metadata → failed, not fixing', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('completed', { permanentlyFailed: true }),
+    ])).toBe('failed');
   });
 
   it('all genuinely completed → completed', () => {
@@ -50,5 +57,19 @@ describe('inferPhase', () => {
 
   it('single in_progress → executing', () => {
     expect(inferPhase([task('in_progress')])).toBe('executing');
+  });
+
+  it('one completed + one failed with retries exhausted → failed (not stuck executing)', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('failed', { retryCount: 3, maxRetries: 3 }),
+    ])).toBe('failed');
+  });
+
+  it('one completed + one permanentlyFailed with retries exhausted → failed (not stuck executing)', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('completed', { permanentlyFailed: true, retryCount: 3, maxRetries: 3 }),
+    ])).toBe('failed');
   });
 });
