@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -102,6 +102,17 @@ describe('omc public-check, tracked files (default)', () => {
     git(['add', 'gone.md']);
     rmSync(join(repo, 'gone.md'));
     expect(run()).toBe(2);
+  });
+
+  it('skips a tracked submodule entry and a tracked symlink, which have no content to read', () => {
+    write('notes.md', 'clean\n');
+    git(['add', 'notes.md']);
+    git(['commit', '-q', '-m', 'base']);
+    const head = git(['rev-parse', 'HEAD']).trim();
+    git(['update-index', '--add', '--cacheinfo', `160000,${head},sub`]);
+    symlinkSync('nowhere', join(repo, 'link.md'));
+    git(['add', 'link.md']);
+    expect(run()).toBe(0);
   });
 
   it('prints findings as JSON without the matched text', () => {

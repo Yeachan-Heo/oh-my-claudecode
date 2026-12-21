@@ -21,17 +21,26 @@ export function makeRepo(name: string): string {
   return dir;
 }
 
+/** The tmux server a test pane lives on. The hook writes a pane only together with its server socket. */
+export const TEST_TMUX_SOCKET = '/tmp/tmux-1000/default';
+
 /** Writes a SessionStart marker the way scripts/session-start.mjs does, for the given session. */
 export function writeMarker(
   omcRoot: string,
   sessionId: string,
-  fields: { tmux_pane?: string; transcript_path?: string; started_at?: string },
+  fields: { tmux_pane?: string; tmux_socket?: string; transcript_path?: string; started_at?: string; boot_id?: string },
 ): void {
   const dir = join(omcRoot, 'state', 'sessions', sessionId);
   mkdirSync(dir, { recursive: true });
   writeFileSync(
     join(dir, 'session-started.json'),
-    JSON.stringify({ session_id: sessionId, started_at: new Date().toISOString(), cwd: '/unused', ...fields }),
+    JSON.stringify({
+      session_id: sessionId,
+      started_at: new Date().toISOString(),
+      cwd: '/unused',
+      ...(fields.tmux_pane ? { tmux_socket: TEST_TMUX_SOCKET } : {}),
+      ...fields,
+    }),
   );
 }
 

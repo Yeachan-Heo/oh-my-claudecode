@@ -1,0 +1,120 @@
+// Rules of the effect acceptance guard: which tool calls perform a protected external effect, and which effect kind each
+// one is. The file is .omc/effect-accept.json, a JSON array of rules { tool, match, effect_kind, require?,
+// owner_authorization_ref? }. Dependency-free, so the PreToolUse hook and the TypeScript effect_commit tool read the same
+// rules.
+
+import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
+
+export const EFFECT_ACCEPT_RULES_FILE = 'effect-accept.json';
+export const EFFECT_KIND_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+
+const RULE_FIELDS = new Set(['tool', 'match', 'effect_kind', 'require', 'owner_authorization_ref']);
+const REQUIRE_VALUES = new Set(['strict', 'explicit_no_blind_retry']);
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+
+function ruleProblem(rule) {
+  if (rule === null || typeof rule !== 'object' || Array.isArray(rule)) return 'not an object';
+  for (const field of Object.keys(rule)) {
+    if (!RULE_FIELDS.has(field)) return `unknown field ${field}`;
+  }
+  if (typeof rule.tool !== 'string' || rule.tool === '') return 'tool must be a non-empty string';
+  if (typeof rule.match !== 'string' || rule.match === '') return 'match must be a non-empty string';
+  if (typeof rule.effect_kind !== 'string' || !EFFECT_KIND_PATTERN.test(rule.effect_kind)) return 'effect_kind is not valid';
+  if (rule.require !== undefined && !REQUIRE_VALUES.has(rule.require)) {
+    return 'require must be strict or explicit_no_blind_retry';
+  }
+  const needsAuthorization = rule.require === 'explicit_no_blind_retry';
+  if (needsAuthorization && (typeof rule.owner_authorization_ref !== 'string' || rule.owner_authorization_ref === '')) {
+    return 'explicit_no_blind_retry needs owner_authorization_ref';
+  }
+  if (!needsAuthorization && rule.owner_authorization_ref !== undefined) {
+    return 'owner_authorization_ref needs explicit_no_blind_retry';
+  }
+  return undefined;
+}
+
+/**
+ * Parse the text of the rules file. Any problem makes the whole file invalid: a rule that cannot be read must not be
+ * silently dropped, because the calls it covers would then pass unchecked.
+ * @param {string} text
+ * @returns {{ rules: object[], error?: string }}
+ */
+export function parseEffectAcceptRules(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { rules: [], error: 'not JSON' };
+  }
+  if (!Array.isArray(parsed)) return { rules: [], error: 'not an array' };
+  for (let index = 0; index < parsed.length; index += 1) {
+    const problem = ruleProblem(parsed[index]);
+    if (problem) return { rules: [], error: `rule ${index}: ${problem}` };
+  }
+  return { rules: parsed };
+}
+
+/**
+ * Read the rules file. Only a file that is absent (ENOENT) means no protected call: an unreadable or invalid file is
+ * reported in `error`, because a policy that cannot be read must not be mistaken for a policy that does not exist.
+ * @param {string} filePath
+ * @returns {{ rules: object[], error?: string }}
+ */
+export function loadEffectAcceptRules(filePath) {
+  let text;
+  try {
+    text = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && error.code === 'ENOENT') return { rules: [] };
+    return { rules: [], error: 'unreadable' };
+  }
+  return parseEffectAcceptRules(text);
+}
+
+/** Every string inside a tool input, joined: a match is searched in these values, not in their JSON escaping. */
+function inputText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(inputText).join('\n');
+  if (value !== null && typeof value === 'object') return Object.values(value).map(inputText).join('\n');
+  return '';
+}
+
+/**
+ * The first rule that covers a call: the same tool, and the rule's match occurs in the call's string values. A match of
+ * `*` covers every input of the tool.
+ * @param {object[]} rules
+ * @param {string} toolName
+ * @param {unknown} toolInput
+ * @returns {object | undefined}
+ */
+export function findProtectedRule(rules, toolName, toolInput) {
+  const text = inputText(toolInput);
+  return rules.find((rule) => rule.tool === toolName && (rule.match === '*' || text.includes(rule.match)));
+}
+
+/**
+ * Whether a call writes the rules file: a file tool that names it, or a shell command that mentions it. The name is
+ * compared without case, so a write that uses different casing is still caught on case-insensitive volumes.
+ * @param {string} toolName
+ * @param {unknown} toolInput
+ * @returns {boolean}
+ */
+export function isEffectRulesWrite(toolName, toolInput) {
+  const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
+  if (WRITE_TOOLS.has(toolName)) {
+    return [input.file_path, input.notebook_path, input.path].some(
+      (target) => typeof target === 'string' && basename(target).toLowerCase() === EFFECT_ACCEPT_RULES_FILE,
+    );
+  }
+  if (SHELL_TOOLS.has(toolName)) {
+    return typeof input.command === 'string' && input.command.toLowerCase().includes(EFFECT_ACCEPT_RULES_FILE);
+  }
+  return false;
+}
+
+/** Tools whose effect cannot be checked from the call itself: shell commands and MCP calls. */
+export function isGuardedToolName(toolName) {
+  return SHELL_TOOLS.has(toolName) || toolName.startsWith('mcp__');
+}
