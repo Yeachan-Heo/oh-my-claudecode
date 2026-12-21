@@ -181,7 +181,7 @@ describe('omc ssh scope and key options', () => {
       await run(['add', 'prod', 'example.com']);
       await run(['add', 'staging', 'staging.example.com', '--scope', 'project']);
       expect(process.exitCode).toBe(1);
-      expect(errors.join('\n')).toContain('no project root');
+      expect(errors.join('\n')).toContain('no trusted project root');
       process.exitCode = undefined;
       await run(['remove', 'prod', '--scope', 'project']);
       expect(process.exitCode).toBe(1);
