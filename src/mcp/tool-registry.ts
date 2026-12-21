@@ -30,12 +30,15 @@ import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
 import { reportMetricTool } from '../tools/report-metric-tools.js';
+import { repoMapTool } from '../tools/repo-map-tools.js';
+import { agentYieldTool } from '../tools/agent-yield-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
+import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
 
 /** Minimal tool definition shape shared across all tool families. */
 export interface ToolDef {
@@ -85,6 +88,16 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
     ...(env.OMC_REPORT_METRIC === '1'
       ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
+      : []),
+    // Opt-in: the desktop tools are registered only when OMC_DESKTOP=1 is set when the server starts.
+    ...(desktopToolsEnabled(env) ? (desktopTools as unknown as ToolDef[]) : []),
+    // Opt-in: the repo_map tool is registered only when OMC_REPO_MAP=1 is set when the server starts.
+    ...(env.OMC_REPO_MAP === '1'
+      ? [{ ...(repoMapTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPO_MAP }]
+      : []),
+    // Opt-in: the agent_yield tool is registered only when OMC_AGENT_YIELD=1 is set when the server starts.
+    ...(env.OMC_AGENT_YIELD === '1'
+      ? [{ ...(agentYieldTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT }]
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),

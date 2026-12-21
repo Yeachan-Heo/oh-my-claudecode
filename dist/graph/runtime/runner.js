@@ -12,7 +12,7 @@
  */
 import { join } from "path";
 import { GraphDescriptorValidationError, canonicalJson, parseSealedGraphDescriptor, } from "../descriptor.js";
-import { GraphSchedulerError, applyHumanApproval, applyNodeResult, beginActivationAttempt, initializeGraphProjection, isGraphSucceeded, listReadyApprovalActivations, listReadyExecutableActivations, listReadyJoinActivations, resolveJoin, } from "../scheduler.js";
+import { GraphSchedulerError, applyHumanAnswer, applyHumanApproval, applyNodeResult, beginActivationAttempt, initializeGraphProjection, isGraphSucceeded, listReadyApprovalActivations, listReadyExecutableActivations, listReadyHumanAskActivations, listReadyJoinActivations, resolveJoin, } from "../scheduler.js";
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
 import { resolveRunDirHandle } from "./run-dir.js";
 import { computeJournalFingerprint, FileJournal } from "./journal.js";
@@ -29,6 +29,21 @@ const OUTPUT_ROUTE_LINE = /^[ \t*`]*(?:ROUTE|SCORE):[ \t]*([A-Za-z_]+)(?![A-Za-z
 // Command summaries are written by executors/command.ts: `...; stdout tail: <text>; stderr tail: <text>`.
 const COMMAND_STDOUT_MARKER = "stdout tail: ";
 const COMMAND_STDERR_MARKER = "; stderr tail: ";
+const DEFAULT_ASK_POLL_INTERVAL_MS = 2_000;
+/** Resolves after `ms`; `cancel` clears the timer so a settled race leaves nothing behind. */
+function sleepCancelable(ms) {
+    let timer;
+    const promise = new Promise((resolve) => {
+        timer = setTimeout(resolve, ms);
+    });
+    return {
+        promise,
+        cancel: () => {
+            if (timer !== undefined)
+                clearTimeout(timer);
+        },
+    };
+}
 // ---------------------------------------------------------------------------
 // Deterministic synthetic identity scheme
 //
@@ -280,6 +295,20 @@ function buildReplayApprovalIdentities(transition) {
     }
     return undefined;
 }
+/**
+ * Replay identities for human-ask transitions: answered carries the fixed-edge
+ * activation, expired the timeout-edge activation when one was created.
+ */
+function buildReplayAnswerIdentities(transition) {
+    if (transition.outcome !== "answered" && transition.outcome !== "expired") {
+        return undefined;
+    }
+    const edgeId = transition.selected_edge_ids[0];
+    const createdId = transition.created_activation_ids[0];
+    if (edgeId === undefined || createdId === undefined)
+        return undefined;
+    return { next_activation_ids: { [edgeId]: createdId } };
+}
 /** Replay identities for join_resolved transitions. */
 function buildReplayJoinIdentities(transition) {
     const edgeId = transition.selected_edge_ids[0];
@@ -329,6 +358,15 @@ function foldOneRecord(descriptor, projection, record) {
                     }),
                 },
                 identities: buildReplayApprovalIdentities(transition),
+            });
+            break;
+        case "answered":
+        case "expired":
+            applied = applyHumanAnswer(descriptor, projection, {
+                activation_id: transition.activation_id,
+                transition_id: transition.transition_id,
+                answer: transition.outcome === "answered" ? transition.answer : null,
+                identities: buildReplayAnswerIdentities(transition),
             });
             break;
         case "join_resolved":
@@ -418,6 +456,7 @@ export function idleOutcome(sealed, projection, excluded) {
     }
     const hasWork = listReadyExecutableActivations(sealed, projection).some((activation) => !excluded(activation.activation_id)) ||
         listReadyApprovalActivations(sealed, projection).length > 0 ||
+        listReadyHumanAskActivations(sealed, projection).length > 0 ||
         listReadyJoinActivations(sealed, projection).length > 0;
     return hasWork ? "open" : "failed";
 }
@@ -507,11 +546,29 @@ export async function runGraph(sealed, options) {
         // descriptors are the sole exception; their journal is created by the
         // first committed transition below.
         const records = await journal.readAll();
+        let resumesSuspension = false;
         if (!descriptorIsFresh && records.length === 0) {
-            throw new GraphSchedulerError("transition_fenced", `persisted descriptor for run ${runId} has no committed journal history`);
+            // The only legitimate empty history is a run that suspended before its
+            // first commit: the runner marks that snapshot (see the suspension below)
+            // and no step has run by then. An interrupted first step leaves the
+            // initial snapshot without the mark, and a snapshot that records commits
+            // means the journal was removed; both are refused.
+            const snapshot = await store.load();
+            resumesSuspension =
+                snapshot !== null &&
+                    snapshot.suspended_before_first_commit === true &&
+                    snapshot.saved_at_seq === -1 &&
+                    canonicalJson(snapshot.projection) ===
+                        canonicalJson(initialRunProjection(stored));
+            if (!resumesSuspension) {
+                throw new GraphSchedulerError("transition_fenced", `persisted descriptor for run ${runId} has no committed journal history`);
+            }
         }
         let projection = initialRunProjection(stored);
-        if (descriptorIsFresh) {
+        // A resumed run keeps the mark while nothing has been dispatched (a human-ask entry waits without
+        // running anything); it is dropped before the first attempt starts (see below).
+        let markHeld = resumesSuspension;
+        if (descriptorIsFresh || resumesSuspension) {
             await store.save({
                 schema_version: 1,
                 descriptor_hash: stored.descriptor_hash,
@@ -519,6 +576,7 @@ export async function runGraph(sealed, options) {
                 revision_id: stored.revision_id,
                 epoch,
                 saved_at_seq: -1,
+                ...(markHeld ? { suspended_before_first_commit: true } : {}),
                 projection,
             }, () => fence.assertEpoch(epoch));
         }
@@ -778,10 +836,125 @@ export async function runGraph(sealed, options) {
             });
             await persistTransition(applied.transition);
         };
+        const now = options.now ?? (() => Date.now());
+        const askPollIntervalMs = options.askPollIntervalMs ?? DEFAULT_ASK_POLL_INTERVAL_MS;
+        /** Unanswered human-ask questions by activation id. */
+        const pendingAsks = new Map();
+        /** Commits an answer, or the expiry of a question (answer null), then retires the question. */
+        const commitAskResolution = async (activationId, pending, answer) => {
+            const outgoing = outgoingEdgesOf(sealed, pending.request.node_id);
+            const edge = answer !== null
+                ? outgoing.find((candidate) => candidate.kind === "fixed")
+                : outgoing.find((candidate) => candidate.kind === "conditional" && candidate.route === "timeout");
+            const applied = applyHumanAnswer(sealed, projection, {
+                activation_id: activationId,
+                transition_id: transitionIdFor(activationId, 0),
+                answer,
+                identities: edge === undefined
+                    ? undefined
+                    : {
+                        next_activation_ids: {
+                            [edge.id]: nextActivationIdFor(projection, edge.to),
+                        },
+                    },
+            });
+            projection = applied.projection;
+            emit({
+                type: "node_result",
+                node_id: pending.request.node_id,
+                outcome: applied.transition.outcome,
+            });
+            await persistTransition(applied.transition);
+            pendingAsks.delete(activationId);
+            pending.prompter.close(pending.request);
+        };
+        /**
+         * Opens newly ready questions, then commits the first answer or expiry
+         * observed. Never waits: other branches keep dispatching meanwhile.
+         * Returns true when a transition was committed.
+         */
+        const serviceHumanAsks = async () => {
+            const ready = listReadyHumanAskActivations(sealed, projection);
+            const readyIds = new Set(ready.map((activation) => activation.activation_id));
+            for (const activationId of [...pendingAsks.keys()]) {
+                if (!readyIds.has(activationId))
+                    pendingAsks.delete(activationId);
+            }
+            for (const activation of ready) {
+                if (pendingAsks.has(activation.activation_id))
+                    continue;
+                const node = sealed.nodes.find((candidate) => candidate.id === activation.node_id);
+                if (node === undefined || node.kind !== "human-ask") {
+                    throw new Error(`ready human-ask activation ${activation.activation_id} is not a human-ask node`);
+                }
+                const prompter = options.askPrompter;
+                if (prompter === undefined) {
+                    throw new Error(`human-ask node ${node.id} requires an askPrompter`);
+                }
+                const request = {
+                    run_id: runId,
+                    node_id: node.id,
+                    activation_id: activation.activation_id,
+                    prompt_text: node.prompt,
+                    fields: node.fields,
+                    publish: node.publish ?? [],
+                    timeout_ms: node.timeout_ms,
+                };
+                pendingAsks.set(activation.activation_id, {
+                    request,
+                    prompter,
+                    deadlineMs: prompter.open(request, now()),
+                });
+            }
+            for (const [activationId, pending] of pendingAsks) {
+                const answer = pending.prompter.poll(pending.request);
+                if (answer !== null) {
+                    await commitAskResolution(activationId, pending, answer);
+                    return true;
+                }
+                if (now() >= pending.deadlineMs) {
+                    await commitAskResolution(activationId, pending, null);
+                    return true;
+                }
+            }
+            return false;
+        };
+        /** Sleeps until an inflight execution settles or the next human-ask poll tick. */
+        const waitForWork = async () => {
+            const tick = pendingAsks.size > 0 ? sleepCancelable(askPollIntervalMs) : undefined;
+            try {
+                await Promise.race([
+                    ...inflight.map((entry) => entry.promise),
+                    ...(tick === undefined ? [] : [tick.promise]),
+                ]);
+            }
+            finally {
+                tick?.cancel();
+            }
+        };
         while (terminalResult === null) {
             fence.assertEpoch(epoch);
             if (options.signal?.aborted === true) {
                 throw new Error("graph run aborted");
+            }
+            if (markHeld && nextSeq > 0) {
+                // A commit has already written the snapshot without the mark.
+                markHeld = false;
+            }
+            if (markHeld && listReadyExecutableActivations(sealed, projection).length > 0) {
+                // The first attempt is about to start, and nothing is committed yet (nextSeq is 0). The mark goes
+                // first, so from here on an interrupted first step is refused on a rerun, exactly as for a run that
+                // was never suspended.
+                await store.save({
+                    schema_version: 1,
+                    descriptor_hash: stored.descriptor_hash,
+                    run_id: stored.run_id,
+                    revision_id: stored.revision_id,
+                    epoch,
+                    saved_at_seq: -1,
+                    projection,
+                }, () => fence.assertEpoch(epoch));
+                markHeld = false;
             }
             while (inflight.length < concurrencyLimit &&
                 dispatchNextExecutable()) {
@@ -796,10 +969,38 @@ export async function runGraph(sealed, options) {
                 await commitJoin();
                 continue;
             }
-            // Wait for at least one inflight execution to settle, then drain all
-            // settled entries (several may complete together).
-            if (inflight.length > 0) {
-                await Promise.race(inflight.map((entry) => entry.promise));
+            if (await serviceHumanAsks()) {
+                continue;
+            }
+            // Wait for an inflight execution to settle or a human-ask poll tick,
+            // then drain all settled entries (several may complete together).
+            if (inflight.length > 0 || pendingAsks.size > 0) {
+                if (inflight.length === 0 && options.suspendWhenBlocked === true) {
+                    if (nextSeq === 0) {
+                        // Nothing is committed yet and nothing has run: mark the initial
+                        // snapshot so a rerun may resume it (see the empty-history check).
+                        await store.save({
+                            schema_version: 1,
+                            descriptor_hash: stored.descriptor_hash,
+                            run_id: stored.run_id,
+                            revision_id: stored.revision_id,
+                            epoch,
+                            saved_at_seq: -1,
+                            suspended_before_first_commit: true,
+                            projection,
+                        }, () => fence.assertEpoch(epoch));
+                    }
+                    terminalResult = {
+                        terminal: "suspended",
+                        run_id: runId,
+                        descriptor_hash: stored.descriptor_hash,
+                        epoch,
+                        exit_code: EXIT_CODES.SUSPENDED,
+                    };
+                    terminalSummary = "waiting for human answers";
+                    break;
+                }
+                await waitForWork();
                 await drainSettled();
                 continue;
             }

@@ -26,7 +26,7 @@ import {
 } from '../../scripts/lib/jev-breaker.mjs';
 
 const tmp = mkdtempSync(join(tmpdir(), 'jev-breaker-low-test-'));
-afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+afterAll(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
 
 let base = '';
 let count = 0;
