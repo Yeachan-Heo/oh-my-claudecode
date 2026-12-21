@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -140,6 +140,29 @@ describe('local_worktree sandbox provider', () => {
     expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('unsafe_branch_location');
     expect(existsSync(join(outside, 'a.txt'))).toBe(true);
     rmSync(join(outside, '..'), { recursive: true, force: true });
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses to destroy a branch whose sandbox path resolves through a symlink outside', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const outsideParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-symlink-outside-'));
+    const outside = join(outsideParent, 'checkout');
+    try {
+      git(repo, ['worktree', 'add', '--detach', outside, 'HEAD']);
+      writeFileSync(join(outside, 'uncommitted.txt'), 'keep\n');
+      const link = join(resolveOmcPath('sandboxes', repo), 'escape');
+      symlinkSync(outsideParent, link, 'dir');
+      const registryPath = localWorktreeRegistryPath(repo);
+      const registry = JSON.parse(readFileSync(registryPath, 'utf8')) as { branches: Record<string, { location: string }> };
+      registry.branches[branch.branch_isolation_id]!.location = join(link, 'checkout');
+      writeFileSync(registryPath, JSON.stringify(registry));
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('unsafe_branch_location');
+      expect(readFileSync(join(outside, 'uncommitted.txt'), 'utf8')).toBe('keep\n');
+    } finally {
+      rmSync(outsideParent, { recursive: true, force: true });
+    }
   });
 
   it('keeps the snapshot while another holder remains, and drops it when the last holder is released', () => {

@@ -163,6 +163,57 @@ describe('PR fleet record', () => {
     expect(() => record(fake.runner, 2, 'progress')).toThrow(FleetError);
   });
 
+  it('refuses an array-shaped registry and malformed entries before recording a round', () => {
+    mkdirSync(stateDir, { recursive: true });
+    const path = join(stateDir, 'pr-fleet.json');
+    for (const corrupt of [{ version: 1, prs: [] }, { version: 1, prs: { 'o/r#1': { repo: 'o/r' } } }]) {
+      const text = JSON.stringify(corrupt);
+      writeFileSync(path, text);
+      const fake = fakeGh();
+      expect(() => record(fake.runner, 1, 'progress')).toThrow(FleetError);
+      expect(fake.calls).toEqual([]);
+      expect(readFileSync(path, 'utf8')).toBe(text);
+    }
+  });
+
+  it('records a round when a capped label listing omits an existing fleet label', () => {
+    const repoLabels = new Set([
+      ...Array.from({ length: 199 }, (_, i) => `older-${i}`),
+      FLEET_TAKEOVER_LABEL,
+      FLEET_NEEDS_HUMAN_LABEL,
+    ]);
+    const prLabels = new Set<string>();
+    const calls: string[][] = [];
+    const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+    const runner: GhRunner = (args) => {
+      calls.push(args);
+      if (args[0] === 'label' && args[1] === 'list') {
+        // The repository has 201 labels while the listing is capped at 200 and omits needs-human.
+        return ok(JSON.stringify([...repoLabels].slice(0, 200).map((name) => ({ name }))));
+      }
+      if (args[0] === 'label' && args[1] === 'create') {
+        const name = args[2]!;
+        if (repoLabels.has(name)) {
+          return { status: 1, stdout: '', stderr: 'HTTP 422: Validation Failed - name already exists' };
+        }
+        repoLabels.add(name);
+        return ok();
+      }
+      if (args[0] === 'pr' && args[1] === 'edit') {
+        if (args.includes('--add-label')) prLabels.add(args[args.indexOf('--add-label') + 1]!);
+        if (args.includes('--remove-label')) prLabels.delete(args[args.indexOf('--remove-label') + 1]!);
+        return ok();
+      }
+      return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
+    };
+
+    recordFleetRound(ctxWith(runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+
+    expect(registry().prs['o/r#12']).toMatchObject({ rounds: 1, takeover: true });
+    expect(prLabels.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(calls.some((args) => args[0] === 'label' && args[1] === 'create' && args[2] === FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
   it('surfaces a failed gh call and keeps the round recorded before an escalation error', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');

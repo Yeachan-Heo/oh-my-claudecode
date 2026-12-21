@@ -6,7 +6,7 @@
 import { spawnSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, realpathSync, rmSync } from 'fs';
-import { isAbsolute, join, relative, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
@@ -170,6 +170,23 @@ function canonicalExisting(path: string): string {
   try { return realpathSync(path); } catch { return resolve(path); }
 }
 
+/** Resolve symlinks in the existing part of a path, preserving any missing suffix for containment checks. */
+function resolvedPath(path: string): string {
+  let current = resolve(path);
+  const suffix: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return suffix.length === 0 ? real : join(real, ...suffix.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      suffix.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 /** Git common directory shared by all linked worktrees of one repository. */
 function gitCommonDir(root: string): string {
   const raw = git(root, ['rev-parse', '--git-common-dir']);
@@ -314,8 +331,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const registry = load();
         const branch = registry.branches[branchIsolationId];
         if (!branch) return;
-        // The location comes from the registry file: never remove a path outside the sandboxes directory.
-        if (!isInside(sandboxesRoot, branch.location)) {
+        // The location comes from the registry file: never remove a path outside the sandboxes directory, even through a symlink.
+        if (!isInside(sandboxesRoot, branch.location)
+          || !isInside(resolvedPath(sandboxesRoot), resolvedPath(branch.location))) {
           throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
         }
         if (existsSync(branch.location)) {

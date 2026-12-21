@@ -14,6 +14,7 @@
 
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
+import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { type GhRunner } from '../../factory/map-ingest.js';
@@ -94,6 +95,24 @@ export interface FleetState {
   prs: Record<string, FleetEntry>;
 }
 
+const fleetEntrySchema = z.object({
+  repo: z.string(),
+  pr: z.number().int(),
+  rounds: z.number().int(),
+  lastRound: z.number().int(),
+  lastVerdict: z.enum(FLEET_VERDICTS),
+  consecutiveFailures: z.number().int(),
+  takeover: z.boolean(),
+  armedAt: z.string(),
+  needsHumanAt: z.string().nullable(),
+  releasedAt: z.string().nullable(),
+}).strict();
+
+const fleetStateSchema = z.object({
+  version: z.literal(1),
+  prs: z.record(z.string(), fleetEntrySchema),
+}).strict();
+
 export function prKey(repo: string, pr: number): string {
   return `${repo}#${pr}`;
 }
@@ -106,10 +125,7 @@ export function readFleetState(stateDir: string): FleetState {
   const path = statePath(stateDir);
   if (!existsSync(path)) return { version: 1, prs: {} };
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as FleetState;
-    if (parsed.version !== 1 || typeof parsed.prs !== 'object' || parsed.prs === null) {
-      throw new Error('unexpected shape');
-    }
+    const parsed = fleetStateSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
     return parsed;
   } catch (error) {
     throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
@@ -161,7 +177,11 @@ function ensureFleetLabels(ctx: FleetContext, repo: string): void {
     parseJson<Array<{ name: string }>>(run(ctx, ['label', 'list', '--repo', repo, '--json', 'name', '--limit', '200']), 'label list').map((l) => l.name),
   );
   for (const label of [FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]) {
-    if (!existing.has(label)) run(ctx, ['label', 'create', label, '--repo', repo, '--color', '7c7c7c']);
+    if (existing.has(label)) continue;
+    const created = ctx.gh(['label', 'create', label, '--repo', repo, '--color', '7c7c7c']);
+    if (created.status !== 0 && !/already exists|already_exists|duplicate/i.test(created.stderr)) {
+      throw new FleetError(`gh label create failed:\n${created.stderr.trim().slice(0, 400)}`);
+    }
   }
 }
 
