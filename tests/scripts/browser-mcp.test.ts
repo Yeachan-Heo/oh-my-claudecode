@@ -614,6 +614,15 @@ startDialogGuard({ wsUrl: 'ws://127.0.0.1:9/devtools/browser/x' }).then(
     expect(result.stdout.trim()).toBe('ERR_MODULE_NOT_FOUND');
   });
 
+  it('without node_modules the launcher stops at load, so no browser runs without the dialog guard', () => {
+    const result = spawnSync(process.execPath, [join(plain, 'scripts', 'browser-mcp.mjs'), 'doctor'], {
+      cwd: plain,
+      encoding: 'utf8',
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('ERR_MODULE_NOT_FOUND');
+  });
+
 });
 
 describe('omc.jsonc parsing', () => {
