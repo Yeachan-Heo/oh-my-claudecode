@@ -252,8 +252,10 @@ function stripPastedCommandPayloads(text) {
     const trimmed = line.trim();
 
     // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
+    // A stop that is the first payload line stays payload, as on dev: the echo of a cancel is that line.
     // The template footer closes it silently; any other line is the user's own and stays visible.
-    if (insideMagicKeywordBlock && trimmed && (magicBlockPayloadEnded || MAGIC_BLOCK_STOP_LINE_PATTERN.test(trimmed))) {
+    const stopLineEndsBlock = MAGIC_BLOCK_STOP_LINE_PATTERN.test(trimmed) && !(magicBlockSawUserRequest && !magicBlockSawRequestPayload);
+    if (insideMagicKeywordBlock && trimmed && (magicBlockPayloadEnded || stopLineEndsBlock)) {
       const isTemplateFooter = magicBlockPayloadEnded && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed);
       insideMagicKeywordBlock = false;
       magicBlockSawUserRequest = false;
