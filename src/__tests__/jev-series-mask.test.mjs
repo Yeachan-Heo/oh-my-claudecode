@@ -243,6 +243,14 @@ describe('series mask: a URL password longer than 1024 characters, or with a quo
   });
 });
 
+describe('series mask: a quote after a slash in a URL password ends the password, as in the dev rule', () => {
+  it('does not read on from a password with a slash into the next field of a JSON text', () => {
+    const masked = cleanForJevLong('{"u":"http://localhost:3000/a","e":"bob@x.com"}');
+    expect(masked).toContain('"e":"bob@x.com"');
+    expect(masked).toContain('http://localhost:3000/a"');
+  });
+});
+
 describe('series mask: an @ inside the password and a long line of URL starts', () => {
   it('masks a password up to the final @ when the password holds an @', () => {
     expect(cleanForJevLong('https://ada:pa@ss@example.com')).toBe('https://ada:***@example.com');

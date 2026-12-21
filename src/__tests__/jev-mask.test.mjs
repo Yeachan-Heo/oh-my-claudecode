@@ -1345,4 +1345,10 @@ describe('URL password in jev-mask.mjs and shell-checks.mjs: an empty user, a sl
     expect(maskSecrets(text)).toBe(asked);
     expect(shellChecksMaskSecrets(text)).toBe(asked);
   });
+
+  it('masks a password of 10 million characters with no slash, in both copies', () => {
+    const text = `https://ada:${'p'.repeat(10_000_000)}@example.com`;
+    expect(maskSecrets(text)).toBe('https://ada:***@example.com');
+    expect(shellChecksMaskSecrets(text)).toBe('https://ada:***@example.com');
+  }, 120_000);
 });

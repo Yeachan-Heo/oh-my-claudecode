@@ -38,6 +38,10 @@ describe('maskHighConfidenceSecrets: shapes it masks', () => {
     expect(maskHighConfidenceSecrets(`clone https://deploy:${'x'.repeat(1100)}@example.com/repo.git`)).toBe('clone https://deploy:***@example.com/repo.git');
   });
 
+  it('masks a password of 10 million characters with no slash', () => {
+    expect(maskHighConfidenceSecrets(`https://ada:${'p'.repeat(10_000_000)}@example.com`)).toBe('https://ada:***@example.com');
+  }, 120_000);
+
   it('masks a token prefix that follows an underscore', () => {
     expect(maskHighConfidenceSecrets('env_sk-abcdefghijklmnopqrstuvwx')).toBe('env_sk-***');
     expect(maskHighConfidenceSecrets(`x_${GITHUB_TOKEN}`)).toBe('x_ghp_***');

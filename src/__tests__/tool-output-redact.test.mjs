@@ -4,7 +4,7 @@
  * part it did not scan.
  */
 
-import { describe, expect, it, afterEach } from 'vitest';
+import { describe, expect, it, afterEach, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,18 @@ import process from 'node:process';
 
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { NO_REPLACE, WITHHELD_MARKER, appendRedactRows, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
+
+// Masking throws on a text that holds the marker: the failure path of composeToolOutput (a masking that runs out of stack).
+vi.mock('../../scripts/lib/jev-mask.mjs', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    maskHighConfidenceSecrets: (text) => {
+      if (String(text).includes('MASK-FAILS')) throw new RangeError('Maximum call stack size exceeded');
+      return actual.maskHighConfidenceSecrets(text);
+    },
+  };
+});
 
 const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
 const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
@@ -107,12 +119,24 @@ describe('composeToolOutput: the message, the notices and the log rows', () => {
     expect(out.message).toBe(message);
   });
 
-  it('keeps the result and adds the masking notice when masking throws', () => {
+  it('replaces the result with the masking notice when the result cannot be read, and adds the notice to the message', () => {
     const response = {};
     Object.defineProperty(response, 'stdout', { enumerable: true, get() { throw new Error('boom'); } });
     const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: response }, 'note'));
-    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.updatedToolOutput).toBe('[REDACT] masking failed');
     expect(out.message).toBe('note | [REDACT] masking failed');
+  });
+
+  it('replaces every text value of a result whose masking throws, keeps its keys and types, and keeps the secret out', () => {
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(`MASK-FAILS AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) }, ''));
+    expect(Object.keys(out.updatedToolOutput).sort()).toEqual(['interrupted', 'isImage', 'stderr', 'stdout']);
+    expect(out.updatedToolOutput.stdout).toBe('[REDACT] masking failed');
+    expect(JSON.stringify(out.updatedToolOutput)).not.toContain(AWS_SECRET);
+  });
+
+  it('replaces the message with the masking notice alone when masking the message throws', () => {
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }, `MASK-FAILS AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`));
+    expect(out.message).toBe('[REDACT] masking failed');
   });
 
   it('leaves a tool the host rejects as replacement unchanged, with its notice and a log row', () => {
