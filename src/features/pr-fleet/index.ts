@@ -17,6 +17,7 @@ import { join } from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { randomUUID } from 'crypto';
+import { z } from 'zod';
 import { isProcessAlive } from '../../platform/index.js';
 import { type GhRunner } from '../../factory/map-ingest.js';
 
@@ -124,6 +125,30 @@ export interface FleetState {
   prs: Record<string, FleetEntry>;
 }
 
+const FleetEntrySchema = z.object({
+  repo: z.string(),
+  pr: z.number().int(),
+  rounds: z.number().int(),
+  lastRound: z.number().int(),
+  lastVerdict: z.enum(FLEET_VERDICTS),
+  consecutiveFailures: z.number().int(),
+  takeover: z.boolean(),
+  armedAt: z.string(),
+  needsHumanAt: z.string().nullable(),
+  releasedAt: z.string().nullable(),
+  rearmPending: z.boolean().optional(),
+  escalationPending: z.boolean().optional(),
+  escalationOwnerPid: z.number().int().optional(),
+  escalationOwnerToken: z.string().optional(),
+  escalationOwnerStart: z.string().optional(),
+  escalationPendingAt: z.string().optional(),
+});
+
+const FleetStateSchema = z.object({
+  version: z.literal(1),
+  prs: z.record(z.string(), FleetEntrySchema),
+});
+
 export function prKey(repo: string, pr: number): string {
   return `${repo.trim().toLowerCase()}#${pr}`;
 }
@@ -133,9 +158,10 @@ function statePath(stateDir: string): string {
 }
 
 function normalizedEntryPriority(entry: FleetEntry): number {
-  if (entry.needsHumanAt !== null) return 3;
-  if (entry.escalationPending === true) return 2;
-  if (entry.takeover === true) return 1;
+  if (entry.takeover === true && entry.needsHumanAt !== null) return 4;
+  if (entry.takeover === true && entry.escalationPending === true) return 3;
+  if (entry.takeover === true) return 2;
+  if (entry.needsHumanAt !== null || entry.escalationPending === true) return 1;
   return 0;
 }
 
@@ -154,24 +180,11 @@ export function readFleetState(stateDir: string): FleetState {
   const path = statePath(stateDir);
   if (!existsSync(path)) return { version: 1, prs: {} };
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
-    if (
-      typeof parsed !== 'object' ||
-      parsed === null ||
-      Array.isArray(parsed) ||
-      (parsed as { version?: unknown }).version !== 1 ||
-      typeof (parsed as { prs?: unknown }).prs !== 'object' ||
-      (parsed as { prs?: unknown }).prs === null ||
-      Array.isArray((parsed as { prs?: unknown }).prs)
-    ) {
-      throw new Error('unexpected shape');
-    }
-    const state = parsed as FleetState;
+    const parsed = FleetStateSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')) as unknown);
+    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'unexpected shape');
     const prs: Record<string, FleetEntry> = {};
-    for (const [key, entry] of Object.entries(state.prs)) {
-      const normalized = entry && typeof entry === 'object' && typeof entry.repo === 'string' && Number.isInteger(entry.pr)
-        ? prKey(entry.repo, entry.pr)
-        : key.trim().toLowerCase();
+    for (const entry of Object.values(parsed.data.prs)) {
+      const normalized = prKey(entry.repo, entry.pr);
       const current = prs[normalized];
       if (current === undefined || preferNormalizedEntry(entry, current)) prs[normalized] = entry;
     }
@@ -419,7 +432,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
   } else {
     if (existing.rearmPending) reconcilePendingRearm(ctx, input.repo, input.pr, key);
-    recoverPendingEscalation(ctx, input.repo, input.pr, key);
+    recoverPendingEscalation(ctx, input.repo, input.pr, key, true);
   }
   const entry = updateFleetState(ctx, (state) => {
     const previous: FleetEntry = state.prs[key] ?? {

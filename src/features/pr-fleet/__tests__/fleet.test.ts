@@ -340,6 +340,60 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['owner/repo#12']).toMatchObject({ needsHumanAt: escalated.needsHumanAt });
   });
 
+  it('prefers an active takeover over a released escalation on normalized key collision', () => {
+    const at = Date.now();
+    const day = 24 * 3600_000;
+    mkdirSync(stateDir, { recursive: true });
+    const base = {
+      pr: 12, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0, armedAt: new Date(at - 20 * day).toISOString(),
+    };
+    const released = {
+      ...base, repo: 'owner/repo', takeover: false,
+      needsHumanAt: new Date(at - 10 * day).toISOString(), releasedAt: new Date(at - 5 * day).toISOString(),
+    };
+    const active = {
+      ...base, repo: 'Owner/Repo', takeover: true,
+      needsHumanAt: new Date(at - 4 * day).toISOString(), releasedAt: null,
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'owner/repo#12': released,
+      'Owner/Repo#12': active,
+    } }));
+
+    expect(readFleetState(stateDir).prs['owner/repo#12']).toMatchObject({ takeover: true, needsHumanAt: active.needsHumanAt });
+  });
+
+  it('preserves an orphaned pending escalation when recorder recovery fails', () => {
+    const fake = fakeGh();
+    const at = Date.now();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress', at);
+    const state = readFleetState(stateDir);
+    state.prs['o/r#12'] = {
+      ...state.prs['o/r#12'],
+      rounds: 8,
+      escalationPending: true,
+      escalationOwnerPid: 2_147_483_647,
+      escalationPendingAt: new Date(at).toISOString(),
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    const failing: GhRunner = (args) => (args[0] === 'pr' && args[1] === 'view'
+      ? { status: 1, stdout: '', stderr: 'transient view failure' }
+      : fake.runner(args));
+
+    expect(() => record(failing, 9, 'progress', at + 1000)).toThrow(/transient view failure/);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      needsHumanAt: null,
+      escalationPending: true,
+      escalationPendingAt: new Date(at).toISOString(),
+    });
+
+    record(fake.runner, 10, 'progress', at + 2000);
+    const entry = readFleetState(stateDir).prs['o/r#12'];
+    expect(entry.needsHumanAt).toBe(new Date(at).toISOString());
+    expect(entry.escalationPending).toBeUndefined();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
   it('claims recovery ownership so overlapping recoveries post one notification', () => {
     const fake = fakeGh();
     const at = Date.now();
@@ -497,6 +551,21 @@ describe('PR fleet record', () => {
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(join(stateDir, 'pr-fleet.json'), '{ not json');
     expect(() => record(fake.runner, 2, 'progress')).toThrow(FleetError);
+  });
+
+  it('refuses a registry entry missing required fields', () => {
+    const fake = fakeGh();
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#12': {
+        repo: 'o/r', pr: 12, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: new Date().toISOString(), needsHumanAt: null, releasedAt: null,
+      },
+    } }));
+
+    expect(() => readFleetState(stateDir)).toThrow(FleetError);
+    expect(() => record(fake.runner, 1, 'progress')).toThrow(FleetError);
+    expect(fake.calls).toEqual([]);
   });
 
   it('rejects an array-valued registry instead of writing rounds into it', () => {
@@ -1079,6 +1148,55 @@ describe('PR fleet sweep', () => {
       },
     } }));
   }
+
+  function writePendingRearm(pr: number): void {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      [`o/r#${pr}`]: {
+        repo: 'o/r', pr, rounds: 0, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: new Date(NOW).toISOString(), needsHumanAt: null, releasedAt: null, rearmPending: true,
+      },
+    } }));
+  }
+
+  it('reconciles a pending rearm during a sweep', () => {
+    writePendingRearm(97);
+    const live = new Map([[97, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[97, BOTH]]), live, []);
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: base, settings: SETTINGS, now: NOW + 1000, enabled: true }, 'o/r');
+
+    expect(outcomes).toEqual([]);
+    expect([...(live.get(97) ?? [])]).toEqual([FLEET_TAKEOVER_LABEL]);
+    const entry = readFleetState(stateDir).prs['o/r#97'];
+    expect(entry.rearmPending).toBeUndefined();
+    expect(entry).toMatchObject({ takeover: true, needsHumanAt: null });
+  });
+
+  it('keeps a pending rearm when its sweep label edit fails and reconciles next sweep', () => {
+    writePendingRearm(98);
+    const live = new Map([[98, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[98, BOTH]]), live, []);
+    let failOnce = true;
+    const flaky: GhRunner = (args) => {
+      if (failOnce && args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        failOnce = false;
+        return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+      }
+      return base(args);
+    };
+
+    const first = sweepFleetPrs({ stateDir, gh: flaky, settings: SETTINGS, now: NOW + 1000, enabled: true }, 'o/r');
+    expect(first).toEqual([]);
+    expect(readFleetState(stateDir).prs['o/r#98'].rearmPending).toBe(true);
+    expect(live.get(98)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+
+    const second = sweepFleetPrs({ stateDir, gh: base, settings: SETTINGS, now: NOW + 2000, enabled: true }, 'o/r');
+    expect(second).toEqual([]);
+    expect(readFleetState(stateDir).prs['o/r#98'].rearmPending).toBeUndefined();
+    expect([...(live.get(98) ?? [])]).toEqual([FLEET_TAKEOVER_LABEL]);
+  });
 
   it('reconciles an abandoned pending escalation during a sweep', () => {
     writePendingEscalation(95, 4);
