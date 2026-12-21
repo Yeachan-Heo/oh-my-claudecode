@@ -200,16 +200,21 @@ describe('findRuleFiles with a project root (unchanged bounded walk)', () => {
 
 describe('finder: symlinks, root comparison and relative paths (review finding G106 #3-#5)', () => {
   let base: string;
+  let savedFollowSymlinks: string | undefined;
 
   beforeEach(() => {
     base = tmpDir();
+    savedFollowSymlinks = process.env.OMC_RULES_FOLLOW_SYMLINKS;
   });
 
   afterEach(() => {
     rmSync(base, { recursive: true, force: true });
+    if (savedFollowSymlinks === undefined) delete process.env.OMC_RULES_FOLLOW_SYMLINKS;
+    else process.env.OMC_RULES_FOLLOW_SYMLINKS = savedFollowSymlinks;
   });
 
   it('follows a symlinked rule file whose target lies inside the project', () => {
+    process.env.OMC_RULES_FOLLOW_SYMLINKS = '1';
     const project = join(base, 'project');
     mkdirSync(join(project, '.git'), { recursive: true });
     const shared = join(project, 'shared', 'shared-rule.md');
@@ -226,6 +231,7 @@ describe('finder: symlinks, root comparison and relative paths (review finding G
   });
 
   it('follows a symlinked rule directory and stops at a cycle back to the rule directory', () => {
+    process.env.OMC_RULES_FOLLOW_SYMLINKS = '1';
     const project = join(base, 'project');
     mkdirSync(join(project, '.git'), { recursive: true });
     const ruleDir = join(project, '.claude', 'rules');
@@ -243,6 +249,7 @@ describe('finder: symlinks, root comparison and relative paths (review finding G
   });
 
   it('does not load a symlinked rule file or rule directory whose target lies outside the project', () => {
+    process.env.OMC_RULES_FOLLOW_SYMLINKS = '1';
     const project = join(base, 'project');
     mkdirSync(join(project, '.git'), { recursive: true });
     const ruleDir = join(project, '.claude', 'rules');
@@ -261,6 +268,7 @@ describe('finder: symlinks, root comparison and relative paths (review finding G
   });
 
   it('does not walk a rule directory that is itself a symlink to a directory outside the project', () => {
+    process.env.OMC_RULES_FOLLOW_SYMLINKS = '1';
     const project = join(base, 'project');
     mkdirSync(join(project, '.git'), { recursive: true });
     mkdirSync(join(project, '.claude'), { recursive: true });
@@ -277,6 +285,7 @@ describe('finder: symlinks, root comparison and relative paths (review finding G
   });
 
   it('does not load a user-level rule that is a symlink whose target lies outside its rule directory', () => {
+    process.env.OMC_RULES_FOLLOW_SYMLINKS = '1';
     const userDir = join(base, 'user-rules');
     mkdirSync(userDir, { recursive: true });
     const outside = join(base, 'outside');
@@ -292,6 +301,42 @@ describe('finder: symlinks, root comparison and relative paths (review finding G
     const userRules = findRuleFiles(null, currentFile, { userDirs: [userDir] }).filter((c) => c.isGlobal);
 
     expect(userRules.map((c) => c.path)).toEqual([own]);
+  });
+
+  it('without OMC_RULES_FOLLOW_SYMLINKS a symlinked rule file is skipped, as before', () => {
+    delete process.env.OMC_RULES_FOLLOW_SYMLINKS;
+    const project = join(base, 'project');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    const shared = join(project, 'shared', 'shared-rule.md');
+    mkdirSync(join(project, 'shared'), { recursive: true });
+    writeFileSync(shared, '# shared rule');
+    mkdirSync(join(project, '.claude', 'rules'), { recursive: true });
+    symlinkSync(shared, join(project, '.claude', 'rules', 'shared-rule.md'));
+
+    const currentFile = addFile(project, 'src/app.ts');
+    const projectRules = nonGlobal(findRuleFiles(project, currentFile));
+
+    expect(projectRules).toEqual([]);
+  });
+
+  it('without OMC_RULES_FOLLOW_SYMLINKS a rule directory that is a symlink outside the project is walked, as before', () => {
+    delete process.env.OMC_RULES_FOLLOW_SYMLINKS;
+    const project = join(base, 'project');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    const outside = join(base, 'outside-notes');
+    mkdirSync(join(outside, 'nested'), { recursive: true });
+    writeFileSync(join(outside, 'secret.md'), '# secret');
+    writeFileSync(join(outside, 'nested', 'deep.md'), '# deep rule');
+    const ruleDir = join(project, '.claude', 'rules');
+    symlinkSync(outside, ruleDir);
+
+    const currentFile = addFile(project, 'src/app.ts');
+    const projectRules = nonGlobal(findRuleFiles(project, currentFile));
+
+    expect(projectRules.map((c) => c.path).sort()).toEqual(
+      [join(ruleDir, 'nested', 'deep.md'), join(ruleDir, 'secret.md')].sort(),
+    );
   });
 
   it('does not climb above a project root given with a trailing separator', () => {
