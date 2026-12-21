@@ -91,7 +91,7 @@ function remoteCommand(
 ): string {
   if (!cwd) return command;
   if (info?.os === 'windows') {
-    if (info.shell === 'powershell') return `Set-Location -Path ${quotePowerShell(cwd)}; ${command}`;
+    if (info.shell === 'powershell') return `Set-Location -Path ${quotePowerShell(cwd)} -ErrorAction Stop; ${command}`;
     if (info.shell !== 'bash' && info.shell !== 'zsh' && info.shell !== 'sh') {
       return `cd /d ${quoteCmd(cwd)} && ${command}`;
     }
@@ -196,7 +196,11 @@ function connectFailureMessage(name: string, stderr: string): string {
   return `ssh could not connect to "${name}" (exit code ${SSH_CONNECT_FAILED}).${detail}`;
 }
 
-async function sshExecHandler(args: unknown, workingDirectory?: string): Promise<ToolResult> {
+async function sshExecHandler(
+  args: unknown,
+  workingDirectory?: string,
+  resolveExecutable: () => string | undefined = resolveSshExecutable,
+): Promise<ToolResult> {
   const parsed = sshExecInput.safeParse(args);
   if (!parsed.success) {
     return toolError(`Invalid arguments: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
@@ -208,7 +212,7 @@ async function sshExecHandler(args: unknown, workingDirectory?: string): Promise
     const names = hosts.map((candidate) => candidate.name);
     return toolError(`Unknown host "${name}". Registered hosts: ${names.length > 0 ? names.join(', ') : 'none'}.`);
   }
-  const ssh = resolveSshExecutable();
+  const ssh = resolveExecutable();
   if (ssh === undefined) {
     return toolError('ssh was not found in a trusted Windows location (System32\\OpenSSH or an absolute PATH directory).');
   }
@@ -291,6 +295,7 @@ function describeSshExec(workingDirectory?: string): string {
 
 export function createSshTools(
   workingDirectory?: string,
+  resolveExecutable: () => string | undefined = resolveSshExecutable,
 ): (ToolDefinition<typeof sshExecShape> & { describe: () => string })[] {
   return [
     {
@@ -298,7 +303,7 @@ export function createSshTools(
       description: SSH_EXEC_DESCRIPTION,
       annotations: { openWorldHint: true, destructiveHint: true },
       schema: sshExecShape,
-      handler: (args: unknown) => sshExecHandler(args, workingDirectory),
+      handler: (args: unknown) => sshExecHandler(args, workingDirectory, resolveExecutable),
       describe: () => describeSshExec(workingDirectory),
     },
   ];

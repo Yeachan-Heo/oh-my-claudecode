@@ -185,6 +185,15 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     expect(result.content[0].text).not.toContain('exit code: 255');
   });
 
+  it('returns the missing Windows ssh diagnostic without launching a child', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    const tool = createSshTools(undefined, () => undefined)[0] as unknown as SshTool;
+    const result = await tool.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ssh was not found in a trusted Windows location');
+    expect(existsSync(log)).toBe(false);
+  });
+
   it('returns a structured isError when ssh cannot be launched (ENOENT)', async () => {
     storeHostInfo({ os: 'linux', shell: 'bash' });
     const emptyBin = join(root, 'empty-bin');
@@ -469,7 +478,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     await sshExec.handler({ host: 'prod', command: 'dir' });
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: "C:\\my'dir" });
-    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir'; dir");
+    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir' -ErrorAction Stop; dir");
   });
 
   it('does not send the PowerShell probe to a POSIX host that answers the first probe', async () => {
@@ -524,7 +533,7 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     storeHostInfo({ os: 'windows', shell: 'powershell' });
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: "C:\\my'dir" });
-    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir'; dir");
+    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir' -ErrorAction Stop; dir");
   });
 
   it('quotes the remote working directory for cmd on a Windows host', async () => {
