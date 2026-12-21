@@ -10,6 +10,7 @@ import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mj
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 import {
   envSplitText,
+  EXPANDED_COMMAND,
   INPUT_TEXT,
   isDescriptorName,
   isReplaced,
@@ -281,17 +282,18 @@ function unwrap(words) {
       if (option.unreadable) return { unreadable: true };
       if (option.text !== undefined) {
         if (xargs) return { unreadable: true };
-        const rest = words.slice(option.next).map(readValue);
-        if (rest.includes(null)) return { unreadable: true };
+        const tail = words.slice(option.next);
+        if (tail.some((word) => readValue(word) === null)) return { unreadable: true };
+        const rest = tail.map((word) => (word.dynamic ? '${__OMC_GUARD_DYNAMIC}' : shellWord(readValue(word))));
         if (name === 'env') {
           const split = envSplitText(option.text);
           const parsed = tokenizeBash(split);
           const firstToken = parsed.errors.length === 0 ? parsed.tokens.find((token) => token.type === 'word') : undefined;
           const first = firstToken ? wordValue(firstToken, split) : '';
           const prefix = first.startsWith('-') || first === 'time' ? 'env' : null;
-          return { script: [prefix, split, ...rest.map(shellWord)].filter((part) => part !== null).join(' ') };
+          return { script: [prefix, split, ...rest].filter((part) => part !== null).join(' ') };
         }
-        return { script: [option.text, ...rest.map(shellWord)].join(' ') };
+        return { script: [option.text, ...rest].join(' ') };
       }
       index = option.next;
     }
@@ -350,12 +352,23 @@ function gitLabel(words) {
 // comment or a literal is not read as statement syntax. Handles -- line comments, # line comments for MySQL/MariaDB, /* */ block
 // comments, '...' strings (a doubled '' is a quote, and client escape-string/backslash rules when given), and "..." / `...` / [...]
 // quoted identifiers.
-function sqlCode(text, { nestedComments, hashComments, bracketIdentifiers, singleBackslash, doubleBackslash, eStringBackslash }) {
+function sqlCode(text, { nestedComments, hashComments, bracketIdentifiers, dollarQuotes, singleBackslash, doubleBackslash, eStringBackslash }) {
   let code = '';
   let index = 0;
   while (index < text.length) {
     const char = text[index];
     const next = text[index + 1];
+    if (char === '$' && dollarQuotes) {
+      const match = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(text.slice(index));
+      if (match) {
+        const delimiter = match[0];
+        code += '$$';
+        index += delimiter.length;
+        const close = text.indexOf(delimiter, index);
+        index = close === -1 ? text.length : close + delimiter.length;
+        continue;
+      }
+    }
     if (char === "'" || char === '"' || char === '`') {
       const escapeString = char === "'" && eStringBackslash && isEscapeStringPrefix(text, index);
       const backslash = char === "'" ? (singleBackslash || escapeString) : (char === '"' && doubleBackslash);
@@ -467,16 +480,16 @@ function deleteWithoutWhere(statement) {
 
 function sqlVariants(text, dialect) {
   if (dialect === 'psql') {
-    const standard = sqlCode(text, { nestedComments: true, hashComments: false, bracketIdentifiers: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: true });
-    const escape = sqlCode(text, { nestedComments: true, hashComments: false, bracketIdentifiers: false, singleBackslash: true, doubleBackslash: false, eStringBackslash: true });
+    const standard = sqlCode(text, { nestedComments: true, hashComments: false, bracketIdentifiers: false, dollarQuotes: true, singleBackslash: false, doubleBackslash: false, eStringBackslash: true });
+    const escape = sqlCode(text, { nestedComments: true, hashComments: false, bracketIdentifiers: false, dollarQuotes: true, singleBackslash: true, doubleBackslash: false, eStringBackslash: true });
     return standard === escape ? [standard] : [standard, escape];
   }
   if (dialect === 'mysql' || dialect === 'mariadb') {
-    const escape = sqlCode(text, { nestedComments: false, hashComments: true, bracketIdentifiers: false, singleBackslash: true, doubleBackslash: true, eStringBackslash: false });
-    const noEscape = sqlCode(text, { nestedComments: false, hashComments: true, bracketIdentifiers: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false });
+    const escape = sqlCode(text, { nestedComments: false, hashComments: true, bracketIdentifiers: false, dollarQuotes: false, singleBackslash: true, doubleBackslash: true, eStringBackslash: false });
+    const noEscape = sqlCode(text, { nestedComments: false, hashComments: true, bracketIdentifiers: false, dollarQuotes: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false });
     return escape === noEscape ? [escape] : [escape, noEscape];
   }
-  return [sqlCode(text, { nestedComments: false, hashComments: false, bracketIdentifiers: dialect === 'sqlite3', singleBackslash: false, doubleBackslash: false, eStringBackslash: false })];
+  return [sqlCode(text, { nestedComments: false, hashComments: false, bracketIdentifiers: dialect === 'sqlite3', dollarQuotes: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false })];
 }
 
 // True when one SQL text (an argument, or a here-document body) holds a DROP, a TRUNCATE, or a DELETE FROM whose own query block has no
@@ -494,7 +507,7 @@ function classify(words, heredocs) {
   if (script !== undefined) return classifyText(script, heredocs);
   if (rest.length === 0) return null;
   const [command, ...argWords] = rest;
-  if (command.opaque) return UNREADABLE_LABEL;
+  if (command.opaque || EXPANDED_COMMAND.test(command.text)) return UNREADABLE_LABEL;
   if (xargs && isReplaced(command.text, replace)) return UNREADABLE_LABEL;
   const name = command.text.split('/').pop();
   const args = argWords.map((word) => word.value);
@@ -531,9 +544,11 @@ function classify(words, heredocs) {
     const spec = SHELL_OPTIONS.get(name) ?? POSIX_SHELL_OPTIONS;
     const command = { index: 0, executable: name, xargs, replace };
     let scripted = false;
+    let readsStdin = false;
     for (const nextValue of spec.readings) {
       const reading = readShellOptions(command, shellTokens, spec, nextValue);
       scripted ||= reading.scripted;
+      readsStdin ||= reading.readsStdin;
       for (const text of reading.texts) {
         if (text.includes(UNDECODED) || text.includes(INPUT_TEXT)) return UNREADABLE_LABEL;
         const label = classifyText(text, heredocs);
@@ -541,6 +556,13 @@ function classify(words, heredocs) {
       }
     }
     if (xargs && !scripted) return UNREADABLE_LABEL;
+    if (readsStdin) {
+      for (const text of heredocs) {
+        if (text.includes(UNDECODED)) return UNREADABLE_LABEL;
+        const label = classifyText(text, []);
+        if (label) return label;
+      }
+    }
     return null;
   }
   return null;

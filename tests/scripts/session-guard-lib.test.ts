@@ -51,6 +51,24 @@ describe('guardStatePaths', () => {
     const paths = await guardStatePaths(stateDir, '../x');
     expect(paths.writePath).toBe(join(stateDir, 'state', 'sessions', hash, 'guard-state.json'));
   });
+
+  it('uses the same extended options with or without CLAUDE_PLUGIN_ROOT', async () => {
+    const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    try {
+      process.env.OMC_STATE_DIR = stateDir;
+      delete process.env.CLAUDE_PLUGIN_ROOT;
+      const fallback = [await guardStatePaths(stateDir, 'ses_A-1'), await guardStatePaths(stateDir, '../x')];
+      process.env.CLAUDE_PLUGIN_ROOT = process.cwd();
+      const plugin = [await guardStatePaths(stateDir, 'ses_A-1'), await guardStatePaths(stateDir, '../x')];
+      expect(plugin).toEqual(fallback);
+    } finally {
+      if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+    }
+  });
 });
 
 describe('guard state file', () => {
@@ -213,6 +231,13 @@ describe('carefulLabel', () => {
     "sqlite3 test.db <<< 'DROP TABLE users;'",
     'sqlite3 test.db <<< "$sql"',
     String.raw`psql -c "SELECT ARRAY[']']; DROP TABLE users;"`,
+    'flags=-rf; env -S rm "$flags" build',
+    '/usr/bin/r[m] -rf build',
+    'r{m,} -rf build',
+    "bash <<< 'rm -rf build'",
+    "bash <<'EOF'\nrm -rf build\nEOF\n",
+    "bash -s <<< 'rm -rf build'",
+    "psql db <<'EOF'\nSELECT $$O'Reilly$$; DROP TABLE users;\nEOF\n",
     "env -S 'sqlite3 db' <<EOF\nDROP TABLE users;\nEOF\n",
     "bash -c 'sqlite3 db' <<EOF\nDROP TABLE users;\nEOF\n",
     "psql db <<EOF\nSELECT 1 # 1; DROP TABLE users;\nEOF\n",
@@ -290,6 +315,10 @@ describe('carefulLabel', () => {
     'function clean { echo hi; }; clean',
     "sqlite3 test.db <<< 'SELECT 1;'",
     String.raw`psql -c "SELECT ARRAY[']']"`,
+    'flags=-rf; env -S echo "$flags"',
+    "bash script.sh <<< 'rm -rf build'",
+    "bash <<< 'echo hi'",
+    "psql db <<'EOF'\nSELECT $$O'Reilly$$\nEOF\n",
     "env -S 'sqlite3 db' <<EOF\nSELECT 1;\nEOF\n",
     String.raw`psql -c "SELECT 1 # 1"`,
     "sqlite3 test.db <<'EOF'\nDR\\\nOP TABLE users;\nEOF\n",

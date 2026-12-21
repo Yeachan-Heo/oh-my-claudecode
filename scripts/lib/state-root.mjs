@@ -185,8 +185,11 @@ export async function resolveOmcStateRoot(directory) {
  * @returns {Promise<{readPath: string, writePath: string, sessionScopedPath: string|null, legacyPath: string}>} Unbranded paths
  */
 export async function resolveSessionStatePathsForHook(directory, stateName, sessionId, options = {}) {
+  // The guard's extended options are implemented by the inline resolver below so plugin checkouts with an older generated
+  // dist/lib/worktree-paths.js and source-only/fallback runs agree on the same state path.
+  const extendedOptions = options.omcRoot !== undefined || options.hashInvalidSessionId === true;
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  const distPath = pluginRoot ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
+  const distPath = pluginRoot && !extendedOptions ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
   if (distPath && existsSync(distPath)) {
     const { resolveSessionStatePaths } = await import(pathToFileURL(distPath).href);
     const result = resolveSessionStatePaths(stateName, sessionId, directory, options);

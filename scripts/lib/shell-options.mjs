@@ -21,6 +21,9 @@ export const isDescriptorName = (token) =>
   token.parts.length === 1 &&
   token.parts[0].kind === 'lit' &&
   /^\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(token.parts[0].text);
+// The words a shell expands before the command runs: a variable, a substitution, a glob, a tilde, a brace list. A replacement string such
+// as {} or {1} is not a brace list.
+export const EXPANDED_COMMAND = /^~|[$`*?[]|\{[^{}]*(,|\.\.)[^{}]*\}/;
 
 // The replace string of xargs for the option word a: -I STR (the rest of the word, or the next word: next), -i[STR] and --replace[=STR] (STR is {} when
 // none is given). An unambiguous prefix of --replace (--rep=@) is that option too, as getopt_long reads it. Undefined when a is not one of them.
@@ -84,6 +87,8 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
   const texts = [];
   let scripted = false; // the script has decided the text, or an undecoded word may stand for it
   let afterScript = false; // the words are the options after a -c, so the first word that is no option is the script (bash -c -- 'git push')
+  let operand = false; // a non-option word is the script file, unless -s forces the commands to be read from stdin
+  let stdinOption = false; // -s: read the commands from stdin even when operands follow
   const charge = (length) => {
     if (budget.remaining < 0) return false;
     if (length > budget.remaining || budget.texts <= 0) {
@@ -119,6 +124,8 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
       if (afterScript && index + 1 < tokens.length) {
         addScript(tokens[index + 1], index + 2 < tokens.length);
         scripted = true;
+      } else if (!afterScript && index + 1 < tokens.length) {
+        operand = true;
       }
       break;
     }
@@ -147,6 +154,8 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
       if (afterScript) {
         addScript(option, index + 1 < tokens.length);
         scripted = true;
+      } else {
+        operand = true;
       }
       break;
     }
@@ -162,6 +171,9 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
       }
       const letter = letters[k];
       const rest = letters.slice(k + 1);
+      if (letter === 's' && spec.script !== 's' && spec.init !== 's' && !spec.value.includes('s') && !spec.valueRest.includes('s')) {
+        stdinOption = true;
+      }
       if (letter === spec.init || (spec.textRest && letter === spec.script)) {
         // fish -C TEXT runs TEXT before its script; fish -cTEXT is the script in the rest of its word.
         const valueIndex = rest === '' ? index + 1 : index;
@@ -200,5 +212,6 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
       break;
     }
   }
-  return { texts, scripted };
+  const readsStdin = !scripted && (stdinOption || (!operand && !afterScript));
+  return { texts, scripted, readsStdin };
 }
