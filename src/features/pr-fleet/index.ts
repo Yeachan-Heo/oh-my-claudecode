@@ -105,6 +105,10 @@ export interface FleetEntry {
   rearmPending?: boolean;
   /** GitHub's time for the comment that announced this stop, when the stop was imported from another state root. */
   notifiedAt?: string | null;
+  /** True once this PR's escalation label was applied on GitHub, so a missing label means it was removed elsewhere. */
+  labelApplied?: boolean;
+  /** True while a release removed the takeover label and has not yet finished or restored it. */
+  restoreTakeover?: boolean;
   releasedAt: string | null;
 }
 
@@ -128,6 +132,8 @@ const fleetEntrySchema = z.object({
   generation: z.string().optional(),
   rearmPending: z.boolean().optional(),
   notifiedAt: z.string().datetime().nullable().optional(),
+  labelApplied: z.boolean().optional(),
+  restoreTakeover: z.boolean().optional(),
   releasedAt: z.string().datetime().nullable(),
 });
 
@@ -260,7 +266,6 @@ function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker:
  * this stop was recorded — another state root may have finished the notification under its own generation.
  */
 function escalate(ctx: FleetContext, entry: FleetEntry, retry: boolean): void {
-  editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
   // Legacy entries predate the generation field; their armedAt still gives the marker a stable value.
   const marker = escalationMarker(entry.generation ?? entry.armedAt);
   // This generation's marker is exact; the cross-root fallback allows for GitHub's second-level rounding.
@@ -325,7 +330,8 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
       // Only a comment written for this stop is evidence of a rearm: an older generation's marker is not. An imported
       // stop dates its notification by GitHub's clock; a local one can only be compared with its own stop time.
       const stopMark = Date.parse(stored.notifiedAt ?? stored.needsHumanAt);
-      if (evidence !== null && evidence >= stopMark - COMMENT_CLOCK_TOLERANCE_MS) {
+      // A label this root applied and that is now gone was removed by a rearm, notification or not.
+      if (stored.labelApplied === true || (evidence !== null && evidence >= stopMark - COMMENT_CLOCK_TOLERANCE_MS)) {
         storeRearmed(ctx, key, stored, ctx.now);
       }
     }
@@ -384,9 +390,22 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
 
 /** Runs the escalation's GitHub calls, then records that they completed; a throw leaves the flag for the retry. */
 function applyEscalation(ctx: FleetContext, key: string, entry: FleetEntry, retry = false): FleetEntry {
-  escalate(ctx, entry, retry);
+  const labelled = markLabelApplied(ctx, key, entry);
+  escalate(ctx, labelled, retry);
   return updateFleetState(ctx, (state) => {
-    state.prs[key] = { ...(state.prs[key] ?? entry), escalationApplied: true };
+    state.prs[key] = { ...(state.prs[key] ?? labelled), escalationApplied: true, labelApplied: true };
+    return state.prs[key];
+  });
+}
+
+/**
+ * Applies the escalation label and records that it reached GitHub, before the comment is attempted: a stop whose
+ * label was applied and is now gone was removed by a rearm, whether or not its notification ever completed.
+ */
+function markLabelApplied(ctx: FleetContext, key: string, entry: FleetEntry): FleetEntry {
+  editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
+  return updateFleetState(ctx, (state) => {
+    state.prs[key] = { ...(state.prs[key] ?? entry), labelApplied: true };
     return state.prs[key];
   });
 }
@@ -548,6 +567,8 @@ function hasFleetLabels(labels: ReadonlySet<string>): boolean {
  */
 export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   assertFleetEnabled(ctx);
+  // A release that was interrupted left its restoration intent on disk; finish those first, they are not listed.
+  const restored = finishInterruptedReleases(ctx);
   const state = readFleetState(ctx.stateDir);
   const listed = listTakeoverPrs(ctx, repo);
   const cutoff = ctx.now - ctx.settings.autoReleaseDays * DAY_MS;
@@ -564,6 +585,10 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   let released = 0;
   for (const candidate of candidates) {
     if (released >= AUTO_RELEASE_LIMIT) break;
+    if (restored.has(candidate.pr)) {
+      outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'an interrupted release was restored; the next sweep releases it' });
+      continue;
+    }
     try {
       // The PR lock spans the comment and the label edit: a rearm that starts meanwhile waits instead of having its
       // restored takeover removed by this sweep.
@@ -607,6 +632,11 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
     `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
   ].join('\n');
   run(ctx, ['pr', 'comment', String(pr), '--repo', repo, '--body', body]);
+  // The intent to restore is on disk before the label goes: if anything after the removal fails, the next sweep
+  // restores the takeover from the registry, which the label-filtered list can no longer find.
+  updateFleetState(ctx, (state) => {
+    state.prs[key] = { ...(state.prs[key] ?? entry), restoreTakeover: true };
+  });
   editLabel(ctx, repo, pr, '--remove-label', FLEET_TAKEOVER_LABEL);
   try {
     const after = readPrLabels(ctx, repo, pr);
@@ -620,13 +650,13 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   } catch (error) {
     // Never leave a half-labelled PR behind: put the takeover back, then report the failure.
     try {
-      editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
-    } catch { /* the next sweep retries the release */ }
+      restoreTakeover(ctx, repo, pr, 'the release could not be verified');
+    } catch { /* the intent on disk makes the next sweep finish the restoration */ }
     throw error;
   }
 
   updateFleetState(ctx, (current) => {
-    current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
+    current.prs[key] = { ...current.prs[key], takeover: false, restoreTakeover: false, releasedAt: iso(ctx.now) };
   });
   return { pr, action: 'released', reason: 'stopped longer than the limit' };
 }
@@ -659,10 +689,35 @@ function latestEscalationCommentAt(ctx: FleetContext, repo: string, pr: number):
   return times.length > 0 ? Math.max(...times) : null;
 }
 
-/** Puts the takeover back after an interleaved change, so the PR keeps a fleet label. */
+/** Puts the takeover back after an interleaved change or a failed release, so the PR keeps a fleet label. */
 function restoreTakeover(ctx: FleetContext, repo: string, pr: number, why: string): SweepOutcome {
   editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  clearRestoreIntent(ctx, repo, pr);
   return { pr, action: 'skipped', reason: `${why}; the takeover stayed in place` };
+}
+
+/** Records that a release removed the takeover and has not finished, so a later sweep restores it. */
+function clearRestoreIntent(ctx: FleetContext, repo: string, pr: number): void {
+  const key = prKey(repo, pr);
+  updateFleetState(ctx, (state) => {
+    const entry = state.prs[key];
+    if (entry) state.prs[key] = { ...entry, restoreTakeover: false };
+  });
+}
+
+/**
+ * Finishes releases that were interrupted after their label removal: the PR no longer carries omc:takeover, so the
+ * sweep's own list cannot find it, and the registry is the only record that it still needs one.
+ */
+function finishInterruptedReleases(ctx: FleetContext): Set<number> {
+  const pending = Object.values(readFleetState(ctx.stateDir).prs).filter((entry) => entry.restoreTakeover === true);
+  const restored = new Set<number>();
+  for (const entry of pending) {
+    editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+    clearRestoreIntent(ctx, entry.repo, entry.pr);
+    restored.add(entry.pr);
+  }
+  return restored;
 }
 
 /** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
@@ -690,7 +745,9 @@ function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr:
       escalationApplied: notifiedAt !== null,
       // A remote stop keeps GitHub's time for its notification: a rearm elsewhere leaves that comment behind.
       notifiedAt: notifiedAt === null ? null : iso(notifiedAt),
+      labelApplied: true,
       rearmPending: false,
+      restoreTakeover: false,
     };
     return state.prs[key];
   });
@@ -720,6 +777,8 @@ function storeRearmed(ctx: FleetContext, key: string, base: FleetEntry, now: num
       escalationApplied: false,
       rearmPending: false,
       notifiedAt: null,
+      labelApplied: false,
+      restoreTakeover: false,
       generation: randomUUID(),
       releasedAt: null,
     };

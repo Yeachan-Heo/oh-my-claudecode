@@ -177,7 +177,7 @@ describe('PR fleet record', () => {
     const runner: GhRunner = (args) => {
       const result = fake.runner(args);
       // The label and comment land; only the registry write that marks them applied fails.
-      if (!held && args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+      if (!held && args[0] === 'pr' && args[1] === 'comment') {
         held = acquireFileLockSync(lockPathFor(join(stateDir, 'pr-fleet.json')));
       }
       return result;
@@ -193,6 +193,25 @@ describe('PR fleet record', () => {
     fake.labels.get(12)?.delete(FLEET_NEEDS_HUMAN_LABEL);
 
     const entry = record(fake.runner, 9, 'progress');
+    expect(entry.needsHumanAt).toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#12'].rounds).toBe(1);
+  });
+
+  it('follows a rearm after its own notification failed', () => {
+    const fake = fakeGh();
+    const failing: GhRunner = (args) =>
+      args[0] === 'pr' && args[1] === 'comment' ? { status: 1, stdout: '', stderr: 'comment forbidden' } : fake.runner(args);
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    expect(() => record(failing, 8, 'progress')).toThrow(/comment forbidden/);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ labelApplied: true, escalationApplied: false });
+
+    // A person rearms in another state root: the label goes, and no comment ever marked the stop.
+    fake.labels.get(12)?.delete(FLEET_NEEDS_HUMAN_LABEL);
+
+    const entry = record(fake.runner, 9, 'progress');
+
     expect(entry.needsHumanAt).toBeNull();
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
     expect(readFleetState(stateDir).prs['o/r#12'].rounds).toBe(1);
@@ -1000,6 +1019,33 @@ describe('PR fleet sweep', () => {
 
     expect(outcomes).toEqual([expect.objectContaining({ pr: 91, action: 'skipped' })]);
     expect(live.get(91)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('finishes an interrupted release restoration from the registry', () => {
+    writeStopped({ 81: 4 });
+    const live = new Map([[81, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[81, BOTH]]), live, []);
+    let interrupted = false;
+    const runner: GhRunner = (args) => {
+      const result = base(args);
+      // The removal lands, then the process dies before it can verify or restore anything.
+      if (!interrupted && args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label') && args.includes(FLEET_TAKEOVER_LABEL)) {
+        interrupted = true;
+        throw new Error('process interrupted');
+      }
+      return result;
+    };
+
+    expect(() => sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r')).toThrow('process interrupted');
+    expect(live.get(81)?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#81']).toMatchObject({ restoreTakeover: true, takeover: true });
+
+    // The PR carries no takeover label, so the sweep's list cannot find it: the registry restores it first.
+    const outcomes = sweepFleetPrs({ stateDir, gh: sweepRunner(new Map(), live, []), settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(outcomes).toEqual([]);
+    expect(live.get(81)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#81']).toMatchObject({ restoreTakeover: false, takeover: true });
   });
 
   it('keeps omc:takeover when the comment cannot be posted, so the next sweep retries', () => {
