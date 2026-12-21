@@ -256,6 +256,11 @@ export function parseCdpUrl(raw) {
   } catch {
     throw new Error(`cdpUrl is not a valid URL: ${redactUrl(raw)}`);
   }
+  if (url.username !== '' || url.password !== '') {
+    throw new Error(
+      `cdpUrl with userinfo is not supported: the CDP WebSocket connections cannot send Basic authentication (${redactUrl(raw)})`,
+    );
+  }
   if (url.protocol === 'http:' || url.protocol === 'https:') return { kind: 'http', url: url.href };
   if (url.protocol === 'ws:' || url.protocol === 'wss:') {
     if (url.pathname.startsWith('/devtools/')) return { kind: 'ws-direct', url: url.href };

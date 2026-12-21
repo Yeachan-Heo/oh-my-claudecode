@@ -387,6 +387,12 @@ describe('endpoint shapes and redaction', () => {
     expect(() => parseCdpUrl('ftp://h:9222')).toThrow(/cdpUrl/);
   });
 
+  it('rejects cdpUrl Basic-auth userinfo up front', () => {
+    expect(() => parseCdpUrl('http://bob:s3cret@127.0.0.1:9222')).toThrow(/userinfo/);
+    expect(() => parseCdpUrl('ws://bob:s3cret@h:9222/devtools/browser/x')).toThrow(/userinfo/);
+    expect(() => parseCdpUrl('ws://bob:s3cret@h:9222')).toThrow(/userinfo/);
+  });
+
   it('masks token query values', () => {
     expect(redactUrl('http://h:9222/json?token=SECRET&x=1')).toBe('http://h:9222/json?token=***&x=1');
   });
@@ -1463,35 +1469,29 @@ setInterval(() => {}, 1000);
     }
   }, 60_000);
 
-  it('attaches to a cdpUrl with userinfo, sending the userinfo as a Basic Authorization header', async () => {
+  it('refuses a cdpUrl with Basic-auth userinfo before contacting the endpoint', async () => {
     const sb = makeSandbox({ chrome: false });
-    const expected = `Basic ${Buffer.from('bob:s3cret').toString('base64')}`;
-    let port = 0;
+    let requests = 0;
     const server = createHttpServer((req, res) => {
-      if (req.url?.startsWith('/json/version') && req.headers.authorization === expected) {
-        res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/attach` }));
-      } else {
-        res.statusCode = 401;
-        res.end();
-      }
+      requests += 1;
+      res.statusCode = 401;
+      res.end();
     });
     await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()));
-    port = (server.address() as AddressInfo).port;
+    const port = (server.address() as AddressInfo).port;
     const profile = { ...attachProfile('auth'), cdpUrl: `http://bob:s3cret@127.0.0.1:${port}/?token=abc` };
     const savedHome = process.env.HOME;
     process.env.HOME = sb.home;
     try {
-      const acquired = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) });
-      expect(acquired.wsEndpoint).toBe(`ws://127.0.0.1:${port}/devtools/browser/attach`);
-      await releaseBrowser({ profile, ownerPid: process.pid });
+      await expect(acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) })).rejects.toThrow(/userinfo/);
+      expect(requests).toBe(0);
     } finally {
       process.env.HOME = savedHome;
       await closeServer(server);
     }
   }, 60_000);
 
-  it('a failed attach with userinfo names neither the password nor the token', async () => {
+  it('a rejected cdpUrl with userinfo names neither the password nor the token', async () => {
     const sb = makeSandbox({ chrome: false });
     const profile = { ...attachProfile('authfail'), cdpUrl: 'http://bob:s3cret@127.0.0.1:1/?token=abc' };
     const savedHome = process.env.HOME;
@@ -1504,7 +1504,7 @@ setInterval(() => {}, 1000);
     } finally {
       process.env.HOME = savedHome;
     }
-    expect(message).toContain('cannot reach');
+    expect(message).toMatch(/userinfo/);
     expect(message).not.toContain('s3cret');
     expect(message).not.toContain('token=abc');
   }, 60_000);

@@ -9,7 +9,6 @@
  * alone. All state changes run under a lock directory, so two launchers cannot both start Chrome.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { Buffer } from 'node:buffer';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
@@ -78,24 +77,13 @@ export function ownsPid(pid, recorded) {
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 
-/**
- * GET <base>/json/version with the token query kept and the path replaced. Returns webSocketDebuggerUrl. Userinfo in the base
- * goes out as an Authorization header: fetch refuses a URL that carries credentials, and its error quotes the whole URL.
- */
+/** GET <base>/json/version with the token query kept and the path replaced. Returns webSocketDebuggerUrl. */
 async function discoverWebSocket(base) {
   const versionUrl = new URL(base);
-  const headers = {};
-  if (versionUrl.username !== '' || versionUrl.password !== '') {
-    const user = decodeURIComponent(versionUrl.username);
-    const password = decodeURIComponent(versionUrl.password);
-    headers.Authorization = `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`;
-    versionUrl.username = '';
-    versionUrl.password = '';
-  }
   versionUrl.pathname = '/json/version';
   let response;
   try {
-    response = await fetch(versionUrl, { headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+    response = await fetch(versionUrl, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
   } catch (error) {
     throw new Error(`cannot reach ${redactUrl(versionUrl.href)}: ${redactUrl(error.cause?.code ?? error.message)}`);
   }
