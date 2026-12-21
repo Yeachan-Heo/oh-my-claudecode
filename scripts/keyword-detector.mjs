@@ -207,7 +207,8 @@ const RALPH_GATE_BYPASS_PREFIXES = ['force:', '!'];
 const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\b[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx|vue|svelte|rb|c|cpp|h|css|scss|html|json|yaml|yml|toml)\b/,
   /(?:src|lib|test|spec|app|pages|components|hooks|utils|services|api|dist|build|scripts)\/\w+/,
-  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+\w{2,}/i,
+  // A declaration word counts with a following name, unless the next word is prose ("let me", "type the summary").
+  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?!(?:me|the|a|an|to|it|this|of|for|us|that|these|those|your|my|our|in|on|with|at|by|from|is|are|and|or|you|we|about)\b)\w{2,}/i,
   /\b[a-z]+(?:[A-Z][a-z]+)+\b/,
   /\b[A-Z][a-z]+(?:[A-Z][a-z0-9]*)+\b/,
   /\b[a-z]+(?:_[a-z]+)+\b/,
@@ -286,7 +287,8 @@ function isAntiSlopCleanupRequest(text) {
 
 // Skills that edit code; never auto-routed when the prompt forbids implementation.
 const CODE_EDITING_SKILLS = new Set(['ai-slop-cleaner', 'autopilot', 'ralph', 'ultragoal', 'tdd']);
-const NO_IMPLEMENT_PATTERN = /\b(?:do\s+not|don'?t|never|without)\s+(?:begin\s+|start\s+)?implement(?:ing|ation)?\b|\bno\s+(?:code\s+)?(?:changes|edits)\b|\bread[\s-]only\s+(?:review|audit|investigation)\b/i;
+// The apostrophe in "don't" may be typographic (U+2019, U+02BC) and the hyphen in "read-only" a Unicode dash (U+2010, U+2011).
+const NO_IMPLEMENT_PATTERN = /\b(?:do\s+not|don['\u2019\u02BC]?t|never|without)\s+(?:begin\s+|start\s+)?implement(?:ing|ation)?\b|\bno\s+(?:code\s+)?(?:changes|edits)\b|\bread[\s\-\u2010\u2011]only\s+(?:review|audit|investigation)\b/i;
 
 /** Review-outcome labels that appear together in seeded review instruction text. */
 const REVIEW_SEED_OUTCOME_RES = [
@@ -354,6 +356,9 @@ const ROLE_BOUNDARY_PATTERN =
 const SKILL_TRANSCRIPT_LINE_PATTERN =
   /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
+// The template footer after a pasted request, and a typed emergency stop that ends a pasted block.
+const MAGIC_KEYWORD_FOOTER_PATTERN = /^IMPORTANT: (?:Start the \S.* workflow immediately\.|Complete ALL skills listed above in order\.)/;
+const MAGIC_BLOCK_STOP_LINE_PATTERN = /^(?:cancelomc|stopomc)[.!]?$/i;
 const SHELL_TRANSCRIPT_LINE_PATTERN = /^\s*[$%❯]\s+/;
 const GIT_DIFF_START_PATTERNS = [
   /^diff\s+--git\s+a\//,
@@ -379,10 +384,25 @@ function stripPastedCommandPayloads(text) {
   let insideMagicKeywordBlock = false;
   let magicBlockSawUserRequest = false;
   let magicBlockSawRequestPayload = false;
+  let magicBlockPayloadEnded = false;
+  let sawPastedMagicHeader = false;
   let previousLineWasUserRequest = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
+
+    // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
+    // The template footer closes it silently; any other line is the user's own and stays visible.
+    if (insideMagicKeywordBlock && trimmed && (magicBlockPayloadEnded || MAGIC_BLOCK_STOP_LINE_PATTERN.test(trimmed))) {
+      const isTemplateFooter = magicBlockPayloadEnded && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed);
+      insideMagicKeywordBlock = false;
+      magicBlockSawUserRequest = false;
+      magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
+      if (isTemplateFooter) {
+        continue;
+      }
+    }
 
     if (insideMagicKeywordBlock) {
       if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
@@ -406,9 +426,7 @@ function stripPastedCommandPayloads(text) {
         }
 
         if (magicBlockSawRequestPayload) {
-          insideMagicKeywordBlock = false;
-          magicBlockSawUserRequest = false;
-          magicBlockSawRequestPayload = false;
+          magicBlockPayloadEnded = true;
           sanitized.push(line);
           continue;
         }
@@ -417,10 +435,17 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
+    // Once a pasted header is in this prompt, its template footer is pasted text wherever it sits after the block.
+    if (sawPastedMagicHeader && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed)) {
+      continue;
+    }
+
     if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
       insideMagicKeywordBlock = true;
+      sawPastedMagicHeader = true;
       magicBlockSawUserRequest = false;
       magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
       continue;
     }
 
@@ -1015,6 +1040,43 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   return hasInformationalIntent;
 }
 
+// A keyword in a question asks about the mode; it does not start it. The question is the keyword's clause ending in "?"
+// or a sentence that opens with "should I", "how do I" or "do I". "can/could/would/will you ..." is a request, as in the
+// autopilot grammar, and an explicit slash or "force:" prefix still counts.
+const KEYWORD_QUESTION_START = /^\s*["'(*_`]*(?:should\s+i|how\s+do\s+i|do\s+i)\b/i;
+// The text before the keyword in its sentence is only an imperative opener: a list marker, quotes, and "use", "run" or "start".
+const IMPERATIVE_KEYWORD_HEAD = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:(?:use|run|start)\s+)?$/i;
+// "can you run ..." before the keyword in the same sentence, e.g. "but can you run ralph now ...".
+const KEYWORD_REQUEST_BEFORE = /\b(?:can|could|would|will)\s+you\s+(?:\S+\s+){0,3}$/i;
+// A question sentence opens with a question word or an auxiliary: "what is ...", "is ...", "does ...", "can ...".
+const KEYWORD_QUESTION_FORM = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:what|how|why|when|where|which|who|is|are|was|were|do|does|did|can|could|would|will|should|shall|may|might|must|has|have|had)\b/i;
+// An emergency stop that opens its line is never disabled by a question about it. Mid-sentence it is an ordinary keyword:
+// "what does cancelomc do?" asks about it.
+const EMERGENCY_STOP_KEYWORD_PATTERN = /^(?:cancelomc|stopomc)$/i;
+function isLeadingEmergencyStop(text, position, keywordLength) {
+  const { start } = getLineBounds(text, position);
+  return EMERGENCY_STOP_KEYWORD_PATTERN.test(text.slice(position, position + keywordLength)) &&
+    /^\s*(?:[-*+>#]+\s+)?["'(*_`]*$/.test(text.slice(start, position));
+}
+function isQuestionAboutKeyword(text, position, keywordLength) {
+  if (isLeadingEmergencyStop(text, position, keywordLength)) return false;
+  const { start, end } = getLineBounds(text, position);
+  const head = text.slice(start, position);
+  if (/(?:^|[\s"'(])[\/$!](?:oh-my-claudecode:|omc:)?$/i.test(head) || /\bforce:\s*$/i.test(head)) return false;
+  const sentenceHead = head.replace(/^.*[.!?]\s*/, '');
+  if (KEYWORD_REQUEST_BEFORE.test(sentenceHead)) return false;
+  // A '?' later on the line asks about the keyword. A comma or semicolon before it keeps the keyword a request, unless the
+  // sentence before the keyword is a question: "does ralph fix the bug, or is that too big?" is a question, while
+  // "ralph fix the bug, ok?" is a request. A command verb right after an imperative keyword is a request without a comma:
+  // "ralph fix the bug ok?"; "does ralph handle merge conflicts?" is a question.
+  const rest = text.slice(position + keywordLength, end);
+  const commandVerbRequest = hasLeadingCommandVerb(text, position, keywordLength) && IMPERATIVE_KEYWORD_HEAD.test(sentenceHead);
+  const questionBeforeComma = /^[^.!?,;]*\?/.test(rest);
+  const questionWithComma = KEYWORD_QUESTION_FORM.test(sentenceHead) && /^[^.!?]*\?/.test(rest);
+  const endsWithQuestion = (questionBeforeComma || questionWithComma) && !commandVerbRequest;
+  return endsWithQuestion || KEYWORD_QUESTION_START.test(sentenceHead);
+}
+
 function hasActionableKeyword(text, pattern) {
   // Strip system-generated echo blocks (persistent-mode/keyword-detector
   // outputs, Stop-hook wrappers) BEFORE searching for keywords. Otherwise
@@ -1034,7 +1096,13 @@ function hasActionableKeyword(text, pattern) {
       continue;
     }
 
-    if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+    // A line-opening emergency stop is not dropped as informational context ("stopomc it keeps looping, why is it still running?").
+    if (!isLeadingEmergencyStop(searchText, match.index, match[0].length) &&
+        isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1073,6 +1141,10 @@ function hasExplicitActionableKeyword(text, pattern) {
       continue;
     }
 
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
+      continue;
+    }
+
     if (!hasExplicitWorkflowInvocationContext(searchText, match.index, match[0].length, match[0])) {
       continue;
     }
@@ -1097,6 +1169,10 @@ function hasActionableRalphKeyword(text, pattern) {
     }
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1347,6 +1423,10 @@ function hasActionableRalplanKeyword(text, pattern) {
     // match.index is relative to searchText — use searchText for all
     // downstream context lookups to keep indices aligned.
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
