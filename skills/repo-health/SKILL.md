@@ -13,15 +13,14 @@ Analyze the repository's health metrics over time and report what matters most. 
 
 ## Data
 
-- The metrics series is `repo-health/<repo-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. `<repo-id>` is derived from the GitHub repository selected by `gh` the same way as the queries (`GH_REPO` or `gh repo set-default`, host included), so different repositories that share a state root keep separate series.
-- Append today's row with the collector (`--out FILE` writes to another file):
-
+- The metrics series is `repo-health/<repository-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. `<repository-id>` follows the repository gh queries: a `GH_REPO` target when that variable is set (an unqualified target takes `GH_HOST`, else the host gh resolves for it), else the repository `gh repo view` reports (so `gh repo set-default` is honored), otherwise the repository directory name plus a short hash of its absolute path. Repositories that share one workspace state root keep separate series. The collector prints the file it wrote.
+- Append a row with:
   ```bash
   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/repo-health" "${OMC_PLUGIN_ROOT:-}/skills/repo-health"; do [ -f "$H/scripts/collect-metrics.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
-  node "$H/scripts/collect-metrics.mjs" --date YYYY-MM-DD
+  node "$H/scripts/collect-metrics.mjs"
   ```
-
-  The lookup finds the skill directory in a marketplace install, where this body is a file and `${CLAUDE_SKILL_DIR}` is not substituted.
+  Without `--date` it records the last completed UTC day, so the seven-day merge window is complete; `--date YYYY-MM-DD` selects another day. `--out FILE` writes to another file.
+- A rerun for a date that already has a row replaces that row, so each date stays one sample.
 - The script calls `gh issue list` and `gh pr list`, so `gh` must be installed and logged in. On any failure, or when a list reaches the 1000-row limit (a truncated count), it exits with code 2 and leaves the file unchanged.
 - Each row covers the 7 UTC days that end on `--date` for the merge counts and merge times. Open counts are the state at run time.
 

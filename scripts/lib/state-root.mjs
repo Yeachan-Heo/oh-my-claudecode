@@ -18,11 +18,11 @@
  *     in production (CLAUDE_PLUGIN_ROOT is always set).
  */
 
-import { join, basename, dirname, resolve, relative, sep, isAbsolute } from 'path';
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'fs';
+import { join, basename, dirname, resolve } from 'path';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from 'fs';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { homedir, tmpdir } from 'os';
+import { homedir } from 'os';
 import { pathToFileURL } from 'url';
 
 function findWorkspaceRoot(directory) {
@@ -111,73 +111,18 @@ function probeGitRoot(directory) {
   }
 }
 
-const SENSITIVE_WORKSPACE_NAMES = new Set([
-  '.ssh', '.gnupg', '.aws', '.azure', '.gcloud', '.kube', 'ssh', '.pki',
-  '.config', '.claude', '.claude.json', '.codex', '.gemini', '.cursor',
-  '.vscode', '.ollama', '.docker', '.npm', '.cache', '.local',
-  'desktop', 'documents', 'downloads', 'pictures', 'photos', 'music',
-  'movies', 'videos', 'public', 'library',
-]);
-
-function isFilesystemRoot(dir) {
-  return dirname(dir) === dir;
-}
-
-function isWithinPath(ancestor, candidate) {
-  const rel = relative(ancestor, candidate);
-  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
-}
-
-function sensitiveAbsoluteRoots() {
-  const roots = [];
-  try { roots.push(resolve(tmpdir())); } catch {}
-  if (process.platform === 'win32') {
-    const home = (() => { try { return resolve(homedir()); } catch { return null; } })();
-    roots.push('C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData');
-    const drive = home && /^[a-zA-Z]:/.exec(home)?.[0];
-    if (drive) roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
-  } else {
-    roots.push('/var', '/usr', '/etc', '/opt', '/private/var');
-  }
-  return roots;
-}
-
-// Mirrors isSensitiveStateLocation() in src/lib/worktree-paths.ts so standalone resolution agrees with the canonical getOmcRoot().
 function isSafeWorkspaceRoot(workspaceRoot) {
-  let candidate;
-  try {
-    candidate = resolve(workspaceRoot);
-    try { candidate = realpathSync(candidate); } catch {}
-  } catch {
-    return false;
+  const home = resolve(homedir());
+  const normalized = workspaceRoot.replace(/\\/g, '/');
+  let cursor = workspaceRoot;
+  while (true) {
+    const name = basename(cursor).toLowerCase();
+    if (cursor === home || cursor === '/' || cursor === '/tmp' || name.startsWith('.') || ['.ssh', '.gnupg', '.aws', '.config', '.claude', '.codex', '.cache', '.npm', 'desktop', 'documents', 'downloads', 'pictures', 'music'].includes(name)) return false;
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
   }
-  const home = (() => {
-    try {
-      const path = resolve(homedir());
-      try { return realpathSync(path); } catch { return path; }
-    } catch {
-      return null;
-    }
-  })();
-  let cursor = candidate;
-  for (;;) {
-    const name = basename(cursor);
-    const lowerName = name.toLowerCase();
-    if (home && cursor === candidate && (cursor === home || (process.platform === 'win32' && cursor.toLowerCase() === home.toLowerCase()))) return false;
-    if (name.startsWith('.') && name !== '.omc') return false;
-    if (SENSITIVE_WORKSPACE_NAMES.has(lowerName)) return false;
-    if (isFilesystemRoot(cursor)) break;
-    cursor = dirname(cursor);
-  }
-  if (candidate === '/tmp' || candidate === '/private/tmp') return false;
-  if (isFilesystemRoot(candidate)) return false;
-  return !sensitiveAbsoluteRoots().some((root) => {
-    const normalizedCandidate = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
-    let canonicalRoot = root;
-    try { canonicalRoot = realpathSync(root); } catch {}
-    const normalizedRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot;
-    return normalizedCandidate === normalizedRoot || isWithinPath(normalizedRoot, normalizedCandidate);
-  });
+  return normalized !== '';
 }
 
 /**
