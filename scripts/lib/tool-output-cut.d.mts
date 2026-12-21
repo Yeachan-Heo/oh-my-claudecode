@@ -1,4 +1,5 @@
 export const COMPRESS_MIN_INPUT_BYTES: number;
+export const COMPRESS_MAX_INPUT_BYTES: number;
 export const COMPRESS_MIN_SAVED_BYTES: number;
 export const COMPRESS_MIN_SAVED_RATIO: number;
 export const COMPRESS_BUDGET_MS: number;
@@ -14,7 +15,7 @@ export function cutToolOutput(input: {
   text: string;
   minSavedBytes?: number;
   budgetMs?: number;
-  storeText?: ((text: string) => string) | null;
+  original?: { pathOf: (text: string) => string; write: (text: string) => void } | null;
 }): CutToolOutput | null;
 
 export function compressedMarker(input: {

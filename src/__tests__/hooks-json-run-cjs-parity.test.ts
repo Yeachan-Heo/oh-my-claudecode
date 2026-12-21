@@ -34,7 +34,7 @@ interface Scenario {
   payload: Record<string, unknown>;
   seed?: Seed[];
   env?: Record<string, string>;
-  // Substrings the direct run's stdout must hold, so a scenario cannot pass with both outputs empty.
+  // Substrings the run's stdout must hold (a scenario whose output must not be empty).
   expectOut?: string[];
 }
 interface Outcome {
@@ -364,9 +364,8 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
   it.each(SCENARIOS.map(scenario => [scenario.id, scenario] as const))('%s: run.cjs matches direct execution', (_id, scenario) => {
     const run = outcome(scenario, 'run');
     expect(run.stderr).not.toMatch(RUN_TIMEOUT_MARKER);
-    const direct = outcome(scenario, 'direct');
-    expect(run).toEqual(direct);
-    for (const text of scenario.expectOut ?? []) expect(direct.stdout).toContain(text);
+    for (const text of scenario.expectOut ?? []) expect(run.stdout).toContain(text);
+    expect(run).toEqual(outcome(scenario, 'direct'));
   }, 60_000);
 
   it.each([...WORKER_SCRIPTS].filter(script => !STATIC_STDIN_ONLY.has(script)))('%s: a scenario depends on the payload (empty stdin differs)', (script) => {

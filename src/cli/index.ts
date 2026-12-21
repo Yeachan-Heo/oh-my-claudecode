@@ -1307,16 +1307,6 @@ sessionCmd
 /**
  * Skill curator command - status, curation, locks, archive and restore of learned skills
  */
-program
-  .command('skill-curator')
-  .description('Inspect and curate learned skills (see omc skill-curator help)')
-  .helpOption(false)
-  .allowUnknownOption(true)
-  .allowExcessArguments(true)
-  .argument('[args...]', 'skill-curator subcommand arguments')
-  .action((args: string[]) => {
-    process.exitCode = skillCuratorCommand(args ?? []);
-  });
 
 /**
  * Memory command - inspect and remove project memory directives
@@ -1407,6 +1397,20 @@ memoryDirectivesCmd
   .action(async (id: string) => {
     const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
     if (exitCode !== 0) process.exit(exitCode);
+  });
+
+/**
+ * Skill curator command - status, curation, locks, archive and restore of learned skills
+ */
+program
+  .command('skill-curator')
+  .description('Inspect and curate learned skills (see omc skill-curator help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skill-curator subcommand arguments')
+  .action((args: string[]) => {
+    process.exitCode = skillCuratorCommand(args ?? []);
   });
 
 /**
@@ -1725,6 +1729,75 @@ planCmd
     planAttestCommand(file, options);
   });
 
+// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, a dry run of the cut on a file, and the rules file with its trust gate.
+const compressCmd = program
+  .command('compress')
+  .description('Tool-result compression: savings log, dry run of the cut and the rules file');
+
+compressCmd
+  .command('stats')
+  .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
+  .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
+  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress stats                          Savings of the last 7 days
+  $ omc compress stats --since today --by tool  Today's savings per tool
+  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
+  .action((options) => {
+    process.exit(compressStatsCommand(options));
+  });
+
+compressCmd
+  .command('simulate <file>')
+  .description('Show what the generic cut would save on a file (writes nothing; command filters are not simulated)')
+  .option('--tool <name>', 'tool whose result the file is (default Bash)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress simulate build.log             Kind and sizes of the generic cut of a Bash result
+  $ omc compress simulate page.html --tool WebFetch --json
+
+Command filters (git, cargo, ...) run before the generic cut in the hook; simulate does not run them.`)
+  .action((file, options) => {
+    process.exit(compressSimulateCommand(file, options));
+  });
+
+const compressRulesCmd = compressCmd
+  .command('rules')
+  .description('Check the compression rules files or explain the rule of a command');
+
+compressRulesCmd
+  .command('validate')
+  .description('Check the user and project rules files (exit 1 when one does not check)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules validate                 Check the rules files of this project and of the user`)
+  .action(() => {
+    process.exit(compressRulesValidateCommand());
+  });
+
+compressRulesCmd
+  .command('explain <command>')
+  .description('Show the rule that a Bash command matches, as the hook applies it')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules explain "make test"       Show the rule for make test`)
+  .action((command: string) => {
+    process.exit(compressRulesExplainCommand(command));
+  });
+
+compressCmd
+  .command('trust')
+  .description('Trust the project compression rules file as it is now (by its sha256)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress trust                          Trust the rules file of this project`)
+  .action(() => {
+    process.exit(compressTrustCommand());
+  });
+
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
 const kmCmd = program
   .command('km')
@@ -1798,73 +1871,6 @@ whatsNewCmd
 
 // Named Claude Code sessions driven from the shell (omc term run, init, info).
 registerTermCommand(program);
-
-// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, a dry run of the cut on a file, and the rules file with its trust gate.
-const compressCmd = program
-  .command('compress')
-  .description('Tool-result compression: savings log, dry run of the cut and the rules file');
-
-compressCmd
-  .command('stats')
-  .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
-  .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
-  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
-Examples:
-  $ omc compress stats                          Savings of the last 7 days
-  $ omc compress stats --since today --by tool  Today's savings per tool
-  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
-  .action((options) => {
-    process.exit(compressStatsCommand(options));
-  });
-
-compressCmd
-  .command('simulate <file>')
-  .description('Show what the cut would save on a file (writes nothing)')
-  .option('--tool <name>', 'tool whose result the file is (default Bash)')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
-Examples:
-  $ omc compress simulate build.log             Kind and sizes of the cut of a Bash result
-  $ omc compress simulate page.html --tool WebFetch --json`)
-  .action((file, options) => {
-    process.exit(compressSimulateCommand(file, options));
-  });
-
-const compressRulesCmd = compressCmd
-  .command('rules')
-  .description('Check the compression rules files or explain the rule of a command');
-
-compressRulesCmd
-  .command('validate')
-  .description('Check the user and project rules files (exit 1 when one does not check)')
-  .addHelpText('after', `
-Examples:
-  $ omc compress rules validate                 Check the rules files of this project and of the user`)
-  .action(() => {
-    process.exit(compressRulesValidateCommand());
-  });
-
-compressRulesCmd
-  .command('explain <command>')
-  .description('Show the rule that a Bash command matches, as the hook applies it')
-  .addHelpText('after', `
-Examples:
-  $ omc compress rules explain "make test"       Show the rule for make test`)
-  .action((command: string) => {
-    process.exit(compressRulesExplainCommand(command));
-  });
-
-compressCmd
-  .command('trust')
-  .description('Trust the project compression rules file as it is now (by its sha256)')
-  .addHelpText('after', `
-Examples:
-  $ omc compress trust                          Trust the rules file of this project`)
-  .action(() => {
-    process.exit(compressTrustCommand());
-  });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);

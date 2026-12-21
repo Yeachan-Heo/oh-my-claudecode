@@ -3,7 +3,8 @@
  * that saves enough wins:
  *   1. a lossless table: an array of objects where at least 90% of the objects have one key set (same keys, same order)
  *      becomes {"$cols":[...],"$rows":[...]}; a row with the key set is an array of values, any other row stays an object.
- *      Kept only when it saves at least 30%.
+ *      Kept only when it saves at least 30%, when every number outside strings reads back as written, and when the original
+ *      can be stored. The output is the table, then one marker line that names the stored original and the layout.
  *   2. whitespace outside strings removed, the text otherwise unchanged.
  *   3. a lossy cut of a top-level array to at most 15 items: the first 3 and the last 3, every item with an error status,
  *      and numeric outliers (more than 2 standard deviations from the key's mean). Every error item is kept even past 15.
@@ -22,19 +23,28 @@ const HEAD_ITEMS = 3;
 const TAIL_ITEMS = 3;
 const MAX_ITEMS = 15;
 const OUTLIER_SIGMA = 2;
-const MARKER_ESTIMATE_BYTES = 256;
 const ERROR_KEY = /error|fail|status/i;
 const ERROR_VALUE = /error|fail|panic/i;
 const ERROR_KEY_ONLY = /^(error|err)$/i;
+const JSON_STRING = /"(?:[^"\\]|\\.)*"/g;
+const NUMBER_TOKEN = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
 
 const encoder = new TextEncoder();
 const bytes = (text) => encoder.encode(text).length;
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const tableMarker = (path) =>
+  `[omc-compressed: table, $cols names the columns of each array in $rows, other rows are objects; original: ${path}]`;
 
 /** True when the saving is at least `minBytes` and at least `ratio` of the input. */
 function worthKeeping(inputBytes, outputBytes, minBytes, ratio) {
   const saved = inputBytes - outputBytes;
   return saved >= minBytes && saved >= inputBytes * ratio;
+}
+
+/** True when every number outside the strings of `text` is written the way String(Number(token)) would write it. */
+function numbersReadBack(text) {
+  const outsideStrings = text.replace(JSON_STRING, '""');
+  return [...outsideStrings.matchAll(NUMBER_TOKEN)].every(([token]) => String(Number(token)) === token);
 }
 
 /** Parses a text that starts with `[` or `{`. Returns `{ value }`, or null when the text is not JSON. */
@@ -151,34 +161,42 @@ function pickItems(items) {
 
 /**
  * Compresses a parsed JSON document. `text` is the input text, `value` its parsed form, `floor` = `{ bytes, ratio }` is the
- * least saving that is returned, and `storeText(text)` writes the original and returns its path (needed only for a cut).
- * Returns `{ text, savedBytes }`, or null when no step saves enough or the original cannot be stored.
+ * least saving that is returned. `original` = `{ pathOf(text), write(text) }` names the path of the original and writes it;
+ * without it only the whitespace step can return. A table or a cut is returned only after `original.write` succeeds, so a
+ * refused result leaves no file. Nothing is returned after `deadline` (a Date.now() value). Returns `{ text, savedBytes }`,
+ * or null when no step saves enough, the deadline has passed or the original cannot be stored.
  */
-export function compressJson({ text, value, floor, storeText = null }) {
+export function compressJson({ text, value, floor, original = null, deadline = Infinity }) {
   const inputBytes = bytes(text);
+  const late = () => Date.now() >= deadline;
   const result = (out) => ({ text: out, savedBytes: inputBytes - bytes(out) });
+  const store = (out) => {
+    if (late()) return null;
+    try {
+      original.write(text);
+    } catch {
+      return null;
+    }
+    return result(out);
+  };
 
-  const packed = Array.isArray(value) ? packTable(value) : null;
-  if (packed) {
-    const out = JSON.stringify(packed);
-    if (worthKeeping(inputBytes, bytes(out), floor.bytes, TABLE_MIN_SAVED_RATIO)) return result(out);
+  if (original && Array.isArray(value) && !late() && numbersReadBack(text)) {
+    const packed = packTable(value);
+    if (packed) {
+      const out = `${JSON.stringify(packed)}\n${tableMarker(original.pathOf(text))}`;
+      const stored = worthKeeping(inputBytes, bytes(out), floor.bytes, TABLE_MIN_SAVED_RATIO) ? store(out) : null;
+      if (stored) return stored;
+    }
   }
 
+  if (late()) return null;
   const minified = minifyJson(text);
   if (worthKeeping(inputBytes, bytes(minified), floor.bytes, floor.ratio)) return result(minified);
 
-  if (!Array.isArray(value) || !storeText) return null;
+  if (!Array.isArray(value) || !original) return null;
   const kept = pickItems(value);
   if (kept.length >= value.length) return null;
   const body = JSON.stringify(kept.map((i) => value[i]));
-  if (!worthKeeping(inputBytes, bytes(body) + MARKER_ESTIMATE_BYTES, floor.bytes, floor.ratio)) return null;
-
-  let path;
-  try {
-    path = storeText(text);
-  } catch {
-    return null;
-  }
-  const out = `${body}\n[omc-compressed: ${kept.length} of ${value.length} items; original: ${path}]`;
-  return worthKeeping(inputBytes, bytes(out), floor.bytes, floor.ratio) ? result(out) : null;
+  const out = `${body}\n[omc-compressed: ${kept.length} of ${value.length} items; original: ${original.pathOf(text)}]`;
+  return worthKeeping(inputBytes, bytes(out), floor.bytes, floor.ratio) ? store(out) : null;
 }

@@ -9419,9 +9419,9 @@ async function compressRequestResult($, cfg, sessionId, result) {
   const masked = maskSecrets(result.text);
   const path = `${cfg.compressDir}/${requestCompressFile(sessionId, result.id)}`;
   let stored = false;
-  const cut = cutToolOutput({ toolName: result.name, text: masked, storeText: () => { stored = true; return path; } });
+  const cut = cutToolOutput({ toolName: result.name, text: masked, original: { pathOf: () => path, write: () => { stored = true; } } });
   if (!cut) return null;
-  // A JSON document that is only minified needs no original: a cut that drops items names one in its own marker.
+  // A JSON document that is only minified needs no original: a table and a cut that drops items name one in their own marker.
   if (cut.kind === 'json' && !stored) return cut.text;
   await $.fs.write(path, masked);
   if (cut.kind === 'json') return cut.text;

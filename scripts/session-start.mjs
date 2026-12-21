@@ -17,8 +17,8 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
-import { escalationStartContext } from './lib/escalation-start.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
+import { escalationStartContext } from './lib/escalation-start.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -1069,6 +1069,7 @@ function buildSessionStartAdditionalContext(messages) {
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
     /<repo-map>/,
+    /The repo map refresh is off/,
     /\[PENDING TASKS DETECTED\]/,
     /\[ESCALATIONS\]/,
     /<handoff-context/,
@@ -1701,8 +1702,8 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
-// returned apart: the main path fits them after the advisories. The beads hint comes last and is opt-in (OMC_BEADS_DETECT=1),
-// so under a tight budget it is the first advisory cut.
+// returned apart: the main path fits them after the advisories.
+// The beads hint comes last and is opt-in (OMC_BEADS_DETECT=1), so under a tight budget it is the first advisory cut.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
@@ -1712,9 +1713,16 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const repoMapEnabled = repoMapStartEnabled();
   // The background refresh writes the cache the block reads, so the next session has the map. It starts on every session that
   // finds no refresh of the folder running; the block module loads only with the switch on.
+  // A copy without the block modules skips only the refresh: the rest of the start context does not depend on them.
+  // When @ast-grep/napi does not resolve the refresh stays off, and the user is told about it (see repoMapRefreshOffNotice).
+  let refreshOffNotice = null;
   if (repoMapEnabled) {
-    const { refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
-    refreshRepoMapInBackground(directory, getRuntimeBaseDir(), { stateRoot: omcRoot });
+    try {
+      const { astGrepResolves, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const runtimeBase = getRuntimeBaseDir();
+      refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot });
+      refreshOffNotice = repoMapRefreshOffNotice(runtimeBase, astGrepResolves(runtimeBase));
+    } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
   const [wiki, summary, tree, repoMap, beads] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
@@ -1723,7 +1731,25 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
     settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
-  return { advisories: [wiki, summary, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap };
+  return { advisories: [wiki, summary, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap, refreshOffNotice };
+}
+
+// The refresh stays off while @ast-grep/napi does not resolve. The user is told once per plugin location, in the system message
+// as the HUD reminder is; the marker clears as soon as the refresh can run. Returns the message to show, or null.
+function repoMapRefreshOffNotice(runtimeBase, resolved) {
+  const marker = join(configDir, '.omc', 'repo-map-refresh-reminded');
+  if (resolved) {
+    try { rmSync(marker, { force: true }); } catch { /* the next session clears it */ }
+    return null;
+  }
+  let remindedFor = null;
+  try { remindedFor = readFileSync(marker, 'utf-8'); } catch { /* no reminder shown yet */ }
+  if (remindedFor === runtimeBase) return null;
+  try {
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, runtimeBase);
+  } catch { /* the reminder repeats in the next session */ }
+  return `[OMC] The repo map refresh is off: @ast-grep/napi cannot be resolved for the plugin. To turn it on, run: cd "${runtimeBase}" && npm install`;
 }
 
 // The [ESCALATIONS] block, or null. A failure of the escalation store never breaks session start.
@@ -2415,7 +2441,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories: workspaceAdvisories, tree, repoMap } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];

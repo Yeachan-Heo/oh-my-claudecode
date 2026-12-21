@@ -19,8 +19,8 @@ const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
 /**
  * Compresses one tool result. Returns `{ text, savedBytes, kind, sha }`, or null when the result is not compressed (see
- * cutToolOutput). With `store` a JSON cut that drops items stores its original under the state root. `sha` is the sha256 of
- * the input text.
+ * cutToolOutput). `store` = `{ stateRoot, session, dryRun }` is needed by a JSON table or cut: it stores its original under the
+ * state root, and a dry run names the original without writing it. `sha` is the sha256 of the input text.
  */
 export function compressToolOutput({ toolName, text, limits = {}, store = null }) {
   const cut = cutToolOutput({
@@ -28,9 +28,26 @@ export function compressToolOutput({ toolName, text, limits = {}, store = null }
     text,
     minSavedBytes: limits.minSavedBytes,
     budgetMs: limits.budgetMs,
-    storeText: store ? (original) => storeOriginal(store.stateRoot, store.session, original).path : null,
+    original: store ? originalStorage(store) : null,
   });
   return cut && { ...cut, sha: sha256(text) };
+}
+
+// Where the original of a text goes, and how it is written. A dry run names the path and writes nothing.
+function originalStorage({ stateRoot, session, dryRun = false }) {
+  return {
+    pathOf: (text) => originalPath(stateRoot, session, text),
+    write: (text) => {
+      if (!dryRun) storeOriginal(stateRoot, session, text);
+    },
+  };
+}
+
+const originalDir = (stateRoot, session) => join(stateRoot, 'state', 'compress', safeSegment(session));
+
+/** The path that storeOriginal gives a text, computed without writing it. */
+export function originalPath(stateRoot, session, text) {
+  return join(originalDir(stateRoot, session), `${sha256(text).slice(0, 12)}.txt`);
 }
 
 /**
@@ -39,7 +56,7 @@ export function compressToolOutput({ toolName, text, limits = {}, store = null }
  */
 export function storeOriginal(stateRoot, session, text) {
   const sha12 = sha256(text).slice(0, 12);
-  const dir = join(stateRoot, 'state', 'compress', safeSegment(session));
+  const dir = originalDir(stateRoot, session);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, `${sha12}.txt`);
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;

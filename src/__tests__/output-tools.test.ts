@@ -172,6 +172,19 @@ describe('output_fetch: slices, patterns and the bound of a reply', () => {
     const reply = await call('output_fetch', { sha: 'xyz' });
     expect(reply.isError).toBe(true);
   });
+
+  it('reads a sha given as the output:<sha> ref that recall_search names', async () => {
+    const sha = indexEntry({ sourceKey: 'ref-prefix', kind: 'tool:Grep', tool: 'Grep', text: 'refmarker-5520 in src/b.ts' });
+    const reply = await call('output_fetch', { sha: `output:${sha}` });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toContain(`sha=${sha}`);
+  });
+
+  it('refuses a pattern with a nested quantifier instead of running it over the stored lines', async () => {
+    const sha = indexEntry({ sourceKey: 'nested-pattern', kind: 'tool:Bash', tool: 'Bash', text: 'aaaa line' });
+    const reply = await call('output_fetch', { sha, pattern: '(a+)+$' });
+    expect(reply.isError).toBe(true);
+  });
 });
 
 describe('output_search: sources, limit and the bound of a reply', () => {
@@ -197,11 +210,16 @@ describe('output_search: sources, limit and the bound of a reply', () => {
 
   it('returns at most limit hits, and at most 8 of them', async () => {
     for (let i = 0; i < 9; i += 1) {
-      indexEntry({ sourceKey: `bulk-${i}`, kind: 'tool:Grep', tool: 'Grep', text: `bulkword line ${i} ${'y'.repeat(1400)}` });
+      indexEntry({ sourceKey: `bulk-${i}`, kind: 'tool:Grep', tool: 'Grep', text: `bulkword line ${i}` });
     }
-    const reply = await call('output_search', { query: 'bulkword', limit: 8 });
-    expect(reply.isError).toBeUndefined();
-    expect(bytes(replyText(reply))).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+    // Each hit starts a block with its sha: count the blocks, not the bytes, so the size bound cannot decide the count.
+    const hitsOf = (reply: Reply) => replyText(reply).match(/^\[\d+\] sha=/gm)?.length ?? 0;
+    const eight = await call('output_search', { query: 'bulkword', limit: 8 });
+    expect(eight.isError).toBeUndefined();
+    expect(bytes(replyText(eight))).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+    expect(hitsOf(eight)).toBe(8);
+    expect(hitsOf(await call('output_search', { query: 'bulkword', limit: 2 }))).toBe(2);
+    expect(hitsOf(await call('output_search', { query: 'bulkword' }))).toBe(8);
     expect((await call('output_search', { query: 'bulkword', limit: 9 })).isError).toBe(true);
   });
 });

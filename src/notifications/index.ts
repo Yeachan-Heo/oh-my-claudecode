@@ -127,7 +127,7 @@ import { dispatchNotifications } from "./dispatcher.js";
 import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
-import { redactReplyTokens } from "./redact.js";
+import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 
@@ -188,7 +188,7 @@ export async function notify(
     // rules must always apply to text that leaves the machine.
     const lastAssistantMessage =
       process.env.OMC_NOTIFY_LAST_REPLY === "1" && shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
-        ? redactReplyTokens(data.lastAssistantMessage.trim()).slice(0, 1500) || undefined
+        ? redactTokens(data.lastAssistantMessage.trim(), { tokenShapedAuthorization: true }).slice(0, 1500) || undefined
         : undefined;
 
     // Build the full payload

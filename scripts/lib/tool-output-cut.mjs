@@ -1,9 +1,11 @@
 /* global TextEncoder */
 /**
  * The cut of one tool result: a log keeps its first and last lines and the error and summary lines with their neighbours; a
- * search result keeps 15 files and 5 hits per file; a diff keeps its headers and the changed lines with one line of context; a
- * JSON document is cut by its items (tool-output-compress-json.mjs). Every kept line is a line of the input, apart from the
- * omission markers and the collapsed repeats `[×N]`. A result that saves less than 20% and less than 1 KiB is not returned.
+ * search result keeps 15 files and 5 hits per file; a diff keeps its headers, the commit header block when the output starts
+ * with one, the changed lines with one line of context, and the error and summary lines with their neighbours; a JSON document
+ * is cut by tool-output-compress-json.mjs. Every kept line is a line of the input, apart from the omission markers and the
+ * collapsed repeats `[×N]`. A result that saves less than 20% and less than 1 KiB is not returned. An input above 2 MiB is not
+ * compressed.
  *
  * No Node APIs: the compaction module (hooks/jev-compaction.mjs) cannot import Node, and it cuts the requests of the engine
  * through this file, as the PostToolUse compressor (tool-output-compress.mjs) cuts the results. The caller masks secrets before
@@ -17,6 +19,7 @@
 import { compressJson, parseJsonDocument } from './tool-output-compress-json.mjs';
 
 export const COMPRESS_MIN_INPUT_BYTES = 4096;
+export const COMPRESS_MAX_INPUT_BYTES = 2 * 1024 * 1024;
 export const COMPRESS_MIN_SAVED_BYTES = 1024;
 export const COMPRESS_MIN_SAVED_RATIO = 0.2;
 export const COMPRESS_BUDGET_MS = 2000;
@@ -33,6 +36,7 @@ const SPINNER_ONLY = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+\s*$/;
 const ERROR_LINE = /error|fail|warn|panic|exception|Traceback/i;
 const SUMMARY_LINE = /\bpassed\b|\bfailed\b|Tests:/;
 const HIT_LINE = /^([^\s:][^:]*):\d+:/;
+const COMMIT_LINE = /^commit [0-9a-f]{7,40}\b/;
 const DIFF_HEADER = /^(diff --git |index |--- |\+\+\+ |@@ )/;
 const DIFF_CHANGE = /^[+-]/;
 
@@ -56,17 +60,17 @@ export function isCompressedOutput(text) {
 
 /**
  * Cuts one tool result. Returns `{ text, savedBytes, kind }`, or null when the result is not cut: a Read, Edit, Write or
- * NotebookEdit result, a text shorter than 4 KiB, a text that already carries the marker, a text that saves too little, or a
- * cut that runs past `budgetMs` (2 s by default). A JSON cut that drops items needs its original: it calls `storeText(text)`,
- * which writes the original and returns its path, and without `storeText` such a cut is not made. A line cut has no marker:
- * the caller stores the original and adds the marker with compressedMarker.
+ * NotebookEdit result, a text shorter than 4 KiB or longer than 2 MiB, a text that already carries the marker, a text that
+ * saves too little, or a cut that runs past `budgetMs` (2 s by default). A JSON table or a JSON cut that drops items needs its
+ * original: `original` = `{ pathOf(text), write(text) }` names its path and writes it, and without `original` such a result is
+ * not made. A line cut has no marker: the caller stores the original and adds the marker with compressedMarker.
  */
-export function cutToolOutput({ toolName, text, minSavedBytes, budgetMs, storeText = null }) {
+export function cutToolOutput({ toolName, text, minSavedBytes, budgetMs, original = null }) {
   if (NEVER_COMPRESSED.has(toolName) || typeof text !== 'string') return null;
   const floorBytes = minSavedBytes ?? COMPRESS_MIN_SAVED_BYTES;
   const deadline = Date.now() + (budgetMs ?? COMPRESS_BUDGET_MS);
   const inputBytes = utf8Bytes(text);
-  if (inputBytes < COMPRESS_MIN_INPUT_BYTES || isCompressedOutput(text)) return null;
+  if (inputBytes < COMPRESS_MIN_INPUT_BYTES || inputBytes > COMPRESS_MAX_INPUT_BYTES || isCompressedOutput(text)) return null;
 
   // A JSON document is never cut by lines: a line cut would leave text that is not JSON.
   const document = parseJsonDocument(text);
@@ -75,10 +79,10 @@ export function cutToolOutput({ toolName, text, minSavedBytes, budgetMs, storeTe
       text,
       value: document.value,
       floor: { bytes: floorBytes, ratio: COMPRESS_MIN_SAVED_RATIO },
-      storeText,
+      original,
+      deadline,
     });
-    if (!json || Date.now() >= deadline) return null;
-    return { text: json.text, savedBytes: json.savedBytes, kind: 'json' };
+    return json ? { text: json.text, savedBytes: json.savedBytes, kind: 'json' } : null;
   }
 
   const lines = cleanLines(text.split('\n'));
@@ -112,13 +116,16 @@ function cleanLines(rawLines) {
   return collapsed;
 }
 
+// A diff when the result starts with a diff or commit header, or when most of its lines are diff lines. A diff line in the
+// middle of a log does not make the whole result a diff.
 function detectKind(lines) {
-  if (lines.some((line) => line.startsWith('diff --git ')) || (lines.some((line) => line.startsWith('@@ ')) && lines.some((line) => line.startsWith('+++ ')))) {
-    return 'diff';
-  }
   const nonEmpty = lines.filter((line) => line !== '');
+  if (nonEmpty.length === 0) return 'log';
+  const first = nonEmpty[0];
+  const diffLines = nonEmpty.filter((line) => DIFF_HEADER.test(line) || DIFF_CHANGE.test(line)).length;
+  if (DIFF_HEADER.test(first) || COMMIT_LINE.test(first) || diffLines * 2 > nonEmpty.length) return 'diff';
   const hits = nonEmpty.filter((line) => HIT_LINE.test(line)).length;
-  return nonEmpty.length > 0 && hits * 5 >= nonEmpty.length * 4 ? 'search' : 'log';
+  return hits * 5 >= nonEmpty.length * 4 ? 'search' : 'log';
 }
 
 function cutLog(lines) {
@@ -161,12 +168,22 @@ function cutSearch(lines) {
   return kept;
 }
 
+// Keeps the diff headers and changes with one line of context, every commit header block whole (from a `commit` line to
+// the next diff header), and the error and summary lines with CONTEXT_LINES of context, so a failure that a command prints
+// after a diff is not dropped.
 function cutDiff(lines) {
   const keep = lines.map((line) => DIFF_HEADER.test(line) || DIFF_CHANGE.test(line));
+  let inHeader = false;
   lines.forEach((line, i) => {
-    if (!DIFF_CHANGE.test(line)) return;
-    if (i > 0) keep[i - 1] = true;
-    if (i + 1 < lines.length) keep[i + 1] = true;
+    if (COMMIT_LINE.test(line)) inHeader = true;
+    else if (DIFF_HEADER.test(line)) inHeader = false;
+    if (inHeader) keep[i] = true;
+  });
+  lines.forEach((line, i) => {
+    const change = DIFF_CHANGE.test(line);
+    if (!change && !ERROR_LINE.test(line) && !SUMMARY_LINE.test(line)) return;
+    const reach = change ? 1 : CONTEXT_LINES;
+    for (let j = Math.max(0, i - reach); j <= Math.min(lines.length - 1, i + reach); j++) keep[j] = true;
   });
   return withOmissions(lines, keep);
 }
