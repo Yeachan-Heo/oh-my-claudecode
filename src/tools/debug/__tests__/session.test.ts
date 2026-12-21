@@ -169,7 +169,7 @@ describe('debug session', () => {
 
     expect(session.outputText()).toBe('');
     // White-box: an empty chunk would sit in this array forever, because it adds nothing to outputBytes.
-    expect((session as unknown as { outputChunks: string[] }).outputChunks).toHaveLength(0);
+    expect((session as unknown as { outputChunks: unknown[] }).outputChunks).toHaveLength(0);
   });
 
   it(
@@ -189,6 +189,26 @@ describe('debug session', () => {
       expect(isRunning(pid)).toBe(false);
     },
     10_000,
+  );
+
+  it(
+    'times out a silent disconnect and still stops the adapter',
+    async () => {
+      const pidFile = join(work, 'silent.pid');
+      const session = await DebugSession.open({
+        ...spec,
+        name: 'silent',
+        args: [fakePath, '--silent-disconnect', '--ignore-sigterm', '--pid-file', pidFile],
+      });
+      await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+
+      await session.dispose();
+
+      expect(session.client.isClosed).toBe(true);
+      expect(isRunning(pid)).toBe(false);
+    },
+    15_000,
   );
 
   it('shutdown waits for a disposal that the idle check started', async () => {

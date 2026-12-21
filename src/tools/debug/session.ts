@@ -60,8 +60,9 @@ export class DebugSession {
   functionBreakpoints: NamedBreakpoint[] = [];
   instructionBreakpoints: InstructionBreakpoint[] = [];
   dataBreakpoints: DataBreakpoint[] = [];
-  private outputChunks: string[] = [];
+  private outputChunks: Buffer[] = [];
   private outputStart = 0;
+  private outputHeadOffset = 0;
   private outputBytes = 0;
   private disposing: Promise<void> | null = null;
 
@@ -123,7 +124,12 @@ export class DebugSession {
 
   /** The program output kept so far (the newest MAX_OUTPUT_BYTES). */
   outputText(): string {
-    return this.outputChunks.slice(this.outputStart).join('');
+    const parts: Buffer[] = [];
+    if (this.outputStart < this.outputChunks.length) {
+      parts.push(this.outputChunks[this.outputStart].subarray(this.outputHeadOffset));
+      parts.push(...this.outputChunks.slice(this.outputStart + 1));
+    }
+    return Buffer.concat(parts).toString('utf8');
   }
 
   /**
@@ -149,25 +155,25 @@ export class DebugSession {
   private appendOutput(text: string): void {
     // An empty chunk would add an array entry that contributes no bytes, so the cap below would never prune it.
     if (text.length === 0) return;
-    this.outputChunks.push(text);
+    this.outputChunks.push(Buffer.from(text, 'utf8'));
     this.outputBytes += Buffer.byteLength(text);
     while (this.outputBytes > MAX_OUTPUT_BYTES) {
       const excess = this.outputBytes - MAX_OUTPUT_BYTES;
       const oldest = this.outputChunks[this.outputStart];
-      const oldestBytes = Buffer.byteLength(oldest);
-      if (oldestBytes <= excess) {
+      const available = oldest.length - this.outputHeadOffset;
+      if (available <= excess) {
         // Advance the head instead of shifting the array, so evicting one chunk is O(1) for tiny output events.
-        this.outputChunks[this.outputStart] = '';
+        this.outputBytes -= available;
+        this.outputChunks[this.outputStart] = Buffer.alloc(0);
         this.outputStart++;
-        this.outputBytes -= oldestBytes;
+        this.outputHeadOffset = 0;
         continue;
       }
-      // Drop only the excess prefix of the oldest chunk, and start the kept text on a character boundary.
-      const bytes = Buffer.from(oldest, 'utf8');
-      let cut = excess;
-      while (cut < bytes.length && (bytes[cut] & 0xc0) === 0x80) cut++;
-      this.outputChunks[this.outputStart] = bytes.subarray(cut).toString('utf8');
-      this.outputBytes -= cut;
+      // Move the head forward, and stop on a character boundary so a multi-byte character is never split.
+      let cut = this.outputHeadOffset + excess;
+      while (cut < oldest.length && (oldest[cut] & 0xc0) === 0x80) cut++;
+      this.outputBytes -= cut - this.outputHeadOffset;
+      this.outputHeadOffset = cut;
     }
     if (this.outputStart > 1_024 && this.outputStart * 2 > this.outputChunks.length) {
       this.outputChunks = this.outputChunks.slice(this.outputStart);

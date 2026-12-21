@@ -334,9 +334,7 @@ export class DapClient {
     for (const waiter of this.waiters.splice(0)) waiter.reject(new Error(reason));
     // The client owns the adapter, so a closed transport must not leave a live child or its pipes behind (a tcp or socket
     // adapter can keep its server running after the connection ends, and a descendant can hold stderr open).
-    this.child.stdin?.destroy();
-    this.child.stdout?.destroy();
-    this.child.stderr?.destroy();
+    destroyChildPipes(this.child);
     void this.stopChild();
   }
 
@@ -400,6 +398,7 @@ async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<
     return new DapClient(spec.name, socket, socket, child, null, options, startup.stop());
   } catch (error) {
     startup.stop();
+    destroyChildPipes(child);
     await stopChildProcess(child);
     throw error;
   }
@@ -416,10 +415,18 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
     return new DapClient(spec.name, socket, socket, child, dir, options, startup.stop());
   } catch (error) {
     startup.stop();
+    destroyChildPipes(child);
     await stopChildProcess(child);
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
+}
+
+/** Release the child's stdio handles; a descendant can inherit one and keep it open after the child exits. */
+function destroyChildPipes(child: ChildProcess): void {
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
 }
 
 /**

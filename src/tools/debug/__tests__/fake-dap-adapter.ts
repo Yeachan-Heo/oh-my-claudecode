@@ -15,7 +15,7 @@ const args = process.argv.slice(2);
 if (args.includes('--ignore-sigterm')) process.on('SIGTERM', () => undefined);
 const pidFile = option('--pid-file');
 if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
-if (args.includes('--stay-after-disconnect')) setInterval(() => {}, 1000);
+if (args.includes('--stay-after-disconnect') || args.includes('--silent-disconnect')) setInterval(() => {}, 1000);
 // A descendant that inherits stderr keeps the pipe open after this adapter exits.
 const grandchildPidFile = option('--grandchild-pid-file');
 if (grandchildPidFile !== undefined) {
@@ -60,6 +60,7 @@ function serve(input, output) {
         }
         return;
       case 'disconnect':
+        if (args.includes('--silent-disconnect')) return;
         respond(request, {});
         if (!args.includes('--stay-after-disconnect')) setTimeout(() => process.exit(0), 20);
         return;
