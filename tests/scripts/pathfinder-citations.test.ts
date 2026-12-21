@@ -198,6 +198,33 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('accepts cited Mermaid flowcharts with subgraph declarations and group edges', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  subgraph SG["Group<br/>src/a.ts:1"]',
+        '    A["Start<br/>src/a.ts:3"]',
+        '  end',
+        '  SG --> B["Next<br/>src/a.ts:10-10"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts a cited property-style Mermaid node whose quoted label contains braces', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A@{ shape: rect, label: "parse {}<br/>src/a.ts:1" }\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it('accepts extensionless repository paths as citations and validates their line ranges', () => {
     mkdirSync(join(repo, 'bin'), { recursive: true });
     writeFileSync(join(repo, 'bin', 'omc'), '#!/usr/bin/env node\nconsole.log(1);\n');
@@ -358,6 +385,14 @@ describe('pathfinder check-citations.mjs', () => {
       name: 'a hyphenated Mermaid node id sharing a directive prefix',
       overrides: {
         flowchart: '```mermaid\nflowchart TD\n  graph-worker["Uncited"] --> B["Cited<br/>src/a.ts:1"]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'an uncited Mermaid node inside a cited subgraph',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  subgraph SG["Group<br/>src/a.ts:1"]\n    A["Uncited"]\n  end\n  SG --> B["Cited<br/>src/a.ts:10-10"]\n```\n',
       },
       file: join('01-flowcharts', 'main.md'),
       kind: 'node-no-citation',

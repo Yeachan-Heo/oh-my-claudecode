@@ -266,6 +266,30 @@ describe('start', () => {
     expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8'))).toMatchObject({ commit: SHA });
   });
 
+  it('rejects an annotated tag chain past the depth limit without writing state or leaving a lock', () => {
+    const chainSha = (index: number) => index.toString(16).padStart(40, '0');
+    const tagObjects: Record<string, string> = {};
+    for (let index = 0; index <= 10; index += 1) {
+      tagObjects[chainSha(index)] = JSON.stringify({
+        object: index === 10 ? { type: 'commit', sha: SHA } : { type: 'tag', sha: chainSha(index + 1) },
+      });
+    }
+    fakeGh({
+      tagRef: JSON.stringify({ object: { type: 'tag', sha: chainSha(0) } }),
+      tagObjects,
+    });
+
+    const r = runScript(['start', '--repo', 'o/r', '--tag', TAG]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('exceeds 10 annotated tag layers');
+    expect(existsSync(statePathOf(TAG))).toBe(false);
+    expect(existsSync(`${statePathOf(TAG)}.lock`)).toBe(false);
+    const calls = readFileSync(join(work, 'gh.log'), 'utf8').trim().split('\n');
+    expect(calls).toHaveLength(11);
+    expect(calls.filter((line) => line.includes('/git/tags/'))).toHaveLength(10);
+    expect(calls.some((line) => line.includes(chainSha(10)))).toBe(false);
+  });
+
   it('pins the commit the tag resolves to, and writes under the OMC state root, not the working directory', () => {
     fakeGh({});
     expect(runScript(['start', '--repo', 'o/r', '--tag', TAG]).status).toBe(0);

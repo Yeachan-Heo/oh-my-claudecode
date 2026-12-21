@@ -23,12 +23,14 @@ const MERMAID_OPEN = /^\s*```mermaid\s*$/;
 const FENCE = /^\s*```/;
 const HEADING = /^#{1,3}\s/;
 const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)(?![\w-])/;
-// `ID["label"]`, `ID[label]`, `ID("label")`, `ID(label)`, `ID{label}` and quoted variants.
-const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\}|@\{[^}]*\})/g;
+// `ID["label"]`, `ID[label]`, `ID("label")`, `ID(label)`, `ID{label}` and quoted variants. Property-style
+// `@{...}` blocks end at the matching brace outside quoted strings, so braces in labels do not truncate them.
+const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\}|@\{(?:[^}"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')*\})/g;
 const ASYMMETRIC_NODE_DEF = /([A-Za-z0-9_](?:[\w-]*[\w])?)\s*(>[^\]]*\])/g;
 const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
 const EDGE_ID = /(?<![\w@-])([A-Za-z0-9_][\w-]*)@(?=\s*(?:<|--|==|-[\.]|~~|[ox]))/g;
 const ARROW = /(?:<|(?<![\w-])[ox])?(?:--+|==+|-[.]-?)(?:>|o|x)?|~{3,}|&/g;
+const SUBGRAPH_DEF = /^subgraph(?![\w-])\s+([A-Za-z0-9_][\w-]*)/;
 
 function usage() {
   process.stderr.write('usage: check-citations.mjs <artifact-dir> [--root REPO]\n');
@@ -270,7 +272,13 @@ function parseMermaidBlock(text, startLine, block, ctx) {
   }
   for (const statement of statements) {
     const trimmed = statement.text.trim();
-    if (trimmed === '' || trimmed.startsWith('%%') || MERMAID_KEYWORD.test(trimmed)) continue;
+    if (trimmed === '' || trimmed.startsWith('%%')) continue;
+    const subgraph = trimmed.match(SUBGRAPH_DEF);
+    if (subgraph) {
+      block.subgraphs.add(subgraph[1]);
+      continue;
+    }
+    if (MERMAID_KEYWORD.test(trimmed)) continue;
     const withoutClasses = stripEdgeLabels(trimmed.replace(/:::[\w-]+/g, ''));
     const nodeMatches = [...withoutClasses.matchAll(NODE_DEF)];
     for (const match of nodeMatches) {
@@ -302,7 +310,7 @@ function closeMermaidBlock(file, block, problems) {
   }
   const reported = new Set();
   for (const ref of block.refs) {
-    if (defined.has(ref.id) || reported.has(ref.id)) continue;
+    if (block.subgraphs.has(ref.id) || defined.has(ref.id) || reported.has(ref.id)) continue;
     reported.add(ref.id);
     problems.push({ file, line: ref.line, kind: 'node-no-citation' });
   }
@@ -315,7 +323,7 @@ function checkFlowchartLabels(file, lines, problems, ctx) {
   lines.forEach((text, index) => {
     if (block === null) {
       if (MERMAID_OPEN.test(text)) {
-        block = { defs: [], refs: [] };
+        block = { defs: [], refs: [], subgraphs: new Set() };
         content = '';
         contentStart = index + 2;
       }
