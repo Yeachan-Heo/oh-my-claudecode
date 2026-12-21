@@ -130,7 +130,10 @@ async function post(config: HindsightConfig, suffix: string, body: unknown): Pro
 
 /** The body as text, refused (and cut off) as soon as it passes REPLY_MAX_BYTES. */
 async function readBounded(response: Response): Promise<string> {
-  if (Number(response.headers.get('content-length') ?? 0) > REPLY_MAX_BYTES) throw replyTooLarge();
+  if (Number(response.headers.get('content-length') ?? 0) > REPLY_MAX_BYTES) {
+    await response.body?.cancel();
+    throw replyTooLarge();
+  }
   if (!response.body) return '';
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
