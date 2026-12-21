@@ -118,6 +118,7 @@ function newState(overrides: { maxIterations?: number; maxRepairs?: number; noFi
       goal: 'Ship the parser fix',
       paneId: '%7',
       panePid: '4242',
+      tmuxSocket: null,
       sessionId: 'sess-loop',
       transcriptPath: overrides.transcriptPath === undefined ? ctx.transcript : overrides.transcriptPath,
       maxIterations: overrides.maxIterations ?? 10,
@@ -254,7 +255,7 @@ describe('operate loop with a fake pane', () => {
     scriptPanes([{ content: RATE_LIMIT_SCREEN }]);
     const done = await run(newState({ maxIterations: 1 }));
     expect(done.resumedBy).toBe('operate');
-    expect(vi.mocked(sendResumeSequence)).toHaveBeenCalledWith('%7');
+    expect(vi.mocked(sendResumeSequence).mock.calls[0]?.[0]).toBe('%7');
   });
 
   it('a dead pane without --restart ends the loop with pane_dead and sends nothing', async () => {

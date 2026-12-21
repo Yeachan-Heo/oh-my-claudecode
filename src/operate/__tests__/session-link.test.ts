@@ -62,7 +62,7 @@ describe('SessionStart marker carries the tmux pane', () => {
 
   it('writes tmux_pane and transcript_path from TMUX_PANE into the marker', () => {
     const transcript = join(repo, 'transcript-7.jsonl');
-    runSessionStart('sess-pane-7', transcript, '%7');
+    runSessionStart('sess-pane-7', transcript, '%7', '/tmp/tmux-1000/default,4242,0');
     const markerPath = join(getOmcRoot(repo), 'state', 'sessions', 'sess-pane-7', 'session-started.json');
     const marker = JSON.parse(readFileSync(markerPath, 'utf-8')) as Record<string, unknown>;
     expect(marker.tmux_pane).toBe('%7');
@@ -107,7 +107,7 @@ describe('session link', () => {
     const found = findSessionForPane(omcRoot, '%7');
     expect(found).toEqual({
       ok: true,
-      link: { paneId: '%7', panePid: '4242', sessionId: 'sess-b', transcriptPath: '/t/b.jsonl' },
+      link: { paneId: '%7', panePid: '4242', tmuxSocket: null, sessionId: 'sess-b', transcriptPath: '/t/b.jsonl' },
     });
   });
 
@@ -120,7 +120,7 @@ describe('session link', () => {
 
   it('verifies that the marker still names the pane and the pane pid is the saved one', () => {
     writeMarker(omcRoot, 'sess-v', { tmux_pane: '%7' });
-    const link = { paneId: '%7', panePid: '4242', sessionId: 'sess-v', transcriptPath: null };
+    const link = { paneId: '%7', panePid: '4242', tmuxSocket: null, sessionId: 'sess-v', transcriptPath: null };
     expect(verifySessionLink(omcRoot, link)).toEqual({ ok: true });
     expect(panePid('%7')).toBe('4242');
   });
@@ -136,7 +136,7 @@ describe('session link', () => {
   it('refuses to continue when the marker now names another session for the pane', () => {
     writeMarker(omcRoot, 'sess-old', { tmux_pane: '%7', started_at: '2026-01-01T00:00:00.000Z' });
     writeMarker(omcRoot, 'sess-new', { tmux_pane: '%7', started_at: '2026-01-02T00:00:00.000Z' });
-    const link = { paneId: '%7', panePid: '4242', sessionId: 'sess-old', transcriptPath: null };
+    const link = { paneId: '%7', panePid: '4242', tmuxSocket: null, sessionId: 'sess-old', transcriptPath: null };
     const check = verifySessionLink(omcRoot, link);
     expect(check.ok).toBe(false);
     expect(check.ok ? '' : check.reason).toContain('sess-new');
@@ -242,7 +242,7 @@ describe('session link', () => {
     tmuxExecMock.mockImplementation(() => {
       throw new Error("can't find pane %7");
     });
-    const link = { paneId: '%7', panePid: '4242', sessionId: 'sess-dead', transcriptPath: null };
+    const link = { paneId: '%7', panePid: '4242', tmuxSocket: null, sessionId: 'sess-dead', transcriptPath: null };
     expect(verifySessionLink(omcRoot, link, { checkPid: false })).toEqual({ ok: true });
   });
 

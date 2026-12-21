@@ -5,7 +5,7 @@ import { isPaneAlive, providerRunningInPane, sendToPaneOutcome, capturePaneConte
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { runOperate } from '../loop.js';
-import { createOperateState, readOperateState, saveOperateState } from '../state.js';
+import { createOperateState, readOperateState, saveOperateState, type OperateState } from '../state.js';
 import { ASSISTANT_TEXT_LINE, TOOL_RESULT_LINE, fakeClock, makeRepo, writeMarker, writeTranscript } from './helpers.js';
 
 // The finalize gate is the real module here: no mock of finalize-verdict.mjs. Only the tmux layer is replaced.
@@ -51,12 +51,13 @@ afterEach(() => {
   rmSync(repo, { recursive: true, force: true });
 });
 
-function newState(id: string, maxIterations = 3) {
+function newState(id: string, maxIterations = 3): OperateState {
   const state = createOperateState(
     {
       goal: 'Ship the parser fix',
       paneId: '%7',
       panePid: '4242',
+      tmuxSocket: null,
       sessionId: 'sess-finalize',
       transcriptPath: transcript,
       maxIterations,

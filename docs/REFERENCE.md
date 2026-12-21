@@ -745,28 +745,30 @@ omc finalize require --session <id>
 Drives a Claude session that runs in a tmux pane toward a goal. It sends nothing unless you run `start` or `resume`. The loop observes the pane, classifies it (`working`, `completed`, `stalled`, `awaiting_input`, `rate_limited`, `api_error`, `context_full`, `pane_dead`), repairs what is stuck within a budget, and lets the finalize gate decide completion.
 
 ```bash
-omc operate observe --pane %7 [--json]                 # read-only: pane class and linked session
+omc operate observe --pane %7 [--json]                 # read-only: pane state, rate-limit analysis and linked session
 omc operate start --goal "<text>" [--pane %7] [--max-iterations 10] [--no-finalize] [--restart] [--detach]
 omc operate status [<id>] [--json]
 omc operate resume <id>
 omc operate stop <id>
 ```
 
-- A pane is linked to a session through its SessionStart marker (`tmux_pane` and `transcript_path` in `<omcRoot>/state/sessions/<id>/session-started.json`). Without `--pane`, `start` launches `claude` in a new pane and waits up to 30 s for its marker. A pane without a marker, or whose marker names another session, is `blocked`, and nothing is sent.
+- A pane is linked to a session through its SessionStart marker (`tmux_pane`, `tmux_socket` and `transcript_path` in `<omcRoot>/state/sessions/<id>/session-started.json`). `tmux_socket` is the tmux server the pane lives on: a pane id repeats across servers, so every call to the pane goes to that socket. Without `--pane`, `start` launches `claude` in a new pane and waits up to 30 s for a marker that was written after the launch. A pane without a marker, or whose marker names another session, is `blocked`, and nothing is sent. A marker from an earlier boot is never taken. Before each key the loop checks the marker, the pane pid, and that claude still runs in the pane; a pane that shows its shell is `blocked`.
 - `start` needs the `finalize` section of `.claude/omc.jsonc`. Without it, run `omc finalize init` or pass `--no-finalize`; a run with `--no-finalize` ends as `completed_unverified`, never `COMPLETE`.
 - Budget: `--max-iterations` (default 10 observations), 3 repairs per class and 8 in total. A send the pane did not take is not counted.
-- Repairs are fixed texts. `awaiting_input` stops the run for you to answer in the pane. A rate limit is answered by the `omc wait` daemon when it runs; otherwise the loop sends the resume sequence once per limit screen.
-- `--restart` replaces a pane that exited with `claude --resume <session>`. A receipt (session id, transcript size and hash of its last 64 KiB, git state) is written and read back first; without it nothing is restarted.
-- State is kept in `<omcRoot>/state/operate/<id>.json`. `resume` continues any run that is not terminal (`complete`, `completed_unverified`, `budget_exhausted`, `pane_dead`).
+- Repairs are fixed texts. `context_full` types `/compact` alone, since a command inside a sentence is only text. `awaiting_input` stops the run for you to answer in the pane. A rate limit is answered by the `omc wait` daemon when it runs; otherwise the loop sends the resume sequence once per limit screen. A quiet pane whose transcript cannot be read is `blocked`: the loop cannot tell that its turn ended.
+- Errors and questions count only in the last 6 non-empty lines of a quiet pane, and a turn that ended with assistant text is never classed `api_error` or `context_full`.
+- `--restart` replaces a pane that exited with `claude --resume <session>`. A receipt (session id, transcript size and hash of its last 64 KiB, git state) is written and read back first; without it nothing is restarted, and nothing is restarted when the transcript cannot be read.
+- State is kept in `<omcRoot>/state/operate/<id>.json`. `resume` continues any run that is not terminal (`complete`, `completed_unverified`, `budget_exhausted`, `pane_dead`), and refuses a run whose loop is still alive. `status` marks a running run whose loop is gone as stale.
+- `stop` writes a request file `<id>.stop` and leaves the state alone; the loop reads it at its next observation and `resume` removes it.
 
-Recording the pane frames of the four classes that a live session can show (`working`, `completed`, `awaiting_input`, `stalled`) into the operate corpus needs a logged-in Claude Code session. Owner command:
+Recording the pane frames of the four classes that a live session can show (`working`, `completed`, `awaiting_input`, `stalled`) into the operate corpus needs a logged-in Claude Code session. The `--state` names are kebab-case (`working`, `completed`, `awaiting-input`, `stalled`); the class in the manifest uses the underscore form (`awaiting_input`). Owner steps:
 
 ```bash
 node scripts/record-pane-frames.mjs record --provider claude --cwd <project dir> --step 'wait:<regex>' ...
-node scripts/record-pane-frames.mjs extract --from <frames.txt> --state <working|completed|awaiting_input|stalled> --source recorded --corpus src/operate/__tests__/fixtures/pane-frames
+node scripts/record-pane-frames.mjs extract --from <frames.txt> --state awaiting-input --source recorded --corpus src/operate/__tests__/fixtures/pane-frames
 ```
 
-The operate manifest also needs `alive`, `pane_unchanged_ms`, `transcript_unchanged_ms` and `last_entry` for each recorded frame; `class` replaces `state`.
+`extract` writes the frame to `<provider>/<version>/<state>.txt` and adds a manifest entry with a `state` key and no class. Then edit that entry by hand: rename `state` to `class` (underscore form), add `alive`, `pane_unchanged_ms`, `transcript_unchanged_ms` and `last_entry`, and delete the synthetic entry of the same class, so each class has exactly one frame.
 
 ### `omc lookout`
 

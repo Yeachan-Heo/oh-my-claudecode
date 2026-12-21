@@ -572,6 +572,7 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
     const dir = sessionStateDir(omcRoot, sessionId);
     mkdirSync(dir, { recursive: true });
     const tmuxPane = process.env.TMUX_PANE ?? '';
+    const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
     writeFileSync(
       sessionStartedMarkerPath(omcRoot, sessionId),
       JSON.stringify({
@@ -586,7 +587,8 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
         boot_id: readLinuxBootId(),
         // Lets `omc operate` find the session behind a tmux pane and read its transcript.
         ...(typeof transcriptPath === 'string' && transcriptPath ? { transcript_path: transcriptPath } : {}),
-        ...(TMUX_PANE_PATTERN.test(tmuxPane) ? { tmux_pane: tmuxPane } : {}),
+        // A pane id repeats across tmux servers, so the pane is recorded with the server socket it lives on.
+        ...(TMUX_PANE_PATTERN.test(tmuxPane) && tmuxSocket ? { tmux_pane: tmuxPane, tmux_socket: tmuxSocket } : {}),
       }, null, 2),
       { encoding: 'utf-8', mode: 0o600 },
     );
@@ -889,6 +891,12 @@ function sessionStartOmissionNotice(budget) {
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const TMUX_PANE_PATTERN = /^%\d+$/;
+
+/** The tmux server socket from $TMUX (`<socket>,<server pid>,<session index>`), or null when it is not an absolute path. */
+function tmuxSocketFromEnv(value) {
+  const socket = String(value ?? '').split(',')[0] ?? '';
+  return socket.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(socket) ? socket : null;
+}
 const LINUX_BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
 const SESSION_END_MODE_STATE_FILES = [
   'autopilot-state.json',

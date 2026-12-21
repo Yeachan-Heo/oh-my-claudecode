@@ -1734,7 +1734,7 @@ const operateCmd = program
 
 operateCmd
   .command('observe')
-  .description('Print the class of a pane and the session linked to it; sends nothing')
+  .description('Print the pane state, rate-limit analysis and the session linked to a pane; sends nothing')
   .requiredOption('--pane <id>', 'tmux pane id, for example %7')
   .option('--json', 'print the observation as JSON')
   .action((options) => {
