@@ -19,7 +19,7 @@
  */
 
 import { join, basename, dirname, resolve, relative, isAbsolute, sep } from 'path';
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'fs';
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
@@ -178,6 +178,76 @@ function isSafeWorkspaceRoot(workspaceRoot) {
   });
 }
 
+const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+
+function isOwnedLegacyStateFile(filePath, sessionId, rawDir, canonicalRoot) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const owner = parsed.session_id ?? parsed.sessionId;
+    if (sessionId && typeof owner === 'string' && owner && owner !== sessionId) return false;
+    const project = parsed.project_path ?? parsed.projectPath;
+    if (typeof project === 'string' && project.trim()) {
+      const resolvedProject = resolve(project);
+      if (resolvedProject !== resolve(rawDir) && resolvedProject !== dirname(resolve(canonicalRoot))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function migrateLegacyCwdState(directory, canonicalRoot) {
+  if (process.env.OMC_STATE_DIR) return;
+  try {
+    const rawDir = resolve(directory);
+    const canonical = resolve(canonicalRoot);
+    const legacyRoot = join(rawDir, '.omc');
+    if (resolve(legacyRoot) === canonical) return;
+    const legacyState = join(legacyRoot, 'state');
+    if (!existsSync(legacyState)) return;
+    const migrateFile = (source, target, sessionId) => {
+      if (existsSync(target) || !isOwnedLegacyStateFile(source, sessionId, rawDir, canonical)) return;
+      mkdirSync(dirname(target), { recursive: true });
+      const tmp = `${target}.migrating-${process.pid}`;
+      try {
+        copyFileSync(source, tmp);
+        renameSync(tmp, target);
+      } catch {
+        try { unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+      }
+    };
+    let entries;
+    try { entries = readdirSync(legacyState, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.isDirectory() && entry.name === 'sessions') {
+        const legacySessions = join(legacyState, 'sessions');
+        let sessionDirs;
+        try { sessionDirs = readdirSync(legacySessions, { withFileTypes: true }); } catch { continue; }
+        for (const sessionDir of sessionDirs) {
+          if (!sessionDir.isDirectory() || !SESSION_ID_RE.test(sessionDir.name)) continue;
+          const sourceDir = join(legacySessions, sessionDir.name);
+          const targetDir = join(canonical, 'state', 'sessions', sessionDir.name);
+          let files;
+          try { files = readdirSync(sourceDir, { withFileTypes: true }); } catch { continue; }
+          for (const file of files) {
+            if (file.isFile()) migrateFile(join(sourceDir, file.name), join(targetDir, file.name), sessionDir.name);
+          }
+        }
+      } else if (entry.isFile()) {
+        migrateFile(join(legacyState, entry.name), join(canonical, 'state', entry.name), null);
+      }
+    }
+  } catch {
+    // Migration is best-effort; state resolution must never fail because of it.
+  }
+}
+
+function finalizeOmcStateRoot(directory, root) {
+  migrateLegacyCwdState(directory, root);
+  return root;
+}
+
 /**
  * Resolve the .omc root directory, respecting OMC_STATE_DIR.
  *
@@ -190,7 +260,7 @@ export async function resolveOmcStateRoot(directory) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
       const { getOmcRoot, resolveSessionStateAnchor } = await import(pathToFileURL(distPath).href);
-      return getOmcRoot(resolveSessionStateAnchor(directory, process.env));
+      return finalizeOmcStateRoot(directory, getOmcRoot(resolveSessionStateAnchor(directory, process.env)));
     }
   }
 
@@ -199,17 +269,17 @@ export async function resolveOmcStateRoot(directory) {
   const customDir = process.env.OMC_STATE_DIR;
   if (customDir) {
     const workspaceRoot = findWorkspaceRoot(directory);
-    if (workspaceRoot) return join(customDir, workspaceIdentifier(workspaceRoot));
+    if (workspaceRoot) return finalizeOmcStateRoot(directory, join(customDir, workspaceIdentifier(workspaceRoot)));
     const gitRoot = probeGitRoot(directory);
-    if (!gitRoot) return join(customDir, 'non-git');
+    if (!gitRoot) return finalizeOmcStateRoot(directory, join(customDir, 'non-git'));
     const primaryRoot = primaryGitRoot(gitRoot);
     let source = primaryRoot;
     try { source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot; } catch {}
     const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
-    return join(customDir, `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`);
+    return finalizeOmcStateRoot(directory, join(customDir, `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`));
   }
   const workspaceRoot = findWorkspaceRoot(directory);
-  if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return join(workspaceRoot, '.omc');
+  if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return finalizeOmcStateRoot(directory, join(workspaceRoot, '.omc'));
   const gitRoot = probeGitRoot(directory);
   if (gitRoot) {
     // Mirror the canonical resolver: a Git submodule's state lives in the
@@ -221,10 +291,10 @@ export async function resolveOmcStateRoot(directory) {
       const superproject = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
       if (superproject) top = superproject;
     } catch {}
-    return join(top, '.omc');
+    return finalizeOmcStateRoot(directory, join(top, '.omc'));
   }
   const home = resolve(homedir());
-  return join(home, '.omc');
+  return finalizeOmcStateRoot(directory, join(home, '.omc'));
 }
 
 /**

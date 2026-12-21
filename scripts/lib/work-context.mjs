@@ -107,12 +107,14 @@ export function projectScanDirectory(directory) {
   const start = resolve(directory);
   const home = (() => { try { return resolve(homedir()); } catch { return null; } })();
   let cursor = start;
-  for (;;) {
-    if (cursor === home) break;
-    if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
-    const parent = dirname(cursor);
-    if (parent === cursor) break;
-    cursor = parent;
+  if (process.env.OMC_DISABLE_MULTIREPO !== '1') {
+    for (;;) {
+      if (cursor === home) break;
+      if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
   }
   cursor = start;
   for (;;) {

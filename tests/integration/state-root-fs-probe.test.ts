@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -116,6 +116,33 @@ describe('state-root resolver git probe', () => {
       if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedStateDir;
     }
+  });
+
+  it('migrates owner-matching legacy subdirectory session state to the normalized root', async () => {
+    const { resolveOmcStateRoot } = await import('../../scripts/lib/state-root.mjs');
+    const repo = freshGitRepo();
+    const docs = join(repo, 'docs');
+    const sessionId = 'legacy-subdir-session';
+    const legacyState = join(docs, '.omc', 'state');
+    mkdirSync(join(legacyState, 'sessions', sessionId), { recursive: true });
+    writeFileSync(
+      join(legacyState, 'sessions', sessionId, 'ralph-state.json'),
+      JSON.stringify({ active: true, session_id: sessionId, project_path: docs, iteration: 1 }),
+    );
+    writeFileSync(
+      join(legacyState, 'sessions', sessionId, 'foreign-state.json'),
+      JSON.stringify({ active: true, session_id: 'another-session', project_path: docs }),
+    );
+    writeFileSync(
+      join(legacyState, 'ralph-state.json'),
+      JSON.stringify({ active: true, session_id: sessionId, project_path: docs }),
+    );
+
+    const resolved = await resolveWithoutGit(resolveOmcStateRoot as (d: string) => Promise<string>, docs);
+    expect(resolved).toBe(join(repo, '.omc'));
+    expect(existsSync(join(repo, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'))).toBe(true);
+    expect(existsSync(join(repo, '.omc', 'state', 'sessions', sessionId, 'foreign-state.json'))).toBe(false);
+    expect(existsSync(join(repo, '.omc', 'state', 'ralph-state.json'))).toBe(true);
   });
 
   it('keeps a workspace marker below the git top-level when a packaged hook runs from a subdirectory', async () => {

@@ -213,6 +213,17 @@ describe('workContextNoteFor', () => {
     expect(workContextNoteFor(recorded, knowledge())).toBe('');
   });
 
+  it('does not throw and keeps the note due when a dev seen-marker write fails', async () => {
+    const root = gitRoot();
+    const paths = await pathsFor(root, 'session-dev-write-fail');
+    const sessionDir = dirname(paths.writePath);
+    mkdirSync(dirname(sessionDir), { recursive: true });
+    writeFileSync(sessionDir, 'blocked');
+
+    expect(workContextNoteFor(paths, devHigh())).toBe('');
+    expect(workContextNoteFor(paths, knowledge())).toContain(NOTE_START);
+  });
+
   it('reads a legacy seen marker through the canonical session paths', async () => {
     const root = gitRoot();
     const paths = await pathsFor(root, 'session-legacy');
@@ -341,6 +352,35 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     writeFileSync(join(cwd, 'docs', 'guide.md'), '');
     writeFileSync(join(cwd, 'docs', 'guide.pdf'), '');
     expect(runKeywordHook(join(cwd, 'docs'), 'hello there', 'session-subdir-scan', ON)).not.toContain(NOTE_START);
+  });
+
+  it('ignores an ancestor workspace marker when multi-repo resolution is disabled', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'work-context-marker-off-'));
+    cwds.push(workspace);
+    const repo = join(workspace, 'repo');
+    const docs = join(repo, 'docs');
+    mkdirSync(docs, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    writeFileSync(join(workspace, 'notes.md'), '');
+    writeFileSync(join(workspace, 'report.pdf'), '');
+    writeFileSync(join(repo, 'package.json'), '{}');
+    writeFileSync(join(repo, 'app.ts'), '');
+
+    expect(runKeywordHook(docs, 'hello there', 'session-multirepo-on', ON)).toContain(NOTE_START);
+    expect(runKeywordHook(docs, 'hello there', 'session-multirepo-off', {
+      OMC_KNOWLEDGE_MODE: '1',
+      OMC_DISABLE_MULTIREPO: '1',
+    })).not.toContain(NOTE_START);
+  });
+
+  it('continues prompt handling and leaves the note due when the seen marker write fails', () => {
+    const cwd = fixtureProject();
+    mkdirSync(join(cwd, '.omc', 'state', 'sessions'), { recursive: true });
+    writeFileSync(join(cwd, '.omc', 'state', 'sessions', 'session-write-fail'), 'blocked');
+
+    expect(runKeywordHook(cwd, 'summarize the interviews', 'session-write-fail', ON)).toContain(NOTE_START);
+    expect(runKeywordHook(cwd, 'summarize the interviews', 'session-write-fail', ON)).toContain(NOTE_START);
   });
 
   it('keeps the standalone mode read on a workspace marker beneath the home directory', () => {
