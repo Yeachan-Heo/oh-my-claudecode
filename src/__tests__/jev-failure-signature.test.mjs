@@ -1050,6 +1050,9 @@ describe('errorSeriesKey', () => {
     const caseArmInSubscriptChild = 'echo banner; declare -A a=(["$(case x in x) printf "%s" "]" ;; esac)"  key]=x); declare -p a; false';
     expect(exit(caseArmInSubscriptChild)).not.toBe(exit(caseArmInSubscriptChild.replace('"  key]=', '" key]=')));
     expect(exit(caseArmInSubscriptChild)).toBe(exit(caseArmInSubscriptChild.replace('; declare -p', ';   declare -p')));
+    const heredocInSubscriptChild = "echo banner; declare -A a; a[\"$(cat <<'E'\n)\nE\n)\"  key]=x; declare -p a; false";
+    expect(exit(heredocInSubscriptChild)).not.toBe(exit(heredocInSubscriptChild.replace('"  key]=', '" key]=')));
+    expect(exit(heredocInSubscriptChild)).toBe(exit(heredocInSubscriptChild.replace('; declare -p', ';   declare -p')));
     const truncatedLookupSubstitutions = [
       ['echo ${a[$(printf foo', 'echo ${a[$(printf baz'],
       ['echo ${a[${x:-foo', 'echo ${a[${x:-baz'],
@@ -1102,6 +1105,13 @@ describe('errorSeriesKey', () => {
     expect(exit(unquotedParamProcessSubOut)).toBe(exit('unset v; echo banner; echo ${v:->(printf  x)}; false'));
     const quotedParamProcessSub = 'unset v; echo banner; cat "${v:-<(printf x)}"; false';
     expect(exit(quotedParamProcessSub)).not.toBe(exit('unset v; echo banner; cat "${v:-<(printf  x)}"; false'));
+    const globParamProcessSub = 'unset v; echo banner; [[ x == @(${v:-<(printf x)}) ]]; false';
+    expect(exit(globParamProcessSub)).toBe(exit('unset v; echo banner; [[ x == @(${v:-<(printf  x)}) ]]; false'));
+    expect(exit(globParamProcessSub)).not.toBe(exit('unset v; echo banner; [[ x == @(${v:-<(printf y)}) ]]; false'));
+    const globParamProcessSubOut = 'unset v; echo banner; [[ x == @(${v:->(printf x)}) ]]; false';
+    expect(exit(globParamProcessSubOut)).toBe(exit('unset v; echo banner; [[ x == @(${v:->(printf  x)}) ]]; false'));
+    const globQuotedParamProcessSub = 'unset v; echo banner; [[ x == @(${v:-"<(printf x)"}) ]]; false';
+    expect(exit(globQuotedParamProcessSub)).not.toBe(exit('unset v; echo banner; [[ x == @(${v:-"<(printf  x)"}) ]]; false'));
   });
 
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
@@ -1228,6 +1238,21 @@ describe('errorSeriesKey', () => {
     const openHeredoc = "echo banner; cat <<'EOF'; false\na\n";
     expect(exit(openHeredoc)).not.toBe(exit(openHeredoc + '\n'));
     expect(exit(openHeredoc)).toBe(exit(openHeredoc.replace('echo banner;', 'echo   banner;')));
+    const unquotedHeredocSub = "echo banner; cat <<EOF\n$(printf x)\nEOF\nfalse";
+    expect(exit(unquotedHeredocSub)).toBe(exit("echo banner; cat <<EOF\n$(printf  x)\nEOF\nfalse"));
+    expect(exit(unquotedHeredocSub)).not.toBe(exit("echo banner; cat <<EOF\n$(printf y)\nEOF\nfalse"));
+    const unquotedHeredocBacktick = "echo banner; cat <<EOF\n`printf x`\nEOF\nfalse";
+    expect(exit(unquotedHeredocBacktick)).toBe(exit("echo banner; cat <<EOF\n`printf  x`\nEOF\nfalse"));
+    const unquotedHeredocArith = "echo banner; cat <<EOF\n$((1 + 2))\nEOF\nfalse";
+    expect(exit(unquotedHeredocArith)).toBe(exit("echo banner; cat <<EOF\n$((1  +  2))\nEOF\nfalse"));
+    const unquotedHeredocEscaped = "echo banner; cat <<EOF\n\\$(printf x)\nEOF\nfalse";
+    expect(exit(unquotedHeredocEscaped)).not.toBe(exit("echo banner; cat <<EOF\n\\$(printf  x)\nEOF\nfalse"));
+    const unquotedHeredocLiteral = "echo banner; cat <<EOF\n  a  b\nEOF\nfalse";
+    expect(exit(unquotedHeredocLiteral)).not.toBe(exit("echo banner; cat <<EOF\n a b\nEOF\nfalse"));
+    const unquotedHeredocUnclosed = "echo banner; cat <<EOF\n$(printf foo\nEOF\nfalse";
+    expect(exit(unquotedHeredocUnclosed)).not.toBe(exit("echo banner; cat <<EOF\n$(printf foobar\nEOF\nfalse"));
+    const quotedHeredocSub = "echo banner; cat <<'EOF'\n$(printf x)\nEOF\nfalse";
+    expect(exit(quotedHeredocSub)).not.toBe(exit("echo banner; cat <<'EOF'\n$(printf  x)\nEOF\nfalse"));
   });
 
   it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {

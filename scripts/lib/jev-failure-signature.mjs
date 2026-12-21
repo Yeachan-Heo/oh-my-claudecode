@@ -42,6 +42,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const escapeChar = shell === 'PowerShell' ? '`' : '\\';
   const stack = [{ quote: 'none', paren: false, start: 0 }]; // `$(` opens a plain shell context until `)`
   const literalSpans = new Map();
+  const unquotedHeredocSpans = new Map();
   const globSpans = new Map();
   const commentSpans = new Map();
   const arrayAssignmentOpens = new Map();
@@ -79,6 +80,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     let commandStart = true;
     const caseStates = [];
     while (j < limit) {
+      if (literalSpans.has(j)) {
+        j = literalSpans.get(j);
+        wordStart = false;
+        commandStart = false;
+        continue;
+      }
       const c = command[j];
       if (executable && c === '#' && wordStart) {
         const newline = command.indexOf('\n', j);
@@ -336,7 +343,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     try {
       const parsed = tokenizeBash(command);
       for (const heredoc of parsed.heredocs) {
-        if (heredoc.end > heredoc.start) literalSpans.set(heredoc.start, heredoc.end);
+        if (heredoc.end > heredoc.start) {
+          literalSpans.set(heredoc.start, heredoc.end);
+          if (!heredoc.quoted) unquotedHeredocSpans.set(heredoc.start, heredoc.end);
+        }
       }
       const joinedLiteral = (token) => (token.type === 'word'
         && token.parts?.length > 0 && token.parts.every((p) => p.kind === 'lit')
@@ -587,14 +597,22 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           const childToCommand = (pos) => map[Math.min(Math.max(pos, 0), outLength)];
           for (const heredoc of part.heredocs ?? []) {
             if (heredoc.end > heredoc.start) {
-              literalSpans.set(childToCommand(heredoc.start), childToCommand(heredoc.end));
+              const hStart = childToCommand(heredoc.start);
+              const hEnd = childToCommand(heredoc.end);
+              literalSpans.set(hStart, hEnd);
+              if (!heredoc.quoted) unquotedHeredocSpans.set(hStart, hEnd);
             }
           }
           scanList(part.tokens, childToCommand);
         } else {
           if (Array.isArray(part.tokens)) scanList(part.tokens, toCommand);
           for (const heredoc of part.heredocs ?? []) {
-            if (heredoc.end > heredoc.start) literalSpans.set(toCommand(heredoc.start), toCommand(heredoc.end));
+            if (heredoc.end > heredoc.start) {
+              const hStart = toCommand(heredoc.start);
+              const hEnd = toCommand(heredoc.end);
+              literalSpans.set(hStart, hEnd);
+              if (!heredoc.quoted) unquotedHeredocSpans.set(hStart, hEnd);
+            }
           }
         }
         if (Array.isArray(part.parts)) for (const nested of part.parts) visitPart(nested, toCommand, false);
@@ -1083,6 +1101,36 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     return command.length;
   };
+  const normalizeUnquotedHeredocBody = (start, end) => {
+    let result = '';
+    for (let j = start; j < end; j++) {
+      const c = command[j];
+      if (c === '\\' && j + 1 < end) {
+        result += c + command[j + 1];
+        j++;
+        continue;
+      }
+      if (c === '$' && command[j + 1] === '(') {
+        const close = findSubstitutionEnd(j + 1, '(');
+        if (close < end) {
+          const raw = command.slice(j + 2, close);
+          result += '$(' + (command[j + 2] === '(' ? normalizeArithmeticChild(raw) : normalizeChild(raw)) + ')';
+          j = close;
+          continue;
+        }
+      }
+      if (c === '`') {
+        const close = findSubstitutionEnd(j, '`');
+        if (close < end) {
+          result += '`' + normalizeBacktickChild(command.slice(j + 1, close)) + '`';
+          j = close;
+          continue;
+        }
+      }
+      result += c;
+    }
+    return result;
+  };
   const previousEffectiveIndex = (index) => {
     let j = index - 1;
     while (j >= 0) {
@@ -1516,7 +1564,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         wordStart = false;
         afterListOperator = false;
       } else {
-        out += command.slice(i, end);
+        out += unquotedHeredocSpans.has(i)
+          ? normalizeUnquotedHeredocBody(i, end)
+          : command.slice(i, end);
         i = end - 1;
         pendingSpace = false;
         top.start = out.length; // the delimiter line starts a fresh line
