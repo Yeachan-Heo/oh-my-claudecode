@@ -280,6 +280,8 @@ export class LspClient {
   private persistentDocuments = new Set<string>();
   // Text last sent to the server, by document key. The server answers from this copy until it is updated, closed or reloaded.
   private openTexts = new Map<string, string>();
+  // Text read for an open still sending didOpen, so a concurrent edit snapshot sees the same content the server will.
+  private pendingOpenTexts = new Map<string, { content: string }>();
   // LSP document version last sent with didOpen or didChange, by document key.
   private openVersions = new Map<string, number>();
   private documentOpenPromises = new Map<string, Promise<void>>();
@@ -320,6 +322,7 @@ export class LspClient {
     this.persistentDocuments.clear();
     this.openTexts.clear();
     this.openVersions.clear();
+    this.pendingOpenTexts.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
@@ -445,6 +448,7 @@ export class LspClient {
     this.persistentDocuments.clear();
     this.openTexts.clear();
     this.openVersions.clear();
+    this.pendingOpenTexts.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
@@ -497,6 +501,7 @@ export class LspClient {
         this.persistentDocuments.clear();
         this.openTexts.clear();
         this.openVersions.clear();
+        this.pendingOpenTexts.clear();
         this.documentOpenPromises.clear();
         this.documentOperationTails.clear();
         this.diagnostics.clear();
@@ -540,6 +545,7 @@ export class LspClient {
     this.persistentDocuments.clear();
     this.openTexts.clear();
     this.openVersions.clear();
+    this.pendingOpenTexts.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
@@ -711,9 +717,12 @@ export class LspClient {
     return undefined;
   }
 
-  /** Snapshot of the text the server holds for every open document at this moment. */
+  /** Snapshot of the text the server holds (or is receiving at didOpen) for every open document at this moment. */
   private captureOpenTexts(): (filePath: string) => string | undefined {
     const openTexts = new Map(this.openTexts);
+    for (const [key, pending] of this.pendingOpenTexts) {
+      if (!openTexts.has(key)) openTexts.set(key, pending.content);
+    }
     return (filePath) => openTexts.get(documentKey(filePath));
   }
 
@@ -953,29 +962,37 @@ export class LspClient {
 
     const content = readFileSync(filePath, 'utf-8');
     const languageId = this.getLanguageId(filePath);
+    const pendingOpen = { content };
+    this.pendingOpenTexts.set(key, pendingOpen);
 
-    // A reopened document needs fresh diagnostics rather than a cached result
-    // from its previous didOpen/didClose lifecycle.
-    this.diagnostics.delete(uriKey(hostUri));
+    try {
+      // A reopened document needs fresh diagnostics rather than a cached result
+      // from its previous didOpen/didClose lifecycle.
+      this.diagnostics.delete(uriKey(hostUri));
 
-    await this.notifyWithBackpressure('textDocument/didOpen', {
-      textDocument: {
-        uri,
-        languageId,
-        version: OPEN_DOCUMENT_VERSION,
-        text: content
+      await this.notifyWithBackpressure('textDocument/didOpen', {
+        textDocument: {
+          uri,
+          languageId,
+          version: OPEN_DOCUMENT_VERSION,
+          text: content
+        }
+      });
+
+      this.assertCurrentConnection(child, connectionGeneration);
+      this.openDocuments.set(key, hostUri);
+      this.openTexts.set(key, content);
+      this.openVersions.set(key, OPEN_DOCUMENT_VERSION);
+
+      // Wait a bit for the server to process the document
+      await new Promise(resolve => setTimeout(resolve, LSP_DOCUMENT_OPEN_SETTLE_MS));
+      this.assertCurrentConnection(child, connectionGeneration);
+      this.throwIfTerminal();
+    } finally {
+      if (this.pendingOpenTexts.get(key) === pendingOpen) {
+        this.pendingOpenTexts.delete(key);
       }
-    });
-
-    this.assertCurrentConnection(child, connectionGeneration);
-    this.openDocuments.set(key, hostUri);
-    this.openTexts.set(key, content);
-    this.openVersions.set(key, OPEN_DOCUMENT_VERSION);
-
-    // Wait a bit for the server to process the document
-    await new Promise(resolve => setTimeout(resolve, LSP_DOCUMENT_OPEN_SETTLE_MS));
-    this.assertCurrentConnection(child, connectionGeneration);
-    this.throwIfTerminal();
+    }
   }
 
   /**
