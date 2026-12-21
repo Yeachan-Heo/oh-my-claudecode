@@ -86,9 +86,9 @@ function git(
       cwd,
       encoding: 'utf8',
       maxBuffer: GIT_MAX_BUFFER_BYTES,
-      windowsHide: true,
       ...(options.env ? { env: options.env } : {}),
       ...(options.input !== undefined ? { input: options.input } : {}),
+      windowsHide: true,
     }).trim();
   } catch (error) {
     const detail = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message;
