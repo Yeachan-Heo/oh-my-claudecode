@@ -19,6 +19,8 @@ import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
+import { loadCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
+import type { CliAgentType } from './model-contract.js';
 import {
   isTerminalTeamTaskStatus,
   canTransitionTeamTaskStatus,
@@ -51,6 +53,7 @@ import type {
   TaskRecoveryAdoptionProof,
   TaskRecoveryAdoptionResult,
   TaskRecoveryCheckpoint,
+  TaskRecoveryReleaseResult,
   TaskRecoveryRequeueResult,
   TaskRecoveryRequeueSidecar,
   TaskRecoveryCheckpointValidation,
@@ -63,6 +66,7 @@ import type {
 import {
   adoptRecoveryReservations as adoptRecoveryReservationsImpl,
   claimTask as claimTaskImpl,
+  releaseRecoveryReservation as releaseRecoveryReservationImpl,
   requeueRecoveredTask as requeueRecoveredTaskImpl,
   transitionTaskStatus as transitionTaskStatusImpl,
   releaseTaskClaim as releaseTaskClaimImpl,
@@ -105,6 +109,7 @@ export type {
   TaskRecoveryAdoptionProof,
   TaskRecoveryAdoptionResult,
   TaskRecoveryCheckpoint,
+  TaskRecoveryReleaseResult,
   TaskRecoveryRequeueResult,
   TaskRecoveryRequeueSidecar,
   TaskRecoveryCheckpointValidation,
@@ -671,6 +676,51 @@ export async function teamUpdateTask(
   throw new Error(`Failed to acquire task update lock for task ${taskId} in team ${teamName} after ${timeoutMs}ms`);
 }
 
+/**
+ * The roster a claim sees. While a team starts up the leader may have written worker_count but not
+ * the workers array yet, so worker_count alone announces worker-1..N (without launch data).
+ */
+function claimRoster(config: TeamConfig, workerName: string): WorkerInfo[] {
+  if (config.workers.length > 0) return config.workers;
+  const match = /^worker-(\d+)$/.exec(workerName);
+  const workerIndex = match ? Number.parseInt(match[1], 10) : 0;
+  const workerCount = config.worker_count ?? 0;
+  if (workerIndex < 1 || workerIndex > workerCount) return config.workers;
+  return Array.from({ length: workerCount }, (_, index) => ({ name: `worker-${index + 1}` } as WorkerInfo));
+}
+
+async function isTeamWorkerClaimFenced(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+  launchAttemptId?: string,
+): Promise<boolean> {
+  const config = await teamReadConfig(teamName, cwd);
+  if (!config) return true;
+  const worker = claimRoster(config, workerName).find((candidate) => candidate.name === workerName);
+  if (!worker) return true;
+  for (const recovery of [config.active_recovery, config.last_recovery]) {
+    if (
+      recovery?.worker_name === workerName &&
+      existsSync(absPath(cwd, TeamPaths.recoveryRefusalSettlement(teamName, recovery.recovery_id)))
+    ) {
+      return true;
+    }
+  }
+  if (!launchAttemptId || !worker.launch_attempt_id) return false;
+  if (launchAttemptId !== worker.launch_attempt_id) return true;
+  const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
+  if (!config.instance_id || !worker.pane_id || !provider) return true;
+  const current = await loadCurrentWorkerLaunchAttempt({
+    cwd,
+    teamName,
+    workerName,
+    instanceId: config.instance_id,
+    provider: provider as CliAgentType,
+  });
+  return current?.attempt_id !== launchAttemptId;
+}
+
 export async function teamClaimTask(
   teamName: string,
   taskId: string,
@@ -690,6 +740,7 @@ export async function teamClaimTask(
     }
   }
 
+  const launchAttemptId = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
   return claimTaskImpl(taskId, workerName, expectedVersion, {
     teamName,
     cwd,
@@ -697,26 +748,16 @@ export async function teamClaimTask(
     readTeamConfig: async (tn: string, c: string) => {
       const cfg = await teamReadConfig(tn, c);
       if (!cfg) return null;
-      if (cfg.workers.length > 0) return cfg;
-
-      const match = /^worker-(\d+)$/.exec(workerName);
-      const workerIndex = match ? Number.parseInt(match[1], 10) : 0;
-      if (workerIndex >= 1 && workerIndex <= (cfg.worker_count ?? 0)) {
-        return {
-          ...cfg,
-          workers: Array.from({ length: cfg.worker_count ?? 0 }, (_, index) => ({
-            name: `worker-${index + 1}`,
-          })),
-        };
-      }
-      return cfg;
+      const workers = claimRoster(cfg, workerName);
+      return workers === cfg.workers ? cfg : { ...cfg, workers };
     },
     withTaskClaimLock,
     normalizeTask,
     isTerminalTaskStatus: isTerminalTeamTaskStatus,
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
     writeAtomic,
-    launchAttemptId: process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID,
+    launchAttemptId,
+    isClaimFenced: () => isTeamWorkerClaimFenced(teamName, workerName, cwd, launchAttemptId),
     taskBaseline: async (ownerName) => {
       const worker = config?.workers.find((entry) => entry.name === ownerName);
       if (!worker?.worktree_path) return undefined;
@@ -817,6 +858,11 @@ export async function teamPublishTaskRecoveryCheckpoint(input: PublishTaskRecove
 
 export async function teamRequeueRecoveredTask(teamName: string, cwd: string, input: { recoveryId: string; requestId: string; taskId: string; replacementWorker: string; replacementGeneration: number; adoptionTokenHash: string }): Promise<TaskRecoveryRequeueResult> {
   return requeueRecoveredTaskImpl(input, recoveryTransitionDeps(teamName, cwd));
+}
+
+/** Runtime-owner-only: returns a task this recovery reserved to the queue when the recovery ends refused. */
+export async function teamReleaseRecoveryReservation(teamName: string, cwd: string, taskId: string, recoveryId: string, workerName?: string): Promise<TaskRecoveryReleaseResult> {
+  return releaseRecoveryReservationImpl(taskId, recoveryId, recoveryTransitionDeps(teamName, cwd), workerName);
 }
 
 /** Runtime-owner-only continuation adoption; call before provider launch. */

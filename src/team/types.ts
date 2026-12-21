@@ -223,6 +223,10 @@ export type TaskRecoveryRequeueResult =
   | { ok: true; task: TeamTaskV2; reservation: TeamTaskRecoveryReservation; replayed: boolean }
   | { ok: false; error: 'task_not_found' | 'task_requeue_failed' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous' | 'claim_conflict' };
 
+export type TaskRecoveryReleaseResult =
+  | { ok: true; task: TeamTaskV2 }
+  | { ok: false; error: 'task_not_found' | 'claim_conflict' };
+
 export type TaskRecoveryAdoptionResult =
   | { ok: true; task: TeamTaskV2; claimToken: string; checkpoint: TaskRecoveryCheckpoint; replayed: boolean }
   | { ok: false; error: 'task_not_found' | 'claim_conflict' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous' };
@@ -243,7 +247,7 @@ export type RecoverDeadWorkerV2Error =
   | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed'
   | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed'
   | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_startup_not_ready' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable'
-  | 'stale_state_revision' | 'config_commit_failed';
+  | 'stale_state_revision' | 'config_commit_failed' | 'worker_binary_attestation_failed';
 
 export interface RecoverDeadWorkerV2OutcomeBase {
   requestId: string;
@@ -436,6 +440,7 @@ export interface WorkerInfo {
   replacement_generation?: number;
   pane_attempt_id?: string;
   launch_attempt_id?: string;
+  proven_unspawned_pane?: boolean;
   operational_state?: 'starting' | 'active' | 'dead' | 'stopped';
   launch_descriptor?: WorkerLaunchDescriptor;
 }
