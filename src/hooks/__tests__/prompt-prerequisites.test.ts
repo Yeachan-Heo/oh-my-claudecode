@@ -58,94 +58,166 @@ describe('prompt prerequisite parser', () => {
     expect(parsed.requiredToolCalls).toEqual(['notepad_read']);
   });
 
-  it('does not end a section at a comment heading inside a fenced code block', () => {
-    const config = getPromptPrerequisiteConfig();
-    const parsed = parsePromptPrerequisiteSections(
-      `ralph fix issue\n\n# VERIFY-FIRST\nCheck script:\n\`\`\`bash\n# run tests\necho ok\n\`\`\`\nRead src/hooks/bridge.ts and call notepad_read before editing.`,
-      config,
-    );
+  describe('OMC_PROMPT_PREREQUISITES_SKIP_FENCES', () => {
+    const SWITCH = 'OMC_PROMPT_PREREQUISITES_SKIP_FENCES';
+    let saved: string | undefined;
 
-    expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
-    expect(parsed.requiredToolCalls).toEqual(['notepad_read']);
-    expect(parsed.requiredFilePaths).toEqual(['src/hooks/bridge.ts']);
-  });
+    beforeEach(() => {
+      saved = process.env[SWITCH];
+      delete process.env[SWITCH];
+    });
 
-  it('does not start a section from a heading inside a fenced code block', () => {
-    const config = getPromptPrerequisiteConfig();
-    const parsed = parsePromptPrerequisiteSections(
-      `ralph fix issue\n\nExample doc:\n\`\`\`markdown\n# MEMORY\nCall notepad_read and open src/a.ts\n\`\`\``,
-      config,
-    );
+    afterEach(() => {
+      if (saved === undefined) {
+        delete process.env[SWITCH];
+      } else {
+        process.env[SWITCH] = saved;
+      }
+    });
 
-    expect(parsed.sections).toEqual([]);
-    expect(parsed.requiredToolCalls).toEqual([]);
-    expect(parsed.requiredFilePaths).toEqual([]);
-  });
+    describe('unset or any value other than 1: a heading inside a fence counts, as before', () => {
+      it('starts a section from a heading inside a fenced code block', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          `ralph fix issue\n\nExample doc:\n\`\`\`markdown\n# MEMORY\nCall notepad_read and open src/a.ts\n\`\`\``,
+          config,
+        );
 
-  it('treats a one-line backtick span as text, not as a fence opener', () => {
-    const config = getPromptPrerequisiteConfig();
-    const parsed = parsePromptPrerequisiteSections(
-      'ralph fix issue\n```npm test``` is the check\n# VERIFY-FIRST\nRead ./a.ts',
-      config,
-    );
+        expect(parsed.sections.map((section) => section.kind)).toEqual(['memory']);
+        expect(parsed.requiredToolCalls).toEqual(['notepad_read']);
+        expect(parsed.requiredFilePaths).toEqual(['src/a.ts']);
+      });
 
-    expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
-    expect(parsed.requiredFilePaths).toEqual(['./a.ts']);
-  });
+      it('ends a section at a comment heading inside a fenced code block', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          `ralph fix issue\n\n# VERIFY-FIRST\nCheck script:\n\`\`\`bash\n# run tests\necho ok\n\`\`\`\nRead src/hooks/bridge.ts and call notepad_read before editing.`,
+          config,
+        );
 
-  it('closes a backtick fence only with a line that holds just the fence characters', () => {
-    const config = getPromptPrerequisiteConfig();
-    const parsed = parsePromptPrerequisiteSections(
-      'ralph fix issue\n```\n# MEMORY\n```bash\n# VERIFY-FIRST\nRead ./a.ts\n```',
-      config,
-    );
+        expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
+        expect(parsed.requiredToolCalls).toEqual([]);
+        expect(parsed.requiredFilePaths).toEqual([]);
+      });
 
-    expect(parsed.sections).toEqual([]);
-    expect(parsed.requiredFilePaths).toEqual([]);
-  });
+      it('keeps a section after a fence left open to the end of the prompt', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          'ralph fix issue\n```\n# VERIFY-FIRST\nRead ./a.ts',
+          config,
+        );
 
-  it('keeps a tilde fence open until a tilde fence at least as long closes it', () => {
-    const config = getPromptPrerequisiteConfig();
-    const parsed = parsePromptPrerequisiteSections(
-      'ralph fix issue\n~~~~\n# MEMORY\n~~~\n# VERIFY-FIRST\nRead ./a.ts\n~~~~\n# CONTEXT\nRead ./b.ts',
-      config,
-    );
+        expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
+        expect(parsed.requiredFilePaths).toEqual(['./a.ts']);
+      });
 
-    expect(parsed.sections.map((section) => section.kind)).toEqual(['context']);
-    expect(parsed.requiredFilePaths).toEqual(['./b.ts']);
-  });
+      it('treats a value other than 1 as unset', () => {
+        process.env[SWITCH] = '0';
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          'ralph fix issue\n```\n# VERIFY-FIRST\nRead ./a.ts',
+          config,
+        );
 
-  it('keeps a fence unclosed to the end of the prompt, as CommonMark does', () => {
-    const config = getPromptPrerequisiteConfig();
-    const parsed = parsePromptPrerequisiteSections(
-      'ralph fix issue\n```\n# VERIFY-FIRST\nRead ./a.ts',
-      config,
-    );
+        expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
+      });
+    });
 
-    expect(parsed.sections).toEqual([]);
-    expect(parsed.requiredFilePaths).toEqual([]);
-  });
+    describe('set to 1: fenced code blocks hide headings', () => {
+      beforeEach(() => {
+        process.env[SWITCH] = '1';
+      });
 
-  it('masks CRLF fences and still finds the section after them', () => {
-    const config = getPromptPrerequisiteConfig();
-    const parsed = parsePromptPrerequisiteSections(
-      'ralph fix issue\r\n```bash\r\n# MEMORY\r\n```\r\n# VERIFY-FIRST\r\nRead ./a.ts\r\n',
-      config,
-    );
+      it('does not end a section at a comment heading inside a fenced code block', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          `ralph fix issue\n\n# VERIFY-FIRST\nCheck script:\n\`\`\`bash\n# run tests\necho ok\n\`\`\`\nRead src/hooks/bridge.ts and call notepad_read before editing.`,
+          config,
+        );
 
-    expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
-    expect(parsed.requiredFilePaths).toEqual(['./a.ts']);
-  });
+        expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
+        expect(parsed.requiredToolCalls).toEqual(['notepad_read']);
+        expect(parsed.requiredFilePaths).toEqual(['src/hooks/bridge.ts']);
+      });
 
-  it('closes a four-backtick fence only with a fence at least four backticks long', () => {
-    const config = getPromptPrerequisiteConfig();
-    const parsed = parsePromptPrerequisiteSections(
-      'ralph fix issue\n````\n```\n# MEMORY\n```\n````\n# CONTEXT\nRead ./a.ts',
-      config,
-    );
+      it('does not start a section from a heading inside a fenced code block', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          `ralph fix issue\n\nExample doc:\n\`\`\`markdown\n# MEMORY\nCall notepad_read and open src/a.ts\n\`\`\``,
+          config,
+        );
 
-    expect(parsed.sections.map((section) => section.kind)).toEqual(['context']);
-    expect(parsed.requiredFilePaths).toEqual(['./a.ts']);
+        expect(parsed.sections).toEqual([]);
+        expect(parsed.requiredToolCalls).toEqual([]);
+        expect(parsed.requiredFilePaths).toEqual([]);
+      });
+
+      it('treats a one-line backtick span as text, not as a fence opener', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          'ralph fix issue\n```npm test``` is the check\n# VERIFY-FIRST\nRead ./a.ts',
+          config,
+        );
+
+        expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
+        expect(parsed.requiredFilePaths).toEqual(['./a.ts']);
+      });
+
+      it('closes a backtick fence only with a line that holds just the fence characters', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          'ralph fix issue\n```\n# MEMORY\n```bash\n# VERIFY-FIRST\nRead ./a.ts\n```',
+          config,
+        );
+
+        expect(parsed.sections).toEqual([]);
+        expect(parsed.requiredFilePaths).toEqual([]);
+      });
+
+      it('keeps a tilde fence open until a tilde fence at least as long closes it', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          'ralph fix issue\n~~~~\n# MEMORY\n~~~\n# VERIFY-FIRST\nRead ./a.ts\n~~~~\n# CONTEXT\nRead ./b.ts',
+          config,
+        );
+
+        expect(parsed.sections.map((section) => section.kind)).toEqual(['context']);
+        expect(parsed.requiredFilePaths).toEqual(['./b.ts']);
+      });
+
+      it('keeps a fence unclosed to the end of the prompt, as CommonMark does', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          'ralph fix issue\n```\n# VERIFY-FIRST\nRead ./a.ts',
+          config,
+        );
+
+        expect(parsed.sections).toEqual([]);
+        expect(parsed.requiredFilePaths).toEqual([]);
+      });
+
+      it('masks CRLF fences and still finds the section after them', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          'ralph fix issue\r\n```bash\r\n# MEMORY\r\n```\r\n# VERIFY-FIRST\r\nRead ./a.ts\r\n',
+          config,
+        );
+
+        expect(parsed.sections.map((section) => section.kind)).toEqual(['verifyFirst']);
+        expect(parsed.requiredFilePaths).toEqual(['./a.ts']);
+      });
+
+      it('closes a four-backtick fence only with a fence at least four backticks long', () => {
+        const config = getPromptPrerequisiteConfig();
+        const parsed = parsePromptPrerequisiteSections(
+          'ralph fix issue\n````\n```\n# MEMORY\n```\n````\n# CONTEXT\nRead ./a.ts',
+          config,
+        );
+
+        expect(parsed.sections.map((section) => section.kind)).toEqual(['context']);
+        expect(parsed.requiredFilePaths).toEqual(['./a.ts']);
+      });
+    });
   });
 
   it('extracts supported tool names and ignores non-path text', () => {
