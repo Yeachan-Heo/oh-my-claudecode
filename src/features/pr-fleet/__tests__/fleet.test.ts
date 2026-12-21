@@ -22,6 +22,16 @@ import {
   type FleetState,
 } from '../index.js';
 
+function linuxProcessStartId(pid: number): string | undefined {
+  if (process.platform !== 'linux') return undefined;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19];
+  } catch {
+    return undefined;
+  }
+}
+
 interface FakeComment {
   body: string;
   createdAt: string;
@@ -259,6 +269,75 @@ describe('PR fleet record', () => {
 
     expect(entry.needsHumanAt).toBe(new Date(at).toISOString());
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
+  it('preserves a pending escalation owned by another live process', () => {
+    const startId = linuxProcessStartId(process.ppid);
+    if (!startId) return;
+    const fake = fakeGh();
+    const at = Date.now();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress', at);
+    const state = readFleetState(stateDir);
+    state.prs['o/r#12'] = {
+      ...state.prs['o/r#12'],
+      rounds: 8,
+      escalationPending: true,
+      escalationOwnerPid: process.ppid,
+      escalationOwnerToken: 'other-live-process',
+      escalationOwnerStart: startId,
+      escalationPendingAt: new Date(at).toISOString(),
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+
+    const entry = record(fake.runner, 8, 'progress', at + 1000);
+
+    expect(entry.needsHumanAt).toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#12'].escalationPending).toBe(true);
+  });
+
+  it('recovers a pending escalation whose foreign PID was reused', () => {
+    const startId = linuxProcessStartId(process.ppid);
+    if (!startId) return;
+    const fake = fakeGh();
+    const at = Date.now();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress', at);
+    const state = readFleetState(stateDir);
+    state.prs['o/r#12'] = {
+      ...state.prs['o/r#12'],
+      rounds: 8,
+      escalationPending: true,
+      escalationOwnerPid: process.ppid,
+      escalationOwnerToken: 'old-live-process',
+      escalationOwnerStart: '0',
+      escalationPendingAt: new Date(at).toISOString(),
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+
+    const entry = record(fake.runner, 9, 'progress', at + 1000);
+
+    expect(entry.needsHumanAt).toBe(new Date(at).toISOString());
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
+  it('keeps the escalated record when normalized repository keys collide', () => {
+    const at = Date.now();
+    const day = 24 * 3600_000;
+    mkdirSync(stateDir, { recursive: true });
+    const base = {
+      repo: 'Owner/Repo', pr: 12, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+      takeover: true, armedAt: new Date(at - 10 * day).toISOString(), releasedAt: null,
+    };
+    const escalated = { ...base, needsHumanAt: new Date(at - 4 * day).toISOString() };
+    const inactive = {
+      ...base, repo: 'owner/repo', rounds: 0, armedAt: new Date(at - 1000).toISOString(), needsHumanAt: null,
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'Owner/Repo#12': escalated,
+      'owner/repo#12': inactive,
+    } }));
+
+    expect(readFleetState(stateDir).prs['owner/repo#12']).toMatchObject({ needsHumanAt: escalated.needsHumanAt });
   });
 
   it('claims recovery ownership so overlapping recoveries post one notification', () => {

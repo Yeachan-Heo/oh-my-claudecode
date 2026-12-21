@@ -132,6 +132,24 @@ function statePath(stateDir: string): string {
   return join(stateDir, 'pr-fleet.json');
 }
 
+function normalizedEntryPriority(entry: FleetEntry): number {
+  if (entry.needsHumanAt !== null) return 3;
+  if (entry.escalationPending === true) return 2;
+  if (entry.takeover === true) return 1;
+  return 0;
+}
+
+/** Pick the entry that preserves an active escalation when normalized repository keys collide. */
+function preferNormalizedEntry(candidate: FleetEntry, current: FleetEntry): boolean {
+  const candidatePriority = normalizedEntryPriority(candidate);
+  const currentPriority = normalizedEntryPriority(current);
+  if (candidatePriority !== currentPriority) return candidatePriority > currentPriority;
+  if (candidate.needsHumanAt !== null && current.needsHumanAt !== null) {
+    return Date.parse(candidate.needsHumanAt) < Date.parse(current.needsHumanAt);
+  }
+  return candidate.rounds > current.rounds;
+}
+
 export function readFleetState(stateDir: string): FleetState {
   const path = statePath(stateDir);
   if (!existsSync(path)) return { version: 1, prs: {} };
@@ -154,7 +172,8 @@ export function readFleetState(stateDir: string): FleetState {
       const normalized = entry && typeof entry === 'object' && typeof entry.repo === 'string' && Number.isInteger(entry.pr)
         ? prKey(entry.repo, entry.pr)
         : key.trim().toLowerCase();
-      prs[normalized] = entry;
+      const current = prs[normalized];
+      if (current === undefined || preferNormalizedEntry(entry, current)) prs[normalized] = entry;
     }
     return { version: 1, prs };
   } catch (error) {
