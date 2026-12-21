@@ -116,7 +116,7 @@ function runCapture(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
+      if (!timedOut && killTimer) clearTimeout(killTimer);
       if (fallbackTimer) clearTimeout(fallbackTimer);
       resolvePromise({ ok, stdout, stderr: detail });
     };
@@ -124,7 +124,9 @@ function runCapture(
       timedOut = true;
       killChild('SIGTERM');
       killTimer = setTimeout(() => {
+        killTimer = undefined;
         killChild('SIGKILL');
+        if (settled) return;
         fallbackTimer = setTimeout(() => {
           killChild('SIGKILL');
           child.stdin.destroy();

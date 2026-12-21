@@ -154,6 +154,44 @@ describe.skipIf(!posix)('omc ssh subprocess handling', () => {
     expect(() => process.kill(pid, 0)).toThrow();
   });
 
+  it('keeps group SIGKILL escalation after the wrapper exits on SIGTERM', async () => {
+    await run(['add', 'existing', 'existing.example.com']);
+    expect(process.exitCode).toBeUndefined();
+    mkdirSync(join(root, 'home', '.ssh'), { recursive: true });
+    writeFileSync(knownHostsPath(), 'other.example ssh-ed25519 OLDKEY\n');
+    const bgPidFile = join(root, 'bg-pid');
+    installFake(
+      'ssh-keyscan',
+      `(trap '' TERM; while :; do :; done) >/dev/null 2>&1 &\necho $! > "${bgPidFile}"\ntrap 'exit 0' TERM\nwhile :; do :; done`,
+    );
+    const confirm = vi.fn(async () => true);
+    const started = Date.now();
+    await sshCommand({ confirm, commandTimeoutMs: 200 }).parseAsync(
+      ['add', 'prod', 'example.com', '--trust-host'],
+      { from: 'user' },
+    );
+    const bgPid = Number(readFileSync(bgPidFile, 'utf8').trim());
+    try {
+      expect(process.exitCode).toBe(1);
+      expect(errors.join('\n')).toContain('ssh-keyscan failed');
+      expect(errors.join('\n')).toContain('timed out after 200ms');
+      expect(confirm).not.toHaveBeenCalled();
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(readFileSync(knownHostsPath(), 'utf8')).toBe('other.example ssh-ed25519 OLDKEY\n');
+      expect(JSON.parse(readFileSync(userRegistryPath(), 'utf8'))).toEqual([
+        { name: 'existing', host: 'existing.example.com' },
+      ]);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+      expect(() => process.kill(bgPid, 0)).toThrow();
+    } finally {
+      try {
+        process.kill(bgPid, 'SIGKILL');
+      } catch {
+        // The escalation timer already terminated the background process.
+      }
+    }
+  });
+
   it('records a timeout as failure even when the wrapper exits zero on SIGTERM', async () => {
     installFake('ssh-keyscan', `trap 'exit 0' TERM\necho $$ > "${join(root, 'exit-zero-pid')}"\nwhile :; do :; done`);
     const confirm = vi.fn(async () => true);
