@@ -522,7 +522,7 @@ def command_word(words, functions=()):
             options_done = True   # `command -- -p`: after `--` every word is a command operand, no wrapper option
         elif wrapped and word.startswith('-') and not options_done:
             if active_wrapper == 'time':
-                if word != '-p' or time_option_seen:   # `time -pp` and `time -p -p` make the option the command operand
+                if isinstance(word, QuotedWord) or word != '-p' or time_option_seen:   # `time -pp`, `time -p -p` and quoted `time "-p"` make the option the command operand
                     return i
                 time_option_seen = True
             else:
@@ -627,7 +627,7 @@ def group_redirection_hazards(simple):
                         pass
                     elif word in ('time', 'coproc'):
                         prefix_mode = word
-                    elif prefix_mode == 'time' and word.startswith('-'):
+                    elif prefix_mode == 'time' and not isinstance(word, QuotedWord) and word.startswith('-'):
                         pass
                     elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', word)
                           and wi + 1 < len(words) and not isinstance(words[wi + 1], QuotedWord) and words[wi + 1] in COMPOUND_COMMAND_STARTS):
@@ -692,7 +692,7 @@ def wrapper_option_blocks_execution(words, end):
             return True
         if word.startswith('-'):
             if wrapper == 'time':
-                if word != '-p' or time_p:
+                if isinstance(word, QuotedWord) or word != '-p' or time_p:
                     return True
                 time_p = True
             elif not wrapper_option_allowed(wrapper, word):
@@ -1705,6 +1705,8 @@ def command_tokens(command, quoted=False, locale_raises=True):
                     token = QuotedWord(token)   # a quoted or escaped reserved word is a command word, no keyword (`'time'` does not time a pipeline)
                 elif re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', token, re.DOTALL) and not is_unquoted_assignment_prefix(text, token, end, mask):
                     token = QuotedWord(token)   # `'DUMMY=x'` runs a command of that name, not an assignment
+                elif token.startswith('-') and not is_unquoted_token(text, token, end, mask):
+                    token = QuotedWord(token)   # a quoted or escaped option word is the command operand of the reserved `time` (`time "-p"`)
                 found.append(token)
                 if len(found) > MAX_COMMAND_WORDS:
                     raise ScanIncomplete('command has too many words to scan')
@@ -1937,7 +1939,7 @@ def entry_in(directory, entry):
     return [os.path.normpath(joined)] + ([joined] if '..' in joined.split(os.sep) else [])
 
 
-def command_programs(command, exclude=None, depth=0, inherited=(), values=None, moved=False, defined=False, locale_raises=True, bash=True, exported_functions=()):
+def command_programs(command, exclude=None, depth=0, inherited=(), values=None, moved=False, defined=False, locale_raises=True, bash=True, exported_functions=(), startup_unmodeled=False):
     """The files that a shell command of a hook that is not ours may run or read, the same for every command and without knowing what any
     word means (nothing is run, nothing is expanded by a shell): every word of the command, each word that is a quoted command (it holds a
     blank: the words of an argument of -c or -S, two levels deep), the part of a word after its first `=` and the part after a short option that is glued to its value (`-SFILE`). A word with a directory part
@@ -2089,7 +2091,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 pass
             elif token in ('time', 'coproc'):
                 prefix_mode = token
-            elif prefix_mode == 'time' and token.startswith('-'):
+            elif prefix_mode == 'time' and not isinstance(token, QuotedWord) and token.startswith('-'):
                 pass
             elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', token)
                   and ti + 1 < len(tokens) and not isinstance(tokens[ti + 1], QuotedWord) and tokens[ti + 1] in COMPOUND_COMMAND_STARTS):
@@ -2122,7 +2124,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     pass
                 elif token in ('time', 'coproc'):
                     prefix_mode = token
-                elif prefix_mode == 'time' and token.startswith('-'):
+                elif prefix_mode == 'time' and not isinstance(token, QuotedWord) and token.startswith('-'):
                     pass
                 elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', token)
                       and ti + 1 < len(tokens) and not isinstance(tokens[ti + 1], QuotedWord) and tokens[ti + 1] in COMPOUND_COMMAND_STARTS):
@@ -2169,7 +2171,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     group_conditional = []   # whether each open `{` group is conditional: it stands after a pipe, `&&` or `||`, in a branch, or inside another conditional group, so no command inside it may settle a name
     subshell_groups = []
     readonly_names = set()
-    startup_effects = bash and any(assigned.get('BASH_ENV', []))
+    settle_bash = bash and depth > 0   # the top-level hook command runs through POSIX sh: Bash-only builtins do not settle there until a child explicitly runs Bash
+    startup_effects = settle_bash and (startup_unmodeled or any(assigned.get('BASH_ENV', [])))
     builtins_disabled = startup_effects
     alias_seen = False
     unmodeled_effects = startup_effects
@@ -2180,7 +2183,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             settled_at.append([frozenset(settled) for _ in range(len(words) + 1)])
             continue
         run = command_word(words, functions)
-        effective_run = effective_builtin_index(words, functions, bash)
+        effective_run = effective_builtin_index(words, functions, settle_bash)
         assignment_builtin = effective_run if effective_run is not None and words[effective_run] in ASSIGNMENT_BUILTINS else None
         prefix_names = set()
         if run is not None:
@@ -2241,7 +2244,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                             pass
                         elif word in ('time', 'coproc'):
                             prefix_mode = word
-                        elif prefix_mode == 'time' and word.startswith('-'):
+                        elif prefix_mode == 'time' and not isinstance(word, QuotedWord) and word.startswith('-'):
                             pass   # `time -p { ... }`
                         elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', word)
                               and wi + 1 < len(words) and not isinstance(words[wi + 1], QuotedWord) and words[wi + 1] in COMPOUND_COMMAND_STARTS):
@@ -2540,7 +2543,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                             parent_names = set()
                         resolved_parent = [name for name in parent_names if '$' not in name and '`' not in name]
                         child_bash = bool(resolved_parent) and all(re.sub(r'\.exe$', '', os.path.basename(name.replace('\\', '/')).lower()) == 'bash' for name in resolved_parent)
-                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises, child_bash, exported_here if child_bash else ()) if t not in found]
+                    bash_startup = False
+                    if prog is not None:
+                        for option_word in words[prog + 1:index]:
+                            if isinstance(option_word, QuotedWord):
+                                continue
+                            if option_word.split('=', 1)[0] in ('--login', '--interactive', '--rcfile', '--init-file') or re.fullmatch(r'-[A-Za-z]*[il][A-Za-z]*', option_word):
+                                bash_startup = True
+                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises, child_bash, exported_here if child_bash else (), (startup_unmodeled or bash_startup) if child_bash else False) if t not in found]
                 except ScanIncomplete as e:
                     if type(e) in (ScanIncomplete, UnknownProgram):
                         e.cwd = list(dict.fromkeys([*e.cwd, *named]))
