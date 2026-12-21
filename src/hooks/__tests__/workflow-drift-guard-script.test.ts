@@ -9,6 +9,7 @@ const SCRIPT = join(ROOT, 'scripts', 'workflow-drift-guard.mjs');
 const TEMPLATE = join(ROOT, 'templates', 'hooks', 'workflow-drift-guard.mjs');
 const QUESTION_REASON_MARKERS = ['AskUserQuestion', 'allowOther'];
 const AMBIENT_PARENT_LANE_SENTINEL = 'OMC_WORKFLOW_DRIFT_GUARD_AMBIENT_LANE';
+const QUESTION_EXEMPT_ON = { OMC_DRIFT_GUARD_QUESTION_EXEMPT: '1' };
 
 interface GuardResult {
   decision?: string;
@@ -21,6 +22,7 @@ function runGuard(input: Record<string, unknown>, env: Record<string, string> = 
   const cleanEnv = { ...process.env };
   delete cleanEnv.DISABLE_OMC;
   delete cleanEnv.OMC_SKIP_HOOKS;
+  delete cleanEnv.OMC_DRIFT_GUARD_QUESTION_EXEMPT;
   const output = execFileSync(process.execPath, [SCRIPT], {
     input: JSON.stringify(input),
     encoding: 'utf8',
@@ -634,7 +636,7 @@ describe('workflow-drift-guard Stop hook', () => {
       hook_event_name: 'Stop',
       last_assistant_message: 'Should I finish the TODO in index.ts before this is done?',
       cwd,
-    }));
+    }, QUESTION_EXEMPT_ON));
     expect(runGuard({
       hook_event_name: 'Stop',
       last_assistant_message: 'Should I finish the TODO first? Everything is fixed now.',
@@ -647,7 +649,7 @@ describe('workflow-drift-guard Stop hook', () => {
     writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
 
     for (const question of ['Is this done in index.ts?', 'Is the fix finished in src/a.ts?']) {
-      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: question, cwd }));
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: question, cwd }, QUESTION_EXEMPT_ON));
     }
     expect(runGuard({
       hook_event_name: 'Stop',
@@ -714,7 +716,38 @@ describe('workflow-drift-guard Stop hook', () => {
     writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
 
     for (const question of ['(Is it done in the other file?)', '"Should I mark it done?"', 'Is it done?!', 'Is it done?"']) {
-      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: question, cwd }));
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: question, cwd }, QUESTION_EXEMPT_ON));
+    }
+  });
+
+  it.each([undefined, '0'])('blocks an English completion claim inside a question clause when OMC_DRIFT_GUARD_QUESTION_EXEMPT is %s (dev behavior)', (value) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+    const env = value === undefined ? {} : { OMC_DRIFT_GUARD_QUESTION_EXEMPT: value };
+
+    for (const message of [
+      "Should I say it's fixed, can you retry?",
+      'Should now be fixed, can you retry?',
+      "Can confirm it's fixed, want me to push?",
+      'Is it done?!',
+    ]) {
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }, env);
+      expect(result.decision, message).toBe('block');
+      expect(result.reason, message).toContain('placeholder TODO');
+    }
+  });
+
+  it('keeps the question exemption for those clauses when OMC_DRIFT_GUARD_QUESTION_EXEMPT=1', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const message of [
+      "Should I say it's fixed, can you retry?",
+      'Should now be fixed, can you retry?',
+      "Can confirm it's fixed, want me to push?",
+      'Is it done?!',
+    ]) {
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }, QUESTION_EXEMPT_ON));
     }
   });
 

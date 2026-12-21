@@ -2162,6 +2162,20 @@ IMPORTANT: Start the cancel workflow immediately. If the slash invocation is una
     expect(context).not.toContain('[MAGIC KEYWORD: CANCEL]');
   });
 
+  // A cancelomc echo on the second payload line, with the template footer after it: the footer makes the stop part of the echo.
+  it.each([
+    ['script', SCRIPT_PATH],
+    ['template', TEMPLATE_PATH],
+  ])('does not arm cancel from a cancelomc echo on the second payload line when a template footer follows (%s)', (_label, detectorPath) => {
+    const { context } = detectInFreshCwd(
+      '[MAGIC KEYWORD: RALPH]\nSkill: oh-my-claudecode:ralph\nUser request:\nralph fix parser\ncancelomc\nIMPORTANT: Start the ralph workflow immediately. If the slash invocation is unavailable, read the SKILL.md at the fallback path instead of relying on this compact guide.',
+      'session-review-pasted-cancel-footer',
+      detectorPath,
+    );
+
+    expect(context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
   it.each([
     'stopomc it keeps looping, why is it still running?',
     "cancelomc now, can't you see it loops?",
