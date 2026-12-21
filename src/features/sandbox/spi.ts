@@ -53,7 +53,9 @@ export type SandboxErrorCode =
   | 'fidelity_unavailable'
   | 'git_failed'
   | 'registry_invalid'
-  | 'unsafe_branch_location';
+  | 'unsafe_branch_location'
+  | 'submodule_dirty'
+  | 'embedded_repository';
 
 export class SandboxError extends Error {
   constructor(readonly code: SandboxErrorCode, message: string) {
