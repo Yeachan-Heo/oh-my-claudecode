@@ -11,6 +11,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { fileIdentityOf, sameFileIdentity } from '../../lib/atomic-write.js';
 
 export const DOC_FORMATS = ['pptx', 'docx', 'pdf', 'md'] as const;
 export type DocFormat = (typeof DOC_FORMATS)[number];
@@ -83,10 +84,17 @@ export function docsExportCommand(input: string, options: DocsExportOptions): nu
   }
   const format: DocFormat = options.to;
 
-  if (!existsSync(input) || !statSync(input).isFile()) {
+  if (!existsSync(input)) {
     return fail(`input file not found: ${input}`, 1);
   }
-  const inputStat = statSync(input);
+  let inputIdentity: ReturnType<typeof fileIdentityOf>;
+  try {
+    const inputStat = statSync(input, { bigint: true });
+    if (!inputStat.isFile()) return fail(`input file not found: ${input}`, 1);
+    inputIdentity = fileIdentityOf(inputStat);
+  } catch {
+    return fail(`input file not found: ${input}`, 1);
+  }
 
   if (options.referenceDoc !== undefined) {
     if (!REFERENCE_FORMATS.includes(format)) {
@@ -119,8 +127,8 @@ export function docsExportCommand(input: string, options: DocsExportOptions): nu
     return fail(`the output would overwrite the input file: ${input}`, 1);
   }
   if (target.exists) {
-    const targetStat = statSync(target.path);
-    if (targetStat.dev === inputStat.dev && targetStat.ino === inputStat.ino) {
+    const targetIdentity = fileIdentityOf(statSync(target.path, { bigint: true }));
+    if (sameFileIdentity(inputIdentity, targetIdentity)) {
       return fail(`the output would overwrite the input file: ${input}`, 1);
     }
   }

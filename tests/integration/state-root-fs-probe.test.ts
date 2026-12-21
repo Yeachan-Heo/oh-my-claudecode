@@ -84,6 +84,12 @@ describe('state-root resolver git probe', () => {
         `export function getGitTopLevel(cwd) { return ${JSON.stringify(repo)}; }`,
         `export function getWorktreeRoot(cwd) { return ${JSON.stringify(repo)}; }`,
         'export function getOmcRoot(root) { return `${root}/.omc`; }',
+        'export function resolveSessionStatePaths(stateName, sessionId, directory, options) {',
+        '  const file = options?.fileName ?? `${stateName}-state.json`;',
+        '  const legacy = `${directory}/.omc/state/${file}`;',
+        '  const sessionScoped = `${directory}/.omc/state/sessions/${sessionId}/${file}`;',
+        '  return { effectiveRead: sessionScoped, effectiveWrite: sessionScoped, sessionScoped, legacy };',
+        '}',
         '',
       ].join('\n'),
     );
@@ -92,9 +98,18 @@ describe('state-root resolver git probe', () => {
     process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
     delete process.env.OMC_STATE_DIR;
     try {
-      const { resolveOmcStateRoot } = await import('../../scripts/lib/state-root.mjs');
+      const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(
+        '../../scripts/lib/state-root.mjs'
+      );
       const resolved = await (resolveOmcStateRoot as (d: string) => Promise<string>)(subdir);
       expect(resolved).toBe(join(repo, '.omc'));
+      const paths = await (resolveSessionStatePathsForHook as (
+        d: string,
+        stateName: string,
+        sessionId: string,
+      ) => Promise<{ readPath: string; writePath: string }>)(subdir, 'ralph', 'session-x');
+      expect(paths.readPath).toBe(join(repo, '.omc', 'state', 'sessions', 'session-x', 'ralph-state.json'));
+      expect(paths.writePath).toBe(join(repo, '.omc', 'state', 'sessions', 'session-x', 'ralph-state.json'));
     } finally {
       if (savedPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
       else process.env.CLAUDE_PLUGIN_ROOT = savedPluginRoot;

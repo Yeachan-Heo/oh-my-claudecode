@@ -149,10 +149,13 @@ async function resolveSessionStatePathsForHook(directory, stateName, sessionId, 
   if (pluginRoot) {
     try {
       const { pathToFileURL } = require('url');
-      const { resolveSessionStatePaths } = await import(
+      const { getGitTopLevel, getWorktreeRoot, resolveSessionStatePaths } = await import(
         pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
       );
-      const result = resolveSessionStatePaths(stateName, sessionId, directory, options);
+      const anchor = process.env.OMC_STATE_DIR
+        ? getGitTopLevel(directory) ?? directory
+        : getWorktreeRoot(directory) ?? directory;
+      const result = resolveSessionStatePaths(stateName, sessionId, anchor, options);
       return {
         readPath: result.effectiveRead,
         writePath: result.effectiveWrite,
