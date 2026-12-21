@@ -17,6 +17,7 @@ function snapshotRecord(ref: string): SnapshotRecord {
       byte_size: 0,
     },
     holders: ['parent'],
+    module_pins: [],
   };
 }
 
@@ -33,6 +34,8 @@ function registryWith(...refs: string[]): SandboxRegistry {
   return {
     snapshots: Object.fromEntries(refs.map((ref) => [ref, snapshotRecord(ref)])),
     branches: {},
+    pending_ref_removals: [],
+    pending_module_pin_removals: [],
   };
 }
 

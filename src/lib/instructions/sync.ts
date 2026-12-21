@@ -1,19 +1,21 @@
 /**
  * Bring the reviewer decisions up to date from the instruction branch and from the closed PRs.
  *
- * - A rule line the bot wrote and a person removed from the branch is declined; a declined rule whose line
- *   a person put back is accepted again.
+ * - A rule line the bot wrote and a person removed from the branch is declined; it is accepted again once its line is
+ *   back on the branch.
  * - A closed PR declines the rules it added. The closed-PR workflow records them in a comment marker
- *   `<!-- omc-instructions:declined id1,id2 -->`; only a comment by the trusted login counts.
+ *   `<!-- omc-instructions:declined id1,id2 -->`; only a comment by the trusted login counts. The decline holds while
+ *   the rule's line is the one the bot wrote. Once a person writes that line on the branch (adds or edits it), the rule
+ *   is accepted again. Closing a PR leaves its branch as it is, so the bot's own lines do not end the decline.
  *
  * Follows ClickHouse/loom integrations/instructions-ci/README.md (Apache-2.0), where the same rules are kept
  * by hidden markers that only the workflow's identity may write. No code was copied from it.
  */
 
-import { addDeclined, readInstructionsDecisions, updateDeclinedFromReview, writeInstructionsDecisions, type InstructionsDecisions } from './decisions.js';
-import { instructionBlockIds } from './file.js';
-import { listPrComments, listPrNumbers, type PrComment } from './github.js';
-import { BOT_EMAIL, fetchInstructionBranch, hasOrigin, INSTRUCTIONS_BRANCH, runGit, showFile } from './git.js';
+import { addDeclined, readInstructionsDecisions, updateRemoved, writeInstructionsDecisions, type InstructionsDecisions } from './decisions.js';
+import { blockBounds, instructionBlockIds, ruleIdOfLine } from './file.js';
+import { listPrComments, listPrs, type PrComment } from './github.js';
+import { BOT_EMAIL, blameLines, fetchInstructionBranch, hasOrigin, INSTRUCTIONS_BRANCH, runGit, showFile } from './git.js';
 
 const DECLINED_MARKER = /<!-- omc-instructions:declined ([A-Za-z0-9_,-]*) -->/g;
 
@@ -43,6 +45,22 @@ function lastBotCommit(root: string, ref: string): string | null {
 }
 
 /**
+ * The rule ids whose block line a person (not the bot) last wrote on the branch. Blame names the commit that wrote
+ * each line now, so a line the bot wrote and nobody has touched since is not in the set.
+ */
+function personWrittenIds(root: string, branchRef: string, target: string, tip: string): Set<string> {
+  const ids = new Set<string>();
+  const bounds = blockBounds(tip.split('\n'));
+  if (!bounds) return ids;
+  blameLines(root, branchRef, target).forEach((line, index) => {
+    if (index <= bounds.start || index >= bounds.end || line.authorMail === `<${BOT_EMAIL}>`) return;
+    const id = ruleIdOfLine(line.text);
+    if (id !== null) ids.add(id);
+  });
+  return ids;
+}
+
+/**
  * The reviewer decisions for `target` as of now, written to .omc when they changed. Without an origin
  * there is no branch and no PR, so the stored decisions are returned as they are.
  */
@@ -50,19 +68,26 @@ export function syncInstructionDecisions(root: string, target: string): Instruct
   const stored = readInstructionsDecisions(root);
   if (!hasOrigin(root)) return stored;
 
-  let declined = stored.declined;
-  if (fetchInstructionBranch(root)) {
-    const branchRef = `origin/${INSTRUCTIONS_BRANCH}`;
-    const tipIds = instructionBlockIds(showFile(root, branchRef, target) ?? '');
-    const botCommit = lastBotCommit(root, branchRef);
-    const botIds = botCommit ? instructionBlockIds(showFile(root, botCommit, target) ?? '') : [];
-    declined = updateDeclinedFromReview(declined, botIds, tipIds);
-  }
-  for (const number of listPrNumbers(root, 'closed')) {
-    declined = addDeclined(declined, declinedIdsFromComments(listPrComments(root, number), trustedBotLogin()));
+  let closed: string[] = [];
+  for (const pr of listPrs(root, 'closed')) {
+    closed = addDeclined(closed, declinedIdsFromComments(listPrComments(root, pr.number), trustedBotLogin()));
   }
 
-  const next: InstructionsDecisions = { declined };
-  if (next.declined.join('\n') !== stored.declined.join('\n')) writeInstructionsDecisions(root, next);
+  let removed = stored.removed;
+  if (fetchInstructionBranch(root)) {
+    const branchRef = `origin/${INSTRUCTIONS_BRANCH}`;
+    const tip = showFile(root, branchRef, target)?.toString('utf8') ?? '';
+    const tipIds = instructionBlockIds(tip);
+    const botCommit = lastBotCommit(root, branchRef);
+    const botIds = botCommit ? instructionBlockIds(showFile(root, botCommit, target)?.toString('utf8') ?? '') : [];
+    removed = updateRemoved(removed, botIds, tipIds);
+    const written = personWrittenIds(root, branchRef, target, tip);
+    closed = closed.filter((id) => !written.has(id));
+  }
+
+  const next: InstructionsDecisions = { declined: addDeclined(removed, closed), removed };
+  if (next.declined.join('\n') !== stored.declined.join('\n') || next.removed.join('\n') !== stored.removed.join('\n')) {
+    writeInstructionsDecisions(root, next);
+  }
   return next;
 }

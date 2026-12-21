@@ -762,6 +762,22 @@ describe('recovery owner retry deadline', () => {
     expect(persisted?.config.last_recovery).toMatchObject({ recovery_id: 'stuck-recovery', phase: 'failed' });
   });
 
+  it('times out past the deadline with an ordinary owned claim when no refusal settlement is pending', async () => {
+    cwd = mkdtempFixture('runtime-owner-deadline-ordinary-claim-');
+    const teamName = 'deadline-ordinary-claim';
+    await seedElectedUnknownLiveness(teamName, PAST_DEADLINE_MS);
+    const taskPath = absPath(cwd, TeamPaths.taskFile(teamName, '1'));
+    mkdirSync(join(taskPath, '..'), { recursive: true });
+    writeFileSync(taskPath, JSON.stringify({
+      id: '1', subject: 'ordinary claim', description: 'owned before recovery',
+      status: 'in_progress', owner: 'worker-1', version: 1, blocked_by: [], created_at: new Date().toISOString(),
+      claim: { owner: 'worker-1', token: 'ordinary-claim-token', leased_until: '2099-01-01T00:00:00.000Z' },
+    }));
+
+    await expect(execute(teamName)).resolves.toMatchObject({ outcome: 'failed', error: 'recovery_request_timeout' });
+    expect((await readRevisionedTeamConfig(teamName, cwd))?.config.active_recovery).toBeUndefined();
+  });
+
   it('keeps retrying past the deadline when a task record holds a reservation while the phase is still selected', async () => {
     cwd = mkdtempFixture('runtime-owner-deadline-task-reserved-');
     const teamName = 'deadline-task-reserved';

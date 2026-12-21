@@ -8,6 +8,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 import { mcpCommand } from '../mcp-registry.js';
 
 const STUB_PATH = fileURLToPath(new URL('../../__tests__/fixtures/stub-mcp-server.mjs', import.meta.url));
@@ -98,6 +99,7 @@ describe('omc mcp servers, tools and call', () => {
     process.chdir(previousCwd);
     rmSync(root, { recursive: true, force: true });
     vi.unstubAllEnvs();
+    clearSecurityConfigCache();
     vi.restoreAllMocks();
     process.exitCode = undefined;
   });
@@ -172,6 +174,25 @@ describe('omc mcp servers, tools and call', () => {
       writeUserConfig({ socket: { type: 'ws', url: 'ws://127.0.0.1:9/mcp' } });
 
       expect(await run(['call', 'socket', 'echo'])).toBe(2);
+    });
+
+    it('exits 2 for a remote url under OMC_SECURITY=strict and connects to nothing', async () => {
+      let requests = 0;
+      const http = await startHttpServer((_req, res) => {
+        requests += 1;
+        res.statusCode = 500;
+        res.end();
+      });
+      servers.push(http);
+      writeUserConfig({ remote: { url: `http://127.0.0.1:${http.port}/mcp` } });
+      vi.stubEnv('OMC_SECURITY', 'strict');
+      clearSecurityConfigCache();
+
+      expect(await run(['call', 'remote', 'echo'])).toBe(2);
+      expect(await run(['tools', 'remote', '--url', `http://127.0.0.1:${http.port}/mcp`])).toBe(2);
+
+      expect(requests).toBe(0);
+      expect(String(errorSpy.mock.calls[0]?.[0])).toContain('disableRemoteMcp');
     });
 
     it('expands ${VAR} in the url and exits 2 with the variable name when it is unset', async () => {

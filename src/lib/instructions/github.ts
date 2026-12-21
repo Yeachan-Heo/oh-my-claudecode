@@ -38,15 +38,31 @@ function parseJson(text: string): unknown {
   }
 }
 
-/** Numbers of the instruction branch's PRs in `state`. */
-export function listPrNumbers(root: string, state: 'open' | 'closed'): number[] {
-  const parsed = parseJson(runGh(root, ['pr', 'list', '--head', INSTRUCTIONS_BRANCH, '--state', state, '--json', 'number']));
+export interface InstructionPr {
+  number: number;
+  /** The sha of the PR's head commit when the PR was last looked at. */
+  headRefOid: string;
+}
+
+/**
+ * The instruction branch's PRs in `state`, from this repository only. `--head` matches the branch name in every fork
+ * too, so a fork PR with the same branch name is left out.
+ */
+export function listPrs(root: string, state: 'open' | 'closed'): InstructionPr[] {
+  const parsed = parseJson(
+    runGh(root, ['pr', 'list', '--head', INSTRUCTIONS_BRANCH, '--state', state, '--json', 'number,isCrossRepository,headRefOid']),
+  );
   if (!Array.isArray(parsed)) throw new InstructionsError(1, 'gh pr list returned an unexpected shape');
-  return parsed.map((item: { number?: unknown }) => {
-    if (typeof item.number !== 'number' || !Number.isInteger(item.number)) {
+  return parsed.flatMap((item: { number?: unknown; isCrossRepository?: unknown; headRefOid?: unknown }) => {
+    if (
+      typeof item.number !== 'number' ||
+      !Number.isInteger(item.number) ||
+      typeof item.isCrossRepository !== 'boolean' ||
+      typeof item.headRefOid !== 'string'
+    ) {
       throw new InstructionsError(1, 'gh pr list returned an unexpected shape');
     }
-    return item.number;
+    return item.isCrossRepository ? [] : [{ number: item.number, headRefOid: item.headRefOid }];
   });
 }
 

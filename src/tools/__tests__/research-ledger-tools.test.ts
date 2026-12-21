@@ -1,9 +1,22 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { researchLedgerPath, researchLedgerTool } from '../research-ledger-tools.js';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
+
+const readControl = vi.hoisted(() => ({ failWith: undefined as NodeJS.ErrnoException | undefined }));
+
+vi.mock('fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs/promises')>();
+  return {
+    ...actual,
+    readFile: async (...args: Parameters<typeof actual.readFile>) => {
+      if (readControl.failWith) throw readControl.failWith;
+      return actual.readFile(...args);
+    },
+  };
+});
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -57,6 +70,13 @@ describe('research_ledger claim and evidence', () => {
     expect(textOf(await call(claimArgs('run-1', 'second')))).toBe('claimId: c2');
   });
 
+  it('defaults omitted unknowns to an empty list', async () => {
+    const args = claimArgs('run-1', 'first');
+    delete args.unknowns;
+    expect(textOf(await call(args))).toBe('claimId: c1');
+    expect(readLedger('run-1').claims[0].unknowns).toEqual([]);
+  });
+
   it('refuses a claim without counterexampleQueries', async () => {
     const result = await call({ ...claimArgs('run-1', 'first'), counterexampleQueries: [] });
     expect(result.isError).toBe(true);
@@ -64,10 +84,56 @@ describe('research_ledger claim and evidence', () => {
     expect(existsSync(researchLedgerPath('run-1'))).toBe(false);
   });
 
+  it.each(['claim', 'confidence', 'evidenceNeeded', 'sourceConflictPolicy', 'dropCondition', 'verifierChecks'])(
+    'refuses a claim without %s and leaves the ledger unchanged',
+    async (field) => {
+      await call(claimArgs('run-1', 'first'));
+      const before = readFileSync(researchLedgerPath('run-1'), 'utf-8');
+      const args = claimArgs('run-1', 'second');
+      delete args[field];
+      const result = await call(args);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain(field);
+      expect(readFileSync(researchLedgerPath('run-1'), 'utf-8')).toBe(before);
+    },
+  );
+
+  it.each([
+    ['missing claim', (args: Record<string, unknown>) => delete args.claim, 'claim must be a non-empty string'],
+    ['blank claim', (args: Record<string, unknown>) => { args.claim = '   '; }, 'claim must be a non-empty string'],
+    ['blank unknowns element', (args: Record<string, unknown>) => { args.unknowns = ['ok', ' ']; }, 'unknowns[1] must be a non-empty string'],
+    ['blank evidenceNeeded element', (args: Record<string, unknown>) => { args.evidenceNeeded = ['']; }, 'evidenceNeeded[0] must be a non-empty string'],
+    ['blank counterexampleQueries element', (args: Record<string, unknown>) => { args.counterexampleQueries = [' ']; }, 'counterexampleQueries[0] must be a non-empty string'],
+    ['blank verifierChecks element', (args: Record<string, unknown>) => { args.verifierChecks = ['']; }, 'verifierChecks[0] must be a non-empty string'],
+  ])('refuses a claim with %s and leaves the ledger unchanged', async (_, mutate, message) => {
+    await call(claimArgs('run-1', 'first'));
+    const before = readFileSync(researchLedgerPath('run-1'), 'utf-8');
+    const args = claimArgs('run-1', 'second');
+    mutate(args);
+    const result = await call(args);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(message);
+    expect(readFileSync(researchLedgerPath('run-1'), 'utf-8')).toBe(before);
+  });
+
   it('refuses evidence for an unknown claimId', async () => {
     const result = await call(evidenceArgs('run-1', 'c9', 'a', 'support'));
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('unknown claimId c9');
+  });
+
+  it.each([
+    ['claimId', { ...evidenceArgs('run-1', 'c1', 'source a', 'support'), claimId: undefined }],
+    ['confidence', { ...evidenceArgs('run-1', 'c1', 'source a', 'support'), confidence: undefined }],
+    ['source', { ...evidenceArgs('run-1', 'c1', 'source a', 'support'), source: ' ' }],
+    ['verdict', { ...evidenceArgs('run-1', 'c1', 'source a', 'support'), verdict: undefined }],
+  ])('refuses evidence with invalid %s and leaves the ledger unchanged', async (field, args) => {
+    await call(claimArgs('run-1', 'first'));
+    const before = readFileSync(researchLedgerPath('run-1'), 'utf-8');
+    const result = await call(args);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(field);
+    expect(readFileSync(researchLedgerPath('run-1'), 'utf-8')).toBe(before);
   });
 
   it('keeps two parallel evidence calls for the same claim', async () => {
@@ -120,6 +186,32 @@ describe('research_ledger claim and evidence', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain(message);
   });
+
+  it.each([
+    ['missing evidence', JSON.stringify({ claims: [] })],
+    ['non-array evidence', JSON.stringify({ claims: [], evidence: {} })],
+  ])('reports %s as a tool error on claim and leaves the ledger unchanged', async (_, content) => {
+    mkdirSync(dirname(researchLedgerPath('run-1')), { recursive: true });
+    writeFileSync(researchLedgerPath('run-1'), content);
+    const result = await call(claimArgs('run-1', 'first'));
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('ledger.json has an unexpected shape');
+    expect(readFileSync(researchLedgerPath('run-1'), 'utf-8')).toBe(content);
+  });
+
+  it('reports a non-ENOENT ledger read failure and leaves the ledger unchanged', async () => {
+    await call(claimArgs('run-1', 'first'));
+    const before = readFileSync(researchLedgerPath('run-1'), 'utf-8');
+    readControl.failWith = Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+    try {
+      const result = await call(claimArgs('run-1', 'second'));
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('EIO');
+    } finally {
+      readControl.failWith = undefined;
+    }
+    expect(readFileSync(researchLedgerPath('run-1'), 'utf-8')).toBe(before);
+  });
 });
 
 describe('research_ledger researchSessionID', () => {
@@ -146,6 +238,13 @@ describe('research_ledger researchSessionID', () => {
 });
 
 describe('research_ledger evaluate and status', () => {
+  it('returns no claims before the first claim and creates no ledger', async () => {
+    const result = await call({ op: 'evaluate', researchSessionID: 'run-1' });
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toBe('no claims in the ledger');
+    expect(existsSync(researchLedgerPath('run-1'))).toBe(false);
+  });
+
   it('accepts a claim with two supporting entries and leaves a claim without entries uncertain', async () => {
     await call(claimArgs('run-1', 'supported'));
     await call(claimArgs('run-1', 'unsupported'));
@@ -173,6 +272,13 @@ describe('research_ledger evaluate and status', () => {
     const evaluation = readLedger('run-1').claims[0].evaluation as { finalVerdict: string; evaluatedAt: string };
     expect(evaluation.finalVerdict).toBe('accepted');
     expect(Number.isNaN(Date.parse(evaluation.evaluatedAt))).toBe(false);
+  });
+
+  it('returns zero status before the first claim and creates no ledger', async () => {
+    const result = await call({ op: 'status', researchSessionID: 'run-1' });
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toBe('claims: 0, evidence: 0, accepted: 0, rejected: 0, uncertain: 0');
+    expect(existsSync(researchLedgerPath('run-1'))).toBe(false);
   });
 
   it('counts the claims by verdict in status', async () => {

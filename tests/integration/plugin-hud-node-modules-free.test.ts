@@ -39,6 +39,7 @@ function getPluginDistEntrypoints(pluginRoot: string): string[] {
 
   const distEntrypoints = new Set([
     join(pluginRoot, "dist", "hud", "index.js"),
+    join(pluginRoot, "dist", "team", "runtime-v2.js"),
   ]);
   for (const hookScript of hookScripts) {
     const source = readFileSync(join(REPO_ROOT, hookScript), "utf8");
