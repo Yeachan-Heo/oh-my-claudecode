@@ -21,8 +21,24 @@ import { NAMED_ONLY_POINTS as TS_NAMED_ONLY_POINTS } from '../hooks/jev/config.t
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const CLEANUPS = [];
-afterAll(() => {
-  for (const path of CLEANUPS.splice(0)) rmSync(path, { recursive: true, force: true });
+const RETRYABLE_RM_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM']);
+async function removeTempDir(path) {
+  let lastError;
+  // A shadow-mode resolver is a detached child of the hook; it can still be flushing its log when the suite ends.
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      rmSync(path, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+      return;
+    } catch (error) {
+      if (!RETRYABLE_RM_CODES.has(error?.code)) throw error;
+      lastError = error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  throw lastError;
+}
+afterAll(async () => {
+  for (const path of CLEANUPS.splice(0)) await removeTempDir(path);
 });
 function tempDir() {
   const dir = mkdtempSync(join(tmpdir(), 'jev-delegation-'));
@@ -145,7 +161,10 @@ describe('delegation point: Agent hook', { timeout: 180_000 }, () => {
     git('commit', '-q', '-m', 'start');
   });
   afterAll(async () => {
-    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    });
   });
 
   function hookEnv({ logs, omcJev, role, extra = {} }) {
@@ -162,12 +181,14 @@ describe('delegation point: Agent hook', { timeout: 180_000 }, () => {
       const child = spawn(process.execPath, [join(ROOT, 'scripts', 'pre-tool-enforcer.mjs')], { cwd: world.project, env });
       let stdout = '';
       let stderr = '';
-      const timer = setTimeout(() => { child.kill(); reject(new Error('hook: timeout')); }, 90_000);
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, 90_000);
       child.stdout.on('data', (chunk) => { stdout += chunk; });
       child.stderr.on('data', (chunk) => { stderr += chunk; });
-      child.on('error', reject);
+      child.on('error', (error) => { clearTimeout(timer); reject(error); });
       child.on('close', (code) => {
         clearTimeout(timer);
+        if (timedOut) { reject(new Error('hook: timeout')); return; }
         let json = null;
         try { json = JSON.parse(stdout.trim()); } catch { json = null; }
         resolve({ code, stdout, stderr, json });
