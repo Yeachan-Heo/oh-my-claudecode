@@ -710,6 +710,30 @@ function heredocAt(heredocs, start) {
   return index.get(start);
 }
 
+// The words xargs makes of its input: an unquoted blank or newline ends a word, quote characters are removed, and a backslash outside quotes keeps the next character (inside quotes it is an ordinary character, as GNU xargs reads it).
+const xargsWords = (text) => {
+  const words = [];
+  let word = '';
+  let inWord = false;
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote === null && (c === ' ' || c === '\t' || c === '\n')) { if (inWord) words.push(word); word = ''; inWord = false; }
+    else if (quote === null && (c === '"' || c === "'")) { quote = c; inWord = true; }
+    else if (c === quote) quote = null;
+    else if (c === '\\' && quote === null) { word += text[++i] ?? ''; inWord = true; }
+    else { word += c; inWord = true; }
+  }
+  if (inWord) words.push(word);
+  return words;
+};
+
+// The first path under /dev among the words that here-strings and here-documents hand to xargs, read from the directory in force as a feeder's word is.
+const fedDevIn = (texts) => {
+  for (const text of texts) for (const word of xargsWords(text)) { const path = devChangedIn(word); if (path) return path; }
+  return null;
+};
+
 // Findings in a command list. The heredocs of the whole text are looked up by the offset of their redirection.
 function devScanTokens(tokens, heredocs, depth) {
   if (depth > DEV_MAX_DEPTH) return devMentions(tokens) ? { what: 'a nested command', path: '/dev' } : null;
@@ -762,7 +786,8 @@ function devScanTokens(tokens, heredocs, depth) {
       found = devCommand(unwrapped.name, unwrapped.args, fed, depth);
       // the path from the pipe lands at the end of the arguments, or in the place of the replace string of xargs -I
       const piped = unwrapped.replace ? unwrapped.args.map((a) => a.split(unwrapped.replace).join('/dev/\u0000')) : [...unwrapped.args, '/dev/\u0000'];
-      if (!found && unwrapped.xargs && pipeDev && devCommand(unwrapped.name, piped, [], depth)) found = { what: `xargs ${unwrapped.name}`, path: pipeDev };
+      const feedDev = pipeDev ?? (unwrapped.xargs && !found ? fedDevIn(fed) : null); // the path xargs reads from a pipe, or from a here-string or here-document
+      if (!found && unwrapped.xargs && feedDev && devCommand(unwrapped.name, piped, [], depth)) found = { what: `xargs ${unwrapped.name}`, path: feedDev };
       devCwd = inForce;
     }
     // A cd in a pipeline or in the background runs in a subshell, so the directory stays (the last command of a pipeline too: lastpipe is off in a script).
