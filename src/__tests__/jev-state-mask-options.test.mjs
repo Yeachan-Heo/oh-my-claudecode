@@ -1354,6 +1354,14 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('treats extglob groups as data in skipped command bodies', () => {
+    for (const input of [
+      `echo \${x:-$(curl @(one|two) -U user:${SECRET})}`,
+      `bash -c 'echo \${x:-$(curl @(one|two) -U user:${SECRET})}'`,
+      `bash -O extglob -c 'echo \${x:-$(curl @(one|two) -U user:${SECRET})}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('restores command position after an arithmetic for header', () => {
     for (const input of [
       `command $(for ((i=0;i<1;i++)) do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,

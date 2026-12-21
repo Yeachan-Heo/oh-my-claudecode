@@ -883,7 +883,7 @@ function lexShell(text) {
     }
     return k;
   };
-  const recordNestedSubsImpl = (start, end) => {
+  const recordNestedSubsImpl = (start, end, data = false) => {
     if (tooDeep >= 0) return;
     let k = start;
     const pending = [];
@@ -961,6 +961,20 @@ function lexShell(text) {
       if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, end, true); continue; }
       if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, end, true); continue; }
       if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, end, true); continue; }
+      if (ch === '@' || ch === '?' || ch === '*' || ch === '+' || ch === '!') {
+        const next = skipContinuations(k + 1, end);
+        if (next < end && text[next] === '(') {
+          const closeAt = flatCloseParen(next, end, false, false);
+          if (closeAt < end && text[closeAt] === ')') {
+            // Extglob groups are word data: `|` inside `@(one|two)` is not a pipeline, though nested substitutions still count.
+            recordNestedSubs(next + 1, closeAt, true);
+            k = closeAt + 1;
+          } else {
+            k = end;
+          }
+          continue;
+        }
+      }
       if ((ch === '\n' || ch === '\r') && pending.length > 0) {
         marks.push(k, 0);
         if (ch === '\r' && text[k + 1] === '\n') marks.push(k + 1, 0);
@@ -969,7 +983,7 @@ function lexShell(text) {
         continue;
       }
       if (ch === ';' || ch === '&' || ch === '|' || ch === '\n' || ch === '\r') {
-        marks.push(k, 0);
+        if (!data) marks.push(k, 0);
         k++;
         continue;
       }
@@ -1031,7 +1045,7 @@ function lexShell(text) {
   const skipRawSubscript = (at, limit = n, record = true) => withRawDepth(at, limit, () => skipRawSubscriptImpl(at, limit, record));
   const skipRawConditional = (at, limit = n, record = true) => withRawDepth(at, limit, () => skipRawConditionalImpl(at, limit, record));
   const skipRawDoubleQuoted = (at, limit = n, record = true) => withRawDepth(at, limit, () => skipRawDoubleQuotedImpl(at, limit, record));
-  const recordNestedSubs = (start, end) => {
+  const recordNestedSubs = (start, end, data = false) => {
     if (tooDeep >= 0) return;
     if (rawDepth >= LEX_MAX_DEPTH * 2) {
       tooDeep = start;
@@ -1039,7 +1053,7 @@ function lexShell(text) {
     }
     rawDepth++;
     try {
-      recordNestedSubsImpl(start, end);
+      recordNestedSubsImpl(start, end, data);
     } finally {
       rawDepth--;
     }
