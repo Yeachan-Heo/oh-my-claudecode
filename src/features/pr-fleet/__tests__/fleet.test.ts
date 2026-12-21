@@ -627,9 +627,16 @@ describe('PR fleet sweep', () => {
 
   /**
    * `listed` is what the takeover query reports (only numbers matter now), split into pages of `pageSize`; `live` is
-   * the complete label set behind the REST label read and `gh pr edit`. They differ only to test the re-check.
+   * the complete label set behind the REST label read and `gh pr edit`; `escalatedAt` dates each PR's newest
+   * needs-human comment, defaulting to four days ago. They differ only to test the re-checks.
    */
-  function sweepRunner(listed: Map<number, string[]>, live: Map<number, Set<string>>, log: string[][], pageSize = Infinity): GhRunner {
+  function sweepRunner(
+    listed: Map<number, string[]>,
+    live: Map<number, Set<string>>,
+    log: string[][],
+    pageSize = Infinity,
+    escalatedAt: Map<number, string> = new Map(),
+  ): GhRunner {
     const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
     return (args) => {
       log.push(args);
@@ -648,6 +655,10 @@ describe('PR fleet sweep', () => {
         return ok(JSON.stringify([[...(live.get(pr) ?? new Set<string>())].map((name) => ({ name }))]));
       }
       const pr = Number(args[2]);
+      if (cmd === 'pr' && sub === 'view') {
+        const createdAt = escalatedAt.get(pr) ?? new Date(NOW - 4 * DAY).toISOString();
+        return ok(JSON.stringify({ comments: [{ body: NEEDS_HUMAN_MARKER, createdAt }] }));
+      }
       if (cmd === 'pr' && sub === 'edit') {
         const set = live.get(pr) ?? new Set<string>();
         if (args.includes('--remove-label')) set.delete(args[args.indexOf('--remove-label') + 1]);
@@ -661,9 +672,9 @@ describe('PR fleet sweep', () => {
 
   const BOTH = [FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL];
 
-  function run(listed: Map<number, string[]>, live: Map<number, Set<string>>, pageSize?: number) {
+  function run(listed: Map<number, string[]>, live: Map<number, Set<string>>, pageSize?: number, escalatedAt?: Map<number, string>) {
     const log: string[][] = [];
-    const ctx: FleetContext = { stateDir, gh: sweepRunner(listed, live, log, pageSize), settings: SETTINGS, now: NOW, enabled: true };
+    const ctx: FleetContext = { stateDir, gh: sweepRunner(listed, live, log, pageSize, escalatedAt), settings: SETTINGS, now: NOW, enabled: true };
     const outcomes = sweepFleetPrs(ctx, 'o/r');
     return { outcomes, log };
   }
@@ -747,6 +758,16 @@ describe('PR fleet sweep', () => {
 
     expect(outcomes).toEqual([expect.objectContaining({ pr: 91, action: 'skipped' })]);
     expect(live.get(91)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('skips a takeover another state root escalated again, however old this registry says the stop is', () => {
+    writeStopped({ 81: 4 });
+    const live = new Map([[81, new Set(BOTH)]]);
+    // This registry's stop is four days old, but the PR's newest needs-human comment is a second old.
+    const { outcomes } = run(new Map([[81, BOTH]]), live, undefined, new Map([[81, new Date(NOW - 1000).toISOString()]]));
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 81, action: 'skipped' })]);
+    expect(live.get(81)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
   it('keeps omc:takeover when the comment cannot be posted, so the next sweep retries', () => {
@@ -851,6 +872,7 @@ describe('PR fleet registry under concurrent writers', () => {
         return ok(JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 7, title: 'PR 7' }] } } } }]));
       }
       if (args[0] === 'api' && args[1] === '--paginate') return ok(JSON.stringify([labels]));
+      if (args[0] === 'pr' && args[1] === 'view') return ok(JSON.stringify({ comments: [{ body: NEEDS_HUMAN_MARKER, createdAt: new Date(NOW - 4 * DAY).toISOString() }] }));
       if (args[0] === 'pr' && args[1] === 'edit') return ok();
       if (args[0] === 'pr' && args[1] === 'comment') {
         recordOtherPr();

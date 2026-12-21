@@ -508,8 +508,9 @@ function hasFleetLabels(labels: ReadonlySet<string>): boolean {
  * autoReleaseDays: removes omc:takeover, leaves omc:needs-human, and comments
  * once. Candidates are the open takeover PRs whose escalation is older than the
  * limit; the oldest go first, at most AUTO_RELEASE_LIMIT per run. Each
- * candidate's entry and complete label set are read again under its PR lock
- * right before the change, so a rearm that landed since the list wins.
+ * candidate's entry, complete label set and newest needs-human comment are read
+ * again under its PR lock right before the change, so a rearm that landed since
+ * the list wins, and a stop recorded by another state root keeps its full time.
  */
 export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   assertFleetEnabled(ctx);
@@ -558,6 +559,12 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   if (!hasFleetLabels(labels)) {
     return { pr, action: 'skipped', reason: 'labels changed since the list; left alone' };
   }
+  // The stop's age is GitHub's, not this registry's: another state root can have rearmed and escalated again since
+  // this entry was written, and its fresh stop must wait the full period too.
+  const escalatedAt = latestEscalationCommentAt(ctx, repo, pr);
+  if (escalatedAt === null || escalatedAt >= cutoff) {
+    return { pr, action: 'skipped', reason: 'the escalation is newer than this sweep read it; left alone' };
+  }
   // The comment goes first and the label second: if either gh call fails, the PR still carries omc:takeover, so a
   // later sweep lists it and retries. A duplicate comment on retry is harmless; a missing one is not.
   const body = [
@@ -572,6 +579,19 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
     current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
   });
   return { pr, action: 'released', reason: 'stopped longer than the limit' };
+}
+
+/** When the PR's newest needs-human marker comment was written, if any: the remote record of the current stop. */
+function latestEscalationCommentAt(ctx: FleetContext, repo: string, pr: number): number | null {
+  const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
+    run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'comments']),
+    `pr view ${repo}#${pr}`,
+  );
+  const times = (view.comments ?? [])
+    .filter((comment) => (comment.body ?? '').includes(NEEDS_HUMAN_MARKER))
+    .map((comment) => Date.parse(comment.createdAt ?? ''))
+    .filter((ms) => Number.isFinite(ms));
+  return times.length > 0 ? Math.max(...times) : null;
 }
 
 /** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
