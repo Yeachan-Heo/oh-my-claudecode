@@ -12,7 +12,7 @@
  * counts that decide escalation).
  */
 
-import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
@@ -110,6 +110,8 @@ export interface FleetEntry {
   releasedAt: string | null;
   /** True while rearmFleetPr is finishing its label edits; the next round reconciles labels if it failed midway. */
   rearmPending?: boolean;
+  /** True while a sweep's takeover-label removal is in flight; reconciliation restores/deletes the label if it failed midway. */
+  releasePending?: boolean;
   /** True while an escalation is in flight; needsHumanAt stays null until its label and comment complete. */
   escalationPending?: boolean;
   /** PID of the process holding the pending escalation, so a crashed recorder can be recovered safely. */
@@ -140,6 +142,7 @@ const FleetEntrySchema = z.object({
   needsHumanAt: z.string().nullable(),
   releasedAt: z.string().nullable(),
   rearmPending: z.boolean().optional(),
+  releasePending: z.boolean().optional(),
   escalationPending: z.boolean().optional(),
   escalationOwnerPid: z.number().int().optional(),
   escalationOwnerToken: z.string().optional(),
@@ -280,7 +283,20 @@ function armIdentity(entry: Pick<FleetEntry, 'armToken' | 'armedAt'>): string {
   return entry.armToken ?? entry.armedAt;
 }
 
-function escalationOwnerAlive(entry: FleetEntry): boolean {
+function escalationLeasePath(stateDir: string, token: string): string {
+  return join(stateDir, `.pr-fleet-escalation-${token}.lease`);
+}
+
+function createEscalationLease(stateDir: string, token: string): void {
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(escalationLeasePath(stateDir, token), `${process.pid}\n${PROCESS_START_ID ?? ''}\n`);
+}
+
+function releaseEscalationLease(stateDir: string, token: string): void {
+  rmSync(escalationLeasePath(stateDir, token), { force: true });
+}
+
+function escalationOwnerAlive(stateDir: string, entry: FleetEntry): boolean {
   const owner = entry.escalationOwnerPid;
   if (owner === undefined) return false;
   if (owner === process.pid) {
@@ -288,9 +304,12 @@ function escalationOwnerAlive(entry: FleetEntry): boolean {
   }
   if (process.platform === 'linux') {
     const liveStart = readProcessStartId(owner);
-    return entry.escalationOwnerStart !== undefined && liveStart !== undefined && liveStart === entry.escalationOwnerStart;
+    if (entry.escalationOwnerStart === undefined || liveStart === undefined || liveStart !== entry.escalationOwnerStart) return false;
+  } else if (!isProcessAlive(owner)) {
+    return false;
   }
-  return isProcessAlive(owner);
+  if (entry.escalationOwnerToken === undefined) return true;
+  return existsSync(escalationLeasePath(stateDir, entry.escalationOwnerToken));
 }
 
 function markRearmPending(ctx: FleetContext, key: string): string | undefined {
@@ -345,6 +364,17 @@ function removeStaleNeedsHumanLabel(ctx: FleetContext, repo: string, pr: number,
     throw new FleetError('PR fleet stop-label cleanup did not converge across concurrent updates');
   }
   for (const arm of ownedRepairArms) clearRearmPending(ctx, key, arm);
+}
+
+function reconcileReleasePending(ctx: FleetContext, repo: string, pr: number, key: string): void {
+  reconcileTakeoverLabel(ctx, repo, pr, key);
+  withFleetStateLock(ctx, () => {
+    const state = readFleetState(ctx.stateDir);
+    const current = state.prs[key];
+    if (!current?.releasePending) return;
+    delete current.releasePending;
+    writeFleetState(ctx.stateDir, state);
+  });
 }
 
 function reconcileTakeoverLabel(ctx: FleetContext, repo: string, pr: number, key: string): void {
@@ -437,11 +467,11 @@ function escalate(ctx: FleetContext, entry: FleetEntry): boolean {
 
 function recoverPendingEscalation(ctx: FleetContext, repo: string, pr: number, key: string, preserveOnError = false): FleetEntry | undefined {
   const snapshot = readFleetState(ctx.stateDir).prs[key];
-  if (!snapshot?.escalationPending || escalationOwnerAlive(snapshot)) return undefined;
+  if (!snapshot?.escalationPending || escalationOwnerAlive(ctx.stateDir, snapshot)) return undefined;
   const claimed = withFleetStateLock(ctx, () => {
     const state = readFleetState(ctx.stateDir);
     const current = state.prs[key];
-    if (!current?.escalationPending || escalationOwnerAlive(current)) return undefined;
+    if (!current?.escalationPending || escalationOwnerAlive(ctx.stateDir, current)) return undefined;
     current.escalationOwnerPid = process.pid;
     const token = randomUUID();
     ACTIVE_ESCALATION_TOKENS.add(token);
@@ -449,6 +479,7 @@ function recoverPendingEscalation(ctx: FleetContext, repo: string, pr: number, k
     if (PROCESS_START_ID !== undefined) current.escalationOwnerStart = PROCESS_START_ID;
     else delete current.escalationOwnerStart;
     writeFleetState(ctx.stateDir, state);
+    createEscalationLease(ctx.stateDir, token);
     return current;
   });
   if (!claimed) return undefined;
@@ -521,7 +552,10 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
     }
     throw error;
   } finally {
-    if (ownerToken !== undefined) ACTIVE_ESCALATION_TOKENS.delete(ownerToken);
+    if (ownerToken !== undefined) {
+      ACTIVE_ESCALATION_TOKENS.delete(ownerToken);
+      releaseEscalationLease(ctx.stateDir, ownerToken);
+    }
   }
 }
 
@@ -580,6 +614,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       }
     }
   } else {
+    if (existing.releasePending) reconcileReleasePending(ctx, input.repo, input.pr, key);
     if (existing.rearmPending) reconcilePendingRearm(ctx, input.repo, input.pr, key);
     recoverPendingEscalation(ctx, input.repo, input.pr, key, true);
   }
@@ -625,6 +660,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       else delete current.escalationOwnerStart;
       current.escalationPendingAt = iso(ctx.now);
       writeFleetState(ctx.stateDir, state);
+      createEscalationLease(ctx.stateDir, token);
       return { claimed: true, entry: current };
     });
     if (!claimed.claimed || !claimed.entry) return claimed.entry ?? entry;
@@ -854,7 +890,15 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   for (const pr of listed) {
     const key = prKey(repo, pr.number);
     const entry = state.prs[key];
-    if (entry?.escalationPending && !escalationOwnerAlive(entry)) {
+    if (entry?.releasePending) {
+      try {
+        reconcileReleasePending(ctx, repo, pr.number, key);
+        recoveredAny = true;
+      } catch (error) {
+        if (!(error instanceof FleetError)) throw error;
+      }
+    }
+    if (entry?.escalationPending && !escalationOwnerAlive(ctx.stateDir, entry)) {
       try {
         if (recoverPendingEscalation(ctx, repo, pr.number, key, true)) recoveredAny = true;
       } catch (error) {
@@ -871,9 +915,10 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   }
   const repoPrefix = `${normalizedRepoKey(repo)}#`;
   for (const [key, entry] of Object.entries(state.prs)) {
-    if (!key.startsWith(repoPrefix) || listedNumbers.has(entry.pr) || !entry.rearmPending) continue;
+    if (!key.startsWith(repoPrefix) || listedNumbers.has(entry.pr) || (!entry.rearmPending && !entry.releasePending)) continue;
     try {
-      reconcilePendingRearm(ctx, repo, entry.pr, key);
+      if (entry.releasePending) reconcileReleasePending(ctx, repo, entry.pr, key);
+      if (readFleetState(ctx.stateDir).prs[key]?.rearmPending) reconcilePendingRearm(ctx, repo, entry.pr, key);
       recoveredAny = true;
     } catch (error) {
       if (!(error instanceof FleetError)) throw error;
@@ -925,25 +970,39 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
         outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left armed' });
         continue;
       }
+      const prepared = withFleetStateLock(ctx, () => {
+        const current = readFleetState(ctx.stateDir);
+        const entry = current.prs[key];
+        if (!releaseStillValid(entry, candidate.expected)) return false;
+        current.prs[key] = { ...entry, releasePending: true };
+        writeFleetState(ctx.stateDir, current);
+        return true;
+      });
+      if (!prepared) {
+        outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left armed' });
+        continue;
+      }
       editLabel(ctx, repo, candidate.pr, '--remove-label', FLEET_TAKEOVER_LABEL);
 
       const committed = withFleetStateLock(ctx, () => {
         const current = readFleetState(ctx.stateDir);
         const entry = current.prs[key];
         if (!releaseStillValid(entry, candidate.expected)) return { released: false, entry };
-        current.prs[key] = { ...entry, takeover: false, releasedAt: iso(ctx.now) };
+        const next: FleetEntry = { ...entry, takeover: false, releasedAt: iso(ctx.now) };
+        delete next.releasePending;
+        current.prs[key] = next;
         writeFleetState(ctx.stateDir, current);
-        return { released: true, entry: current.prs[key] };
+        return { released: true, entry: next };
       });
       if (!committed.released) {
         if (committed.entry && !sameEscalation(committed.entry, candidate.expected)) {
           // A rearm or newer release landed after this stale sweep passed its checks: honor the latest takeover state.
-          const latest = readFleetState(ctx.stateDir).prs[key];
-          if (latest?.takeover === true) {
-            reconcileTakeoverLabel(ctx, repo, candidate.pr, key);
-          }
+          reconcileReleasePending(ctx, repo, candidate.pr, key);
           outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left armed' });
         } else {
+          if (readFleetState(ctx.stateDir).prs[key]?.releasePending) {
+            reconcileReleasePending(ctx, repo, candidate.pr, key);
+          }
           outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'takeover already released' });
         }
         continue;

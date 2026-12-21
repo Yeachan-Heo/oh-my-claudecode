@@ -288,12 +288,37 @@ describe('PR fleet record', () => {
       escalationPendingAt: new Date(at).toISOString(),
     };
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    writeFileSync(join(stateDir, '.pr-fleet-escalation-other-live-process.lease'), `live\n`);
 
     const entry = record(fake.runner, 8, 'progress', at + 1000);
 
     expect(entry.needsHumanAt).toBeNull();
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
     expect(readFleetState(stateDir).prs['o/r#12'].escalationPending).toBe(true);
+  });
+
+  it('recovers a foreign pending escalation whose operation lease was released', () => {
+    const startId = linuxProcessStartId(process.ppid);
+    if (!startId) return;
+    const fake = fakeGh();
+    const at = Date.now();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress', at);
+    const state = readFleetState(stateDir);
+    state.prs['o/r#12'] = {
+      ...state.prs['o/r#12'],
+      rounds: 8,
+      escalationPending: true,
+      escalationOwnerPid: process.ppid,
+      escalationOwnerToken: 'abandoned-foreign-process',
+      escalationOwnerStart: startId,
+      escalationPendingAt: new Date(at).toISOString(),
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+
+    const entry = record(fake.runner, 9, 'progress', at + 1000);
+
+    expect(entry.needsHumanAt).toBe(new Date(at).toISOString());
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
   it('recovers a pending escalation whose foreign PID was reused', () => {
@@ -1742,6 +1767,44 @@ describe('PR fleet sweep', () => {
     expect(readFleetState(stateDir).prs['o/r#95'].takeover).toBe(false);
     expect(readFleetState(stateDir).prs['o/r#95'].rearmPending).toBeUndefined();
     expect([...(live.get(95) ?? [])]).toEqual([FLEET_NEEDS_HUMAN_LABEL]);
+  });
+
+  it('persists release intent before removal so a racing rearm survives a final write timeout', () => {
+    writeStopped({ 91: 4 });
+    const live = new Map([[91, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[91, BOTH]]), live, []);
+    const healthy = sweepRunner(new Map(), live, []);
+    const path = join(stateDir, 'pr-fleet.json');
+    let held: ReturnType<typeof acquireFileLockSync> = null;
+    let raced = false;
+    const runner: GhRunner = (args) => {
+      const removeTakeover = args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_TAKEOVER_LABEL);
+      if (!raced && removeTakeover) {
+        raced = true;
+        rearmFleetPr({ stateDir, gh: base, settings: SETTINGS, now: NOW + 1000, enabled: true }, 'o/r', 91);
+        held = acquireFileLockSync(lockPathFor(path));
+      }
+      return base(args);
+    };
+
+    try {
+      expect(() => sweepFleetPrs(
+        { stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true, stateLockTimeoutMs: 50 }, 'o/r',
+      )).toThrow(/Failed to acquire file lock/);
+    } finally {
+      releaseFileLockSync(held!);
+    }
+    expect(raced).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#91']).toMatchObject({ takeover: true, releasePending: true });
+    expect(live.get(91)?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
+
+    sweepFleetPrs({ stateDir, gh: healthy, settings: SETTINGS, now: NOW + 5000, enabled: true }, 'o/r');
+    const recovered = readFleetState(stateDir).prs['o/r#91'];
+    expect(recovered.takeover).toBe(true);
+    expect(recovered.releasePending).toBeUndefined();
+    expect(recovered.rearmPending).toBeUndefined();
+    expect(live.get(91)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
   it('retains a repair after takeover-label loop exhaustion and recovers on a healthy sweep', () => {
