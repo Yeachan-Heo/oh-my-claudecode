@@ -6,9 +6,9 @@
 // Default --date: the last completed UTC day, so its seven-day window is complete.
 // Default FILE: repo-health/<repository-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
-// <repository-id> follows the repository gh queries: GH_REPO when set, else the Git top-level directory name and
-// a short hash of its path, so repositories that share one workspace state root keep separate series.
-// The collector prints the written file on success.
+// <repository-id> follows the repository gh queries: GH_REPO (with GH_HOST when the target is unqualified) when set,
+// else the Git top-level directory name and a short hash of its path, so repositories that share one workspace
+// state root keep separate series. The collector prints the written file on success.
 // Merge windows are UTC days: the 7 days that end on --date.
 // A rerun for a date that already has a row replaces that row atomically, so one date stays one sample.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
@@ -78,10 +78,18 @@ function repositoryRoot(directory) {
   return resolve(directory);
 }
 
+// The GH_REPO target gh will use; an unqualified target takes its host from GH_HOST when that is set.
+function ghTarget() {
+  const ghRepo = process.env.GH_REPO?.trim();
+  if (!ghRepo) return null;
+  const host = process.env.GH_HOST?.trim();
+  return ghRepo.split('/').length < 3 && host ? `${host}/${ghRepo}` : ghRepo;
+}
+
 // The series identity follows the repository gh queries: GH_REPO overrides the local checkout.
 function seriesIdentity(directory) {
-  const ghRepo = process.env.GH_REPO?.trim();
-  if (ghRepo) return { key: `gh:${ghRepo}`, name: ghRepo.replace(/[^a-zA-Z0-9_-]+/g, '_') };
+  const target = ghTarget();
+  if (target) return { key: `gh:${target}`, name: target.replace(/[^a-zA-Z0-9_-]+/g, '_') };
   const root = repositoryRoot(directory);
   return { key: root, name: basename(root) };
 }

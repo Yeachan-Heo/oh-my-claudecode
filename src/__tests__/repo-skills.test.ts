@@ -79,6 +79,13 @@ const ODD_MERGED_AND_OPEN_PRS = [
   { number: 33, state: 'OPEN', createdAt: '2026-12-15T00:00:00Z', mergedAt: null },
 ];
 
+// 28 h and 10 h to merge: the unsorted even durations average to 19.
+const EVEN_MERGED_AND_OPEN_PRS = [
+  { number: 40, state: 'MERGED', createdAt: '2026-12-11T00:00:00Z', mergedAt: '2026-12-12T04:00:00Z' },
+  { number: 41, state: 'MERGED', createdAt: '2026-12-10T00:00:00Z', mergedAt: '2026-12-10T10:00:00Z' },
+  { number: 42, state: 'OPEN', createdAt: '2026-12-15T00:00:00Z', mergedAt: null },
+];
+
 const MERGED_AND_OPEN_PRS = [
   // merged exactly at the inclusive window start: 12 h to merge, counted
   { number: 19, state: 'MERGED', createdAt: '2026-12-09T12:00:00Z', mergedAt: '2026-12-10T00:00:00Z' },
@@ -134,7 +141,7 @@ esac
 function runCollector(fakeDir: string, args: string[]) {
   return spawnSync(process.execPath, [COLLECTOR, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, GH_REPO: '', PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
+    env: { ...process.env, GH_HOST: '', GH_REPO: '', PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
   });
 }
 
@@ -185,6 +192,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
   let okDir: string;
   let mergedDir: string;
   let oddDir: string;
+  let evenDir: string;
   let noLogDir: string;
   let failDir: string;
 
@@ -193,6 +201,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     okDir = join(root, 'gh-open');
     mergedDir = join(root, 'gh-merged');
     oddDir = join(root, 'gh-odd');
+    evenDir = join(root, 'gh-even');
     noLogDir = join(root, 'gh-no-log');
     failDir = join(root, 'gh-fail');
     writeFakeGh(okDir, { open: THREE_OPEN_PRS, merged: [] });
@@ -203,6 +212,10 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     writeFakeGh(oddDir, {
       open: ODD_MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'OPEN'),
       merged: ODD_MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'MERGED'),
+    });
+    writeFakeGh(evenDir, {
+      open: EVEN_MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'OPEN'),
+      merged: EVEN_MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'MERGED'),
     });
     writeFakeGh(failDir, null);
     writeFakeGh(noLogDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, false);
@@ -246,6 +259,13 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = runCollector(oddDir, ['--out', out, '--date', '2026-12-16']);
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,3,12,2']);
+  });
+
+  it('averages the middle pair of an even number of unsorted merge durations', () => {
+    const out = join(root, 'even.csv');
+    const result = runCollector(evenDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,19,2']);
   });
 
   it('bounds the merged search at the requested window end', () => {
@@ -297,7 +317,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
       cwd: sub,
       encoding: 'utf8',
-      env: { ...process.env, GH_REPO: '', OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
     const series = repositorySeries(join(repo, '.omc'), repo);
@@ -319,7 +339,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const runIn = (repo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
       cwd: repo,
       encoding: 'utf8',
-      env: { ...process.env, GH_REPO: '', OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     const runs = repos.map(runIn);
     for (const run of runs) expect(run.status, run.stderr).toBe(0);
@@ -335,7 +355,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const stateDir = join(root, 'gh-repo-state');
     const run = (repo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
       encoding: 'utf8',
-      env: { ...process.env, GH_REPO: repo, OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, GH_HOST: '', GH_REPO: repo, OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     const one = run('alpha/one');
     const two = run('beta/two');
@@ -344,6 +364,24 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(one.stdout.trim()).not.toBe(two.stdout.trim());
     expect(one.stdout).toContain('alpha_one-');
     expect(two.stdout).toContain('beta_two-');
+    for (const runResult of [one, two]) {
+      expect(readRows(runResult.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    }
+  });
+
+  it('keys the default series by GH_HOST for an unqualified GH_REPO', () => {
+    const stateDir = join(root, 'gh-host-state');
+    const run = (host: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_REPO: 'alpha/one', GH_HOST: host, OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const one = run('ghe.one');
+    const two = run('ghe.two');
+    expect(one.status, one.stderr).toBe(0);
+    expect(two.status, two.stderr).toBe(0);
+    expect(one.stdout.trim()).not.toBe(two.stdout.trim());
+    expect(one.stdout).toContain('ghe_one_alpha_one-');
+    expect(two.stdout).toContain('ghe_two_alpha_one-');
     for (const runResult of [one, two]) {
       expect(readRows(runResult.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     }
@@ -361,7 +399,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const out = join(root, 'standalone.csv');
     const result = spawnSync(process.execPath, [join(skillRoot, 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'], {
       encoding: 'utf8',
-      env: { ...process.env, GH_REPO: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
@@ -382,6 +420,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
         CLAUDE_SKILL_DIR: '',
         CLAUDE_PLUGIN_ROOT: plugin,
         OMC_PLUGIN_ROOT: '',
+        GH_HOST: '',
         GH_REPO: '',
         PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
       },
@@ -397,7 +436,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const out = join(root, 'missing-helper.csv');
     const result = spawnSync(process.execPath, [join(skillRoot, 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'], {
       encoding: 'utf8',
-      env: { ...process.env, GH_REPO: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('shared helper not found: atomic-write.mjs');
@@ -418,7 +457,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const before = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
     const result = spawnSync(process.execPath, [COLLECTOR, '--out', out], {
       encoding: 'utf8',
-      env: { ...process.env, GH_REPO: '', TZ: 'Pacific/Kiritimati', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', TZ: 'Pacific/Kiritimati', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     const after = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
     expect(result.status, result.stderr).toBe(0);

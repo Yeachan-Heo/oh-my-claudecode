@@ -13,7 +13,7 @@ Analyze the repository's health metrics over time and report what matters most. 
 
 ## Data
 
-- The metrics series is `repo-health/<repository-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. `<repository-id>` follows the repository gh queries: a `GH_REPO` target when that variable is set, otherwise the repository directory name plus a short hash of its absolute path. Repositories that share one workspace state root keep separate series. The collector prints the file it wrote.
+- The metrics series is `repo-health/<repository-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. `<repository-id>` follows the repository gh queries: a `GH_REPO` target (`GH_HOST` included when the target is unqualified) when that variable is set, otherwise the repository directory name plus a short hash of its absolute path. Repositories that share one workspace state root keep separate series. The collector prints the file it wrote.
 - Append a row with:
   ```bash
   for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/repo-health" "${OMC_PLUGIN_ROOT:-}/skills/repo-health"; do [ -f "$H/scripts/collect-metrics.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
