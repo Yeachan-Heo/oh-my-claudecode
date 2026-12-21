@@ -528,7 +528,7 @@ describe('repair prompts and keyword detection', () => {
   it('control: the same detector does name a mode for a prompt that carries a keyword', () => {
     const cwd = makeRepo('keywords-control');
     const raw = execFileSync(process.execPath, [KEYWORD_DETECTOR], {
-      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: 'sess-keywords', prompt: 'ultrawork fix the parser' }),
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: 'sess-keywords', prompt: 'ralph: fix the cron in src/cron.ts.\nRead the workflow docs first.' }),
       encoding: 'utf-8',
       env: { PATH: process.env.PATH ?? '', HOME: cwd },
       timeout: 30000,

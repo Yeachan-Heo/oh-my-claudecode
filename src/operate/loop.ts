@@ -99,12 +99,12 @@ function socketOf(state: OperateState): string | undefined {
 }
 
 /**
- * Checks the link before a key is sent: the marker still names the session, the pane pid is the saved one, and claude
- * still runs in the pane. A pane that shows its shell would take the text as shell commands. Returns the reason to stop,
- * or null when the send may go ahead.
+ * Checks the link before a key is sent: the marker still names the session, the pane pid is the saved one (unless
+ * `checkPid` is false), and claude still runs in the pane. A pane that shows its shell would take the text as shell
+ * commands. Returns the reason to stop, or null when the send may go ahead.
  */
-function sendProblem(state: OperateState, omcRoot: string): string | null {
-  const check = verifySessionLink(omcRoot, linkOf(state));
+function sendProblem(state: OperateState, omcRoot: string, options: { checkPid?: boolean } = {}): string | null {
+  const check = verifySessionLink(omcRoot, linkOf(state), options);
   if (!check.ok) return check.reason;
   const running = providerRunningInPane(state.paneId, socketOf(state));
   if (running === true) return null;
@@ -246,8 +246,9 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
       saveOperateState(options.omcRoot, state);
       // Give the resumed session time to draw its prompt before the continuation is typed in.
       await clock.sleep(pollMs);
-      // The continuation is a send like any other: the respawned pane must still run claude before it gets text.
-      const continuationProblem = sendProblem(state, options.omcRoot);
+      // The continuation is a send like any other. The pid saved before the respawn is stale by construction, and tmux may
+      // not report a dead pane by pid, so the marker and the claude check decide here, as for the restart itself.
+      const continuationProblem = sendProblem(state, options.omcRoot, { checkPid: false });
       if (continuationProblem !== null) return finish('blocked', continuationProblem);
       const sent = sendToPaneOutcome(state.paneId, REPAIR_PROMPTS.pane_dead, true, socketOf(state));
       state.lastSend = sent;
