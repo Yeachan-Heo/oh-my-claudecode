@@ -29,6 +29,7 @@ import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
+import { recordClientCapabilities } from '../secrets/probe.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
@@ -157,6 +158,10 @@ async function main() {
   const unknownGroups = parseEnabledGroups(process.env.OMC_ENABLE_TOOLS).unknown;
   if (unknownGroups.length > 0) {
     console.error(`OMC_ENABLE_TOOLS: unknown tool group(s) ignored: ${unknownGroups.join(', ')}`);
+  }
+  // Owner probe (OMC_SECRETS_PROBE=1): the capabilities that the client declares are recorded (scripts/secret-probe.mjs).
+  if (process.env.OMC_SECRETS_PROBE === '1') {
+    server.oninitialized = () => recordClientCapabilities(server.getClientCapabilities());
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);

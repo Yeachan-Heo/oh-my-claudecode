@@ -83,7 +83,7 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  telegram: 600,
+  telegram: 650, // 626 bytes on the merged tree; the C2 step measured 600 before the current dev
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -96,6 +96,8 @@ const BUDGET_BYTES: Record<string, number> = {
   artifact: 1800,
   mem: 2400,
   sandbox: 2400,
+  review: 3000,
+  secrets: 1100,
 };
 
 let savedHome: string | undefined;

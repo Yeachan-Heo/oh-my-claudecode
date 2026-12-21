@@ -44,6 +44,8 @@ export const TOOL_CATEGORIES = {
   ARTIFACT: 'artifact',
   MEM: 'mem',
   SANDBOX: 'sandbox',
+  REVIEW: 'review',
+  SECRETS: 'secrets',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

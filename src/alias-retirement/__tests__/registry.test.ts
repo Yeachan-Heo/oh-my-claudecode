@@ -64,7 +64,7 @@ describe('alias-retirement registry', () => {
     }
   });
 
-  it('built-in loader exposes 124 entries (122 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+  it('built-in loader exposes 125 entries (123 canonical + 2 aliases) after the 5.0.0 retirement', () => {
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -131,10 +131,12 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 121 -> 122 canonical when webchat shipped as a real skill
     // directory; an addition, not an alias retirement.
-    expect(all).toHaveLength(124);
+    // Raised 122 -> 123 canonical when extragoal (external review gate) shipped
+    // as a real skill directory; an addition, not an alias retirement.
+    expect(all).toHaveLength(125);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(122);
+    expect(canonical).toHaveLength(123);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

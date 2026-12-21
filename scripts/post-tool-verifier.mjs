@@ -31,6 +31,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
 import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
@@ -1370,24 +1371,41 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
   composed.savings.push(saving(Buffer.byteLength(text, 'utf8')));
 }
 
+// The masking literals of the stored secrets (secret-mask.mjs) while the secrets group is on; none otherwise. A store that cannot
+// be read gives none: no value can be known from it.
+async function loadSecretLiterals() {
+  if (!process.env.OMC_ENABLE_TOOLS) return [];
+  try {
+    const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return [];
+    const store = await import('./lib/secret-store.mjs');
+    const { secretMaskLiterals } = await import('./lib/secret-mask.mjs');
+    return secretMaskLiterals(store.loadEntries(store.secretsDir()));
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Composes what the hook returns beside its analysis, in a fixed order. (1) The text of the content rules (OMC_CONTENT_RULES) is
  * added to the message; the rules read the original result, which the caller passes in `contentRules` already matched. (2) With
- * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result. (3) The replacement of the
- * tool result is present only when masking changed something. (4) With OMC_COMPRESS_OUTPUT the masked result is cut (see
+ * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result; the stored secret `literals`
+ * (secret-mask.mjs) are masked whenever there are any, with the credential patterns off unless that switch is on. (3) The replacement
+ * of the tool result is present only when this masking changed something. (4) With OMC_COMPRESS_OUTPUT the masked result is cut (see
  * compressResult) after masking. Each part is skipped on its own failure, with a notice and a log row, and the other parts still
  * apply: a failed cut keeps the result as it was. Returns `{ message, updatedToolOutput, rows, savings }`; `rows` are the redaction
  * log rows and `savings` the savings log rows, both written by the caller. A tool in NO_REPLACE keeps its result and gets a notice
  * instead. `contentRules` is `{ text, commit }` or null; commit runs once the text is part of the message. `stateRoot` is the OMC
  * state root, needed by `on` mode.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, literals = [] } = {}) {
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
   const composed = { message: text, updatedToolOutput: undefined, rows: [], savings: [] };
   const redactOn = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
+  const maskOn = redactOn || literals.length > 0;
   const mode = compressMode();
-  if (!redactOn && !mode) return composed;
+  if (!maskOn && !mode) return composed;
 
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
@@ -1395,19 +1413,23 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   // Masking serves the replacement and the cut: the cut text and its stored original hold only masked text.
   let masked = null;
   try {
-    masked = redactToolResponse(toolName, rawResponse, { budgetMs });
-    if (redactOn && NO_REPLACE.has(toolName)) {
-      if (masked.changed) {
+    masked = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns: redactOn || Boolean(mode) });
+    // With the redact switch off the replacement masks the stored literals only; the patterns above serve the cut.
+    const replacement = !redactOn && mode && maskOn
+      ? redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns: false })
+      : masked;
+    if (maskOn && NO_REPLACE.has(toolName)) {
+      if (replacement.changed) {
         notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
-        composed.rows.push({ tool_name: toolName, size: masked.chars, reason: 'no-replace' });
+        composed.rows.push({ tool_name: toolName, size: replacement.chars, reason: 'no-replace' });
       }
-    } else if (redactOn) {
-      if (masked.unscanned > 0) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
-      if (masked.changed) composed.updatedToolOutput = masked.value;
+    } else if (maskOn) {
+      if (replacement.unscanned > 0) composed.rows.push({ tool_name: toolName, size: replacement.unscanned, reason: 'budget' });
+      if (replacement.changed) composed.updatedToolOutput = replacement.value;
     }
   } catch {
     masked = null;
-    if (redactOn) {
+    if (maskOn) {
       notices.push(REDACT_FAILED_NOTICE);
       composed.rows.push({ tool_name: toolName, reason: 'error' });
     }
@@ -1421,9 +1443,10 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   }
 
-  if (redactOn) {
+  if (maskOn) {
     try {
-      composed.message = maskHighConfidenceSecrets(text);
+      const maskedText = maskSecretLiterals(text, literals);
+      composed.message = redactOn ? maskHighConfidenceSecrets(maskedText) : maskedText;
     } catch {
       if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
     }
@@ -1704,7 +1727,7 @@ async function main() {
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
           : '',
       ),
-      { contentRules, stateRoot: stateRootForCompose },
+      { contentRules, stateRoot: stateRootForCompose, literals: await loadSecretLiterals() },
     );
 
     const response = { continue: true };
