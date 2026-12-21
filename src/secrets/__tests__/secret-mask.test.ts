@@ -1,0 +1,86 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import * as store from '../../../scripts/lib/secret-store.mjs';
+import { maskSecretLiterals, secretMaskLiterals } from '../../../scripts/lib/secret-mask.mjs';
+
+// A stored value never reaches the model: the PostToolUse hook replaces it, and its base64, hex and URL-encoded forms, in the
+// output of a tool. The hook process is the real script; the store is in a temporary OMC_HOME.
+const VALUE = 'sk-mask-value/+=42';
+const POST = join(import.meta.dirname, '../../../scripts/post-tool-verifier.mjs');
+
+let home: string;
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'secret-mask-'));
+  store.setSecret(join(home, 'omc', 'secrets'), { name: 'MASK_KEY', kind: 'env', value: VALUE, allowedHosts: [] });
+});
+
+afterEach(() => {
+  rmSync(home, { recursive: true, force: true });
+});
+
+describe('the masking literals', () => {
+  it('holds the value and its base64, hex and URL-encoded forms', () => {
+    const literals = secretMaskLiterals(store.loadEntries(join(home, 'omc', 'secrets')));
+    expect(literals).toContain(VALUE);
+    expect(literals).toContain(Buffer.from(VALUE).toString('base64'));
+    expect(literals).toContain(Buffer.from(VALUE).toString('hex'));
+    expect(literals).toContain(encodeURIComponent(VALUE));
+  });
+
+  it('masks every form in a text, and leaves the rest of the text alone', () => {
+    const entry = { name: 'A_KEY', kind: 'env', value: VALUE, allowedHosts: [], updatedAt: '' };
+    const literals = secretMaskLiterals([entry]);
+    const text = `raw ${VALUE} b64 ${Buffer.from(VALUE).toString('base64')} hex ${Buffer.from(VALUE).toString('hex')} keep this`;
+    expect(maskSecretLiterals(text, literals)).toBe('raw [REDACTED] b64 [REDACTED] hex [REDACTED] keep this');
+  });
+
+  it('skips a value shorter than four characters, which would mask ordinary text', () => {
+    const short = { name: 'S_KEY', kind: 'env', value: 'abc', allowedHosts: [], updatedAt: '' };
+    expect(secretMaskLiterals([short])).toEqual([]);
+  });
+});
+
+describe('PostToolUse with secrets stored', () => {
+  function postHook(toolResponse: Record<string, unknown>, enable: boolean): Record<string, unknown> {
+    const raw = execFileSync('node', [POST], {
+      cwd: home,
+      input: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'env' }, tool_response: toolResponse, session_id: 'sess-mask', cwd: home }),
+      encoding: 'utf8',
+      env: {
+        ...(process.env as Record<string, string>),
+        HOME: home,
+        USERPROFILE: home,
+        OMC_HOME: join(home, 'omc'),
+        OMC_STATE_DIR: '',
+        CLAUDE_PLUGIN_ROOT: '',
+        DISABLE_OMC: '',
+        OMC_SKIP_HOOKS: '',
+        OMC_REDACT_TOOL_OUTPUT: '',
+        OMC_ENABLE_TOOLS: enable ? 'secrets' : '',
+      },
+      timeout: 20_000,
+    });
+    return JSON.parse(raw);
+  }
+
+  it('replaces the value and its base64 form in stdout, and keeps the other fields', () => {
+    const b64 = Buffer.from(VALUE).toString('base64');
+    const out = postHook({ stdout: `secret=${VALUE} enc=${b64}`, stderr: 'warning kept', interrupted: false, isImage: false }, true);
+    const replaced = (out.hookSpecificOutput as { updatedToolOutput: { stdout: string; stderr: string; interrupted: boolean; isImage: boolean } }).updatedToolOutput;
+    expect(replaced.stdout).toBe('secret=[REDACTED] enc=[REDACTED]');
+    expect(replaced.stderr).toBe('warning kept');
+    expect(replaced.interrupted).toBe(false);
+    expect(replaced.isImage).toBe(false);
+    expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
+  it('leaves the result as it is while the secrets group is off and the redaction switch is off', () => {
+    const out = postHook({ stdout: `secret=${VALUE}`, stderr: '', interrupted: false, isImage: false }, false);
+    const specific = (out.hookSpecificOutput ?? {}) as { updatedToolOutput?: unknown };
+    expect(specific.updatedToolOutput).toBeUndefined();
+  });
+});

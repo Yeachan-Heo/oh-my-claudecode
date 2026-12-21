@@ -794,6 +794,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SECRETS_PROBE",
+      "class": "public"
+    },
+    {
       "name": "OMC_SECURITY",
       "class": "internal"
     },
@@ -844,6 +848,10 @@
     {
       "name": "OMC_SLACK_WEBHOOK_URL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
     },
     {
       "name": "OMC_STATE_DIR",
@@ -1096,6 +1104,14 @@
     {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TOOLS_HTTP_ALLOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOLS_HTTP_TOKEN",
+      "class": "public"
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",

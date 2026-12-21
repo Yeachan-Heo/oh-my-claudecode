@@ -1,0 +1,104 @@
+import { EventEmitter } from 'node:events';
+import { describe, expect, it } from 'vitest';
+import { readHiddenValue } from '../prompt.js';
+
+// readHiddenValue reads one line from a terminal without echo. These tests drive it with a fake terminal: the keys a person
+// presses arrive as data events, and the terminal may end, close or fail before the line ends.
+class FakeTty extends EventEmitter {
+  isTTY = true;
+  isRaw = false;
+  setRawMode(flag: boolean): this {
+    this.isRaw = flag;
+    return this;
+  }
+  resume(): this {
+    return this;
+  }
+  pause(): this {
+    return this;
+  }
+  type(text: string): void {
+    this.emit('data', Buffer.from(text, 'utf8'));
+  }
+}
+
+const asStream = (tty: FakeTty): NodeJS.ReadStream => tty as unknown as NodeJS.ReadStream;
+const output = { write: () => true } as unknown as NodeJS.WriteStream;
+
+/** Whether the promise has settled after a turn of the event loop. */
+async function stateOf(promise: Promise<string>): Promise<'resolved' | 'rejected' | 'pending'> {
+  let state: 'resolved' | 'rejected' | 'pending' = 'pending';
+  promise.then(() => { state = 'resolved'; }, () => { state = 'rejected'; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  return state;
+}
+
+describe('readHiddenValue with keys that are not text', () => {
+  it('keeps the characters typed before Enter', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('sk-123\r');
+    await expect(pending).resolves.toBe('sk-123');
+  });
+
+  it('drops an arrow key typed before Enter', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('sk-123\x1b[D\r');
+    await expect(pending).resolves.toBe('sk-123');
+  });
+
+  it('drops the Delete key sequence', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('sk-123\x1b[3~\r');
+    await expect(pending).resolves.toBe('sk-123');
+  });
+
+  it('drops the bracketed paste markers and keeps the pasted text', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('\x1b[200~sk-123\x1b[201~\r');
+    await expect(pending).resolves.toBe('sk-123');
+  });
+
+  it('drops a key sequence that arrives split across two data events', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('sk-1\x1b');
+    tty.type('[D2\r');
+    await expect(pending).resolves.toBe('sk-12');
+  });
+
+  it('ends the line on Enter after a lone Escape', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('sk-1\x1b\r');
+    await expect(pending).resolves.toBe('sk-1');
+  });
+});
+
+describe('readHiddenValue when the terminal goes away', () => {
+  it('rejects when the terminal ends before the line does, and restores the terminal mode', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('sk-1');
+    tty.emit('end');
+    expect(await stateOf(pending)).toBe('rejected');
+    expect(tty.isRaw).toBe(false);
+  });
+
+  it('rejects when the terminal closes before the line ends', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.emit('close');
+    expect(await stateOf(pending)).toBe('rejected');
+  });
+
+  it('rejects when the terminal reports an error, without an error listener of its own', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.emit('error', Object.assign(new Error('EIO: input/output error'), { code: 'EIO' }));
+    expect(await stateOf(pending)).toBe('rejected');
+  });
+});

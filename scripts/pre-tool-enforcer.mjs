@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global process */
+/* global process, URL, console, Buffer */
 
 /**
  * PreToolUse Hook: OMC Reminder Enforcer (Node.js)
@@ -3115,6 +3115,62 @@ async function declareAgentYield(data, omcRoot) {
   return { prompt: renderPrompt(parsed.prompt, parsed.declaration) };
 }
 
+// Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): the rules of secret-substitute.mjs, loaded in main while the group is on, else null.
+let secretCommandRules = null;
+async function loadSecretCommandRules() {
+  if (!process.env.OMC_ENABLE_TOOLS) return null;
+  const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
+  if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+  return import('./lib/secret-substitute.mjs');
+}
+
+// The secret markers of a Bash command (secret-substitute.mjs), the last transform before the output. A command the model wrote
+// with `omc secret get` or `omc secret proxy` is refused, and so is a marker on Codex, which answers allow for any call that carries updatedInput. A refused
+// marker replaces the output with a deny. A rewrite asks the person before the command runs: the decision names the command as the
+// model wrote it, so the person sees what the proxy or the nonce read will run. A store that cannot be read is a deny, never a crash.
+function withSecretCommand(output, input) {
+  if (!secretCommandRules || !input || typeof input !== 'object') return output;
+  if ((input.tool_name ?? input.toolName) !== 'Bash') return output;
+  const toolInput = input.tool_input ?? input.toolInput ?? {};
+  const original = typeof toolInput.command === 'string' ? toolInput.command : '';
+  if (!original) return output;
+  const modelRead = secretCommandRules.denyModelSecretGet(original);
+  if (modelRead) return secretDenyOutput(modelRead);
+  if (isCodexPreToolUse(input) && secretCommandRules.hasSecretMarker(original)) {
+    return secretDenyOutput('[SECRETS] secret markers run in Claude Code only: Codex would allow the whole rewritten command without asking. Write the command without the marker.');
+  }
+  const hookOutput = output?.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : null;
+  if (hookOutput?.permissionDecision === 'deny') return output;
+  const sourceInput = hookOutput?.updatedInput && typeof hookOutput.updatedInput === 'object' ? hookOutput.updatedInput : toolInput;
+  const written = typeof sourceInput.command === 'string' ? sourceInput.command : original;
+  let rewritten;
+  try {
+    rewritten = secretCommandRules.rewriteSecretCommand(written);
+  } catch (error) {
+    return secretDenyOutput(`[SECRETS] the secret store cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (rewritten === null) return output;
+  if (rewritten.deny) return secretDenyOutput(rewritten.deny);
+  const reason = `[SECRETS] this command uses stored secret values. Approve it only if it is what you expect. Command as written: ${written}`;
+  return {
+    ...output,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      ...(hookOutput ?? {}),
+      permissionDecision: 'ask',
+      permissionDecisionReason: hookOutput?.permissionDecisionReason ? `${hookOutput.permissionDecisionReason}\n${reason}` : reason,
+      updatedInput: { ...sourceInput, command: rewritten.command },
+    },
+  };
+}
+
+function secretDenyOutput(reason) {
+  return {
+    continue: true,
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+  };
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
@@ -3126,6 +3182,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
   // the switch off the output is written as it is.
   if (contextText) output = contextText.cleanHookOutput(output, { whole: wholeTexts });
+  output = withSecretCommand(output, input);
   flushJevRouting(output);
   if (!isCodexPreToolUse(input)) {
     console.log(JSON.stringify(output, null, space));
@@ -3549,6 +3606,26 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
   };
 }
 
+// Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret_request is for the main session only. A subagent that asks for a secret
+// is refused here: the secret is then a matter for the person, not for the agent chain. The tool name carries the server name of the
+// standalone server (`mcp__t__`) or the plugin (`mcp__plugin_oh-my-claudecode_t__`), and a call from a subagent carries agent_id.
+const SECRET_REQUEST_TOOL = /^mcp__.*__secret_request$/;
+async function evaluateSecretSubagentCall(toolName, data) {
+  if (!SECRET_REQUEST_TOOL.test(toolName)) return null;
+  const agentId = typeof data?.agent_id === 'string' ? data.agent_id : typeof data?.agentId === 'string' ? data.agentId : '';
+  if (!agentId) return null;
+  const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
+  if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: '[SECRETS] secret_request is for the main session only: a subagent cannot ask for a secret. Ask the main session to request it.',
+    },
+  };
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3567,6 +3644,7 @@ async function main() {
   try {
     input = await readStdin();
     contextText = await loadContextText();
+    secretCommandRules = await loadSecretCommandRules();
 
     const toolName = extractJsonField(input, 'tool_name') || extractJsonField(input, 'toolName', 'unknown');
     const directory = extractJsonField(input, 'cwd') || extractJsonField(input, 'directory', process.cwd());
@@ -3827,6 +3905,19 @@ async function main() {
     // Opt-in Bash intercept (OMC_BASH_INTERCEPT, bash-intercept.mjs): refuses a command that a dedicated tool does better (cat, sed, search).
     // It runs after the state guards above, so no advice is given for a call that one of them refuses. Bash only: Monitor passes, and so does
     // Codex (no Read or Edit tool there). The tail and tail-strip conflict is logged once per Bash call.
+    // Opt-in secrets group: a subagent may not ask for a secret (evaluateSecretSubagentCall).
+    const secretDeny = await evaluateSecretSubagentCall(toolName, data);
+    if (secretDeny) {
+      emitPreToolUseOutput(secretDeny, data);
+      return;
+    }
+    // Opt-in secrets group: the agent does not read, search or change the secret store, which holds every value (secretStoreDenial).
+    const storeDeny = secretCommandRules?.secretStoreDenial(toolName, data.tool_input ?? data.toolInput ?? {}, { cwd: directory });
+    if (storeDeny) {
+      emitPreToolUseOutput(secretDenyOutput(storeDeny), data);
+      return;
+    }
+
     const bashIntercept = toolName === 'Bash' && !isCodexPreToolUse(data) ? bashInterceptRules() : null;
     const bashInput = data.toolInput || data.tool_input || {};
     const bashCommand = typeof bashInput.command === 'string' ? bashInput.command : '';

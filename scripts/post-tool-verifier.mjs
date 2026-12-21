@@ -28,6 +28,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
@@ -1283,11 +1284,29 @@ const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
  * writes. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs
  * once the text is part of the message.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null } = {}) {
+// The masking literals of the stored secrets (secret-mask.mjs) while the secrets group is on; none otherwise. A store that cannot
+// be read gives none: no value can be known from it.
+async function loadSecretLiterals() {
+  if (!process.env.OMC_ENABLE_TOOLS) return [];
+  try {
+    const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return [];
+    const store = await import('./lib/secret-store.mjs');
+    const { secretMaskLiterals } = await import('./lib/secret-mask.mjs');
+    return secretMaskLiterals(store.loadEntries(store.secretsDir()));
+  } catch {
+    return [];
+  }
+}
+
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, literals = [] } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [] };
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
-  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') {
+  // The credential patterns run with OMC_REDACT_TOOL_OUTPUT=1. The stored secret literals (secret-mask.mjs) run whenever the
+  // secrets group is on, with the patterns off unless the switch is on.
+  const patterns = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
+  if (!patterns && literals.length === 0) {
     composed.message = text;
     return composed;
   }
@@ -1296,7 +1315,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   const rawResponse = data.tool_response || data.toolOutput || '';
   const notices = [];
   try {
-    const result = redactToolResponse(toolName, rawResponse, { budgetMs });
+    const result = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
     if (NO_REPLACE.has(toolName)) {
       if (result.changed) {
         notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
@@ -1312,7 +1331,8 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   }
 
   try {
-    composed.message = maskHighConfidenceSecrets(text);
+    const masked = maskSecretLiterals(text, literals);
+    composed.message = patterns ? maskHighConfidenceSecrets(masked) : masked;
   } catch {
     if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
   }
@@ -1564,7 +1584,7 @@ async function main() {
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
           : '',
       ),
-      { contentRules },
+      { contentRules, literals: await loadSecretLiterals() },
     );
 
     const response = { continue: true };

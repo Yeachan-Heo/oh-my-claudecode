@@ -1,14 +1,20 @@
 /**
- * Runs a tool task in a worker thread with a time limit. The MCP server runs every handler on one thread, so a task
- * that does not end would block the server: the limit stops it.
+ * Runs a tool task with a time limit, in a worker thread (runInWorker) or in a child process (runInChildProcess). The MCP
+ * server runs every handler on one thread, so a task that does not end would block the server: the limit stops it.
+ * A worker thread cannot be stopped while it runs native code, so a task that runs inside native code (SQLite) uses a
+ * child process, which is killed at the limit.
  */
 
+import { spawn } from 'child_process';
 import { existsSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { Worker } from 'worker_threads';
 
 type WorkerMessage = { ok: true; value: unknown } | { ok: false; error: string };
+
+/** The largest reply a child process may write, in characters. A larger one is killed. */
+const CHILD_REPLY_MAX_CHARS = 64 * 1024 * 1024;
 
 /**
  * The worker script. It is <package root>/bridge/tool-worker.cjs when this module is in the package, or the file next
@@ -54,6 +60,70 @@ function waitForWorker(worker: Worker, label: string, timeoutMs: number): Promis
 export async function runInWorker(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
   const script = toolWorkerScriptPath();
   return waitForWorker(new Worker(script, { workerData: { task, payload } }), task, timeoutMs);
+}
+
+/**
+ * Runs `task` with `payload` in a child process of the tool worker bundle and resolves with its result. The payload and
+ * the result travel as JSON. A run still going after `timeoutMs` is killed (SIGKILL), and the promise rejects only once
+ * the child has exited, so a task that cannot be interrupted in-process (a synchronous native call) cannot outlive its
+ * limit. The next call starts a new child.
+ */
+export async function runInChildProcess(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
+  const script = toolWorkerScriptPath();
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [script], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    let stdout = '';
+    let timedOut = false;
+    let overflow = false;
+    let settled = false;
+    // A child still running when this process exits (the MCP server closes) is killed, so it cannot outlive its parent.
+    const killOnExit = (): void => {
+      child.kill('SIGKILL');
+    };
+    process.once('exit', killOnExit);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+      if (stdout.length > CHILD_REPLY_MAX_CHARS && !overflow) {
+        overflow = true;
+        child.kill('SIGKILL');
+      }
+    });
+    // The child may exit before it reads its request; that is reported by its exit, not by this write.
+    child.stdin.on('error', () => undefined);
+    // deadlineMs lets the child end itself when this process cannot kill it (see the watchdog in worker/entry.ts).
+    child.stdin.end(JSON.stringify({ task, payload, deadlineMs: timeoutMs }));
+    child.once('error', (error) => {
+      process.off('exit', killOnExit);
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('close', (code) => {
+      process.off('exit', killOnExit);
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut) return reject(new Error(`Tool task ${task} timed out after ${timeoutMs} ms`));
+      if (overflow) return reject(new Error(`Tool task ${task} replied with more than ${CHILD_REPLY_MAX_CHARS} characters`));
+      let message: WorkerMessage | null = null;
+      try {
+        message = JSON.parse(stdout) as WorkerMessage | null;
+      } catch {
+        message = null;
+      }
+      if (message === null || typeof message !== 'object') {
+        return reject(new Error(`Tool task ${task} ended with code ${code} before it returned a result`));
+      }
+      if (message.ok) resolve(message.value);
+      else reject(new Error(message.error));
+    });
+  });
 }
 
 /**
