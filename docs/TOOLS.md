@@ -23,15 +23,16 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
+- [SSH](#ssh) — Runs commands and works on files on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh` or `ssh-files`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Path Tools](#path-tools-opt-in) — Resolve, find, set and validate one value in a JSON, JSONC, JSONL, YAML or Markdown file (opt-in with `OMC_ENABLE_TOOLS=path`)
 - [IP Lookup](#ip-lookup) — City, region and country of IP addresses from a local database (opt-in with `OMC_ENABLE_TOOLS=geoip`)
 - [SQLite](#sqlite) — Read-only SQLite database access (opt-in with `OMC_ENABLE_TOOLS=sqlite`)
+- [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
 - [Archive](#archive) — Lists and reads zip, tar and tar.gz archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
-- [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
@@ -997,6 +998,23 @@ recall_search(query="blue green deploy", scopes=["wiki"])
 
 ---
 
+## CodeGraph
+
+Questions about the project's code graph, answered by the local [CodeGraph](https://github.com/colbymchenry/codegraph) CLI. Registered only when `OMC_ENABLE_TOOLS` names the `codegraph` group. The tool is read-only: it never indexes, so run `codegraph init` in the project first. It runs the `codegraph` executable from `PATH`, or the one named by `OMC_CODEGRAPH_BIN`, which must be the absolute path of an existing executable file. Each run has a 60-second limit. On Windows the CLI must be a native `codegraph.exe`: an npm `.cmd` shim cannot be started without a shell. A `.cmd` or `.bat` named by `OMC_CODEGRAPH_BIN` is refused, and a `codegraph` on `PATH` that is only a shim is reported as not installed.
+
+### Tool
+
+#### `codegraph`
+
+Operations: `explore` (context for a question), `search` (symbol search, `limit` from 1 to 100, default 10), `callers` and `callees` (`limit` from 1 to 100, default 20, the CLI default; a cut list says how many exist), `impact` (blast radius of changing a symbol; a cut result is marked as partial), and `status` (index health). A symbol the CLI does not know is returned as the CLI's own text. `callers`, `callees`, `impact`, `search` and `explore` need `target`. `maxFiles` (1 to 100) caps the source files that `explore` includes. Answers are capped at 24 KB and marked as untrusted data.
+
+```
+codegraph(op="callers", target="parseConfig")
+codegraph(op="status")
+```
+
+---
+
 ## Sandbox
 
 Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` names the `sandbox` group (see [Enabling Tool Groups](#enabling-tool-groups)). The tools run in a child process of the project directory with a 30 s limit; `OMC_DISABLE_TOOLS=sandbox` hides them. A large output is kept in the output index as a `run:` source (the same index as `output_search` and `output_fetch`, kept for 7 days); `OMC_OUTPUT_INDEX=1` also registers `output_fetch` to read it back.
@@ -1026,23 +1044,6 @@ Indexes a project file, a project directory (up to 200 text files; hidden entrie
 ```
 store_add(path="docs", label="docs")
 store_add(url="https://example.com/notes.md", label="notes")
-```
-
----
-
-## CodeGraph
-
-Questions about the project's code graph, answered by the local [CodeGraph](https://github.com/colbymchenry/codegraph) CLI. Registered only when `OMC_ENABLE_TOOLS` names the `codegraph` group. The tool is read-only: it never indexes, so run `codegraph init` in the project first. It runs the `codegraph` executable from `PATH`, or the one named by `OMC_CODEGRAPH_BIN`, which must be the absolute path of an existing executable file. Each run has a 60-second limit. On Windows the CLI must be a native `codegraph.exe`: an npm `.cmd` shim cannot be started without a shell. A `.cmd` or `.bat` named by `OMC_CODEGRAPH_BIN` is refused, and a `codegraph` on `PATH` that is only a shim is reported as not installed.
-
-### Tool
-
-#### `codegraph`
-
-Operations: `explore` (context for a question), `search` (symbol search, `limit` from 1 to 100, default 10), `callers` and `callees` (`limit` from 1 to 100, default 20, the CLI default; a cut list says how many exist), `impact` (blast radius of changing a symbol; a cut result is marked as partial), and `status` (index health). A symbol the CLI does not know is returned as the CLI's own text. `callers`, `callees`, `impact`, `search` and `explore` need `target`. `maxFiles` (1 to 100) caps the source files that `explore` includes. Answers are capped at 24 KB and marked as untrusted data.
-
-```
-codegraph(op="callers", target="parseConfig")
-codegraph(op="status")
 ```
 
 ---
@@ -1223,6 +1224,42 @@ Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `s
 
 While the group is enabled, the server tells the client when a registry file changes, so the next tool list shows the new hosts without a restart.
 
+### File tools
+
+The file tools work under the root that a host has in the registry, on the host itself. They need python3 and a POSIX shell there and install nothing. They are registered only when `OMC_ENABLE_TOOLS` names `ssh-files`. A host without a root is refused with the advice to add one.
+
+#### `ssh_read`
+
+Reads a text file under the host root. Lines are numbered from 1. A read returns at most 50 KB; `more: use start=N` in the output gives the next window. Files over 16 MiB are refused.
+
+```
+ssh_read(host="prod", path="app/main.ts", start=1, lines=200)
+```
+
+Paths are relative to the root. A `..` or a link that leaves the root is refused with `outside_root`. The output is untrusted data.
+
+#### `ssh_write`
+
+Writes a whole file under the host root and creates missing directories. The new file keeps the content as sent. An existing file keeps its mode.
+
+```
+ssh_write(host="prod", path="notes/todo.txt", content="...", expected_sha256="...")
+```
+
+With `expected_sha256` (the sha256 from the last read) the write is refused with `stale` when the file changed. The request is sent once: a failed connection is reported as `connection_failed` and is not retried.
+
+#### `ssh_edit`
+
+Replaces exact text in a file. `old_text` must occur once unless `replace_all` is true. The file keeps its UTF-8 byte order mark and its line ending style (CRLF or LF); `old_text` and `new_text` may use either. `expected_sha256` works as in `ssh_write`.
+
+#### `ssh_search`
+
+Searches the text files under the host root with a regular expression, one line at a time. Output lines are `path:line: text`, up to about 40 KB. Inside a git repository the files that `.gitignore` lists are skipped; elsewhere every file is searched. `incomplete: true` means an unreadable entry was skipped. Files over 16 MiB and binary files are not searched.
+
+```
+ssh_search(host="prod", pattern="TODO", glob="*.ts")
+```
+
 ### Registry commands
 
 `omc ssh` writes both registry files. `omc ssh list` reads them.
@@ -1230,12 +1267,15 @@ While the group is enabled, the server tells the client when a registry file cha
 ```bash
 omc ssh add prod example.com --user deploy --port 2222 --key ~/.ssh/id_deploy
 omc ssh add prod example.com --trust-host       # fetch the host key, show its fingerprint, ask first
+omc ssh add app example.com --root /srv/app     # the file tools work under /srv/app
 omc ssh add staging staging.example.com --scope project
 omc ssh list
 omc ssh remove prod
 ```
 
-`add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
+`add` refuses a name that is already in the same registry. `--root` must be an absolute path; the command resolves it on the host with `cd` and `pwd -P` and stores the canonical path. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
+
+### Tool
 
 ### Tool
 
@@ -1435,6 +1475,34 @@ conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@t
 
 ---
 
+## IP Lookup
+
+Opt-in group `geoip` (see [Enabling Tool Groups](#enabling-tool-groups)). The tool reads a local DB-IP City Lite database; a lookup sends no address to a lookup service.
+
+### Tool
+
+#### `ip_lookup`
+
+Looks up up to 200 IP addresses. For each address it returns `found` with `city`, `region`, `country` and `countryCode` when the database has them, `not-found` (with `reason: "private"` for private, loopback, link-local, shared, multicast and reserved addresses), or `error` for a value that is not an IP address. Every answer carries the `attribution` text and link of the database.
+
+```
+ip_lookup(ips=["203.0.113.7", "198.51.100.1"])
+```
+
+### Database
+
+With `OMC_GEOIP_DB` set, the tool reads that MMDB file as it is: it is never downloaded or refreshed. Without it, the first lookup downloads the monthly DB-IP City Lite release to the `geoip` directory of the OMC config root. The URL template in `OMC_GEOIP_DB_URL` is tried for the current UTC month, then the previous one. A copy older than 30 days is refreshed on a lookup; when the refresh fails, the cached copy keeps answering. A download that is not an MMDB file is rejected and the cached copy stays. The database reader is released a minute after the last lookup and reopened on the next one. A lookup returns `isError` with `unavailable` when no database can be used.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GEOIP_DB` | (unset) | Path to an MMDB database you provide. Used as it is: no download, no refresh. |
+| `OMC_GEOIP_DB_URL` | `https://download.db-ip.com/free/dbip-city-lite-{yyyy}-{mm}.mmdb.gz` | Download URL template; `{yyyy}` and `{mm}` are the UTC year and month. Gzip and plain files are both accepted. |
+| `OMC_GEOIP_DOWNLOAD` | (unset) | Set to `0` to turn downloads off. |
+| `OMC_GEOIP_ATTRIBUTION_TEXT` | `IP Geolocation by DB-IP` | Attribution text returned with every answer. |
+| `OMC_GEOIP_ATTRIBUTION_URL` | `https://db-ip.com` | Attribution link returned with every answer. |
+
+The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when you show results.
+
 ## Memory Layers (`mem` group)
 
 Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the current project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters.
@@ -1466,34 +1534,6 @@ mem_get(ids=["3f9c0a1b2d"])
 The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
 
 ---
-
-## IP Lookup
-
-Opt-in group `geoip` (see [Enabling Tool Groups](#enabling-tool-groups)). The tool reads a local DB-IP City Lite database; a lookup sends no address to a lookup service.
-
-### Tool
-
-#### `ip_lookup`
-
-Looks up up to 200 IP addresses. For each address it returns `found` with `city`, `region`, `country` and `countryCode` when the database has them, `not-found` (with `reason: "private"` for private, loopback, link-local, shared, multicast and reserved addresses), or `error` for a value that is not an IP address. Every answer carries the `attribution` text and link of the database.
-
-```
-ip_lookup(ips=["203.0.113.7", "198.51.100.1"])
-```
-
-### Database
-
-With `OMC_GEOIP_DB` set, the tool reads that MMDB file as it is: it is never downloaded or refreshed. Without it, the first lookup downloads the monthly DB-IP City Lite release to the `geoip` directory of the OMC config root. The URL template in `OMC_GEOIP_DB_URL` is tried for the current UTC month, then the previous one. A copy older than 30 days is refreshed on a lookup; when the refresh fails, the cached copy keeps answering. A download that is not an MMDB file is rejected and the cached copy stays. The database reader is released a minute after the last lookup and reopened on the next one. A lookup returns `isError` with `unavailable` when no database can be used.
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_GEOIP_DB` | (unset) | Path to an MMDB database you provide. Used as it is: no download, no refresh. |
-| `OMC_GEOIP_DB_URL` | `https://download.db-ip.com/free/dbip-city-lite-{yyyy}-{mm}.mmdb.gz` | Download URL template; `{yyyy}` and `{mm}` are the UTC year and month. Gzip and plain files are both accepted. |
-| `OMC_GEOIP_DOWNLOAD` | (unset) | Set to `0` to turn downloads off. |
-| `OMC_GEOIP_ATTRIBUTION_TEXT` | `IP Geolocation by DB-IP` | Attribution text returned with every answer. |
-| `OMC_GEOIP_ATTRIBUTION_URL` | `https://db-ip.com` | Attribution link returned with every answer. |
-
-The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when you show results.
 
 ## Enabling Tool Groups
 
@@ -1605,17 +1645,20 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `agent-result` | `agent_result` |
+| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
 | `repo-map` | `repo_map` |
 | `agent` | `agent_yield` |
+| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `output` | `output_search`, `output_fetch` |
-| `recall` | `recall_search` |
+| `sandbox` | `sandbox_run`, `sandbox_batch`, `store_add` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `mem` | all `mem_*` tools |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
