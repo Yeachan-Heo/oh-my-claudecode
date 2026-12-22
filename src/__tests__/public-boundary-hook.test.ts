@@ -4,7 +4,7 @@
  */
 
 import { execFileSync, spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -305,5 +305,125 @@ describe('public boundary guard: an invalid publicBoundary section', () => {
   it('still denies a git push while an expression does not compile', () => {
     writeConfig({ orgMarkers: ['acme('] });
     expect(reasonOf(bash(`git push origin ${branch}`))).toContain('the configuration cannot be read');
+  });
+});
+
+describe('public boundary guard: gh flags, unreadable text, shell forms and push ranges', () => {
+  beforeEach(() => {
+    git(['reset', '-q', '--hard', base]);
+    git(['update-ref', `refs/remotes/origin/${branch}`, base]);
+    git(['remote', 'set-url', 'origin', 'git@example.org:priv/x']);
+    writeConfig({});
+  });
+
+  function commitNotes(content: string, message = 'notes'): void {
+    writeFileSync(join(repo, 'notes.md'), content);
+    git(['commit', '-q', '-am', message]);
+  }
+
+  it('reads the body after a flag that takes no value in its command (review --comment, create -d, close -d)', () => {
+    expect(reasonOf(bash('gh pr review 5 --comment --body "log in /home/ala/proj"'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr create --title t -d --body "log in /home/ala/proj"'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr close 5 -d -c "log in /home/ala/proj"'))).toContain('local_path');
+  });
+
+  it('allows a review whose --comment is a switch and whose body is clean', () => {
+    expect(reasonOf(bash('gh pr review 5 --comment --body "see docs"'))).toBeNull();
+  });
+
+  it('reads the body file of a short-flag cluster (-dF file)', () => {
+    const bodyFile = join(tmp, 'cluster.md');
+    writeFileSync(bodyFile, 'log in /home/ala/proj\n');
+    expect(reasonOf(bash(`gh pr create -dF ${bodyFile}`))).toContain('local_path');
+  });
+
+  it('does not read the file name given with -f to gist create', () => {
+    const named = join(tmp, 'named.md');
+    writeFileSync(named, '/home/ala/x\n');
+    expect(reasonOf(bash(`gh gist create -f ${named} -p`))).toBeNull();
+  });
+
+  it('refuses a write whose text a shell expansion may change', () => {
+    expect(reasonOf(bash('gh issue create --title t --body "$(cat /tmp/notes.md)"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh issue create --title t --body "$BODY"'))).toContain('cannot be read');
+  });
+
+  it('scans the here-document that feeds a gh write from standard input', () => {
+    expect(reasonOf(bash("gh issue create --title t --body-file - <<'EOF'\nlog in /home/ala/proj\nEOF"))).toContain('local_path');
+  });
+
+  it('refuses a gh write whose standard input is a pipe, not a here-document', () => {
+    expect(reasonOf(bash('echo "see docs" | gh issue comment 1 -F -'))).toContain('cannot be read');
+  });
+
+  it('refuses a body file that does not exist when the check runs', () => {
+    expect(reasonOf(bash(`gh pr create --title t --body-file ${join(tmp, 'missing.md')}`))).toContain('cannot be read');
+  });
+
+  it('reads a PowerShell body file given with a backslash path', () => {
+    writeFileSync(join(repo, 'body.md'), 'log in /home/ala/proj\n');
+    expect(reasonOf(runHook('PowerShell', { command: 'gh pr create --title t --body-file .\\body.md' }))).toContain('local_path');
+  });
+
+  it('reads a push after a reserved word or timeout', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash(`if true; then git push origin ${branch}; fi`))).toContain('local_path');
+    expect(reasonOf(bash(`timeout 60 git push origin ${branch}`))).toContain('local_path');
+  });
+
+  it('refuses a push that follows a commit in the same command', () => {
+    writeFileSync(join(repo, 'notes.md'), 'clean\n/home/ala/x\n');
+    expect(reasonOf(bash(`git add notes.md && git commit -q -m notes && git push origin ${branch}`))).toContain('in the same command');
+  });
+
+  it('reads the directory set by a cd before the command', () => {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'body.md'), 'log in /home/ala/x\n');
+    expect(reasonOf(bash('cd docs && gh pr create --title t -F body.md'))).toContain('local_path');
+  });
+
+  it('reads the directory of git -C given with a home path', () => {
+    symlinkSync(repo, join(homeDir, 'rep'));
+    try {
+      commitNotes('clean\n/home/ala/x\n');
+      expect(reasonOf(bash(`git -C ~/rep push origin ${branch}`))).toContain('local_path');
+    } finally {
+      rmSync(join(homeDir, 'rep'));
+    }
+  });
+
+  it('checks a bare git push whose unpushed commit holds a local path', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash('git push'))).toContain('local_path');
+  });
+
+  it('checks a push to a push URL that publicRemotes names, not the fetch URL', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    git(['remote', 'set-url', '--push', 'origin', 'https://github.com/pub/r']);
+    try {
+      expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
+    } finally {
+      git(['config', '--unset', 'remote.origin.pushurl']);
+    }
+  });
+
+  it('checks the commits a push to another remote would add, not those of the upstream', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    git(['update-ref', `refs/remotes/origin/${branch}`, 'HEAD']);
+    git(['remote', 'add', 'public', 'https://github.com/pub/r']);
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    try {
+      expect(reasonOf(bash(`git push public ${branch}`))).toContain('local_path');
+    } finally {
+      git(['remote', 'remove', 'public']);
+    }
+  });
+
+  it('refuses a push whose commits cannot be read', () => {
+    commitNotes('clean\n');
+    const head = git(['rev-parse', 'HEAD']).trim();
+    rmSync(join(repo, '.git', 'objects', head.slice(0, 2), head.slice(2)));
+    expect(reasonOf(bash(`git push origin ${branch}`))).toContain('cannot be read');
   });
 });
