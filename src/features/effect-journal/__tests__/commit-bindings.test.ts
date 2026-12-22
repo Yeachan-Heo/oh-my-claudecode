@@ -87,4 +87,56 @@ describe('effect_commit bindings', () => {
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
   });
 
+  it('hashes the same normalized JSON that is sent for nested non-plain values', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e19', args: { when: new Date('2026-01-01T00:00:00.000Z') } };
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted' });
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: true });
+
+    const conflict = await effectCommit(
+      { ...input, args: { when: new Date('2026-02-02T00:00:00.000Z') } },
+      c.options(),
+    );
+    expect(conflict).toMatchObject({ ok: false, error: 'binding_conflict' });
+    expect(callCounts(c).accept).toBe(1);
+  });
+
+  it('preserves an own __proto__ key in the binding hash', async () => {
+    const c = freshCase();
+    const first = {
+      effect_kind: 'release',
+      effect_id: 'e35',
+      args: JSON.parse('{"tag":"v1","__proto__":{"target":"one"}}') as Record<string, unknown>,
+    };
+    const second = {
+      effect_kind: 'release',
+      effect_id: 'e35',
+      args: JSON.parse('{"tag":"v1","__proto__":{"target":"two"}}') as Record<string, unknown>,
+    };
+
+    expect(await effectCommit(first, c.options())).toMatchObject({ ok: true, decision: 'accepted' });
+    expect(await effectCommit(second, c.options())).toMatchObject({ ok: false, error: 'binding_conflict' });
+    expect(callCounts(c).accept).toBe(1);
+  });
+
+  it('replays after reordering keys inside objects nested in argument arrays', async () => {
+    const c = freshCase();
+    const first = { effect_kind: 'release', effect_id: 'e28', args: { items: [{ a: 1, b: 2 }] } };
+    const reordered = { effect_kind: 'release', effect_id: 'e28', args: { items: [{ b: 2, a: 1 }] } };
+
+    expect(await effectCommit(first, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
+    expect(await effectCommit(reordered, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
+  it('stores the provider receipt and never the argument payload', async () => {
+    const c = freshCase();
+    await effectCommit({ ...RELEASE_INPUT, effect_id: 'e9', args: { tag: 'v1', body: 'secret-payload' } }, c.options());
+    const record = readEffectRecord(c.stateDir, 'release', 'e9');
+    expect(record).toMatchObject({
+      state: 'accepted',
+      receipt: { receipt_id: 'r-e9', decision: 'accepted', source: 'provider' },
+    });
+    expect(JSON.stringify(record)).not.toContain('secret-payload');
+  });
 });
