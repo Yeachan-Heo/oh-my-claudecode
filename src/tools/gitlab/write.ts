@@ -85,10 +85,12 @@ function createdIid(output: string, target: GitlabTarget): number {
   const urls = Array.from(output.matchAll(/https?:\/\/[^\s/]+\/(\S+?)\/-\/merge_requests\/(\d+)/g));
   const last = urls[urls.length - 1];
   if (last === undefined) {
-    throw new Error(`${output}\nmerge request created, but its description is not set: glab printed no merge request URL`);
+    throw new Error(`${output}\nmerge request created, but its description is not set: glab printed no merge request URL; do not create it again`);
   }
   if (last[1].toLowerCase() !== target.project.toLowerCase()) {
-    throw new Error(`${output}\nmerge request created, but its description is not set: the URL glab printed is not in ${target.project}`);
+    throw new Error(
+      `${output}\nmerge request !${last[2]} (${last[0]}) was created, but its description is not set: its URL is not in ${target.project}; do not create it again`,
+    );
   }
   return Number(last[2]);
 }
