@@ -244,9 +244,10 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
   const runId = `council-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomBytes(3).toString('hex')}`;
   const runDir = join(getOmcRoot(cwd), 'state', 'council', runId);
   mkdirSync(runDir, { recursive: true });
+  const command = argv.slice(0, 2).join(' ');
   const request = {
     runId,
-    command: argv.slice(0, 2).join(' '),
+    command,
     task,
     roster: seatRoster,
     contextFiles: absoluteFiles,
@@ -271,6 +272,8 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
   if (plan) {
     writeFileSync(join(runDir, 'preflight.json'), `${JSON.stringify(plan, null, 2)}\n`);
     if (flags.dryRun === true) {
+      // summary.json marks the run done without a worker, so status reports it and wait returns at once.
+      writeFileSync(join(runDir, SUMMARY_FILE), `${JSON.stringify({ command, run_id: runId, status: 'dry-run' }, null, 2)}\n`);
       const note = plan.exceeded ? ' (exceeds --max-calls)' : '';
       return {
         exitCode: 0,
