@@ -85,6 +85,11 @@ function endpoint(options = {}) {
         res.end(JSON.stringify({ choices: [{ message: { content: null } }], model: 'm1' }));
         return;
       }
+      if (options.blankIf?.(raw)) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: '' } }], model: 'm1' }));
+        return;
+      }
       let content = 'Single extract.';
       if (user.startsWith(SUMMARY_LINE)) content = 'Summary of the sessions.';
       else if (ids.length > 0) {
@@ -348,6 +353,24 @@ describe('auto memory with the endpoint backend', () => {
     }
   }, 120000);
 
+  it('a 200 with empty text is charged to its session alone, as a 200 without content is; the other sessions of its batch are extracted', async () => {
+    const box = sandbox();
+    writeSession(box, 'a', 20 * HOUR);
+    writeSession(box, 'b', 21 * HOUR);
+    writeSession(box, 'blank', 22 * HOUR, 'Done: ZZ-BLANK build.');
+    const srv = await endpoint({ blankIf: (raw) => raw.includes('ZZ-BLANK') });
+    try {
+      const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 3 });
+      expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file })).status).toBe(0);
+      expect(readFileSync(join(storeOf(box), 'raw', 'a.md'), 'utf8')).toContain('Single extract.');
+      expect(readFileSync(join(storeOf(box), 'raw', 'b.md'), 'utf8')).toContain('Single extract.');
+      expect(existsSync(join(storeOf(box), 'raw', 'blank.md'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8')).blank).toMatchObject({ state: 'pending', attempts: 1 });
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
   it('after one answer, a second retriable failure in a row stops the pass and charges no attempt to the session it stops at', async () => {
     const box = sandbox();
     writeSession(box, 's1', 20 * HOUR);
@@ -379,8 +402,48 @@ describe('auto memory with the endpoint backend', () => {
       for (let start = 0; start < 3; start += 1) expect((await rebuild(box, [], env)).status).toBe(0);
       expect(extractRequests(srv)).toHaveLength(6);
       const jobs = JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8'));
-      expect(jobs.a?.attempts ?? 0).toBe(0);
-      expect(jobs.b?.attempts ?? 0).toBe(0);
+      expect(jobs.a).toMatchObject({ state: 'pending', attempts: 0 });
+      expect(jobs.b).toMatchObject({ state: 'pending', attempts: 0 });
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('two sessions refused with 400 before any answer wait behind the others: the next start extracts the session that is not refused', async () => {
+    const box = sandbox();
+    writeSession(box, 'bad1', 20 * HOUR, 'Done: ZZ-BAD1 build.');
+    writeSession(box, 'bad2', 21 * HOUR, 'Done: ZZ-BAD2 build.');
+    writeSession(box, 'good', 22 * HOUR);
+    const srv = await endpoint({ rejectIf: (raw) => (raw.includes('ZZ-BAD') ? 400 : undefined) });
+    try {
+      const env = { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 1 }) };
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(existsSync(join(storeOf(box), 'raw', 'good.md'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8'))).toMatchObject({ bad1: { state: 'pending', attempts: 0 }, bad2: { state: 'pending', attempts: 0 } });
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(readFileSync(join(storeOf(box), 'raw', 'good.md'), 'utf8')).toContain('Single extract.');
+      expect(JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8'))).toMatchObject({ good: { state: 'done' }, bad1: { state: 'pending', attempts: 1 }, bad2: { state: 'pending', attempts: 1 } });
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a shared request that fails with a 5xx is not a failure in a row: the first session of its batch is charged alone and the next batch is extracted', async () => {
+    const box = sandbox();
+    writeSession(box, 's1', 20 * HOUR);
+    writeSession(box, 's2', 21 * HOUR);
+    writeSession(box, 's3', 22 * HOUR);
+    writeSession(box, 's4', 23 * HOUR, 'Done: ZZ-FAIL build.');
+    writeSession(box, 's5', 24 * HOUR);
+    writeSession(box, 's6', 25 * HOUR);
+    const srv = await endpoint({ rejectIf: (raw) => (raw.includes('ZZ-FAIL') ? 500 : undefined) });
+    try {
+      const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 3 });
+      expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file })).status).toBe(0);
+      expect(readFileSync(join(storeOf(box), 'raw', 's1.md'), 'utf8')).toContain('Extract of s1.');
+      for (const sid of ['s2', 's3', 's5', 's6']) expect(existsSync(join(storeOf(box), 'raw', `${sid}.md`))).toBe(true);
+      expect(existsSync(join(storeOf(box), 'raw', 's4.md'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8')).s4).toMatchObject({ state: 'pending', attempts: 1 });
     } finally {
       await srv.close();
     }

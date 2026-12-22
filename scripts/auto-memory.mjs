@@ -227,6 +227,8 @@ async function summarize(env, dir, report, holdFile) {
 // content. The pass goes on with the other sessions. Any other failure is thrown: a claude failure (it carries claudeCall), a
 // configuration error (it carries code), or an endpoint status about the endpoint itself (a wrong address, no credit, a forbidden key).
 const SESSION_VERDICT_STATUSES = new Set([400, 413, 422]);
+// The verdict on a session whose 200 answer has no text: a 2xx without usable content, the same kind as isSessionVerdict judges.
+const EMPTY_ANSWER = { kind: 'fatal', status: 200 };
 function isSessionVerdict(error) {
   if (error?.kind !== 'fatal' || error.claudeCall || error.code) return false;
   return SESSION_VERDICT_STATUSES.has(error.status) || (error.status >= 200 && error.status < 300);
@@ -236,7 +238,7 @@ function isSessionVerdict(error) {
 // with a 5xx or gets a verdict on the whole request is asked session by session; a session still without an answer is asked alone.
 // `pass.answered` turns true at the first answer of the pass. A session's own verdict goes into `failures` once the pass has answered;
 // before that it is held (`pass.held`), and two 400 verdicts held that way stop the pass as a configuration error. A single request that
-// fails with a retriable error is charged to its session when the endpoint answered and no request of the pass failed just before it.
+// fails with a retriable error is charged to its session when the endpoint answered and no single request of the pass failed just before it. A failed shared request is not counted.
 // Otherwise the pass stops here and the id of that session is returned: nothing is charged, and the next pass starts with another session.
 // Throws for every other failure; the answers written before stay in `answers`.
 async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
@@ -248,7 +250,8 @@ async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
       pass.errorsInRow = 0;
     } catch (error) {
       if (!isSessionVerdict(error) && error?.kind !== 'retriable') throw error;
-      pass.errorsInRow = isSessionVerdict(error) ? 0 : pass.errorsInRow + 1;
+      // A failed shared request is not counted in errorsInRow: its sessions are asked alone and charged there.
+      if (isSessionVerdict(error)) pass.errorsInRow = 0;
     }
     const parts = shared ? splitBatchAnswer(shared.text, batch.map((item) => item.session.sid)) : new Map();
     let cost = shared?.costUsd ?? 0;
@@ -265,7 +268,9 @@ async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
       const single = await ask(env, EXTRACT_ROLE, extractPrompt(condensed), holdFile);
       pass.answered = true;
       pass.errorsInRow = 0;
-      answers.set(session.sid, { text: single.text, costUsd: single.costUsd });
+      // A 200 without text is the endpoint's verdict on this session, as a 2xx without content is (see isSessionVerdict).
+      if (single.text) answers.set(session.sid, { text: single.text, costUsd: single.costUsd });
+      else failures.set(session.sid, EMPTY_ANSWER);
     } catch (error) {
       if (isSessionVerdict(error)) {
         pass.errorsInRow = 0;
@@ -442,9 +447,15 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     writeJobs(dir, jobs);
     if (stops) break;
   }
-  // The sessions held before any answer are charged now, unless the pass stopped on a configuration error (see extractAnswers).
-  if (!pass.configError) {
+  // The sessions held before any answer are charged now (see extractAnswers). After a configuration error no session is charged: each
+  // is pending with the attempts it had, and the time of this pass puts it behind the others in the queue. Nothing is written without held sessions.
+  if (pass.held.size > 0) {
     for (const { session } of pass.held.values()) {
+      if (pass.configError) {
+        jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'pending', attempts: attemptsOf(jobs, session), at: now };
+        report.pending += 1;
+        continue;
+      }
       const attempts = attemptsOf(jobs, session) + 1;
       const pending = endpointBackend && attempts < MAX_PENDING_ATTEMPTS;
       jobs[session.sid] = { mtimeMs: session.mtimeMs, state: pending ? 'pending' : 'failed', attempts, at: now };
