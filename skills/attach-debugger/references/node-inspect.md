@@ -54,7 +54,7 @@ For TypeScript run directly by tsx:
 node --inspect-brk --import tsx ./src/main.ts
 ```
 
-tsx runs transpiled, whitespace-minified code, so a `.ts` line number does not exist in the running code. A probe such as `--break 'file\.ts$:N'` finds no breakpoint and times out. `--enable-source-maps` only maps the stack traces of errors; it does not move breakpoints, and `cdp-break.mjs` reports the locations of the running code. To stop on a line of TypeScript, use the matching line of the JavaScript that tsx runs, or set the breakpoint in the `.js` file your build emits.
+tsx runs transpiled, whitespace-minified code, so a `.ts` line number does not exist in the running code. A probe such as `--break 'file\.ts$:N'` finds no breakpoint and times out. `--enable-source-maps` only maps the stack traces of errors; it does not move breakpoints, and `cdp-break.mjs` reports the locations of the running code. Under tsx, a breakpoint set by line does not stop at all. To break on a line of the code, build the project and start the emitted JavaScript with plain node, which does not go through tsx: `node --inspect-brk dist/main.js` (use the file your build writes). Then pass that file's name to `--break` as the URL regex, with a line number read from that emitted file, not from the `.ts` source.
 
 ## Reading `--cpu-profile` output
 
