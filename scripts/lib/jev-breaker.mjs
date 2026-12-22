@@ -38,8 +38,7 @@
  * Files are only appended to or replaced whole, never rewritten in place.
  * breaker.json is replaced under breaker.json.lock, so of two openers in
  * script processes the one that writes second has read the first one's end
- * (the compaction module takes the lock without an exclusive create; see the
- * lock section). OMC_JEV_BREAKER=1 turns the breaker on, OMC_JEV_MAX_RPM=<n>
+ * (see the lock section). OMC_JEV_BREAKER=1 turns the breaker on, OMC_JEV_MAX_RPM=<n>
  * the limit. When neither is set, breakerSettings() returns undefined and
  * callers use nothing else here. Every function is fail-open: a file system
  * error never blocks a request and never throws. The files are read and appended
@@ -53,9 +52,7 @@
  * no usable Retry-After header (retryAfterFromBody).
  *
  * Imported by scripts/jev-resolve.mjs, scripts/lib/jev-shadow.mjs
- * and src/hooks/jev/resolver.ts (types in jev-breaker.d.mts). hooks/jev-compaction.mjs, a hooks
- * module that cannot import Node, mirrors the file formats and rules through the host's $.fs and
- * writes the same files.
+ * and src/hooks/jev/resolver.ts (types in jev-breaker.d.mts).
  */
 
 import { createHash } from "node:crypto";
@@ -365,10 +362,7 @@ function removeStaleTemp(dir, now) {
 // breaker.json.lock {token, ts} is created with O_EXCL ("wx"), so of the processes that open the
 // breaker at once one holds it while it reads, compares and writes, and removes it afterwards. A lock
 // older than LOCK_STALE_MS (by its `ts`, else by its mtime while its text is not written yet or
-// cannot be read) is of a process that died or hangs. The compaction module has no exclusive create
-// and no remove in $.fs: it writes its token when the lock is free, reads it back after
-// 20 ms, checks it again right before its write and marks the lock {released: true}
-// afterwards (the next opener here removes that file). A free lock is removed only while it is still
+// cannot be read) is of a process that died or hangs. A free lock is removed only while it is still
 // the very file that was judged (removeLockIf), and our own only while it holds our token, so a lock
 // created in the meantime is never removed on an old judgement. Every writer checks its token right
 // before it writes (here: before the rename of its temp file) and starts over without it.
@@ -376,7 +370,7 @@ function removeStaleTemp(dir, now) {
 /**
  * The lock as it is now: {missing}, {unknown} when it cannot be looked at, else {free, text, dev, ino, mtimeMs, size}, where
  * the identity (dev, ino, mtimeMs, size) is the entry's own, from lstat: takeLock compares it after the move, so a link is compared
- * as a link. Free: released by the compaction module, or stale. A path that is not a regular file (a pipe, a device, a directory,
+ * as a link. Free: released, or stale. A path that is not a regular file (a pipe, a device, a directory,
  * a link to one of them, or a link that leads nowhere) is no lock of this breaker: it is free at once, not judged by its mtime,
  * and removeLockIf moves it aside like a released lock, so the lock can be created. A link to a regular file is judged by the file
  * it leads to. The judgement comes from stat before any open: a device can refuse the open (ENXIO, a terminal device with no
@@ -550,7 +544,7 @@ function releaseLock(lockPath, token) {
  * breaker.json that is there but cannot be read is not a closed breaker: nothing is written over it.
  * When the lock stays taken for LOCK_WAIT_MS nothing is written. After a write the opener still
  * pauses SETTLE_MS and reads the file again under the lock, writing the later end again when a writer
- * that does not take the lock (a compaction module loaded before it did) replaced it (at most 3
+ * that does not take the lock replaced it (at most 3
  * writes). In a resolver started by a hook (settings.hookDeadline) the wait for the lock and the pause
  * end LOCK_KILL_MARGIN_MS before the kill. `since` stays the start of the outage while the breaker is
  * extended or opens again within 15 minutes of expiring. Returns the state in the file afterwards (so
@@ -634,7 +628,7 @@ function openBreaker(settings, seconds, reason, now, scope) {
           };
         }
         const replaced = replaceFileIf(settings.dir, "breaker.json", JSON.stringify(state), () => holdsLock(lockPath, token));
-        // The lock was taken over meanwhile (stale, or a compaction module's token): read again.
+        // The lock was taken over meanwhile (stale, or another holder's token): read again.
         if (replaced === "lost") continue;
         if (!replaced) return undefined;
         written = state;
@@ -652,8 +646,7 @@ function openBreaker(settings, seconds, reason, now, scope) {
 
 // --- openings log (OMC_JEV_BREAKER_TIMEOUT_LOW) ----------------------------
 // openings/<epoch ms>-<random>.json: one small file per opening of the breaker,
-// {ts, reason, scope, seconds, until, since}. A file per opening because the compaction
-// module cannot append and several processes write at once. The daily guard counts the
+// {ts, reason, scope, seconds, until, since}. A file per opening because several processes write at once. The daily guard counts the
 // openings caused by no-response failures; the files are the only place where openings
 // (not skipped requests) can be counted. Files older than 7 days are removed on the way.
 
