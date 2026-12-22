@@ -30,6 +30,8 @@ for (const name of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_E
 }
 env.GH_CONFIG_DIR = join(configDir, '.omc', 'gh', profileId);
 if (process.env.OMC_GITHUB_BOT_TOKEN) env.GH_TOKEN = process.env.OMC_GITHUB_BOT_TOKEN;
+// A pat or oauth profile reads only github.com, whatever the caller's GH_HOST says.
+env.GH_HOST = 'github.com';
 
 const gh = (args) => execFileSync('gh', args, { env, encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] });
 

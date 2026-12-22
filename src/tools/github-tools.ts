@@ -156,7 +156,13 @@ async function defaultRepo(cwd: string): Promise<string> {
   if (!remote || remote.owner.includes('/')) {
     throw new Error('the origin remote of this directory is not an owner/name repository');
   }
-  return normalizeRepo(`${remote.host}/${remote.owner}/${remote.repo}`);
+  // An https origin can carry userinfo (a bot name or a token) before "@" in its host. Only the host after it is kept, so
+  // no userinfo reaches the repository name, a refusal or a tool result.
+  const repo = `${remote.host.slice(remote.host.lastIndexOf('@') + 1)}/${remote.owner}/${remote.repo}`;
+  if (!REPO_PATTERN.test(repo)) {
+    throw new Error('the origin remote of this directory is not an owner/name repository');
+  }
+  return normalizeRepo(repo);
 }
 
 /** The arrays of a `gh api --paginate` reply: one JSON array per page, written one after the other. */

@@ -22,13 +22,6 @@ export interface ReadIdentity {
   env: () => Promise<NodeJS.ProcessEnv>;
 }
 
-/** The GH_HOST of an API base URL, port included. github.com needs none: gh uses its own host then. */
-function ghHostFor(apiBaseUrl: string | undefined): { GH_HOST?: string } {
-  if (apiBaseUrl === undefined) return {};
-  const { host } = new URL(apiBaseUrl);
-  return host === 'api.github.com' ? {} : { GH_HOST: host };
-}
-
 /** The host the gh reads of a profile reach: the API base URL's host, or github.com when the profile names none. */
 function profileHost(profile: GithubProfile): string {
   const apiBaseUrl = profile.kind === 'app-installation' ? profile.apiBaseUrl : undefined;
@@ -62,7 +55,8 @@ export function readIdentity(repo: string, cwd: string = process.cwd()): ReadIde
     );
   }
   if (profile.kind !== 'app-installation') {
-    const env = identityProcessEnv(identityEnv(profile));
+    // gh reads the profile's own host: the caller's GH_HOST must not move the reads to another one.
+    const env = identityProcessEnv({ ...identityEnv(profile), GH_HOST: profileHost(profile) });
     return { auth: () => resolveAuth(repo, cwd, env), env: async () => env };
   }
   return {
@@ -85,7 +79,7 @@ export function readIdentity(repo: string, cwd: string = process.cwd()): ReadIde
       const { GH_CONFIG_DIR } = identityEnv(profile);
       // The token goes to the variable gh reads for this host: GH_TOKEN for github.com, GH_ENTERPRISE_TOKEN otherwise.
       const apiHost = new URL(profile.apiBaseUrl ?? 'https://api.github.com').hostname;
-      return identityProcessEnv({ GH_CONFIG_DIR, [tokenVariableForHost(apiHost)]: token, ...ghHostFor(profile.apiBaseUrl) });
+      return identityProcessEnv({ GH_CONFIG_DIR, [tokenVariableForHost(apiHost)]: token, GH_HOST: profileHost(profile) });
     },
   };
 }

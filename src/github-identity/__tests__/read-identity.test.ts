@@ -95,9 +95,9 @@ describe('readIdentity', () => {
     expect(vi.mocked(mintInstallationToken)).not.toHaveBeenCalled();
   });
 
-  it('sets no host for an app profile on github.com', async () => {
+  it('sets GH_HOST to github.com for an app profile on github.com', async () => {
     writeConfig(APP);
-    expect((await readIdentity('acme/widgets').env()).GH_HOST).toBeFalsy();
+    expect((await readIdentity('acme/widgets').env()).GH_HOST).toBe('github.com');
   });
 
   it('refuses a repository on another host than an app profile, before it mints a token', () => {
@@ -129,5 +129,11 @@ describe('readIdentity', () => {
     writeConfig({ profileId: 'bot', kind: 'oauth' });
     expect(() => readIdentity('evil.example/acme/widgets')).toThrow(/is on evil.example/);
     expect(() => readIdentity('github.com/acme/widgets')).not.toThrow();
+  });
+
+  it('pins GH_HOST of a pat or oauth profile to github.com, whatever the caller set', async () => {
+    vi.stubEnv('GH_HOST', 'tenant.ghe.com');
+    writeConfig({ profileId: 'bot', kind: 'oauth' });
+    expect((await readIdentity('acme/widgets').env()).GH_HOST).toBe('github.com');
   });
 });
