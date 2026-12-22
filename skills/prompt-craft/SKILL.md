@@ -5,7 +5,7 @@ argument-hint: "[--tool <name> | --schema <file|json> --template <file|text> --n
 disable-model-invocation: true
 metadata:
   credits:
-    source: tool-prompt-optimization and system-prompts
+    source: ".omp/skills/system-prompts and tool-prompt-optimization (oh-my-pi)"
     author: Stencil Labs, Inc.
     url: "https://omp.sh"
     license: MIT

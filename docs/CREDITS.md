@@ -47,7 +47,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `test-audit` skill | text | [openclaw](https://github.com/openclaw/openclaw) `.agents/skills/test-audit/CAMPAIGN.md` (MIT) | eight-step campaign procedure in `references/campaign.md`, wording adapted to OMC |
 | `adversarial-qa` skill | mechanism | [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex) `plugins/oh-my-codex/skills/ultraqa/SKILL.md` (MIT) | cycle, status lines and report contract of `ultraqa` |
 | `adversarial-qa` skill | text | [openclaw](https://github.com/openclaw/openclaw) `.agents/skills/auto-qa/SKILL.md` (MIT) | repair campaign and ledger in `references/campaign.md`, adapted to OMC |
-| `prompt-craft` skill | mechanism | [oh-my-pi](https://omp.sh) tool-prompt-optimization (MIT, Stencil Labs, Inc.) | method of `scripts/tool-prompt-probe.mjs`; writing rules from the same sources and system-prompts |
+| `prompt-craft` skill | mechanism | [oh-my-pi](https://omp.sh) `.omp/skills/system-prompts` and tool-prompt-optimization (MIT, Stencil Labs, Inc.) | method of `scripts/tool-prompt-probe.mjs`; prompt-writing rules from `.omp/skills/system-prompts`; tool anatomy from tool-prompt-optimization |
 | `refactor` skill | idea | oh-my-openagent | refactor procedure, idea only; text written for OMC |
 | `tech-debt-audit` skill | idea | oh-my-openagent | |
 | `repo-hygiene` skill | text | [qwen-code](https://github.com/QwenLM/qwen-code) `.qwen/skills/repo-hygiene/` (Apache-2.0) | ported skill, see `NOTICE-qwen-code.md` |
