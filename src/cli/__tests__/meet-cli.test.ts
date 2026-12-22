@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdtempSync, rmSync, utimesSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerMeetCommand } from '../commands/meet.js';
-import { isEnded, readUtterances } from '../../meetings/transcript.js';
+import { isEnded, readUtterances, transcriptPath } from '../../meetings/transcript.js';
 
 const browser = vi.hoisted(() => ({ openProfilePage: vi.fn() }));
 vi.mock('../../meetings/browser.js', () => browser);
@@ -86,6 +86,17 @@ describe('omc meet switch and arguments', () => {
     expect(await meet('transcript', 'list')).toBe(0);
     expect(console.log).toHaveBeenCalledWith('discord-c1-a\trunning');
     expect(console.log).toHaveBeenCalledWith('discord-c1-b\tended');
+  });
+
+  it('lists the meeting with the newest transcript first, whatever the order of the names', async () => {
+    process.env.OMC_MEETINGS = '1';
+    expect(await meet('transcript', 'add', 'm-a', 'Ana', 'older')).toBe(0);
+    expect(await meet('transcript', 'add', 'm-b', 'Ana', 'newer')).toBe(0);
+    utimesSync(transcriptPath('m-a'), new Date('2026-01-01T10:00:00Z'), new Date('2026-01-01T10:00:00Z'));
+    utimesSync(transcriptPath('m-b'), new Date('2026-06-01T10:00:00Z'), new Date('2026-06-01T10:00:00Z'));
+    vi.mocked(console.log).mockClear();
+    expect(await meet('transcript', 'list')).toBe(0);
+    expect(vi.mocked(console.log).mock.calls.map((args) => args[0])).toEqual(['m-b\trunning', 'm-a\trunning']);
   });
 
   it('adds a line and stops the meeting while OMC_MEETINGS=1', async () => {
