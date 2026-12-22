@@ -364,9 +364,9 @@ export function forgetTempPath({ stateDir, filePath }) {
 }
 
 // Directories OMC creates directly under os.tmpdir(), with the place that creates each:
-// omc-jev-: scripts/lib/jev-shadow.mjs:530
-// omc-ask-: scripts/run-provider-advisor.js:299
-// provider-advisor-: scripts/provider/provider-advisor.cjs:340
+// omc-jev-: scripts/lib/jev-shadow.mjs:531
+// omc-ask-: scripts/run-provider-advisor.js:304
+// provider-advisor-: scripts/provider/provider-advisor.cjs:345
 export const TEMP_DEEP_DIR_PREFIXES = ['omc-jev-', 'omc-ask-', 'provider-advisor-'];
 export const TEMP_DEEP_MAX_DIR_AGE_MS = 24 * 60 * 60 * 1000;
 export const TEMP_DEEP_LARGE_BYTES = 500 * 1024 * 1024;
@@ -410,6 +410,23 @@ export function listDeepCandidates({ stateDir, tmpRoot = tmpdir(), now = new Dat
   }
   const files = [...new Set(listTempTracked(stateDir).map((entry) => entry.path).filter(isLargeFile))];
   return { dirs, files };
+}
+
+/**
+ * The items `omc tmp deep --yes` would delete: listDeepCandidates without the tracked files that deleteDeepCandidates
+ * would only drop (inode, path or size no longer matches). `omc tmp deep` without --yes lists this.
+ *
+ * @returns {{ dirs: string[], files: string[] }}
+ */
+export function previewDeepCandidates({ stateDir, tmpRoot = tmpdir(), now = new Date() }) {
+  const candidates = listDeepCandidates({ stateDir, tmpRoot, now });
+  const deletable = new Set();
+  for (const file of listSessionFiles(stateDir)) {
+    for (const entry of readTempTracked(file).entries) {
+      if (dropReason(entry) === null) deletable.add(entry.path);
+    }
+  }
+  return { dirs: candidates.dirs, files: candidates.files.filter((path) => deletable.has(path)) };
 }
 
 /**

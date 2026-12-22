@@ -17,6 +17,7 @@ import { spawn } from "child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { killProcessTreeSync } from "../platform/process-utils.js";
 
 export interface TtsOptions {
   env?: NodeJS.ProcessEnv;
@@ -77,24 +78,19 @@ function fill(token: string, values: Record<string, string>): string {
 }
 
 /**
- * The argv template of the speech engine: the configured one, else the platform engine. `synth` selects the engine's
- * form that writes a WAV file to {audio_path} instead of speaking.
+ * The argv template of the file render: OMC_VOICE_TTS_WAV_CMD, else the platform engine's form that writes {audio_path}.
  */
-function engineTemplate(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, voice: string, synth = false): string[] {
-  const configured = (synth ? env.OMC_VOICE_TTS_WAV_CMD : env.OMC_VOICE_TTS_CMD)?.trim();
-  if (configured) return splitArgv(configured, synth ? "OMC_VOICE_TTS_WAV_CMD" : "OMC_VOICE_TTS_CMD");
+function engineTemplate(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, voice: string): string[] {
+  const configured = env.OMC_VOICE_TTS_WAV_CMD?.trim();
+  if (configured) return splitArgv(configured, "OMC_VOICE_TTS_WAV_CMD");
   const voiceArgs = voice ? ["-v", "{voice}"] : [];
   if (platform === "darwin") {
-    return synth
-      ? ["say", ...voiceArgs, "-f", "{text_path}", "-o", "{audio_path}", "--data-format=LEI16@22050"]
-      : ["say", ...voiceArgs, "-f", "{text_path}"];
+    return ["say", ...voiceArgs, "-f", "{text_path}", "-o", "{audio_path}", "--data-format=LEI16@22050"];
   }
   if (platform === "linux") {
-    return synth
-      ? ["espeak-ng", ...voiceArgs, "-f", "{text_path}", "-w", "{audio_path}"]
-      : ["espeak-ng", ...voiceArgs, "-f", "{text_path}"];
+    return ["espeak-ng", ...voiceArgs, "-f", "{text_path}", "-w", "{audio_path}"];
   }
-  throw new Error(`no default voice engine on ${platform}; set ${synth ? "OMC_VOICE_TTS_WAV_CMD" : "OMC_VOICE_TTS_CMD"}`);
+  throw new Error(`no default voice engine on ${platform}; set OMC_VOICE_TTS_WAV_CMD`);
 }
 
 /**
@@ -107,7 +103,7 @@ export function synthesizeToFile(text: string, wavPath: string, options: TtsOpti
   const env = options.env ?? process.env;
   let template: string[];
   try {
-    template = engineTemplate(env, options.platform ?? process.platform, options.voice ?? "", true);
+    template = engineTemplate(env, options.platform ?? process.platform, options.voice ?? "");
   } catch (error) {
     return Promise.reject(error);
   }
@@ -126,7 +122,13 @@ export function synthesizeToFile(text: string, wavPath: string, options: TtsOpti
     const cleanup = () => rmSync(workDir, { recursive: true, force: true });
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(cmd, args, { stdio: "ignore", windowsHide: true, env: engineEnv(env) });
+      child = spawn(cmd, args, {
+        stdio: "ignore",
+        windowsHide: true,
+        env: engineEnv(env),
+        // On POSIX the engine leads its own process group, so a timeout signals every process it started.
+        detached: process.platform !== "win32",
+      });
     } catch (error) {
       // A synchronous spawn failure (EINVAL for a .cmd file without a shell, for example) must not leave the text directory behind.
       cleanup();
@@ -134,7 +136,8 @@ export function synthesizeToFile(text: string, wavPath: string, options: TtsOpti
       return;
     }
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      if (child.pid !== undefined) killProcessTreeSync(child.pid, "SIGKILL");
+      else child.kill("SIGKILL");
       cleanup();
       reject(new Error(`voice engine ${cmd} passed the time limit of ${ENGINE_TIMEOUT_MS} ms`));
     }, ENGINE_TIMEOUT_MS);
@@ -153,14 +156,3 @@ export function synthesizeToFile(text: string, wavPath: string, options: TtsOpti
   });
 }
 
-/**
- * Human-readable engine command. `none` when the platform has no default engine or the template
- * cannot be read (an unclosed quote). It does not check that the engine is installed on PATH.
- */
-export function describeEngine(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
-  try {
-    return engineTemplate(env, platform, "").join(" ");
-  } catch {
-    return "none (set OMC_VOICE_TTS_CMD)";
-  }
-}

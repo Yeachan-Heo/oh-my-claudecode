@@ -136,7 +136,8 @@ async function postAudio(
   if (key) headers.authorization = `Bearer ${key}`;
   let response: Response;
   try {
-    response = await fetch(url, { method: "POST", body: form, headers, signal: AbortSignal.timeout(timeoutMs) });
+    // A redirect is refused: the recording must go only to the address that was checked.
+    response = await fetch(url, { method: "POST", body: form, headers, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
     if (error instanceof Error && error.name === "TimeoutError") {
       throw new Error(`speech recognition endpoint passed the time limit of ${timeoutMs} ms`);

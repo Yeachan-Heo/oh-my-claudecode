@@ -72,6 +72,11 @@ export declare function listDeepCandidates(options: { stateDir: string; tmpRoot?
   files: string[];
 };
 
+export declare function previewDeepCandidates(options: { stateDir: string; tmpRoot?: string; now?: Date }): {
+  dirs: string[];
+  files: string[];
+};
+
 export declare function deleteDeepCandidates(options: {
   stateDir: string;
   dirs: string[];

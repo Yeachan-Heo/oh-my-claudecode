@@ -11,6 +11,7 @@ import {
   forgetTempPath,
   listDeepCandidates,
   listTempTracked,
+  previewDeepCandidates,
   recordTempFile,
   sweepTempCleanup,
 } from '../../../scripts/lib/temp-tracker.mjs';
@@ -117,12 +118,16 @@ export function runTmpCommand(action: TmpAction, options: TmpCommandOptions): Tm
       return done(`Already tracked: ${printable(result.path)}`);
     }
     case 'deep': {
+      if (!options.yes) {
+        // Lists only what --yes deletes: a tracked row that --yes would only drop is not shown.
+        const preview = previewDeepCandidates({ stateDir });
+        const shown = [...preview.dirs, ...preview.files];
+        if (shown.length === 0) return done('Nothing to delete.');
+        return done(`Would delete ${shown.length} item(s); run with --yes to delete:\n${formatPaths(shown)}`, 1);
+      }
       const candidates = listDeepCandidates({ stateDir });
       const items = [...candidates.dirs, ...candidates.files];
       if (items.length === 0) return done('Nothing to delete.');
-      if (!options.yes) {
-        return done(`Would delete ${items.length} item(s); run with --yes to delete:\n${formatPaths(items)}`, 1);
-      }
       const deleted = deleteDeepCandidates({ stateDir, ...candidates });
       const left = items.filter((item) => !deleted.includes(item));
       if (left.length === 0) return done(`Deleted ${deleted.length} item(s):\n${formatPaths(deleted)}`);

@@ -410,6 +410,10 @@ export async function notify(
     if (event === "session-idle" && process.env.OMC_VOICE_TELEGRAM_REPLY === "1" && payload.lastAssistantMessage) {
       const telegram = getEffectivePlatformConfig<TelegramNotificationConfig>("telegram", config, event);
       const telegramText = result.results.find((r) => r.platform === "telegram");
+      if (telegram?.enabled && !telegramText && result.results.some((r) => r.error === "Dispatch timeout")) {
+        // The timed-out result has no Telegram entry, so the text's message id is unknown and no voice note can reply to it.
+        await reportVoiceFailure("Dispatch timeout: no Telegram text result, so no voice note was sent");
+      }
       if (telegram?.enabled && telegramText && telegramText.error !== "Not configured") {
         const voice = await replyByVoice(telegram, payload.lastAssistantMessage, payload.sessionId, telegramText.messageId);
         if (voice?.success && voice.messageId && payload.tmuxPaneId) {

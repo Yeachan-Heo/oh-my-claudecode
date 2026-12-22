@@ -174,6 +174,23 @@ describe('omc tmp deep', () => {
     expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toContain(`DROPPED ${big} inode changed`);
   });
 
+  it('without --yes lists no tracked file that --yes would only drop, and keeps its row', () => {
+    const big = join(tmp, 'tmp_big.bin');
+    writeFileSync(big, '');
+    truncateSync(big, LARGE_BYTES);
+    runTmpCommand('track', { cwd: project, filePath: big, category: 'temp' });
+    const replacement = join(tmp, 'tmp_big.new');
+    writeFileSync(replacement, '');
+    truncateSync(replacement, LARGE_BYTES);
+    renameSync(replacement, big);
+
+    const listed = runTmpCommand('deep', { cwd: project });
+
+    expect(listed.exitCode).toBe(0);
+    expect(listed.output).toBe('Nothing to delete.');
+    expect(listTempTracked(stateDir)).toHaveLength(1);
+  });
+
   it('lists what was not deleted and exits 1 when part of the list is removed', () => {
     const stale = makeDir('omc-jev-stale', 48);
     const big = join(tmp, 'tmp_big.bin');

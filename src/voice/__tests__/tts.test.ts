@@ -1,8 +1,9 @@
+import { execFileSync } from "child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { describeEngine, engineEnv, splitArgv, synthesizeToFile } from "../index.js";
+import { engineEnv, splitArgv, synthesizeToFile } from "../index.js";
 
 function fakeEngine(dir: string, name: string, body: string): void {
   const path = join(dir, name);
@@ -10,7 +11,8 @@ function fakeEngine(dir: string, name: string, body: string): void {
   chmodSync(path, 0o755);
 }
 
-describe("synthesizeToFile", () => {
+// The fake engines are /bin/sh scripts, so this block runs only where a POSIX shell exists.
+describe.skipIf(process.platform === "win32")("synthesizeToFile", () => {
   let dir: string;
   let savedPath: string | undefined;
 
@@ -53,13 +55,12 @@ describe("synthesizeToFile", () => {
     expect(existsSync(join(dir, "ran"))).toBe(false);
   });
 
-  it("does not render with OMC_VOICE_TTS_CMD, the speak template: a platform without a default engine needs OMC_VOICE_TTS_WAV_CMD", async () => {
-    fakeEngine(dir, "fake-wav", 'printf RIFFdata > "$2"');
+  it("a platform without a default engine needs OMC_VOICE_TTS_WAV_CMD and writes nothing", async () => {
     const wav = join(dir, "e.wav");
 
-    await expect(
-      synthesizeToFile("hi", wav, { platform: "freebsd", env: { ...process.env, OMC_VOICE_TTS_CMD: "fake-wav {text_path} {audio_path}" } }),
-    ).rejects.toThrow(/OMC_VOICE_TTS_WAV_CMD/);
+    await expect(synthesizeToFile("hi", wav, { platform: "freebsd", env: { ...process.env } })).rejects.toThrow(
+      /OMC_VOICE_TTS_WAV_CMD/,
+    );
     expect(existsSync(wav)).toBe(false);
   });
 
@@ -72,20 +73,35 @@ describe("synthesizeToFile", () => {
     expect(readFileSync(wav, "utf8")).toBe("RIFFdata");
   });
 
-  it("ends an engine that runs past 60 seconds and rejects", async () => {
+  it("keeps a voice name with spaces as one argument", async () => {
+    fakeEngine(dir, "voice-wav", '[ "$1" = "Zosia Premium" ] || exit 5; printf RIFFvoice > "$3"');
+    const wav = join(dir, "g.wav");
+
+    await synthesizeToFile("hi", wav, {
+      voice: "Zosia Premium",
+      env: { ...process.env, OMC_VOICE_TTS_WAV_CMD: 'voice-wav "{voice}" {text_path} {audio_path}' },
+    });
+
+    expect(readFileSync(wav, "utf8")).toBe("RIFFvoice");
+  });
+
+  it("ends an engine that runs past 60 seconds, with the processes it started, and rejects", async () => {
     const started = join(dir, "started");
-    fakeEngine(dir, "hang-wav", `touch ${started}; exec sleep 30`);
+    const childPid = join(dir, "child.pid");
+    // Not exec: the engine is a shell with a child that sleeps, so the timeout must end both.
+    fakeEngine(dir, "hang-wav", `sleep 30 & echo $! > ${childPid}; touch ${started}; wait`);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const pending = synthesizeToFile("hi", join(dir, "d.wav"), {
         env: { ...process.env, OMC_VOICE_TTS_WAV_CMD: "hang-wav {text_path} {audio_path}" },
       });
       pending.catch(() => {}); // handled below; keeps a failed start from becoming an unhandled rejection
-      // The engine must really be running before the clock moves, so the timeout ends the template's own process.
-      for (let i = 0; i < 2000 && !existsSync(started); i++) await new Promise((resolve) => setImmediate(resolve));
-      expect(existsSync(started)).toBe(true);
+      // The engine must really be running before the clock moves. The wait ends at a wall-clock deadline, not after a loop count.
+      await waitUntil(() => existsSync(started), 10_000);
+      const child = Number(readFileSync(childPid, "utf8"));
       vi.advanceTimersByTime(60_000);
       await expect(pending).rejects.toThrow(/time limit of 60000 ms/);
+      await waitUntil(() => !isAlive(child), 10_000);
     } finally {
       vi.useRealTimers();
     }
@@ -113,10 +129,28 @@ describe("synthesizeToFile when the engine cannot be started", () => {
   });
 });
 
-describe("splitArgv, engineEnv and describeEngine", () => {
+/** Polls a condition until it holds, up to a wall-clock deadline. Date is not faked in these tests. */
+async function waitUntil(condition: () => boolean, ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() >= deadline) throw new Error(`condition not met within ${ms} ms`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/** A zombie (killed, not yet reaped by its parent) counts as ended. POSIX only: the callers skip on win32. */
+function isAlive(pid: number): boolean {
+  try {
+    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z");
+  } catch {
+    return false;
+  }
+}
+
+describe("splitArgv and engineEnv", () => {
   it("groups quoted tokens and refuses an unclosed quote", () => {
-    expect(splitArgv(`say -v "Zosia Premium" -f '{text_path}'`, "OMC_VOICE_TTS_CMD")).toEqual(["say", "-v", "Zosia Premium", "-f", "{text_path}"]);
-    expect(() => splitArgv('say "unclosed', "OMC_VOICE_TTS_CMD")).toThrow("OMC_VOICE_TTS_CMD has an unclosed quote");
+    expect(splitArgv("say -f '{text_path}'", "OMC_VOICE_TTS_WAV_CMD")).toEqual(["say", "-f", "{text_path}"]);
+    expect(() => splitArgv('say "unclosed', "OMC_VOICE_TTS_WAV_CMD")).toThrow("OMC_VOICE_TTS_WAV_CMD has an unclosed quote");
   });
 
   it("drops OMC_* variables and credential-looking names, and keeps ordinary ones", () => {
@@ -145,10 +179,4 @@ describe("splitArgv, engineEnv and describeEngine", () => {
     });
   });
 
-  it("names the default engine per platform, and says none without one", () => {
-    expect(describeEngine({}, "darwin")).toBe("say -f {text_path}");
-    expect(describeEngine({}, "linux")).toBe("espeak-ng -f {text_path}");
-    expect(describeEngine({}, "win32")).toBe("none (set OMC_VOICE_TTS_CMD)");
-    expect(describeEngine({ OMC_VOICE_TTS_CMD: "fake {text_path}" }, "win32")).toBe("fake {text_path}");
-  });
 });
