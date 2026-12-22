@@ -24,12 +24,18 @@ import {
 const teamName = 'stack-base-team';
 
 // Set by the race test: the auto-commit runs for real, then reports the failure a poller commit between git's diff and commit causes.
-const commitRace = vi.hoisted(() => ({ active: false }));
+const commitRace = vi.hoisted(() => ({ active: false, stageThenLock: false }));
 vi.mock('../git-worktree.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../git-worktree.js')>();
   return {
     ...actual,
     autoCommitWorkerWorktree: (...args: Parameters<typeof actual.autoCommitWorkerWorktree>) => {
+      if (commitRace.stageThenLock) {
+        // The first attempt stages the work, then git's unstage fails on an index lock another process holds.
+        commitRace.stageThenLock = false;
+        execFileSync('git', ['add', '-A', '--', '.'], { cwd: args[0], stdio: 'pipe' });
+        return 'fatal: Unable to create index.lock: File exists.';
+      }
       const error = actual.autoCommitWorkerWorktree(...args);
       return commitRace.active && error === undefined ? 'nothing to commit, working tree clean' : error;
     },
@@ -66,6 +72,8 @@ function writeTeamConfig(repo: string, worktreeMode: 'named' | 'detached'): void
   const root = teamStateRoot(repo, teamName);
   mkdirSync(root, { recursive: true });
   writeFileSync(join(root, 'config.json'), JSON.stringify({
+    // The leader stores its switch at team start: a team started with the switch carries it for every later process.
+    ...(process.env.OMC_TEAM_STACK_BASE === '1' ? { stack_base: true } : {}),
     name: teamName,
     task: 'stack base',
     agent_type: 'claude',
@@ -550,6 +558,57 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(git(base.path, ['rev-parse', 'HEAD'])).toBe(before);
       const task = await teamReadTask(teamName, '1', repo);
       expect(Object.keys(task?.metadata ?? {}).filter((key) => key.startsWith('worktree_completion'))).toEqual([]);
+    });
+
+    it('commits and records the completion of a team started with the switch, though the completing process lacks it', async () => {
+      writeTeamConfig(repo, 'named');
+      enableAutoMerge(repo);
+      const base = ensureWorkerWorktree(teamName, 'worker-1', repo, { mode: 'named', requireCleanLeader: false })!;
+      await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
+      const baseClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
+      if (!baseClaim.ok) throw new Error(`base claim failed: ${baseClaim.error}`);
+      const before = git(base.path, ['rev-parse', 'HEAD']);
+      writeFileSync(join(base.path, 'notes.txt'), 'pending\n');
+      delete process.env.OMC_TEAM_STACK_BASE;
+      await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
+      expect(git(base.path, ['rev-parse', 'HEAD'])).not.toBe(before);
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: git(base.path, ['rev-parse', 'HEAD']) },
+      });
+    });
+
+    it('records no completion commit for a team started without the switch, even when the completing process carries it', async () => {
+      delete process.env.OMC_TEAM_STACK_BASE;
+      writeTeamConfig(repo, 'named');
+      process.env.OMC_TEAM_STACK_BASE = '1';
+      enableAutoMerge(repo);
+      const base = ensureWorkerWorktree(teamName, 'worker-1', repo, { mode: 'named', requireCleanLeader: false })!;
+      await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
+      const baseClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
+      if (!baseClaim.ok) throw new Error(`base claim failed: ${baseClaim.error}`);
+      const before = git(base.path, ['rev-parse', 'HEAD']);
+      writeFileSync(join(base.path, 'notes.txt'), 'pending\n');
+      await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
+      expect(git(base.path, ['rev-parse', 'HEAD'])).toBe(before);
+      const task = await teamReadTask(teamName, '1', repo);
+      expect(Object.keys(task?.metadata ?? {}).filter((key) => key.startsWith('worktree_completion'))).toEqual([]);
+    });
+
+    it('keeps a new .claude file out of the completion commit when a retry follows a stale index lock', async () => {
+      writeTeamConfig(repo, 'named');
+      enableAutoMerge(repo);
+      const base = ensureWorkerWorktree(teamName, 'worker-1', repo, { mode: 'named', requireCleanLeader: false })!;
+      await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
+      const baseClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
+      if (!baseClaim.ok) throw new Error(`base claim failed: ${baseClaim.error}`);
+      const before = git(base.path, ['rev-parse', 'HEAD']);
+      mkdirSync(join(base.path, '.claude'), { recursive: true });
+      writeFileSync(join(base.path, '.claude', 'notes.json'), '{}\n');
+      writeFileSync(join(base.path, 'notes.txt'), 'pending\n');
+      commitRace.stageThenLock = true;
+      await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
+      expect(git(base.path, ['rev-parse', 'HEAD'])).not.toBe(before);
+      expect(git(base.path, ['show', '--name-only', '--format=', 'HEAD'])).toBe('notes.txt');
     });
   });
 

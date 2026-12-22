@@ -19,6 +19,7 @@ import {
   advanceWorkerWorktreeToBase,
   assertWorkerWorktreeHasBase,
   autoCommitWorkerWorktree,
+  untrackedFilesUnder,
   getWorktreePath,
   isInstalledRootAgentsOverlay,
   isStackBaseEnabled,
@@ -389,6 +390,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     workspace_mode: manifest.workspace_mode,
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
+    ...(manifest.stack_base === true ? { stack_base: true } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
     resize_hook_name: manifest.resize_hook_name,
@@ -873,12 +875,22 @@ async function completionRefusalFor(
   wtPath: string,
   autoMerge: boolean,
 ): Promise<string | undefined> {
+  // The new .claude files are listed once, before the first commit attempt, and reused by the retries: a retry after a failed unstage
+  // would otherwise see them as already staged and commit them.
+  let claudeNewFiles: string[] | undefined;
   for (let attempt = 1; ; attempt += 1) {
     const blocked = workerWorktreeCommitBlock(wtPath);
     const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
-    const commitError = blocked === undefined && autoMerge
-      ? autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], ['.claude'], COMPLETION_COMMIT_MESSAGE)
-      : undefined;
+    let commitError: string | undefined;
+    if (blocked === undefined && autoMerge) {
+      const listed = claudeNewFiles === undefined ? untrackedFilesUnder(wtPath, ['.claude']) : { files: claudeNewFiles };
+      if ('error' in listed) {
+        commitError = listed.error;
+      } else {
+        claudeNewFiles = listed.files;
+        commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], listed.files, COMPLETION_COMMIT_MESSAGE);
+      }
+    }
     const check = workerWorktreeChangesOutside(wtPath, (statusPath, status) => isHarnessOverlayEntry(statusPath, status, agentsIsOverlay));
     const retry = blocked !== undefined || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? '');
     if (retry && attempt < COMPLETION_ATTEMPTS) {
@@ -897,7 +909,7 @@ async function completionRefusalFor(
  * Metadata a completed task records for the stacked tasks that start from its worker: the worker's HEAD as the completion
  * commit. With auto-merge enabled the pending work is committed first. Work outside the overlay is never recorded as a base:
  * only its reason is, and a dependent claim is refused with it. Completion itself still goes through. Shared by the transition
- * and the CLI verdict write, so both record the same commit. Without OMC_TEAM_STACK_BASE nothing is checked, committed or recorded,
+ * and the CLI verdict write, so both record the same commit. Without the switch stored at team start nothing is checked, committed or recorded,
  * as on dev.
  */
 export async function completionMetadataFor(
@@ -905,10 +917,11 @@ export async function completionMetadataFor(
   cwd: string,
   ownerName: string,
 ): Promise<Record<string, unknown> | undefined> {
-  if (!isStackBaseEnabled()) return undefined;
+  // The switch is the one stored at team start: the process that completes the task may not carry the env.
+  const config = await teamReadConfig(teamName, cwd);
+  if (config?.stack_base !== true) return undefined;
   const wtPath = getWorktreePath(cwd, teamName, ownerName);
   if (!existsSync(wtPath)) return undefined;
-  const config = await teamReadConfig(teamName, cwd);
   const refusal = await completionRefusalFor(
     teamName,
     cwd,
