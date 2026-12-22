@@ -18,6 +18,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import {
+  browserDataDir,
   buildPlaywrightArgs,
   findFreePort,
   loadBrowserProfiles,
@@ -445,7 +446,7 @@ describe('launcher run, enable, disable, doctor', () => {
       expect(existsSync(join(omcRoot, 'state', 'browser', 'omc.json'))).toBe(true);
       const message = stderr.mock.calls.map((call) => String(call[0])).join('');
       expect(message).toContain(`pid ${chromePid}`);
-      expect(message).toContain(join(sb.home, '.omc', 'browser', 'omc'));
+      expect(message).toContain(browserDataDir('omc', sb.home));
 
       // The probe works again: the next run recognises the recorded Chrome and does not start a second one.
       vi.stubEnv('OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID', '');
