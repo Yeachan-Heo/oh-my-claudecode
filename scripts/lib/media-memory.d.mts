@@ -30,7 +30,11 @@ export type Transcribe = (audioPath: string, options: { timeoutMs?: number }) =>
 
 /** The model selection of the recall selector over a pool of candidates; see src/hooks/memory-recall/selector.ts. */
 export type Selection = { ok: true; ids: string[] } | { ok: false; reason: string };
-export type Select = (question: string, pool: Array<{ id: string; title: string; text: string; sha256: string }>) => Promise<Selection>;
+export type Select = (
+  question: string,
+  pool: Array<{ id: string; title: string; text: string; sha256: string }>,
+  options: { timeoutMs: number },
+) => Promise<Selection>;
 
 /** The store directory of one session under the omc root. */
 export function mediaStoreDir(omcRoot: string, sessionId: string): string;
@@ -56,8 +60,9 @@ export function addMediaFile(args: {
   omcRoot: string;
   sessionId: string;
   filePath: string;
-  deps?: { transcribe?: Transcribe | null; select?: Select | null };
+  loadDeps?: () => Promise<{ transcribe?: Transcribe | null; select?: Select | null }>;
   side?: boolean;
+  deadline?: number;
 }): Promise<
   | { recognized: false }
   | {
@@ -75,7 +80,19 @@ export function selectRelated(args: {
   dir: string;
   file: { fileId: string; name: string };
   select: Select | null;
-}): Promise<Selection | { ok: false; reason: 'selector-unavailable' }>;
+  timeoutMs?: number;
+}): Promise<Selection | { ok: false; reason: 'selector-unavailable' | 'no-time-left' }>;
+
+/** The dist/ folder of the package that holds startDir. */
+export function mediaDistRootOf(startDir: string): string;
+
+/** The store a recall goes to: the named session, the caller's own, or the one other session that holds the handle. */
+export function locateMediaSession(args: {
+  omcRoot: string;
+  handle: string;
+  session?: string;
+  ownSession?: string;
+}): { dir: string } | { error: string };
 
 /** The speech and selector functions of the built product, or null for each one that is not there. */
 export function loadMediaDeps(env?: NodeJS.ProcessEnv): Promise<{
