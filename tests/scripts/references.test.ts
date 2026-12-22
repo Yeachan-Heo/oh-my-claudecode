@@ -358,6 +358,22 @@ describe('repository references: validation, clone and cache', () => {
     expect(readdirSync(dirname(cache)).filter((name) => name.includes('.staging-'))).toEqual([]);
   });
 
+  it('starts the detached sync for a cached clone once its last attempt is a day old', () => {
+    const url = 'file:///unused.git';
+    writeUser({ r: { repository: url, branch: 'main' } });
+    const cache = referenceCacheDir(url, 'main');
+    mkdirSync(cache, { recursive: true });
+    const stamp = `${cache}.synced`;
+    writeFileSync(stamp, new Date().toISOString());
+    const yesterday = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    utimesSync(stamp, yesterday, yesterday);
+    // The child is replaced by a stub so no real sync process starts.
+    vi.mocked(spawn).mockClear();
+    vi.mocked(spawn).mockImplementationOnce(() => ({ on() {}, unref() {} }) as unknown as ReturnType<typeof spawn>);
+    startReferenceSyncInBackground(project);
+    expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the old clone whole when a refresh fails, and reports the failure', () => {
     const url = makeRemote();
     writeUser({ r: { repository: url, branch: 'main' } });
