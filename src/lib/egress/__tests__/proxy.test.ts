@@ -320,7 +320,8 @@ describe('egress proxy', () => {
     const upstream = createServer((socket) => {
       sockets.add(socket);
       socket.once('close', () => sockets.delete(socket));
-      socket.end('reply');
+      // Replies and closes only after the client's first bytes, so the timer is armed after the spy is set.
+      socket.once('data', () => socket.end('reply'));
     });
     localServers.push({ server: upstream, sockets });
     await new Promise<void>((done) => upstream.listen(0, '127.0.0.1', () => done()));
@@ -335,15 +336,18 @@ describe('egress proxy', () => {
     const { status, socket } = await connectHalfOpen(proxy.port, 'example.test:443');
     expect(status).toBe(200);
 
-    // Installed once the tunnel is up, so the timer set when the client connected is not counted.
+    // Installed before the first byte is sent: the upstream replies and closes only after that byte.
     const setTimeoutSpy = vi.spyOn(Socket.prototype, 'setTimeout');
     try {
-      // The client reads the reply to its end and then sends nothing.
-      await new Promise<void>((done) => {
+      const ended = new Promise<void>((done) => {
         socket.once('end', () => done());
-        socket.resume();
       });
+      socket.resume();
+      socket.write('x');
+      // The client reads the reply to its end and then stays silent, with its socket still open.
+      await ended;
       expect(setTimeoutSpy).toHaveBeenCalledWith(30_000);
+      expect(socket.destroyed).toBe(false);
     } finally {
       setTimeoutSpy.mockRestore();
       socket.destroy();

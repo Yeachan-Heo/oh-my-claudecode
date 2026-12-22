@@ -767,6 +767,22 @@ omc session import --discover codex|claude
 - A conversation longer than 5000 messages keeps its last 5000 messages.
 - Secrets are masked as `***`. The masking is the wide profile of the compaction masking (`maskSecrets`), so an identifier of 32 or more letters and digits in the conversation text (a UUID, a 32-character hash) is masked too. The session id in the provenance and the document name is kept as the source wrote it.
 
+### `omc instructions`
+
+```bash
+OMC_INSTRUCTIONS=1 omc instructions plan [--target AGENTS.md|CLAUDE.md]
+OMC_INSTRUCTIONS=1 omc instructions propose [--target AGENTS.md|CLAUDE.md]
+OMC_INSTRUCTIONS=1 omc instructions install-workflow
+```
+
+- Proposes the explicit project-memory rules for `AGENTS.md` or `CLAUDE.md` as one reviewed PR on `omc/instructions`. The workflow is in the `/oh-my-claudecode:instructions-promote` skill. Every command exits 2 without `OMC_INSTRUCTIONS=1`.
+- `plan` fetches `omc/instructions`, reads the closed PRs, and refreshes `.omc/instructions-decisions-<hash>.json` when a decline changed. It writes no instruction file.
+- `propose` pushes the branch as the bot and names the sha of `omc/instructions` it read, so a commit pushed meanwhile makes the push fail. A commit by a person on the branch makes omc leave the branch alone while its PR is open; the PR gets one comment.
+- After the PR is closed or merged (by merge commit, squash or rebase), the next `propose` starts a fresh branch from the base and replaces `omc/instructions` on origin. No branch deletion is needed.
+- A PR closed without merging declines the rules it added. The closed-PR workflow posts their ids as a comment marker, trusted only from the `OMC_INSTRUCTIONS_BOT` login (default `github-actions`). Closing the PR and leaving its branch as it is declines those rules; writing a rule's line on the branch again accepts it.
+- As far as GitHub documents the `pull_request` `closed` event, a PR closed with a merge conflict does not start the closed-PR workflow, so no decline is recorded and the next `plan` proposes the same rules again. This was not verified on a live repository. To decline such a rule, delete its line from the PR branch by hand: a deleted line counts as a decline.
+- `node <omc-repo>/scripts/probe-instructions-gh.mjs` reads the PRs of the branch with `gh` and checks the JSON shapes that omc parses. It writes nothing.
+
 ### `omc aside`
 
 ```bash
