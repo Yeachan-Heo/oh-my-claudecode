@@ -29,4 +29,4 @@ The approval comment of a `vm` or `host` round carries this line, with these fou
 - `nonce`: the `registrationNonce` in `<omc state root>/state/verify-pr-watch/<n>.json`; `none` when that file does not exist yet.
 
 `prepare` compares the marker with these values, and the comment's author needs write access. The expected values are the ones
-`prepare` names in its error when the marker does not match.
+`prepare` names in its error when the marker is missing or does not match; the missing-marker error prints the whole expected line.

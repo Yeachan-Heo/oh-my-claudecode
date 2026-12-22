@@ -14,7 +14,7 @@ merges, or closes anything.
 ## Inputs
 
 - `<pr-number>` and `--repo <owner/repo>`. The repository is always explicit; never infer it.
-- `--execution container` (default and recommended) runs the PR code in an isolated container.
+- `--execution <container|vm|host>` is required. `container` is the recommended value and runs the PR code in an isolated container.
   `vm` and `host` run it on this machine and need an approval: `--trust-pr-head` (a maintainer decision made
   here) or `--approval <permalink>` (an approval comment that carries the round marker, as `references/hard-rules.md`
   describes, and whose author has write access).

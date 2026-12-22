@@ -13,6 +13,11 @@ The output is wrapped in `logs/exec-<n>.log` with a time limit. The limit runs i
 so the command itself is stopped; a timed-out command exits 124. A runtime error (for example an output buffer overflow)
 exits 125 and the log says so.
 
+A `vm` or `host` round has no container. `start` refuses it and `stop` removes nothing. `exec` runs the command on this machine
+in the round's `clone/`, with the host environment minus secret-shaped variables (`scrubbedEnv`). The time limit is enforced by the host
+(SIGKILL, exit 124), not by `timeout` inside a container. Its log is `logs/exec-<n>.log` without a `container-nonce` line; the mount,
+network and nonce rules above do not apply to it.
+
 What this does not protect against: the PR code runs in the same container as the nonce and can read it. The container
 limits what the PR can reach on the host and does not restrict its network; it does not isolate a hostile kernel exploit. Treat a container verdict as
 process enforcement and say so in the report.
