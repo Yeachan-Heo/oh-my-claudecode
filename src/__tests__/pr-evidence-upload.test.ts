@@ -36,6 +36,7 @@ let stateInProjectPath: string;
 let prefixedCookiePath: string;
 let leakPath: string;
 let page: string;
+let pageRedirect = false;
 let seen: Seen[];
 // The asset id the policy answers with: GitHub's public description of the endpoint gives a number.
 let assetId: string | number;
@@ -80,6 +81,10 @@ function serve(req: IncomingMessage, res: ServerResponse): void {
     }
     rotation += 1;
     const rotated = { 'set-cookie': `_gh_sess=R${rotation}; path=/; secure; httponly` };
+    if (req.method === 'GET' && path === '/o/r/pull/1' && pageRedirect) {
+      res.writeHead(302, { location: '/login', ...rotated }).end();
+      return;
+    }
     if (req.method === 'GET' && path === '/o/r/pull/1') {
       res.writeHead(200, { 'content-type': 'text/html', ...rotated }).end(page);
       return;
@@ -319,6 +324,19 @@ describe('pr evidence upload', () => {
     expect(result.stdout).toBe('');
     expect(result.stderr).toContain('web session');
     expect(result.stderr).not.toContain(COOKIE);
+  });
+
+  it('fails with a session message when the PR page redirects to sign-in instead of answering 200', async () => {
+    pageRedirect = true;
+    try {
+      const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+      expect(result.code).toBe(1);
+      expect(result.stdout).toBe('');
+      expect(result.stderr).toContain('web session');
+      expect(result.stderr).not.toContain(COOKIE);
+    } finally {
+      pageRedirect = false;
+    }
   });
 
   it('probe without the switch exits 2 before any request', async () => {

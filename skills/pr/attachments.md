@@ -39,7 +39,7 @@ Stdout has one line per uploaded file: the attachment URL `https://github.com/us
 ## Exit codes
 
 - 0: all files uploaded.
-- 1: a failure. Usage, network, an unexpected answer, no web session (the PR page shows no login), or a file outside the project and the OMC state directory (also a symlink that leaves them, or a file under a dot directory of the project). Nothing was sent.
+- 1: a failure. Usage, network, an unexpected answer, no web session (the PR page shows no login or redirects to sign-in), or a file outside the project and the OMC state directory (also a symlink that leaves them, or a file under a dot directory of the project). Nothing was sent.
 - 2: `OMC_PR_EVIDENCE_UPLOAD` is not set to 1 (both the upload and the probe).
 - 3: an image was passed without `--reviewed`. Nothing was sent.
 - 4: the cookie file is readable by others. Nothing was sent.

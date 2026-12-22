@@ -176,6 +176,10 @@ function uploadHeaders(context) {
 async function pageContext(base, jar, pathName) {
   const response = await github(base, jar, pathName, { headers: { accept: 'text/html' } });
   const html = await response.text();
+  // A redirect is not followed (redirect: 'manual'): a private PR without a session redirects to the sign-in page.
+  if (response.status >= 300 && response.status < 400) {
+    throw fail(EXIT.failed, 'the PR page redirects: the web session is missing or expired, or the PR URL moved');
+  }
   if (!response.ok) throw fail(EXIT.failed, `the PR page answered ${response.status}`);
   const repository = /<meta name="octolytics-dimension-repository_id" content="(\d+)"/.exec(html);
   const tokenInput = /<input\b[^>]*\bname="authenticity_token"[^>]*>/.exec(html);
