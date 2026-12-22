@@ -11,7 +11,7 @@ import { claimDrain, releaseDrain } from './drainer.js';
 import { gbrainSinkFromEnv } from './gbrain.js';
 import { notionSinkFromEnv } from './notion.js';
 import { createObsidianSink } from './obsidian.js';
-import { enabledSinks } from './queue.js';
+import { enabledSinks, listPublishQueue, publishEnabled } from './queue.js';
 
 /** The random id of this computer: it keeps the pages of two computers apart in one vault or database. It is not a secret. */
 export function publishSourceIdPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -47,19 +47,42 @@ export function buildPublishSinks(env: NodeJS.ProcessEnv, sourceId: string): Pub
   return sinks;
 }
 
+/** Publishing runs for the project and at least one sink is switched on. */
+function publishingOn(project: string, env: NodeJS.ProcessEnv): boolean {
+  return publishEnabled(project, env) && enabledSinks(env).length > 0;
+}
+
 /** One pass over the queue of a project with the sinks that are switched on. */
 export async function runMemoryPublishDrain(project: string, env: NodeJS.ProcessEnv = process.env): Promise<DrainReport> {
-  if (enabledSinks(env).length === 0) return { published: 0, skipped: 0, stopped: {} };
+  if (!publishingOn(project, env)) return { published: 0, skipped: 0, stopped: {} };
   const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath(env));
   return drainPublishQueue(project, buildPublishSinks(env, sourceId));
 }
 
-/** The body of the detached drain process: one drain per project at a time. */
+/**
+ * The body of the detached drain process: one drain per project at a time. Passes repeat while the queue holds files no pass has been
+ * given; a sink that stops is left out of the passes that follow, and its entries stay queued. The role is released before the queue is
+ * looked at again, so an entry written while the role was held is drained by this process, and an entry written after the release
+ * starts a drain of its own.
+ */
 export async function runMemoryPublishDrainProcess(project: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  if (!claimDrain(project)) return;
-  try {
-    await runMemoryPublishDrain(project, env);
-  } finally {
-    releaseDrain(project);
+  if (!publishingOn(project, env)) return;
+  const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath(env));
+  let sinks = buildPublishSinks(env, sourceId);
+  const given = new Set<string>();
+  const unseen = (): boolean => listPublishQueue(project).some(name => !given.has(name));
+  while (sinks.length > 0 && unseen()) {
+    const role = claimDrain(project);
+    // A live drain holds the role. It looks at the queue again after it releases the role, so this entry is not lost.
+    if (role === null) return;
+    try {
+      while (sinks.length > 0 && unseen()) {
+        for (const name of listPublishQueue(project)) given.add(name);
+        const report = await drainPublishQueue(project, sinks);
+        sinks = sinks.filter(sink => report.stopped[sink.name] === undefined);
+      }
+    } finally {
+      releaseDrain(role);
+    }
   }
 }

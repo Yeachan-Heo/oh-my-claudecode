@@ -52,6 +52,12 @@ export function enabledSinks(env: NodeJS.ProcessEnv = process.env): PublishSinkN
   return sinks;
 }
 
+/** The project part of a sink key, folder or slug: the project name plus 8 hex digits of its full path, so two projects with one name stay apart. */
+export function projectSegment(project: string): string {
+  const name = basename(project).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'project';
+  return `${name}-${createHash('sha256').update(project).digest('hex').slice(0, 8)}`;
+}
+
 export function publishQueueDir(project: string): string {
   return join(getOmcRoot(project), 'state', 'memory-publish', 'queue');
 }

@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, linkSync, lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { PublishResult, PublishSink } from './drain.js';
-import type { PublishEntry } from './queue.js';
+import { projectSegment, type PublishEntry } from './queue.js';
 
 /** Most pages one call publishes from the command line. The queue has no such limit: it publishes entry by entry. */
 export const OBSIDIAN_MAX_PAGES = 100;
@@ -22,6 +22,8 @@ export interface ObsidianPage {
   title: string;
   /** The project name, not its path. */
   project: string;
+  /** Folder of the project under the source folder, so two projects with one page name stay apart. Absent: the source folder itself. */
+  projectFolder?: string;
   body: string;
   tags: string[];
   sources: string[];
@@ -79,6 +81,7 @@ export function publishObsidianPages(vault: string, source: string, pages: Obsid
   if (!existsSync(config) || !lstatSync(config).isDirectory()) throw new Error(`${vault} is not an Obsidian vault (no .obsidian directory)`);
   for (const page of pages) {
     if (!PAGE_NAME.test(noteName(page.key))) throw new Error(`invalid page name: ${page.key}`);
+    if (page.projectFolder !== undefined && !SOURCE_LABEL.test(page.projectFolder)) throw new Error(`invalid project folder: ${page.projectFolder}`);
   }
 
   const omc = join(vault, 'OMC');
@@ -88,13 +91,15 @@ export function publishObsidianPages(vault: string, source: string, pages: Obsid
 
   const result: ObsidianPublishResult = { created: [], skipped: [] };
   for (const page of pages) {
+    const pageFolder = page.projectFolder === undefined ? folder : join(folder, page.projectFolder);
+    if (pageFolder !== folder) ensureRealDirectory(pageFolder);
     const name = noteName(page.key);
-    const destination = join(folder, name);
+    const destination = join(pageFolder, name);
     if (existsSync(destination)) {
       result.skipped.push(name);
       continue;
     }
-    const temporary = join(folder, `.${name}.${randomBytes(6).toString('hex')}.tmp`);
+    const temporary = join(pageFolder, `.${name}.${randomBytes(6).toString('hex')}.tmp`);
     writeFileSync(temporary, noteText(page, source), { flag: 'wx' });
     try {
       linkSync(temporary, destination);
@@ -130,6 +135,7 @@ export function createObsidianSink(options: { vault: string; source: string }): 
           key: entry.key,
           title: entry.title,
           project: basenameOf(entry.project),
+          projectFolder: projectSegment(entry.project),
           body: entry.body,
           tags: entry.tags,
           sources: entry.sources,

@@ -115,9 +115,9 @@ async function publishWithRetry(
       log(`[memory-publish] ${sink.name} skipped ${entry.key}: ${result.reason}`);
       return { kind: 'skip' };
     }
+    // The entry stays queued: the sink stops, and the next drain tries the entry again.
     if (attempt >= maxRetries) {
-      log(`[memory-publish] ${sink.name} gave up on ${entry.key} after ${maxRetries} retries: ${result.reason}`);
-      return { kind: 'skip' };
+      return { kind: 'stop', reason: `gave up on ${entry.key} after ${maxRetries} retries: ${result.reason}` };
     }
     const backoff = Math.min(PUBLISH_BASE_BACKOFF_MS * 2 ** attempt, PUBLISH_MAX_BACKOFF_MS);
     await sleep(result.retryAfterMs !== undefined ? Math.min(result.retryAfterMs, PUBLISH_MAX_RETRY_AFTER_MS) : backoff);
