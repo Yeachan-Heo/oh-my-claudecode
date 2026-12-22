@@ -21,4 +21,5 @@ export const DELEGATE_TOOL_CLASSES: readonly DelegateToolClass[];
 export function parseDelegateConfig(text: string): { config: DelegateFileConfig | null; findings: string[] };
 export function patternMatches(pattern: string, name: string): boolean;
 export function classifyDelegateTool(config: DelegateFileConfig, toolName: string): DelegateClassification | null;
+export function findDelegateConfigPath(cwd: string): string | null;
 export function readDelegateConfig(cwd: string): DelegateConfigRead;

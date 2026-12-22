@@ -1,9 +1,9 @@
 /**
- * The delegate guard (OMC_DELEGATE=1): a refusal of send on level 1, a refusal of a hard block on every level, the audit
+ * The delegate guard (OMC_DELEGATE=1): a refusal of send on level 1, a refusal of a hard block on every level, a refusal of writes to the delegate file, the audit
  * journal of the send, draft, admin and hard-block calls, and the fail-open read of the delegate file. The unit tests call
  * scripts/lib/delegate-guard.mjs; the hook test runs scripts/pre-tool-enforcer.mjs as Claude Code does.
  */
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -152,10 +152,10 @@ describe('delegate audit journal (sub-step 3)', () => {
 });
 
 describe('delegate guard in the PreToolUse hook (sub-step 2)', () => {
-  function runHook(project, input, env) {
+  function runHook(project, input, env = {}, cwd = project.cwd) {
     return new Promise((resolve, reject) => {
       const child = execFile(process.execPath, [join(ROOT, 'scripts', 'pre-tool-enforcer.mjs')], {
-        cwd: project.cwd,
+        cwd,
         encoding: 'utf8',
         timeout: 60_000,
         env: {
@@ -201,5 +201,53 @@ describe('delegate guard in the PreToolUse hook (sub-step 2)', () => {
     const output = await runHook(project, { tool_name: 'mcp__gmail__send_message', tool_input: { body: 'x' } }, { OMC_DELEGATE: '' });
     expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
     expect(auditRows(project)).toBeNull();
+  });
+
+  it('finds the delegate file from a subdirectory of its git working tree', async () => {
+    const project = makeProject({ level: 1, tools: TOOLS });
+    execFileSync('git', ['init', '-q'], { cwd: project.cwd });
+    const sub = join(project.cwd, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    const output = await runHook(project, { cwd: sub, tool_name: 'mcp__gmail__send_message', tool_input: { body: 'x' } }, {}, sub);
+    expect(output.hookSpecificOutput).toMatchObject({
+      permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringContaining('[DELEGATE] level 1 allows read and draft only'),
+    });
+  });
+});
+
+describe('delegate file lookup and self-protection', () => {
+  const options = (project) => ({ cwd: project.cwd, stateDir: project.stateDir, env: {} });
+
+  it('finds the delegate file from a subdirectory of its git working tree', () => {
+    const project = makeProject({ level: 1, tools: TOOLS });
+    execFileSync('git', ['init', '-q'], { cwd: project.cwd });
+    const sub = join(project.cwd, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    const data = { session_id: 'session-1', tool_input: { body: 'x' } };
+    expect(delegateGuardDenial('mcp__gmail__send_message', data, { ...options(project), cwd: sub })).toBe('[DELEGATE] level 1 allows read and draft only');
+  });
+
+  it('does not read a delegate file above a directory outside any working tree', () => {
+    const project = makeProject({ level: 1, tools: TOOLS });
+    const sub = join(project.cwd, 'src');
+    mkdirSync(sub);
+    const data = { session_id: 'session-1', tool_input: { body: 'x' } };
+    expect(delegateGuardDenial('mcp__gmail__send_message', data, { ...options(project), cwd: sub })).toBeNull();
+  });
+
+  it('refuses writes to the delegate file with a write tool and with a shell command that names it', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    const file = join(project.cwd, '.omc', 'delegate.jsonc');
+    for (const tool of ['Write', 'Edit', 'MultiEdit']) {
+      expect(delegateGuardDenial(tool, { tool_input: { file_path: file } }, options(project)), tool).toContain('changed outside the session only');
+    }
+    const command = "echo '{\"level\":3}' > .omc/delegate.jsonc";
+    expect(delegateGuardDenial('Bash', { tool_input: { command } }, options(project))).toContain('changed outside the session only');
+  });
+
+  it('leaves writes to other files alone', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    expect(delegateGuardDenial('Edit', { tool_input: { file_path: join(project.cwd, 'src', 'a.ts') } }, options(project))).toBeNull();
   });
 });

@@ -1,6 +1,6 @@
 /**
- * The delegate guard of the PreToolUse hook (opt-in: OMC_DELEGATE=1). It refuses a send call on level 1 and a hard block on
- * every level; level 2 send gives no decision here, the native ask rule of the permissions asks. A call outside the classes
+ * The delegate guard of the PreToolUse hook (opt-in: OMC_DELEGATE=1). It refuses a send call on level 1, a hard block on
+ * every level, and any write to the delegate file; level 2 send gives no decision here, the native ask rule of the permissions asks. A call outside the classes
  * gives no decision. A delegate file that exists but cannot be read passes the call: the guard opens on a read error and
  * never refuses on its own failure. An invalid delegate file refuses every call, with the findings, until it is fixed.
  * The permission rules that `omc delegate init` prints are the second line of defence, for calls the hook does not see.
@@ -13,13 +13,27 @@
 
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { classifyDelegateTool, readDelegateConfig } from './delegate-config.mjs';
+import { join, resolve, sep } from 'node:path';
+import { classifyDelegateTool, DELEGATE_CONFIG_RELATIVE_PATH, readDelegateConfig } from './delegate-config.mjs';
 import { appendRegularFile } from './regular-file.mjs';
 import { resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
 
 const LEVEL_1_SEND_REASON = '[DELEGATE] level 1 allows read and draft only';
 const JOURNALED_CLASSES = new Set(['send', 'draft', 'admin', 'hardBlock']);
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const DELEGATE_FILE_SUFFIX = sep + DELEGATE_CONFIG_RELATIVE_PATH;
+const DELEGATE_FILE_REASON = '[DELEGATE] the delegate file .omc/delegate.jsonc is changed outside the session only';
+
+// A write tool aimed at the delegate file, or a Bash command that names it: the file is changed outside the session only.
+function namesDelegateFile(toolName, data, cwd) {
+  const input = data?.tool_input ?? data?.toolInput ?? {};
+  if (WRITE_TOOLS.has(toolName)) {
+    const target = input.file_path ?? input.notebook_path;
+    return typeof target === 'string' && resolve(cwd, target).endsWith(DELEGATE_FILE_SUFFIX);
+  }
+  if (toolName === 'Bash') return typeof input.command === 'string' && input.command.includes('delegate.jsonc');
+  return false;
+}
 
 function sessionIdOf(data) {
   if (typeof data?.session_id === 'string') return data.session_id;
@@ -52,9 +66,11 @@ function journal({ stateDir, env, now, data, toolName, klass, level, decision })
 
 /**
  * The refusal text for a call of the tool `toolName`, or null when the guard gives no decision. `data` is the hook input;
- * `cwd` is the working directory of the session, where the delegate file is read; `stateDir` holds the journal.
+ * `cwd` is the working directory of the session: the delegate file is looked up from it to its working tree root; `stateDir`
+ * holds the journal.
  */
 export function delegateGuardDenial(toolName, data, { cwd, stateDir, env = {}, now = new Date() }) {
+  if (namesDelegateFile(toolName, data, cwd)) return DELEGATE_FILE_REASON;
   let loaded;
   try {
     loaded = readDelegateConfig(cwd);

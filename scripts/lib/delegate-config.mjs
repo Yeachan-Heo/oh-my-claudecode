@@ -4,7 +4,8 @@
  * classify a call the same way. Plain JavaScript, so the hook loads it without a build.
  */
 
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { stripJsoncComments } from './agent-model-config.mjs';
 import { readRegularFile } from './regular-file.mjs';
 
@@ -83,14 +84,40 @@ export function classifyDelegateTool(config, toolName) {
   return null;
 }
 
+// A directory that holds one of these is the root of a working tree: the delegate file is not searched above it.
+const WORKING_TREE_MARKERS = ['.git', '.omc-workspace'];
+
+function workingTreeRootOf(start) {
+  for (let dir = start; ; dir = dirname(dir)) {
+    if (WORKING_TREE_MARKERS.some((marker) => existsSync(join(dir, marker)))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+}
+
 /**
- * Reads `.omc/delegate.jsonc` under `cwd`. A missing file gives exists false. A file that exists but cannot be read as a
+ * The delegate file that governs `cwd`: the nearest `.omc/delegate.jsonc` from `cwd` up to the root of its working tree (the
+ * nearest directory with `.git` or `.omc-workspace`). Outside a working tree only `cwd` is searched. Null when there is none.
+ */
+export function findDelegateConfigPath(cwd) {
+  const start = resolve(cwd);
+  const top = workingTreeRootOf(start) ?? start;
+  for (let dir = start; ; dir = dirname(dir)) {
+    const candidate = join(dir, DELEGATE_CONFIG_RELATIVE_PATH);
+    if (existsSync(candidate)) return candidate;
+    if (dir === top || dirname(dir) === dir) return null;
+  }
+}
+
+/**
+ * Reads the delegate file that governs `cwd` (see findDelegateConfigPath). A missing file gives exists false. A file that exists but cannot be read as a
  * regular file throws; the caller decides what that means.
  */
 export function readDelegateConfig(cwd) {
+  const path = findDelegateConfigPath(cwd);
+  if (path === null) return { exists: false, config: null, findings: [] };
   let text;
   try {
-    text = readRegularFile(join(cwd, DELEGATE_CONFIG_RELATIVE_PATH));
+    text = readRegularFile(path);
   } catch (error) {
     if (error?.code === 'ENOENT') return { exists: false, config: null, findings: [] };
     throw error;
