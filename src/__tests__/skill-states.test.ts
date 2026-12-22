@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -240,6 +240,14 @@ describe('skill states in the PreToolUse Skill gate (OMC_SKILL_STATES=1)', () =>
   it('denies a disabled skill under its directory name in the bundled namespace', () => {
     writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['omc-plan'] } });
     expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:plan', { OMC_SKILL_STATES: '1' })).decision).toBe('deny');
+  });
+
+  it('does not arm the TDD guard on a Skill call it refuses', () => {
+    writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['tdd'] } });
+    expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:tdd', { OMC_SKILL_STATES: '1', OMC_TDD_GUARD: '1' })).decision).toBe('deny');
+
+    const files = readdirSync(cwd, { recursive: true }).map(String);
+    expect(files.some((file) => file.endsWith('tdd-guard.json'))).toBe(false);
   });
 
   it('lets an enabled skill and an unlisted skill through', () => {

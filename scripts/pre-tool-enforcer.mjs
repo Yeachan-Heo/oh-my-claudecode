@@ -2702,6 +2702,13 @@ function isSkillOffByState(name) {
   return skillStatesEnabled() && skillStateOf(name, skillStateListsForHook()).state === 'off';
 }
 
+// The skill name a Skill tool call gives, as the call gives it; undefined when it gives none.
+function rawSkillNameOf(data) {
+  const toolInput = data.toolInput || data.tool_input || {};
+  const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
+  return typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
+}
+
 function evaluateSkillStateDeny(rawSkillName, directory) {
   if (!skillStatesEnabled()) return null;
   const key = bundledSkillKey(rawSkillName, { skillsDirs: getPluginSkillsDirs(), cwd: directory });
@@ -3904,6 +3911,16 @@ async function main() {
       return;
     }
 
+    // Opt-in skill states come first: a Skill call refused for a disabled skill is no skill call for the TDD guard or the flow trace.
+    if (toolName === 'Skill') {
+      const stateDeny = evaluateSkillStateDeny(rawSkillNameOf(data), directory);
+      if (stateDeny) {
+        stateDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('skill-state', stateDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(stateDeny, data);
+        return;
+      }
+    }
+
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
     const tddDeny = await evaluateTddGuard(toolName, data, directory);
     if (tddDeny) {
@@ -3975,14 +3992,7 @@ async function main() {
           return;
         }
         // Pass rawSkillName to distinguish OMC skills from project custom skills (issue #1581)
-        const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
-        const rawSkillName = typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
-        const stateDeny = evaluateSkillStateDeny(rawSkillName, directory);
-        if (stateDeny) {
-          stateDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('skill-state', stateDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-          emitPreToolUseOutput(stateDeny, data);
-          return;
-        }
+        const rawSkillName = rawSkillNameOf(data);
         writeSkillActiveState(stateDir, skillName, sid, rawSkillName);
         confirmSkillModeStates(stateDir, skillName, sid);
       }
