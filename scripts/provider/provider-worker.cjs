@@ -631,7 +631,6 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // A signal during an `await` before the spawn (the quota gate above) is not lost: checked here (before the spawn, after taking the slot), the slot is released and the exit code is 128 + signal.
   if (interrupted) {
     if (slot) releaseSlot(slot.file);
-    if (leased) localService.release(profile, env);
     releaseAccount();
     if (leased) localService.release(profile, env);
     removeSettingsCopy();
@@ -801,7 +800,6 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     }
   } finally {
     if (slot) releaseSlot(slot.file);
-    if (leased) localService.release(profile, env);
     releaseAccount();
     if (leased) localService.release(profile, env);
     removeSettingsCopy();
