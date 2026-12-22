@@ -164,7 +164,7 @@ describe('accountPoolView and renderAccountPool', () => {
     const view = accountPoolView(accounts, 's2', T0 + 60_000, {});
     expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b', command });
     // The line names the free account and the notice file that holds the command; the command itself is not on the status line.
-    expect(renderAccountPool(view)).toBe('pool: a · auto | limit on a, free account: b | full command: notices/s2.json');
+    expect(renderAccountPool(view)).toBe('pool: a · auto | limit on a, free account: b | full command: notices/s2.txt');
     writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command: 'node\u0007 --resume-on b' });
     expect(accountPoolView(accounts, 's2', T0 + 60_000, {}).notice).toEqual({ session: 's2', account: 'a', next: 'b', command: null });
   });

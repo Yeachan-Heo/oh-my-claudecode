@@ -7,7 +7,7 @@
 //   StopFailure: appends one row to accounts/failures.jsonl under the pool lock (worker_id from OMC_ACCOUNTS_WORKER_ID, set for a Claude
 //     worker of the pool) and returns only terminalSequence (a desktop notification
 //     and a bell, OSC 777 and OSC 9). Claude Code drops every other output of this event. A rate limit in a session without the gateway
-//     (no OMC_ACCOUNT_POOL marker, not a Claude pool worker) also writes accounts/notices/<session>.json and benches that account for 5 minutes: the next free account and the command that resumes the
+//     (no OMC_ACCOUNT_POOL marker, not a Claude pool worker) also writes accounts/notices/<session>.json (and <session>.txt with the command alone) and benches that account for 5 minutes: the next free account and the command that resumes the
 //     session there; the terminal sequence then carries that command in a window title (OSC 2).
 // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the script ends at once with no output. Only ids, reasons, error codes and times
 // are written or printed: no token, key, key path or label.
@@ -121,6 +121,13 @@ function sweepNotices(dir, keep) {
   }
 }
 
+// Writes a notice file with the owner's rights only, by temp file and rename.
+function writeOwnerOnly(file, text) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, text, { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
 // The notice of a rate limit in a session without the gateway: one row with the account of the session, the next free account of the pool
 // (never that account) and the command that resumes the session there; next and command are null when no account is free. Written without the
 // pool lock (one file per session, by temp file and rename: the terminal sequence that carries the command must not wait for the lock). The gateway
@@ -150,10 +157,12 @@ function writeNotice(accounts, accountsDir, env, session, now) {
   };
   const dir = join(accountsDir, 'notices');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = join(dir, `${session}.json`);
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(row)}\n`, { mode: 0o600 });
-  renameSync(tmp, file);
+  // The command alone, in <session>.txt, for copying: the status line names this file. It is written before the notice, so a notice that names a
+  // command always has its file; a notice without one removes the file of an earlier notice of the session.
+  const commandFile = join(dir, `${session}.txt`);
+  if (row.command === null) rmSync(commandFile, { force: true });
+  else writeOwnerOnly(commandFile, `${row.command}\n`);
+  writeOwnerOnly(join(dir, `${session}.json`), `${JSON.stringify(row)}\n`);
   sweepNotices(dir, `${session}.json`);
   return row;
 }
@@ -230,7 +239,10 @@ function main() {
     return;
   }
   if (event !== 'Stop' && event !== 'UserPromptSubmit') return;
-  if (event === 'Stop') rmSync(join(accountsDir, 'notices', `${session}.json`), { force: true });
+  if (event === 'Stop') {
+    rmSync(join(accountsDir, 'notices', `${session}.json`), { force: true });
+    rmSync(join(accountsDir, 'notices', `${session}.txt`), { force: true });
+  }
 
   const lines = [];
   if (event === 'UserPromptSubmit' && nonEmpty(env.OMC_ACCOUNT_POOL)) {

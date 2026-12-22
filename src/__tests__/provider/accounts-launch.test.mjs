@@ -693,6 +693,32 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
     });
 
+    it('(14e) process transport with a foreign ANTHROPIC_BASE_URL in a managed settings drop-in (managed-settings.d): exit 2, claude not called, nothing pinned', () => {
+      const f = fixture({ transport: 'process' });
+      const managed = join(f.dir, 'managed-settings.json');
+      writeFileSync(managed, json({}), { mode: 0o600 });
+      mkdirSync(join(f.dir, 'managed-settings.d'), { recursive: true });
+      writeFileSync(join(f.dir, 'managed-settings.d', '10-gateway.json'), json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', 'prompt'], { OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/managed settings file/);
+      expect(r.stderr).toMatch(/ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(14f) process transport with a foreign ANTHROPIC_BASE_URL in the env block of the --settings file: exit 2, claude not called, nothing pinned', () => {
+      const f = fixture({ transport: 'process' });
+      const source = join(f.dir, 'session-settings.json');
+      writeFileSync(source, json({ env: { SESSION_ROLE: 'lane', ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', source, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/the --settings file/);
+      expect(r.stderr).toMatch(/ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
     it('(15) process transport with ANTHROPIC_AUTH_TOKEN in the environment, or an apiKeyHelper in the user settings: exit 2, claude not called', () => {
       const f = fixture({ transport: 'process' });
       const token = f.run(['--resume-on', 'main', '--session', 'sess-1'], { ANTHROPIC_AUTH_TOKEN: 'x-auth' });

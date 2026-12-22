@@ -155,13 +155,13 @@ function noticeLabel(notice: NonNullable<AccountPoolView['notice']>): string {
 
 /**
  * One line for the HUD. Segments are joined with " | ", the separator the HUD wraps at: a segment that fits the width stays whole, so the free account
- * and the notice file (`notices/<session>.json` under OMC_ACCOUNTS_STATE_DIR) stay visible at 80 columns.
+ * and the command file (`notices/<session>.txt` under OMC_ACCOUNTS_STATE_DIR) stay visible at 80 columns.
  */
 export function renderAccountPool(view: AccountPoolView): string {
   const segments = [[`pool: ${view.accountId ?? 'no account yet'}`, MODE_LABEL[view.mode]].join(' · ')];
   if (view.notice) {
     segments.push(noticeLabel(view.notice));
-    if (view.notice.command !== null) segments.push(`full command: notices/${view.notice.session}.json`);
+    if (view.notice.command !== null) segments.push(`full command: notices/${view.notice.session}.txt`);
   }
   const rest: string[] = [];
   if (view.benched) rest.push(`benched (${causeWord(view.benched.reason)}) until ${formatTime(view.benched.reset)}`);

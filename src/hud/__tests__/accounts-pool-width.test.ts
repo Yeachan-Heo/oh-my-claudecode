@@ -1,32 +1,85 @@
 import { describe, expect, it } from 'vitest';
-import { renderAccountPool, type AccountPoolView } from '../accounts-pool.js';
-import { truncateLineToMaxWidth } from '../render.js';
+import { render } from '../render.js';
+import type { AccountPoolView } from '../accounts-pool.js';
+import { DEFAULT_HUD_CONFIG, type HudConfig, type HudRenderContext } from '../types.js';
 
-// A terminal 80 columns wide: the HUD truncates each segment that does not fit it.
+// A terminal 80 columns wide, configured as src/hud/index.ts does it (maxWidth from the terminal, wrap mode): the renderer wraps the
+// account pool line at " | " and truncates a segment that does not fit. The test goes through render(), not through the truncation alone.
 const WIDTH = 80;
-const session = '3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f';
+const SESSION = '3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f';
+const ANSI_REGEX = /\x1b\[[0-9;]*m/g;
 
-describe('account pool line at 80 columns', () => {
-  it('keeps the free account and the notice file whole through the HUD truncation', () => {
-    const view: AccountPoolView = {
-      accountId: 'anthropic-work-main',
-      mode: 'auto',
-      benched: { reason: 'limit', reset: Date.UTC(2026, 11, 22, 12) },
-      lastChange: null,
-      notice: {
-        session,
-        account: 'anthropic-work-main',
-        next: 'anthropic-personal',
-        command: `OMC_PROVIDER_PROFILE='default' '/usr/bin/node' '/home/user/.claude/plugins/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on anthropic-personal --session ${session}`,
-      },
-      gatewayDown: false,
-    };
-    const line = renderAccountPool(view);
-    // The whole line is wider than the terminal, so the HUD wraps it at the segment separators.
-    expect(line.length).toBeGreaterThan(WIDTH);
-    const segments = line.split(' | ');
-    for (const segment of segments) expect(truncateLineToMaxWidth(segment, WIDTH)).toBe(segment);
-    expect(segments.some((segment) => segment.includes('free account: anthropic-personal'))).toBe(true);
-    expect(segments).toContain(`full command: notices/${session}.json`);
+function createContext(accountPool: AccountPoolView): HudRenderContext {
+  return {
+    contextPercent: 0,
+    modelName: 'claude-sonnet-4-5',
+    ralph: null,
+    prd: null,
+    autopilot: null,
+    activeAgents: [],
+    todos: [],
+    backgroundTasks: [],
+    cwd: '/home/user/project',
+    lastSkill: null,
+    rateLimitsResult: null,
+    customBuckets: null,
+    pendingPermission: null,
+    thinkingState: { active: false },
+    sessionHealth: null,
+    lastRequestTokenUsage: { inputTokens: 0, outputTokens: 0 },
+    sessionTotalTokens: null,
+    omcVersion: null,
+    updateAvailable: null,
+    toolCallCount: 0,
+    agentCallCount: 0,
+    skillCallCount: 0,
+    promptTime: null,
+    apiKeySource: null,
+    profileName: null,
+    sessionSummary: null,
+    accountPool,
+  };
+}
+
+function createConfig(): HudConfig {
+  return {
+    ...DEFAULT_HUD_CONFIG,
+    maxWidth: WIDTH,
+    wrapMode: 'wrap',
+    elements: {
+      ...DEFAULT_HUD_CONFIG.elements,
+      accountPool: true,
+      maxOutputLines: 10,
+    },
+    contextLimitWarning: { ...DEFAULT_HUD_CONFIG.contextLimitWarning, threshold: 101 },
+    layout: { line1: [], main: ['accountPool'], detail: [] },
+  };
+}
+
+async function renderedLines(accountPool: AccountPoolView): Promise<string[]> {
+  const output = await render(createContext(accountPool), createConfig());
+  return output.split('\n').map((line) => line.replace(ANSI_REGEX, ''));
+}
+
+describe('account pool line at 80 columns through the HUD renderer', () => {
+  const notice = {
+    session: SESSION,
+    account: 'anthropic-work-main',
+    next: 'anthropic-personal',
+    command: `OMC_PROVIDER_PROFILE='acme' '/usr/bin/node' '/opt/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on anthropic-personal --session ${SESSION}`,
+  };
+
+  it('keeps the free account and the command file whole, each segment on its own line', async () => {
+    const lines = await renderedLines({ accountId: 'anthropic-work-main', mode: 'auto', benched: null, lastChange: null, notice, gatewayDown: false });
+    expect(lines.every((line) => line.length <= WIDTH)).toBe(true);
+    expect(lines.join('\n')).not.toContain('...');
+    expect(lines).toContain('limit on anthropic-work-main, free account: anthropic-personal');
+    expect(lines).toContain(`full command: notices/${SESSION}.txt`);
+  });
+
+  it('names no command file when the notice carries no command', async () => {
+    const lines = await renderedLines({ accountId: 'anthropic-work-main', mode: 'auto', benched: null, lastChange: null, notice: { ...notice, next: null, command: null }, gatewayDown: false });
+    expect(lines.join('\n')).not.toContain('full command');
+    expect(lines).toContain('limit on anthropic-work-main, no free account');
   });
 });
