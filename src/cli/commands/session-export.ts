@@ -1,4 +1,4 @@
-import { writeFileSync } from 'fs';
+import { closeSync, fchmodSync, fstatSync, openSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
 import { exportTurns, toMarkdown } from '../../features/session-history-search/export.js';
 import {
@@ -34,14 +34,20 @@ export async function sessionExportCommand(
       return 0;
     }
     const path = resolve(options.out);
+    let fd: number | undefined;
     try {
-      // The export holds the conversation: a new file is readable by its owner only.
-      writeFileSync(path, text, { flag: options.force === true ? 'w' : 'wx', mode: 0o600 });
+      fd = openSync(path, options.force === true ? 'w' : 'wx', 0o600);
+      // The export holds the conversation: the file ends with mode 0600, also when it already existed. The mode is set on the
+      // descriptor the text is written to, never on the path; a special file (not a regular file) keeps its mode.
+      if (fstatSync(fd).isFile()) fchmodSync(fd, 0o600);
+      writeFileSync(fd, text);
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'EEXIST') {
         throw new Error(`Output file already exists: ${path} (use --force to overwrite)`);
       }
       throw error;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
     logger.log(`Wrote ${path}`);
     return 0;

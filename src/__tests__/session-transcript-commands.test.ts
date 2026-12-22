@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
@@ -531,6 +531,16 @@ describe('omc session export', () => {
     const output = String(logger.log.mock.calls[0][0]);
     expect(output).not.toContain('SECRET-THINK');
     expect((JSON.parse(output) as { turns: unknown[] }).turns).toHaveLength(2);
+  });
+
+  it.skipIf(process.platform === 'win32')('an existing --out file overwritten with --force ends with mode 0600', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
+    const out = join(root, 'existing.md');
+    writeFileSync(out, 'previous\n', 'utf-8');
+    chmodSync(out, 0o644);
+    expect(await sessionExportCommand(SESSION, { workingDirectory: repoRoot, out, force: true }, newLogger())).toBe(0);
+    expect(statSync(out).mode & 0o777).toBe(0o600);
+    expect(readFileSync(out, 'utf-8')).toContain('## Turn 1');
   });
 
   it.skipIf(process.platform === 'win32')('writes a new --out file with mode 0600', async () => {
