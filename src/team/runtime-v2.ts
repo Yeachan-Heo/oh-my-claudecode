@@ -8096,7 +8096,7 @@ export function resolveTeamStartupPlan(
       "OMC_TEAM_RESUME_BRANCH cannot be combined with auto-merge: the orchestrator merges omc-team/<team>/<worker>, not the resumed branch",
     );
   }
-  const prFlowBaseBranch = prFlow ? resolveLeaderBranch(leaderCwd) : undefined;
+  const prFlowBaseBranch = prFlow ? deps.resolveLeaderBranch(leaderCwd) : undefined;
   if (prFlow && worktreeMode !== "named") {
     worktreeMode = "named";
   }
@@ -8284,6 +8284,7 @@ export function resolveTeamStartupPlan(
     externalModelsDefaults,
     worktreeMode,
     autoMergeLeaderBranch,
+    prFlowBaseBranch,
     workspaceMode,
     workerNames,
     dependencyByIndex,
@@ -8327,6 +8328,7 @@ export async function startTeamV2(
     externalModelsDefaults,
     worktreeMode,
     autoMergeLeaderBranch,
+    prFlowBaseBranch,
     workspaceMode,
     workerNames,
     dependencyByIndex,
