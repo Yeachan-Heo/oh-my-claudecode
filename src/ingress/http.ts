@@ -39,7 +39,8 @@ export async function startIngress(options: IngressOptions): Promise<IngressServ
   const expected = Buffer.from(`Bearer ${options.token}`);
   const maxBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const server = createServer((request, response) => {
-    void serve(request, response, options.routes, expected, maxBytes);
+    // A rejection means the client broke off mid-request. The socket is dropped and the server keeps running.
+    serve(request, response, options.routes, expected, maxBytes).catch(() => response.destroy());
   });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -70,7 +71,14 @@ async function serve(
     send(response, 401, { 'WWW-Authenticate': 'Bearer' });
     return;
   }
-  const path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
+  let path: string;
+  try {
+    path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
+  } catch {
+    request.resume();
+    send(response, 400);
+    return;
+  }
   const onPath = routes.filter((route) => route.path === path);
   if (onPath.length === 0) {
     request.resume();
