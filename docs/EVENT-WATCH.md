@@ -48,8 +48,12 @@ seen after that is sent as `github-pr`. Git state is kept between restarts, so
 a restart without new commits sends nothing. A repository's stored state moves
 past an event that a platform sent or that was delivered before (its id was
 already sent). An event that no platform sent keeps the stored state, so it is
-observed again on the next pass. The same holds for github-pr, github-run,
-github-status, ws-event and tmux events.
+observed again on the next pass. This holds for git, tmux, github-pr, github-run,
+github-status and deploy-drift events, which their observers read again. A websocket
+frame that no platform sent is not read again, because the server sends each frame
+once. A webhook delivery that no platform sent is not repeated either, since GitHub
+does not redeliver a delivery it has had answered; with `--gh` set, the polling
+observer can still report the change on its next pass.
 
 Each event has a stable id (for example `gh:owner/repo:pr:7:MERGED`). An id is
 sent once: the polling observer and the webhook listener share the same id
@@ -92,9 +96,12 @@ Notifications need `notifications.enabled` set to `true` in `.omc-config.json`
 and a platform switch in the environment: `OMC_TELEGRAM=1`,
 `OMC_DISCORD=1`, `OMC_SLACK=1`, `OMC_FEISHU=1` or `OMC_WEBHOOK=1`, plus that
 platform's settings in `.omc-config.json`. `start` and the foreground run check
-before they start: a `--git` path that is not a repository, `--gh` without a
-`gh` login, a missing platform switch and `notifications.enabled` not `true` each give one line on stderr and exit
-code 1. Nothing is detached.
+before they start: a `--git` path that is not a repository, `--gh` without a `gh`
+login token, and no event-watch event that a platform can send each give one line on
+stderr and exit code 1. So does `OMC_NOTIFY=0` (set by `omc --notify false`). Nothing
+is detached. A platform can send an event only when its switch is set and its entry
+in `notifications` is enabled, and `notifications.enabled` is `true`. The gh check
+reads the login token locally, so an unreachable GitHub does not stop the start.
 
 ```json
 {
@@ -135,7 +142,7 @@ Description=oh-my-claudecode event watcher
 [Service]
 Environment=OMC_EVENT_WATCH=1
 Environment=OMC_TELEGRAM=1
-ExecStart=omc event-watch start --foreground --gh owner/app --gh-status
+ExecStart=omc event-watch start --foreground --git %h/src/app --gh owner/app --gh-status
 Restart=on-failure
 
 [Install]
@@ -144,11 +151,17 @@ WantedBy=default.target
 
 Then `systemctl --user enable --now omc-event-watch`.
 
+A user service starts in `$HOME`, which is not a repository. Pass `--git` with each
+repository to watch: without it the watcher uses the current directory, and `start`
+refuses a directory that is not a git repository. The unit above watches `~/src/app`.
+
 ## Daemon log
 
 The detached daemon writes its stdout and stderr to `event-watch.log` in the
 `event-watch/` folder of the global OMC state directory. `start` and `status`
-print that path. A fatal poll error (for example gh logged out) ends the daemon
+print that path. While the daemon runs, `status` also lists the state of each websocket
+subscription: `connecting`, `open`, `closed`, `unsupported` or `missing-endpoint`.
+A fatal poll error (for example gh logged out) ends the daemon
 with exit code 1, and its reason is written to the same log.
 
 ## Limits
