@@ -30,14 +30,28 @@ vi.mock('../../../installer/mcp-registry.js', async importOriginal => {
 });
 
 // While `path` is set, a write of that path fails: the atomic writers, and the removal of a file or directory. With `crash`, that
-// failure is a process death: from then on no manifest can be written (`dead`).
-const writeFault = vi.hoisted(() => ({ path: null as string | null, crash: false, dead: false }));
+// failure is a process death: from then on no manifest can be written (`dead`). With `dieAtManifestWrite`, the process dies at that
+// manifest write (1-based count), so the writes before it have landed.
+const writeFault = vi.hoisted(() => ({
+  path: null as string | null,
+  crash: false,
+  dead: false,
+  dieAtManifestWrite: null as number | null,
+  manifestWrites: 0,
+}));
 vi.mock('../../../lib/atomic-write.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
   const check = (path: unknown): void => {
     const name = String(path);
     if (writeFault.dead && name.endsWith('manifest.json')) {
       throw new Error(`injected write failure after the process died: ${name}`);
+    }
+    if (name.endsWith('manifest.json') && writeFault.dieAtManifestWrite !== null) {
+      writeFault.manifestWrites += 1;
+      if (writeFault.manifestWrites === writeFault.dieAtManifestWrite) {
+        writeFault.dead = true;
+        throw new Error(`injected process death at manifest write ${writeFault.manifestWrites}: ${name}`);
+      }
     }
     if (writeFault.path !== null && name === writeFault.path) {
       if (writeFault.crash) writeFault.dead = true;
@@ -81,7 +95,7 @@ const idOfFailedApply = (run: () => unknown): string => {
   try {
     run();
   } catch (error) {
-    const id = /migration ([A-Za-z0-9-]+) is partly applied/.exec((error as Error).message)?.[1];
+    const id = /migration ([A-Za-z0-9-]+) (?:is partly applied|was applied, but)/.exec((error as Error).message)?.[1];
     if (id) return id;
     throw error;
   }
@@ -201,6 +215,8 @@ describe('config migration user scope', () => {
     writeFault.path = null;
     writeFault.crash = false;
     writeFault.dead = false;
+    writeFault.dieAtManifestWrite = null;
+    writeFault.manifestWrites = 0;
     for (const key of Object.keys(process.env)) {
       if (!(key in originalEnv)) delete process.env[key];
     }
@@ -961,7 +977,31 @@ describe('config migration user scope', () => {
     expect(existsSync(manifestPath)).toBe(false);
   });
 
-  // The manifest is written again once the sync has read the targets; a process that dies in the file phase keeps that copy.
+  // An apply with only MCP servers writes the manifest before the sync, once more right after it (with userAfter), and last at the end.
+  // A process that dies on the last write keeps the copy written right after the sync, so rollback puts the four targets back.
+  it('keeps userAfter in the manifest written right after the sync, when the process dies before the last manifest write', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    const before = targets();
+
+    writeFault.dieAtManifestWrite = 3;
+    const id = idOfFailedApply(() => applyUser());
+    writeFault.dieAtManifestWrite = null;
+    writeFault.manifestWrites = 0;
+    writeFault.dead = false;
+    const manifestPath = join(getGlobalOmcStatePath('migrations', id), 'manifest.json');
+    expect(readJson(manifestPath).servers.map((server: { name: string }) => server.name)).toEqual(['alpha']);
+    expect(readJson(manifestPath)).toHaveProperty('userAfter');
+    expect(targets()).not.toEqual(before);
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.removed).toEqual(['alpha']);
+    expect(targets()).toEqual(before);
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  // The manifest written ahead of the file writes also holds userAfter, so a process that dies in the file phase keeps it.
   it('keeps userAfter in the manifest when the process dies in the file phase, and rollback puts the four targets back', () => {
     const { id, before, manifestPath } = applyFailedInFileWrites();
     expect(readJson(manifestPath)).toHaveProperty('userAfter');
