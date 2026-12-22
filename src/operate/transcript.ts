@@ -1,10 +1,12 @@
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
+import { CONTEXT_FULL_PATTERN } from './classify.js';
 
 /**
- * What the last conversation entry is: the assistant's text, anything else, or no transcript at all or no conversation
- * entry in its tail.
+ * What the last conversation entry is: the assistant's text, a tool call that opens a window for the user to answer
+ * (no result yet), an error the provider wrote into the conversation, anything else, or no transcript at all or no
+ * conversation entry in its tail. An error row is 'context_full' when its text says the conversation no longer fits.
  */
-export type TranscriptEntry = 'assistant_text' | 'other' | 'none';
+export type TranscriptEntry = 'assistant_text' | 'window_open' | 'api_error' | 'context_full' | 'other' | 'none';
 
 export interface TranscriptSnapshot {
   size: number;
@@ -14,13 +16,25 @@ export interface TranscriptSnapshot {
 
 const TAIL_BYTES = 64 * 1024;
 
+/** Tools that open a window for the user. A call of one of them with no result after it waits for the answer. */
+const OPEN_WINDOW_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'ExitPlanMode']);
+
+/** The provider marks its own error text as a synthetic assistant row: the model is '<synthetic>' (API error). */
+const SYNTHETIC_MODEL = '<synthetic>';
+
+interface ContentBlock {
+  type?: unknown;
+  text?: unknown;
+  name?: unknown;
+}
+
 /**
  * The kind of one conversation entry, or 'skip' for a bookkeeping entry. Claude Code appends bookkeeping entries
  * (last-prompt, api-request-route, cost-state, ...) after the last message of a turn. A line that does not parse may be
  * half written, so it counts as 'other'.
  */
 function entryKind(line: string): TranscriptEntry | 'skip' {
-  let entry: { type?: unknown; message?: { content?: unknown } };
+  let entry: { type?: unknown; isApiErrorMessage?: unknown; message?: { model?: unknown; content?: unknown } };
   try {
     entry = JSON.parse(line) as typeof entry;
   } catch {
@@ -29,12 +43,20 @@ function entryKind(line: string): TranscriptEntry | 'skip' {
   if (entry.type !== 'user' && entry.type !== 'assistant') return 'skip';
   if (entry.type === 'user') return 'other';
   const content = entry.message?.content;
+  const blocks: ContentBlock[] = Array.isArray(content) ? (content as ContentBlock[]) : [];
+  const text = blocks
+    .filter((block) => block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text as string)
+    .join('\n');
+  if (entry.isApiErrorMessage === true || entry.message?.model === SYNTHETIC_MODEL) {
+    return CONTEXT_FULL_PATTERN.test(text) ? 'context_full' : 'api_error';
+  }
   if (!Array.isArray(content)) return 'other';
-  const blocks = content as Array<{ type?: unknown; text?: unknown }>;
+  if (blocks.some((block) => block.type === 'tool_use' && typeof block.name === 'string' && OPEN_WINDOW_TOOLS.has(block.name))) {
+    return 'window_open';
+  }
   if (blocks.some((block) => block.type === 'tool_use')) return 'other';
-  return blocks.some((block) => block.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '')
-    ? 'assistant_text'
-    : 'other';
+  return text.trim() !== '' ? 'assistant_text' : 'other';
 }
 
 function lastConversationEntry(lines: string[]): TranscriptEntry {

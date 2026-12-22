@@ -1,2 +1,5 @@
 Claude Code
 You've hit your limit · resets 5pm
+What do you want to do?
+❯ 1. Stop and wait for limit to reset
+  2. Upgrade your plan
