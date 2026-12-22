@@ -16,8 +16,6 @@
  * from that description; see NOTICE.
  */
 
-import { compressJson, parseJsonDocument } from './tool-output-compress-json.mjs';
-
 export const COMPRESS_MIN_INPUT_BYTES = 4096;
 export const COMPRESS_MAX_INPUT_BYTES = 2 * 1024 * 1024;
 export const COMPRESS_MIN_SAVED_BYTES = 1024;
@@ -64,8 +62,9 @@ export function isCompressedOutput(text) {
  * saves too little, or a cut that runs past `budgetMs` (2 s by default). A JSON table or a JSON cut that drops items needs its
  * original: `original` = `{ pathOf(text), write(text) }` names its path and writes it, and without `original` such a result is
  * not made. A line cut has no marker: the caller stores the original and adds the marker with compressedMarker.
+ * `json` = `{ compressJson, parseJsonDocument }` of tool-output-compress-json.mjs: the caller passes them, so this file imports nothing.
  */
-export function cutToolOutput({ toolName, text, minSavedBytes, budgetMs, original = null }) {
+export function cutToolOutput({ toolName, text, minSavedBytes, budgetMs, original = null, json }) {
   if (NEVER_COMPRESSED.has(toolName) || typeof text !== 'string') return null;
   const floorBytes = minSavedBytes ?? COMPRESS_MIN_SAVED_BYTES;
   const deadline = Date.now() + (budgetMs ?? COMPRESS_BUDGET_MS);
@@ -73,16 +72,16 @@ export function cutToolOutput({ toolName, text, minSavedBytes, budgetMs, origina
   if (inputBytes < COMPRESS_MIN_INPUT_BYTES || inputBytes > COMPRESS_MAX_INPUT_BYTES || isCompressedOutput(text)) return null;
 
   // A JSON document is never cut by lines: a line cut would leave text that is not JSON.
-  const document = parseJsonDocument(text);
+  const document = json.parseJsonDocument(text);
   if (document) {
-    const json = compressJson({
+    const compressed = json.compressJson({
       text,
       value: document.value,
       floor: { bytes: floorBytes, ratio: COMPRESS_MIN_SAVED_RATIO },
       original,
       deadline,
     });
-    return json ? { text: json.text, savedBytes: json.savedBytes, kind: 'json' } : null;
+    return compressed ? { text: compressed.text, savedBytes: compressed.savedBytes, kind: 'json' } : null;
   }
 
   const lines = cleanLines(text.split('\n'));

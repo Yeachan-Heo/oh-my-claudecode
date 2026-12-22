@@ -16,6 +16,10 @@ export function cutToolOutput(input: {
   minSavedBytes?: number;
   budgetMs?: number;
   original?: { pathOf: (text: string) => string; write: (text: string) => void } | null;
+  json: {
+    compressJson: typeof import('./tool-output-compress-json.mjs').compressJson;
+    parseJsonDocument: typeof import('./tool-output-compress-json.mjs').parseJsonDocument;
+  };
 }): CutToolOutput | null;
 
 export function compressedMarker(input: {

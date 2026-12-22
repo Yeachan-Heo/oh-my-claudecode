@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import process from 'node:process';
 
 import { add, closeStore, openStore } from './fts-store.mjs';
+import { compressJson, parseJsonDocument } from './tool-output-compress-json.mjs';
 import { cutToolOutput } from './tool-output-cut.mjs';
 
 /** The index of the originals (output_search, output_fetch) and its retention in days. */
@@ -29,6 +30,7 @@ export function compressToolOutput({ toolName, text, limits = {}, store = null }
     minSavedBytes: limits.minSavedBytes,
     budgetMs: limits.budgetMs,
     original: store ? originalStorage(store) : null,
+    json: { compressJson, parseJsonDocument },
   });
   return cut && { ...cut, sha: sha256(text) };
 }
