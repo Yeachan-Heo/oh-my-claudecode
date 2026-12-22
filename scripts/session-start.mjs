@@ -1783,10 +1783,11 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   let refreshOffNotice = null;
   if (repoMapEnabled) {
     try {
-      const { astGrepResolves, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const { astGrepResolves, npmGlobalRoot, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
       const runtimeBase = getRuntimeBaseDir();
-      refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot });
-      refreshOffNotice = repoMapRefreshOffNotice(runtimeBase, astGrepResolves(runtimeBase));
+      const globalRoot = () => npmGlobalRoot(npmRootTimeoutMs());
+      refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot, globalRoot });
+      refreshOffNotice = repoMapRefreshOffNotice(runtimeBase, astGrepResolves(runtimeBase, { globalRoot }));
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
   const [wiki, summary, tree, repoMap, beads] = await Promise.all([
@@ -1797,6 +1798,11 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
   return { advisories: [wiki, summary, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap, refreshOffNotice };
+}
+
+// npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
+function npmRootTimeoutMs() {
+  return SESSION_START_INNER_MS - performance.now() - SESSION_START_OUTPUT_RESERVE_MS;
 }
 
 // The refresh stays off while @ast-grep/napi does not resolve. The user is told once per plugin location, in the system message

@@ -72,13 +72,18 @@ export function cutRepoMapBlock(full, maxChars) {
 
 // The global npm root, read once per process the way the bundle's banner reads it. '' when npm is not available.
 let globalRootCache;
-export function npmGlobalRoot() {
-  if (globalRootCache === undefined) {
-    try {
-      globalRootCache = execSync('npm root -g', { encoding: 'utf8', timeout: 5000, windowsHide: true }).trim();
-    } catch {
-      globalRootCache = '';
-    }
+// npm root -g runs in the hook process: it gets at most NPM_ROOT_MAX_MS, and never more than the caller says is left of the budget.
+const NPM_ROOT_MAX_MS = 1000;
+const NPM_ROOT_MIN_MS = 100;
+
+// '' when npm is not available, or when fewer than NPM_ROOT_MIN_MS are left for it (that answer is not kept, so a later call may ask again).
+export function npmGlobalRoot(timeoutMs = NPM_ROOT_MAX_MS) {
+  if (globalRootCache !== undefined) return globalRootCache;
+  if (!(timeoutMs >= NPM_ROOT_MIN_MS)) return '';
+  try {
+    globalRootCache = execSync('npm root -g', { encoding: 'utf8', timeout: Math.min(timeoutMs, NPM_ROOT_MAX_MS), windowsHide: true }).trim();
+  } catch {
+    globalRootCache = '';
   }
   return globalRootCache;
 }
