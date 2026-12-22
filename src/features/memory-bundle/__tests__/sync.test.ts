@@ -543,13 +543,14 @@ describe('omc memory sync', () => {
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
     const [deviceId] = readdirSync(shared);
     const pushed = join(shared, deviceId, 'skills', 'agents--skills--lint.md');
-    expect(readFileSync(pushed, 'utf8')).toBe('lint v1\n');
+    const before = readFileSync(pushed, 'utf8');
+    expect(before.endsWith('\n---\nlint v1\n')).toBe(true);
 
     rmSync(join(a, '.agents', 'skills'), { recursive: true });
     symlinkSync(outside, join(a, '.agents', 'skills'));
     errored.length = 0;
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
-    expect(readFileSync(pushed, 'utf8')).toBe('lint v1\n');
+    expect(readFileSync(pushed, 'utf8')).toBe(before);
     expect(errored.join('\n')).toContain('push: skipped, not carried into the bundle');
     expect(errored.join('\n')).toContain('symbolic link');
   });
