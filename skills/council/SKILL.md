@@ -42,7 +42,7 @@ On a plugin-only install, where `omc` is not on PATH, replace the `omc` prefix i
 ## Context
 
 - Attach the artifact with `--context-file`. A task that only names a path (`./src/x.ts`) warns, and with `OMC_COUNCIL_REQUIRE_CONTEXT=1` it stops with exit 2.
-- Context files and the working-tree diff reach every seat as untrusted data. Seats cannot instruct the caller.
+- Context files and the working-tree diff reach every seat as untrusted data. The working-tree diff, with secrets masked, is sent to every provider CLI, external ones included. Seats cannot instruct the caller.
 - Seats do not see the conversation. Put everything they need in the task and the context files.
 
 ## Tuning
