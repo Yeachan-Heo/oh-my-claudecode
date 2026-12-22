@@ -193,11 +193,22 @@ describe.skipIf(process.platform === 'win32')('provider import', () => {
   });
 
   it('reads an https manifest with no redirects and a 128 KB limit; a manifest of 128 KB + 1 byte is refused', async () => {
+    // A valid manifest padded to the given size, so a refusal can only come from the limit, not from a parse error.
+    const padded = (size) => {
+      const body = (note) => JSON.stringify({ provider: { name: 'Big AI', base_url: 'https://api.example.com/v1', protocol: 'anthropic_messages', models: ['m1'], note } });
+      return body('x'.repeat(size - body('').length));
+    };
+    const exact = await run(['--manifest', 'https://example.com/exact.json', '--key-env', 'M_KEY', '--yes'], {
+      env: setup('exactmanifest').env,
+      fetchImpl: async () => new Response(padded(128 * 1024), { status: 200 }),
+    });
+    expect(exact.code, exact.all).toBe(0);
     const big = await run(['--manifest', 'https://example.com/big.json', '--key-env', 'M_KEY', '--yes'], {
       env: setup('bigmanifest').env,
-      fetchImpl: async () => new Response('x'.repeat(131073), { status: 200 }),
+      fetchImpl: async () => new Response(padded(128 * 1024 + 1), { status: 200 }),
     });
     expect(big.code).toBe(2);
+    expect(big.all).toContain('larger than 131072 bytes');
 
     const s = setup('manifest', EXISTING);
     const calls = [];
