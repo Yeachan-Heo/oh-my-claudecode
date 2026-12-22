@@ -27,7 +27,7 @@ Do not run `git stash` or `git commit`, and do not change the branch, index or f
 
 ## Fixing a fail
 
-A `fail` is fixable when that guard was `pass` on the baseline. The executor fixes only fixable `fail` guards. A `fail` already present on the baseline is a found state: report it. The copy still never gets `pass`, but the baseline failure does not keep the loop running.
+A `fail` is fixable when that guard was `pass` on the baseline. The executor fixes only fixable `fail` guards. A `fail` already present on the baseline is a found state: report it. The copy still never gets `pass`, but the baseline failure does not keep the loop running. When every copy has a `fail` guard, the report gives the copy with the highest aggregate and names its failed guards.
 
 Never change a test or an acceptance command to make a check pass. If a check fails because of its setup (a missing dependency, a wrong working directory), fix the setup and run the check again. If the setup cannot be fixed, record the check as `unverified`, because it did not test the artifact.
 

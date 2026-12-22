@@ -46,7 +46,7 @@ Exit 0 means scored. Exit 1 is an unexpected failure. Exit 2 is invalid input: u
 The first rule that matches ends the loop:
 
 1. verdict `pass` and every guard `pass`;
-2. verdict `unverified` or a guard `unverified`, no scored criterion is below 3 and every scored criterion is 4, so none can rise, and no fixable guard `fail`: the open items are null criteria, unverified checks and baseline failures, which no copy can fix; stop and report them;
+2. verdict `unverified`, a guard `unverified` or a baseline `fail`, no scored criterion is below 3 and every scored criterion is 4, so none can rise, and no fixable guard `fail`: the open items are null criteria, unverified checks and baseline failures, which no copy can fix; stop and report them;
 3. `--max-rounds` reached (default 5);
 4. the aggregate did not rise in two consecutive rounds.
 

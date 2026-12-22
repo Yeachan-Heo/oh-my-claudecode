@@ -331,6 +331,11 @@ describe('skills/refine guards, stop rules and LICENSE', () => {
     expect(stopRule2).toMatch(/stop and report them/);
   });
 
+  it('rule 3: a fail already on the baseline does not keep the loop running', () => {
+    expect(stopRule2).toMatch(/or a baseline `fail`,/);
+    expect(refineGuards).toMatch(/every copy has a `fail` guard[^\n]*highest aggregate and names its failed guards/);
+  });
+
   it('rule 4: only fixable fail guards are fixed, a baseline fail is reported, and tests and acceptance commands stay unchanged', () => {
     expect(refineGuards).toMatch(/The executor fixes only fixable `fail` guards\./);
     expect(refineGuards).toMatch(/A `fail` already present on the baseline is a found state/);
