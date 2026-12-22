@@ -1190,6 +1190,147 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(readFileSync(recordFile, 'utf8')).toContain('"agentId":"probe"');
   });
 
+  // Silence limit of a translated stream (--response-header-timeout-ms is the limit). A chat-completions profile streams through the proxy;
+  // the fake provider writes the answer frame by frame and may keep the connection open.
+  const SILENCE_MODELS = {
+    opus: { id: 'acme-large', wireApi: 'chat-completions' },
+    sonnet: { id: 'acme-large', wireApi: 'chat-completions' },
+    haiku: { id: 'acme-small', wireApi: 'chat-completions' },
+    default: 'sonnet',
+  };
+  const chatFrame = (delta, finish = null) => `data: ${JSON.stringify({ id: 'chatcmpl-test', object: 'chat.completion.chunk', model: 'acme-large', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+
+  // Streaming fake: `script(res)` answers each chat request; the connection is closed only by the script or by the fake's close.
+  function makeStreamFake(script) {
+    const sockets = [];
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        requests.push({ url: req.url, text: Buffer.concat(chunks).toString('utf8') });
+        sockets.push(res);
+        script(res);
+      });
+    });
+    return new Promise((done) => {
+      server.listen(0, '127.0.0.1', () => {
+        const fake = {
+          requests,
+          url: `http://127.0.0.1:${server.address().port}`,
+          close: () => new Promise((closed) => {
+            for (const res of sockets) res.destroy();
+            server.closeAllConnections();
+            server.close(() => closed());
+          }),
+        };
+        fakes.push(fake);
+        done(fake);
+      });
+    });
+  }
+
+  // A proxy with a translated profile and the given silence limit; the answer is streamed by the fake.
+  async function startSilence(name, script, silenceMs) {
+    counter++;
+    const dir = join(tmp.dir, `${name}-${counter}`);
+    const fake = await makeStreamFake(script);
+    const { env } = writeProfile(dir, { baseUrl: fake.url, models: SILENCE_MODELS, proxy: { clientToken: 'none' } });
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120', '--response-header-timeout-ms', String(silenceMs)], { env });
+    expect(started.code, started.err).toBe(0);
+    return { fake, stateDir: join(dir, 'state', 'proxy') };
+  }
+
+  // A streamed /v1/messages request; resolves with the answer text once the proxy has ended the response.
+  function streamAnswer(c, timeoutMs = 8000) {
+    const payload = JSON.stringify({ model: 'acme-large', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }], stream: true });
+    return new Promise((done, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: Number(readFileSync(join(c.stateDir, 'proxy.port'), 'utf8')),
+        method: 'POST',
+        path: '/v1/messages',
+        headers: { authorization: `Bearer ${CLIENT_CREDENTIAL}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+      }, (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (d) => { raw += d; });
+        res.on('end', () => {
+          clearTimeout(timer);
+          done({ status: res.statusCode, text: raw });
+        });
+      });
+      const timer = setTimeout(() => {
+        req.destroy();
+        reject(new Error('the answer was not ended by the proxy'));
+      }, timeoutMs);
+      req.on('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      req.end(payload);
+    });
+  }
+
+  it('(S1) a translated stream that goes silent after its headers and one chunk ends with an error event; no message_stop', async () => {
+    const c = await startSilence('s1', (res) => {
+      res.flushHeaders();
+      res.write(chatFrame({ content: 'hello' }));
+    }, 400);
+    const answer = await streamAnswer(c);
+    expect(answer.status).toBe(200);
+    expect(answer.text).toContain('hello');
+    expect(answer.text).toContain('upstream stream went silent');
+    expect(answer.text).not.toContain('message_stop');
+  });
+
+  it('(S2) a translated stream that sends its stop reason and [DONE] but keeps the connection open ends at once, without waiting for the silence limit', async () => {
+    const c = await startSilence('s2', (res) => {
+      res.flushHeaders();
+      res.write(chatFrame({ content: 'hello' }));
+      res.write(chatFrame({}, 'stop'));
+      res.write('data: [DONE]\n\n');
+    }, 20000);
+    const answer = await streamAnswer(c);
+    expect(answer.text).toContain('hello');
+    expect(answer.text).toContain('"stop_reason":"end_turn"');
+    expect(answer.text).toContain('message_stop');
+    expect(answer.text).not.toContain('went silent');
+  });
+
+  it('(S3) a translated stream that never sends a chunk ends with an error event after the silence limit', async () => {
+    const c = await startSilence('s3', (res) => {
+      res.flushHeaders();
+    }, 400);
+    const answer = await streamAnswer(c);
+    expect(answer.status).toBe(200);
+    expect(answer.text).toContain('upstream stream went silent');
+    expect(answer.text).not.toContain('message_stop');
+  });
+
+  it('(S4) chunks shorter than the silence limit, together longer than it, do not end the answer early', async () => {
+    const words = ['one', 'two', 'three', 'four', 'five', 'six'];
+    const c = await startSilence('s4', (res) => {
+      res.flushHeaders();
+      let next = 0;
+      const tick = setInterval(() => {
+        if (next < words.length) {
+          res.write(chatFrame({ content: `${words[next]} ` }));
+          next += 1;
+          return;
+        }
+        clearInterval(tick);
+        res.write(chatFrame({}, 'stop'));
+        res.write('data: [DONE]\n\n');
+        res.end();
+      }, 150);
+    }, 400);
+    const answer = await streamAnswer(c);
+    for (const word of words) expect(answer.text).toContain(`${word} `);
+    expect(answer.text).toContain('message_stop');
+    expect(answer.text).not.toContain('went silent');
+  });
+
   it('(32) without a start nothing runs and the control commands create no state', async () => {
     const c = newCase('t32');
     const status32 = await run(['status', '--state-dir', c.stateDir]);
