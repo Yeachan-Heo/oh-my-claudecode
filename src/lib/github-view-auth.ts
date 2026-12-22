@@ -289,6 +289,11 @@ function isPublicHost(host: string): boolean {
   return normalized === 'github.com' || normalized === 'github.localhost' || normalized.endsWith('.ghe.com');
 }
 
+/** The variable gh reads the token of `host` from: GH_TOKEN for github.com and ghe.com, GH_ENTERPRISE_TOKEN for any other host. */
+export function tokenVariableForHost(host: string): 'GH_TOKEN' | 'GH_ENTERPRISE_TOKEN' {
+  return isPublicHost(host) ? 'GH_TOKEN' : 'GH_ENTERPRISE_TOKEN';
+}
+
 export interface ResolvedAuth {
   key: string;
   credential: ViewCredential;
@@ -332,8 +337,7 @@ export async function resolveAuth(
     parts.push(`token:${token}`);
   }
   const key = createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-  const variable = isPublicHost(host) ? 'GH_TOKEN' : 'GH_ENTERPRISE_TOKEN';
-  return { key, credential: { variable, token, host } };
+  return { key, credential: { variable: tokenVariableForHost(host), token, host } };
 }
 
 /**

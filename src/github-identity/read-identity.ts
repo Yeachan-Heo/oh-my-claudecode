@@ -4,7 +4,7 @@
  * view is fetched, so a stored view costs no token.
  */
 
-import { resolveAuth, type ResolvedAuth, type ViewCredential } from '../lib/github-view-auth.js';
+import { resolveAuth, tokenVariableForHost, type ResolvedAuth, type ViewCredential } from '../lib/github-view-auth.js';
 import { secretsEnvironment } from '../notifications/secrets-helper.js';
 import { mintInstallationToken } from './app-token.js';
 import { identityEnv, identityProcessEnv, loadGithubProfile } from './profile.js';
@@ -16,11 +16,11 @@ export interface ReadIdentity {
   env: () => Promise<NodeJS.ProcessEnv>;
 }
 
-/** The GH_HOST of an API base URL. github.com needs none: gh uses its own host then. */
+/** The GH_HOST of an API base URL, port included. github.com needs none: gh uses its own host then. */
 function ghHostFor(apiBaseUrl: string | undefined): { GH_HOST?: string } {
   if (apiBaseUrl === undefined) return {};
-  const { hostname } = new URL(apiBaseUrl);
-  return hostname === 'api.github.com' ? {} : { GH_HOST: hostname };
+  const { host } = new URL(apiBaseUrl);
+  return host === 'api.github.com' ? {} : { GH_HOST: host };
 }
 
 /** A private key may arrive with its line breaks written as the two characters backslash and n. */
@@ -56,7 +56,9 @@ export function readIdentity(repo: string, cwd: string = process.cwd()): ReadIde
         apiBaseUrl: profile.apiBaseUrl,
       });
       const { GH_CONFIG_DIR } = identityEnv(profile);
-      return identityProcessEnv({ GH_CONFIG_DIR, GH_TOKEN: token, ...ghHostFor(profile.apiBaseUrl) });
+      // The token goes to the variable gh reads for this host: GH_TOKEN for github.com, GH_ENTERPRISE_TOKEN otherwise.
+      const apiHost = new URL(profile.apiBaseUrl ?? 'https://api.github.com').hostname;
+      return identityProcessEnv({ GH_CONFIG_DIR, [tokenVariableForHost(apiHost)]: token, ...ghHostFor(profile.apiBaseUrl) });
     },
   };
 }

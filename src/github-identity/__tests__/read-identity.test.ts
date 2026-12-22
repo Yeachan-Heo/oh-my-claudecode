@@ -78,7 +78,15 @@ describe('readIdentity', () => {
 
   it('sends gh to the GitHub Enterprise host of an app profile, so the token and the host match', async () => {
     writeConfig({ ...APP, apiBaseUrl: 'https://ghe.corp/api/v3' });
-    expect((await readIdentity('acme/widgets').env()).GH_HOST).toBe('ghe.corp');
+    const env = await readIdentity('acme/widgets').env();
+    expect(env.GH_HOST).toBe('ghe.corp');
+    expect(env.GH_ENTERPRISE_TOKEN).toBe('minted-token');
+    expect(env.GH_TOKEN).toBeUndefined();
+  });
+
+  it('keeps the port of the API base URL in GH_HOST', async () => {
+    writeConfig({ ...APP, apiBaseUrl: 'https://ghe.corp:8443/api/v3' });
+    expect((await readIdentity('acme/widgets').env()).GH_HOST).toBe('ghe.corp:8443');
   });
 
   it('sets no host for an app profile on github.com', async () => {
