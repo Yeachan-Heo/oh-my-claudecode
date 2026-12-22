@@ -217,11 +217,14 @@ describe('regressions of review round 2', () => {
     const { repo, repoDb } = await indexedRepo({
       'src/store.ts': 'export class Store {\n  remove(id: string): void {\n    void id;\n  }\n}\n',
       'src/service.ts': 'export class Service {\n  remove(id: string): void { new Store().remove(id); }\n}\n',
+      'src/service.test.ts': 'export class Fake {\n  remove(id: string): void { new Store().remove(id); }\n}\n',
     });
     try {
       const callers = callersOf(repo, repoDb, 'remove').data.callers;
       expect(callers).toContainEqual(expect.objectContaining({ kind: 'def', path: 'src/service.ts', name: 'remove' }));
       expect(impactOf(repo, repoDb, 'remove', 1).data.nodes.map((node) => node.path)).toContain('src/service.ts');
+      expect(testsFor(repo, repoDb, 'remove').data.tests).toContain('src/service.test.ts');
+      expect(diagramOf(repoDb, 'remove', 1)).toMatch(/(n\d+)\["remove"\] --> \1\["remove"\]/);
     } finally {
       repoDb.close();
     }
