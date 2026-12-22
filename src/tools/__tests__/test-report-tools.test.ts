@@ -269,6 +269,26 @@ describe('test_report_query', () => {
     expect(pages.join('')).toBe('a'.repeat(20_000));
   });
 
+  it('pages 20000 three-byte characters in fragments that fit and join to the whole', async () => {
+    writeJson(
+      join(sandbox.root, 'reports', 'wide.json'),
+      vitestReport([{ name: 'wide.test.ts', tests: [{ title: 'wide', status: 'failed', messages: ['あ'.repeat(20_000)] }] }]),
+    );
+    const wideId = payloadOf(await importPath('reports/wide.json')).reportId;
+    const pages: string[] = [];
+    let offset = 0;
+    for (;;) {
+      const result = await query(wideId, { kind: 'detail', itemId: 'f0:a0', field: 'diagnostics', offset });
+      expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(8000);
+      const payload = payloadOf(result);
+      pages.push(payload.text);
+      if (payload.nextOffset === null) break;
+      offset = payload.nextOffset;
+    }
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages.join('')).toBe('あ'.repeat(20_000));
+  });
+
   it('removes terminal escape sequences from the text it returns', async () => {
     writeJson(
       join(sandbox.root, 'reports', 'ansi.json'),
