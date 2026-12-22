@@ -1,4 +1,4 @@
-import { spawnSync } from 'child_process';
+import { execFile } from 'child_process';
 import { existsSync, readFileSync, readdirSync } from 'fs';
 import { resolve, join, relative, sep, dirname, parse, basename, isAbsolute } from 'path';
 import { posix } from 'path';
@@ -49,7 +49,7 @@ export interface DevContainerContext {
   configFilePath?: string;
 }
 
-export function resolveDevContainerContext(workspaceRoot: string): DevContainerContext | null {
+export async function resolveDevContainerContext(workspaceRoot: string): Promise<DevContainerContext | null> {
   const hostWorkspaceRoot = resolve(workspaceRoot);
   const configFilePath = resolveDevContainerConfigPath(hostWorkspaceRoot);
   const config = readDevContainerConfig(configFilePath);
@@ -59,7 +59,7 @@ export function resolveDevContainerContext(workspaceRoot: string): DevContainerC
     return buildContextFromContainer(overrideContainerId, hostWorkspaceRoot, configFilePath, config);
   }
 
-  const containerIds = listRunningContainerIds();
+  const containerIds = await listRunningContainerIds();
   if (containerIds.length === 0) {
     return null;
   }
@@ -67,7 +67,7 @@ export function resolveDevContainerContext(workspaceRoot: string): DevContainerC
   let bestMatch: { score: number; context: DevContainerContext } | null = null;
 
   for (const containerId of containerIds) {
-    const inspect = inspectContainer(containerId);
+    const inspect = await inspectContainer(containerId);
     if (!inspect) {
       continue;
     }
@@ -235,13 +235,11 @@ function readDevContainerConfig(configFilePath?: string): DevContainerJson | nul
   }
 }
 
-function listRunningContainerIds(): string[] {
-  const result = runDocker(['ps', '-q']);
-  if (!result || result.status !== 0) {
+async function listRunningContainerIds(): Promise<string[]> {
+  const stdout = await runDocker(['ps', '-q']);
+  if (stdout === null) {
     return [];
   }
-
-  const stdout = typeof result.stdout === 'string' ? result.stdout : result.stdout.toString('utf8');
 
   return stdout
     .split(/\r?\n/)
@@ -249,14 +247,13 @@ function listRunningContainerIds(): string[] {
     .filter(Boolean);
 }
 
-function inspectContainer(containerId: string): DockerInspectResult | null {
-  const result = runDocker(['inspect', containerId]);
-  if (!result || result.status !== 0) {
+async function inspectContainer(containerId: string): Promise<DockerInspectResult | null> {
+  const stdout = await runDocker(['inspect', containerId]);
+  if (stdout === null) {
     return null;
   }
 
   try {
-    const stdout = typeof result.stdout === 'string' ? result.stdout : result.stdout.toString('utf8');
     const parsed = JSON.parse(stdout) as DockerInspectResult[];
     const inspect = parsed[0];
     if (!inspect?.Id || inspect.State?.Running === false) {
@@ -268,13 +265,13 @@ function inspectContainer(containerId: string): DockerInspectResult | null {
   }
 }
 
-function buildContextFromContainer(
+async function buildContextFromContainer(
   containerId: string,
   hostWorkspaceRoot: string,
   configFilePath?: string,
   config?: DevContainerJson | null
-): DevContainerContext | null {
-  const inspect = inspectContainer(containerId);
+): Promise<DevContainerContext | null> {
+  const inspect = await inspectContainer(containerId);
   if (!inspect) {
     return null;
   }
@@ -408,15 +405,10 @@ function containerFileUriToPath(uri: string): string | null {
   }
 }
 
-function runDocker(args: string[]): ReturnType<typeof spawnSync> | null {
-  const result = spawnSync('docker', args, {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore']
+function runDocker(args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile('docker', args, { encoding: 'utf8', windowsHide: true }, (error, stdout) => {
+      resolve(error ? null : stdout);
+    });
   });
-
-  if (result.error) {
-    return null;
-  }
-
-  return result;
 }

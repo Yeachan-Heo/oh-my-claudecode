@@ -132,6 +132,39 @@ describe('skill curator lock guard (sub-step d)', () => {
   it('does not deny the locked file when OMC_SKILL_CURATOR is off', () => {
     expect(decisionOf(runPreTool('Edit', skillPath, { OMC_SKILL_CURATOR: undefined }))).not.toBe('deny');
   });
+
+  it('denies edits to a copy-style compatibility entry of a locked skill', () => {
+    const source = join(homeDir, '.claude', 'skills', 'omc-learned', 'copy-locked.md');
+    const body = '---\nid: copy-locked\nname: copy-locked\ndescription: d\ntriggers: [x]\nsource: extracted\n---\n\n# copy\n';
+    mkdirSync(dirname(source), { recursive: true });
+    writeFileSync(source, body);
+    const savedHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = omcHome;
+    setSkillFlag(source, 'locked', true, Date.now());
+    if (savedHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedHome;
+    const compat = join(homeDir, '.claude', 'skills', 'copy-locked', 'SKILL.md');
+    mkdirSync(dirname(compat), { recursive: true });
+    writeFileSync(compat, body);
+
+    expect(decisionOf(runPreTool('Write', compat, { OMC_SKILL_CURATOR: '1' }))).toBe('deny');
+  });
+
+  it('does not deny an unrelated user skill that shares a locked project skill name', () => {
+    const projectSkill = join(projectDir, '.omc', 'skills', 'alpha.md');
+    mkdirSync(dirname(projectSkill), { recursive: true });
+    writeFileSync(projectSkill, '# project alpha\n');
+    const savedHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = omcHome;
+    setSkillFlag(projectSkill, 'locked', true, Date.now());
+    if (savedHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedHome;
+    const unrelated = join(homeDir, '.claude', 'skills', 'alpha', 'SKILL.md');
+    mkdirSync(dirname(unrelated), { recursive: true });
+    writeFileSync(unrelated, '# unrelated user alpha\n');
+
+    expect(decisionOf(runPreTool('Write', unrelated, { OMC_SKILL_CURATOR: '1' }))).not.toBe('deny');
+  });
 });
 
 describe('skill curator lock guard through a symlink', () => {
@@ -196,7 +229,7 @@ describe('skill curator session-start trigger with the switch on', () => {
     const home = join(tmp, 'omc-home-child-on');
     const before = Date.now();
     const result = spawnSync(process.execPath, [SESSION_START_SCRIPT, SKILL_CURATOR_CHILD_FLAG], {
-      env: hookEnv({ OMC_SKILL_CURATOR: '1', OMC_HOME: home }),
+      env: hookEnv({ OMC_SKILL_CURATOR: '1', OMC_HOME: home, OMC_SKILL_CURATOR_SESSION_ID: 'ses-child' }),
       encoding: 'utf8',
       timeout: 60000,
       windowsHide: true,
@@ -209,6 +242,28 @@ describe('skill curator session-start trigger with the switch on', () => {
     expect(schedule.trackingStartedAt).toBeGreaterThanOrEqual(before);
     expect(schedule.trackingStartedAt).toBeLessThanOrEqual(Date.now());
     expect(schedule.sessionStartAt).toBe(schedule.trackingStartedAt);
+    const sessions = JSON.parse(readFileSync(join(home, 'state', 'skill-curator', 'sessions.json'), 'utf8'));
+    expect(sessions.active['ses-child']).toBeGreaterThanOrEqual(before);
+  }, 60000);
+
+  it('the detached child registers using the session-start event time', () => {
+    const home = join(tmp, 'omc-home-child-started-at');
+    const startedAt = Date.now() - 5000;
+    const result = spawnSync(process.execPath, [SESSION_START_SCRIPT, SKILL_CURATOR_CHILD_FLAG], {
+      env: hookEnv({
+        OMC_SKILL_CURATOR: '1',
+        OMC_HOME: home,
+        OMC_SKILL_CURATOR_SESSION_ID: 'ses-event-time',
+        OMC_SKILL_CURATOR_STARTED_AT: String(startedAt),
+      }),
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: true,
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    const sessions = JSON.parse(readFileSync(join(home, 'state', 'skill-curator', 'sessions.json'), 'utf8'));
+    expect(sessions.active['ses-event-time']).toBe(startedAt);
   }, 60000);
 
   it('the detached child writes nothing when the switch is off', () => {
@@ -226,8 +281,8 @@ describe('skill curator session-start trigger with the switch on', () => {
 
   // A SessionStart payload reaches the child through runSkillCuratorInBackground(). The child is detached, so the test
   // polls for its state file within a bounded wait.
-  async function sessionStartWithSwitchOn(cwd: string, home: string): Promise<boolean> {
-    const payload = JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'ses-on', cwd });
+  async function sessionStartWithSwitchOn(cwd: string, home: string, source = 'startup', sessionId = 'ses-on'): Promise<boolean> {
+    const payload = JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: sessionId, cwd });
     const result = spawnSync(process.execPath, [SESSION_START_SCRIPT], {
       input: payload,
       env: hookEnv({ OMC_SKILL_CURATOR: '1', OMC_HOME: home }),
@@ -236,12 +291,14 @@ describe('skill curator session-start trigger with the switch on', () => {
       windowsHide: true,
     });
     expect(result.status, result.stderr).toBe(0);
-    const stateFile = join(home, 'state', 'skill-curator', 'state.json');
+    const sessionsFile = join(home, 'state', 'skill-curator', 'sessions.json');
     const deadline = Date.now() + 30000;
-    while (!existsSync(stateFile) && Date.now() < deadline) {
+    while (!existsSync(sessionsFile) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    return existsSync(stateFile);
+    if (!existsSync(sessionsFile)) return false;
+    const sessions = JSON.parse(readFileSync(sessionsFile, 'utf8')) as { active?: Record<string, unknown> };
+    return typeof sessions.active?.[sessionId] === 'number';
   }
 
   it('a SessionStart outside a workspace starts the curator child', async () => {
@@ -261,6 +318,15 @@ describe('skill curator session-start trigger with the switch on', () => {
     expect(await sessionStartWithSwitchOn(cwd, join(tmp, 'omc-home-start-ws'))).toBe(true);
   }, 60000);
 
+  it('a clear session start registers the new session without running a pass', async () => {
+    const home = join(tmp, 'omc-home-clear');
+    const cwd = join(tmp, 'clear-cwd');
+    mkdirSync(cwd, { recursive: true });
+
+    expect(await sessionStartWithSwitchOn(cwd, home, 'clear', 'dst-2')).toBe(true);
+    expect(existsSync(join(home, 'state', 'skill-curator', 'state.json'))).toBe(false);
+  }, 60000);
+
   it('a compact session start, which continues a live session, starts no curator child', async () => {
     const home = join(tmp, 'omc-home-compact');
     const cwd = join(tmp, 'compact-cwd');
@@ -275,13 +341,19 @@ describe('skill curator session-start trigger with the switch on', () => {
     });
 
     expect(result.status, result.stderr).toBe(0);
-    // A child that was started writes its state file within a few seconds; wait past that before asserting.
+    // A child that was started writes its files within a few seconds; wait past that before asserting.
     await new Promise((resolve) => setTimeout(resolve, 8000));
+    expect(existsSync(join(home, 'state', 'skill-curator', 'sessions.json'))).toBe(false);
     expect(existsSync(join(home, 'state', 'skill-curator', 'state.json'))).toBe(false);
   }, 60000);
 });
 
 describe('skill curator child gate (scripts/lib/skill-curator-spawn.mjs)', () => {
+  async function registerGateFor(): Promise<SpawnGate> {
+    const mod = (await import(/* @vite-ignore */ SKILL_CURATOR_SPAWN_URL)) as { shouldRegisterSkillCuratorSession: SpawnGate };
+    return mod.shouldRegisterSkillCuratorSession;
+  }
+
   it('spawns the child only for a new session with the switch on and outside a background child', async () => {
     const shouldSpawn = await gateFor();
     expect(shouldSpawn({ OMC_SKILL_CURATOR: '1' }, 'startup')).toBe(true);
@@ -289,6 +361,15 @@ describe('skill curator child gate (scripts/lib/skill-curator-spawn.mjs)', () =>
     expect(shouldSpawn({ OMC_SKILL_CURATOR: '1' }, 'compact')).toBe(false);
     expect(shouldSpawn({ OMC_SKILL_CURATOR: '1' }, 'clear')).toBe(false);
     expect(shouldSpawn({ OMC_SKILL_CURATOR: '1', OMC_HOOK_BACKGROUND_CHILD: '1' }, 'startup')).toBe(false);
+  });
+
+  it('registers clear sessions without allowing a curation pass', async () => {
+    const shouldRegister = await registerGateFor();
+    expect(shouldRegister({ OMC_SKILL_CURATOR: '1' }, 'clear')).toBe(true);
+    expect(shouldRegister({ OMC_SKILL_CURATOR: '1' }, 'startup')).toBe(false);
+    expect(shouldRegister({ OMC_SKILL_CURATOR: '1' }, 'compact')).toBe(false);
+    expect(shouldRegister({ OMC_SKILL_CURATOR: '1', OMC_HOOK_BACKGROUND_CHILD: '1' }, 'clear')).toBe(false);
+    expect(shouldRegister({}, 'clear')).toBe(false);
   });
 
   it('spawns nothing while the switch is off', async () => {

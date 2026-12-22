@@ -364,4 +364,47 @@ describe('planChainEnqueue', () => {
     expect(planChainEnqueue(dir, 'sess-a', 'clear')).toBeNull();
     expect(readDecisions(dir).at(-1)).toMatchObject({ decision: 'chain-loop-capped', cap: 2 });
   });
+
+  it('a non-boolean mechanicalChecksPassed does not auto-pass a gate without check evidence', () => {
+    for (const [sessionId, mechanicalChecksPassed] of [['sess-string', 'true'], ['sess-number', 1]] as const) {
+      const dir = tempDir();
+      writeLedger(dir, sessionId, {
+        intentId: 'intent-a',
+        routeTable: { 'success:*': { stage: 'spec', skill: 'spec' } },
+        gate: 'spec-approve',
+        gateFacts: { irreversibleOrExternal: false, precedentSetting: false, valueJudgment: false, mechanicalChecksPassed },
+      });
+      expect(planChainEnqueue(dir, sessionId, 'prompt_input_exit')).toBeNull();
+      expect(readDecisions(dir).at(-1)).toMatchObject({ decision: 'human-gate', gate: 'spec-approve' });
+    }
+  });
+
+  it('a null ledger routeTable is treated as absent and the project file routes the chain', () => {
+    const dir = tempDir();
+    writeLedger(dir, 'sess-a', { intentId: 'intent-a', routeTable: null });
+    writeProjectRoutes(dir, { 'success:*': { stage: 'spec', skill: 'spec' } });
+    expect(planChainEnqueue(dir, 'sess-a', 'prompt_input_exit')).toMatchObject({
+      intentId: 'intent-a',
+      routeTable: { 'success:*': { stage: 'spec', skill: 'spec' } },
+    });
+    expect(readDecisions(dir).at(-1)).toMatchObject({ decision: 'enqueued', stage: 'spec' });
+  });
+
+  it('an invalid ledger does not consume a daily chain slot', () => {
+    const dir = tempDir();
+    writeLedger(dir, 'sess-a', {
+      intentId: 'intent-a',
+      tracker: { repo: 'bad repo with spaces', issue: 1, nextLabel: 'next', failedLabel: 'fail' },
+    });
+    writeProjectRoutes(dir, { 'success:*': { stage: 'spec', skill: 'spec' } });
+    expect(planChainEnqueue(dir, 'sess-a', 'prompt_input_exit')).toBeNull();
+    expect(readDecisions(dir).at(-1)).toMatchObject({ decision: 'invalid-ledger' });
+
+    writeLedger(dir, 'sess-a', { intentId: 'intent-a' });
+    for (let i = 0; i < DAILY_CHAIN_LIMIT; i++) {
+      expect(planChainEnqueue(dir, 'sess-a', 'prompt_input_exit')).not.toBeNull();
+    }
+    expect(planChainEnqueue(dir, 'sess-a', 'prompt_input_exit')).toBeNull();
+    expect(readDecisions(dir).at(-1)).toMatchObject({ decision: 'guardrail', guardrail: 'daily-cap' });
+  });
 });
