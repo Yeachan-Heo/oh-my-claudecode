@@ -31,7 +31,9 @@ _psm_add_session_impl() {
     local tmux_session="$7"
     local worktree="$8"
     local source_repo="$9"
-    local metadata="${10:-{}}"
+    local metadata="${10:-}"
+    # Keep the default out of ${...}: a } inside the default ends the expansion early.
+    [[ -n "$metadata" ]] || metadata='{}'
     local provider="${11:-github}"
     local provider_ref="${12:-}"
 

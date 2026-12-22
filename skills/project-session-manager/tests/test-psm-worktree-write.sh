@@ -360,6 +360,26 @@ assert_equals "discard outside the root returns 1" "1" "$rc"
 assert_equals "discard outside the root keeps the directory" "keep" "$(cat "${outside_root}/keep.txt")"
 
 echo ""
+echo "=== psm_add_session keeps metadata as given and defaults to {} ==="
+
+case_dir="$(new_case "add-session-metadata")"
+home="${case_dir}/home"
+mkdir -p "$home"
+
+rc=0
+(
+    export HOME="$home"
+    source "${PSM_LIB_DIR}/config.sh"
+    source "${PSM_LIB_DIR}/session.sh"
+    psm_init >/dev/null
+    psm_add_session "omc:meta" review demo pr-1 feat base sess wt src '{"a":1}' || exit 1
+    psm_add_session "omc:none" review demo pr-2 feat base sess wt src || exit 1
+) >/dev/null 2>&1 || rc=$?
+assert_equals "psm_add_session with and without metadata succeeds" "0" "$rc"
+assert_equals "psm_add_session keeps metadata JSON unchanged" '{"a":1}' "$(jq -c '.sessions["omc:meta"].metadata' "${home}/.psm/sessions.json")"
+assert_equals "psm_add_session without metadata stores {}" '{}' "$(jq -c '.sessions["omc:none"].metadata' "${home}/.psm/sessions.json")"
+
+echo ""
 echo "=== library and entry script bind no zsh-special names ==="
 
 # `local path` binds PATH and `local status` binds the read-only status parameter in zsh.
