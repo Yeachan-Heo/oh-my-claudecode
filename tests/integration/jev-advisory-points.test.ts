@@ -196,7 +196,7 @@ describe("jev model-routing: shared judgment mechanism", () => {
     await waitFor(() => expect(shadowRows()).toMatchObject([{
       point: "model-routing",
       mode: "shadow",
-      state: { toolName: "Task" },
+      state: { tool_name: "Task", subagent_type: "", task: "build something" },
       answers: { "model-tier": { type: "choice", choice: "opus" } },
     }]));
     expect(requests.map((r) => r.questions[0])).toEqual(["model-tier"]);
@@ -212,7 +212,8 @@ describe("jev model-routing: shared judgment mechanism", () => {
     const shadow = await run({ OMC_JEV: "model-routing" });
     expect(shadow.stdout).toBe(baseline.stdout);
     shadowRuns += 1;
-    await waitFor(() => expect(shadowRows()).toMatchObject([{ point: "model-routing", mode: "shadow" }]));
+    // The active run logs its own row first; the shadow run appends the second.
+    await waitFor(() => expect(shadowRows()).toMatchObject([{ point: "model-routing", mode: "active" }, { point: "model-routing", mode: "shadow" }]));
   }, 30000);
 
   it("apply-on falls back to the requested model when the stub never replies", async () => {
@@ -246,7 +247,11 @@ describe("jev model-routing: shared judgment mechanism", () => {
     const guarded = { OMC_JEV: "model-routing:active", OMC_JEV_BREAKER: "1" };
     const baseline = await run({});
     status = 503;
-    expect((await run(guarded)).stdout).toBe(baseline.stdout);
+    // The call that opens the breaker also shows the one notice of the outage; the rest of the output is the baseline.
+    const opened = JSON.parse((await run(guarded)).stdout) as Record<string, unknown>;
+    expect(String(opened.systemMessage)).toContain("HTTP 503");
+    const { systemMessage: _notice, ...withoutNotice } = opened;
+    expect(withoutNotice).toEqual(JSON.parse(baseline.stdout));
     await waitFor(() => expect(shadowRows()).toMatchObject([{
       point: "model-routing", mode: "degraded", error: { status: 503 },
     }]));
