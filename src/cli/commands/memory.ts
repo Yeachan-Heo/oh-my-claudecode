@@ -3,19 +3,62 @@
  * project root and a logger, so tests can call it without a process.
  */
 
-import { existsSync, rmSync } from 'fs';
-import { appendLog, deletePage, getWikiDir, listPages, readPage } from '../../hooks/wiki/storage.js';
+import { existsSync, readdirSync, rmSync } from 'fs';
+import { basename, dirname, join } from 'path';
+import {
+  appendLogUnsafe,
+  deletePageUnsafe,
+  getWikiDir,
+  listPages,
+  readPage,
+  updateIndexUnsafe,
+  withWikiLock,
+} from '../../hooks/wiki/storage.js';
 import {
   collectMemoryDocs,
   memoryIndexEnabled,
   memoryIndexPath,
   memoryIndexProbe,
+  memoryScopes,
   memoryVectorState,
   openMemoryIndex,
   searchMemoryWiki,
   type MemoryKind,
 } from '../../hooks/wiki/memory-index.js';
 import { FtsUnavailableError, type FtsDatabase } from '../../lib/fts-store.js';
+import { stripAnsi } from '../../utils/string-width.js';
+
+/** Longest title or file name printed on one line. */
+const TERMINAL_TEXT_MAX = 200;
+
+/**
+ * Text that is safe to print on a terminal: escape sequences and C0/C1 control characters are removed,
+ * line breaks become spaces, and the result is cut to TERMINAL_TEXT_MAX characters.
+ */
+function terminalText(value: string): string {
+  const plain = stripAnsi(value)
+    .replace(/[\t\r\n\u2028\u2029]/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+    .trim();
+  return plain.length > TERMINAL_TEXT_MAX ? `${plain.slice(0, TERMINAL_TEXT_MAX - 3)}...` : plain;
+}
+
+/**
+ * Delete the derived index with its SQLite journal and sidecars, and the temporary copies a rebuild
+ * leaves behind (`memory.db.<pid>.<hex>.tmp`, with its journal). The index is derived, so this is always safe.
+ */
+function removeIndexFiles(root: string): void {
+  const dbPath = memoryIndexPath(root);
+  for (const file of [dbPath, `${dbPath}-journal`, `${dbPath}-wal`, `${dbPath}-shm`]) rmSync(file, { force: true });
+  const dir = dirname(dbPath);
+  if (!existsSync(dir)) return;
+  const prefix = `${basename(dbPath)}.`;
+  for (const entry of readdirSync(dir)) {
+    if (entry.startsWith(prefix) && (entry.endsWith('.tmp') || entry.endsWith('.tmp-journal'))) {
+      rmSync(join(dir, entry), { force: true });
+    }
+  }
+}
 
 interface LoggerLike {
   log: (message?: unknown) => void;
@@ -31,7 +74,7 @@ export async function memoryStatusCommand(root: string, logger: LoggerLike = con
   logger.log(`OMC_MEMORY_INDEX: ${memoryIndexEnabled() ? 'on' : 'off'}`);
   logger.log(`index: ${dbPath} (${existsSync(dbPath) ? 'present' : 'absent'})`);
   logger.log(`searched root: ${root}`);
-  logger.log(`scope: ${process.env.OMC_MEMORY_SCOPE?.trim() || 'project'}`);
+  logger.log(`scope: ${memoryScopes().join(', ')}`);
   logger.log(`vectors: ${vectors.state === 'off' ? 'off'
     : vectors.state === 'unavailable' ? 'unavailable (better-sqlite3 or FTS5 is missing; run omc memory diagnose)'
       : vectors.state === 'paused' ? `paused (stored ${vectors.model}, configured ${vectors.configuredModel})`
@@ -64,10 +107,10 @@ export async function memoryIndexCommand(
   return 0;
 }
 
-/** `omc memory reset`: delete the index file. The wiki pages and the notes stay. */
+/** `omc memory reset`: delete the index file and its temporary copies. The wiki pages and the notes stay. */
 export async function memoryResetCommand(root: string, logger: LoggerLike = console): Promise<number> {
   const dbPath = memoryIndexPath(root);
-  for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) rmSync(path, { force: true });
+  removeIndexFiles(root);
   logger.log(`removed ${dbPath}`);
   return 0;
 }
@@ -107,12 +150,14 @@ export async function memorySearchCommand(
     citation: match.citation,
   }));
   if (options.json) {
-    logger.log(JSON.stringify(hits));
+    logger.log(JSON.stringify({ vector_paused: search.vectorPaused, hits }));
     return 0;
   }
   if (search.vectorPaused) logger.log('vector_paused: true');
   if (hits.length === 0) logger.log(`No memory matches "${query}".`);
-  for (const hit of hits) logger.log(`${hit.kind}  ${hit.id}  ${hit.title}  (score ${hit.score})`);
+  for (const hit of hits) {
+    logger.log(`${hit.kind}  ${terminalText(hit.id)}  ${terminalText(hit.title)}  (score ${hit.score})`);
+  }
   return 0;
 }
 
@@ -125,33 +170,52 @@ export async function memoryForgetCommand(
   options: { session: string; dryRun?: boolean },
   logger: LoggerLike = console,
 ): Promise<number> {
-  const doomed = listPages(root).filter((filename) => {
+  // The scan, the re-check of each page's sources, the deletions and the index refresh run under one
+  // lock, so a source that another session adds during the scan is seen before anything is deleted.
+  const onlyFromSession = (filename: string): boolean => {
     const page = readPage(root, filename);
     if (!page) return false;
     const sources = page.frontmatter.sources;
     return sources.length > 0 && sources.every(source => source === options.session);
+  };
+  const lines: string[] = [];
+  withWikiLock(root, () => {
+    const doomed = listPages(root).filter(onlyFromSession);
+    if (doomed.length === 0) {
+      lines.push(`No pages come only from session ${options.session}.`);
+      return;
+    }
+    let deleted = 0;
+    for (const filename of doomed) {
+      const shown = terminalText(filename);
+      if (options.dryRun) {
+        lines.push(`would delete ${shown}`);
+        continue;
+      }
+      if (!onlyFromSession(filename)) {
+        lines.push(`kept ${shown}: another session added a source`);
+        continue;
+      }
+      if (!deletePageUnsafe(root, filename)) {
+        lines.push(`already gone: ${shown}`);
+        continue;
+      }
+      appendLogUnsafe(root, {
+        timestamp: new Date().toISOString(),
+        operation: 'delete',
+        pagesAffected: [filename],
+        summary: `Deleted page "${filename}"`,
+      });
+      lines.push(`deleted ${shown}`);
+      deleted += 1;
+    }
+    if (deleted > 0) {
+      updateIndexUnsafe(root);
+      // The index keeps the text of the deleted pages until it is rebuilt, so it goes now.
+      removeIndexFiles(root);
+    }
   });
-  if (doomed.length === 0) {
-    logger.log(`No pages come only from session ${options.session}.`);
-    return 0;
-  }
-  for (const filename of doomed) {
-    if (options.dryRun) {
-      logger.log(`would delete ${filename}`);
-      continue;
-    }
-    if (!deletePage(root, filename)) {
-      logger.log(`already gone: ${filename}`);
-      continue;
-    }
-    appendLog(root, {
-      timestamp: new Date().toISOString(),
-      operation: 'delete',
-      pagesAffected: [filename],
-      summary: `Deleted page "${filename}"`,
-    });
-    logger.log(`deleted ${filename}`);
-  }
+  for (const line of lines) logger.log(line);
   return 0;
 }
 
