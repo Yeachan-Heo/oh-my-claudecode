@@ -352,6 +352,37 @@ exit 0
     ).toContain("2 uncommitted file(s)");
   });
 
+  it("keeps CRLF line endings out of the reported entry paths", () => {
+    // git status on Windows-style output ends each row with CR LF. The row
+    // splitter must drop the CR, or it becomes a literal "?" in the path.
+    const repo = makeTempDir();
+    initRepo(repo);
+    const fakeGit = join(repo, "crlf-git.sh");
+    writeFileSync(
+      fakeGit,
+      `#!/bin/sh
+if [ "$1" = "rev-parse" ]; then
+  echo "$PWD"
+  exit 0
+fi
+for arg in "$@"; do
+  case "$arg" in
+    --ignored=*) exit 0 ;;
+  esac
+done
+printf ' M src/app.ts\\r\\n?? new.txt\\r\\n'
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    const evidence = collectWorktreeDirtyEvidence(repo, { gitCommand: fakeGit });
+    expect(evidence.kind).toBe("dirty");
+    expect(evidence.trackedCount).toBe(1);
+    expect(evidence.untrackedCount).toBe(1);
+    expect(evidence.entries).toEqual(["src/app.ts", "new.txt"]);
+  });
+
   it("keeps a clean verdict when only the ignored scan fails (issue #3663 P1)", () => {
     const repo = makeTempDir();
     initRepo(repo);

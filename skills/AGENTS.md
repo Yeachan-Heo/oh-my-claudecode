@@ -44,6 +44,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `deepinit/SKILL.md` | deepinit | Generate hierarchical AGENTS.md |
 | `research/SKILL.md` | research | Investigate an open question and return grounded, sourced findings |
 | `external-context/SKILL.md` | external-context | Invoke parallel document-specialist agents for external web searches and documentation lookup |
+| `extragoal/SKILL.md` | extragoal | External review gate for a finished branch: a read-only reviewer from another model family judges the diff (user-invoked only) |
 | `autoresearch/SKILL.md` | autoresearch | Stateful single-mission improvement loop with strict evaluator contract and markdown decision logs |
 | `trace/SKILL.md` | trace | Evidence-driven tracing lane orchestrating competing tracer hypotheses |
 
@@ -53,6 +54,9 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 |-----------|-------|---------|
 | `diagram/SKILL.md` | diagram | Model-invoked visual explanations — smallest view (pseudocode, tree, Mermaid, diff) that carries the point |
 | `visual-verdict/SKILL.md` | visual-verdict | Structured visual QA verdict for screenshot/reference comparisons |
+| `ui-design-qa/SKILL.md` | ui-design-qa | Design contract for UI work: design branch, DESIGN.md before code, fresh full-surface visual evidence |
+| `aside/SKILL.md` | aside | Run the external Aside CLI via `omc aside` (manual; OMC never installs it) |
+| `import-session/SKILL.md` | import-session | Import a Codex or Claude transcript as a redacted context document, then read it in ranges (manual) |
 
 ### Utility Skills
 
