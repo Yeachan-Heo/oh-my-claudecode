@@ -108,6 +108,15 @@ describe('council grounding verifier', () => {
     expect(result.status).toBe('valid-unverified');
   });
 
+  it('pairs inline spans from the left, so a short span before a quote does not hide it', () => {
+    const prose = verifyGrounding('`id` is unset (line 4); pass `db`', { sources });
+    expect(prose.status).toBe('valid-unverified');
+    expect(prose.quotes.failed).toBe(0);
+    const fake = verifyGrounding('`id` and `function fake()` are used', { sources });
+    expect(fake.status).toBe('invalid-ungrounded');
+    expect(fake.quotes.failed).toBe(1);
+  });
+
   it('rejects a response over 1 MiB as response_oversized', () => {
     const result = verifyGrounding('x'.repeat(1024 * 1024 + 1), { sources });
     expect(result.status).toBe('invalid-ungrounded');
