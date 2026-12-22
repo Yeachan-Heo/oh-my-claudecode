@@ -1,4 +1,3 @@
-/* global setTimeout */
 /**
  * OMC_JEV_APPLIED_LOG: the hook scripts that act on an active Jev answer write
  * what the answer changed to applied.jsonl, next to shadow.jsonl, and nothing
@@ -25,12 +24,8 @@ let endpoint = '';
 let server;
 // The stub's answers for the next requests: question name -> answer.
 let stubAnswers = {};
-// Answers for the next requests one by one (question name -> answer); once used up, stubAnswers answers.
-let stubQueue = [];
 // The model each next response names, one by one; once used up, responses name none.
 let stubModels = [];
-// Milliseconds the stub waits before it answers, so a hook that waits for Jev runs over its own time limit.
-let stubDelayMs = 0;
 
 beforeAll(async () => {
   server = createServer((req, res) => {
@@ -39,13 +34,13 @@ beforeAll(async () => {
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
       const answers = {};
-      const source = stubQueue.shift() ?? stubAnswers;
+      const source = stubAnswers;
       const model = stubModels.shift();
       for (const name of Object.keys(JSON.parse(body).questions ?? {})) {
         if (source[name]) answers[name] = source[name];
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      setTimeout(() => res.end(JSON.stringify({ answers: Object.keys(answers).length > 0 ? answers : { unknown: { type: 'noul', noul: 0 } }, ...(typeof model === 'string' && model !== '' ? { model } : {}) })), stubDelayMs);
+      res.end(JSON.stringify({ answers: Object.keys(answers).length > 0 ? answers : { unknown: { type: 'noul', noul: 0 } }, ...(typeof model === 'string' && model !== '' ? { model } : {}) }));
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

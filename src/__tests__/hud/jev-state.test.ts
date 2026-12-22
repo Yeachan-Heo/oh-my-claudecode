@@ -180,7 +180,7 @@ describe('shared Jev state', () => {
     expect([...jevPointNames()].sort()).toEqual([...JEV_POINT_NAMES].sort());
   });
 
-  it.each(['off', 'compaction', 'all', 'all:active', 'compaction:active,model-routing,delegation'])(
+  it.each(['off', 'session-routing', 'all', 'all:active', 'session-routing:active,model-routing,delegation'])(
     'gives the HUD the same point states as omc jev status for OMC_JEV=%s',
     (omcJev) => {
       const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: omcJev });
