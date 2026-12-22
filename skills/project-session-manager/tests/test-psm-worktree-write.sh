@@ -415,6 +415,7 @@ make_tmux_stub() {
         echo '#!/usr/bin/env bash'
         echo 'case "$1" in'
         echo '    capture-pane) echo ">" ;;'
+        echo "    new-session) echo new-session >> \"${log}\" ;;"
         echo "    send-keys) echo \"send-keys \$*\" >> \"${log}\" ;;"
         echo 'esac'
         echo 'exit 0'
@@ -467,6 +468,7 @@ STUB
         echo "issue_number=1"
         echo "feature_name=\"${BLOCK_FEATURE_NAME-}\""
         echo "local_path=\"${repo}\""
+        echo "no_claude=\"${BLOCK_NO_CLAUDE:-false}\""
         echo "source \"${SCRIPT_DIR}/../lib/config.sh\""
         echo "psm_init >/dev/null"
         extract_skill_block "$marker"
@@ -679,16 +681,19 @@ BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" CTX_TITLE='Evil $(touch PWN-send) "quot
 log="$(cat "${case_dir}/tmux.log")"
 assert_equals "send fix: block succeeds" "0" "$BLOCK_RC"
 assert_contains "send fix: prompt names the issue number and the metadata file" "Fix issue #1. Read .psm-session.json" "$log"
+assert_equals "send fix: session is registered once" "1" "$(jq '.sessions | length' "${home}/.psm/sessions.json")"
 assert_equals "send fix: no title, branch or URL reaches the pane" "0" "$(printf '%s\n' "$log" | grep -cE 'PWN|Evil|fix/|https://' || true)"
 
 case_dir="$(new_case "send-feature")"
 home="${case_dir}/home"
 repo="$(make_context_fixture "$case_dir")"
 make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+mkdir -p "${home}/.psm/worktrees/demo/feat-auth/oauth"
 BLOCK_FEATURE_NAME="auth/oauth" BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-feature-send "$case_dir" "$home" "$repo"
 log="$(cat "${case_dir}/tmux.log")"
-assert_equals "send feature: block succeeds without the feature block" "0" "$BLOCK_RC"
+assert_equals "send feature: block succeeds" "0" "$BLOCK_RC"
 assert_contains "send feature: branch is computed in the send block" "Branch: feature/auth/oauth." "$log"
+assert_equals "send feature: session is registered as a feature" "feature" "$(jq -r '.sessions["demo:feat-auth/oauth"].type' "${home}/.psm/sessions.json")"
 
 case_dir="$(new_case "send-feature-dotdot")"
 home="${case_dir}/home"
@@ -699,12 +704,87 @@ assert_equals "send feature with dot-dot: block stops with 1" "1" "$BLOCK_RC"
 assert_equals "send feature with dot-dot: nothing is sent to tmux" "0" "$(cat "${case_dir}/tmux.log" 2>/dev/null | wc -l | tr -d ' ')"
 
 echo ""
+case_dir="$(new_case "send-feature-no-worktree")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+BLOCK_FEATURE_NAME="login" BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-feature-send "$case_dir" "$home" "$repo"
+assert_equals "send feature without worktree: block stops with 1" "1" "$BLOCK_RC"
+assert_contains "send feature without worktree: block names the missing worktree" "missing worktree" "$BLOCK_OUT"
+assert_equals "send feature without worktree: nothing is registered" "" "$(cat "${home}/.psm/sessions.json" 2>/dev/null || true)"
+assert_equals "send feature without worktree: tmux is not called" "" "$(cat "${case_dir}/tmux.log" 2>/dev/null || true)"
+
+case_dir="$(new_case "send-feature-no-claude")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+mkdir -p "${home}/.psm/worktrees/demo/feat-login"
+BLOCK_NO_CLAUDE=true BLOCK_FEATURE_NAME="login" BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-feature-send "$case_dir" "$home" "$repo"
+assert_equals "send feature with --no-claude: block succeeds" "0" "$BLOCK_RC"
+assert_contains "send feature with --no-claude: block reports the skip" "skipped|--no-claude" "$BLOCK_OUT"
+assert_equals "send feature with --no-claude: only new-session reaches tmux" "new-session" "$(cat "${case_dir}/tmux.log")"
+assert_equals "send feature with --no-claude: session is registered" "feature" "$(jq -r '.sessions["demo:feat-login"].type' "${home}/.psm/sessions.json")"
+
 echo "=== send blocks name no title, author, URL or PR branch variable ==="
 
 for marker in psm-review-send psm-fix-send psm-feature-send; do
     leak="$(extract_skill_block "$marker" | grep -nE 'title|author|_url|head_branch|base_branch' || true)"
     assert_equals "$marker names no title, author, URL or PR branch" "" "$leak"
 done
+
+echo ""
+echo "=== prompt detection: the box form ❯ counts only while claude runs in the pane ==="
+
+# Writes a tmux stub that draws $dir/pane.txt, reports $dir/command.txt as the pane command and logs send-keys.
+make_prompt_stub() {
+    local dir="$1"
+    mkdir -p "${dir}/prompt-bin"
+    cat > "${dir}/prompt-bin/tmux" <<STUB
+#!/usr/bin/env bash
+case "\$1" in
+    capture-pane) cat "${dir}/pane.txt" ;;
+    display-message) cat "${dir}/command.txt" ;;
+    send-keys) echo "send-keys \$*" >> "${dir}/tmux.log" ;;
+esac
+exit 0
+STUB
+    chmod +x "${dir}/prompt-bin/tmux"
+}
+
+# Runs psm_wait_for_claude_prompt (mode wait) or psm_launch_claude (mode launch) against the stub in $dir; prints the exit code.
+prompt_check() {
+    local dir="$1" mode="$2"
+    (
+        PATH="${dir}/prompt-bin:${PATH}"
+        source "${SCRIPT_DIR}/../lib/tmux.sh"
+        if [[ "$mode" == launch ]]; then
+            psm_launch_claude "psm_demo_pr-1" "Review PR #1. Read .psm-session.json in the worktree root for the task context, then begin."
+        else
+            psm_wait_for_claude_prompt "psm_demo_pr-1" 1
+        fi
+    ) > /dev/null 2>&1 && echo 0 || echo $?
+}
+
+case_dir="$(new_case "prompt-claude")"
+make_prompt_stub "$case_dir"
+cat > "${case_dir}/pane.txt" <<'PANE'
+Claude Code v2.1.142
+╭──────────────────────────╮
+│ ❯                        │
+╰──────────────────────────╯
+PANE
+echo claude > "${case_dir}/command.txt"
+assert_equals "prompt box with claude running: wait returns 0" "0" "$(prompt_check "$case_dir" wait)"
+assert_equals "prompt box with claude running: launch returns 0" "0" "$(prompt_check "$case_dir" launch)"
+assert_contains "prompt box with claude running: prompt is sent literally" "send-keys -t psm_demo_pr-1 -l -- Review PR #1." "$(cat "${case_dir}/tmux.log")"
+
+case_dir="$(new_case "prompt-zsh")"
+make_prompt_stub "$case_dir"
+printf '%s\n' '│ ❯ │' > "${case_dir}/pane.txt"
+echo zsh > "${case_dir}/command.txt"
+assert_equals "prompt box in a zsh pane: wait returns 1" "1" "$(prompt_check "$case_dir" wait)"
+assert_equals "prompt box in a zsh pane: launch returns 1" "1" "$(prompt_check "$case_dir" launch)"
+assert_equals "prompt box in a zsh pane: the prompt is not sent" "0" "$(grep -c -- ' -l ' "${case_dir}/tmux.log" 2>/dev/null || true)"
 
 echo "Results: ${PASS} passed, ${FAIL} failed"
 

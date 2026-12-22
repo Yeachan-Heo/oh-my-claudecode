@@ -309,7 +309,7 @@ cmd_review() {
             # Launch Claude Code with review context so it starts on the PR task
             if [[ "$no_claude" != "true" ]]; then
                 log_info "Launching Claude Code..."
-                psm_launch_claude "$session_name" "$context_rel"
+                psm_launch_claude "$session_name" "$context_rel" || log_warn "Review prompt not sent; the session is kept. Attach with: tmux attach -t $session_name"
             fi
         fi
     fi
@@ -478,7 +478,7 @@ cmd_fix() {
     psm_create_tmux_session "$session_name" "$worktree_path"
 
     if [[ "$no_claude" != "true" ]]; then
-        psm_launch_claude "$session_name" "$fix_context_rel"
+        psm_launch_claude "$session_name" "$fix_context_rel" || log_warn "Fix prompt not sent; the session is kept. Attach with: tmux attach -t $session_name"
     fi
 
     # Create metadata
@@ -552,7 +552,7 @@ cmd_feature() {
 
     psm_create_tmux_session "$session_name" "$worktree_path"
     local feature_prompt="Implement feature \"${feature_name}\" for project ${project}. Working branch: ${branch_name}. Build the feature, add tests, and open a PR when ready: gh pr create --title \"feat: ${feature_name}\""
-    psm_launch_claude "$session_name" "$feature_prompt"
+    psm_launch_claude "$session_name" "$feature_prompt" || log_warn "Feature prompt not sent; the session is kept. Attach with: tmux attach -t $session_name"
 
     psm_add_session "$session_id" "feature" "$project" "feat-${safe_name}" "$branch_name" "$base" "$session_name" "$worktree_path" "$local_path" "{}"
 

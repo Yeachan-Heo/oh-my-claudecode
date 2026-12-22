@@ -80,6 +80,7 @@ psm_launch_claude() {
     local session_name
     session_name=$(psm_tmux_safe_name "$1")
     local initial_context="${2:-}"
+    local task_status=0
 
     if ! tmux has-session -t "$session_name" 2>/dev/null; then
         echo "error|Session not found: $session_name"
@@ -101,12 +102,13 @@ psm_launch_claude() {
 
         # If the second arg resolves to a file in the worktree, preserve the
         # existing context-file flow. Otherwise treat it as a literal prompt.
-        if [[ -n "$session_path" && -f "$session_path/$initial_context" ]]; then
+        if [[ -n "$session_path" && "$initial_context" != *" "* && -f "$session_path/$initial_context" ]]; then
             # Guard the inject call: if it fails (timeout or other error), keep the
             # session registered and return success anyway, since the session was
             # successfully created and Claude is running. The only failure is prompt
             # injection, which is secondary to the session lifecycle.
             if ! psm_inject_prompt "$session_name" "$initial_context"; then
+                task_status=1
                 echo "warn|Prompt injection failed; session remains registered for manual recovery" >&2
                 echo "warn|Use: tmux attach-session -t '$session_name'" >&2
             fi
@@ -115,6 +117,7 @@ psm_launch_claude() {
             # This prevents the prompt from being delivered while a trust dialog is pending.
             # If the wait fails, keep the session registered and print recovery instructions.
             if ! psm_wait_for_claude_prompt "$session_name"; then
+                task_status=1
                 echo "warn|Timed out waiting for Claude prompt; literal context not sent" >&2
                 echo "warn|If Claude is asking whether to trust this folder, answer it in tmux session: $session_name" >&2
                 echo "warn|Then send this prompt yourself: $initial_context" >&2
@@ -129,7 +132,7 @@ psm_launch_claude() {
     fi
 
     echo "launched|$session_name"
-    return 0
+    return $task_status
 }
 
 # Render a PSM template file by substituting {{KEY}} placeholders.
@@ -213,12 +216,21 @@ psm_render_template() {
     printf '%s\n' "$content"
 }
 
-# Returns 0 if the captured pane text shows Claude's interactive input prompt
-# ('>' as the sole content of a line).
-# Usage: _psm_pane_has_claude_prompt <pane_text>
+# Returns 0 if the captured pane text shows Claude's interactive input prompt: '>' as the
+# sole content of a line, or Claude Code's '❯' drawn in its input box (│ ❯ │). The box form
+# counts only while claude is the pane's foreground command: a shell prompt can draw the same '❯'.
+# Usage: _psm_pane_has_claude_prompt <pane_text> <pane_current_command>
 _psm_pane_has_claude_prompt() {
     local pane_text="$1"
-    printf '%s' "$pane_text" | grep -qE '^[[:space:]]*>[[:space:]]*$'
+    local pane_command="${2:-}"
+
+    if printf '%s' "$pane_text" | grep -qE '^[[:space:]]*>[[:space:]]*$'; then
+        return 0
+    fi
+    case "$pane_command" in
+        ""|bash|sh|dash|zsh|ksh|fish|tcsh|csh) return 1 ;;
+    esac
+    printf '%s' "$pane_text" | grep -qE '^[[:space:]]*│[[:space:]]*❯([[:space:]]*│)?[[:space:]]*$'
 }
 
 # Poll the tmux pane until Claude's REPL prompt appears.
@@ -232,9 +244,10 @@ psm_wait_for_claude_prompt() {
     local waited=0
 
     while [[ $waited -lt $max_wait ]]; do
-        local pane_content
+        local pane_content pane_command
         pane_content=$(tmux capture-pane -t "$session_name" -p 2>/dev/null) || return 1
-        if _psm_pane_has_claude_prompt "$pane_content"; then
+        pane_command=$(tmux display-message -p -t "$session_name" '#{pane_current_command}' 2>/dev/null || true)
+        if _psm_pane_has_claude_prompt "$pane_content" "$pane_command"; then
             return 0
         fi
         sleep 1
