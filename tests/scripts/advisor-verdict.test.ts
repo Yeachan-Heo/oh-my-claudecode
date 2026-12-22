@@ -8,6 +8,14 @@ import { createRequire } from 'node:module';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const requireCjs = createRequire(import.meta.url);
+
+describe('advisor protocols: the audit dictionary is not selectable', () => {
+  it('OMC_PROVIDER_ADVISOR_PROTOCOL cannot select audit, and the premise-audit verdicts stay defined', () => {
+    const { PROTOCOLS, VERDICTS } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-verdict.cjs'));
+    expect(PROTOCOLS, 'audit is not an advisor profile').not.toContain('audit');
+    expect(VERDICTS.audit, 'the audit verdict dictionary stays for the parser').toBeDefined();
+  });
+});
 const { parseProfiles } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-verdict.cjs')) as {
   parseProfiles: (text: string) => { common: string; profiles: Record<string, string> };
 };
