@@ -1128,7 +1128,7 @@ async function checkAutoresearch(directory, sessionId, data) {
     });
     if (!locked.acquired) reportLockFailure("Autoresearch stop");
     else if (locked.value === false) console.error("[OMC] Failed to persist stopped Autoresearch state.");
-    return SAFE_CONTINUE;
+    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
   }
 
   const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";

@@ -134,6 +134,12 @@ const TERMINAL_WORKFLOW_PHASES = new Set([
  */
 const inactiveModeResults = new WeakSet<PersistentModeResult>();
 
+/** Tags a non-blocking inactive or terminal result so resolvePersistentModeBlock can fall through past it. */
+function markInactive(result: PersistentModeResult): PersistentModeResult {
+  inactiveModeResults.add(result);
+  return result;
+}
+
 /** Deterministic test-only publication between request consumption and cleanup. */
 function forceTerminalCleanupReplacementForTest(): void {
   if (
@@ -2068,11 +2074,11 @@ async function checkTeamPipeline(
 
   // Cancel-in-progress bypass
   if (cancelInProgress) {
-    return {
+    return markInactive({
       shouldBlock: false,
       message: '',
       mode: 'team'
-    };
+    });
   }
 
   // Read phase from canonical team-pipeline/current_phase shape first,
@@ -2086,18 +2092,18 @@ async function checkTeamPipeline(
   if (typeof rawPhase !== 'string') {
     // Fail-open but still claim mode='team' so bridge.ts defers to this result
     // instead of running its own team enforcement (which could falsely block).
-    return { shouldBlock: false, message: '', mode: 'team' };
+    return markInactive({ shouldBlock: false, message: '', mode: 'team' });
   }
   const phase = rawPhase.trim().toLowerCase();
 
   // Terminal phases — allow stop
   if (phase === 'complete' || phase === 'completed' || phase === 'failed' || phase === 'cancelled' || phase === 'canceled' || phase === 'cancel') {
     writeStopBreaker(workingDir, 'team-pipeline', 0, sessionId);
-    return {
+    return markInactive({
       shouldBlock: false,
       message: '',
       mode: 'team'
-    };
+    });
   }
 
   // Fail-open: only known active phases should block.
@@ -2105,7 +2111,7 @@ async function checkTeamPipeline(
   const KNOWN_ACTIVE_PHASES = new Set(['team-plan', 'team-prd', 'team-exec', 'team-verify', 'team-fix']);
   if (!KNOWN_ACTIVE_PHASES.has(phase)) {
     // Still claim mode='team' so bridge.ts defers
-    return { shouldBlock: false, message: '', mode: 'team' };
+    return markInactive({ shouldBlock: false, message: '', mode: 'team' });
   }
 
   // Status-level terminal check (bridge.ts format uses `status` field)
@@ -2113,21 +2119,21 @@ async function checkTeamPipeline(
   const status = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : null;
   if (status === 'cancelled' || status === 'canceled' || status === 'cancel' || status === 'failed' || status === 'complete' || status === 'completed') {
     writeStopBreaker(workingDir, 'team-pipeline', 0, sessionId);
-    return {
+    return markInactive({
       shouldBlock: false,
       message: '',
       mode: 'team'
-    };
+    });
   }
 
   // Cancel requested on team state — allow stop
   if (teamState.cancel?.requested) {
     writeStopBreaker(workingDir, 'team-pipeline', 0, sessionId);
-    return {
+    return markInactive({
       shouldBlock: false,
       message: '',
       mode: 'team'
-    };
+    });
   }
 
   // Circuit breaker
@@ -2256,11 +2262,11 @@ async function checkAutoresearch(
   }
 
   if (cancelInProgress) {
-    return {
+    return markInactive({
       shouldBlock: false,
       message: '',
       mode: 'autoresearch',
-    };
+    });
   }
 
   const phase = typeof state.current_phase === 'string'
@@ -2295,14 +2301,14 @@ async function checkAutoresearch(
       stop_reason: 'max-runtime ceiling reached',
     }, workingDir, stateSourceSessionId);
 
-    return {
+    return markInactive({
       shouldBlock: false,
       message: '[AUTORESEARCH COMPLETE] Max-runtime ceiling reached. Stop hook released the stateful autoresearch run.',
       mode: 'autoresearch',
       metadata: {
         iteration: typeof state.iteration === 'number' ? state.iteration : undefined,
       },
-    };
+    });
   }
 
   const remaining = deadlineMs == null

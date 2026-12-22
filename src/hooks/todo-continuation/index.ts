@@ -177,18 +177,6 @@ function getStopReasonFields(context?: StopContext, includeGenericReason = true)
     .map((value) => value.toLowerCase().replace(/[\s-]+/g, '_'));
 }
 
-/**
- * First non-empty reason field, normalised like getStopReasonFields.
- * Keeps the snake_case-before-camelCase precedence without letting an empty
- * field hide a populated one. Used by the strict matching only.
- */
-function firstStopReasonValue(...values: unknown[]): string {
-  const value = values.find(
-    (item): item is string => typeof item === 'string' && item.trim().length > 0
-  );
-  return value ? value.toLowerCase().replace(/[\s-]+/g, '_') : '';
-}
-
 const STOP_CONTEXT_TAIL_BYTES = 32 * 1024;
 const STOP_CONTEXT_VALUE_MAX_CHARS = 8 * 1024;
 const TOOL_RESULT_FILE_POINTER_PATTERN = /(?:^|[\s"'`(\[{<])(?:[^\s"'`(\[{<>]*\/)?tool-results\/[A-Za-z0-9._-]+\.txt(?:$|[\s"'`)\]}>:,.])/i;
@@ -342,19 +330,15 @@ export function isUserAbort(context?: StopContext): boolean {
   const substringPatterns = ['user_cancel', 'user_interrupt', 'ctrl_c', 'manual_stop'];
 
   // Support both snake_case and camelCase field names
-  const strict = stopReasonFieldsStrict();
-  const reason = strict
-    ? firstStopReasonValue(context.stop_reason, context.stopReason, context.reason)
-    : legacyStopReason(context.stop_reason, context.stopReason);
-  const endTurnReason = strict
-    ? firstStopReasonValue(context.end_turn_reason, context.endTurnReason)
-    : legacyStopReason(context.end_turn_reason, context.endTurnReason);
-
   const matchesAbort = (value: string): boolean =>
     exactPatterns.some(p => value === p) ||
     substringPatterns.some(p => value.includes(p));
 
-  return matchesAbort(reason) || matchesAbort(endTurnReason);
+  if (stopReasonFieldsStrict()) {
+    return getStopReasonFields(context).some(matchesAbort);
+  }
+  return matchesAbort(legacyStopReason(context.stop_reason, context.stopReason)) ||
+    matchesAbort(legacyStopReason(context.end_turn_reason, context.endTurnReason));
 }
 
 /**

@@ -943,7 +943,7 @@ async function checkAutoresearch(directory, sessionId, data) {
     });
     if (!locked.acquired) reportLockFailure("Autoresearch stop");
     else if (locked.value === false) console.error("[OMC] Failed to persist stopped Autoresearch state.");
-    return SAFE_CONTINUE;
+    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
   }
 
   const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";
@@ -1015,8 +1015,6 @@ function getActiveSubagentCount(trackingPath) {
  * See: https://github.com/Yeachan-Heo/oh-my-claudecode/issues/213
  */
 function isContextLimitStop(data) {
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-
   const contextPatterns = [
     "context_limit",
     "context_window",
@@ -1029,20 +1027,13 @@ function isContextLimitStop(data) {
     "input_too_long",
   ];
 
-  if (contextPatterns.some((p) => reason.includes(p))) {
-    return true;
-  }
-
-  const endTurnReason = (
-    data.end_turn_reason ||
-    data.endTurnReason ||
-    ""
-  ).toLowerCase();
-  if (endTurnReason && contextPatterns.some((p) => endTurnReason.includes(p))) {
-    return true;
-  }
-
-  return false;
+  const reasons = stopReasonFieldsStrict()
+    ? stopReasonValues(data, true)
+    : [
+      legacyStopReason(data.stop_reason, data.stopReason),
+      legacyStopReason(data.end_turn_reason, data.endTurnReason),
+    ];
+  return reasons.some((reason) => contextPatterns.some((p) => reason.includes(p)));
 }
 
 /**
@@ -1061,9 +1052,13 @@ function normalizeStopReason(value) {
   return value.toLowerCase().replace(/[\s-]+/g, "_");
 }
 
-function firstNormalizedStopReason(...values) {
-  const value = values.find((item) => typeof item === "string" && item.trim().length > 0);
-  return value ? normalizeStopReason(value) : "";
+/**
+ * Default matching of one stop-reason pair: the first non-empty string field, lowercased. A value that is not a string counts as
+ * unset, so a numeric status does not throw.
+ */
+function legacyStopReason(...values) {
+  const value = values.find((item) => typeof item === "string" && item.length > 0);
+  return value ? value.toLowerCase() : "";
 }
 
 /**
@@ -1105,12 +1100,9 @@ function isUserAbort(data) {
     substringPatterns.some((p) => reason.includes(p));
 
   if (stopReasonFieldsStrict()) {
-    return (
-      matchesAbort(firstNormalizedStopReason(data.stop_reason, data.stopReason, data.reason)) ||
-      matchesAbort(firstNormalizedStopReason(data.end_turn_reason, data.endTurnReason))
-    );
+    return stopReasonValues(data, true).some(matchesAbort);
   }
-  return matchesAbort((data.stop_reason || data.stopReason || "").toLowerCase());
+  return matchesAbort(legacyStopReason(data.stop_reason, data.stopReason));
 }
 
 const AUTHENTICATION_ERROR_PATTERNS = [
@@ -1138,12 +1130,8 @@ function isAuthenticationError(data) {
       AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern)),
     );
   }
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-  const endTurnReason = (
-    data.end_turn_reason ||
-    data.endTurnReason ||
-    ""
-  ).toLowerCase();
+  const reason = legacyStopReason(data.stop_reason, data.stopReason);
+  const endTurnReason = legacyStopReason(data.end_turn_reason, data.endTurnReason);
 
   return AUTHENTICATION_ERROR_PATTERNS.some(
     (pattern) => reason.includes(pattern) || endTurnReason.includes(pattern),

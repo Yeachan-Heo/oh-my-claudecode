@@ -57,12 +57,9 @@ export function isUserAbort(data) {
     substringPatterns.some((p) => reason.includes(p));
 
   if (stopReasonFieldsStrict()) {
-    return (
-      matchesAbort(firstNormalizedStopReason(data.stop_reason, data.stopReason, data.reason)) ||
-      matchesAbort(firstNormalizedStopReason(data.end_turn_reason, data.endTurnReason))
-    );
+    return stopReasonValues(data, true).some(matchesAbort);
   }
-  return matchesAbort((data.stop_reason || data.stopReason || "").toLowerCase());
+  return matchesAbort(legacyStopReason(data.stop_reason, data.stopReason));
 }
 
 const AUTHENTICATION_ERROR_PATTERNS = [
@@ -97,9 +94,13 @@ function normalizeStopReason(value) {
   return value.toLowerCase().replace(/[\s-]+/g, "_");
 }
 
-function firstNormalizedStopReason(...values) {
-  const value = values.find((item) => typeof item === "string" && item.trim().length > 0);
-  return value ? normalizeStopReason(value) : "";
+/**
+ * Default matching of one stop-reason pair: the first non-empty string field, lowercased. A value that is not a string counts as
+ * unset, so a numeric status does not throw.
+ */
+function legacyStopReason(...values) {
+  const value = values.find((item) => typeof item === "string" && item.length > 0);
+  return value ? value.toLowerCase() : "";
 }
 
 /**
@@ -130,12 +131,8 @@ export function isAuthenticationError(data) {
       AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern)),
     );
   }
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-  const endTurnReason = (
-    data.end_turn_reason ||
-    data.endTurnReason ||
-    ""
-  ).toLowerCase();
+  const reason = legacyStopReason(data.stop_reason, data.stopReason);
+  const endTurnReason = legacyStopReason(data.end_turn_reason, data.endTurnReason);
 
   return AUTHENTICATION_ERROR_PATTERNS.some(
     (pattern) => reason.includes(pattern) || endTurnReason.includes(pattern),
