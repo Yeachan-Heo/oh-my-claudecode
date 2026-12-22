@@ -6,7 +6,7 @@ import { authenticate, type AuthenticateResult } from 'mailauth';
 import { startIngress, type IngressServer } from '../../ingress/http.js';
 import { runHimalaya } from '../../mcp/sources/email.js';
 import { parseEnvelopeList } from '../../mcp/sources/email-message.js';
-import { mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, splitReply, type MailTrigger } from '../trigger.js';
+import { acceptPush, mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, splitReply, type MailTrigger } from '../trigger.js';
 import { cursorFile, readCursor } from '../cursor.js';
 
 vi.mock('mailauth', () => ({ authenticate: vi.fn() }));
@@ -33,6 +33,7 @@ run=$(mktemp -d "$FAKE_CLAUDE_DIR/runs/run.XXXXXX")
 printf '%s\\0' "$@" > "$run/argv"
 printf '%s' "$DISABLE_OMC" > "$run/disable-omc"
 cat > "$run/stdin"
+if [ -f "$FAKE_CLAUDE_DIR/slow" ]; then sleep 2; fi
 if [ -f "$FAKE_CLAUDE_DIR/fail-times" ]; then
   left=$(cat "$FAKE_CLAUDE_DIR/fail-times")
   if [ "$left" -gt 0 ]; then
@@ -300,6 +301,24 @@ describe('mail trigger', () => {
     });
     writeFileSync(join(trigger.stateDir, 'trigger.json'), JSON.stringify({ allowedSenders: [], min: 'trusted', maxAgeMinutes: 60 }));
     expect(() => readTriggerConfig(trigger.stateDir, undefined)).toThrow(/min/);
+  });
+
+  it('a slow run holds neither the poll nor the push route', async () => {
+    verified();
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeFileSync(join(root, 'slow'), '1');
+    writeMessage(2, ['From: szef@firma.pl', fresh()], 'Wolny przebieg.');
+    const pollStarted = Date.now();
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+    expect(Date.now() - pollStarted).toBeLessThan(1500);
+    await waitFor(() => runsOf(root).length === 1);
+
+    const raw = mail(['From: szef@firma.pl', 'Message-ID: <wolny-push@firma.pl>', fresh()], 'Push w trakcie.');
+    const pushStarted = Date.now();
+    const result = await acceptPush(trigger, { messages: [{ id: 'w-1', from: 'szef@firma.pl', subject: 's', body: 'x', raw }] });
+    expect(result.status).toBe(202);
+    expect(Date.now() - pushStarted).toBeLessThan(1500);
+    await waitFor(() => runsOf(root).length === 2);
   });
 
   it('splits a text by UTF-16 units and never inside a character', () => {
