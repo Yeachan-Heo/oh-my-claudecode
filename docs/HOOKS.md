@@ -923,7 +923,7 @@ The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`)
 
 The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
 
-Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory and is not resolved through links, unlike the log protection.
+Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory, checked after every link on the way is followed: a path that reaches another file, or a file outside the project, through a link takes no consent, and the edit is asked as usual.
 
 #### Team Runtime Variables
 
