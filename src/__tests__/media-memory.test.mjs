@@ -10,6 +10,7 @@ import { Command } from 'commander';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import {
   addMediaFile,
+  loadMediaDeps,
   mediaDistRootOf,
   mediaStoreDir,
   readMediaEntries,
@@ -433,6 +434,21 @@ describe('media deps', () => {
   it('finds the dist/ folder of the package from scripts/lib and from the bundled bridge/ folder', () => {
     expect(mediaDistRootOf(join(REPO_ROOT, 'scripts', 'lib'))).toBe(join(REPO_ROOT, 'dist'));
     expect(mediaDistRootOf(join(REPO_ROOT, 'bridge'))).toBe(join(REPO_ROOT, 'dist'));
+  });
+
+  it('loads the speech function and the selector from a package laid out as the bundled bridge/ folder', async () => {
+    const pkg = join(base, 'pkg');
+    mkdirSync(join(pkg, 'scripts', 'provider', 'lib'), { recursive: true });
+    mkdirSync(join(pkg, 'bridge'), { recursive: true });
+    mkdirSync(join(pkg, 'dist', 'voice'), { recursive: true });
+    mkdirSync(join(pkg, 'dist', 'hooks', 'memory-recall'), { recursive: true });
+    writeFileSync(join(pkg, 'package.json'), '{"type":"module"}\n');
+    writeFileSync(join(pkg, 'scripts', 'provider', 'lib', 'redact.cjs'), 'module.exports = {};\n');
+    writeFileSync(join(pkg, 'dist', 'voice', 'stt.js'), 'export const transcribe = async (audioPath) => ({ text: `from bridge ${audioPath}` });\n');
+    writeFileSync(join(pkg, 'dist', 'hooks', 'memory-recall', 'selector.js'), "export const selectWithModel = async () => ({ ok: true, ids: ['x'] });\n");
+    const deps = await loadMediaDeps({ OMC_VOICE_STT_CMD: 'recognizer {audio_path}' }, join(pkg, 'bridge'));
+    expect(await deps.transcribe('talk.mp3', {})).toEqual({ text: 'from bridge talk.mp3' });
+    expect(await deps.select('question', [], { timeoutMs: 1_000 })).toEqual({ ok: true, ids: ['x'] });
   });
 });
 

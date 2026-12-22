@@ -496,10 +496,10 @@ export function mediaDistRootOf(startDir) {
  * The speech function and the selector of the built product (dist/). Speech is available only when the speech recognizer is
  * configured (OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL); each one is null when it cannot be loaded.
  */
-export async function loadMediaDeps(env = process.env) {
+export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileURLToPath(import.meta.url))) {
   let distRoot;
   try {
-    distRoot = mediaDistRootOf(dirname(fileURLToPath(import.meta.url)));
+    distRoot = mediaDistRootOf(moduleDir);
   } catch {
     return { transcribe: null, select: null };
   }
