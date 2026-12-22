@@ -15,7 +15,7 @@ import { createConnection } from 'node:net';
 import { dirname, isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { maskSecrets } from './jev-mask.mjs';
-import { acquireStateFileLockSync, releaseStateFileLockSync, withStateFileLockSync } from './state-lock.mjs';
+import { acquireStateFileLockSync, processStartIdentity, releaseStateFileLockSync, withStateFileLockSync } from './state-lock.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 
 export const HERDR_BRIDGE_SOURCE = 'omc:runtime';
@@ -41,6 +41,8 @@ const HOOK_BUDGET_MS = 250;
 const SEQ_LOCK_BUSY_REASON = 'seq lock busy: no report sent';
 const AUTHORITY_LOCK_BUSY_REASON = 'authority lock busy: no report sent';
 const PANE_ID_PATTERN = /^w[0-9a-z]+:p[0-9a-z]+$/i;
+// Bounds the start-identity probe of an owner process. A probe that cannot answer in time (a cold PowerShell on Windows) keeps the pid-only check.
+const OWNER_START_PROBE_MS = 300;
 const BLOCKING_NOTIFICATIONS = new Set([
   'permission_prompt',
   'elicitation_dialog',
@@ -416,11 +418,13 @@ function claimPaneAuthority(stateRoot, { paneId, sessionId, ownerPid, seq, lock 
     const existing = readJson(path);
     if (Number.isFinite(existing?.seq) && existing.seq > seq) return { acquired: true, claimed: false, raw };
     const now = new Date().toISOString();
+    const ownerStart = processStartIdentity(ownerPid, OWNER_START_PROBE_MS);
     mkdirSync(dirname(path), { recursive: true });
     atomicWriteFileSync(path, `${JSON.stringify({
       pane_id: paneId,
       source: HERDR_BRIDGE_SOURCE,
       owner_pid: ownerPid,
+      owner_start: ownerStart && ownerStart !== 'absent' ? ownerStart : null,
       session_id: sessionId ?? existing?.session_id,
       seq,
       acquired_at: existing?.acquired_at ?? now,
@@ -473,7 +477,20 @@ function paneOwnedByLiveOtherSession(stateRoot, paneId, sessionId, ownerPid) {
   const record = readJson(herdrAuthorityPath(stateRoot, paneId));
   if (typeof record?.session_id !== 'string' || record.session_id === sessionId) return false;
   if (record.owner_pid === ownerPid) return false;
-  return ownerAlive(record.owner_pid);
+  return recordOwnerAlive(record);
+}
+
+/**
+ * True when the record's owner process is alive. The record names the owner by pid and the start identity taken when the record was
+ * written: a pid reused by another process has another start identity, so the owner is gone. Without a recorded identity, or when the
+ * probe cannot tell, the pid decides.
+ */
+function recordOwnerAlive(record) {
+  if (!ownerAlive(record.owner_pid)) return false;
+  if (typeof record.owner_start !== 'string') return true;
+  const current = processStartIdentity(record.owner_pid, OWNER_START_PROBE_MS);
+  if (current === 'absent') return false;
+  return current === null || current === record.owner_start;
 }
 
 function ownerAlive(pid) {
@@ -491,7 +508,7 @@ function ownerAlive(pid) {
 export function reconcileStaleAuthority(stateRoot) {
   let cleared = false;
   for (const { path, record } of authorityFiles(stateRoot)) {
-    if (ownerAlive(record.owner_pid)) continue;
+    if (recordOwnerAlive(record)) continue;
     rmSync(path, { force: true });
     cleared = true;
   }

@@ -771,6 +771,14 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     expect(authorityRecords().map((record) => record.session_id)).toEqual(['after-clear']);
   });
 
+  it('takes over a pane whose recorded owner pid now belongs to another process', async () => {
+    // The record's owner_start does not match the live process with that pid: the pid was reused, so the owner is gone.
+    writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.ppid, owner_start: '1', session_id: 'old', seq: 1 });
+    const successor = await reportHerdrLifecycle('SessionStart', { cwd: dir, session_id: 'new' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.pid) }, { stateRoot });
+    expect(successor.skipped).toBe(false);
+    expect(authorityRecords().map((record) => record.session_id)).toEqual(['new']);
+  });
+
   it('falls back to the parent process as owner when OMC_SESSION_OWNER_PID is not a pid', async () => {
     await reportHerdrLifecycle('SessionStart', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: '1' }, { stateRoot });
     expect(authorityRecords().map((record) => record.owner_pid)).toEqual([process.ppid]);
