@@ -6,6 +6,9 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { redactTokens } from '../../notifications/redact.js';
 import { AcpError } from '../jsonrpc.js';
 import { assertAcpAgentEnabled, serveToken } from './config.js';
@@ -56,7 +59,7 @@ type Json = Record<string, unknown>;
 /** The one model this server offers. A request's `model` field is echoed back, not looked up. */
 const MODEL_ID = 'omc';
 
-/** Tools every session may use without asking. Any other tool is refused by canUseTool. */
+/** The only tools a session offers. readOnlyGuard refuses any other use, and any path that leaves the session directory. */
 const READ_ONLY_TOOLS: readonly string[] = ['Read', 'Grep', 'Glob'];
 
 /** Largest request body accepted, in bytes. */
@@ -223,11 +226,17 @@ class ServeApp {
     send(res, 202, { run_id: run.id, ...(sessionName !== undefined ? { session: sessionName } : {}) });
   }
 
-  /** A new session. Every session may use only READ_ONLY_TOOLS without asking; `resume` continues a saved Claude session. */
+  /**
+   * A new session. It offers only READ_ONLY_TOOLS, with no MCP servers and no pre-approval; readOnlyGuard decides each
+   * use. `resume` continues a saved Claude session.
+   */
   private open(resume?: string): AgentSession {
     return new AgentSession({
       cwd: this.cwd,
-      allowedTools: READ_ONLY_TOOLS,
+      allowedTools: [],
+      tools: [...READ_ONLY_TOOLS],
+      hooks: { PreToolUse: [{ hooks: [readOnlyGuard(this.cwd)] }] },
+      withoutMcpServers: true,
       ...(resume !== undefined ? { resume } : {}),
     });
   }
@@ -786,4 +795,70 @@ function isRecord(value: unknown): value is Json {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The PreToolUse hook of every HTTP session. It refuses a tool outside READ_ONLY_TOOLS and a path or glob that leaves
+ * the session directory. An allowed use goes on to the SDK's own checks; a check that cannot finish refuses.
+ */
+function readOnlyGuard(cwd: string): HookCallback {
+  return async (input) => {
+    if (input.hook_event_name !== 'PreToolUse') return { continue: true };
+    let refusal: string | undefined;
+    try {
+      refusal = refusalOf(cwd, input.tool_name, input.tool_input);
+    } catch (error) {
+      refusal = `${input.tool_name} could not be checked: ${errorMessage(error)}`;
+    }
+    if (refusal === undefined) return { continue: true };
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal } };
+  };
+}
+
+/** Why a tool use is refused, or undefined when it may go on. */
+function refusalOf(cwd: string, tool: string, input: unknown): string | undefined {
+  if (!READ_ONLY_TOOLS.includes(tool)) return `${tool} is not available over HTTP`;
+  const args = isRecord(input) ? input : {};
+  const root = realpathSync(cwd);
+  if (tool === 'Read') return placeRefusal(root, args.file_path, 'file_path');
+  const pattern = tool === 'Glob' ? args.pattern : args.glob;
+  if (tool === 'Glob' && pattern === undefined) return 'pattern is required';
+  if (pattern !== undefined && !patternStaysInside(pattern)) return `pattern ${JSON.stringify(pattern)} leaves the session directory`;
+  return args.path === undefined ? undefined : placeRefusal(root, args.path, 'path');
+}
+
+/** Refuses a value that is not a path string, starts with ~, or lands outside root once symlinks are followed. */
+function placeRefusal(root: string, value: unknown, field: string): string | undefined {
+  if (typeof value !== 'string' || value === '') return `${field} must be a non-empty string`;
+  if (value.startsWith('~')) return `${value} leaves the session directory`;
+  const place = realpathWithin(resolve(root, value));
+  return place === root || place.startsWith(root + sep) ? undefined : `${value} leaves the session directory`;
+}
+
+/** A glob is refused when it is absolute, starts at ~, or climbs with `..`: it would name files outside the session. */
+function patternStaysInside(pattern: unknown): boolean {
+  return typeof pattern === 'string' && !isAbsolute(pattern) && !pattern.startsWith('~') && !pattern.includes('..');
+}
+
+/**
+ * The real place of a path, with symlinks followed. A part that does not exist yet keeps its name, so a new file is
+ * placed too; a dangling symlink is not a new file and throws.
+ */
+function realpathWithin(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    const parent = dirname(path);
+    if (code !== 'ENOENT' || parent === path || isSymlink(path)) throw error;
+    return join(realpathWithin(parent), basename(path));
+  }
+}
+
+function isSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
 }

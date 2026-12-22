@@ -41,6 +41,12 @@ export interface AgentSessionOptions {
   resume?: string;
   /** Tools the SDK runs without asking, in place of the default pre-approved set. Other tools go to canUseTool. */
   allowedTools?: readonly string[];
+  /** The built-in tools the SDK offers at all. Unset keeps the SDK's default set. */
+  tools?: readonly string[];
+  /** Hooks the SDK runs before each tool use; a hook can refuse the use. */
+  hooks?: Options['hooks'];
+  /** Starts with no MCP servers at all: neither the OMC ones nor those in mcpServers. */
+  withoutMcpServers?: boolean;
   mcpServers?: Record<string, McpServerConfig>;
   /** Called once the SDK reports the Claude session id of this conversation. */
   onSessionId?: (sessionId: string) => void;
@@ -86,7 +92,9 @@ export class AgentSession {
       includePartialMessages: true,
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
         this.permit(toolName, input, extra.toolUseID),
-      mcpServers: { ...base.mcpServers, ...options.mcpServers },
+      mcpServers: options.withoutMcpServers ? {} : { ...base.mcpServers, ...options.mcpServers },
+      ...(options.tools !== undefined ? { tools: [...options.tools] } : {}),
+      ...(options.hooks !== undefined ? { hooks: options.hooks } : {}),
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
     } as Options;
     this.query = query({ prompt: this.queue, options: sdkOptions });

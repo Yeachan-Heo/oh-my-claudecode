@@ -1,6 +1,6 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type Scheduler, type ServeHandle, startServe } from '../http.js';
@@ -139,6 +139,7 @@ class FakeScheduler implements Scheduler {
 
 let server: ServeHandle;
 let base: string;
+let cwd: string;
 let scheduler: FakeScheduler;
 
 beforeEach(async () => {
@@ -150,7 +151,8 @@ beforeEach(async () => {
   vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) =>
     makeQuery(params as never, respond)) as typeof query);
   scheduler = new FakeScheduler();
-  server = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-openai-')), scheduler });
+  cwd = mkdtempSync(join(tmpdir(), 'omc-serve-openai-'));
+  server = await startServe({ port: 0, env: ENV, cwd, scheduler });
   base = `http://127.0.0.1:${server.port}`;
 });
 
@@ -240,7 +242,7 @@ describe('omc serve: chat completions', () => {
 
   it('allows only Read, Grep and Glob without asking, and refuses every other tool', async () => {
     await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }] });
-    expect(queryControls[0].options.allowedTools).toEqual(['Read', 'Grep', 'Glob']);
+    expect(queryControls[0].options.allowedTools).toEqual([]);
 
     const bash = await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'ask' }] });
     expect(bash.choices[0].message.content).toBe('deny');
@@ -411,6 +413,62 @@ describe('omc serve: responses', () => {
   it('refuses stream on /v1/responses', async () => {
     const response = await post('/v1/responses', { input: 'hi', stream: true });
     expect(response.status).toBe(400);
+  });
+});
+
+describe('omc serve: read-only sessions', () => {
+  type Decision = { hookSpecificOutput?: { permissionDecision?: string } };
+  type Hook = (input: Record<string, unknown>, toolUseID: string | undefined, extra: { signal: AbortSignal }) => Promise<Decision>;
+
+  /** The PreToolUse hook of a new session, taken from the options the SDK was started with. */
+  async function guard(): Promise<Hook> {
+    await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }] });
+    const hook = queryControls[queryControls.length - 1].options.hooks?.PreToolUse?.[0]?.hooks[0];
+    if (hook === undefined) throw new Error('the session has no PreToolUse hook');
+    return hook as unknown as Hook;
+  }
+
+  async function decide(hook: Hook, tool: string, input: Record<string, unknown>): Promise<string | undefined> {
+    const reply = await hook({ hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input }, 'tu', { signal: new AbortController().signal });
+    return reply.hookSpecificOutput?.permissionDecision;
+  }
+
+  it('starts with the three read tools and no MCP servers', async () => {
+    await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }] });
+    const { options } = queryControls[0];
+    expect(options.tools).toEqual(['Read', 'Grep', 'Glob']);
+    expect(options.mcpServers).toEqual({});
+  });
+
+  it('refuses every tool outside Read, Grep and Glob, whatever its input', async () => {
+    const hook = await guard();
+    for (const tool of ['Bash', 'WebFetch', 'Task', 'Edit', 'Write', 'KillShell', 'mcp__t__python_repl']) {
+      expect(await decide(hook, tool, {})).toBe('deny');
+    }
+  });
+
+  it('allows reads inside the session directory, including a file that is not written yet', async () => {
+    const hook = await guard();
+    expect(await decide(hook, 'Read', { file_path: join(cwd, 'a.txt') })).toBeUndefined();
+    expect(await decide(hook, 'Read', { file_path: 'new/file.txt' })).toBeUndefined();
+    expect(await decide(hook, 'Glob', { pattern: '**/*.ts' })).toBeUndefined();
+    expect(await decide(hook, 'Grep', { pattern: 'x', path: 'src', glob: '*.ts' })).toBeUndefined();
+  });
+
+  it('refuses a path that leaves the session directory: absolute, by .., ~, or through a symlink', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'omc-serve-outside-'));
+    writeFileSync(join(outside, 'secret.txt'), 'token');
+    symlinkSync(outside, join(cwd, 'link'));
+    const hook = await guard();
+    expect(await decide(hook, 'Read', { file_path: join(outside, 'secret.txt') })).toBe('deny');
+    expect(await decide(hook, 'Read', { file_path: `../${basename(outside)}/secret.txt` })).toBe('deny');
+    expect(await decide(hook, 'Read', { file_path: '~/secret.txt' })).toBe('deny');
+    expect(await decide(hook, 'Read', { file_path: 'link/secret.txt' })).toBe('deny');
+    expect(await decide(hook, 'Read', { file_path: 5 })).toBe('deny');
+    expect(await decide(hook, 'Grep', { pattern: 'x', path: outside })).toBe('deny');
+    expect(await decide(hook, 'Grep', { pattern: 'x', glob: '/etc/*' })).toBe('deny');
+    expect(await decide(hook, 'Glob', { pattern: '*', path: 'link' })).toBe('deny');
+    expect(await decide(hook, 'Glob', { pattern: '../**/*' })).toBe('deny');
   });
 });
 
