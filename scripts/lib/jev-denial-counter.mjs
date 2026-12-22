@@ -42,6 +42,8 @@ const DEFAULT_WINDOW_S = 120;
 const DEFAULT_SESSION_MAX = 20;
 const PACKAGE_GAP_MS = 2000;
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
+// Guards whose refusal names the identical repeat as its way out (see read-dedup.mjs): their escalation texts do not say not to repeat.
+const REPEAT_IS_WAY_OUT = new Set(['read-dedup']);
 const TRANSCRIPT_SCAN_MAX_BYTES = 8 * 1024 * 1024;
 const DEGREE_REMINDER = 1;
 const DEGREE_BLOCK = 2;
@@ -209,12 +211,18 @@ function stageText(degree, info) {
   if (ceiling) {
     return `[DENIAL COUNTER: SESSION CEILING] Guard ${guard} has denied ${sessionCount} times in this session (ceiling ${maxSession}, never reset). Denials are not released; end this step another way or end your turn with a line \`BLOCKED: <reason, at least 20 characters>\`.`;
   }
+  // A guard whose way out is the identical repeat (read-dedup) gets no do-not-repeat advice: the repeat is what it asks for.
+  const repeatIsWayOut = REPEAT_IS_WAY_OUT.has(guard);
   if (degree === DEGREE_REMINDER) {
-    return `[DENIAL COUNTER] The same denial of guard ${guard} has come ${n} times in a ${windowS} s window (threshold ${k}). Do not repeat the same call: change approach, use another tool or path.`;
+    const advice = repeatIsWayOut
+      ? 'Change the range or the path of the call, or send the identical call once more as the refusal says.'
+      : 'Do not repeat the same call: change approach, use another tool or path.';
+    return `[DENIAL COUNTER] The same denial of guard ${guard} has come ${n} times in a ${windowS} s window (threshold ${k}). ${advice}`;
   }
   if (degree === DEGREE_BLOCK) {
     const count = isFiniteNumber(n) ? `${n} times in a ${windowS} s window (threshold ${k})` : 'repeatedly';
-    const text = `[DENIAL COUNTER: BLOCK] The same denial of guard ${guard} has come ${count}. Change the plan of action (another route, another tool) or stop the step and end your turn with a line \`BLOCKED: <reason, at least 20 characters>\`; further repeats of the same call change nothing.`;
+    const repeats = repeatIsWayOut ? '' : '; further repeats of the same call change nothing';
+    const text = `[DENIAL COUNTER: BLOCK] The same denial of guard ${guard} has come ${count}. Change the plan of action (another route, another tool) or stop the step and end your turn with a line \`BLOCKED: <reason, at least 20 characters>\`${repeats}.`;
     return unreadable ? `${text} Counter state unreadable (${unreadable}); the threshold is treated as crossed.` : text;
   }
   return '';

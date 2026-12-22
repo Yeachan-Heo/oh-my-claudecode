@@ -188,6 +188,7 @@ interface ClaimTaskDeps extends TaskReadDeps {
   taskFilePath: (teamName: string, taskId: string, cwd: string) => string;
   writeAtomic: (path: string, data: string) => Promise<void>;
   launchAttemptId?: string;
+  taskBaseline?: (workerName: string) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
   isClaimFenced?: () => Promise<boolean>;
 }
 
@@ -226,10 +227,13 @@ export async function claimTask(
     }
 
     const claimToken = randomUUID();
+    const baselineMetadata = await deps.taskBaseline?.(workerName);
+    const nextMetadata = baselineMetadata ? { ...(v.metadata ?? {}), ...baselineMetadata } : v.metadata;
     const updated: TeamTaskV2 = {
       ...v,
       status: 'in_progress',
       owner: workerName,
+      ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
       // An ordinary claim supersedes historical recovery-adoption metadata:
       // the new lease is a plain claim, not a recovery adoption, so stale
       // adoption records must not govern it (e.g. renewal after reclaim).
