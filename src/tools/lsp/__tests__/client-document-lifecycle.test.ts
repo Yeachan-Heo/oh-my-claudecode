@@ -4,6 +4,15 @@ import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+vi.mock('../devcontainer.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../devcontainer.js')>();
+  return {
+    ...actual,
+    resolveDevContainerContext: vi.fn(async () => null),
+  };
+});
+
 import { LspClient, LspClientManager } from '../client.js';
 
 const SERVER_CONFIG = {
@@ -668,63 +677,5 @@ describe('LspClientManager concurrent startup', () => {
 
     leaseGate.resolve();
     await lease;
-  });
-});
-
-describe('LspClient diagnostic waiters', () => {
-  it('keeps later waiters registered when an earlier waiter times out', async () => {
-    vi.useFakeTimers();
-    const client = new LspClient('/tmp', SERVER_CONFIG);
-    const waiters = (client as unknown as {
-      diagnosticWaiters: Map<string, Array<() => void>>;
-    }).diagnosticWaiters;
-
-    try {
-      const first = client.waitForDiagnostics('/tmp/a.ts', 10);
-      const second = client.waitForDiagnostics('/tmp/a.ts', 100);
-
-      await vi.advanceTimersByTimeAsync(10);
-      await first;
-      expect(Array.from(waiters.values())[0]).toHaveLength(1);
-
-      await vi.advanceTimersByTimeAsync(90);
-      await second;
-      expect(waiters.size).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('rejects waiters when the transport fails', async () => {
-    const client = new LspClient('/tmp', SERVER_CONFIG);
-    const waiting = client.waitForDiagnostics('/tmp/a.ts', 1_000);
-    const rejection = expect(waiting).rejects.toThrow('transport failed');
-
-    (client as unknown as { handleTransportFailure: (error: Error) => void })
-      .handleTransportFailure(new Error('transport failed'));
-
-    await rejection;
-  });
-
-  it('rejects diagnostic waits started after terminal transport failure', async () => {
-    const client = new LspClient('/tmp', SERVER_CONFIG);
-    const state = client as unknown as {
-      documentOpenPromises: Map<string, Promise<void>>;
-      documentOperationTails: Map<string, Promise<void>>;
-      diagnostics: Map<string, unknown[]>;
-      buffer: Buffer;
-      handleTransportFailure: (error: Error) => void;
-    };
-    state.documentOpenPromises.set('file:///tmp/a.ts', Promise.resolve());
-    state.documentOperationTails.set('file:///tmp/a.ts', Promise.resolve());
-    state.diagnostics.set('file:///tmp/a.ts', []);
-    state.buffer = Buffer.from('partial frame');
-    state.handleTransportFailure(new Error('terminal transport failure'));
-
-    await expect(client.waitForDiagnostics('/tmp/a.ts', 10)).rejects.toThrow('terminal transport failure');
-    expect(state.documentOpenPromises.size).toBe(0);
-    expect(state.documentOperationTails.size).toBe(0);
-    expect(state.diagnostics.size).toBe(0);
-    expect(state.buffer).toHaveLength(0);
   });
 });

@@ -23,6 +23,7 @@ import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
+import { readDedupDenial } from './lib/read-dedup.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
@@ -46,6 +47,9 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
+import { evaluateEffectGuard } from './lib/effect-guard.mjs';
+import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
@@ -2076,7 +2080,8 @@ function normalizePhase(value) {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim().toLowerCase() : '';
 }
 
-function isUltragoalTerminalState(state, directory) {
+// omcRoot is the state root the hook resolved (resolveOmcStateRoot), the same root the Stop hook reads the plan from.
+function isUltragoalTerminalState(state, omcRoot) {
   if (!state || typeof state !== 'object') return true;
   if (state.active === false) return true;
   if (typeof state.completed_at === 'string' && state.completed_at.length > 0) return true;
@@ -2085,14 +2090,11 @@ function isUltragoalTerminalState(state, directory) {
   const phase = normalizePhase(state.current_phase ?? state.phase ?? state.status);
   if (phase && ULTRAGOAL_TERMINAL_PHASES.has(phase)) return true;
 
-  const plan = readJsonFile(join(directory, '.omc', 'ultragoal', 'goals.json'));
-  if (!plan || typeof plan !== 'object') return false;
-  if (plan.aggregateCompletion?.status === 'complete') return true;
-  if (!Array.isArray(plan.goals) || plan.goals.length === 0) return false;
-  return plan.goals.every(goal => {
-    const status = normalizePhase(goal?.status);
-    return status === 'complete' || status === 'review_blocked';
-  });
+  // Plan-aware judgement with OMC_JEV_STOP_PROGRESS=1 or when the state names a plan (the same rule as the Stop hook);
+  // otherwise the legacy goals.json decides, as before.
+  const planAware = isDenialSwitchOn('OMC_JEV_STOP_PROGRESS') || hasPlanId(state.plan_id);
+  const planDir = planAware ? ultragoalPlanDir(omcRoot, state.plan_id) : join(omcRoot, 'ultragoal');
+  return ultragoalPlanTerminal(readJsonFile(join(planDir, 'goals.json')), planAware);
 }
 
 function readSessionModeState(stateDir, mode, sessionId) {
@@ -2110,7 +2112,7 @@ function readSessionModeState(stateDir, mode, sessionId) {
   return { state: null, path: '' };
 }
 
-function getExpectedUltragoalObjective(state, directory) {
+function getExpectedUltragoalObjective(state, omcRoot) {
   const candidates = [
     state?.claude_goal_objective,
     state?.claudeGoalObjective,
@@ -2124,7 +2126,7 @@ function getExpectedUltragoalObjective(state, directory) {
     if (typeof value === 'string' && value.trim()) return value.trim();
   }
 
-  const plan = readJsonFile(join(directory, '.omc', 'ultragoal', 'goals.json'));
+  const plan = readJsonFile(join(omcRoot, 'ultragoal', 'goals.json'));
   if (typeof plan?.claudeObjective === 'string' && plan.claudeObjective.trim()) return plan.claudeObjective.trim();
   if (typeof plan?.aggregateCompletion?.objective === 'string' && plan.aggregateCompletion.objective.trim()) {
     return plan.aggregateCompletion.objective.trim();
@@ -2281,7 +2283,7 @@ function extractClaudeGoalSnapshot(data, sessionId, cwd) {
 }
 
 const CANCEL_CLI_SUBCOMMAND_PATTERN = /^(?:state\s+(?:clear|read|write|list-active|get-status)|cancel)(?:\s|$)/;
-const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:create(?:-goals)?|complete(?:-goals)?|next|start-next|status|checkpoint|record-review-blockers|record-user-blocker|add-goal|list-plans)(?:\s|$)/;
+const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:create(?:-goals)?|complete(?:-goals)?|next|start-next|status|checkpoint|record-review-blockers|record-user-blocker|add-goal|list-plans|steer|classify-blocker)(?:\s|$)/;
 
 function isCancelSkillBootstrapTool(toolName, toolInput) {
   const skillName = extractSkillName(toolInput);
@@ -2322,7 +2324,7 @@ function activeUltragoalState(stateDir, directory, sessionId) {
   if (!state?.active) return null;
   if (isStaleModeState(state)) return null;
   if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
-  if (isUltragoalTerminalState(state, directory)) return null;
+  if (isUltragoalTerminalState(state, dirname(stateDir))) return null;
   if (isAwaitingConfirmation(state)) return null;
   return state;
 }
@@ -2337,7 +2339,7 @@ function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, dat
   const state = activeUltragoalState(stateDir, directory, sessionId);
   if (!state) return null;
 
-  const expected = getExpectedUltragoalObjective(state, directory);
+  const expected = getExpectedUltragoalObjective(state, dirname(stateDir));
   const actual = extractClaudeGoalSnapshot(data, sessionId, directory);
   // With the text cleaning switch on the deny reason shows the expected objective cleaned and not cut, so the objectives are
   // compared in their cleaned form: a goal typed from that text matches an expected objective that contains a removed character.
@@ -3007,6 +3009,7 @@ const DENIAL_POLL_TOOLS = new Set(['BashOutput', 'TaskOutput']);
 const DENIAL_TEXT_NOT_DONE = 'Action NOT performed: do not write that it succeeded.';
 const DENIAL_TEXT_NO_REPEAT = 'Do not repeat the same call: do independent work or change the plan.';
 const DENIAL_WAY_OUT_GUARDS = new Set(['agent-pool', 'agent-type', 'ultragoal-goal', 'ultragoal-goal-missing']);
+const DENIAL_REPEAT_IS_WAY_OUT = new Set(['read-dedup']);
 function denialWayOut(toolName) {
   return DENIAL_POLL_TOOLS.has(String(toolName || '').trim())
     ? 'Arm a monitor or wait for the notification.'
@@ -3029,7 +3032,12 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
       },
     });
     if (result.release) return null;
-    const texts = [DENIAL_TEXT_NOT_DONE, DENIAL_TEXT_NO_REPEAT, ...(DENIAL_WAY_OUT_GUARDS.has(guard) ? [denialWayOut(data?.tool_name ?? data?.toolName)] : [])];
+    // read-dedup names the identical repeat as its way out, so the do-not-repeat sentence would contradict its reason.
+    const texts = [
+      DENIAL_TEXT_NOT_DONE,
+      ...(DENIAL_REPEAT_IS_WAY_OUT.has(guard) ? [] : [DENIAL_TEXT_NO_REPEAT]),
+      ...(DENIAL_WAY_OUT_GUARDS.has(guard) ? [denialWayOut(data?.tool_name ?? data?.toolName)] : []),
+    ];
     const appended = [denialMarker(result.key, result.n), ...texts, result.text].filter(Boolean).join('\n\n');
     return appended ? `${reason}\n\n${appended}` : reason;
   } catch {
@@ -3275,8 +3283,15 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 // so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
+// The records count for the gate under each switch that reads them: the strict gate, the boundary review, or a reviewer list.
+function reviewRecordsGuardOn(env = process.env) {
+  return env.OMC_ULTRAGOAL_STRICT_GATE === '1'
+    || env.OMC_ULTRAGOAL_BOUNDARY_REVIEW === '1'
+    || String(env.OMC_ULTRAGOAL_STRICT_REVIEWERS ?? '').trim() !== '';
+}
+
 function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
-  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  if (!reviewRecordsGuardOn() || !PLAN_WRITE_TOOLS.has(toolName)) return null;
   const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
   const filePaths = [data.tool_input, data.toolInput]
     .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
@@ -3580,6 +3595,21 @@ async function main() {
     await setJevHookContext(data);
     await resolveJevSessionFiles(data, directory);
 
+    // Effect acceptance guard (.omc/effect-accept.json): a protected Bash or MCP call is denied before it runs, so the
+    // effect reaches the provider through effect_commit instead. A model call that writes the rules file is denied too.
+    const effectGuard = evaluateEffectGuard(toolName, data.toolInput ?? data.tool_input ?? {}, omcRoot, directory);
+    if (effectGuard) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: effectGuard.reason,
+        },
+      }, data);
+      return;
+    }
+
     // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
     if (toolName === 'Task' || toolName === 'Agent') {
       const poolDeny = evaluateAgentPool(toolName, data, stateDir);
@@ -3661,6 +3691,20 @@ async function main() {
       emitPreToolUseOutput(roleBashDeny, data);
       return;
     }
+    // Skill curator lock (OMC_SKILL_CURATOR=1): a learned skill the user locked is changed only by the user.
+    const curatorLockReason = skillCuratorLockDeny(toolName, data.toolInput || data.tool_input || {}, directory);
+    if (curatorLockReason) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: denialReasonWithCounter('skill-curator-lock', curatorLockReason, data, stateDir),
+        },
+      }, data);
+      return;
+    }
+
     // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): a rule whose condition matches the tool input denies the call, or
     // adds its text (remind). Placed before every side effect of this call (the routing records, the question notice, the flow trace,
     // the Bash rewrite, the read budget), so a denied call leaves none behind. A failure here skips only these rules.
@@ -4109,6 +4153,30 @@ async function main() {
         },
       }, data);
       return;
+    }
+
+    // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): a Read of content the agent still holds is
+    // refused once, before the read budget; the identical call repeated right after the refusal goes through.
+    if (toolName === 'Read') {
+      const dedupReason = await readDedupDenial({
+        directory,
+        sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+        agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
+        toolInput: data.toolInput || data.tool_input || {},
+        cwd: directory,
+        loadConfig: loadOmcConfig,
+      });
+      if (dedupReason) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('read-dedup', dedupReason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
     }
 
     // Read budget (issue #4054): enforce the <Context_Budget> rule that has only

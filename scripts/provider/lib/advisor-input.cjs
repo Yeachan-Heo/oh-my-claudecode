@@ -63,6 +63,22 @@ const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
 const trimTrailing = (name) => name.replace(/[. ]+$/, '');
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
+// OMC state under the worktree is never part of a task's diff: the gate writes its round records under .omc/state and the
+// provider answers under .omc/artifacts while a review is running, and those writes must not make the diff hash stale or
+// enter the reviewed input. Other .omc paths (committed project skills under .omc/skills) stay in the diff.
+// The diff covers the whole repository, as `git diff` always has, whatever directory the base is: the pathspecs are anchored
+// at the top (`:/`, `:(top)`), so a base in a subdirectory neither narrows the diff nor misses the repository's own .omc/state.
+// The untracked files stay limited to the base directory (`.`), with the exclusions relative to it.
+const OMC_STATE_EXCLUDE = [':(exclude).omc/state', ':(exclude).omc/artifacts'];
+const DIFF_PATHSPEC = [':/', ':(top,exclude).omc/state', ':(top,exclude).omc/artifacts'];
+const OMC_STATE_PATHS = [':(top).omc/state', ':(top).omc/artifacts'];
+// The diff text is parsed by prefix, so it must not depend on the user's git configuration (external diff tools, colour,
+// textconv, mnemonicPrefix or noprefix). Every `git diff` of the review passes these flags.
+// A rename is shown as a deletion and an addition with their lines (--no-renames), so a file moved without a change is reviewed.
+const GIT_DIFF_FORMAT = ['--no-ext-diff', '--no-color', '--no-textconv', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/'];
+// A blank context line is printed as a space, whatever diff.suppressBlankEmpty says: parseDiff keeps only rows that start with
+// ' ', '+' or '-', and the line numbers depend on every context row.
+const GIT_DIFF_CONFIG = ['-c', 'diff.suppressBlankEmpty=false'];
 
 // Verification of the path of a named file: the credential pattern on the raw path, then realpath (symlinks resolved),
 // which must lie under realpath(the base directory); the credential pattern again on the resolved path (a symlink target
@@ -159,7 +175,38 @@ function rangesFromNumbers(nums) {
   return result;
 }
 
-// Parsing the output of `git diff <base>`: returns [{ file, deleted, binary, hunks: [{ header, newStart, lines: [{sign, text}] }] }].
+// A path as git prints it in a diff header: a name containing a space is followed by a TAB, and a name with a quote, a
+// backslash, a control character or a non-ASCII byte is C-quoted (octal escapes are UTF-8 bytes). Returns the plain name.
+function gitPathName(raw) {
+  const s = String(raw).replace(/\t$/, '');
+  if (s.length < 2 || !s.startsWith('"') || !s.endsWith('"')) return s;
+  const inner = s.slice(1, -1);
+  const simple = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+  const bytes = [];
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (c !== '\\') { bytes.push(...Buffer.from(c, 'utf8')); continue; }
+    const next = inner[i + 1] ?? '';
+    if (/^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) { bytes.push(parseInt(inner.slice(i + 1, i + 4), 8)); i += 3; }
+    else if (Object.hasOwn(simple, next)) { bytes.push(simple[next]); i += 1; }
+    else { bytes.push(...Buffer.from(next, 'utf8')); i += 1; }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+// The `diff --git a/<old> b/<new>` header. Git C-quotes each side on its own, so a side is either quoted or a plain path
+// with its a/ or b/ prefix; a plain path with a space is matched greedily here, and the `rename to` row or the `---` and `+++`
+// rows name it exactly. Returns the new name (the b side, prefix removed) or '' when the header does not match.
+const DIFF_QUOTED = '"(?:[^"\\\\]|\\\\.)*"';
+const DIFF_HEADER = new RegExp(`^diff --git (${DIFF_QUOTED}|a\\/.*) (${DIFF_QUOTED}|b\\/.*)$`);
+function diffHeaderName(line) {
+  const header = DIFF_HEADER.exec(line);
+  return header ? gitPathName(header[2]).replace(/^b\//, '') : '';
+}
+
+// Parsing the output of `git diff <base>`: returns [{ file, deleted, binary, header, hunks: [{ header, oldStart, newStart, lines: [{sign, text}] }] }].
+// `header` holds the rows before the first hunk (the `diff --git` row and the mode, new file and index rows): the whole content of a
+// file without hunks, such as a mode-only change or an empty file.
 // The `+++` headers are recognised only outside a hunk (a diff row `+++ ...` as the content of an added line does not
 // replace the file name and does not vanish from the hunk), and lines starting with `\` (the no-newline marker) are
 // skipped entirely: no number, no entry in shown.
@@ -168,30 +215,60 @@ function parseDiff(text) {
   let current = null;
   let hunk = null;
   for (const line of String(text).split('\n')) {
-    if (line.startsWith('diff --git ')) { current = { file: '', deleted: false, binary: false, hunks: [] }; files.push(current); hunk = null; continue; }
+    // The header names the file too, so a deletion (`+++ /dev/null`) and a rename without hunks keep their name.
+    if (line.startsWith('diff --git ')) {
+      current = { file: diffHeaderName(line), deleted: false, binary: false, header: [line], hunks: [] };
+      files.push(current);
+      hunk = null;
+      continue;
+    }
     if (!current) continue;
-    if (hunk === null && line.startsWith('+++ b/')) { current.file = line.slice(6); continue; }
+    if (hunk === null && !line.startsWith('@@ ')) current.header.push(line);
+    // A quoted name carries its a/ or b/ prefix inside the quotes, so the prefix is removed after the unquoting.
+    if (hunk === null && line.startsWith('--- ') && line !== '--- /dev/null' && !current.file) { current.file = gitPathName(line.slice(4)).replace(/^a\//, ''); continue; }
+    if (hunk === null && line.startsWith('+++ b/')) { current.file = gitPathName(line.slice(6)); continue; }
     if (hunk === null && line === '+++ /dev/null') { current.deleted = true; continue; }
-    if (hunk === null && line.startsWith('+++ ')) { current.file = line.slice(4); continue; }
+    const renamed = hunk === null ? /^(?:rename|copy) to (.*)$/.exec(line) : null;
+    if (renamed) { current.file = gitPathName(renamed[1]); continue; }
+    if (hunk === null && line.startsWith('+++ ')) { current.file = gitPathName(line.slice(4)).replace(/^b\//, ''); continue; }
     if (line.startsWith('Binary files ') && line.endsWith(' differ')) { current.binary = true; continue; }
-    const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (h) { hunk = { header: line, newStart: Number(h[1]), lines: [] }; current.hunks.push(hunk); continue; }
+    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (h) { hunk = { header: line, oldStart: Number(h[1]), newStart: Number(h[2]), lines: [] }; current.hunks.push(hunk); continue; }
     if (hunk && /^[ +\-]/.test(line)) { hunk.lines.push({ sign: line[0], text: line.slice(1) }); continue; }
     if (hunk && line.startsWith('\\')) continue; // `\ No newline at end of file`: no number and no shown entry
   }
   return files;
 }
 
+// The suffixes the builder appends to the name of a section header, by kind of section.
+const SECTION_SUFFIX = {
+  file: / \((?:untracked, )?\d+ lines?\)$/,
+  'diff file': / \((?:deleted|trimmed to the input budget)\)$/,
+};
+// The file of a section header `=== <kind> <name> ===`. Without the names of the input the suffix is taken off, as it always was.
+// With them, a name the input has is kept whole, so a file named `notes (deleted)` is its own file; a header that fits two of the
+// input's files (`notes` deleted, `notes (deleted)` not) gives no key, so its lines are not shown to the citation check.
+function sectionFile(kind, raw, files) {
+  const bare = raw.replace(SECTION_SUFFIX[kind], '');
+  if (!files) return bare;
+  const whole = files.includes(raw);
+  const stripped = bare !== raw && files.includes(bare);
+  if (whole && stripped) return null;
+  if (whole) return raw;
+  if (stripped) return bare;
+  return null;
+}
+
 // Line numbers actually present in the finished prompt (after the hard trimming): parsing the section headers
 // `=== file <name> ===` and `=== diff file <name> ===` and the rows `number<TAB>`. The hard cap trims the middle of the
 // prompt, so a shown list counted before trimming would name lines the advisor did not see; meta.shown counted from the
-// finished prompt always matches what was embedded.
-function shownFromPrompt(prompt) {
+// finished prompt always matches what was embedded. `files` is the list of the input's files (see sectionFile).
+function shownFromPrompt(prompt, files) {
   const map = Object.create(null); // keyed by file names from the prompt: no prototype, so a file named constructor or __proto__ is an entry of its own
   let current = null;
   for (const line of String(prompt).split('\n')) {
-    const m = /^=== (?:file|diff file) (.+?)(?: \([^)]*\))? ===$/.exec(line);
-    if (m) { current = m[1]; continue; }
+    const m = /^=== (file|diff file) (.+) ===$/.exec(line);
+    if (m) { current = sectionFile(m[1], m[2], files); continue; }
     if (!current) continue;
     const n = /^(\d+)\t/.exec(line);
     if (n) map[current] = [...(map[current] ?? []), Number(n[1])];
@@ -217,8 +294,15 @@ function embedFile(content, capChars) {
   return { lines, shown, trimmed, lineCount: rows.length };
 }
 
+// A file without hunks (a mode-only change, an empty file, an empty deletion) has no content line in the diff. Its header rows are
+// embedded and followed by a numbered row, so the file has a line that a citation can name: line 1.
+function headerOnlyFile(wp) {
+  return { lines: [...wp.header, '1\t[no content lines in the diff]'], shownNumbers: [1], trimmed: false };
+}
+
 // Embedding the diff of one file: hunk headers, numbered lines of the new file (`number<TAB>+code`), old lines (`-code`)
-// without a number, markers for numbering gaps between hunks, trimming on whole lines to the character cap.
+// without a number, markers for numbering gaps between hunks, trimming on whole lines to the character cap. The lines of a
+// deleted file have only the old side: they carry their old numbers, so a citation can name them.
 function embedDiffFile(wp, capChars) {
   if (wp.binary) return { lines: ['[binary file; content not embedded]'], shownNumbers: [], trimmed: false };
   const cap = capChars - MARKER_RESERVE;
@@ -236,12 +320,12 @@ function embedDiffFile(wp, capChars) {
     if (used + h.header.length + 1 > cap) { trimmed = true; stop = true; break; }
     lines.push(h.header);
     used += h.header.length + 1;
-    let nr = h.newStart;
+    let nr = wp.deleted ? h.oldStart : h.newStart;
     for (const l of h.lines) {
-      const hasNumber = l.sign === ' ' || l.sign === '+';
+      const hasNumber = wp.deleted ? l.sign === '-' : l.sign === ' ' || l.sign === '+';
       const w = l.text.length + (hasNumber ? String(nr).length + 1 : 0) + 1;
       if (used + w > cap) { trimmed = true; stop = true; break; }
-      if (l.sign === '-') { lines.push(`-${l.text}`); used += w; continue; }
+      if (!hasNumber) { lines.push(`-${l.text}`); used += w; continue; }
       lines.push(`${nr}\t${l.sign}${l.text}`);
       shownNumbers.push(nr);
       previous = nr;
@@ -281,9 +365,9 @@ function buildInput({ env, question, planSection, context, token }) {
   const git = (args) => spawnSync('git', ['-C', base, ...args], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   const gitOk = (result) => result && result.status === 0 ? String(result.stdout || '') : null;
   const head = base ? gitOk(git(['rev-parse', 'HEAD']))?.trim() || null : null;
-  const statText = base ? gitOk(git(['diff', diffBase, '--stat'])) : null;
-  const diffText = base ? gitOk(git(['diff', diffBase])) : null;
-  const untracked = base ? (gitOk(git(['ls-files', '--others', '--exclude-standard'])) || '').split('\n').filter(Boolean) : [];
+  const statText = base ? gitOk(git([...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--stat', '--', ...DIFF_PATHSPEC])) : null;
+  const diffText = base ? gitOk(git([...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', ...DIFF_PATHSPEC])) : null;
+  const untracked = base ? (gitOk(git(['ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE])) || '').split('\n').filter(Boolean) : [];
   // Fixed sections: context, plan, question (fields; materials trimmed to head plus tail).
   const sections = [];
   if (context) sections.push(`WORKER CONTEXT:\n${context}\n`);
@@ -306,8 +390,13 @@ function buildInput({ env, question, planSection, context, token }) {
   const core = sections.join('\n');
   let left = S.input - core.length;
   const skippedDiff = [];
+  // Tracked changes under the excluded state paths are not in the diff. They are reported as omitted, so the gate refuses
+  // instead of approving a diff that holds files the reviewer did not see.
+  const excludedTracked = base ? (gitOk(git(['diff', '--name-only', '--no-renames', '-z', diffBase, '--', ...OMC_STATE_PATHS])) || '').split('\0').filter(Boolean) : [];
+  for (const name of excludedTracked) skippedDiff.push(`${name} (tracked under .omc/state or .omc/artifacts, excluded from the review)`);
   const skippedFiles = [];
   const skippedUntracked = [];
+  const partialFiles = []; // embedded only up to the input budget
   const shown = Object.create(null); // keyed by file names (see shownFromPrompt)
   const shownFiles = [];
   const addFile = (file) => { if (!shownFiles.includes(file)) shownFiles.push(file); };
@@ -326,9 +415,13 @@ function buildInput({ env, question, planSection, context, token }) {
     }
     for (const wp of parseDiff(diffText)) {
       if (wp.binary) { skippedDiff.push(`${wp.file} (binary)`); continue; }
-      const embedded = embedDiffFile(wp, Infinity);
+      // A file without hunks (a mode-only change or an empty file) has no numbered lines; its header rows are embedded as they are,
+      // so the reviewer sees the change and can cite it.
+      const embedded = wp.hunks.length === 0 ? headerOnlyFile(wp) : embedDiffFile(wp, Infinity);
       const block = embedded.lines.join('\n');
       if (wp.deleted) {
+        // The same secret scan as a modified file: the removed lines of a deleted file are text of the diff and carry its secrets.
+        if (secretsInText(block).length > 0) { skippedDiff.push(`${wp.file} (suspected secret in the diff)`); continue; }
         if (block.length + 48 > left) { skippedDiff.push(`${wp.file} (input budget exhausted)`); continue; }
         diffParts.push(`=== diff file ${wp.file} (deleted) ===\n${block}`);
         left -= block.length + 48;
@@ -350,6 +443,7 @@ function buildInput({ env, question, planSection, context, token }) {
       if (cut.shownNumbers.length > 0) {
         diffParts.push(`=== diff file ${wp.file} (trimmed to the input budget) ===\n${cut.lines.join('\n')}`);
         addFile(wp.file);
+        partialFiles.push(`${wp.file} (trimmed to the input budget)`);
       } else {
         skippedDiff.push(`${wp.file} (input budget exhausted)`);
       }
@@ -421,6 +515,7 @@ function buildInput({ env, question, planSection, context, token }) {
     const embeddedUntracked = embedFile(content, Math.min(S.fileBytes * 4, left));
     if (!embeddedUntracked.lines.length) { skippedUntracked.push(`${name} (input budget exhausted)`); continue; }
     untrackedParts.push(`=== file ${name} (untracked, ${embeddedUntracked.lineCount} lines) ===\n${embeddedUntracked.lines.join('\n')}`);
+    if (embeddedUntracked.trimmed) partialFiles.push(`${name} (trimmed to the input budget)`);
     addFile(name);
     left -= embeddedUntracked.lines.join('\n').length + 64;
     untrackedCount += 1;
@@ -434,14 +529,15 @@ function buildInput({ env, question, planSection, context, token }) {
   if (skippedDiff.length) parts.push(`FILES OMITTED FROM THE DIFF: ${skippedDiff.join('; ')}`);
   let prompt = parts.join('\n');
   if (token) prompt = `${prompt}\nINPUT TOKEN: ${token}\n`; // the token in the input (proof of reading); the tail survives the hard cap
-  if (prompt.length > S.input) { // the final guarantee of the cap: head plus tail in proportion to the cap itself (with a reserve for the marker)
+  const hardTrimmed = prompt.length > S.input;
+  if (hardTrimmed) { // the final guarantee of the cap: head plus tail in proportion to the cap itself (with a reserve for the marker)
     const headChars = Math.floor(S.input * 0.6);
     prompt = trimMaterial(prompt, headChars, S.input - headChars - 80).text;
   }
   // shown is recomputed from the FINISHED prompt (after the hard trimming), not from the buffers before trimming: the
   // trimming removes lines, so a shown list from the embedded numbers would be too wide and the verdict validator
   // would treat a quote of a line the advisor did not see as valid.
-  for (const [file, nums] of Object.entries(shownFromPrompt(prompt))) shown[file] = rangesFromNumbers(nums.sort((x, y) => x - y));
+  for (const [file, nums] of Object.entries(shownFromPrompt(prompt, shownFiles))) shown[file] = rangesFromNumbers(nums.sort((x, y) => x - y));
   const meta = {
     input_hash: createHash('sha256').update(prompt).digest('hex'),
     size: Buffer.byteLength(prompt, 'utf8'),
@@ -450,6 +546,10 @@ function buildInput({ env, question, planSection, context, token }) {
     head,
     decision_chars: decision.length,
     token: token || null,
+    // Changed files the input does not show whole (a diff or an untracked file dropped or cut to the budget), and whether the
+    // hard cap cut the input. A caller that needs every changed file in full refuses when either is set.
+    omitted: [...skippedDiff, ...skippedUntracked, ...partialFiles],
+    hardTrimmed,
   };
   return { prompt, meta };
 }
@@ -483,10 +583,10 @@ function redactPatterns(text) {
 // worktree or on a git failure.
 function collectTaskDiff(base, diffBase = 'HEAD') {
   if (!base) return { ok: false, text: '' };
-  const g = spawnSync('git', ['-C', base, 'diff', diffBase], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  const g = spawnSync('git', ['-C', base, ...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', ...DIFF_PATHSPEC], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   if (!g || g.status !== 0) return { ok: false, text: '' };
   let text = String(g.stdout || '');
-  const ls = spawnSync('git', ['-C', base, 'ls-files', '--others', '--exclude-standard'], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  const ls = spawnSync('git', ['-C', base, 'ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   if (ls && ls.status === 0) {
     for (const name of String(ls.stdout || '').split('\n')) {
       if (!name.trim()) continue;

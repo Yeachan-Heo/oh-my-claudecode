@@ -10,7 +10,7 @@ const mergeMocks = vi.hoisted(() => ({
   startMergeOrchestrator: vi.fn(),
 }));
 const cadenceMocks = vi.hoisted(() => ({
-  installCommitCadence: vi.fn(async (_context?: { workerName?: string }): Promise<{ method: 'hook' | 'fallback-poll' }> => ({ method: 'hook' })),
+  installCommitCadence: vi.fn(async (_context?: { workerName?: string }): Promise<{ method: 'hook' | 'fallback-poll' | 'none' }> => ({ method: 'hook' })),
   startFallbackPoller: vi.fn(() => ({ stop: vi.fn() })),
   uninstallCommitCadence: vi.fn(async () => undefined),
 }));
@@ -38,7 +38,7 @@ import { reconcileCommittedTeamServices } from '../runtime-v2.js';
 import type { TeamConfig, WorkerInfo } from '../types.js';
 
 type TeamLifecycleState = NonNullable<TeamConfig['lifecycle_state']>;
-type LifecycleRead = { config: { lifecycle_state?: TeamLifecycleState }; stateRevision: number };
+type LifecycleRead = { config: Partial<TeamConfig>; stateRevision: number };
 
 
 const launch = (provider: 'codex' | 'gemini') => ({
@@ -273,6 +273,38 @@ describe('runtime-v2 committed service reconciliation', () => {
     await expect(reconcileCommittedTeamServices(expanded, '/repo')).resolves.toBe('repair_required');
     // No additional cadence installs after lifecycle flipped
     expect(cadenceMocks.installCommitCadence.mock.calls.length).toBe(cadenceCallsBefore);
+  });
+
+  it('aborts service side effects when the authoritative config belongs to a replacement incarnation', async () => {
+    monitorMocks.readRevisionedTeamConfig.mockResolvedValue({
+      config: { lifecycle_state: 'active', instance_id: '22222222-2222-4222-8222-222222222222' },
+      stateRevision: 2,
+    } satisfies LifecycleRead);
+
+    const stale = config({ name: 'demo-incarnation', instance_id: '11111111-1111-4111-8111-111111111111' });
+    await expect(reconcileCommittedTeamServices(stale, '/repo')).resolves.toBe('repair_required');
+    expect(mergeMocks.startMergeOrchestrator).not.toHaveBeenCalled();
+    expect(cadenceMocks.installCommitCadence).not.toHaveBeenCalled();
+  });
+
+  it('aborts service side effects when the authoritative service generation has moved on', async () => {
+    monitorMocks.readRevisionedTeamConfig.mockResolvedValue({
+      config: {
+        lifecycle_state: 'active',
+        service_descriptor: { ...config().service_descriptor!, service_generation: 4, service_attempt_id: '4:owner' },
+      },
+      stateRevision: 2,
+    } satisfies LifecycleRead);
+
+    await expect(reconcileCommittedTeamServices(config({ name: 'demo-generation' }), '/repo')).resolves.toBe('repair_required');
+    expect(mergeMocks.startMergeOrchestrator).not.toHaveBeenCalled();
+  });
+
+  it('reports repair_required when cadence ownership refuses the install instead of reporting synced', async () => {
+    cadenceMocks.installCommitCadence.mockResolvedValueOnce({ method: 'none' });
+
+    await expect(reconcileCommittedTeamServices(config({ name: 'demo-cadence-none' }), '/repo')).resolves.toBe('repair_required');
+    expect(cadenceMocks.startFallbackPoller).not.toHaveBeenCalled();
   });
 
 

@@ -768,6 +768,17 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
   });
 
+  // The local model service supervisor stops the server of every worker of the profile: a worker must not run it, by name, by the .cjs form,
+  // through node or a shell. The default blocked list (GUARD_BLOCKED) carries it; the fixture above has its own list.
+  it('the local service supervisor is a blocked command of a worker by name, by launcher file, through node and in a shell', () => {
+    const env = { OMC_PROVIDER: 'acme' };
+    const yes = ['provider-local-service stop', 'provider-local-service run', 'provider-local-service.cjs stop', 'node provider-local-service.cjs stop',
+      '/opt/omc/scripts/provider/provider-local-service.cjs run', 'bash -c "node provider-local-service.cjs stop"'];
+    expect(yes.filter((c) => !denied(respond(c, 'Bash', env)))).toEqual([]);
+    const no = ['cat scripts/provider/provider-local-service.cjs', 'grep -n provider-local-service docs/PROVIDER-WORKERS.md', 'git add scripts/provider/provider-local-service.cjs'];
+    expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
+  });
+
   it('the account launcher is a blocked provider command by default: by name, by launcher file, through node, by absolute path and in a shell', () => {
     // provider-accounts-launch starts claude on the host login, so the default guard blocks it like provider-launch.
     const env = { OMC_PROVIDER: 'acme' };
@@ -1020,6 +1031,19 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
   it('(narrowed cut) a literal stop word or a glob-spelled stop word in the program position is refused; kill with a literal pid above 1 and ordinary globs, braces and pipes pass', () => {
     expect(refusedOf(['kill $PID', 'kill -9 -1', 'kill 1', 'echo x | kill $PID', 'cat /proc/self/status', 'cat /proc/thread-self/status', 'cat /proc/1234/status', 'k?ll 1', '/bin/k[i]ll -9 1', "k$'\\0'ill -9 -1", 'bash -c "k\\$\'\\\\0\'ill -9 -1"', "bash -c 'k$'\\''\\0'\\''ill -9 -1'"])).toEqual([]);
     expect(passedOf(['ls *', 'rm -rf dist/*', 'for i in {1..3}; do echo "$i"; done', 'kill 1234', 'kill -9 4242', 'tmux ls', 'ls *.md', 'cat /proc/cpuinfo', 'echo x | cat /proc/cpuinfo'])).toEqual([]);
+  });
+
+  it('(28) a redirect with >|, >&, 1<> or a target glued to the operator, and the of= operand of dd, write to the supervision configuration and to .git; the same writes with a plain > are refused and reading or fd copies pass', () => {
+    const yes = ['echo hi >|~/.claude/settings.json', 'echo hi >&~/.claude/settings.json', 'echo hi 1>&~/.claude/settings.json', 'echo hi 1>|~/.claude/hooks/pre.sh', 'echo hi 1<>~/.claude/settings.json', 'echo hi >|.git/hooks/pre-commit', 'echo hi >& .git/config', 'echo hi &>~/.claude/settings.json', 'echo hi2>~/.claude/settings.json', 'dd of=~/.claude/settings.json bs=1 count=1', 'dd of=~/.claude/settings.local.json', 'dd of=~/.claude/hooks/pre.sh', 'dd of=.git/hooks/pre-commit', 'dd of=.git/config'];
+    const no = ['echo hi >|/tmp/x', 'echo hi >& /tmp/x', 'echo hi 2>&1', 'echo hi >&-', 'echo hi <~/.claude/settings.json', 'cat ~/.claude/settings.json >|/tmp/x', 'dd if=~/.claude/settings.json of=/tmp/x', 'dd if=.git/config of=/tmp/x bs=1', 'echo hi >|.gitignore'];
+    expect({ blocked: yes.filter((c) => !denied(respond(c))), passed: no.filter((c) => denied(respond(c))) }).toEqual({ blocked: [], passed: [] });
+  });
+  it('(28b) a long run of digits with no redirect is answered in time, and a redirect after it is still denied: the redirect scan starts only at the beginning of a digit run', () => {
+    const digits = `echo ${'1'.repeat(16000)}`;
+    const started = Date.now();
+    expect(denied(respond(digits))).toBe(false);
+    expect(denied(respond(`${digits} >~/.claude/settings.json`))).toBe(true);
+    expect(Date.now() - started).toBeLessThan(500);
   });
   it('(28a) the redirect, heredoc, ANSI-C, find-action, substitution and case-keyword variants of the shell syntax do not hide the program word: the shell runs the same command and the same file write, so every refused form of this finding series is denied and the ordinary forms still pass', () => {
     expect(refusedOf([
