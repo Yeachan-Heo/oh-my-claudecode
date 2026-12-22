@@ -3,8 +3,8 @@
  * wish store, and the loop template runs the dry run only.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { dreamDecisionCommand, dreamDryRunCommand, dreamLoopTemplateCommand } from '../cli/dream.js';
@@ -96,6 +96,33 @@ function fourCommitsOnOneFile(): void {
   commitTo('src/a.ts', 'export const a = 3;\n');
   commitTo('src/a.ts', 'export const a = 4;\n');
 }
+
+describe('omc dream from a subdirectory', () => {
+  it('reads and writes the state of the repo root, not of the subdirectory', () => {
+    // The project lives under the home directory and keeps its own .omc (no OMC_STATE_DIR), as a real repo does.
+    const project = realpathSync(mkdtempSync(join(homedir(), 'dream-subdir-')));
+    try {
+      git(project, ['init', '-q']);
+      git(project, ['commit', '-q', '--allow-empty', '-m', 'init']);
+      const subdir = join(project, 'packages', 'app');
+      mkdirSync(subdir, { recursive: true });
+      const omcRoot = getOmcRoot(project);
+      captureWish(omcRoot, { wish_key: 'ux:a', kind: 'question', text: 'Keep the menu?', evidence: 'src/menu.ts:3' });
+
+      const preview = JSON.parse(dreamDryRunCommand({ json: true, limit: 20 }, { cwd: subdir, env: DREAM_AND_WISHES }).stdout) as Preview;
+      const proposal = preview.proposals.find((item) => item.classification === 'dreaming_exploration_proposal');
+      expect(proposal?.text).toContain('Keep the menu?');
+
+      advanceWishTurn(omcRoot);
+      const id = proposal?.id ?? '';
+      expect(dreamDecisionCommand('submit', id, { cwd: subdir, env: DREAM_AND_WISHES }).code).toBe(0);
+      expect(listWishes(omcRoot).map((record) => record.wish_key)).toContain(`dream:${id}`);
+      expect(existsSync(join(subdir, '.omc'))).toBe(false);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('omc dream dry-run', () => {
   it('is off without OMC_DREAM=1', () => {

@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { replanStateAnchor } from '../features/replan-hints/config.js';
 import { ultragoalLedgerPath } from '../ultragoal/artifacts.js';
 import {
   WISH_EVIDENCE_MAX,
@@ -133,11 +134,13 @@ function recentCommitFiles(cwd: string, limit: number): { commits: number; files
 
 /** The legacy ultragoal ledger and the ledger of every plan under ultragoal/plans. */
 function ultragoalLedgerPaths(cwd: string): string[] {
-  const paths = [ultragoalLedgerPath(cwd)];
-  const plansDir = join(getOmcRoot(cwd), 'ultragoal', 'plans');
+  // The state root of the repo, the one the hook reads, also when dream runs from a subdirectory.
+  const root = replanStateAnchor(cwd);
+  const paths = [ultragoalLedgerPath(root)];
+  const plansDir = join(getOmcRoot(root), 'ultragoal', 'plans');
   if (existsSync(plansDir)) {
     for (const name of readdirSync(plansDir).sort()) {
-      if (/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name)) paths.push(ultragoalLedgerPath(cwd, name));
+      if (/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name)) paths.push(ultragoalLedgerPath(root, name));
     }
   }
   return paths;
@@ -168,7 +171,7 @@ function blockerCounts(cwd: string): Map<string, number> {
 
 /** The proposals of the dry run. Reads git history and .omc only; it never creates or changes a file. */
 export function collectDreamProposals(options: { cwd: string; limit: number; now: Date }): DreamProposal[] {
-  const omcRoot = getOmcRoot(options.cwd);
+  const omcRoot = getOmcRoot(replanStateAnchor(options.cwd));
   const proposals: DreamProposal[] = [];
 
   const { commits, files } = recentCommitFiles(options.cwd, options.limit);
@@ -244,7 +247,7 @@ export function dreamDecisionCommand(
   if (!PROPOSAL_ID_PATTERN.test(id)) return { code: 1, stdout: `No proposal named ${id}.` };
 
   const cwd = options.cwd ?? process.cwd();
-  const omcRoot = getOmcRoot(cwd);
+  const omcRoot = getOmcRoot(replanStateAnchor(cwd));
   const wishKey = `${DREAM_WISH_PREFIX}${id}`;
 
   if (action === 'submit') {
