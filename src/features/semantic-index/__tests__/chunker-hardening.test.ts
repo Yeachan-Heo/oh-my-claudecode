@@ -28,4 +28,15 @@ describe('chunkSource', () => {
     expect(chunks.map((chunk) => chunk.text).join('')).toBe(content);
     for (const chunk of chunks) expect(chunk.text).not.toMatch(/[\uD800-\uDBFF]$/);
   });
+
+  it('starts a new chunk rather than splitting a pair when one unit of room is left', async () => {
+    const content = `${'a'.repeat(998)}\n${'\u{1F600}'.repeat(600)}\n`;
+    const chunks = await chunkSource('notes.md', content);
+
+    expect(chunks.map((chunk) => chunk.text).join('')).toBe(content);
+    for (const chunk of chunks) {
+      expect(chunk.text).not.toMatch(/[\uD800-\uDBFF]$/);
+      expect(chunk.text).not.toMatch(/^[\uDC00-\uDFFF]/);
+    }
+  });
 });

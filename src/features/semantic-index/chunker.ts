@@ -85,7 +85,15 @@ export async function chunkSource(relPath: string, content: string): Promise<Chu
       } else {
         // A cut never splits a surrogate pair: a high surrogate at the cut goes to the next chunk.
         const last = rest.charCodeAt(room - 1);
-        const take = room > 1 && last >= 0xd800 && last <= 0xdbff ? room - 1 : room;
+        const highAtCut = last >= 0xd800 && last <= 0xdbff;
+        // One unit of room left: the pair would end this chunk with a lone high surrogate, so the chunk closes and the pair
+        // starts the next one. An empty chunk (a limit of one unit) has no such choice and takes the unit, so the loop advances.
+        if (highAtCut && room === 1 && current.text.length > 0) {
+          chunks.push(current);
+          current = null;
+          continue;
+        }
+        const take = highAtCut && room > 1 ? room - 1 : room;
         current.text += rest.slice(0, take);
         rest = rest.slice(take);
         chunks.push(current);

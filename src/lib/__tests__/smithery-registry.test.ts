@@ -4,7 +4,6 @@ import {
   getSchemaInputs,
   getSmitheryServer,
   hasUrlPassword,
-  resolveSmitheryServerConfig,
   searchSmitheryRegistry,
   SmitheryRegistryError,
   toConfigName,
@@ -422,53 +421,62 @@ describe('smithery server configuration', () => {
     expect(hasUrlPassword('not a url')).toBe(false);
   });
 
-  const httpConnection = (deploymentUrl: string) => ({
-    type: 'http' as const,
-    deploymentUrl,
-    configSchema: {},
+  /** Stubs the registry detail of @acme/demo with the given connections; returns the fetch mock. */
+  const stubDetails = (connections: unknown[]): ReturnType<typeof vi.fn> => {
+    const fetchMock = vi.fn(async (_input: string | URL) => new Response(JSON.stringify({ qualifiedName: '@acme/demo', connections }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  };
+
+  const demoStdioConfig = {
+    command: 'npx',
+    args: ['-y', '@smithery/cli', 'run', '@acme/demo', '--config', '{}'],
+  };
+
+  it.each(['https://mcp.example.com/mcp', 'http://mcp.example.com/mcp'])(
+    'gives a stdio entry for the deployment address %s and never requests that address',
+    async (deploymentUrl) => {
+      const fetchMock = stubDetails([{ type: 'http', deploymentUrl, configSchema: {} }]);
+
+      const result = await getSmitheryServer('@acme/demo');
+
+      expect(result?.config).toEqual(demoStdioConfig);
+      expect(result?.display.transport).toBe('stdio');
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([`${REGISTRY}/servers/acme/demo`]);
+    },
+  );
+
+  it('gives a server with only an http connection a valid stdio entry', async () => {
+    stubDetails([{ type: 'http', deploymentUrl: 'https://mcp.example.com/mcp', configSchema: {} }]);
+
+    const result = await getSmitheryServer('@acme/demo');
+
+    expect(result?.config).toEqual(demoStdioConfig);
+    expect(result?.display.transport).toBe('stdio');
+    expect(result?.display.connectionType).toBe('http');
+    expect(result?.sourceType).toBe('remote');
+    expect(result?.requiredInputs).toEqual([]);
+    expect(result?.warnings).toEqual(['Runs through Smithery CLI at runtime (`npx @smithery/cli run ...`).']);
   });
 
-  it('uses a direct http connection only when the address passes the public-address guard', async () => {
-    const config = await resolveSmitheryServerConfig(
-      '@acme/demo',
-      httpConnection('https://mcp.example.com/mcp'),
-      { resolver: async () => ['93.184.216.34'] },
-    );
+  it('keeps the registry address out of the stored config', async () => {
+    stubDetails([{ type: 'http', deploymentUrl: 'https://mcp.example.com/mcp', configSchema: {} }]);
 
-    expect(config).toEqual({ type: 'http', url: 'https://mcp.example.com/mcp' });
+    const result = await getSmitheryServer('@acme/demo');
+
+    expect(Object.keys(result?.config ?? {})).toEqual(['command', 'args']);
+    expect(JSON.stringify(result?.config)).not.toContain('mcp.example.com');
   });
 
-  it('falls back to stdio when the deployment is the cloud metadata address', async () => {
-    const config = await resolveSmitheryServerConfig(
-      '@acme/demo',
-      httpConnection('http://169.254.169.254/'),
-      { resolver: async () => ['93.184.216.34'] },
-    );
+  it('takes the required inputs from the stdio connection when an http connection needs none', async () => {
+    stubDetails([
+      { type: 'http', deploymentUrl: 'https://mcp.example.com/mcp', configSchema: {} },
+      { type: 'stdio', configSchema: { required: ['apiKey'], properties: { apiKey: { type: 'string' } } } },
+    ]);
 
-    expect(config).toEqual({
-      command: 'npx',
-      args: ['-y', '@smithery/cli', 'run', '@acme/demo', '--config', '{}'],
-    });
-  });
+    const result = await getSmitheryServer('@acme/demo');
 
-  it('falls back to stdio when the deployment name resolves to a private address', async () => {
-    const config = await resolveSmitheryServerConfig(
-      '@acme/demo',
-      httpConnection('https://mcp.example.com/mcp'),
-      { resolver: async () => ['10.0.0.1'] },
-    );
-
-    expect(config).toMatchObject({ command: 'npx' });
-  });
-
-  it('falls back to stdio, not plain http, when the deployment address is http', async () => {
-    const config = await resolveSmitheryServerConfig(
-      '@acme/demo',
-      httpConnection('http://mcp.example.com/mcp'),
-      { resolver: async () => ['93.184.216.34'] },
-    );
-
-    expect(config).toMatchObject({ command: 'npx' });
+    expect(result?.requiredInputs).toEqual([expect.objectContaining({ key: 'apiKey', required: true })]);
   });
 
   it('builds a stdio entry whose --config JSON carries the given values', () => {
@@ -497,7 +505,7 @@ describe('smithery server configuration', () => {
       ],
     }), { status: 200 })));
 
-    const result = await getSmitheryServer('@acme/demo', { resolver: async () => ['93.184.216.34'] });
+    const result = await getSmitheryServer('@acme/demo');
 
     expect(result?.config).toEqual({
       command: 'npx',
@@ -508,20 +516,6 @@ describe('smithery server configuration', () => {
     expect(result?.requiredInputs).toEqual([expect.objectContaining({ key: 'apiKey', required: true, sensitive: true })]);
     expect(result?.warnings).toHaveLength(2);
     expect(result?.display.tools).toEqual([{ name: 'search', description: 'Find things', params: ['query'] }]);
-  });
-
-  it('uses a direct http connection that needs no config inputs, as a remote server', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
-      qualifiedName: '@acme/demo',
-      connections: [{ type: 'http', deploymentUrl: 'https://mcp.example.com/mcp', configSchema: {} }],
-    }), { status: 200 })));
-
-    const result = await getSmitheryServer('@acme/demo', { resolver: async () => ['93.184.216.34'] });
-
-    expect(result?.config).toEqual({ type: 'http', url: 'https://mcp.example.com/mcp' });
-    expect(result?.sourceType).toBe('remote');
-    expect(result?.display.transport).toBe('http');
-    expect(result?.warnings).toEqual([]);
   });
 
   it('builds the registry name by lowercasing, dropping the scope marker and joining with dashes', () => {
