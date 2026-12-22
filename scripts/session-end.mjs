@@ -13,9 +13,11 @@ export async function runSessionEndHook() {
     return;
   }
   // The team hand-over marker is the first action: the SessionStart of the successor session may run while the rest of this hook is still going.
+  // One load of the foreground bootstrap serves both the marker and the publish below. A failed load leaves it undefined.
+  let foreground;
   try {
-    const { recordTeamLeaderTransition } = await import('../dist/hooks/session-end/foreground-bootstrap.js');
-    recordTeamLeaderTransition(frame.value.cwd, frame.value.session_id, frame.value.reason);
+    foreground = await import('../dist/hooks/session-end/foreground-bootstrap.js');
+    foreground.recordTeamLeaderTransition(frame.value.cwd, frame.value.session_id, frame.value.reason);
   } catch (error) {
     console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);
   }
@@ -37,8 +39,8 @@ export async function runSessionEndHook() {
     console.error('[session-end] Wiki capture intent not sealed:', error?.message ?? error);
   }
   try {
-    const { publishSessionEndBootstrap } = await import('../dist/hooks/session-end/foreground-bootstrap.js');
-    console.log(JSON.stringify(await publishSessionEndBootstrap(frame.value)));
+    // With no loaded module the property read throws, and the catch prints the fallback.
+    console.log(JSON.stringify(await foreground.publishSessionEndBootstrap(frame.value)));
   } catch {
     console.log(JSON.stringify(fallback));
   }
