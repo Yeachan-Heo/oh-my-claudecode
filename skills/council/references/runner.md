@@ -21,6 +21,10 @@ All variables are read by the `omc council` command. The worker receives the res
 
 A concurrency limit must be a whole number of at least 1; any other value falls back to its default. `OMC_COUNCIL_CHAIR_FALLBACK_MAX` accepts `0`.
 
+## Evidence
+
+Every seat and the chair receive the attached context files and the working-tree diff against `OMC_COUNCIL_DIFF_BASE` as untrusted data. A diff longer than 256 KiB is cut and the cut is marked in the text; quotes from the cut part are not in the evidence. A diff longer than 16 MiB is not shown, and the text says so.
+
 ## Phases
 
 1. **advice**: every seat answers the task alone.
@@ -57,8 +61,8 @@ Token counts are not reported: provider CLIs in this path do not return them.
 
 Each seat's final answer is checked, once per round.
 
-- Code quotes are inline code spans with call, block, assignment or statement shape (`(`, `)`, `{`, `}`, `=`, `;`). Other spans are ignored.
-- A quote found in an attached context file or in the diff is verified.
+- Code quotes are inline code spans of 4 to 200 characters with call, block, assignment or statement shape (`(`, `)`, `{`, `}`, `=`, `;`). Other spans and longer spans are ignored. Spans are paired from the left, so prose between two spans is never a quote.
+- A quote found in the task, an attached context file or the diff is verified.
 - A quote found only in a documentation file (`.md`, `.mdx`, `.markdown`, `.txt`, `.rst`) is neither verified nor failed, and it does not ground an APPROVE.
 - A quote found in no source is a fabricated quote.
 

@@ -1,3 +1,4 @@
+import { spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
@@ -25,6 +26,7 @@ const STUB_SOURCE = [
   "process.stdin.on('end', () => {",
   "  const idx = argv.indexOf('-p');",
   "  const prompt = input || (idx >= 0 ? argv[idx + 1] : argv[argv.length - 1]) || '';",
+  "  emit({ ev: 'prompt', prompt });",
   '  const seat = (/You are seat ([A-Z])/.exec(prompt) || [])[1];',
   '  setTimeout(() => {',
   '    if (seat && seat === process.env.COUNCIL_STUB_FAIL_SEAT) {',
@@ -47,7 +49,7 @@ const STUB_SOURCE = [
   "      process.stderr.write('stub empty answer for seat ' + seat + '\\n');",
   '    }',
   "    emit({ ev: 'end', code: 0 });",
-  '    process.stdout.write(text + "\\n");',
+  '    process.stdout.write((process.env.COUNCIL_STUB_ANSWER && !prompt.includes("You are the council chair") ? process.env.COUNCIL_STUB_ANSWER : text) + "\\n");',
   '    process.exit(0);',
   '  }, 300);',
   '});',
@@ -162,6 +164,7 @@ describe('omc council run, wait and status', () => {
     }
     mkdirSync(join(wd, 'src'), { recursive: true });
     writeFileSync(join(wd, 'src', 'service.ts'), 'export const limit = 3;\n', 'utf8');
+    writeFileSync(join(wd, 'src', 'big.ts'), 'export const base = 1;\n', 'utf8');
     savedEnv = { OMC_STATE_DIR: process.env.OMC_STATE_DIR, OMC_SECURITY: process.env.OMC_SECURITY };
     process.env.OMC_STATE_DIR = join(wd, 'state');
     clearSecurityConfigCache();
@@ -203,6 +206,42 @@ describe('omc council run, wait and status', () => {
       : undefined;
     return { start, waited, summary, runDir };
   }
+
+  function promptsOf(): string[] {
+    return readJsonLines(stubLog).filter((event) => event.ev === 'prompt').map((event) => String(event.prompt));
+  }
+
+  function git(args: string[]): void {
+    const result = spawnSync('git', args, { cwd: wd, encoding: 'utf8' });
+    if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`);
+  }
+
+  it('tells every seat and the chair which text code quotes may come from', async () => {
+    await runCouncil(councilEnv());
+    const prompts = promptsOf();
+    expect(prompts.length).toBe(10);
+    expect(prompts.every((prompt) => prompt.includes('Quote code only in inline backticks'))).toBe(true);
+  });
+
+  it('accepts a code quote that appears only in the task', async () => {
+    const { summary } = await runCouncil(
+      councilEnv({ COUNCIL_STUB_ANSWER: 'Rename `retry(attempts) {` first.\nVERDICT: COMMENT' }),
+      'rename `retry(attempts) {` in ./src/service.ts',
+    );
+    expect(summary?.quorum.valid).toBe(3);
+    expect(summary?.seats[0].grounding.status).toBe('valid-grounded');
+  });
+
+  it('shows the working-tree diff to every seat and the chair, cut at the limit with a marker', async () => {
+    git(['init', '-q']);
+    git(['add', 'src/big.ts']);
+    git(['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'base']);
+    writeFileSync(join(wd, 'src', 'big.ts'), `export const base = 2; // DIFF_MARKER\n${'y'.repeat(300 * 1024)}\n`, 'utf8');
+    await runCouncil(councilEnv());
+    const prompts = promptsOf();
+    expect(prompts.length).toBe(10);
+    expect(prompts.every((prompt) => prompt.includes('DIFF_MARKER') && prompt.includes('[diff truncated: showing the first 262144 of'))).toBe(true);
+  });
 
   it('stays off unless OMC_COUNCIL=1 is set', async () => {
     const env = councilEnv();

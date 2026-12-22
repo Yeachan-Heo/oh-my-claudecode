@@ -11,10 +11,13 @@ import { sourceFromFile, verifyGrounding } from './grounding.mjs';
 const SEAT_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const QUORUM_MIN = 2;
 const DISPATCH_TIMEOUT_MS = 10 * 60 * 1000;
-const DIFF_LIMIT_BYTES = 8 * 1024 * 1024;
+// Diff shown to every seat and to the chair. DIFF_READ_BYTES bounds what git may return; beyond it the diff is replaced by a marker.
+const DIFF_SHOW_BYTES = 256 * 1024;
+const DIFF_READ_BYTES = 16 * 1024 * 1024;
 const DIFF_TIMEOUT_MS = 10 * 1000;
 const CHAIR_HEADER = 'You are the council chair. Synthesize the revised answers below into one recommendation. Report only positions a seat actually took.';
 const VERDICT_LINE = 'End with one line: VERDICT: APPROVE, VERDICT: COMMENT or VERDICT: REJECT.';
+const CITATION_RULE = 'Quote code only in inline backticks, and only text copied exactly from the Task, the attached context or the diff. Describe any other code in plain prose without backticks.';
 
 // Runs jobs under a global limit and a per-provider limit. Each job is { provider, run }; results keep job order.
 export function runLimited(jobs, { max, providerMax }) {
@@ -93,7 +96,8 @@ export function dispatch({ provider, prompt, cwd, env }) {
   });
 }
 
-// Working-tree diff against the base as evidence. Null when the directory is not a repository or the diff is too large.
+// Working-tree diff against the base, as the seats see it. Null when the directory is not a repository or git fails.
+// A diff longer than DIFF_SHOW_BYTES is cut and the cut is marked; a diff longer than DIFF_READ_BYTES is not shown.
 function readDiff(cwd, base) {
   const result = spawnSync('git', ['diff', '--no-ext-diff', '--no-textconv', base, '--'], {
     cwd,
@@ -102,7 +106,12 @@ function readDiff(cwd, base) {
     timeout: DIFF_TIMEOUT_MS,
     windowsHide: true,
   });
-  return result.status === 0 ? result.stdout : null;
+  if (result.error?.code === 'ENOBUFS') return `[diff not shown: it is larger than ${DIFF_READ_BYTES} bytes]`;
+  if (result.status !== 0) return null;
+  const bytes = Buffer.byteLength(result.stdout, 'utf8');
+  if (bytes <= DIFF_SHOW_BYTES) return result.stdout;
+  const shown = Buffer.from(result.stdout, 'utf8').subarray(0, DIFF_SHOW_BYTES).toString('utf8');
+  return `${shown}\n[diff truncated: showing the first ${DIFF_SHOW_BYTES} of ${bytes} bytes]\n`;
 }
 
 function writeJson(path, value) {
@@ -120,6 +129,7 @@ function answerOf(result) {
 function seatPrompt(seat, task, evidence, body) {
   return [
     `You are seat ${seat} on an advisory council. Work read-only and do not modify files.`,
+    CITATION_RULE,
     '',
     'Task:',
     task,
@@ -131,8 +141,19 @@ function seatPrompt(seat, task, evidence, body) {
   ].join('\n');
 }
 
-function chairPrompt(task, answers) {
-  return [CHAIR_HEADER, '', 'Task:', task, '', answers, '', VERDICT_LINE].join('\n');
+function chairPrompt(task, evidence, answers) {
+  return [
+    CHAIR_HEADER,
+    CITATION_RULE,
+    '',
+    'Task:',
+    task,
+    ...(evidence ? ['', evidence] : []),
+    '',
+    answers,
+    '',
+    VERDICT_LINE,
+  ].join('\n');
 }
 
 const REJECTED = new Set(['invalid-ungrounded', 'blind']);
@@ -146,13 +167,18 @@ export async function runCouncil(request) {
   };
   const seats = roster.map((provider, index) => ({ seat: SEAT_LETTERS[index], provider }));
   const files = contextFiles.map((path) => ({ name: path, text: readFileSync(path, 'utf8') }));
-  const evidence = files.length
-    ? untrustedEnvelope(files.map((file) => `--- ${file.name} ---\n${file.text}`).join('\n\n'), 'file-content')
-    : '';
   const diff = readDiff(cwd, grounding.diffBase);
+  const evidenceParts = [];
+  if (files.length) {
+    evidenceParts.push(untrustedEnvelope(files.map((file) => `--- ${file.name} ---\n${file.text}`).join('\n\n'), 'file-content'));
+  }
+  if (diff) evidenceParts.push(untrustedEnvelope(diff, 'file-content'));
+  const evidence = evidenceParts.join('\n\n');
+  // Quotes may come from the task, the attached files and the diff. A quote found only in documentation does not count.
   const sources = [
     ...files.map((file) => sourceFromFile(file.name, file.text)),
-    ...(diff === null ? [] : [{ name: 'git diff', text: diff, doc: false }]),
+    ...(diff ? [{ name: 'git diff', text: diff, doc: false }] : []),
+    { name: 'task', text: task, doc: false },
   ];
   const check = (text) => verifyGrounding(text, { sources }, grounding);
 
@@ -229,7 +255,7 @@ export async function runCouncil(request) {
   const chair = { seat: null, text: null, grounding: null, attempts: 0 };
   for (const candidate of candidates.slice(0, 1 + chairFallbackMax)) {
     chair.attempts += 1;
-    const text = answerOf(await dispatchSeat('chair', candidate, chairPrompt(task, chairAnswers)));
+    const text = answerOf(await dispatchSeat('chair', candidate, chairPrompt(task, evidence, chairAnswers)));
     if (text === null) continue;
     const grade = check(text);
     if (REJECTED.has(grade.status)) continue;
