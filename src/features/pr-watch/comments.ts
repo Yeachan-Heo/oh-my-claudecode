@@ -42,7 +42,7 @@ const DIGEST_CHARS = 6000;
 const LINE_CHARS = 200;
 const TAIL_RESERVE_CHARS = 40;
 const MIN_PAUSE_MS = 10 * 60_000;
-/** Each read starts this long before the previous read's clock, so a comment written during a read is read again (keys drop the repeat). */
+/** A cursor starts this long before the newest comment its endpoint returned, so a comment written during a read is read again (keys drop the repeat). */
 const CURSOR_OVERLAP_MS = 60_000;
 const ANCHOR = /#(issuecomment-\d+|discussion_r\d+|pullrequestreview-\d+)$/;
 
@@ -106,7 +106,6 @@ export async function fetchPrComments(
   cursors: CommentCursors,
   runner: GhRunner,
   cwd: string,
-  nowMs: number,
 ): Promise<CommentRead> {
   const base = `repos/${pr.owner}/${pr.repo}/`;
   const query = (cursor: string | undefined): string => (cursor === undefined ? '' : `?since=${encodeURIComponent(cursor)}`);
@@ -129,9 +128,24 @@ export async function fetchPrComments(
     byKey.set(review.key, review);
   }
 
-  const next = new Date(nowMs - CURSOR_OVERLAP_MS).toISOString();
   const comments = [...byKey.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? -1 : a.updatedAt > b.updatedAt ? 1 : 0));
-  return { comments, cursors: { issues: next, pulls: next } };
+  return { comments, cursors: { issues: nextCursor(issueRows, cursors.issues), pulls: nextCursor(lineRows, cursors.pulls) } };
+}
+
+/**
+ * The next `since` of one list endpoint: the newest updated_at it returned, less the overlap. The clock is GitHub's, so a local
+ * clock that runs ahead or behind changes nothing. A read that returns nothing keeps the cursor it had.
+ */
+function nextCursor(rows: readonly GitHubRow[], previous: string | undefined): string | undefined {
+  let newest = '';
+  for (const row of rows) {
+    const at = row.updated_at ?? '';
+    if (at > newest) newest = at;
+  }
+  const newestMs = Date.parse(newest);
+  if (Number.isNaN(newestMs)) return previous;
+  const candidate = new Date(newestMs - CURSOR_OVERLAP_MS).toISOString();
+  return previous === undefined || candidate > previous ? candidate : previous;
 }
 
 function digestEvent(number: number, comments: readonly PrComment[]): PrWatchEvent {

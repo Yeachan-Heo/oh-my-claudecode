@@ -15,6 +15,8 @@ interface Script {
   checks: string;
   /** Issue comments. Served in pages of 100, like the API, so a comment past the first page is reachable. */
   comments: unknown[];
+  /** Reviews of the PR, served whole (the API has no since for them). */
+  reviews?: unknown[];
   rate: string;
   /** A host whose rate_limit endpoint answers with an error (a GitHub Enterprise host with the endpoint disabled). */
   rateDisabledHost?: string;
@@ -50,10 +52,14 @@ function scriptedGh(script: Script) {
     }
     if (joined.startsWith('pr checks ')) return { code: 0, stdout: script.checks, stderr: '' };
     if (/\/issues\/\d+\/comments/.test(joined)) {
+      // The API's since: only comments updated at or after the cursor.
+      const from = decodeURIComponent(/since=([^&]+)/.exec(joined)?.[1] ?? '');
+      const rows = script.comments.filter((row) => (row as { updated_at: string }).updated_at >= from);
       const page = Number(/page=(\d+)/.exec(joined)?.[1] ?? 1);
-      return { code: 0, stdout: JSON.stringify(script.comments.slice((page - 1) * 100, page * 100)), stderr: '' };
+      return { code: 0, stdout: JSON.stringify(rows.slice((page - 1) * 100, page * 100)), stderr: '' };
     }
-    if (/\/pulls\/\d+\/(comments|reviews)/.test(joined)) return { code: 0, stdout: '[]', stderr: '' };
+    if (/\/pulls\/\d+\/reviews/.test(joined)) return { code: 0, stdout: JSON.stringify(script.reviews ?? []), stderr: '' };
+    if (/\/pulls\/\d+\/comments/.test(joined)) return { code: 0, stdout: '[]', stderr: '' };
     throw new Error(`unexpected gh call: ${joined}`);
   }) as GhRunner;
   return { run, calls };
@@ -73,13 +79,13 @@ describe('runPrWatchCycle', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function context(run: GhRunner, overrides: Partial<PrWatchCycleContext['config']> = {}): PrWatchCycleContext {
+  function context(run: GhRunner, overrides: Partial<PrWatchCycleContext['config']> = {}, nowMs = 5_000_000): PrWatchCycleContext {
     return {
       root,
       config: { cycleMs: 60_000, limit: 30, budgetReserve: 200, ...overrides },
       runGh: run,
       headOf: async () => undefined,
-      nowMs: () => 5_000_000,
+      nowMs: () => nowMs,
       log: (entry) => { logged.push(entry); },
     };
   }
@@ -162,6 +168,44 @@ describe('runPrWatchCycle', () => {
     expect(events[0].summary).toContain('101 new');
     expect(events[0].summary).toContain('issuecomment-101');
     expect(gh.calls.some((c) => c.includes('page=2'))).toBe(true);
+  });
+
+  it('takes the comment cursor from GitHub times: a local clock an hour ahead still reads a comment written later', async () => {
+    const script: Script = { checks: '[]', comments: [commentRow(1, 'alice', 'first', stamp(1))], rate: RATE_OK, head: 'abc123' };
+    const gh = scriptedGh(script);
+    const state = createDaemonState();
+    const localClock = Date.parse(stamp(3600));
+    await runPrWatchCycle(context(gh.run, {}, localClock), state);
+    expect(claimPending('/w/app', 's1', root).map((e) => e.summary)).toEqual([expect.stringContaining('first')]);
+    script.comments.push(commentRow(2, 'bob', 'second', stamp(10)));
+    await runPrWatchCycle(context(gh.run, {}, localClock), state);
+    expect(claimPending('/w/app', 's1', root).map((e) => e.summary)).toEqual([expect.stringContaining('second')]);
+    expect(gh.calls).toContain(`api --hostname github.com repos/acme/app/issues/12/comments?since=${encodeURIComponent(stamp(-59))}&per_page=100&page=1`);
+  });
+
+  it('reads reviews: changes requested with no text is an event; a text-less comment and a pending review are not', async () => {
+    const review = (id: number, login: string, state: string, body: string) => ({
+      id,
+      html_url: `https://github.com/acme/app/pull/12#pullrequestreview-${id}`,
+      user: { login },
+      body,
+      state,
+      submitted_at: stamp(id),
+    });
+    const reviews = [
+      review(201, 'carol', 'CHANGES_REQUESTED', ''),
+      review(202, 'dave', 'COMMENTED', ''),
+      review(203, 'erin', 'PENDING', 'draft'),
+      review(204, 'frank', 'COMMENTED', 'looks good'),
+    ];
+    const gh = scriptedGh({ checks: '[]', comments: [], reviews, rate: RATE_OK, head: 'abc123' });
+    await runPrWatchCycle(context(gh.run), createDaemonState());
+    const events = claimPending('/w/app', 's1', root);
+    expect(events.map((e) => e.kind)).toEqual(['comments']);
+    expect(events[0].summary).toContain('carol');
+    expect(events[0].summary).toContain('frank');
+    expect(events[0].summary).not.toContain('dave');
+    expect(events[0].summary).not.toContain('erin');
   });
 
   it('polls a rotating window when more PRs are watched than the limit', async () => {

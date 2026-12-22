@@ -117,11 +117,13 @@ async function pollRecord(ctx: PrWatchCycleContext, record: PrWatchRecord): Prom
   const facts = await fetchPrFacts(record.url, ctx.runGh, record.binding.cwd);
   const localHead = await ctx.headOf(record.binding.cwd);
   const read: CommentRead | undefined = facts.state === 'OPEN'
-    ? await fetchPrComments(key, record.commentCursors, ctx.runGh, record.binding.cwd, ctx.nowMs())
+    ? await fetchPrComments(key, record.commentCursors, ctx.runGh, record.binding.cwd)
     : undefined;
   mutateRecord(key, (locked) => {
     const nowMs = ctx.nowMs();
     const { events, memory } = transitionPr(locked.number, locked, facts, { nowMs, localHead });
+    // Written before the comment state below: a later copy of the whole record would undo the cursors and keys set there.
+    Object.assign(locked, memory);
     if (read) {
       const gapExceeded = isGapExceeded(locked.lastPollMs, nowMs, ctx.config.cycleMs);
       const handled = new Set([...locked.postedCommentIds, ...locked.seenCommentKeys]);
@@ -130,7 +132,6 @@ async function pollRecord(ctx: PrWatchCycleContext, record: PrWatchRecord): Prom
       locked.seenCommentKeys = [...new Set([...locked.seenCommentKeys, ...read.comments.map((comment) => comment.key)])].slice(-SEEN_KEYS_KEEP);
     }
     locked.pending.push(...events);
-    Object.assign(locked, memory);
     locked.lastPollMs = nowMs;
   }, ctx.root);
 }
