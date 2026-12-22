@@ -55,7 +55,18 @@ vi.mock('../cleanup-manifest.js', async (importOriginal) => {
   };
 });
 vi.mock('../../../platform/process-utils.js', () => processIdentity);
-vi.mock('../action-runner.js', () => actionRunner);
+vi.mock('../action-runner.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../action-runner.js')>()),
+  ...actionRunner,
+}));
+vi.mock('../../../lib/presence.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/presence.js')>();
+  return { ...actual, readSessionEndPresence: vi.fn(async () => ({ state: 'active' as const, source: 'cmd' as const, idleSeconds: 3 })) };
+});
+vi.mock('../../../notifications/config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../notifications/config.js')>();
+  return { ...actual, getNotificationConfig: vi.fn(actual.getNotificationConfig) };
+});
 // executeSpawnNext must never reach the real spawn in tests; the self-heal test
 // asserts the backstop hands the enqueued chain to it.
 vi.mock('../spawn-next.js', async (importOriginal) => {
@@ -68,6 +79,8 @@ import { processSessionEndWorker, reconcileSessionEndJobs, workerEnvironment } f
 import { runnerEnvironment } from '../action-runner.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.js';
 import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
+import { readSessionEndPresence } from '../../../lib/presence.js';
+import { getNotificationConfig } from '../../../notifications/config.js';
 
 const directories: string[] = [];
 let previousHome: string | undefined;
@@ -612,10 +625,49 @@ describe('SessionEnd durable worker', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('records the worker presence reading in the manifest and gives the notification profile choice to index.ts', async () => {
+    vi.stubEnv('OMC_PRESENCE_GATE', '1');
+    vi.stubEnv('OMC_PRESENCE_SKIP_EVENTS', 'session-end');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_ACTIVE', 'at-desk');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_AWAY', 'away-profile');
+    vi.stubEnv('OMC_NOTIFY_PROFILE', '');
+    const real = await vi.importActual<typeof import('../index.js')>('../index.js');
+    actions.runSessionEndNotifications.mockImplementationOnce(real.runSessionEndNotifications);
+    const directory = project();
+    const sessionId = 'presence-reading-path';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndPresence).toHaveBeenCalledTimes(1);
+    expect(readSessionEndJob(directory, sessionId)?.presence).toMatchObject({ state: 'active', source: 'cmd' });
+    expect(getNotificationConfig).toHaveBeenCalledWith('at-desk');
+  });
+
+  it('reads no presence and chooses no profile while the presence switches are off', async () => {
+    vi.stubEnv('OMC_PRESENCE_GATE', '');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_ACTIVE', '');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_AWAY', '');
+    vi.stubEnv('OMC_NOTIFY_PROFILE', '');
+    const directory = project();
+    const sessionId = 'presence-switches-off';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndPresence).not.toHaveBeenCalled();
+    expect(readSessionEndJob(directory, sessionId)?.presence).toBeUndefined();
+    expect(getNotificationConfig).not.toHaveBeenCalled();
+  });
+
   describe('workerEnvironment()', () => {
     it('forwards the presence inputs to the worker and on to the notification runner', () => {
       const saved = process.env;
-      const presence = { OMC_PRESENCE_GATE: '1', OMC_PRESENCE_CMD: 'ssh laptop idle', SSH_AUTH_SOCK: '/tmp/ssh-agent.sock', TMUX: '/tmp/tmux-1000/default,1,0', DISPLAY: ':0' };
+      const presence = { OMC_PRESENCE_GATE: '1', OMC_PRESENCE_CMD: 'ssh laptop idle', SSH_AUTH_SOCK: '/tmp/ssh-agent.sock', TMUX: '/tmp/tmux-1000/default,1,0', DISPLAY: ':0', XAUTHORITY: '/run/user/1000/gdm/Xauthority' };
       process.env = { ...saved, ...presence };
       try {
         const worker = workerEnvironment();

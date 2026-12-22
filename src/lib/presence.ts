@@ -231,7 +231,7 @@ export function presenceSkipEvents(env: NodeJS.ProcessEnv = process.env): Readon
 /** Environment a process needs to take a presence reading: the switches, and the inputs of the tmux, X11 and ssh sources. Empty without a switch. */
 export function presenceEnvironmentKeys(env: NodeJS.ProcessEnv = process.env): string[] {
   if (!PRESENCE_ENVIRONMENT_KEYS.some((key) => env[key] !== undefined)) return [];
-  return [...PRESENCE_ENVIRONMENT_KEYS, "TMUX", "DISPLAY", ...(env.OMC_PRESENCE_CMD !== undefined ? ["SSH_AUTH_SOCK"] : [])];
+  return [...PRESENCE_ENVIRONMENT_KEYS, "TMUX", "DISPLAY", "XAUTHORITY", ...(env.OMC_PRESENCE_CMD !== undefined ? ["SSH_AUTH_SOCK"] : [])];
 }
 
 /** Whether a session-end action needs the job's reading: a profile choice without OMC_NOTIFY_PROFILE (callback, notification), or the gate on session-end (notification). */
