@@ -21,7 +21,7 @@ Run this after a change ships to bring the project's markdown back in line with 
 
 Use this mode when the change is not committed yet. The start point is the uncommitted work, not the base branch.
 
-1. Read the change: `git status --short`, then `git diff --stat`, then `git diff` for the files that matter. A new untracked file is part of the change; read it directly.
+1. Read the change: `git status --short`, then `git diff HEAD --stat`, then `git diff HEAD` for the files that matter. `git diff HEAD` also covers staged edits, which a bare `git diff` misses. A new untracked file is part of the change; read it directly.
 2. Derive the documentation impact from the diff: new or renamed commands and flags, `OMC_*` keys, default values, hooks, skills and agents. Map each one to its page with [references/surface-impact.md](references/surface-impact.md).
 3. Run the scanner command from Step 1 with `--base HEAD` appended, so no base lookup can fail, and with `--doc <page>` for every page that item 2 maps. The scanner reports a `--doc` page even past the 30-file cap, so the cap cannot hide it. Use only the `dirty`, `risky_sections` and `capped` fields of those pages. If the scanner rejects a `--doc` path, stop and report it. Ignore `stale`: it compares committed history with the base and cannot see uncommitted changes. The `warning` about an empty diff is expected in this mode and does not stop the run.
 4. A mapped doc with `dirty: true` belongs to someone else: name it in the report and do not edit it. A mapped doc with a heading in `risky_sections`: do not edit that section; Step 3 asks the user about it.

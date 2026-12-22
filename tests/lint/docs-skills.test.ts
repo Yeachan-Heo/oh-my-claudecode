@@ -74,6 +74,13 @@ describe('doc-sync --worktree mode', () => {
     expect(text.slice(text.indexOf('\n---\n', 4))).toContain('--worktree');
   });
 
+  it('reads the staged and unstaged change against HEAD', () => {
+    const text = readFileSync(join(DOC_SYNC_DIR, 'SKILL.md'), 'utf8');
+    expect(text).toContain('`git diff HEAD --stat`');
+    expect(text).toContain('`git diff HEAD`');
+    expect(text).not.toMatch(/`git diff(?: --stat)?`/);
+  });
+
   it('points its body to the surface-impact reference', () => {
     const text = readFileSync(join(DOC_SYNC_DIR, 'SKILL.md'), 'utf8');
     expect(text).toContain('references/surface-impact.md');
