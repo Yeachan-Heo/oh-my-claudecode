@@ -1,11 +1,14 @@
 /**
  * Memory bridge (PreToolUse): when a call reads the native memory folder of Claude Code, or calls another server's memory tool,
  * the observation index of the project is added to the context of that call. Calls of OMC's own tools are left out: they already
- * read the same store. Only with OMC_OBSERVATIONS=1.
+ * read the same store. Only with OMC_OBSERVATIONS=1. Each session gets the same index once, and again only when it changed.
  */
-import { sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, sep } from 'node:path';
 import { observationIndexLines } from './observation-index.mjs';
-import { observationsOn } from './observation-store.mjs';
+import { eventsDbPath, observationsOn } from './observation-store.mjs';
 
 export const BRIDGE_FRAME = [
   '<observation-evidence>',
@@ -15,6 +18,10 @@ const INDEX_MAX_BYTES = 9000;
 const OMC_TOOL_PREFIXES = ['mcp__plugin_oh-my-claudecode_', 'mcp__t__'];
 const PATH_FIELDS = ['file_path', 'path', 'notebook_path'];
 const MEMORY_TOOL = /^mcp__.+?__memory(_search)?$/;
+// A path named in a shell command is a whole word: it starts after a space, a quote, `=`, `(`, `:` or an operator (or the start
+// of the command), and it ends before a separator, a space, a quote, an operator or the end. So `/srv/notes-old` is not `/srv/notes`.
+const BEFORE_PATH = '(?:^|[\\s\'"=(:;|&<>])';
+const AFTER_PATH = '(?=$|[/\\s\'"`;|&)<>])';
 
 /** Whether the name is one of OMC's own tools. */
 export function isOmcTool(name) {
@@ -36,6 +43,10 @@ function underRoot(path, root) {
   return path === root || path.startsWith(base);
 }
 
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /** Whether a path is inside a native memory folder or a watched root. */
 export function isNativeMemoryPath(path, { env = process.env, claudeDir }) {
   const projects = nativeProjects(claudeDir);
@@ -43,11 +54,26 @@ export function isNativeMemoryPath(path, { env = process.env, claudeDir }) {
   return watchRoots(env).some((root) => underRoot(path, root));
 }
 
+// The shell spellings of the home folder (`~` at the start of a word, `$HOME`, `${HOME}`) become the folder itself.
+function expandHome(command, env) {
+  const home = (env.HOME || homedir()).replace(/\\/g, '/');
+  return command
+    .replace(/(^|[\s'"=(:;|&<>])~(?=\/|\\|$|[\s'"])/g, (_, before) => before + home)
+    .replace(/\$\{HOME\}|\$HOME(?![A-Za-z0-9_])/g, () => home);
+}
+
+// Whether the command names the folder or the file `path` (both separators read as `/`).
+function namesPath(text, path) {
+  const folder = path.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  return new RegExp(`${BEFORE_PATH}${escapeRegExp(folder)}${AFTER_PATH}`).test(text);
+}
+
 // Whether a shell command names a native memory folder: the folder path (with a project name and `memory`) or a watched root.
 function commandTouchesMemory(command, { env, claudeDir }) {
-  const projects = nativeProjects(claudeDir).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (new RegExp(`${projects}[^/\\s]+/memory`).test(command)) return true;
-  return watchRoots(env).some((root) => command.includes(root));
+  const text = expandHome(command, env).replace(/\\/g, '/');
+  const projects = escapeRegExp(nativeProjects(claudeDir).replace(/\\/g, '/'));
+  if (new RegExp(`${BEFORE_PATH}${projects}[^/\\s'"]+/memory${AFTER_PATH}`).test(text)) return true;
+  return watchRoots(env).some((root) => namesPath(text, root));
 }
 
 /** Whether the call should get the observation index: it touches a native memory folder or is another server's memory tool. */
@@ -60,11 +86,6 @@ export function wantsObservationContext({ toolName, toolInput, env = process.env
   return typeof input.command === 'string' && commandTouchesMemory(input.command, { env, claudeDir });
 }
 
-// The index is model text distilled from tool output, so its angle brackets are escaped: a title cannot close the frame.
-function escapeMarkup(text) {
-  return text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
 /**
  * The additional context of the call: the evidence frame and the observation index (at most 9000 bytes), or null when the call
  * does not qualify. `rows` are the observation rows, newest first; `reference` is the events database they come from. `claudeDir`
@@ -73,7 +94,29 @@ function escapeMarkup(text) {
 export function bridgeContext({ toolName, toolInput, env = process.env, claudeDir, rows, reference = '' }) {
   if (!wantsObservationContext({ toolName, toolInput, env, claudeDir })) return null;
   if (rows.length === 0) return null;
-  const safeRows = rows.map((row) => ({ ...row, type: escapeMarkup(String(row.type)), title: escapeMarkup(String(row.title)) }));
-  const index = observationIndexLines(safeRows, { maxBytes: INDEX_MAX_BYTES, reference });
+  const index = observationIndexLines(rows, { maxBytes: INDEX_MAX_BYTES, reference });
   return `${BRIDGE_FRAME}\n${index}\n</observation-evidence>`;
+}
+
+/**
+ * Whether the context is new for its session: the same block is added once per session, and again only when it changed. The digest
+ * of the last block of each session is kept in the observation state folder. Without a session id nothing is kept and the block
+ * is always new.
+ */
+export function isNewBridgeContext({ omcRoot, sessionId, context }) {
+  if (typeof sessionId !== 'string' || sessionId === '') return true;
+  const digest = createHash('sha256').update(context).digest('hex');
+  const record = join(dirname(eventsDbPath(omcRoot)), `bridge-${createHash('sha256').update(sessionId).digest('hex').slice(0, 32)}.txt`);
+  try {
+    if (readFileSync(record, 'utf8') === digest) return false;
+  } catch {
+    // No record yet: the block is new.
+  }
+  try {
+    mkdirSync(dirname(record), { recursive: true });
+    writeFileSync(record, digest);
+  } catch {
+    // Without the record the block is added again on the next call.
+  }
+  return true;
 }
