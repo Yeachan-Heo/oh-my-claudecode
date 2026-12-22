@@ -1,10 +1,14 @@
 /**
  * Collects the memory set of a project into bundle elements: the custom notes and user directives of the project memory, the wiki
  * pages, the project skills, the notepad, and (with the events database) the observations and summaries.
+ *
+ * Text leaves the project masked: private blocks are removed and the known credential shapes are replaced. An element's id is derived
+ * from its masked text, so the same element has the same id on every device and in every import.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { join, resolve, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
@@ -13,20 +17,38 @@ import type { WikiPage } from '../../hooks/wiki/types.js';
 import { getOmcRoot, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
+  eventsDbPath,
   observationRows,
+  observationStoreUnavailableReason,
   openEvents,
-  sanitizeText,
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
-import { type BundleElement, KIND_DIR, renderConcept, refreshBundleIndex, sha256 } from './bundle.js';
+import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
+import { type BundleElement, KIND_DIR, refreshBundleIndex, renderConcept, sha256 } from './bundle.js';
+
+const { maskSpecific } = createRequire(import.meta.url)('../../../scripts/provider/lib/redact.cjs') as {
+  maskSpecific: (text: string) => string;
+};
 
 /** Observations and summaries read from the events database in one export. */
 const EVENT_ROW_LIMIT = 100_000;
+
+export interface CollectOptions {
+  /** Mask the text of the elements (default true). The conflict copies of a sync keep the unmasked local text. */
+  masked?: boolean;
+  /** Read the observations and summaries (default true). */
+  events?: boolean;
+}
 
 /** The ISO time of a stored time (epoch milliseconds or an ISO string); the epoch when it cannot be read. */
 export function isoOf(value: unknown): string {
   const ms = typeof value === 'number' ? value : Date.parse(String(value));
   return Number.isFinite(ms) ? new Date(ms).toISOString() : new Date(0).toISOString();
+}
+
+/** The text as it leaves the project: private blocks removed, then the known credential shapes masked. */
+export function maskBundleText(text: string): string {
+  return maskSpecific(stripPrivate(String(text ?? '')));
 }
 
 /**
@@ -37,14 +59,24 @@ export function noteId(entry: Pick<CustomNote, 'timestamp' | 'category' | 'conte
   return `note-${sha256(`${entry.timestamp}\n${entry.category}\n${entry.content}`).slice(0, 12)}`;
 }
 
+/** The id of a note as the bundle sees it: derived from its masked text. */
+export function noteElementId(entry: Pick<CustomNote, 'timestamp' | 'category' | 'content'>): string {
+  return noteId({ ...entry, content: maskBundleText(entry.content) });
+}
+
 export function directiveElementId(directive: UserDirective): string {
   return `dir-${directiveId(directive).replace(/[^A-Za-z0-9_-]/g, '-')}`;
+}
+
+/** The id of a directive as the bundle sees it: derived from its masked text. */
+export function directiveBundleId(directive: UserDirective): string {
+  return directiveElementId({ ...directive, directive: maskBundleText(directive.directive) });
 }
 
 function noteElement(entry: CustomNote): BundleElement {
   return {
     kind: 'note',
-    id: noteId(entry),
+    id: noteElementId(entry),
     updated: isoOf(entry.timestamp),
     body: entry.content,
     meta: { timestamp: entry.timestamp, source: entry.source, category: entry.category },
@@ -54,7 +86,7 @@ function noteElement(entry: CustomNote): BundleElement {
 function directiveElement(directive: UserDirective): BundleElement {
   return {
     kind: 'directive',
-    id: directiveElementId(directive),
+    id: directiveBundleId(directive),
     updated: isoOf(directive.timestamp),
     body: directive.directive,
     meta: { ...directive },
@@ -75,8 +107,21 @@ function fileTime(path: string): string {
   return statSync(path).mtime.toISOString();
 }
 
+/** The folder of the project skills. */
+export function skillsDirOf(projectRoot: string): string {
+  return join(getOmcRoot(projectRoot), 'skills');
+}
+
+/** The file of the skill with this id. Throws when the id would place it outside the skills folder. */
+export function skillPathOf(projectRoot: string, id: string): string {
+  const dir = resolve(skillsDirOf(projectRoot));
+  const path = resolve(dir, `${id}.md`);
+  if (!path.startsWith(`${dir}${sep}`)) throw new Error(`skill id "${id}" points outside the skills folder`);
+  return path;
+}
+
 function skillElements(projectRoot: string): BundleElement[] {
-  const dir = join(projectRoot, '.omc', 'skills');
+  const dir = skillsDirOf(projectRoot);
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((name) => name.endsWith('.md'))
@@ -94,8 +139,10 @@ function notepadElement(projectRoot: string): BundleElement | null {
 }
 
 function observationElements(omcRoot: string): BundleElement[] {
+  // No events database means no observations. A database that cannot be read is an error: exporting without it would look complete.
+  if (!existsSync(eventsDbPath(omcRoot))) return [];
   const db = openEvents(omcRoot, { create: false });
-  if (!db) return [];
+  if (!db) throw new Error(`the observations cannot be read: ${observationStoreUnavailableReason() ?? 'unknown reason'}`);
   try {
     const observations: BundleElement[] = observationRows(db, EVENT_ROW_LIMIT).map((row) => ({
       kind: 'observation' as const,
@@ -126,9 +173,9 @@ function observationElements(omcRoot: string): BundleElement[] {
   }
 }
 
-/** The text fields of an element with secrets masked, at any depth of its meta. */
+/** The text fields of an element masked, at any depth of its meta. */
 function maskValue(value: unknown): unknown {
-  if (typeof value === 'string') return sanitizeText(value);
+  if (typeof value === 'string') return maskBundleText(value);
   if (Array.isArray(value)) return value.map(maskValue);
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, maskValue(child)]));
@@ -137,22 +184,23 @@ function maskValue(value: unknown): unknown {
 }
 
 export function maskElement(element: BundleElement): BundleElement {
-  return { ...element, body: sanitizeText(element.body), meta: maskValue(element.meta) as Record<string, unknown> };
+  return { ...element, body: maskBundleText(element.body), meta: maskValue(element.meta) as Record<string, unknown> };
 }
 
-/** Every element of the memory set of `projectRoot`, masked. Order: notes, directives, wiki, skills, notepad, observations. */
-export async function collectElements(projectRoot: string): Promise<BundleElement[]> {
+/** Every element of the memory set of `projectRoot`. Order: notes, directives, wiki, skills, notepad, observations. */
+export async function collectElements(projectRoot: string, options: CollectOptions = {}): Promise<BundleElement[]> {
   const memory = await loadProjectMemory(projectRoot);
   const pages = await readAllPages(projectRoot);
   const notepad = notepadElement(projectRoot);
-  return [
+  const elements: BundleElement[] = [
     ...(memory?.customNotes ?? []).map(noteElement),
     ...(memory?.userDirectives ?? []).map(directiveElement),
     ...pages.map(wikiElement),
     ...skillElements(projectRoot),
     ...(notepad ? [notepad] : []),
-    ...observationElements(getOmcRoot(projectRoot)),
-  ].map(maskElement);
+    ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
+  ];
+  return options.masked === false ? elements : elements.map(maskElement);
 }
 
 /**

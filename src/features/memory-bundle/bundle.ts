@@ -24,6 +24,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 
 /** The OKF version the bundle declares in every index. */
 export const BUNDLE_OKF_VERSION = '1';
@@ -61,6 +62,22 @@ export const CONCEPT_DIRS: readonly string[] = ['notes', 'directives', 'wiki', '
 export function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
+
+/** JSON with the keys of every object in sorted order, so equal values give equal text whatever order they were built in. */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, child: unknown) => {
+    if (child === null || typeof child !== 'object' || Array.isArray(child)) return child;
+    return Object.fromEntries(Object.entries(child as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  });
+}
+
+/** The version of an element: its body and meta. Two elements with the same version are the same element. */
+export function versionOf(element: Pick<BundleElement, 'body' | 'meta'>): string {
+  return sha256(canonicalJson({ body: element.body, meta: element.meta }));
+}
+
+/** The file that marks a bundle folder while it is being written. An interrupted write leaves it, and lint refuses that bundle. */
+export const STAGING_MARKER = 'bundle.staging';
 
 /** Whether a bundle path is a concept file: `<folder>/<name>.md` in a concept folder, not an index or the log. */
 export function isConceptPath(path: string): boolean {
@@ -225,6 +242,7 @@ function managedFiles(dir: string): string[] {
  */
 export function writeBundleDir(dir: string, files: Map<string, string>): { written: number; unchanged: number } {
   mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, STAGING_MARKER), '');
   let written = 0;
   let unchanged = 0;
   for (const [path, text] of files) {
@@ -234,12 +252,13 @@ export function writeBundleDir(dir: string, files: Map<string, string>): { writt
       continue;
     }
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, text);
+    atomicWriteFileSync(target, text);
     written++;
   }
   for (const path of managedFiles(dir)) {
     if (!files.has(path)) unlinkSync(join(dir, ...path.split('/')));
   }
+  unlinkSync(join(dir, STAGING_MARKER));
   return { written, unchanged };
 }
 

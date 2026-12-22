@@ -4,7 +4,16 @@
  */
 import { BUNDLE_OKF_VERSION, CONCEPT_DIRS, corpusDigest, isConceptPath, parseDocument, sha256 } from './bundle.js';
 
-export type LintCode = 'index_missing' | 'okf_version' | 'frontmatter' | 'staging' | 'edited_since_export' | 'index_listing' | 'drift';
+export type LintCode =
+  | 'index_missing'
+  | 'okf_version'
+  | 'frontmatter'
+  | 'staging'
+  | 'edited_since_export'
+  | 'index_listing'
+  | 'drift'
+  | 'bad_id'
+  | 'duplicate_id';
 
 export interface LintIssue {
   code: LintCode;
@@ -77,6 +86,7 @@ export function lintBundle(files: Map<string, string>, options: { strict?: boole
     }
   }
 
+  const seen = new Set<string>();
   for (const path of [...files.keys()].filter(isConceptPath).sort()) {
     try {
       const { data, body } = parseDocument(files.get(path) ?? '');
@@ -85,6 +95,18 @@ export function lintBundle(files: Map<string, string>, options: { strict?: boole
         add('frontmatter', 'critical', path, 'the omc block is missing or names no known kind');
         continue;
       }
+      // The id is the file name of the concept. A separator, '..' or NUL in it would let an import write outside its folder.
+      const name = path.slice(path.indexOf('/') + 1, -'.md'.length);
+      if (omc.id === '' || /[\\/\0]/.test(omc.id) || omc.id.includes('..') || omc.id !== name) {
+        add('bad_id', 'critical', path, `omc.id "${omc.id}" is not the file name of this concept`);
+        continue;
+      }
+      const key = `${omc.kind}:${omc.id}`;
+      if (seen.has(key)) {
+        add('duplicate_id', 'critical', path, `another concept of this bundle has the id ${key}`);
+        continue;
+      }
+      seen.add(key);
       if (omc.content_sha256 !== sha256(body)) {
         add('edited_since_export', 'warning', path, 'the body changed after the export');
       }

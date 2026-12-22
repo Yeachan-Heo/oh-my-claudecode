@@ -2,7 +2,7 @@
  * `omc memory export|lint|import` - the portable memory bundle (features/memory-bundle). Each command returns its exit code.
  */
 import { randomUUID } from 'node:crypto';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import {
@@ -22,13 +22,15 @@ import {
   watchRootsFromEnv,
   writeBundleDir,
 } from '../../features/memory-bundle/index.js';
+import { resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The project of a command: the root of the working tree that holds the directory, so a command run from a subdirectory finds the same state. */
 function projectRootOf(project: string | undefined): string {
-  return resolve(project ?? process.cwd());
+  return resolveToWorktreeRoot(resolve(project ?? process.cwd()));
 }
 
 /** Reads a bundle given as a directory or as the one-file JSON form. Throws when there is nothing there. */
@@ -36,6 +38,18 @@ function readBundleTarget(target: string): Map<string, string> {
   const path = resolve(target);
   const stat = statSync(path);
   return stat.isFile() ? bundleFromJson(readFileSync(path, 'utf8')) : readBundleDir(path);
+}
+
+/** The bundle id in the root index of a bundle folder, or null when the files hold no bundle id. */
+function bundleIdOf(files: Map<string, string>): string | null {
+  const line = files.get('index.md')?.split('\n').find((text) => text.startsWith('bundle_id: '));
+  if (line === undefined) return null;
+  try {
+    const id = JSON.parse(line.slice('bundle_id: '.length)) as unknown;
+    return typeof id === 'string' && id !== '' ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface MemoryExportOptions {
@@ -48,12 +62,17 @@ export interface MemoryExportOptions {
 export async function memoryExportCommand(options: MemoryExportOptions): Promise<number> {
   try {
     if (options.out === undefined && options.jsonFile === undefined) throw new Error('give --out <dir> or --json-file <file>');
-    const bundleId = randomUUID();
+    // An export into a bundle folder keeps that folder's bundle id, so the journal of the imports of its earlier export still applies.
+    const out = options.out === undefined ? undefined : resolve(options.out);
+    const existing = out !== undefined && existsSync(out) ? readBundleDir(out) : new Map<string, string>();
+    const priorId = bundleIdOf(existing);
+    if (existing.size > 0 && priorId === null) throw new Error(`${out} holds files that are not a memory bundle; give an empty folder`);
+    const bundleId = priorId ?? randomUUID();
     const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId });
     if (options.jsonFile !== undefined) {
       writeFileSync(resolve(options.jsonFile), bundleToJson(files), { mode: 0o600 });
     } else {
-      writeBundleDir(resolve(options.out as string), files);
+      writeBundleDir(out as string, files);
     }
     const concepts = [...files.keys()].filter(isConceptPath).length;
     console.log(`exported ${concepts} concepts (bundle ${bundleId})`);
@@ -243,6 +262,7 @@ export async function memoryImportCommand(target: string, options: MemoryImportO
       return report.code;
     }
     for (const issue of report.lint.issues) console.log(`warning ${issue.code} ${issue.path}: ${issue.message}`);
+    for (const warning of report.warnings) console.error(`warning: ${warning}`);
     if (options.dryRun === true) {
       console.log(`would write ${report.wouldWrite}, unchanged ${report.unchanged}`);
     } else {
@@ -277,6 +297,7 @@ export async function memorySyncCommand(options: MemorySyncOptions): Promise<num
     for (const pulled of report.pulled) {
       console.log(`pulled ${pulled.device}: ${pulled.written} written, ${pulled.unchanged} unchanged, ${pulled.conflicts} conflicts`);
     }
+    for (const warning of report.warnings) console.error(`warning: ${warning}`);
     for (const rejected of report.rejected) console.error(`rejected ${rejected.device}: ${rejected.reason}`);
     if (report.pushed > 0) console.log(`pushed ${report.pushed} files`);
     console.log(`changed ${report.changed}`);
