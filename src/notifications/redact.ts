@@ -205,13 +205,23 @@ interface KeyShapeTables {
 }
 
 function isSkippable(c: string | undefined): boolean {
-  return c === '"' || c === "'" || c === '[' || c === ']';
+  return c === '"' || c === "'" || c === '[' || c === ']' || c === '\\';
+}
+
+/** The longest run of backslashes read as the escapes of a quote inside a JSON string (`\"`, `\\"`, ...). */
+const JSON_ESCAPE_MAX = 8;
+
+/** How many backslashes stand before a quote at `from` (0 when a quote does not follow them, or the run is too long). */
+function jsonQuoteDepth(input: string, from: number): number {
+  let k = from;
+  while (k < input.length && input[k] === '\\' && k - from < JSON_ESCAPE_MAX) k++;
+  return k > from && input[k] === '"' ? k - from : 0;
 }
 
 /**
- * The positions of the separators (`=` or `:`) that can belong to the NAME that ends at `from`. Quotes, `]` and
- * `[index]` parts of any length may stand between the name and the separator, and spaces and tabs may stand
- * anywhere between those parts (`NAME ["a"] ["b"] = x`). A `[` is read both ways: as the start of an index,
+ * The positions of the separators (`=` or `:`) that can belong to the NAME that ends at `from`. Quotes, backslashes
+ * (the escaped quote of a JSON string), `]` and `[index]` parts of any length may stand between the name and the
+ * separator, and spaces and tabs may stand anywhere between those parts (`NAME ["a"] ["b"] = x`). A `[` is read both ways: as the start of an index,
  * which is jumped over up to the next `]`, and as an ordinary character, so that an index that swallows the
  * separator (`PASSWORD[=x ]`) cannot hide it. A `[` followed by a quoted key is also read as an index that
  * ends at the first `]` after the closing quote, so a `]` inside the key (`CREDENTIALS["a]b"]=x`) does not end
@@ -310,7 +320,10 @@ function valueEnds(input: string, quote: string, escapes: boolean = quote === '"
  *   quotes and `[index]` parts between it, and the spaces and tabs around them, have no length limit (see
  *   separatorsAfter).
  *   A quoted value runs to the matching quote on the same line, or to the end of the line when the quote is
- *   missing (a truncated preview); see valueEnds for escapes and for where a bare value ends.
+ *   missing (a truncated preview); see valueEnds for escapes and for where a bare value ends. Blanks and the rest
+ *   of an operator (`:=`, `=>`, `==`) after the separator are skipped, and a value in a JSON string (`\"value\"`,
+ *   or `\\"value\\"` nested one level deeper, up to JSON_ESCAPE_MAX backslashes) ends before the backslashes of its
+ *   closing quote.
  *
  * Every word boundary is examined on its own, by all three rules, so that nothing a rule has already matched
  * can hide a later one: a value can contain the name of another assignment (a quote that opens the next value
@@ -331,12 +344,18 @@ function keyShapeRanges(input: string): MaskRange[] {
     if (nameEnd >= 0) {
       for (const separator of separatorsAfter(input, nameEnd, tables)) {
         let valueStart = separator + 1;
-        while (valueStart < n && (input[valueStart] === ' ' || input[valueStart] === '\t')) valueStart++;
+        while (valueStart < n && ' \t=:>'.includes(input[valueStart])) valueStart++; // blanks, and the rest of an operator (:=, =>, ==)
         const quote = input[valueStart] === '"' || input[valueStart] === "'" ? input[valueStart] : '';
+        const depth = quote ? 0 : jsonQuoteDepth(input, valueStart); // a value inside a JSON string: \"value\", \\"value\\"
+        const jsonQuote = depth > 0;
         if (quote) valueStart++;
-        let table = tables.ends.get(quote);
-        if (!table) tables.ends.set(quote, (table = valueEnds(input, quote)));
-        if (table[valueStart] > valueStart) ranges.push([valueStart, table[valueStart], MASK]);
+        else if (jsonQuote) valueStart += depth + 1;
+        const key = jsonQuote ? '\\"' : quote;
+        let table = tables.ends.get(key);
+        if (!table) tables.ends.set(key, (table = jsonQuote ? valueEnds(input, '"', false) : valueEnds(input, quote)));
+        let end = table[valueStart];
+        while (jsonQuote && end > valueStart && input[end - 1] === '\\') end--; // the backslashes of the closing quote stay visible
+        if (end > valueStart) ranges.push([valueStart, end, MASK]);
       }
     }
     if (i >= keySkipUntil) {

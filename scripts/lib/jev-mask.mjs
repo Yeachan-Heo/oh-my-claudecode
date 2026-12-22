@@ -27,8 +27,8 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
   // whole is read once more, which only adds masking.
   return maskRules(maskPrivateKeys(maskSplitValues(text)), [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
-    // URL credentials, headers, flags and the word rules that need a marker:
-    [/(\/\/[^/\s:@]+:)[^/\s@]+(?=@)/g],
+    // URL credentials (a function rule: urlPasswordParts reads the password in one scan), headers, flags and the word rules that need a marker:
+    [urlPasswordParts],
     [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
     // Any other scheme (Bot, Digest, ...) goes with its credential: the scheme word is not kept, so a raw value followed by words is masked whole.
     [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))(?!(?:bearer|basic|token)[ \t])[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+/gi],
@@ -64,12 +64,13 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
 
 /**
  * Private key blocks only: a PEM, PGP (`PRIVATE KEY BLOCK`) or SSH2 (`---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`) one, with
- * 4 or 5 hyphens, the type being words of letters and digits (a run of them stops at a double hyphen, so the rule stays linear),
+ with 4 or 5 hyphens, the type being any capitals, digits, spaces and single hyphens (a hyphen never comes twice, so the type cannot
+  * run into the closing hyphens; the type has no length limit: its spaces and capitals are one loop of a class and each hyphen is one step of the outer loop, so the scan stays linear and within the regex stack),
  * to their END line or the end of the text, keeping both header lines so a second pass
  * changes nothing: the first step of maskSecrets, also for a caller that drops lines before masking.
  */
 export function maskPrivateKeys(text) {
-  return String(text ?? '').replace(/(-{4,5} ?BEGIN +(?:[A-Z0-9]+(?: +|-))*[A-Z0-9]*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END +(?:[A-Z0-9]+(?: +|-))*[A-Z0-9]*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2');
+  return String(text ?? '').replace(/(-{4,5} ?BEGIN [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2');
 }
 
 // Field names in other languages. This list is the one source of every rule that reads a name: the word that is a key of its own
@@ -137,7 +138,7 @@ const NAMED_VALUE = new RegExp(String.raw`((?:api[_-]?key|access[_-]?key|client[
 // value rules read it (their whitespace crosses the line break), so this rule reads only the rest. Linear: every line is read once.
 const SPLIT_BREAK = /(\r\n?|[\n\u0085\u2028\u2029]|(?<!\\)\\+(?:(?:r\\+)?[nr]|u(?:00(?:0[a-dA-D]|85)|202[89])))/;
 const SPLIT_KEYWORD = String.raw`(?=[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?))[A-Za-z0-9_]+`;
-const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
+const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:(?!\\+$)[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
 const SPLIT_NOT_VALUE = /^[^\S\n]*(?:#{1,6}(?:\s|$)|-{3,}|[A-Za-z][A-Za-z0-9_.-]*:(?:\s|$))/;
 const SPLIT_VALUE_RUN = /[^\s"'&;|()]+/g;
 const SPLIT_VALUE_WORD = /[\p{L}\p{N}]/u;
@@ -179,16 +180,83 @@ function maskSplitValues(text, name = SPLIT_NAME) {
 // `p\u0061ssword`. A key starts after a whitespace escape (`\n`, `\t`, `\r`, `\f` or `\u0020`) as after a space.
 const KEY_ESCAPE = String.raw`\\+u(?!(?:${WS_CODES}))[0-9a-fA-F]{4}`;
 const KEY_CHAR = String.raw`[^\s\x00-\x2c\x2e\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\x7f]`;
-const ESCAPED_KEY = new RegExp(String.raw`(?:(?<!${KEY_CHAR}|\\)|(?<=\\+(?:[ntrf]|u(?:${WS_CODES}))))((?=(?:${KEY_CHAR}|${KEY_ESCAPE})*${KEY_ESCAPE})(?:${KEY_CHAR}|${KEY_ESCAPE})+)((?:\\*["'])?${WS}*[:=]${WS}*(?:\\*["'])?)`, 'g');
+const KEY_CHAR_AT = new RegExp(KEY_CHAR);
+const KEY_ESCAPE_AT = new RegExp(KEY_ESCAPE, 'y');
+const KEY_SEPARATOR_AT = new RegExp(String.raw`(?:\\*["'])?${WS}*[:=]${WS}*(?:\\*["'])?`, 'y');
+const WS_ESCAPE_END = new RegExp(String.raw`\\+(?:[ntrf]|u(?:${WS_CODES}))$`);
+const WS_ESCAPE_AT = new RegExp(String.raw`\\+(?:[ntrf]|u(?:${WS_CODES}))`, 'y');
+// A key starts where no key character and no backslash comes before it, or where a whitespace escape ends: the lookbehind of the key
+// reading, checked on the characters before the start.
+function keyStartsAt(source, at) {
+  if (at === 0) return true;
+  const before = source[at - 1];
+  if (before === '\\') return false;
+  if (!KEY_CHAR_AT.test(before)) return true;
+  return WS_ESCAPE_END.test(source.slice(Math.max(0, at - 8), at));
+}
+// The run of key characters and escapes that starts at `at`: where it ends, and whether an escape is in it.
+function keyRunAt(source, at) {
+  let end = at;
+  let escaped = false;
+  while (end < source.length) {
+    if (KEY_CHAR_AT.test(source[end])) {
+      end++;
+    } else if (source[end] === '\\') {
+      KEY_ESCAPE_AT.lastIndex = end;
+      if (!KEY_ESCAPE_AT.test(source)) break;
+      end = KEY_ESCAPE_AT.lastIndex;
+      escaped = true;
+    } else {
+      break;
+    }
+  }
+  return { end, escaped };
+}
+// The keys that hold a JSON escape, each with the separator after it: { index, key, length }. The text is read once, from start to end,
+// without a regular expression that repeats over a run: a run of many characters overflowed the regex stack. A whitespace escape ends
+// the run before it (a key after `\n` or `\u0020` starts after it), so the scan skips it and starts a run there.
+function escapedKeys(source) {
+  const keys = [];
+  let at = 0;
+  while (at < source.length) {
+    const ch = source[at];
+    if (ch === '\\') {
+      KEY_ESCAPE_AT.lastIndex = at;
+      if (!KEY_ESCAPE_AT.test(source)) {
+        // Not an escape of a key: a whitespace escape is skipped, and any other run of backslashes starts no key.
+        WS_ESCAPE_AT.lastIndex = at;
+        if (WS_ESCAPE_AT.test(source)) at = WS_ESCAPE_AT.lastIndex;
+        else while (source[at] === '\\') at++;
+        continue;
+      }
+    } else if (!KEY_CHAR_AT.test(ch)) {
+      at++;
+      continue;
+    }
+    const { end, escaped } = keyRunAt(source, at);
+    if (escaped && keyStartsAt(source, at)) {
+      KEY_SEPARATOR_AT.lastIndex = end;
+      const separator = KEY_SEPARATOR_AT.exec(source);
+      if (separator) {
+        keys.push({ index: at, key: source.slice(at, end), length: end - at + separator[0].length });
+        at = end + separator[0].length;
+        continue;
+      }
+    }
+    // Positions inside the run start no key, so the scan goes on at the end of the run.
+    at = end;
+  }
+  return keys;
+}
 const FIELD_VALUE_AT = new RegExp(FIELD_VALUE, 'y');
 // The masked part (from, to, replacement) of the value of each field whose escaped key names a secret.
 function keyParts(source) {
   const parts = [];
   // A key that starts inside a value that is masked already is masked with it, so each value is read once.
   let masked = 0;
-  for (const m of source.matchAll(ESCAPED_KEY)) {
-    if (m.index < masked || !secretPairName(m[1])) continue;
-    FIELD_VALUE_AT.lastIndex = m.index + m[0].length;
+  for (const m of escapedKeys(source)) {
+    if (m.index < masked || !secretPairName(m.key)) continue;
+    FIELD_VALUE_AT.lastIndex = m.index + m.length;
     const value = FIELD_VALUE_AT.exec(source);
     if (!value) continue;
     masked = FIELD_VALUE_AT.lastIndex;
@@ -295,6 +363,36 @@ function unquoted(value, quote) {
   return value.slice(quote.length, end);
 }
 
+// The password of a URL with credentials (`scheme://user:password@host`), read in one scan. A regular expression that repeats a group
+// over the password overflows the regex stack on a password with many slashes, so the scan reads it character by character. A `//`
+// starts a URL; its user is the run up to the first `/`, whitespace, `:` or `@`, and that run must end in a `:`. The password runs to the
+// last `@` before the next whitespace or `//`, and it is masked when it is not empty. The scan goes on at that `@`, or after the `//` of
+// a URL that does not match.
+const URL_USER_STOP = /[/\s:@]/;
+const URL_SPACE = /\s/;
+function urlPasswordParts(source) {
+  const parts = [];
+  let at = source.indexOf('//');
+  while (at >= 0) {
+    let j = at + 2;
+    while (j < source.length && !URL_USER_STOP.test(source[j])) j++;
+    let next = -1;
+    if (source[j] === ':') {
+      const from = j + 1;
+      let end = from;
+      while (end < source.length && !URL_SPACE.test(source[end]) && !(source[end] === '/' && source[end + 1] === '/')) end++;
+      let last = end - 1;
+      while (last >= from && source[last] !== '@') last--;
+      if (last > from) {
+        parts.push([from, last, '***']);
+        next = last;
+      }
+    }
+    at = source.indexOf('//', next >= 0 ? next : at + 1);
+  }
+  return parts;
+}
+
 // Applies the rules to one text, and then once more to what it made (a value that only shows once the first value of a field is
 // masked, as in `key: a'= b`, is found by the second pass, which only adds masking). A rule is [pattern, keep, replacement]: each
 // match of the pattern keeps its first `keep` characters (by default its first group) and the rest is replaced; a rule that keeps all of
@@ -310,6 +408,10 @@ function maskRules(source, rules, lastRules) {
 function maskParts(source, rules, scan) {
   const parts = [];
   for (const [pattern, keep = (m) => m[1].length, replacement = '***'] of rules) {
+    if (typeof pattern === 'function') { // a rule that is a function of the text returns its parts (urlPasswordParts)
+      for (const part of pattern(source)) parts.push(part);
+      continue;
+    }
     for (const m of source.matchAll(pattern)) {
       const from = m.index + (typeof keep === 'function' ? keep(m) : keep);
       const to = m.index + m[0].length;
@@ -400,7 +502,7 @@ export { maskSplitValues };
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
 // across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
 const HIGH_CONFIDENCE_RULES = [
-  [/(\/\/[^/\s:@]+:)[^/\s@]+(?=@)/g],
+  [urlPasswordParts],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))(?!(?:bearer|basic|token)[ \t])[A-Za-z][A-Za-z0-9._-]*[ \t]+[^\s"']+/gi],
   [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],
@@ -409,11 +511,11 @@ const HIGH_CONFIDENCE_RULES = [
   [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:[ \t]+|=)["']?)[^\s"']+/gi],
   [/(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]*?)(?:([ \t]-p)[^\s"']+|(?=[\n|;&]|$))/g, (m) => m[1].length + (m[2]?.length ?? Infinity)],
   [/(\bsshpass[ \t]+-p[ \t]*["']?)[^\s"']+/g],
-  [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g],
-  [/\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
-  [/\b((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g],
-  [/\b(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, 4],
+  [/(?<![A-Za-z0-9])(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g],
+  [/(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
+  [/(?<![A-Za-z0-9])((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g],
+  [/(?<![A-Za-z0-9])(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g],
+  [/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, 4],
   [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
   // An environment assignment: the name is upper case and holds one of the credential words; the value is the rest of the line.
   // The keyword is found by a lookahead first: a name without one is read once, and a run with many keywords is not read again from each.
