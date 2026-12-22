@@ -28,6 +28,7 @@ import {
   collectElements,
   directiveBundleId,
   maskBundleText,
+  maskValue,
   noteElementId,
   skillPathOf,
   skillSegmentsOf,
@@ -129,9 +130,9 @@ function noteMatches(live: CustomNote, incoming: CustomNote): boolean {
     && maskBundleText(live.content) === incoming.content;
 }
 
-/** Whether a live directive holds the bundle's directive, the live text masked the way the bundle masks it. */
+/** Whether a live directive holds the bundle's directive, every live field masked the way the bundle masks it (the context too). */
 function directiveMatches(live: UserDirective, incoming: UserDirective): boolean {
-  return canonicalJson({ ...live, directive: maskBundleText(live.directive) }) === canonicalJson(incoming);
+  return canonicalJson(maskValue(live)) === canonicalJson(incoming);
 }
 
 /** Applies the note and directive elements to the project memory. Returns the outcome of each and whether the memory changed. */
@@ -228,16 +229,20 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
       toWrite.push({ filename, frontmatter, content: element.body });
       continue;
     }
-    // A live body that masks to the bundle's body stays as it is: its private block or secret is not replaced by the masked form.
+    // A live body or frontmatter that masks to the bundle's stays as it is: its private block or secret is not replaced by the masked form.
     const sameBody = maskBundleText(live.content) === element.body;
-    const sameFrontmatter = serializePage({ filename, frontmatter: live.frontmatter, content: '' })
+    const sameFrontmatter = serializePage({ filename, frontmatter: maskValue(live.frontmatter) as WikiPageFrontmatter, content: '' })
       === serializePage({ filename, frontmatter, content: '' });
     if (sameBody && sameFrontmatter) {
       outcome.set(key, 'unchanged');
       continue;
     }
     outcome.set(key, 'updated');
-    toWrite.push({ filename, frontmatter, content: sameBody ? live.content : element.body });
+    toWrite.push({
+      filename,
+      frontmatter: sameFrontmatter ? live.frontmatter : frontmatter,
+      content: sameBody ? live.content : element.body,
+    });
   }
   if (!dryRun && toWrite.length > 0) {
     withWikiLock(projectRoot, () => {

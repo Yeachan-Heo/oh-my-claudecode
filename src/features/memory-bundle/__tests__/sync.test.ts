@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memorySyncCommand } from '../../../cli/commands/memory-bundle.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { readAllPages, writePage } from '../../../hooks/wiki/storage.js';
-import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { note, tempDir, writeProjectMemory } from './test-helpers.js';
+import { getOmcRoot, getWorktreeNotepadPath } from '../../../lib/worktree-paths.js';
+import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 /** The skill files of a project under its two skill folders, as paths from the project root. */
 function skillFiles(project: string): string[] {
@@ -196,5 +196,141 @@ describe('omc memory sync', () => {
     const newId = readFileSync(file, 'utf8').split('\n')[0];
     expect(newId).not.toBe(oldId);
     expect(readdirSync(shared)).toEqual(expect.arrayContaining([oldId, newId]));
+  });
+
+  /** The text of a wiki page of a project, or undefined. */
+  const pageText = async (project: string, filename: string) => (await readAllPages(project)).find((entry) => entry.filename === filename)?.content;
+
+  /** Every conflict copy a project keeps, as one text. */
+  const conflictTexts = (project: string): string => {
+    const dir = join(getOmcRoot(project), 'state', 'memory-sync', 'conflicts');
+    return existsSync(dir) ? readdirSync(dir).map((name) => readFileSync(join(dir, name), 'utf8')).join('\n') : '';
+  };
+
+  it('keeps a local edit through two syncs while the other device still holds the older version', async () => {
+    const a = tempDir('omc-sync-edit-a-');
+    const b = tempDir('omc-sync-edit-b-');
+    writePage(a, page('shared.md', 'A v1\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    writePage(a, page('shared.md', 'A v2\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await pageText(a, 'shared.md')).toBe('A v2\n');
+    expect(conflictTexts(a)).toContain('A v1');
+  });
+
+  it('keeps a local edit when it is pushed and then pulled, while the other device still holds the older version', async () => {
+    const a = tempDir('omc-sync-push-pull-a-');
+    const b = tempDir('omc-sync-push-pull-b-');
+    writePage(a, page('shared.md', 'A v1\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    writePage(a, page('shared.md', 'A v2\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared, pull: true })).toBe(0);
+    expect(await pageText(a, 'shared.md')).toBe('A v2\n');
+  });
+
+  it('keeps a local edit that was never pushed when a pull-only sync is followed by the other device\'s newer change', async () => {
+    const a = tempDir('omc-sync-unpushed-a-');
+    const b = tempDir('omc-sync-unpushed-b-');
+    writePage(a, page('shared.md', 'A v1\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    writePage(a, page('shared.md', 'A v2 local\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared, pull: true })).toBe(0);
+    expect(await pageText(a, 'shared.md')).toBe('A v2 local\n');
+
+    writePage(b, page('shared.md', 'B v3\n', '2026-12-03T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared, pull: true })).toBe(0);
+    expect(await pageText(a, 'shared.md')).toBe('B v3\n');
+    expect(conflictTexts(a)).toContain('A v2 local');
+  });
+
+  it('keeps the private text of a page in conflicts when the other device changes the page and its version is taken', async () => {
+    const a = tempDir('omc-sync-private-page-a-');
+    const b = tempDir('omc-sync-private-page-b-');
+    writePage(a, page('priv.md', 'public\n<private>draft</private>\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    writePage(b, page('priv.md', 'public\nB line\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await pageText(a, 'priv.md')).toBe('public\nB line\n');
+    expect(conflictTexts(a)).toContain('<private>draft</private>');
+  });
+
+  it('keeps the private text of a skill in conflicts when the other device changes the skill and its version is taken', async () => {
+    const a = tempDir('omc-sync-private-skill-a-');
+    const b = tempDir('omc-sync-private-skill-b-');
+    const skill = ['.omc', 'skills', 'deploy', 'SKILL.md'];
+    writeText(join(a, ...skill), 'Deploy to <private>host1</private>\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    writeText(join(b, ...skill), 'Deploy to the new host\n');
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(readFileSync(join(a, ...skill), 'utf8')).toBe('Deploy to the new host\n');
+    expect(conflictTexts(a)).toContain('host1');
+  });
+
+  it('keeps the private text of the notepad in conflicts when the other device changes the notepad and its version is taken', async () => {
+    const a = tempDir('omc-sync-private-notepad-a-');
+    const b = tempDir('omc-sync-private-notepad-b-');
+    writeText(getWorktreeNotepadPath(a), 'Scratch <private>key ideas</private>\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    writeText(getWorktreeNotepadPath(b), 'Scratch new\n');
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(readFileSync(getWorktreeNotepadPath(a), 'utf8')).toBe('Scratch new\n');
+    expect(conflictTexts(a)).toContain('key ideas');
+  });
+
+  it('keeps the private context of a directive in conflicts when the other device changes the directive and its version is taken', async () => {
+    const a = tempDir('omc-sync-private-directive-a-');
+    const b = tempDir('omc-sync-private-directive-b-');
+    const timestamp = Date.UTC(2026, 11, 1);
+    await writeProjectMemory(a, [], [{ timestamp, directive: 'Use pnpm', context: 'Ticket <private>internal</private>', source: 'explicit', priority: 'normal' }]);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    await writeProjectMemory(b, [], [{ timestamp, directive: 'Use pnpm', context: 'Ticket 42', source: 'explicit', priority: 'normal' }]);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect((await loadProjectMemory(a))?.userDirectives.map((entry) => entry.context)).toEqual(['Ticket 42']);
+    expect(conflictTexts(a)).toContain('internal');
+  });
+
+  it('does not replace a directive whose context holds a private block when the bundle has the same directive masked', async () => {
+    const a = tempDir('omc-import-directive-');
+    const timestamp = Date.UTC(2026, 11, 1);
+    await writeProjectMemory(a, [], [{ timestamp, directive: 'Use pnpm', context: 'Ticket <private>internal</private>', source: 'explicit', priority: 'normal' }]);
+    const bundle = join(tempDir('omc-import-directive-bundle-'), 'B');
+    expect(await memoryExportCommand({ project: a, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: a })).toBe(0);
+    expect((await loadProjectMemory(a))?.userDirectives.map((entry) => entry.context)).toEqual(['Ticket <private>internal</private>']);
+  });
+
+  it('does not replace the title of a wiki page that holds a private block when the bundle has the page masked', async () => {
+    const a = tempDir('omc-import-frontmatter-');
+    const base = page('title.md', 'body\n', '2026-12-01T10:00:00.000Z');
+    writePage(a, { ...base, frontmatter: { ...base.frontmatter, title: 'Deploy <private>internal host</private>' } });
+    const bundle = join(tempDir('omc-import-frontmatter-bundle-'), 'B');
+    expect(await memoryExportCommand({ project: a, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: a })).toBe(0);
+    expect((await readAllPages(a)).find((entry) => entry.filename === 'title.md')?.frontmatter.title).toBe('Deploy <private>internal host</private>');
   });
 });

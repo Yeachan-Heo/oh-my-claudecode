@@ -245,8 +245,8 @@ function observationElements(omcRoot: string): BundleElement[] {
   }
 }
 
-/** The text fields of an element masked, at any depth of its meta. */
-function maskValue(value: unknown): unknown {
+/** The text fields of an element, or of a live directive or wiki frontmatter, masked at any depth. */
+export function maskValue(value: unknown): unknown {
   if (typeof value === 'string') return maskBundleText(value);
   if (Array.isArray(value)) return value.map(maskValue);
   if (value !== null && typeof value === 'object') {
