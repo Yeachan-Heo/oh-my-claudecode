@@ -99,4 +99,26 @@ describe('subscription settings check on win32', () => {
     rmSync(join(tmp, 'managed-settings.d'));
     expect(check([])).toBeNull();
   });
+
+  it.each([
+    ['an apiKeyHelper', { apiKeyHelper: '/usr/bin/true' }, 'sets apiKeyHelper'],
+    ['a key variable', { env: { ANTHROPIC_API_KEY: 'managed-key' } }, 'sets env.ANTHROPIC_API_KEY'],
+    ['a foreign ANTHROPIC_BASE_URL', { env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example' } }, 'sets env.ANTHROPIC_BASE_URL'],
+  ])('refuses %s in the managed settings file and in a managed-settings.d file', (_, data, field) => {
+    const base = join(tmp, 'managed-settings.json');
+    const dropIns = join(tmp, 'managed-settings.d');
+    const dropIn = join(dropIns, '10-lease.json');
+    try {
+      writeFileSync(base, JSON.stringify(data));
+      expect(check([])).toContain(`${base} ${field},`);
+      rmSync(base);
+      mkdirSync(dropIns);
+      writeFileSync(dropIn, JSON.stringify(data));
+      expect(check([])).toContain(`${dropIn} ${field},`);
+    } finally {
+      rmSync(base, { force: true });
+      rmSync(dropIns, { recursive: true, force: true });
+    }
+    expect(check([])).toBeNull();
+  });
 });
