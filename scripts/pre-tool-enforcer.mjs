@@ -15,7 +15,7 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
-import { PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf } from './lib/patch-targets.mjs';
+import { PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
@@ -3291,29 +3291,11 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
 // Built-in writers resolve relative paths against the call's cwd. The patch and text tools resolve them against the writer's
-// project root: the Git top-level of CLAUDE_PROJECT_DIR (Claude Code sets it for hooks), else of the call's cwd. The two can
-// differ when Claude runs from a subdirectory or a directory without Git.
-const writeGuardProjectRoots = new Map();
+// project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs from a
+// subdirectory or a directory without Git.
 function writeGuardCwd(toolName, data, directory) {
   const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  if (!PATCH_WRITE_TOOL.test(toolName)) return cwd;
-  const base = process.env.CLAUDE_PROJECT_DIR || cwd;
-  if (writeGuardProjectRoots.has(base)) return writeGuardProjectRoots.get(base);
-  let root = base;
-  try {
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: base,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: BOUNDED_GIT_TIMEOUT_MS,
-      windowsHide: true,
-    }).trim();
-    if (top !== '') root = top;
-  } catch {
-    // Not a Git checkout: resolve as the hook cwd does, as the writer falls back to its working directory.
-  }
-  writeGuardProjectRoots.set(base, root);
-  return root;
+  return PATCH_WRITE_TOOL.test(toolName) ? patchWriterRoot(cwd) : cwd;
 }
 
 // The records count for the gate under each switch that reads them: the strict gate, the boundary review, or a reviewer list.
@@ -3416,10 +3398,7 @@ async function evaluateTddGuard(toolName, data, directory) {
     if (refusal === null && model) {
       // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on. It judges every source file of the call.
       const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
-      for (const rel of sources) {
-        refusal = await modelTddRefusal({ rel, data, state });
-        if (refusal !== null) break;
-      }
+      refusal = await modelTddRefusal({ rels: sources, data, state });
     }
     if (refusal === null) return null;
     return {

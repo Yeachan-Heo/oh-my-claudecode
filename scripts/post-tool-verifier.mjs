@@ -1752,7 +1752,8 @@ async function main() {
             }
           }
         } else if (isTddWriteCall(toolName, toolInput) && !hasStructuredWriteFailure(rawResponse)) {
-          fields = tddFieldsOfWrite(toolName, data, directory);
+          const callCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+          fields = tddFieldsOfWrite(toolName, data, callCwd);
         }
         if (fields.length > 0 || backgroundLaunch || backgroundResult || backgroundRead) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });

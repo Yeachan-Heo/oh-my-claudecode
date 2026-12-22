@@ -223,6 +223,30 @@ describe('TDD guard, order mode (OMC_TDD_GUARD=always) through the production ho
     expect(source.denied, `the patch test edit is recorded: ${source.reason}`).toBe(false);
   });
 
+  it('takes the project root of a patch from CLAUDE_PROJECT_DIR, not from the cwd of the call', () => {
+    mkdirSync(join(ws, 'sub'));
+    const patch = runHook('pre-tool-enforcer.mjs', {
+      cwd: join(ws, 'sub'),
+      tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch',
+      tool_input: { input: `*** Begin Patch\n*** Update File: ${join(ws, 'src', 'a.ts')}\n@@\n-a\n+b\n*** End Patch` },
+    }, { ...TDD_ALWAYS, CLAUDE_PROJECT_DIR: ws });
+    expect(patch.denied, `the source of the project is guarded from a subdirectory: ${patch.detail}`).toBe(true);
+    expect(patch.reason).toContain('no test file was edited yet');
+  });
+
+  it('does not count a Delete File header of a patch as a test edit', () => {
+    const post = runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch',
+      tool_input: { input: '*** Begin Patch\n*** Delete File: src/a.test.ts\n*** End Patch' },
+      tool_response: { success: true },
+    }, TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    const source = PRE_EDIT('src/a.ts');
+    expect(source.denied, `the deleted test is not a test edit: ${source.reason}`).toBe(true);
+    expect(source.reason).toContain('no test file was edited yet');
+  });
+
   it('refuses an Edit of a source file before any test edit', () => {
     const run = PRE_EDIT('src/a.ts');
     expect(run.denied, `permissionDecision is deny; ${run.detail}`).toBe(true);

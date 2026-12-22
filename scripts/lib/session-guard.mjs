@@ -5,7 +5,7 @@
 import process from 'node:process';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
-import { dirname, isAbsolute, join, relative, sep } from 'path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
 import { patchTargetsOf, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL } from './patch-targets.mjs';
 import { ansiValue, MAX_NESTING, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
@@ -106,8 +106,10 @@ function writeTargetsOf(toolName, toolInput) {
 export function freezeVerdict(toolName, toolInput, cwd, guard) {
   if (!guard?.freeze) return null;
   if (PATCH_UNDO_TOOL.test(toolName)) return { path: 'apply_patch_undo', frozen: guard.freeze };
+  // The patch and text tools write to resolve(cwd, value), the path the writer takes: `..` is taken before a link is followed.
+  const lexical = PATCH_WRITE_TOOL.test(toolName);
   for (const value of writeTargetsOf(toolName, toolInput)) {
-    const real = walkKernelPath(value, cwd);
+    const real = walkKernelPath(lexical ? resolve(cwd, value) : value, cwd);
     if (real === null || !insideDirectory(real, guard.freeze)) return { path: value, frozen: guard.freeze };
   }
   return null;

@@ -15,7 +15,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
-import { patchTargetsOf } from './patch-targets.mjs';
+import { patchTargetsOf, patchWrittenTargetsOf, patchWriterRoot } from './patch-targets.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
 export const TDD_STATE_NAME = 'tdd-guard';
@@ -168,13 +168,18 @@ export function tddWriteRefusal(mode, state) {
  * text call names its path fields and the files of its patch headers, resolved against the project root as the MCP writer resolves
  * them. Paths outside the root are left out. */
 export function tddWriteTargets(toolName, data, cwd) {
+  return tddTargets(toolName, data, cwd, patchTargetsOf);
+}
+
+// The targets of tddWriteTargets. patchPaths gives the files a patch input names (all of its headers, or only the written ones).
+function tddTargets(toolName, data, cwd, patchPaths) {
   if (!TDD_MCP_WRITE_TOOLS.has(bareToolName(toolName))) {
     const rel = relativeWritePath(data, cwd);
     return rel === null ? [] : [rel];
   }
-  const root = tddProjectRoot(cwd);
+  const root = patchWriterRoot(cwd);
   const inputs = [data?.tool_input, data?.toolInput].filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input));
-  const values = inputs.flatMap((input) => [...WRITE_PATH_FIELDS.map((field) => input[field]), ...patchTargetsOf(input)]);
+  const values = inputs.flatMap((input) => [...WRITE_PATH_FIELDS.map((field) => input[field]), ...patchPaths(input)]);
   const rels = [];
   for (const value of values) {
     if (typeof value !== 'string' || value.trim() === '') continue;
@@ -187,7 +192,7 @@ export function tddWriteTargets(toolName, data, cwd) {
 
 /** The state fields that a successful write (isTddWriteCall) sets: `lastTestEditAt` when one of its paths is a test file. */
 export function tddFieldsOfWrite(toolName, data, cwd) {
-  return tddWriteTargets(toolName, data, cwd).some(isTestPath) ? ['lastTestEditAt'] : [];
+  return tddTargets(toolName, data, cwd, patchWrittenTargetsOf).some(isTestPath) ? ['lastTestEditAt'] : [];
 }
 
 const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);

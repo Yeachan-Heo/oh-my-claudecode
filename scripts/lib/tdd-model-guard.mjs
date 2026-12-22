@@ -42,18 +42,21 @@ export function parseModelAnswer(stdout) {
 }
 
 /**
- * The refusal of the model for one write, or null when the write may go on. `rel` is the path relative to the project,
- * `data` the PreToolUse payload, `state` the parsed tdd-guard.json. The model sees the change and the test state.
+ * The refusal of the model for one write, or null when the write may go on. `rels` are the source paths of the write, relative to
+ * the project; `data` the PreToolUse payload, `state` the parsed tdd-guard.json. The model sees the change and the test state.
  */
-export async function modelTddRefusal({ rel, data, state, env = process.env }) {
+export async function modelTddRefusal({ rels, data, state, env = process.env }) {
   if (!isStamp(state.skillAt)) return null;
   try {
     const redAfterEdit = isStamp(state.lastRedAt)
       && (!isStamp(state.lastTestEditAt) || state.lastRedAt > state.lastTestEditAt)
       && (!isStamp(state.lastGreenAt) || state.lastRedAt > state.lastGreenAt);
-    const change = JSON.stringify(data?.tool_input ?? data?.toolInput ?? {}).slice(0, MAX_CHANGE_CHARS);
+    const json = JSON.stringify(data?.tool_input ?? data?.toolInput ?? {});
+    const change = json.length > MAX_CHANGE_CHARS
+      ? `${json.slice(0, MAX_CHANGE_CHARS)}\n[cut: ${json.length - MAX_CHANGE_CHARS} more characters are not shown]`
+      : json;
     const prompt = [
-      `File: ${rel}`,
+      `Files: ${rels.join(', ')}`,
       `Tool: ${String(data?.tool_name ?? '')}`,
       `Test state: ${redAfterEdit ? 'the last test run was red after the last test edit' : 'no red test run after the last test edit'}`,
       'Change (the tool input as JSON):',

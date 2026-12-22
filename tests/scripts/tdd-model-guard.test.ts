@@ -116,6 +116,18 @@ describe('TDD model check through the production hook entry (command variant, OM
     expect(run.detail, 'the exit code is named').toContain('exited with code 1');
   });
 
+  it('asks the model once for a patch that writes two source files, and names both', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    const promptFile = join(dir, 'patch-prompt.txt');
+    const run = runHook({
+      tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch',
+      tool_input: { input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Update File: src/b.ts\n@@\n-a\n+b\n*** End Patch' },
+    }, { ...MODEL_ON, STUB_ANSWER: 'ALLOW', STUB_PROMPT: promptFile });
+    expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
+    expect(readFileSync(mark, 'utf8').match(/called/g), 'one call for the whole patch').toHaveLength(1);
+    expect(readFileSync(promptFile, 'utf8')).toContain('Files: src/a.ts, src/b.ts');
+  });
+
   it('describes the test state as not red when a green run is newer than the red run', () => {
     runHook(SKILL_TDD, MODEL_ON);
     runHookOn('post-tool-verifier.mjs', {
