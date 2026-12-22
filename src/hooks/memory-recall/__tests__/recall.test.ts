@@ -7,7 +7,7 @@ import fsp from 'fs/promises';
 import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
-import { deletePage, getWikiDir, writePage } from '../../wiki/storage.js';
+import { deletePage, serializePage, writePage } from '../../wiki/storage.js';
 import { globalWikiDir } from '../../wiki/memory-index.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
@@ -284,14 +284,16 @@ describe('judge and wiki hits', () => {
     process.env.OMC_HOME = path.join(home, 'omc');
     // The default scope is the project alone: the library is searched only with project-tagged or global.
     process.env.OMC_MEMORY_SCOPE = 'project-tagged';
-    const other = await fsp.mkdtemp(path.join(os.homedir(), 'recall-global-'));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
     try {
-      // The global library is a directory of pages: copy one written by the page writer into it. The title holds a
-      // word of the prompt, so the keyword search of the library finds the page.
-      writePage(other, wikiPage('global-checklist.md', 'Deploy checklist', 'Global checklist notes in full.', { recall: true }));
+      // The global library is written straight into globalWikiDir(). The page writer cannot target it: every non-git
+      // directory shares the state of $HOME, so a second non-git root would write into the project wiki of `root`.
+      // The title holds a word of the prompt, so the keyword search of the library finds the page.
       await fsp.mkdir(globalWikiDir(), { recursive: true });
-      await fsp.copyFile(path.join(getWikiDir(other), 'global-checklist.md'), path.join(globalWikiDir(), 'global-checklist.md'));
+      await fsp.writeFile(
+        path.join(globalWikiDir(), 'global-checklist.md'),
+        serializePage(wikiPage('global-checklist.md', 'Deploy checklist', 'Global checklist notes in full.', { recall: true })),
+      );
       const result = await runRecall({
         root,
         sessionId: SESSION,
@@ -304,7 +306,6 @@ describe('judge and wiki hits', () => {
       expect(result.context).toContain('Global checklist notes in full.');
     } finally {
       fetchSpy.mockRestore();
-      await fsp.rm(other, { recursive: true, force: true });
       if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
       else process.env.OMC_MEMORY_INDEX = savedIndex;
       if (savedOmcHome === undefined) delete process.env.OMC_HOME;
