@@ -2,6 +2,9 @@
 // The logic lives in scripts/lib/pr-safety-precheck.mjs. This file runs main when it loads, so nothing may import it;
 // the CLI imports the library instead.
 import { renderPrecheck, runPrSafetyPrecheck } from './lib/pr-safety-precheck.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 function parseArgs(argv) {
   let pr = '';
