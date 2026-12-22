@@ -27,7 +27,6 @@ import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
-import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { conflictTools } from './conflict-tools.js';
 
 // github_publish writes and has a group of its own; github_identity_status only reads and stays in the github group.

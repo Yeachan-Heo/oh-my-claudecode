@@ -94,8 +94,6 @@ import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
-import { captureTerminalCommand } from './commands/capture-terminal.js';
-import { sessionImportCommand } from './commands/session-import.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
 import {
