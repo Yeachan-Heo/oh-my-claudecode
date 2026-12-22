@@ -186,6 +186,10 @@ export async function notify(
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
+    // agent-stuck is sent only when its entry is explicitly enabled in the profile selected above (a missing entry is not enough).
+    if (event === "agent-stuck" && config.events?.["agent-stuck"]?.enabled !== true) {
+      return null;
+    }
 
     // Verbosity filter (second gate after isEventEnabled).  An explicitly
     // enabled ask-user-question event is user intent to surface an interactive
