@@ -21,14 +21,24 @@ vi.mock('../../cli/commands/capabilities.js', () => ({
   }),
 }));
 
+// The hook conflicts are read from the doctor module; the test sets the commands of the hooks it needs.
+const hookState = vi.hoisted(() => ({ conflicts: [] as Array<{ event: string; command: string; isOmc: boolean }> }));
+vi.mock('../../cli/commands/doctor-conflicts.js', () => ({
+  checkHookConflicts: () => hookState.conflicts,
+  checkEnvFlags: () => ({ disableOmc: false, skipHooks: [] }),
+}));
+
 const KEYS = [
   'OMC_DISABLE_TOOLS',
   'OMC_ENABLE_TOOLS',
   'OMC_SESSION_ID',
+  'CLAUDE_CODE_SESSION_ID',
   'OMC_STATE_DIR',
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_CUSTOM_HEADERS',
   'ANTHROPIC_BASE_URL',
+  'OMC_SLACK_WEBHOOK_URL',
+  'OMC_DISCORD_WEBHOOK_URL',
 ] as const;
 
 let saved: Record<string, string | undefined>;
@@ -49,6 +59,13 @@ afterEach(() => {
   }
   rmSync(stateRoot, { recursive: true, force: true });
 });
+
+/** Writes the record the PreToolUse hook writes for a session (scripts/pre-tool-enforcer.mjs). */
+function recordMode(sessionId: string, mode: string): void {
+  const file = resolveSessionStatePaths('permission', sessionId, undefined, { fileName: 'permission-mode.json' }).sessionScoped;
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ permission_mode: mode }));
+}
 
 async function report(args: Record<string, unknown> = {}): Promise<string> {
   const { omcInfoTool } = await import('../info-tools.js');
@@ -110,6 +127,34 @@ describe('omc_info report', () => {
     }
   });
 
+  it('masks webhook addresses, and the query string of a URL', async () => {
+    process.env.OMC_SLACK_WEBHOOK_URL = 'https://hooks.slack.com/services/T000/B000/slacksecret';
+    process.env.OMC_DISCORD_WEBHOOK_URL = 'https://discord.com/api/webhooks/1/discordsecret';
+    process.env.ANTHROPIC_BASE_URL = 'https://gateway.example/v1?api_key=querysecret';
+    const text = await report({ section: 'env' });
+    expect(text).toContain('OMC_SLACK_WEBHOOK_URL=<set>');
+    expect(text).toContain('OMC_DISCORD_WEBHOOK_URL=<set>');
+    expect(text).toContain('ANTHROPIC_BASE_URL=https://gateway.example/v1?<masked>');
+    expect(text).not.toContain('slacksecret');
+    expect(text).not.toContain('discordsecret');
+    expect(text).not.toContain('querysecret');
+  });
+
+  it('shows only the program of a hook command, without leading assignments or arguments', async () => {
+    hookState.conflicts = [
+      { event: 'PreToolUse', command: 'API_TOKEN=abc123 /opt/hooks/notify.sh --key=arg456', isOmc: false },
+      { event: 'Stop', command: 'DSN="x y" ./done.sh secret789', isOmc: true },
+    ];
+    try {
+      const text = await report({ section: 'hooks' });
+      expect(text).toContain('- PreToolUse: other hook (notify.sh)');
+      expect(text).toContain('- Stop: OMC hook (done.sh)');
+      expect(text).not.toMatch(/abc123|API_TOKEN|arg456|secret789/);
+    } finally {
+      hookState.conflicts = [];
+    }
+  });
+
   it('masks variables whose names look like credentials, and the password in a URL', async () => {
     process.env.ANTHROPIC_CUSTOM_HEADERS = 'Authorization: Bearer abc123';
     process.env.ANTHROPIC_BASE_URL = 'https://user:pw987@gateway.example';
@@ -120,18 +165,26 @@ describe('omc_info report', () => {
     expect(text).not.toContain('pw987');
   });
 
-  it('reports the permission mode that the hook recorded for the session', async () => {
-    process.env.OMC_SESSION_ID = 'info-sid-recorded';
-    const file = resolveSessionStatePaths('permission', 'info-sid-recorded', undefined, {
-      fileName: 'permission-mode.json',
-    }).sessionScoped;
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify({ permission_mode: 'plan' }));
-    expect(await report({ section: 'permission' })).toContain('permission_mode: plan');
+  it('reads the permission mode of the session named by CLAUDE_CODE_SESSION_ID, not OMC_SESSION_ID', async () => {
+    recordMode('info-sid-server', 'plan');
+    recordMode('info-sid-cli', 'default');
+    process.env.CLAUDE_CODE_SESSION_ID = 'info-sid-server';
+    process.env.OMC_SESSION_ID = 'info-sid-cli';
+    const text = await report({ section: 'permission' });
+    expect(text).toContain('permission_mode: plan (session info-sid-server');
+    expect(text).not.toContain('default');
   });
 
-  it('reports the permission mode as unknown when no mode was recorded', async () => {
-    process.env.OMC_SESSION_ID = 'info-sid-missing';
-    expect(await report({ section: 'permission' })).toContain('permission_mode: unknown');
+  it('reports the permission mode as unknown when CLAUDE_CODE_SESSION_ID is not set', async () => {
+    recordMode('info-sid-cli', 'plan');
+    process.env.OMC_SESSION_ID = 'info-sid-cli';
+    const text = await report({ section: 'permission' });
+    expect(text).toContain('permission_mode: unknown (no session id)');
+    expect(text).not.toContain('plan');
+  });
+
+  it('reports the permission mode as unknown when no mode was recorded for the session', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = 'info-sid-missing';
+    expect(await report({ section: 'permission' })).toContain('permission_mode: unknown (session info-sid-missing');
   });
 });
