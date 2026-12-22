@@ -184,7 +184,7 @@ function resolveHookTimeoutMsFromRoot(pluginRoot, targetPath, extraArgs) {
         const timeout = Number(hook?.timeout);
         if (!scriptPattern.test(invocation)) continue;
         if (!Number.isFinite(timeout) || timeout <= 0) continue;
-        if (!argNeedles.every(arg => invocation.includes(` ${arg}`) || invocation.endsWith(` ${arg}`))) continue;
+        if (!argNeedles.every(arg => new RegExp(`\\s${escapeRegex(arg)}(?=\\s|$)`).test(invocation))) continue;
         return { event, timeoutMs: Math.floor(timeout * 1000) };
       }
     }

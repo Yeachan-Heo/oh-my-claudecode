@@ -26,6 +26,7 @@ import {
   servers,
   until,
 } from './daemon-discovery-helpers.js';
+import { CALLER } from './daemon-test-helpers.js';
 
 const mocks = vi.hoisted(() => ({
   staleGate: null as { pid: number; entered: () => void; wait: Promise<void> } | null,
@@ -59,7 +60,7 @@ describe('LSP daemon start and attach failures', () => {
     ).rejects.toThrow();
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
@@ -77,7 +78,7 @@ describe('LSP daemon start and attach failures', () => {
 
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
@@ -98,7 +99,7 @@ describe('LSP daemon start and attach failures', () => {
     expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
@@ -111,7 +112,7 @@ describe('LSP daemon start and attach failures', () => {
       startLspDaemonServer({ socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
     ).rejects.toThrow('already answers');
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
@@ -316,7 +317,7 @@ describe('LSP daemon ensure', () => {
         expect(record.socketPath).toBe(paths.socketPath);
       }
 
-      const result = await connection.call('lsp_servers', {}, { cwd: scratchDir() });
+      const result = await connection.call('lsp_servers', {}, { context: { ...CALLER, cwd: scratchDir() } });
       expect(result.content[0]?.text).toMatch(/### (Installed|Not Installed):/);
 
       connection.close();
