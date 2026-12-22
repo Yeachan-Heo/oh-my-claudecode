@@ -200,30 +200,53 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
         if (outcome === 'failed') {
           console.error(`[omc-channel] msgraph transcript of notification ${notification.id} failed; see msgraph/jobs.json`);
         }
-      } else if (sttTemplate !== undefined && parseRecordingResource(notification.resource)) {
-        const outcome = await handleRecordingNotification(notification, { omcRoot: ctx.omcRoot, graph, sttTemplate, env, emit });
+      } else if (parseRecordingResource(notification.resource)) {
+        // Without OMC_MSGRAPH_STT_CMD the job fails at once, after it has removed the media a killed process left behind.
+        const outcome = await handleRecordingNotification(notification, {
+          omcRoot: ctx.omcRoot,
+          graph,
+          sttTemplate,
+          retryDelaysMs,
+          signal: ctx.signal,
+          env,
+          emit,
+        });
         if (outcome === 'failed') {
           console.error(`[omc-channel] msgraph recording of notification ${notification.id} failed; see msgraph/jobs.json`);
         }
+      }
+    };
+    // Graph asks for a new expiry when a subscription needs reauthorization. The renewal runs after the lifecycle event is
+    // taken and after Graph's 202, so the answer does not wait for it. A failed renewal is logged and reported to the session
+    // under its own event id: the subscription then ends at its expiry.
+    const renewSubscription = async (subscriptionId: string, eventId: string): Promise<void> => {
+      try {
+        await graph.updateSubscriptionExpiration(subscriptionId, new Date(Date.now() + SUBSCRIPTION_LIFETIME_MS).toISOString());
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        console.error(`[omc-channel] msgraph subscription ${subscriptionId} was not renewed: ${reason}`);
+        await ctx
+          .emit({
+            eventId: `${eventId}:renewal-failed`,
+            content: `Microsoft Graph subscription ${subscriptionId} was not renewed: ${reason}`,
+            meta: { lifecycle_event: 'reauthorizationRequired' },
+          })
+          .catch(() => false);
       }
     };
     const receiver = await startReceiver({
       config,
       onNotification: async (notification) => {
         if (notification.kind === 'lifecycle') {
-          // Graph asks for a new expiry when a subscription needs reauthorization. The session gets the event either way.
-          if (notification.lifecycleEvent === 'reauthorizationRequired') {
-            await graph.updateSubscriptionExpiration(
-              notification.subscriptionId,
-              new Date(Date.now() + SUBSCRIPTION_LIFETIME_MS).toISOString(),
-            );
-          }
           const delivered = await ctx.emit({
             eventId: notification.id,
             content: `Microsoft Graph lifecycle event ${notification.lifecycleEvent} for subscription ${notification.subscriptionId}`,
             meta: { lifecycle_event: notification.lifecycleEvent },
           });
           if (!delivered) throw new Error(`the channel did not take notification ${notification.id}`);
+          if (notification.lifecycleEvent === 'reauthorizationRequired') {
+            void renewSubscription(notification.subscriptionId, notification.id);
+          }
           return;
         }
         if (parseTranscriptResource(notification.resource) || (sttTemplate !== undefined && parseRecordingResource(notification.resource))) {

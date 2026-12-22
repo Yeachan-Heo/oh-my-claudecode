@@ -24,6 +24,7 @@ let dir: string;
 let runtime: ChannelRuntime | undefined;
 let savedEnv: Record<string, string | undefined>;
 let graphCalls: string[];
+let renewalStatus: number;
 
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -99,7 +100,10 @@ function graphFake() {
       return new Response(JSON.stringify({ id: 'sub-e2e', expirationDateTime: '2026-12-21T08:00:00Z' }), { status: 201 });
     }
     if (url === TRANSCRIPT_URL || url === `${TRANSCRIPT_URL}?$format=text/vtt`) return new Response(VTT, { status: 200 });
-    if (init?.method === 'PATCH') return new Response(JSON.stringify({ id: 'sub-e2e' }), { status: 200 });
+    if (init?.method === 'PATCH') {
+      if (renewalStatus !== 200) return new Response(JSON.stringify({ error: { code: 'Forbidden' } }), { status: renewalStatus });
+      return new Response(JSON.stringify({ id: 'sub-e2e' }), { status: 200 });
+    }
     return new Response('', { status: 404 });
   });
 }
@@ -125,6 +129,7 @@ async function startSource(): Promise<{ received: Notification[]; client: Client
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'omc-msgraph-e2e-'));
   graphCalls = [];
+  renewalStatus = 200;
   savedEnv = Object.fromEntries(SAVED_ENV.map((name) => [name, process.env[name]]));
   process.env.OMC_MSGRAPH_CLIENT_STATE = CLIENT_STATE;
   process.env.OMC_MSGRAPH_ACCEPTED_RESOURCES = 'communications/onlineMeetings*,users/*';
@@ -223,7 +228,36 @@ describe('msgraph source, end to end on fakes', () => {
     const params = received[0].params as { content: string; meta: Record<string, string> };
     expect(params.meta.lifecycle_event).toBe('reauthorizationRequired');
     expect(params.content).toContain('sub-e2e');
+    await waitFor(() => graphCalls.some((call) => call.startsWith('PATCH ')));
     expect(graphCalls).toContain('PATCH https://graph.microsoft.com/v1.0/subscriptions/sub-e2e');
+  });
+
+  it('answers 202 when the renewal fails, logs it and tells the session under the event id of the renewal failure', async () => {
+    renewalStatus = 403;
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { received } = await startSource();
+    const port = Number(process.env.OMC_MSGRAPH_PORT);
+    await waitForListener(port);
+    const status = await postBody(port, {
+      value: [
+        {
+          id: 'lc-1',
+          subscriptionId: 'sub-e2e',
+          subscriptionExpirationDateTime: '2026-12-21T08:00:00Z',
+          lifecycleEvent: 'reauthorizationRequired',
+          clientState: CLIENT_STATE,
+        },
+      ],
+    });
+    expect(status).toBe(202);
+    await waitFor(() => received.length === 2);
+    const [event, failure] = received.map((notification) => notification.params as { content: string; meta: Record<string, string> });
+    expect(event.meta).toMatchObject({ lifecycle_event: 'reauthorizationRequired', event_id: 'msgraph:lc-1' });
+    expect(failure.meta.event_id).toBe('msgraph:lc-1:renewal-failed');
+    expect(failure.content).toContain('sub-e2e');
+    expect(failure.content).toContain('HTTP 403');
+    expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('sub-e2e'));
+    errorLog.mockRestore();
   });
 
   it('refuses a lifecycle event with another clientState: no renewal and no event', async () => {

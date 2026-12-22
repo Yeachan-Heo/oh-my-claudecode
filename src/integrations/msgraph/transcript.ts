@@ -1,10 +1,11 @@
 /**
  * Transcript jobs of the msgraph source. A transcript notification fetches the WebVTT once, stores it under the msgraph
  * folder and emits one channel event. Job states live in `jobs.json`, keyed by notification id, so a repeated
- * notification gives no second fetch and no second event, also after a restart. A job that a restart interrupted is run
- * again by the source (see `interruptedJobs`). A job that ends without a transcript emits one failure event under the
- * id `<notification id>:failed`. Each transcript id has its own folder under its meeting, so a second transcript of a
- * meeting does not overwrite the first.
+ * notification gives no second fetch and no second event, also after a restart. A repeat of a resource that has a job in
+ * progress or a finished one is skipped whatever its notification id. A job that a restart interrupted is run again by
+ * the source (see `interruptedJobs`). A job that ends without a transcript emits one failure event under the id
+ * `<notification id>:failed`. Each transcript id has its own folder under its meeting, so a second transcript of a
+ * meeting does not overwrite the first. The recording jobs of recording.ts share the retry rules of this file.
  */
 
 import { createHash } from 'node:crypto';
@@ -44,16 +45,20 @@ export interface TranscriptEvent {
   meta: Record<string, string>;
 }
 
-export interface TranscriptDeps {
+/** What a job of either kind needs to emit its event and to retry it. */
+export interface RetryDeps {
   /** The OMC state root; the transcripts go under `msgraph/`. */
   omcRoot: string;
-  graph: GraphClient;
   /** Emits the event with the event id, and resolves to false when the event is not delivered. */
   emit: (eventId: string, event: TranscriptEvent) => Promise<boolean>;
   /** The wait before each retry of a failed job, one entry per retry. Empty, the default, means one attempt. */
   retryDelaysMs?: readonly number[];
   /** Ends the waits between retries when it aborts, so a stopping server does not wait for them. */
   signal?: AbortSignal;
+}
+
+export interface TranscriptDeps extends RetryDeps {
+  graph: GraphClient;
 }
 
 /**
@@ -63,7 +68,7 @@ export interface TranscriptDeps {
  */
 export const TRANSCRIPT_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000, 600_000];
 
-/** Notification ids whose job runs in this process. A repeat of one of them is skipped, not run again. */
+/** Resources whose job runs in this process. A repeat of one of them is skipped, not run again. */
 const inFlight = new Set<string>();
 
 const TRANSCRIPT_RESOURCE =
@@ -80,10 +85,29 @@ export function parseTranscriptResource(resource: string): TranscriptResource | 
   return { userId, meetingId, transcriptId };
 }
 
-interface Job {
+/** A job as the retry loop sees it: its id in jobs.json, its resource, its meeting, and the kind named in the failure event. */
+export interface JobRef {
   id: string;
   resource: string;
-  ref: TranscriptResource;
+  meetingId: string;
+  kind: 'transcript' | 'recording';
+}
+
+/** The transcript of a job that has it: its text and the file that holds it. */
+export interface StoredTranscript {
+  text: string;
+  transcriptPath: string;
+}
+
+/**
+ * One attempt of a job. `retryable` says whether a wait can cure the failure. `stored` is the transcript the attempt got,
+ * which a later attempt reuses instead of fetching or transcribing again.
+ */
+export interface Attempt {
+  outcome: JobOutcome;
+  retryable: boolean;
+  stored?: StoredTranscript;
+  reason?: string;
 }
 
 /**
@@ -96,14 +120,21 @@ export async function handleTranscriptNotification(
 ): Promise<JobOutcome> {
   const ref = parseTranscriptResource(notification.resource);
   if (!ref) throw new Error(`not a transcript resource: ${notification.resource}`);
-  const previous = readJobs(deps.omcRoot)[notification.id];
-  if (inFlight.has(notification.id) || previous?.state === 'delivered') return 'skipped';
-  inFlight.add(notification.id);
+  if (inFlight.has(notification.resource) || hasSettledJob(deps.omcRoot, notification.resource)) return 'skipped';
+  inFlight.add(notification.resource);
   try {
-    return await runWithRetries({ id: notification.id, resource: notification.resource, ref }, deps);
+    const job: JobRef = { id: notification.id, resource: notification.resource, meetingId: ref.meetingId, kind: 'transcript' };
+    return await runWithRetries(job, deps, (stored) => runJob(job, ref, deps, stored));
   } finally {
-    inFlight.delete(notification.id);
+    inFlight.delete(notification.resource);
   }
+}
+
+/** True when a job of this resource has delivered its event or was skipped: a repeat notification of it is then skipped. */
+export function hasSettledJob(omcRoot: string, resource: string): boolean {
+  return Object.values(readJobs(omcRoot)).some(
+    (job) => job.resource === resource && (job.state === 'delivered' || job.state === 'skipped'),
+  );
 }
 
 /**
@@ -116,36 +147,32 @@ export function interruptedJobs(omcRoot: string): { id: string; resource: string
     .map(([id, job]) => ({ id, resource: job.resource }));
 }
 
-/** The transcript text of a job that already has it, so a retry of the emit does not fetch again. */
-interface Stored {
-  text: string;
-  transcriptPath: string;
-}
-
-interface Attempt {
-  outcome: JobOutcome;
-  retryable: boolean;
-  stored?: Stored;
-  reason?: string;
-}
-
-async function runWithRetries(job: Job, deps: TranscriptDeps): Promise<JobOutcome> {
+/**
+ * Runs the attempts of one job. An attempt that failed with a reason a wait can cure is retried after each wait. While it
+ * waits, the job is `pending`, so a hard stop leaves a job that a restart runs again. A failure that no wait cures, or
+ * the last attempt, ends the job as `failed` and emits the failure event once.
+ */
+export async function runWithRetries(
+  job: JobRef,
+  deps: RetryDeps,
+  attempt: (stored: StoredTranscript | undefined) => Promise<Attempt>,
+): Promise<JobOutcome> {
   const delays = deps.retryDelaysMs ?? [];
-  let stored: Stored | undefined;
+  let stored: StoredTranscript | undefined;
   for (let retry = 0; ; retry += 1) {
-    const attempt = await runJob(job, deps, stored);
-    stored = attempt.stored;
-    if (attempt.outcome !== 'failed') return attempt.outcome;
-    if (!attempt.retryable || retry >= delays.length) {
-      await reportFailure(job, deps, attempt.reason ?? 'unknown error');
+    const result = await attempt(stored);
+    stored = result.stored;
+    if (result.outcome !== 'failed') return result.outcome;
+    const reason = result.reason ?? 'unknown error';
+    if (!result.retryable || retry >= delays.length) {
+      saveJob(deps.omcRoot, job.id, { state: 'failed', resource: job.resource, meetingId: job.meetingId, reason });
+      await reportFailure(job, deps, reason);
       return 'failed';
     }
+    saveJob(deps.omcRoot, job.id, { state: 'pending', resource: job.resource, meetingId: job.meetingId });
     await wait(delays[retry], deps.signal);
-    if (deps.signal?.aborted) {
-      // The server is stopping: the job goes back to pending, so the next start runs it again.
-      saveJob(deps.omcRoot, job.id, { state: 'pending', resource: job.resource, meetingId: job.ref.meetingId });
-      return 'skipped';
-    }
+    // The server is stopping: the job stays pending, so the next start runs it again.
+    if (deps.signal?.aborted) return 'skipped';
   }
 }
 
@@ -163,40 +190,50 @@ function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
-async function runJob(job: Job, deps: TranscriptDeps, stored: Stored | undefined): Promise<Attempt> {
-  const { id, resource, ref } = job;
+async function runJob(job: JobRef, ref: TranscriptResource, deps: TranscriptDeps, stored: StoredTranscript | undefined): Promise<Attempt> {
   const dir = join(deps.omcRoot, 'msgraph', safeDirName(ref.meetingId), safeDirName(ref.transcriptId));
-  saveJob(deps.omcRoot, id, { state: 'pending', resource, meetingId: ref.meetingId });
-  let transcript: Stored;
+  saveJob(deps.omcRoot, job.id, { state: 'pending', resource: job.resource, meetingId: job.meetingId });
+  let transcript: StoredTranscript;
   try {
-    transcript = stored ?? (await fetchTranscript(job, deps, dir));
+    transcript = stored ?? (await fetchTranscript(job, ref, deps, dir));
   } catch (error) {
-    return fail(job, deps, error, isTransient(error));
+    return { outcome: 'failed', retryable: isTransient(error), reason: reasonOf(error) };
   }
-  let delivered: boolean;
-  try {
-    delivered = await deps.emit(id, {
-      content: truncateUtf8(`${TRANSCRIPT_NOTICE}\n\n${transcript.text}`, TRANSCRIPT_EXCERPT_BYTES),
-      meta: { meeting_id: ref.meetingId, transcript_path: transcript.transcriptPath },
-    });
-  } catch (error) {
-    // Only a clean refusal is retried: an emit that threw may already have delivered the event.
-    return fail(job, deps, error, false, transcript);
-  }
-  if (!delivered) return fail(job, deps, new Error('the channel did not take the event'), true, transcript);
-  saveJob(deps.omcRoot, id, { state: 'delivered', resource, meetingId: ref.meetingId, transcriptPath: transcript.transcriptPath });
-  return { outcome: 'delivered', retryable: false };
+  return deliverTranscript(job, deps, transcript);
 }
 
 /** The VTT from Graph, stored before the event is emitted. Graph has no content yet: a transient failure. */
-async function fetchTranscript(job: Job, deps: TranscriptDeps, dir: string): Promise<Stored> {
-  const { id, resource, ref } = job;
+async function fetchTranscript(job: JobRef, ref: TranscriptResource, deps: TranscriptDeps, dir: string): Promise<StoredTranscript> {
   const vtt = await deps.graph.transcriptContent(ref.userId, ref.meetingId, ref.transcriptId);
   if (vtt === null) throw new TranscriptNotReadyError();
   const transcriptPath = join(dir, 'transcript.vtt');
   writeFile(transcriptPath, dir, vtt);
-  saveJob(deps.omcRoot, id, { state: 'fetched', resource, meetingId: ref.meetingId, transcriptPath });
+  saveJob(deps.omcRoot, job.id, { state: 'fetched', resource: job.resource, meetingId: job.meetingId, transcriptPath });
   return { text: vtt, transcriptPath };
+}
+
+/**
+ * Emits the transcript event and records the job as delivered. An emit that throws is not retried, because it may have
+ * delivered the event; a refused event is retried with the same transcript.
+ */
+export async function deliverTranscript(job: JobRef, deps: RetryDeps, transcript: StoredTranscript): Promise<Attempt> {
+  let delivered: boolean;
+  try {
+    delivered = await deps.emit(job.id, {
+      content: truncateUtf8(`${TRANSCRIPT_NOTICE}\n\n${transcript.text}`, TRANSCRIPT_EXCERPT_BYTES),
+      meta: { meeting_id: job.meetingId, transcript_path: transcript.transcriptPath },
+    });
+  } catch (error) {
+    return { outcome: 'failed', retryable: false, stored: transcript, reason: reasonOf(error) };
+  }
+  if (!delivered) return { outcome: 'failed', retryable: true, stored: transcript, reason: 'the channel did not take the event' };
+  saveJob(deps.omcRoot, job.id, {
+    state: 'delivered',
+    resource: job.resource,
+    meetingId: job.meetingId,
+    transcriptPath: transcript.transcriptPath,
+  });
+  return { outcome: 'delivered', retryable: false };
 }
 
 class TranscriptNotReadyError extends Error {
@@ -207,25 +244,23 @@ class TranscriptNotReadyError extends Error {
 }
 
 /** A failure that a wait can cure: Graph has no content yet, answered 429 or 5xx, or the network failed. */
-function isTransient(error: unknown): boolean {
+export function isTransient(error: unknown): boolean {
   if (error instanceof TranscriptNotReadyError) return true;
   if (error instanceof GraphError) return error.status === 429 || error.status >= 500;
   const name = error instanceof Error ? error.name : '';
   return error instanceof TypeError || name === 'TimeoutError' || name === 'AbortError';
 }
 
-function fail(job: Job, deps: TranscriptDeps, error: unknown, retryable: boolean, stored?: Stored): Attempt {
-  const reason = error instanceof Error ? error.message : String(error);
-  saveJob(deps.omcRoot, job.id, { state: 'failed', resource: job.resource, meetingId: job.ref.meetingId, reason });
-  return { outcome: 'failed', retryable, stored, reason };
+export function reasonOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-/** One event under its own id, so the session learns that the transcript did not arrive. A refused event is only logged. */
-async function reportFailure(job: Job, deps: TranscriptDeps, reason: string): Promise<void> {
+/** One event under its own id, so the session learns that the job did not deliver. A refused event is only logged. */
+async function reportFailure(job: JobRef, deps: RetryDeps, reason: string): Promise<void> {
   try {
     await deps.emit(`${job.id}:failed`, {
-      content: `Microsoft Graph transcript job failed: ${reason}`,
-      meta: { meeting_id: job.ref.meetingId },
+      content: `Microsoft Graph ${job.kind} job failed: ${reason}`,
+      meta: { meeting_id: job.meetingId },
     });
   } catch {
     // The job is recorded as failed in jobs.json; a channel that cannot take the event is not a second failure.

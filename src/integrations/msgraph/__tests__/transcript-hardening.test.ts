@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GraphError, type GraphClient } from '../client.js';
 import {
   handleTranscriptNotification,
+  readJobs,
   TRANSCRIPT_NOTICE,
   TRANSCRIPT_RETRY_DELAYS_MS,
   type TranscriptEvent,
@@ -107,6 +108,32 @@ describe('transcript retries are opt-in and bounded', () => {
     );
     expect(graph.transcriptContent).toHaveBeenCalledTimes(4);
     expect(emit.mock.calls.map((call) => call[0])).toEqual(['h-9']);
+  });
+
+  it('keeps the job pending while it waits for a retry, so a hard stop leaves a job that a restart runs again', async () => {
+    vi.useFakeTimers();
+    const graph = graphWith(outage);
+    const pending = handleTranscriptNotification({ id: 'h-10', resource: RESOURCE }, depsFor(graph, undefined, { retryDelaysMs: [60_000] }));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(readJobs(omcRoot)['h-10']?.state).toBe('pending');
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await pending).toBe('failed');
+    expect(readJobs(omcRoot)['h-10']).toMatchObject({ state: 'failed', reason: 'Graph transcript: HTTP 503' });
+  });
+
+  it('takes one job and one event for two notifications of the same transcript', async () => {
+    const graph = graphWith(async () => 'WEBVTT\n');
+    const emit = vi.fn(async (_id: string, _event: TranscriptEvent) => true);
+    const deps = depsFor(graph, emit);
+    expect(
+      await Promise.all([
+        handleTranscriptNotification({ id: 'h-11', resource: RESOURCE }, deps),
+        handleTranscriptNotification({ id: 'h-12', resource: RESOURCE }, deps),
+      ]),
+    ).toEqual(['delivered', 'skipped']);
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
   });
 
   it('does not retry a 403 from Graph, because a permission error does not heal by waiting', async () => {
