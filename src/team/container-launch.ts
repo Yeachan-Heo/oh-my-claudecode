@@ -137,14 +137,23 @@ export interface ContainerRunOptions {
   network?: string;
   uid: number;
   gid: number;
-  /** Provider argv inside the container; the first word is the provider name from its contract, not a host path. */
+  /** Working directory inside the container. Defaults to the mount point. */
+  cwd?: string;
+  /** Replaces the image entrypoint with `--entrypoint`; providerArgv then holds its arguments. */
+  entrypoint?: string;
+  /** `keep-id` keeps the caller's uid in a rootless podman user namespace, so the mounted workspace stays writable. */
+  userns?: 'keep-id';
+  /**
+   * Argv after the image. Without an entrypoint its first word is the provider name from its contract,
+   * not a host path.
+   */
   providerArgv: readonly string[];
 }
 
 /** Argv after the runtime binary: `run ... <image> <provider argv>`. */
 export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   const [provider] = options.providerArgv;
-  if (!provider) throw new Error('Container provider argv is empty');
+  if (options.entrypoint === undefined && !provider) throw new Error('Container provider argv is empty');
   assertMountPath(options.workspace);
   if (options.gitCommonDir) assertMountPath(options.gitCommonDir);
   const mountAt = options.workdir ?? options.workspace;
@@ -152,12 +161,13 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     'run', '--rm', '--init',
     '--name', options.name,
     '--user', `${options.uid}:${options.gid}`,
+    ...(options.userns === undefined ? [] : [`--userns=${options.userns}`]),
     '--cap-drop', 'ALL',
     '--security-opt', 'no-new-privileges',
     '--tmpfs', '/tmp',
     '-e', 'HOME=/tmp/home',
     '-v', `${options.workspace}:${mountAt}:rw`,
-    '-w', mountAt,
+    '-w', options.cwd ?? mountAt,
   ];
   if (options.gitCommonDir) {
     if (options.maskGit) argv.push('--tmpfs', `${options.gitCommonDir}:ro,noexec,nosuid,size=1m`);
@@ -166,6 +176,7 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   for (const mount of options.mounts) argv.push('-v', `${mount}:${mount}:ro`);
   for (const name of new Set([...WORKER_ENV_NAMES, ...options.envNames])) argv.push('-e', name);
   if (options.network) argv.push('--network', options.network);
+  if (options.entrypoint !== undefined) argv.push('--entrypoint', options.entrypoint);
   argv.push(options.image, ...options.providerArgv);
   return argv;
 }
