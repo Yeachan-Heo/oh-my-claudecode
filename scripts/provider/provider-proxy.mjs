@@ -369,13 +369,7 @@ function resolveMoaTargets(profile, env) {
     // A disabled preset is never asked, so its reference profiles are not read and need no key.
     if (!preset.enabled) continue;
     for (const slot of preset.reference_models) {
-      // A reference is sent to its upstream unchanged, so a translated wireApi cannot serve it: start refuses it.
-      if (!slot.profile) {
-        if (wire.usesTranslation(profile.models)) {
-          throw new OptionError('mixture of agents: a reference without a profile uses the translated wireApi of the profile, which a reference cannot use');
-        }
-        continue;
-      }
+      if (!slot.profile) continue;
       if (targets.has(slot.profile)) continue;
       let other;
       try {
@@ -383,9 +377,6 @@ function resolveMoaTargets(profile, env) {
       } catch (error) {
         if (error instanceof ProfileError) throw new OptionError(error.message);
         throw error;
-      }
-      if (wire.usesTranslation(other.models)) {
-        throw new OptionError(`mixture of agents: reference profile "${slot.profile}" uses a translated wireApi, which a reference cannot use`);
       }
       const key = obtainKey(keySourcesOf(accountsOf(other)[0].key), env);
       if (key.error) throw new OptionError(`moa reference profile "${slot.profile}": ${key.error}`);

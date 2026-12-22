@@ -755,7 +755,8 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env });
     expect(started.code, started.err).toBe(2);
     expect(started.err).toContain('"other"');
-    expect(started.err).toContain('translated wireApi');
+    expect(started.err).toContain('moa preset "duo"');
+    expect(started.err).toContain('reference profile "other" translates its models');
   });
 
   it('(8) without OMC_MOA a claude-moa- model gets 400 naming the switch, no upstream request; the model list is passed through unchanged', async () => {
