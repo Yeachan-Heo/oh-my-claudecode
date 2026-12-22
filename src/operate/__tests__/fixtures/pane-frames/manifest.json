@@ -80,7 +80,7 @@
     "file": "rate-limited.txt",
     "class": "rate_limited",
     "source": "synthetic",
-    "origin": "src/operate/classify.ts:LIMIT_MENU_OPTION_PATTERN",
+    "origin": "src/features/rate-limit-wait/tmux-detector.ts:hasLiveResumeMenuPrompt",
     "alive": true,
     "pane_unchanged_ms": 0,
     "transcript_unchanged_ms": null,

@@ -191,7 +191,7 @@ function isLiveMenuContextSeparator(line: string): boolean {
   return LIVE_MENU_DIVIDER_PATTERN.test(line) || LIVE_MENU_LABEL_PATTERN.test(line);
 }
 
-function hasLiveResumeMenuPrompt(lines: string[]): boolean {
+export function hasLiveResumeMenuPrompt(lines: string[]): boolean {
   const lastLine = lines.at(-1) ?? '';
   const hasConfirmation = LIVE_CONFIRMATION_PROMPT_PATTERN.test(lastLine);
   if (!hasConfirmation && !LIVE_RESUME_OPTION_PATTERN.test(lastLine)) return false;
@@ -233,7 +233,7 @@ function hasLiveResumeMenuPrompt(lines: string[]): boolean {
   return false;
 }
 
-function hasLiveWaitAndContinuePrompt(lines: string[]): boolean {
+export function hasLiveWaitAndContinuePrompt(lines: string[]): boolean {
   const promptIndex = lines.length - 1;
   if ((lines[promptIndex] ?? '').trim() !== '>') return false;
 

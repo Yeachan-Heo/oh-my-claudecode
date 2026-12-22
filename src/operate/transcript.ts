@@ -4,9 +4,10 @@ import { CONTEXT_FULL_PATTERN } from './classify.js';
 /**
  * What the last conversation entry is: the assistant's text, a tool call that opens a window for the user to answer
  * (no result yet), an error the provider wrote into the conversation, anything else, or no transcript at all or no
- * conversation entry in its tail. An error row is 'context_full' when its text says the conversation no longer fits.
+ * conversation entry in its tail. An error row is 'context_full' when its text says the conversation no longer fits, and
+ * 'usage_limit' when its apiError is usage_limit_reached.
  */
-export type TranscriptEntry = 'assistant_text' | 'window_open' | 'api_error' | 'context_full' | 'other' | 'none';
+export type TranscriptEntry = 'assistant_text' | 'window_open' | 'api_error' | 'context_full' | 'usage_limit' | 'other' | 'none';
 
 export interface TranscriptSnapshot {
   size: number;
@@ -22,6 +23,9 @@ const OPEN_WINDOW_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'Exit
 /** The provider marks its own error text as a synthetic assistant row: the model is '<synthetic>' (API error). */
 const SYNTHETIC_MODEL = '<synthetic>';
 
+/** The apiError of the row the provider writes when the usage limit is reached. */
+const USAGE_LIMIT_ERROR = 'usage_limit_reached';
+
 interface ContentBlock {
   type?: unknown;
   text?: unknown;
@@ -34,7 +38,7 @@ interface ContentBlock {
  * half written, so it counts as 'other'.
  */
 function entryKind(line: string): TranscriptEntry | 'skip' {
-  let entry: { type?: unknown; isApiErrorMessage?: unknown; message?: { model?: unknown; content?: unknown } };
+  let entry: { type?: unknown; apiError?: unknown; isApiErrorMessage?: unknown; message?: { model?: unknown; content?: unknown } };
   try {
     entry = JSON.parse(line) as typeof entry;
   } catch {
@@ -48,6 +52,7 @@ function entryKind(line: string): TranscriptEntry | 'skip' {
     .filter((block) => block.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text as string)
     .join('\n');
+  if (entry.apiError === USAGE_LIMIT_ERROR) return 'usage_limit';
   if (entry.isApiErrorMessage === true || entry.message?.model === SYNTHETIC_MODEL) {
     return CONTEXT_FULL_PATTERN.test(text) ? 'context_full' : 'api_error';
   }

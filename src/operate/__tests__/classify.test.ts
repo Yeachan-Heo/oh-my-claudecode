@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { analyzePaneContent } from '../../features/rate-limit-wait/tmux-detector.js';
 import { classifyPane, observePane } from '../../team/pane-readiness.js';
-import { API_ERROR_PATTERN, PANE_CLASSES, QUIET_AFTER_MS, classify, type PaneObservation } from '../classify.js';
+import { API_ERROR_PATTERN, PANE_CLASSES, QUIET_AFTER_MS, classify, hasLiveLimitMenu, screenAsksForInput, type PaneObservation } from '../classify.js';
 import type { TranscriptEntry } from '../transcript.js';
 
 const CORPUS = join(fileURLToPath(new URL('.', import.meta.url)), 'fixtures', 'pane-frames');
@@ -188,8 +188,37 @@ describe('pane classifier rules', () => {
   });
 
   it('reads a limit screen with its live menu as rate_limited', () => {
-    const screen = "Claude Code\nYou've hit your limit · resets 5pm\nWhat do you want to do?\n❯ 1. Stop and wait for limit to reset\n  2. Upgrade your plan\n";
+    const screen = "Claude Code\nYou've hit your limit · resets 5pm\nWhat do you want to do?\n❯ 1. Stop and wait for limit to reset\n  2. Upgrade your plan\nEnter to confirm · Esc to cancel\n";
     expect(analyzePaneContent(screen).isBlocked).toBe(true);
     expect(classify(observationFor(screen, changing))).toBe('rate_limited');
+  });
+
+  it('classifies the transcript limit row as rate_limited without a menu, so the loop has no key to send', () => {
+    const screen = "Claude Code\nYou've hit your limit · resets 5pm\n❯ \n";
+    const observation = observationFor(screen, { ...changing, lastEntry: 'usage_limit' });
+    expect(classify(observation)).toBe('rate_limited');
+    expect(hasLiveLimitMenu(observation)).toBe(false);
+  });
+
+  it('waits on an AskUserQuestion whose first option reads Retry, though its screen has a live limit menu', () => {
+    const screen = "Claude Code\nYou've hit your limit · resets 5pm\n❯ 1. Retry now\nEnter to confirm · Esc to cancel\n";
+    const observation = observationFor(screen, { ...changing, lastEntry: 'window_open' });
+    expect(hasLiveLimitMenu(observation)).toBe(true);
+    expect(classify(observation)).toBe('awaiting_input');
+  });
+
+  it('does not read a numbered list about limits as a live menu while the turn runs', () => {
+    const screen = 'Claude Code\nThe rate limit handling offers three options:\n1. Retry later\n2. Switch model\n3. Wait for the reset\n❯ \n';
+    const observation = observationFor(screen, changing);
+    expect(observation.analysis.isBlocked).toBe(true);
+    expect(hasLiveLimitMenu(observation)).toBe(false);
+    expect(classify(observation)).toBe('working');
+  });
+
+  it('finds a question at once for the start prompt, while a changing pane is still working', () => {
+    const content = 'Claude Code\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n';
+    const observation = observationFor(content, changing);
+    expect(screenAsksForInput(observation)).toBe(true);
+    expect(classify(observation)).toBe('working');
   });
 });
