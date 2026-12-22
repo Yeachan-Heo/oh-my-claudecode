@@ -319,7 +319,7 @@ describe("a Discord file from the sender reaches the session", () => {
     expect(stt.calls).toHaveLength(1);
   });
 
-  it("gives the session the path of a .wav file when transcription is off", async () => {
+  it("gives the session [voice: unavailable] for a .wav file when transcription is off and saves no file", async () => {
     registerReference("discord-bot", "ref-4");
     const url = `${DISCORD_CDN}/A4/voice.wav`;
     serve(
@@ -329,9 +329,10 @@ describe("a Discord file from the sender reaches the session", () => {
 
     await reply.pollDiscord(discordConfig(), daemonState(), new reply.RateLimiter(60));
 
-    const path = join(worktree.getOmcRoot(project), "inbox", "M4", "voice.wav");
-    expect(firstSentText()).toContain(`[attachment: ${path}]`);
-    expect(readFileSync(path, "utf-8")).toBe("WAV-BYTES");
+    // The audio is downloaded and handed to the recognizer, which refuses without OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL.
+    expect(stt.calls).toHaveLength(1);
+    expect(firstSentText()).toContain("[voice: unavailable]");
+    expect(existsSync(join(worktree.getOmcRoot(project), "inbox", "M4", "voice.wav"))).toBe(false);
   });
 
   it("passes a file on a chat route as [attachment: omitted] and downloads nothing", async () => {
