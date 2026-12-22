@@ -51,7 +51,6 @@ import {
 } from './standalone-handlers.js';
 import type { Sdk2Connection } from './sdk2/server.js';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
-import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
