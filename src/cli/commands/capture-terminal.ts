@@ -22,8 +22,8 @@
  * before masking. A run that cannot render terminal.png exits 1; metadata.json is still written, with `png: false` and
  * `png_error`. Chrome gets a throwaway profile, and `--no-sandbox` only when run as root.
  *
- * Redaction and masking act on the text between escape sequences, never inside one. The pane stream is sanitized after its
- * pipe has closed, on every exit path (also a failed run and a signal).
+ * Redaction and masking act on the text between escape sequences, never inside one. The sanitized pane stream is written
+ * after its pipe has closed, on every exit path (also a failed run and a signal); the raw stream lives in a private file until then.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -49,6 +49,8 @@ const RUN_TARGET = `${RUN_SESSION}:0.0`;
 const RUN_COLS = 120;
 const RUN_ROWS = 40;
 const RAW_FILE = 'terminal-raw.ansi';
+/** Most of the pane stream that `--run` keeps; the stream is cut at this size and metadata.json records the cut. */
+const RAW_LIMIT_BYTES = 32 * 1024 * 1024;
 const WAIT_FOR = /^\{WaitFor:(.+)\}$/s;
 const WAIT_POLL_MS = 50;
 const CHROME_BINARIES = ['chrome', 'chromium', 'google-chrome'];
@@ -316,29 +318,52 @@ async function sendInput(tmux: TmuxRun, input: string, waitForTimeoutMs: number)
 
 async function waitForText(tmux: TmuxRun, text: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!tmux(['capture-pane', '-p', '-t', RUN_TARGET]).includes(text)) {
+  while (!tmux(['capture-pane', '-p', '-J', '-S', '-', '-t', RUN_TARGET]).includes(text)) {
     if (Date.now() >= deadline) throw new Error(`text "${text}" did not appear in the pane within ${timeoutMs} ms`);
     await sleep(WAIT_POLL_MS);
   }
 }
 
+/** tmux ends an argument at a `;` that is its last character; a backslash before that `;` keeps it as text. */
+function tmuxArg(arg: string): string {
+  return arg.endsWith(';') ? `${arg.slice(0, -1)}\\;` : arg;
+}
+
+/** tmux expands `#` and `%` in a pipe-pane command (formats and strftime), so each is doubled to reach the shell as written. */
+function tmuxFormat(text: string): string {
+  return text.replace(/#/g, '##').replace(/%/g, '%%');
+}
+
+/**
+ * Writes the pane stream to `terminal-raw.ansi`: sanitized, or as captured when masking is off. Returns true when the stream
+ * reached RAW_LIMIT_BYTES, so the evidence is known to be cut short.
+ */
+function writeRawEvidence(out: string, streamFile: string, sanitize: TextSanitizer | undefined): boolean {
+  const raw = readFileSync(streamFile);
+  atomicWriteFileSync(join(out, RAW_FILE), sanitize ? sanitizeAnsi(raw.toString('utf8'), sanitize).ansi : raw);
+  return raw.length >= RAW_LIMIT_BYTES;
+}
+
 /**
  * Run the command in a private tmux server (its own socket, so the user's tmux is untouched), feed it the inputs,
- * capture the pane and write the pane stream to `terminal-raw.ansi`. The server is killed in every case, also on a signal.
+ * capture the pane and write the sanitized pane stream to `terminal-raw.ansi`. The raw stream is kept in a private directory
+ * outside `out` and removed on every path. The server is killed in every case, also on a signal.
  */
 async function runInPrivatePane(
   out: string,
   settings: RunSettings,
   sanitize: TextSanitizer | undefined,
-): Promise<{ capture: TerminalCapture; serverKilled: boolean }> {
+): Promise<{ capture: TerminalCapture; serverKilled: boolean; rawTruncated: boolean }> {
   mkdirSync(out, { recursive: true });
-  const streamFile = join(out, RAW_FILE);
-  writeFileSync(streamFile, '');
+  const workDir = mkdtempSync(join(tmpdir(), 'omc-capture-run-'));
+  const streamFile = join(workDir, RAW_FILE);
+  const doneFile = join(workDir, 'done');
+  writeFileSync(streamFile, '', { mode: 0o600 });
   const socket = `omc-capture-${process.pid}-${randomBytes(4).toString('hex')}`;
-  const tmux: TmuxRun = (args) => tmuxExec(['-L', socket, '-f', '/dev/null', ...args]);
-  const doneFile = join(tmpdir(), `${socket}.done`);
+  const tmux: TmuxRun = (args) => tmuxExec(['-L', socket, '-f', '/dev/null', ...args.map(tmuxArg)]);
   let piping = false;
   let serverKilled = false;
+  let rawTruncated = false;
   let finished = false;
   /** Closes the pipe and waits until its `cat` has written the last output. False when that did not happen in time. */
   const drainStream = (): boolean => {
@@ -356,22 +381,26 @@ async function runInPrivatePane(
     return true;
   };
   /**
-   * Ends the run, once: the stream is complete before it is sanitized, the server is killed, and the stream is removed when it
-   * cannot be completed, so no unsanitized output is left in the evidence.
+   * Ends the run, once: the stream is complete before it is written, the server is killed, and the private directory is removed
+   * on every path. `terminal-raw.ansi` is not written when the stream cannot be completed, so no partial output is left in the
+   * evidence.
    */
   const finish = (): void => {
     if (finished) return;
     finished = true;
-    const drained = drainStream();
     try {
-      tmux(['kill-server']);
-      serverKilled = true;
-    } catch (error) {
-      console.error(`capture-terminal: kill-server failed: ${errorMessage(error)}`);
+      const drained = drainStream();
+      try {
+        tmux(['kill-server']);
+        serverKilled = true;
+      } catch (error) {
+        console.error(`capture-terminal: kill-server failed: ${errorMessage(error)}`);
+      }
+      if (drained) rawTruncated = writeRawEvidence(out, streamFile, sanitize);
+      else rmSync(join(out, RAW_FILE), { force: true });
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
     }
-    rmSync(doneFile, { force: true });
-    if (!drained) rmSync(streamFile, { force: true });
-    else if (sanitize) atomicWriteFileSync(streamFile, sanitizeAnsi(readFileSync(streamFile, 'utf8'), sanitize).ansi);
   };
   const onSignal = (signal: NodeJS.Signals): void => {
     try {
@@ -388,13 +417,14 @@ async function runInPrivatePane(
     // A placeholder keeps the pane alive until the pipe is set, so the command's first output is not lost.
     tmux(['new-session', '-d', '-s', RUN_SESSION, '-x', String(RUN_COLS), '-y', String(RUN_ROWS), 'sleep 86400']);
     tmux(['set-option', '-g', 'remain-on-exit', 'on']);
-    // The pipe's cat appends the stream; the shell then writes the done file, which tells that cat has written its last output.
+    // The pipe's head appends the stream up to its size limit; the shell then writes the done file, which tells that head has
+    // written its last output.
     tmux([
       'pipe-pane',
       '-o',
       '-t',
       RUN_TARGET,
-      `cat >> ${quoteShellArg(streamFile)}; : > ${quoteShellArg(doneFile)}`,
+      `head -c ${RAW_LIMIT_BYTES} >> ${tmuxFormat(quoteShellArg(streamFile))}; : > ${tmuxFormat(quoteShellArg(doneFile))}`,
     ]);
     piping = true;
     tmux(['respawn-pane', '-k', '-t', RUN_TARGET, settings.command]);
@@ -405,7 +435,7 @@ async function runInPrivatePane(
     finish();
     for (const signal of signals) process.off(signal, onSignal);
   }
-  return { capture, serverKilled };
+  return { capture, serverKilled, rawTruncated };
 }
 
 /**
@@ -472,8 +502,12 @@ function writeMetadata(out: string, capture: TerminalCapture, extra: Record<stri
   atomicWriteFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
 }
 
-/** The escape sequences stripAnsi removes: they are not text for the masking. */
-const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/;
+/**
+ * An escape sequence or a C0 control character other than tab, newline and carriage return, as one split pattern. SGR colour
+ * and style codes come first, so a split keeps them; every other match is removed before masking.
+ */
+const ESCAPE_OR_CONTROL =
+  /(\x1b\[[0-9;]*m|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[ -/]*[0-~]|[\x00-\x08\x0b\x0c\x0e-\x1f])/;
 
 /** The only escape sequences the sanitized ANSI evidence keeps: SGR colour and style codes. */
 const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
@@ -481,23 +515,21 @@ const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
 type TextSanitizer = (text: string) => string;
 
 /**
- * Sanitizes ANSI text in two passes: each text piece between the escape sequences, where an escape is a word boundary for the
- * patterns (so sanitizing the whole text would turn `\x1b[31mWORD` into `\x1b[***`, and a secret that an escape splits would
- * pass), and then the text with the sequences removed, where a secret split by an escape is joined. The result is never weaker
- * than either pass: `text` is the sanitized plain text, and `ansi` is the input when neither pass changes any text
- * (`preserved`), otherwise `text` with no colour, because the colour cannot be kept without the split. A preserved `ansi`
- * keeps only the SGR sequences: the payload of any other escape (an OSC 8 hyperlink URL, for example) is not part of the
- * plain text that the patterns see and could carry a credential into the evidence.
+ * Sanitizes ANSI text in three steps. First every escape sequence other than SGR, and every C0 control character other than tab,
+ * newline and carriage return, is removed, so a secret that one of them splits is joined. Then each text piece between the SGR
+ * sequences is sanitized, where an SGR sequence is a word boundary for the patterns (sanitizing the whole text would turn
+ * `\x1b[31mWORD` into `\x1b[***`). Then the text with the SGR sequences removed is sanitized, which joins a secret that an SGR
+ * splits. The result is never weaker than either pass: `text` is the sanitized plain text, and `ansi` is the cleaned input when
+ * no step changes any text (`preserved`), otherwise `text` with no colour, because the colour cannot be kept without the split.
  */
 function sanitizeAnsi(ansi: string, sanitizeText: TextSanitizer): { ansi: string; text: string; preserved: boolean } {
-  const parts = ansi.split(ESCAPE_SEQUENCE);
-  const segmented = parts
-    .map((part, index) => (index % 2 === 0 ? sanitizeText(part) : part))
-    .join('');
-  const text = sanitizeText(stripAnsi(segmented));
-  const preserved = segmented === ansi && text === stripAnsi(ansi);
-  if (!preserved) return { ansi: text, text, preserved };
-  return { ansi: parts.filter((part, index) => index % 2 === 0 || SGR_SEQUENCE.test(part)).join(''), text, preserved };
+  // Odd parts are the matched sequences and controls: SGR is kept, anything else is dropped.
+  const parts = ansi.split(ESCAPE_OR_CONTROL).map((part, index) => (index % 2 === 0 || SGR_SEQUENCE.test(part) ? part : ''));
+  const cleaned = parts.join('');
+  const segmented = parts.map((part, index) => (index % 2 === 0 ? sanitizeText(part) : part)).join('');
+  const text = sanitizeText(stripAnsi(cleaned));
+  const preserved = segmented === cleaned && text === stripAnsi(cleaned);
+  return preserved ? { ansi: cleaned, text, preserved } : { ansi: text, text, preserved };
 }
 
 /**
@@ -554,6 +586,8 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
       if (options.cols !== undefined || options.rows !== undefined) {
         return usageError(`--cols and --rows do not apply to --run; its pane is ${RUN_COLS}x${RUN_ROWS}`);
       }
+      // An earlier --run in this directory must not pass for this run: its screenshot and record go before the run starts.
+      for (const name of ['terminal.png', 'metadata.json']) rmSync(join(out, name), { force: true });
       const result = await runInPrivatePane(
         out,
         {
@@ -566,7 +600,8 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
       );
       capture = result.capture;
       extra.server_killed = result.serverKilled;
-      if (options.sourceLabel !== undefined) extra.source_label = options.sourceLabel;
+      extra.raw_truncated = result.rawTruncated;
+      if (options.sourceLabel !== undefined) extra.source_label = sanitize ? sanitize(options.sourceLabel) : options.sourceLabel;
     } else if (fromFile !== undefined) {
       if (pane !== undefined) return usageError('--pane and --from-file cannot be used together');
       capture = readFixture(fromFile, options.cols ?? DEFAULT_FIXTURE_COLS, options.rows ?? DEFAULT_FIXTURE_ROWS);

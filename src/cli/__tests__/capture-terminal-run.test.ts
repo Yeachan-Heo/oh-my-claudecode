@@ -33,6 +33,8 @@ interface FakeTools {
   out: string;
   log: string;
   chromeLog: string;
+  /** The `ls -l` of the pipe's target file, taken when the pipe-pane command runs. */
+  modeLog: string;
 }
 
 interface FakeToolOptions {
@@ -54,6 +56,7 @@ function installTools(screen: string, stream: string, options: FakeToolOptions =
   const out = join(dir, 'out');
   const log = join(dir, 'tmux.log');
   const chromeLog = join(dir, 'chrome.log');
+  const modeLog = join(dir, 'mode.log');
   const screenFile = join(dir, 'screen.txt');
   const streamFile = join(dir, 'stream.ansi');
   writeFileSync(screenFile, screen);
@@ -66,11 +69,14 @@ function installTools(screen: string, stream: string, options: FakeToolOptions =
     join(bin, 'tmux'),
     [
       '#!/bin/sh',
-      `echo "$*" >> '${log}'`,
+      `printf '%s\\n' "$*" >> '${log}'`,
       'case "$*" in',
       '  *display-message*) echo "120 40" ;;',
-      '  *"cat >>"*)',
+      '  *"head -c"*)',
       '    for last; do :; done',
+      // tmux expands ## and %% in a pipe-pane command to # and %, as it does before the shell reads the command
+      `    last=$(printf '%s' "$last" | sed -e 's/##/#/g' -e 's/%%/%/g')`,
+      `    ls -l "$(printf '%s' "$last" | sed -n "s/.*>> '\\([^']*\\)'.*/\\1/p")" >> '${modeLog}'`,
       `    ${copy}`,
       '    ;;',
       `  *capture-pane*) cat '${screenFile}' ;;`,
@@ -92,7 +98,7 @@ function installTools(screen: string, stream: string, options: FakeToolOptions =
   chmodSync(join(bin, 'tmux'), 0o755);
   chmodSync(join(bin, 'chrome'), 0o755);
   process.env.PATH = `${bin}:${process.env.PATH ?? ''}`;
-  return { out, log, chromeLog };
+  return { out, log, chromeLog, modeLog };
 }
 
 function tmuxCalls(log: string): string[] {
@@ -133,6 +139,121 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     expect(tmuxCalls(log).map(subcommandOf)).toEqual(TMUX_SUBCOMMANDS);
     expect(readdirSync(out).sort()).toEqual(RUN_FILES);
     expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toBe('ready\n');
+  });
+
+  it('writes the pane stream to a private file outside the evidence directory, and removes that file', async () => {
+    const { out, log, modeLog } = installTools('ready\n', 'hi\n');
+
+    expect(await captureTerminalCommand({ run: 'echo hi', dwellMs: 0, browser: false, out })).toBe(0);
+
+    const pipe = tmuxCalls(log).find((call) => subcommandOf(call) === 'pipe-pane' && call.includes(' -o '));
+    const target = /head -c \d+ >> '([^']+)'/.exec(pipe ?? '')?.[1];
+    expect(target).toBeDefined();
+    expect(target?.startsWith(out)).toBe(false);
+    expect(readFileSync(modeLog, 'utf8')).toMatch(/^-rw-------/);
+    expect(existsSync(target ?? '')).toBe(false);
+    expect(readFileSync(join(out, RAW_FILE), 'utf8')).toBe('hi\n');
+    expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ raw_truncated: false });
+  });
+
+  it('escapes # and % in the pipe-pane path, so tmux expands them back to the private file', async () => {
+    const { out, log } = installTools('ready\n', 'hi\n');
+    const base = join(tempDir(), 'tmp#1%x');
+    mkdirSync(base);
+    const savedTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = base;
+    try {
+      expect(await captureTerminalCommand({ run: 'echo hi', dwellMs: 0, browser: false, out })).toBe(0);
+    } finally {
+      if (savedTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmpdir;
+    }
+
+    const pipe = tmuxCalls(log).find((call) => subcommandOf(call) === 'pipe-pane' && call.includes(' -o '));
+    expect(pipe).toContain('tmp##1%%x');
+    expect(readFileSync(join(out, RAW_FILE), 'utf8')).toBe('hi\n');
+  });
+
+  it('passes a trailing semicolon in --input and --run to tmux so that it reaches the command unchanged', async () => {
+    const { out, log } = installTools('READY> \n', '');
+
+    expect(
+      await captureTerminalCommand({
+        run: 'find . -exec wc -l {} \\;',
+        input: ['SELECT 1;'],
+        dwellMs: 0,
+        browser: false,
+        out,
+      }),
+    ).toBe(0);
+
+    const calls = tmuxCalls(log);
+    const sendKeys = calls.filter((call) => subcommandOf(call) === 'send-keys');
+    expect(sendKeys[sendKeys.length - 1]).toMatch(/ -l -- SELECT 1\\;$/);
+    const respawn = calls.find((call) => subcommandOf(call) === 'respawn-pane');
+    expect(respawn).toMatch(/ capture:0\.0 find \. -exec wc -l \{\} \\\\;$/);
+  });
+
+  it('removes the terminal.png and metadata.json of an earlier run before it starts, and nothing else', async () => {
+    const { out } = installTools('idle\n', '');
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, 'terminal.png'), 'earlier screenshot');
+    writeFileSync(join(out, 'metadata.json'), '{}');
+    writeFileSync(join(out, 'keep.txt'), 'kept');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const code = await captureTerminalCommand({
+      run: 'sh',
+      input: ['{WaitFor:READY}'],
+      dwellMs: 0,
+      waitForTimeoutMs: 100,
+      browser: false,
+      out,
+    });
+
+    expect(code).toBe(1);
+    expect(existsSync(join(out, 'terminal.png'))).toBe(false);
+    expect(existsSync(join(out, 'metadata.json'))).toBe(false);
+    expect(readFileSync(join(out, 'keep.txt'), 'utf8')).toBe('kept');
+  });
+
+  it('masks and redacts the source label as it does the other run files', async () => {
+    const { out } = installTools('ready\n', 'hi\n');
+
+    expect(
+      await captureTerminalCommand({
+        run: 'echo hi',
+        dwellMs: 0,
+        browser: false,
+        redact: ['acme'],
+        sourceLabel: 'acme-deploy',
+        out,
+      }),
+    ).toBe(0);
+
+    expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ source_label: '***-deploy' });
+  });
+
+  it('reads the whole scrollback for {WaitFor:text}, not only the visible screen', async () => {
+    const { out, log } = installTools('READY> \n', '');
+
+    expect(await captureTerminalCommand({ run: 'sh', input: ['{WaitFor:READY}'], dwellMs: 0, browser: false, out })).toBe(0);
+
+    expect(tmuxCalls(log).some((call) => subcommandOf(call) === 'capture-pane' && call.includes(' -J -S - '))).toBe(true);
+  });
+
+  it('keeps the rest of the pane stream in terminal-raw.ansi and masks only the redacted text', async () => {
+    const { out } = installTools('ready\n', 'ready\ntoken=abc123secret99\nthe end\n');
+
+    expect(
+      await captureTerminalCommand({ run: 'echo', dwellMs: 0, browser: false, redact: ['abc123secret99'], out }),
+    ).toBe(0);
+
+    const raw = readFileSync(join(out, RAW_FILE), 'utf8');
+    expect(raw).toContain('ready');
+    expect(raw).toContain('the end');
+    expect(raw).toContain('***');
+    expect(raw).not.toContain('abc123secret99');
   });
 
   it('keeps the command out of metadata.json and writes the source label', async () => {
@@ -272,6 +393,19 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     await sleep(500);
 
     expect(readFileSync(join(out, RAW_FILE), 'utf8')).not.toContain('abc123secret99');
+  });
+
+  it('masks a secret that a control character or a charset escape splits, in every run file', async () => {
+    const { out } = installTools('ready\n', 'token\x0f=\x1b(Babc123secret99\n');
+
+    expect(await captureTerminalCommand({ run: 'echo', dwellMs: 0, browser: false, out })).toBe(0);
+
+    for (const file of RUN_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abc123secret99');
+    }
+    const raw = readFileSync(join(out, RAW_FILE), 'utf8');
+    expect(raw).not.toContain('\x0f');
+    expect(raw).not.toContain('\x1b(B');
   });
 
   it('redacts a secret that an escape sequence splits in the pane stream', async () => {
