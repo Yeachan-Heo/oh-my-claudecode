@@ -103,6 +103,11 @@ export function startCursor(own: MailCursor | undefined, legacy: () => number | 
   return lastUid === undefined ? undefined : { lastUid };
 }
 
+/** Records a handled key as the newest one, within SEEN_LIMIT. */
+export function recordHandled(file: string, key: string): void {
+  writeJsonFile(file, { seen: markSeen(readHandled(file), key) });
+}
+
 export function readHandled(file: string): string[] {
   let text: string;
   try {

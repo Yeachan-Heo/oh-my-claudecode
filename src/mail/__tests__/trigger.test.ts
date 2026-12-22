@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { authenticate, type AuthenticateResult } from 'mailauth';
 import { startIngress, type IngressServer } from '../../ingress/http.js';
-import { runHimalaya } from '../../mcp/sources/email.js';
+import { pollMailbox, runHimalaya } from '../../mcp/sources/email.js';
 import { parseEnvelopeList } from '../../mcp/sources/email-message.js';
 import { acceptPush, mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, splitReply, type MailTrigger } from '../trigger.js';
 import { cursorFile, handledFile, readCursor, readHandled, writeCursor } from '../cursor.js';
@@ -155,6 +155,53 @@ describe('mail trigger', () => {
     delete process.env.FAKE_HIMALAYA_DIR;
     delete process.env.FAKE_CLAUDE_DIR;
     rmSync(root, { recursive: true, force: true });
+  });
+
+  const normalConfig = { address: ACCOUNT, pollMs: 1000, authservId: undefined, trustFrom: true, skipAttachments: true };
+
+  it('a Message-ID the normal path handed over is not taken again by a push', async () => {
+    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 1 });
+    writeFileSync(join(root, 'envelopes.json'), listing([{ id: 1 }, { id: 2 }]));
+    writeFileSync(join(root, 'message-2.eml'), mail(['From: szef@firma.pl', 'Message-ID: <nor@firma.pl>', fresh()], 'Normalny.'));
+    await pollMailbox({
+      config: normalConfig,
+      omcRoot: root,
+      stateDir: trigger.stateDir,
+      run: runHimalaya,
+      emit: async () => true,
+      log: () => undefined,
+    });
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 2 });
+    expect(readHandled(handledFile(trigger.stateDir, ACCOUNT))).toEqual(['mid:<nor@firma.pl>']);
+    const raw = mail(['From: szef@firma.pl', 'Message-ID: <nor@firma.pl>', fresh()], 'Normalny.');
+    const result = await acceptPush(trigger, { messages: [{ id: 'p-1', from: 'szef@firma.pl', subject: 's', body: 'x', raw }] });
+    expect(result.status).toBe(200);
+    expect(runsOf(root)).toHaveLength(0);
+  });
+
+  it('a Message-ID a push handed over is not handed over again by the normal path', async () => {
+    verified();
+    const raw = mail(['From: szef@firma.pl', 'Message-ID: <push@firma.pl>', fresh()], 'Push.');
+    writeFileSync(join(root, 'message-5.eml'), raw);
+    const result = await acceptPush(trigger, { messages: [{ id: 'p-2', from: 'szef@firma.pl', subject: 's', body: 'x', raw }] });
+    expect(result.status).toBe(202);
+    await waitFor(() => readHandled(handledFile(trigger.stateDir, ACCOUNT)).includes('mid:<push@firma.pl>'));
+    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 4 });
+    writeFileSync(join(root, 'envelopes.json'), listing([{ id: 5 }]));
+    const sent: string[] = [];
+    await pollMailbox({
+      config: normalConfig,
+      omcRoot: root,
+      stateDir: trigger.stateDir,
+      run: runHimalaya,
+      emit: async (event) => {
+        sent.push(event.eventId ?? '');
+        return true;
+      },
+      log: () => undefined,
+    });
+    expect(sent).toEqual([]);
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 5 });
   });
 
   it('the first poll without a cursor takes only the mail inside maxAgeMinutes, never the older mail', async () => {

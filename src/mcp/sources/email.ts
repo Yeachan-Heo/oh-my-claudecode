@@ -27,10 +27,13 @@ import {
 import {
   cursorFile,
   FIRST_POLL_WINDOW_MINUTES,
+  handledFile,
   leaseFile,
   planPoll,
   raiseCursor,
   readCursor,
+  readHandled,
+  recordHandled,
   startCursor,
   writeCursor,
 } from '../../mail/cursor.js';
@@ -257,14 +260,22 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
       return;
     }
   }
+  // A Message-ID that the trigger or a push already handed over is not handed over again.
+  const messageId = headerValue(message.headers, 'message-id');
+  const handledKey = messageId === undefined ? undefined : `mid:${messageId}`;
+  const handledPath = handledFile(poll.stateDir, config.address);
+  if (handledKey !== undefined && readHandled(handledPath).includes(handledKey)) {
+    log(`email ${envelope.id} dropped: already handled`);
+    return;
+  }
   const subject = headerValue(message.headers, 'subject') ?? '';
-  await sendToSession(sessionDeps(poll), {
+  const accepted = await sendToSession(sessionDeps(poll), {
     envelopeId: envelope.id,
     hasAttachment: envelope.hasAttachment,
     eventId: `email-${envelope.id}`,
     sender,
     subject,
-    messageId: headerValue(message.headers, 'message-id'),
+    messageId,
     references: headerValue(message.headers, 'references') ?? '',
     content: (attachments) => {
       const lines = [`From: ${sender}`, `Subject: ${subject}`];
@@ -272,6 +283,7 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
       return `${lines.join('\n')}\n\n${bodyText(raw)}`;
     },
   });
+  if (accepted && handledKey !== undefined) recordHandled(handledPath, handledKey);
 }
 
 /** What the session path needs from the source: the state directory, the himalaya runner, the channel emit and the switch. */
