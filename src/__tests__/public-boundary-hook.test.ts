@@ -355,6 +355,44 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     expect(reasonOf(bash('gh issue create --title t -$F "see docs"'))).toContain('cannot be read');
   });
 
+  it('reads a value that a shell expansion makes unknown when it is quoted with its flag, in Bash', () => {
+    expect(reasonOf(bash('gh issue create --title t "--body=$BODY"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh issue create --title t "--body=$(cat notes.md)"'))).toContain('cannot be read');
+    expect(reasonOf(bash('gh issue create --title t --body-file=$F'))).toContain('cannot be read');
+  });
+
+  it('reads a value that a shell expansion makes unknown in each flag form, in PowerShell', () => {
+    expect(reasonOf(runHook('PowerShell', { command: 'gh issue create --title t --body="$x"' }))).toContain('cannot be read');
+    expect(reasonOf(runHook('PowerShell', { command: 'gh issue create --title t "--body=$x"' }))).toContain('cannot be read');
+    expect(reasonOf(runHook('PowerShell', { command: 'gh issue create --title t -b"$x"' }))).toContain('cannot be read');
+    expect(reasonOf(runHook('PowerShell', { command: 'gh pr create --title t --body-file=$f' }))).toContain('cannot be read');
+  });
+
+  it('reads a quoted here-document after a flag in the same word, with the literal flag kept', () => {
+    expect(reasonOf(bash("gh issue create --title t --body=\"$(cat <<'EOF'\nsee docs\nEOF\n)\""))).toBeNull();
+    expect(reasonOf(bash("gh issue create --title t --body=\"$(cat <<'EOF'\nlog in /home/ala/proj\nEOF\n)\""))).toContain('local_path');
+  });
+
+  it('does not read a repository or label flag with its value attached as an unknown flag', () => {
+    expect(reasonOf(bash('gh issue create -R"$REPO" --title t --body "see docs"'))).toBeNull();
+    expect(reasonOf(bash('gh issue create -l"$LABEL" --title t --body "see docs"'))).toBeNull();
+  });
+
+  it('reads the body after the short switches of pr review and pr merge, in Bash and PowerShell', () => {
+    expect(reasonOf(bash('gh pr review 12 -ab "log in /home/ala/proj"'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr review 12 -rb "log in /home/ala/proj"'))).toContain('local_path');
+    expect(reasonOf(bash('gh pr merge 5 -sdb "log in /home/ala/proj"'))).toContain('local_path');
+    expect(reasonOf(runHook('PowerShell', { command: 'gh pr review 12 -ab "log in /home/ala/proj"' }))).toContain('local_path');
+  });
+
+  it('does not take a here-document inside a word as the standard input of the command', () => {
+    expect(reasonOf(bash("gh issue create --title t --body \"$(cat <<'EOF'\nsee docs\nEOF\n)\" -F - < notes.md"))).toContain('cannot be read');
+  });
+
+  it('refuses the standard input of a cat that also reads a file operand', () => {
+    expect(reasonOf(bash("cat notes.md - <<'EOF' | gh issue create --title t -F -\nlog in /home/ala/proj\nEOF"))).toContain('cannot be read');
+  });
+
   it('reads the body of a quoted here-document given as a command substitution', () => {
     expect(reasonOf(bash(`gh issue create --title t --body "$(cat <<'EOF'\nsee docs\nEOF\n)"`))).toBeNull();
     expect(reasonOf(bash(`gh issue create --title t --body "$(cat <<'EOF'\nlog in /home/ala/proj\nEOF\n)"`))).toContain('local_path');
@@ -472,5 +510,28 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     const head = git(['rev-parse', 'HEAD']).trim();
     rmSync(join(repo, '.git', 'objects', head.slice(0, 2), head.slice(2)));
     expect(reasonOf(bash(`git push origin ${branch}`))).toContain('cannot be read');
+  });
+
+  it('reads a push behind time and its option', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash(`time -p git push origin ${branch}`))).toContain('local_path');
+  });
+
+  it('refuses a push whose repository is set by an unknown --git-dir value, in PowerShell', () => {
+    expect(reasonOf(runHook('PowerShell', { command: `git --git-dir="$d" push origin ${branch}` }))).toContain('cannot be read');
+  });
+
+  it('refuses a bare push after a branch change, whatever the upstream of the branch before the change is', () => {
+    git(['branch', '--unset-upstream']);
+    try {
+      expect(reasonOf(bash('git checkout -q main && git push'))).toContain('in the same command');
+    } finally {
+      git(['branch', `--set-upstream-to=origin/${branch}`]);
+    }
+  });
+
+  it('refuses a bare push after a branch change when the upstream of the branch before it is private', () => {
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    expect(reasonOf(bash('git switch -q -c other && git push'))).toContain('in the same command');
   });
 });

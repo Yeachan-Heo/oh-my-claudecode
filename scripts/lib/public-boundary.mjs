@@ -45,6 +45,12 @@ const GH_GIST_FILE_FLAGS = new Set(['--add', '-a']);
 // Short flags that are switches in the write commands of gh: a short cluster goes past them, and any other letter that is
 // no value flag ends it. A letter that is a value flag of the command is read as one first (see ghValueFlags).
 const GH_SWITCH_FLAGS = new Set(['-c', '-d', '-e', '-f', '-p', '-w']);
+// The short switches of one write command that GH_SWITCH_FLAGS does not hold: `pr review -ab` is approve and then the body,
+// and `pr merge -sdb` is squash, then delete-branch and the body.
+const GH_COMMAND_SWITCH_FLAGS = new Map([
+  ['pr review', new Set(['-a', '-r'])],
+  ['pr merge', new Set(['-a', '-m', '-r', '-s'])],
+]);
 // Wrappers that run the command after them, and the options of a wrapper that take a value.
 const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'sudo']);
 const WRAPPER_VALUE_OPTIONS = new Set(['-u', '-C', '-n', '-g']);
@@ -247,7 +253,7 @@ function simpleCommands(command) {
     if (token.type === 'word') {
       if (words.length === 0) start = token.start;
       // In command position the body stays unknown, as any other expansion there does.
-      const body = words.length > 0 ? quotedHeredocBody(token.parts, command) : null;
+      const body = words.length > 0 ? quotedHeredocBody(token, command) : null;
       words.push(body ?? wordTextOf(token, command));
       end = token.end;
     } else if (words.length > 0) {
@@ -261,42 +267,49 @@ function simpleCommands(command) {
 
 // The text of a word. From the first part that a shell expansion may change, the rest of the word is marked UNKNOWN_WORD;
 // the literal text before it stays, so a flag written with its value in the same word (`--body="$X"`) keeps its name.
+// A double-quoted part keeps the literal text before its own first expansion (`"--body=$X"`).
 function wordTextOf(word, command) {
   const first = word.parts.findIndex(isExpansionPart);
   if (first < 0) return wordValue(word, command);
-  const literal = first === 0 ? '' : wordValue({ parts: word.parts.slice(0, first) }, command);
-  return literal + UNKNOWN_WORD + wordValue({ parts: word.parts.slice(first) }, command);
+  const part = word.parts[first];
+  const inner = part.kind === 'double' ? part.parts.findIndex(isExpansionPart) : -1;
+  const before = inner > 0 ? [...word.parts.slice(0, first), { ...part, parts: part.parts.slice(0, inner) }] : word.parts.slice(0, first);
+  return wordValue({ parts: before }, command) + UNKNOWN_WORD + wordValue({ parts: word.parts.slice(first) }, command);
 }
 
-// The body of a word that is only `$(cat <<'DELIM' ... DELIM)` (possibly in double quotes) with a quoted delimiter: no
-// expansion changes it, so it is the text of the word. Null for any other word, and when a line of the body repeats the
-// delimiter (the commands after that line would run as well).
-function quotedHeredocBody(parts, command) {
-  if (parts.length !== 1) return null;
-  const part = parts[0].kind === 'double' && parts[0].parts.length === 1 ? parts[0].parts[0] : parts[0];
+// The text of a word that ends in `$(cat <<'DELIM' ... DELIM)` (possibly in double quotes) with a quoted delimiter, after a
+// literal prefix (`--body="$(cat ...)"`): no expansion changes the body, so it is the text of the word. Null for any other
+// word, and when a line of the body repeats the delimiter (the commands after that line would run as well).
+function quotedHeredocBody(word, command) {
+  const last = word.parts.length - 1;
+  if (last < 0 || word.parts.slice(0, last).some(isExpansionPart)) return null;
+  const tail = word.parts[last];
+  const part = tail.kind === 'double' && tail.parts.length === 1 ? tail.parts[0] : tail;
   if (part.kind !== 'cmdsub' || !part.closed) return null;
   const match = CAT_HEREDOC.exec(command.slice(part.start, part.end));
   if (match === null) return null;
   const [, , delimiter, body] = match;
-  return body.split('\n').some((line) => line.trim() === delimiter) ? null : body;
+  if (body.split('\n').some((line) => line.trim() === delimiter)) return null;
+  return wordValue({ parts: word.parts.slice(0, last) }, command) + body;
 }
 
 // The words of each simple command of a PowerShell line: code split on white space and on `;`, `|` and `&`. A quoted
 // part joins the word it touches and is read as its text; a part that PowerShell expands (a `$`, a here-string, an
-// unclosed quote) makes its word UNKNOWN_WORD.
+// unclosed quote) marks its word UNKNOWN_WORD where the expansion starts, so the text before it keeps the flag name
+// (`--body=$x` reads as `--body=` and then the marker).
 function powerShellCommands(command) {
   const commands = [];
   let words = [];
   let word = null;
-  let expands = false;
-  const add = (text, expandable) => {
+  let expandAt = -1;
+  const add = (text, expandable, at = 0) => {
+    if (expandable && expandAt < 0) expandAt = (word ?? '').length + at;
     word = (word ?? '') + text;
-    expands = expands || expandable;
   };
   const endWord = () => {
-    if (word !== null) words.push(expands ? UNKNOWN_WORD + word : word);
+    if (word !== null) words.push(expandAt < 0 ? word : word.slice(0, expandAt) + UNKNOWN_WORD + word.slice(expandAt));
     word = null;
-    expands = false;
+    expandAt = -1;
   };
   const endCommand = () => {
     endWord();
@@ -308,7 +321,9 @@ function powerShellCommands(command) {
     if (segment.kind === 'single') {
       add(segment.closed ? segment.text.slice(1, -1).replace(/''/g, "'") : '', !segment.closed);
     } else if (segment.kind === 'double') {
-      add(segment.closed ? segment.text.slice(1, -1).replace(/`(.)/gs, '$1') : '', !segment.closed || segment.text.includes('$'));
+      const content = segment.closed ? segment.text.slice(1, -1).replace(/`(.)/gs, '$1') : '';
+      const dollar = content.indexOf('$');
+      add(content, !segment.closed || dollar >= 0, Math.max(dollar, 0));
     } else if (segment.kind === 'here-single' && segment.closed) {
       // A closed @'...'@ is not expanded: its body is the text of the word.
       add(segment.text.slice(2, -3).replace(/^\r?\n/, ''), false);
@@ -346,11 +361,12 @@ function unwrapped(words) {
     const name = commandName(word);
     if (ENV_ASSIGNMENT.test(word.replace(UNKNOWN_WORD, ''))) {
       i += 1;
-    } else if (RESERVED_BEFORE_COMMAND.has(word)) {
-      i += 1;
     } else if (WRAPPERS.has(name)) {
+      // Before the reserved words: `time` is both, and the options after it belong to the wrapper (`time -p git push`).
       i += 1;
       while (i < words.length && words[i].startsWith('-')) i += WRAPPER_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
+    } else if (RESERVED_BEFORE_COMMAND.has(word)) {
+      i += 1;
     } else if (name === 'timeout') {
       i += 1;
       while (i < words.length && words[i].startsWith('-')) i += TIMEOUT_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
@@ -410,6 +426,11 @@ function sendsText(argv, cwd) {
   return commandName(argv[0]) === 'git' && gitInvocation(argv, cwd).subcommand === 'push';
 }
 
+// The short switches of one `gh` command beyond GH_SWITCH_FLAGS.
+function ghCommandSwitchFlags(group, action) {
+  return GH_COMMAND_SWITCH_FLAGS.get(`${group} ${action}`) ?? new Set();
+}
+
 // The value flags of one `gh` command: a Map from each flag to its kind ('text', 'file' or 'name').
 function ghValueFlags(group, action) {
   const kinds = new Map();
@@ -428,7 +449,7 @@ function ghValueFlags(group, action) {
 // `--flag=value`, `--flag value`, `-Xvalue`, `-X value`, or a short cluster such as `-dF file`, where the first letter
 // that takes a value takes the rest of the cluster or the next argument; a letter that is neither a value flag nor a known
 // switch ends the cluster, so the arguments after it are not its value. Null when the argument is no value flag here.
-function valueFlag(arg, next, kinds) {
+function valueFlag(arg, next, kinds, switches) {
   if (arg.startsWith('--')) {
     const equals = arg.indexOf('=');
     const kind = kinds.get(equals > 0 ? arg.slice(0, equals) : arg);
@@ -441,7 +462,7 @@ function valueFlag(arg, next, kinds) {
     const kind = kinds.get(flag);
     if (kind === undefined) {
       // `-Bmain` ends at `B` (a value flag this list does not have), so `m`, `a`, `i`, `n` are not read as flags.
-      if (GH_SWITCH_FLAGS.has(flag)) continue;
+      if (GH_SWITCH_FLAGS.has(flag) || switches.has(flag)) continue;
       return null;
     }
     const rest = arg.slice(k + 1);
@@ -471,11 +492,12 @@ function fileEntry(where, path, cwd, powershell) {
 function ghWriteTexts(argv, cwd, powershell) {
   const [, group, action, ...rest] = argv;
   const kinds = ghValueFlags(group, action);
+  const switches = ghCommandSwitchFlags(group, action);
   const texts = [];
   // `gh gist edit` takes the id of the gist before its files; the id is not a file.
   let gistIdSeen = !(group === 'gist' && action === 'edit');
   for (let i = 0; i < rest.length; i += 1) {
-    const found = valueFlag(rest[i], rest[i + 1], kinds);
+    const found = valueFlag(rest[i], rest[i + 1], kinds, switches);
     if (found !== null) {
       i += found.used;
       if (found.value === undefined) continue;
@@ -492,10 +514,14 @@ function ghWriteTexts(argv, cwd, powershell) {
   return texts;
 }
 
-// Whether a flag's name holds a part that a shell expansion may change: the marker comes before any `=`.
+// Whether a flag's name holds a part that a shell expansion may change, before any `=`. A short flag names one letter, so a
+// marker after that letter is its value (`-R"$REPO"`); a marker in a name counts when it comes at once after the dash or in a
+// long name (`-$F`, `--$NAME`).
 function flagNameUnknown(arg) {
   const marker = arg.indexOf(UNKNOWN_WORD);
-  return arg.startsWith('-') && marker >= 0 && (arg.indexOf('=') < 0 || marker < arg.indexOf('='));
+  const equals = arg.indexOf('=');
+  if (!arg.startsWith('-') || marker < 0 || (equals >= 0 && equals < marker)) return false;
+  return marker <= 1 || arg.startsWith('--');
 }
 
 // The bodies of the here-documents that start at or after `from` and before `to`. Null for a body that does not end, or an
@@ -515,6 +541,8 @@ function stdinHeredocs(commands, index, heredocs, command) {
   const own = heredocBodiesBetween(heredocs, current.start, next === undefined ? command.length : next.start);
   const prev = commands[index - 1];
   const piped = prev !== undefined && commandName(prev.words[0]) === 'cat' && /(^|[^|])\|([^|]|$)/.test(command.slice(prev.end, current.start));
+  // A `cat` with a file operand reads that file into the standard input too, which is not read: the input is unknown.
+  if (piped && prev.words.slice(1).some((word) => word !== '-' && !word.startsWith('-'))) return [null];
   return piped ? [...heredocBodiesBetween(heredocs, prev.start, current.start), ...own] : own;
 }
 
@@ -536,9 +564,8 @@ function ghEntries(argv, cwd, heredocs, powershell) {
 }
 
 // The remote a push targets: the remote named on the command line, else the remote of the upstream (`@{push}`).
-function pushRemote(operands, dir) {
-  const positional = operands.filter((word) => !word.startsWith('-'));
-  if (positional.length > 0) return positional[0];
+function pushRemote(named, dir) {
+  if (named !== undefined) return named;
   const upstream = git(dir, ['rev-parse', '--abbrev-ref', '@{push}']);
   if (upstream === null || !upstream.includes('/')) return null;
   return upstream.trim().split('/')[0];
@@ -560,7 +587,11 @@ function remoteMatches(url, patterns) {
 function pushTexts(argv, cwd, settings, afterChange) {
   const { index, dir } = gitInvocation(argv, cwd);
   if (dir === null) return [{ unreadable: true }];
-  const remote = pushRemote(argv.slice(index + 1), dir);
+  const named = argv.slice(index + 1).find((word) => !word.startsWith('-'));
+  // A bare push after a commit or a branch change in the same command has no known target: the upstream it would name is
+  // the one of the branch before that change, so the remote is not known whatever that upstream is.
+  if (afterChange && named === undefined) return [{ refused: COMMIT_BEFORE_PUSH_DENIAL }];
+  const remote = pushRemote(named, dir);
   if (remote === null) return [];
   if (remote.includes(UNKNOWN_WORD)) return [{ unreadable: true }];
   // A push goes to every push URL of the remote; the remote's fetch URL is not the one that receives the push.
@@ -622,7 +653,12 @@ export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath }) {
   if (!isShell && !isMcpWrite) return null;
   // The commands that send text are found before the settings are read: a read (git status) is never refused by them.
   const command = isShell && typeof toolInput.command === 'string' ? toolInput.command : '';
-  const heredocs = powershell ? [] : tokenizeBash(command).heredocs;
+  // A here-document inside a word (`--title "$(cat <<'T' ...)"`) feeds that substitution, not a command of the line.
+  const parsed = powershell ? null : tokenizeBash(command);
+  const heredocs =
+    parsed === null
+      ? []
+      : parsed.heredocs.filter((heredoc) => !parsed.tokens.some((token) => token.type === 'word' && token.start < heredoc.redirStart && heredoc.redirStart < token.end));
   const sends = isMcpWrite ? [] : shellSends(command, cwd, powershell, heredocs);
   if (!isMcpWrite && sends.length === 0) return null;
   let settings;
