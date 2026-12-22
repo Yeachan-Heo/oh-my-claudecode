@@ -29,6 +29,8 @@ import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
+import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');

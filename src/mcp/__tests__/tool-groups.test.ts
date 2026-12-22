@@ -54,6 +54,8 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('geoip');
     expect(OPT_IN_GROUPS).toContain('memory-directives');
     expect(OPT_IN_GROUPS).toContain('x');
+    expect(OPT_IN_GROUPS).toContain('custom');
+    expect(OPT_IN_GROUPS).toContain('document');
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
     expect(OPT_IN_GROUPS).toContain('memory-directives');

@@ -17,9 +17,12 @@ import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
+import { githubTools } from './github-tools.js';
+import { researchLedgerTool } from './research-ledger-tools.js';
 import { sqliteTools } from './sqlite-tools.js';
 import { gitlabTools } from './gitlab-tools.js';
 import { telegramTools } from './telegram-tools.js';
+import { sqliteTools } from './sqlite-tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { xReadTools } from './x-read-tools.js';
 import { mediaFrameTool } from './media-tools.js';
@@ -50,15 +53,15 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs commands on registered hosts.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates, edits images.',
-  [TOOL_CATEGORIES.PATH]: 'path: oc_path edits one JSON, YAML or Markdown value.',
-  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, from a local database.',
+  [TOOL_CATEGORIES.PATH]: 'path: oc_path reads and edits one value in JSON, YAML or Markdown.',
+  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup looks up IP addresses in a local database.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
-  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list and _delete publish files.',
-  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a project memory directive by id.',
-  [TOOL_CATEGORIES.X]: 'x: x_read reads X posts via xAI.',
+  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: tools from custom tool directories.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read reads docx, xlsx, pptx, ODF, epub, rtf, doc, xls, ppt.',
+  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a project memory directive by id.',
+  [TOOL_CATEGORIES.X]: 'x: x_read reads X posts via xAI.',
   [TOOL_CATEGORIES.CODE]: 'code: code_* find definitions, callers, tests, history.',
 };
 
@@ -116,9 +119,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
           [...xReadTools, ...(xSearchKeyConfigured(env) ? xSearchTools : [])],
           TOOL_CATEGORIES.X,
         )
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEMORY_DIRECTIVES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? [{ ...(projectMemoryRemoveDirectiveTool as unknown as ToolDef), category: TOOL_CATEGORIES.MEMORY_DIRECTIVES }]
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
