@@ -149,6 +149,7 @@ Fires immediately before Claude uses a tool.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `pre-tool-enforcer.mjs` | Validates rules before tool use | 60s |
+| `budget-gate.mjs` | Run budget, subagent step limit and repeated-call action (see [budget-gate](#budget-gate-budget-gatemjs)) | 5s |
 
 Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions (e.g., blocking Write/Edit for read-only agents).
 Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667): instead of Claude Code's generic native "Agent type not found", the hook returns a precise error naming the Skill tool and the correct identifier, and forbids closest-match agent substitution.
@@ -556,6 +557,8 @@ On a Stop re-entry (`stop_hook_active` or `stopHookActive`), it records a pass a
 #### budget-gate (`budget-gate.mjs`)
 
 A PreToolUse hook, so the limit applies while the model works, not only at Stop. Every switch is off by default.
+
+It is registered in the `*` PreToolUse group of `hooks/hooks.json`, after `pre-tool-enforcer.mjs`, with a 5 s timeout. Its risk class is advisory and fail-open: an error in the hook lets the call run.
 
 - **Hard run budget**: `OMC_BUDGET_ENFORCE=hard` with `OMC_RUN_BUDGET_TOKENS` and/or `OMC_RUN_BUDGET_USD` (USD needs `OMC_PRICING_FILE`: JSON mapping a model to `input`, `output`, `cacheWrite`, `cacheRead` per million tokens). In an active unattended mode, at 90% the model gets one `additionalContext` per session; at 100% every tool is denied except Read, Glob, Grep and a Write of `.omc/state/budget-report.md`. `shadow` only logs the would-deny judgments.
 - **Budget plan**: with a plan from `omc budget plan`, `hard` also denies while the running goal's share is spent, the plan is paused, or the goal is blocked.
