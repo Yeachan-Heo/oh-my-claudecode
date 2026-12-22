@@ -88,9 +88,7 @@ export function pointExcerptChars(point, env = process.env) {
  * loop-continuation judges whether the task is complete from the last
  * assistant message, which persistent-mode.mjs already bounds to 2000
  * characters (boundLastAssistantMessage); a 200-character cut keeps only its
- * opening. compaction judges tool results by their start and end and the
- * user's last messages (the hooks module bounds them itself, at most 4000
- * characters). task-size, skill-trigger and intent judge the user's prompt and
+ * opening. task-size, skill-trigger and intent judge the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
  * loop-continuation. Read from the judgment-point registry (lib/jev-points.mjs).
@@ -219,7 +217,7 @@ export function serializeQuestions(questions) {
 
 /**
  * Points that `all` and `all:active` never enable: they send more than the
- * bounded excerpts of the other points (`compaction`), or are asked outside the
+ * bounded excerpts of the other points, or are asked outside the
  * hooks' own judgment path (`delegation` of a coordinator session,
  * `session-routing` of scripts/jev-session.mjs), so each needs its own opt-in.
  * Read from the judgment-point registry (lib/jev-points.mjs).
@@ -474,7 +472,7 @@ function fnv(text, seed = 0x811c9dc5) {
   return hash.toString(16).padStart(8, "0");
 }
 
-/** Hash of the questions exactly as they go out (serializeQuestions); the same two-seed FNV as the compaction log. */
+/** Hash of the questions exactly as they go out (serializeQuestions), a two-seed FNV. */
 export function questionsVersion(questions) {
   const text = JSON.stringify(serializeQuestions(questions ?? {}));
   return fnv(text) + fnv(text, 0x050c5d1f);
