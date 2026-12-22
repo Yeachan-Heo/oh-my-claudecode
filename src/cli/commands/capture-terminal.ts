@@ -324,6 +324,11 @@ async function waitForText(tmux: TmuxRun, text: string, timeoutMs: number): Prom
   }
 }
 
+/** tmux ends an argument at a `;` that is its last character; a backslash before that `;` keeps it as text. */
+function tmuxArg(arg: string): string {
+  return arg.endsWith(';') ? `${arg.slice(0, -1)}\;` : arg;
+}
+
 /** tmux expands `#` and `%` in a pipe-pane command (formats and strftime), so each is doubled to reach the shell as written. */
 function tmuxFormat(text: string): string {
   return text.replace(/#/g, '##').replace(/%/g, '%%');
@@ -355,7 +360,7 @@ async function runInPrivatePane(
   const doneFile = join(workDir, 'done');
   writeFileSync(streamFile, '', { mode: 0o600 });
   const socket = `omc-capture-${process.pid}-${randomBytes(4).toString('hex')}`;
-  const tmux: TmuxRun = (args) => tmuxExec(['-L', socket, '-f', '/dev/null', ...args]);
+  const tmux: TmuxRun = (args) => tmuxExec(['-L', socket, '-f', '/dev/null', ...args.map(tmuxArg)]);
   let piping = false;
   let serverKilled = false;
   let rawTruncated = false;

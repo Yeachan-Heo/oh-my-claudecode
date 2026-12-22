@@ -69,7 +69,7 @@ function installTools(screen: string, stream: string, options: FakeToolOptions =
     join(bin, 'tmux'),
     [
       '#!/bin/sh',
-      `echo "$*" >> '${log}'`,
+      `printf '%s\\n' "$*" >> '${log}'`,
       'case "$*" in',
       '  *display-message*) echo "120 40" ;;',
       '  *"head -c"*)',
@@ -172,6 +172,26 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     const pipe = tmuxCalls(log).find((call) => subcommandOf(call) === 'pipe-pane' && call.includes(' -o '));
     expect(pipe).toContain('tmp##1%%x');
     expect(readFileSync(join(out, RAW_FILE), 'utf8')).toBe('hi\n');
+  });
+
+  it('passes a trailing semicolon in --input and --run to tmux so that it reaches the command unchanged', async () => {
+    const { out, log } = installTools('READY> \n', '');
+
+    expect(
+      await captureTerminalCommand({
+        run: 'find . -exec wc -l {} \\;',
+        input: ['SELECT 1;'],
+        dwellMs: 0,
+        browser: false,
+        out,
+      }),
+    ).toBe(0);
+
+    const calls = tmuxCalls(log);
+    const sendKeys = calls.filter((call) => subcommandOf(call) === 'send-keys');
+    expect(sendKeys[sendKeys.length - 1]).toMatch(/ -l -- SELECT 1\\;$/);
+    const respawn = calls.find((call) => subcommandOf(call) === 'respawn-pane');
+    expect(respawn).toMatch(/ capture:0\.0 find \. -exec wc -l \{\} \\\\;$/);
   });
 
   it('keeps the command out of metadata.json and writes the source label', async () => {
