@@ -463,11 +463,14 @@ describe('HUD watch mode initialization', () => {
   it('an account session neither calls the usage API nor uses stdin rate limits, and shows the pool view', async () => {
     // The state directory sits in a fresh parent: the gateway directory is its sibling `proxy`, so no gateway of the host's tmp directory is read.
     // OMC_PROVIDER_PROXY_DIR of the host (a running provider gateway) is set aside for the case.
+    // OMC_ACCOUNT_POOL (the gateway marker of the launcher) is set aside too: this session runs without the gateway, so it reports no gateway state.
     const parent = mkdtempSync(join(tmpdir(), 'omc-hud-account-session-'));
     const accountsDir = join(parent, 'accounts');
     mkdirSync(accountsDir);
     const savedProxyDir = process.env.OMC_PROVIDER_PROXY_DIR;
+    const savedAccountPool = process.env.OMC_ACCOUNT_POOL;
     delete process.env.OMC_PROVIDER_PROXY_DIR;
+    delete process.env.OMC_ACCOUNT_POOL;
     writeFileSync(
       join(accountsDir, 'state.json'),
       JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }),
@@ -487,7 +490,7 @@ describe('HUD watch mode initialization', () => {
         expect.objectContaining({
           rateLimitsResult: null,
           accountSession: true,
-          accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown: true }),
+          accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown: false }),
         }),
         expect.anything(),
       );
@@ -495,6 +498,8 @@ describe('HUD watch mode initialization', () => {
       delete process.env.OMC_ACCOUNTS_STATE_DIR;
       if (savedProxyDir === undefined) delete process.env.OMC_PROVIDER_PROXY_DIR;
       else process.env.OMC_PROVIDER_PROXY_DIR = savedProxyDir;
+      if (savedAccountPool === undefined) delete process.env.OMC_ACCOUNT_POOL;
+      else process.env.OMC_ACCOUNT_POOL = savedAccountPool;
       rmSync(parent, { recursive: true, force: true });
     }
   });
