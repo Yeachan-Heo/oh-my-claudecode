@@ -987,4 +987,13 @@ describe('memory index: search tokens, tag case, project memory entries and fall
     expect(titles((await search('認証')).content[0].text)).toEqual(['Auth']);
     expect(titles((await search('배포')).content[0].text)).toEqual(['Deploy']);
   });
+
+  it('matches a tag filter without regard to letter case, also for letters outside ASCII', async () => {
+    await wikiAddIndexTool.handler({ title: 'Login', content: 'Session handling.', tags: ['Auth'], workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Stadt', content: 'Session in der Stadt.', tags: ['Ärger'], workingDirectory: root });
+    const byTag = (tags: string[]) => wikiQueryIndexTool.handler({ query: 'session', tags, workingDirectory: root });
+
+    expect(titles((await byTag(['auth'])).content[0].text)).toEqual(['Login']);
+    expect(titles((await byTag(['ärger'])).content[0].text)).toEqual(['Stadt']);
+  });
 });

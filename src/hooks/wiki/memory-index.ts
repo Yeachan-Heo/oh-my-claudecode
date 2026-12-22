@@ -28,7 +28,7 @@ import { getWikiDir, isPageFilename, parseFrontmatter, readAllPages } from './st
 import type { WikiPage } from './types.js';
 
 /** Bump when the table layout changes; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 5;
+export const MEMORY_INDEX_SCHEMA_VERSION = 6;
 
 /**
  * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
@@ -510,7 +510,7 @@ function embeddingText(doc: { title: string; aliases: string[]; tags: string[]; 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS documents (
      key TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL,
-     aliases TEXT NOT NULL, tags TEXT NOT NULL, content TEXT NOT NULL,
+     aliases TEXT NOT NULL, tags TEXT NOT NULL, tag_keys TEXT NOT NULL, content TEXT NOT NULL,
      category TEXT, confidence TEXT, origin TEXT NOT NULL, sha256 TEXT NOT NULL,
      text_sha256 TEXT NOT NULL, path TEXT NOT NULL, line_start INTEGER NOT NULL, updated_at REAL NOT NULL,
      expires_at REAL
@@ -574,8 +574,8 @@ function setMeta(db: FtsDatabase['db'], key: string, value: string): void {
 
 function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
   const insertDoc = db.prepare(`INSERT INTO documents
-    (key, id, kind, scope, title, aliases, tags, content, category, confidence, origin, sha256, text_sha256, path, line_start, updated_at, expires_at)
-    VALUES (@key, @id, @kind, @scope, @title, @aliases, @tags, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @updatedAt, @expiresAt)`);
+    (key, id, kind, scope, title, aliases, tags, tag_keys, content, category, confidence, origin, sha256, text_sha256, path, line_start, updated_at, expires_at)
+    VALUES (@key, @id, @kind, @scope, @title, @aliases, @tags, @tagKeys, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @updatedAt, @expiresAt)`);
   const insertFts = db.prepare(
     'INSERT INTO memory_fts (title, aliases, tags, content, doc_key) VALUES (?, ?, ?, ?, ?)',
   );
@@ -589,6 +589,7 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
         title: doc.title,
         aliases: JSON.stringify(doc.aliases),
         tags: JSON.stringify(doc.tags),
+        tagKeys: JSON.stringify(doc.tags.map(tag => tag.toLowerCase())),
         content: doc.content,
         category: doc.category,
         confidence: doc.confidence,
@@ -1000,8 +1001,9 @@ function filterSql(filter: SearchFilter): { sql: string; params: unknown[] } {
     params.push(filter.category);
   }
   if (filter.tags && filter.tags.length > 0) {
-    conditions.push(`EXISTS (SELECT 1 FROM json_each(d.tags) WHERE json_each.value IN (${filter.tags.map(() => '?').join(', ')}))`);
-    params.push(...filter.tags);
+    // Tags compare lower-cased on both sides, as query.ts does; tag_keys holds the lower-cased stored tags.
+    conditions.push(`EXISTS (SELECT 1 FROM json_each(d.tag_keys) WHERE json_each.value IN (${filter.tags.map(() => '?').join(', ')}))`);
+    params.push(...filter.tags.map(tag => tag.toLowerCase()));
   }
   return { sql: conditions.join(' AND '), params };
 }
