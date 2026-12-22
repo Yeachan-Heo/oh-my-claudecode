@@ -29,7 +29,10 @@ describe('config migration: applying MCP servers to a project', () => {
   });
 
   afterEach(() => {
-    process.env = originalEnv;
+    for (const key of Object.keys(process.env)) {
+      if (!(key in originalEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, originalEnv);
     rmSync(testRoot, { recursive: true, force: true });
   });
 
@@ -62,6 +65,22 @@ describe('config migration: applying MCP servers to a project', () => {
       `plaintext env, header, argument or url values of db will be written to ${join(projectDir, '.mcp.json')} (usually committed)`,
     ]);
     expect(JSON.stringify(publicMigrationPlan(plan))).not.toContain('pw-secret');
+  });
+
+  it('warns about a -e PGPASSWORD argument written to .mcp.json, and keeps its value out of the preview', () => {
+    writeFileSync(join(codexDir, 'config.toml'), [
+      '[mcp_servers.pg]',
+      'command = "docker"',
+      'args = ["run", "-e", "PGPASSWORD=hunter2-value", "postgres-mcp"]',
+      '',
+    ].join('\n'));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+
+    expect(plan.sideEffects).toEqual([
+      `plaintext env, header, argument or url values of pg will be written to ${join(projectDir, '.mcp.json')} (usually committed)`,
+    ]);
+    expect(JSON.stringify(publicMigrationPlan(plan))).not.toContain('hunter2-value');
   });
 
   it('restores a project server as the file held it, with keys the import does not carry, when .mcp.json changed after apply', () => {
@@ -106,7 +125,10 @@ describe('config migration plan: MCP servers', () => {
   });
 
   afterEach(() => {
-    process.env = originalEnv;
+    for (const key of Object.keys(process.env)) {
+      if (!(key in originalEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, originalEnv);
     rmSync(testRoot, { recursive: true, force: true });
   });
 

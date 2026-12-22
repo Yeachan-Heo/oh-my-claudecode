@@ -72,11 +72,16 @@ interface FileRecord {
   modeBefore?: number | null;
 }
 
-/** The entry before apply. A project server is kept as the raw JSON the file held, so rollback restores it unchanged. */
+/**
+ * The entry before apply, kept for rollback. A project server is the raw JSON .mcp.json held. A user server keeps the
+ * registry's entry and the raw ~/.claude.json entry apart, so each goes back to its own file. Null: the file did not hold the name.
+ */
 interface EntryBefore {
   scope: MigrationScope;
   name: string;
   entry: unknown;
+  /** User scope only: the raw ~/.claude.json entry. */
+  claudeEntry?: unknown;
 }
 
 interface Manifest {
@@ -176,15 +181,17 @@ function ownEntry(registry: UnifiedMcpRegistry | null, name: string): UnifiedMcp
   return registry && Object.hasOwn(registry, name) ? registry[name] : null;
 }
 
-/** The user-scope entry a name had before apply: the registry's, else the one ~/.claude.json holds. */
-function userEntryBefore(registry: UnifiedMcpRegistry, claude: UnifiedMcpRegistry, name: string): UnifiedMcpRegistryEntry | null {
-  return ownEntry(registry, name) ?? ownEntry(claude, name);
+/** The raw mcpServers ~/.claude.json holds, read strictly: an unreadable file throws rather than read as none. */
+function readClaudeUserServersRawStrict(): Record<string, unknown> {
+  const path = getClaudeMcpConfigPath();
+  if (!existsSync(path)) return {};
+  const doc = readJsonObjectStrict(path);
+  return isRecord(doc.mcpServers) ? doc.mcpServers : {};
 }
 
-/** The servers ~/.claude.json holds, read strictly: an unreadable file throws rather than read as none. */
-function readClaudeUserServersStrict(): UnifiedMcpRegistry {
-  const path = getClaudeMcpConfigPath();
-  return existsSync(path) ? extractClaudeMcpRegistry(readJsonObjectStrict(path)) : {};
+/** The user-scope entry a name had before apply, as kept for rollback. */
+function userBeforeOf(entriesBefore: EntryBefore[], name: string): EntryBefore | undefined {
+  return entriesBefore.find(entry => entry.scope === 'user' && entry.name === name);
 }
 
 /** Stores an entry as an own key, never through an inherited property. */
@@ -231,10 +238,15 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
   }
 
   const userBefore = userItems.length > 0 ? readUnifiedMcpRegistryStrict() : null;
-  const claudeUserBefore = userItems.length > 0 ? readClaudeUserServersStrict() : {};
+  const claudeUserBefore = userItems.length > 0 ? readClaudeUserServersRawStrict() : {};
   for (const item of userItems) {
     const name = item.name ?? '';
-    entriesBefore.push({ scope: 'user', name, entry: userEntryBefore(userBefore ?? {}, claudeUserBefore, name) });
+    entriesBefore.push({
+      scope: 'user',
+      name,
+      entry: ownEntry(userBefore, name),
+      claudeEntry: Object.hasOwn(claudeUserBefore, name) ? claudeUserBefore[name] : null,
+    });
   }
 
   const fileBefore = new Map<string, Buffer | null>();
@@ -308,7 +320,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
       for (const item of userItems) {
         const name = item.name ?? '';
         setOwnEntry(next, name, item.entry);
-        const before = userEntryBefore(userBefore, claudeUserBefore, name);
+        const before = ownEntry(userBefore, name);
         servers.push({ name, scope: 'user', sha256Before: before ? sha256Entry(before) : null, sha256After: sha256Entry(item.entry as UnifiedMcpRegistryEntry) });
       }
       writeUnifiedMcpRegistry(next);
@@ -438,6 +450,33 @@ function rollbackProjectServers(
   for (const record of undone) settled.add(serverKey(record));
 }
 
+/** Sets one server's raw ~/.claude.json entry back to what it was before apply, or removes it. Other keys are kept. */
+function restoreClaudeUserEntry(name: string, target: unknown): void {
+  const path = getClaudeMcpConfigPath();
+  const doc = existsSync(path) ? readJsonObjectStrict(path) : {};
+  const servers: Record<string, unknown> = isRecord(doc.mcpServers) ? { ...doc.mcpServers } : {};
+  const current = Object.hasOwn(servers, name) ? servers[name] : null;
+  if (JSON.stringify(current) === JSON.stringify(target)) return;
+  if (target === null) {
+    delete servers[name];
+  } else {
+    setOwnEntry(servers, name, target);
+  }
+  const next: Record<string, unknown> = { ...doc };
+  if (Object.keys(servers).length > 0) {
+    next.mcpServers = servers;
+  } else {
+    delete next.mcpServers;
+  }
+  atomicWriteJsonSync(path, next);
+}
+
+/**
+ * Undoes the user-scope records. The registry entry goes back to its pre-apply value or is removed; sync then derives
+ * ~/.claude.json from the registry, and each server's raw ~/.claude.json entry is put back as it was before apply. A record
+ * whose registry entry is already at its pre-apply value is settled. Its ~/.claude.json entry is put back only while that
+ * file still holds what the pre-apply registry derives, so a rollback that failed part-way can be retried.
+ */
 function rollbackUserServers(
   records: ServerRecord[],
   entriesBefore: EntryBefore[],
@@ -446,24 +485,30 @@ function rollbackUserServers(
 ): void {
   const registry = readUnifiedMcpRegistryStrict();
   const next: UnifiedMcpRegistry = { ...registry };
-  // Settled only after the write below, as for the project file.
+  // Settled only after the writes below, as for the project file.
   const undone: ServerRecord[] = [];
+  const atBefore: ServerRecord[] = [];
 
   for (const record of records) {
     const now = ownEntry(registry, record.name);
     const hash = now ? sha256Entry(now) : null;
     if (hash === record.sha256After) {
       undone.push(record);
-      const before = beforeEntryOf(entriesBefore, 'user', record.name);
-      if (before) {
-        setOwnEntry(next, record.name, before);
-        result.reverted.push(record.name);
+      const before = userBeforeOf(entriesBefore, record.name);
+      const registryBefore = before?.entry ?? null;
+      const claudeBefore = before?.claudeEntry ?? null;
+      if (registryBefore !== null) {
+        setOwnEntry(next, record.name, registryBefore);
       } else {
         delete next[record.name];
+      }
+      if (registryBefore !== null || claudeBefore !== null) {
+        result.reverted.push(record.name);
+      } else {
         result.removed.push(record.name);
       }
     } else if (hash === record.sha256Before) {
-      settled.add(serverKey(record));
+      atBefore.push(record);
     } else {
       result.refused.push({ target: 'mcp-registry', name: record.name, reason: 'changed-since-apply' });
     }
@@ -472,8 +517,19 @@ function rollbackUserServers(
   if (undone.length > 0) {
     writeUnifiedMcpRegistry(next);
     syncUnifiedMcpRegistryTargets({});
-    for (const record of undone) settled.add(serverKey(record));
   }
+
+  for (const record of undone) {
+    restoreClaudeUserEntry(record.name, userBeforeOf(entriesBefore, record.name)?.claudeEntry ?? null);
+  }
+  const claudeNow = extractClaudeMcpRegistry({ mcpServers: readClaudeUserServersRawStrict() });
+  for (const record of atBefore) {
+    const now = ownEntry(claudeNow, record.name);
+    if ((now ? sha256Entry(now) : null) === record.sha256Before) {
+      restoreClaudeUserEntry(record.name, userBeforeOf(entriesBefore, record.name)?.claudeEntry ?? null);
+    }
+  }
+  for (const record of [...undone, ...atBefore]) settled.add(serverKey(record));
 }
 
 /**

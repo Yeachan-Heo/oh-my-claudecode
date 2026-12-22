@@ -33,7 +33,10 @@ describe('config migration user scope', () => {
   });
 
   afterEach(() => {
-    process.env = originalEnv;
+    for (const key of Object.keys(process.env)) {
+      if (!(key in originalEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, originalEnv);
     rmSync(testRoot, { recursive: true, force: true });
   });
 
@@ -79,6 +82,40 @@ describe('config migration user scope', () => {
     expect(result.reverted).toEqual(['alpha']);
     expect(result.removed).toEqual([]);
     expect(JSON.parse(readFileSync(claudePath, 'utf-8')).mcpServers.alpha).toMatchObject({ command: 'own-alpha' });
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).not.toHaveProperty('alpha');
+  });
+
+  it('keeps a server that only ~/.claude.json held out of the registry after rollback, with its raw fields back', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    const raw = { command: 'own-alpha', cwd: '/work/alpha', oauth: { clientId: 'own-client' }, headersHelper: '/work/headers.sh' };
+    writeFileSync(join(testRoot, '.claude.json'), JSON.stringify({ mcpServers: { alpha: raw } }));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const { id } = applyMigrationPlan(plan, { overwrite: true });
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.reverted).toEqual(['alpha']);
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({ other: { command: 'other-bin' } });
+    expect(JSON.parse(readFileSync(join(testRoot, '.claude.json'), 'utf-8')).mcpServers.alpha).toEqual(raw);
+  });
+
+  it('puts back the registry entry and the ~/.claude.json entry of a server both hold, each to its own file', () => {
+    const registryEntry = { command: 'registry-alpha' };
+    const raw = { command: 'own-alpha', cwd: '/work/alpha' };
+    writeFileSync(registryPath, JSON.stringify({ alpha: registryEntry }));
+    writeFileSync(join(testRoot, '.claude.json'), JSON.stringify({ mcpServers: { alpha: raw } }));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const { id } = applyMigrationPlan(plan, { overwrite: true });
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.reverted).toEqual(['alpha']);
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({ alpha: registryEntry });
+    expect(JSON.parse(readFileSync(join(testRoot, '.claude.json'), 'utf-8')).mcpServers.alpha).toEqual(raw);
   });
 
   it('refuses to plan a user-scope import over a registry file that is not valid JSON, and leaves the file as it was', () => {

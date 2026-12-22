@@ -24,9 +24,10 @@ function maskValues(values: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.keys(values).map(key => [key, MASKED_VALUE]));
 }
 
-// An option or key whose name says it carries a secret: its value is masked in a preview. The name must be a whole word
-// (`--api-key`, `GITHUB_TOKEN`, `--pat`), so `--path` and `--keyboard` are not secrets.
-const SECRET_OPTION = /(^|[-_.])(token|secret|passwd|password|pass|pwd|pat|key|api[-_]?key|access[-_]?key|auth|credential|bearer)s?($|[-_.])/i;
+// An option or key whose name says it carries a secret: its value is masked in a preview. A long word counts inside a name
+// (`PGPASSWORD`, `NGROK_AUTHTOKEN`, `--authorization`); a short one must stand alone (`--key`, `--pat`, `--pass`), so
+// `--path` and `--keyboard` are not secrets.
+const SECRET_OPTION = /(token|secret|passwd|password|passphrase|api[-_]?key|access[-_]?key|auth|credential|bearer)|(^|[-_.])(key|pat|pass|pwd)s?($|[-_.])/i;
 
 // A header passed to a server (mcp-remote style) usually carries a credential: its value is masked.
 const HEADER_FLAG = /^(--header|-H)$/i;

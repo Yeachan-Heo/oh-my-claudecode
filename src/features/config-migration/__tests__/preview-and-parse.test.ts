@@ -51,6 +51,42 @@ describe('maskEntry (preview): other schemes and flag forms', () => {
   });
 });
 
+describe('maskEntry (preview): every secret form, and ordinary arguments', () => {
+  const SECRET = 'S3cr3t-value';
+  const secretForms: Array<[string, string[]]> = [
+    ['-e PGPASSWORD=', ['-e', `PGPASSWORD=${SECRET}`]],
+    ['NGROK_AUTHTOKEN=', ['-e', `NGROK_AUTHTOKEN=${SECRET}`]],
+    ['--authToken X', ['--authToken', SECRET]],
+    ['--accessToken=X', [`--accessToken=${SECRET}`]],
+    ['--apiToken X', ['--apiToken', SECRET]],
+    ['--clientSecret X', ['--clientSecret', SECRET]],
+    ['--secretKey X', ['--secretKey', SECRET]],
+    ['--authorization Bearer', ['--authorization', `Bearer ${SECRET}`]],
+    ['--db-url=postgres url', [`--db-url=postgres://u:${SECRET}@h/db`]],
+    ['--env=API_KEY=x', [`--env=API_KEY=${SECRET}`]],
+    ['-e KEY=x', ['-e', `KEY=${SECRET}`]],
+    ['--key X', ['--key', SECRET]],
+    ['--pat X', ['--pat', SECRET]],
+    ['--password X', ['--password', SECRET]],
+    ['postgresql url', [`postgresql://user:${SECRET}@host/db`]],
+    ['mongodb+srv url', [`mongodb+srv://user:${SECRET}@host/db`]],
+    ['--url=https url', [`--url=https://user:${SECRET}@host.example.com/mcp`]],
+    ['--header=Authorization', [`--header=Authorization: Bearer ${SECRET}`]],
+  ];
+
+  it.each(secretForms)('does not show the value of %s', (_form, args) => {
+    expect(JSON.stringify(maskEntry({ command: 'npx', args }))).not.toContain(SECRET);
+  });
+
+  it('keeps ordinary arguments readable', () => {
+    const args = [
+      '-y', '@modelcontextprotocol/server-filesystem', '/work/project', '--port', '8080',
+      '--path', '/work', '--keyboard', 'us', '--pattern', '*.ts', '-e', 'LOG_LEVEL=debug',
+    ];
+    expect(maskEntry({ command: 'npx', args }).args).toEqual(args);
+  });
+});
+
 describe('parseCodexMcpRegistryEntries', () => {
   it('reads an args array that spans lines, with a trailing comma, as the whole array', () => {
     const parsed = parseCodexMcpRegistryEntries([
