@@ -8,9 +8,11 @@
 //   node scripts/figma-skills.mjs fetch --accept-figma-terms [--dest <dir>] [--lock <file>]
 //   node scripts/figma-skills.mjs status [--dest <dir>] [--lock <file>]
 //   node scripts/figma-skills.mjs path <module> [--dest <dir>] [--lock <file>]
-// --dest defaults to $CLAUDE_PLUGIN_DATA/figma-skills, or ~/.claude/plugins/data/oh-my-claudecode-omc/figma-skills.
+// --dest defaults to $CLAUDE_PLUGIN_DATA/figma-skills, or <config dir>/plugins/data/oh-my-claudecode-omc/figma-skills,
+// where the config dir is CLAUDE_CONFIG_DIR or ~/.claude.
 //   node scripts/figma-skills.mjs lock --from <checkout> --repo <url> --revision <sha> --skills <a,b> [--out <file>]
 // Exit 0 = done; 1 = failure (hash mismatch, not fetched, unknown module); 2 = usage or missing terms consent.
+import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -24,7 +26,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -234,7 +236,7 @@ function destDirectory(options) {
     if (!dest) throw new UsageError('--dest needs a directory');
     return resolve(dest);
   }
-  const data = process.env.CLAUDE_PLUGIN_DATA ?? join(homedir(), '.claude', 'plugins', 'data', 'oh-my-claudecode-omc');
+  const data = process.env.CLAUDE_PLUGIN_DATA ?? join(getClaudeConfigDir(), 'plugins', 'data', 'oh-my-claudecode-omc');
   if (!data) throw new UsageError('CLAUDE_PLUGIN_DATA is empty; pass --dest');
   return join(resolve(data), 'figma-skills');
 }

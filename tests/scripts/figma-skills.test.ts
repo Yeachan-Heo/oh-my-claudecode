@@ -253,10 +253,33 @@ describe('scripts/figma-skills.mjs', () => {
       mkdirSync(home);
       const env = cleanEnv({ HOME: home, USERPROFILE: home });
       delete env.CLAUDE_PLUGIN_DATA;
+      delete env.CLAUDE_CONFIG_DIR;
       const fetched = run(['fetch', '--accept-figma-terms', '--lock', lockFile], env);
       expect(fetched.code, fetched.output).toBe(0);
       const installed = join(home, '.claude', 'plugins', 'data', 'oh-my-claudecode-omc', 'figma-skills', upstream.revision, 'figma-use', 'SKILL.md');
       expect(readFileSync(installed, 'utf8')).toBe(USE_TEXT);
+      const path = run(['path', 'figma-use', '--lock', lockFile], env);
+      expect(path.code, path.output).toBe(0);
+      expect(path.stdout.trim()).toBe(installed);
+    });
+
+    it('fetch and path follow CLAUDE_CONFIG_DIR for the home plugin data directory', () => {
+      const upstream = makeUpstream(root, {
+        'skills/figma-use/SKILL.md': USE_TEXT,
+        'skills/figma-code-connect/SKILL.md': CONNECT_TEXT,
+      });
+      const lockFile = join(root, 'lock.json');
+      lockFor(upstream.revision, upstream.repo, lockFile);
+      const home = join(root, 'home');
+      const configDir = join(root, 'claude-work');
+      mkdirSync(home);
+      const env = cleanEnv({ HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: configDir });
+      delete env.CLAUDE_PLUGIN_DATA;
+      const fetched = run(['fetch', '--accept-figma-terms', '--lock', lockFile], env);
+      expect(fetched.code, fetched.output).toBe(0);
+      const installed = join(configDir, 'plugins', 'data', 'oh-my-claudecode-omc', 'figma-skills', upstream.revision, 'figma-use', 'SKILL.md');
+      expect(readFileSync(installed, 'utf8')).toBe(USE_TEXT);
+      expect(existsSync(join(home, '.claude'))).toBe(false);
       const path = run(['path', 'figma-use', '--lock', lockFile], env);
       expect(path.code, path.output).toBe(0);
       expect(path.stdout.trim()).toBe(installed);
