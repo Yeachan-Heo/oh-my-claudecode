@@ -69,6 +69,7 @@ import {
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
+import { presenceCommand } from './commands/presence.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1666,6 +1667,76 @@ Examples:
   });
 
 /**
+ * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
+ */
+program
+  .command('capture-terminal')
+  .description('Save a terminal pane or saved ANSI text as review evidence (text, ANSI, HTML, metadata)')
+  .option('--pane <id>', 'Pane to capture: tmux %N, cmux surface, or herdr wN:pM')
+  .option('--from-file <file>', 'Read ANSI text from this file instead of a pane')
+  .requiredOption('--out <dir>', 'Directory to write the evidence files into')
+  .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
+  .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))
+  .option('--no-mask', 'Write the captured text unmasked. Masking is on by default: it also masks 32+ character mixed ids (UUIDs, hashes) and, when it changes the text, drops the colour of the ANSI file and the HTML')
+  .action(async (options) => {
+    process.exitCode = await captureTerminalCommand(options);
+  });
+
+/**
+ * Migrate command - preview importing MCP servers and instructions from Codex or Cursor
+ */
+program
+  .command('migrate')
+  .description('Preview or apply importing MCP servers, commands, skills and instructions from Codex or Cursor')
+  .addOption(
+    new Option('--from <source>', 'Source tool to import from').choices(['codex', 'cursor']),
+  )
+  .addOption(
+    new Option('--scope <scope>', 'Target scope for imported MCP servers')
+      .choices(['project', 'user'])
+      .default('project'),
+  )
+  .option('--apply', 'Write the planned items (without it, only the plan is printed)')
+  .option('--overwrite', 'With --apply, replace servers that conflict with the source')
+  .option('--rollback <id>', 'Undo an earlier --apply by its id')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc migrate --from codex
+  $ omc migrate --from cursor --scope user --apply
+  $ omc migrate --rollback <id>`)
+  .action((options) => {
+    process.exitCode = migrateCommand(options);
+  });
+
+/**
+ * Memory command - inspect and remove project memory directives
+ */
+const memoryCmd = program
+  .command('memory')
+  .description('Inspect and edit project memory');
+
+const memoryDirectivesCmd = memoryCmd
+  .command('directives')
+  .description('List and remove project memory directives');
+
+memoryDirectivesCmd
+  .command('list')
+  .description('List directives with their ids and whether they are active')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryDirectivesListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+memoryDirectivesCmd
+  .command('remove <id>')
+  .description('Remove a directive by the id shown in `omc memory directives list`')
+  .action(async (id: string) => {
+    const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+/**
  * Skill curator command - status, curation, locks, archive and restore of learned skills
  */
 program
@@ -2198,6 +2269,19 @@ planCmd
   .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
   .action((file: string, options: { checkboxOnly?: boolean }) => {
     planAttestCommand(file, options);
+  });
+
+program
+  .command('presence')
+  .description('Show the user presence (active, away or unknown) and the source it was read from')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc presence                                 Show the presence of this machine
+  $ omc presence --json                         Output the presence as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await presenceCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
   });
 
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
