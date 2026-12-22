@@ -116,7 +116,17 @@
     "OPAQUE_VALUE": [
       "aB3",
       "d9QkLm"
-    ]
+    ],
+    "SPECIAL_SUMMER": ["Sum", "mer!2024"],
+    "DOLLAR_PASSWORD_VALUE": ["$ec", "retPass123"],
+    "PERCENT_PASSWORD_VALUE": ["p%40", "ssw0rd123"],
+    "DJANGO_KEY_VALUE": ["django-insecure-", "k#9x!qz7"],
+    "MYSQL_PASSWORD_VALUE": ["S!g", "ma2024x"],
+    "SENDGRID_VALUE": ["SG", ".abcDEF123", ".xyzABC456"],
+    "DOTTED_PASSWORD_VALUE": ["john", ".Smith99"],
+    "ADMIN_SHARE_PATH": ["\\\\", "fileserver", "\\", "c$", "\\backup"],
+    "SRV_ADMIN_SHARE_PATH": ["\\\\srv01", "\\", "d$", "\\backup"],
+    "SUMMER_TRAILING_VALUE": ["Summer", "2024!"]
   },
   "public_safe": [
     {
@@ -197,7 +207,14 @@
     {"id": "code_access_token_call", "template": "accessToken: base64Encode(raw),", "shape": "plain_assignment_value"},
     {"id": "code_get_token_call", "template": "const token = oauth2Client.getToken();", "shape": "plain_assignment_value"},
     {"id": "code_env_secret_member", "template": "const value = env.S3_SECRET;", "shape": "plain_assignment_value"},
-    {"id": "env_letter_run_below_floor", "template": "{API_KEY}={LETTERS_BELOW_FLOOR}", "shape": "opaque_value_below_floor"}
+    {"id": "env_letter_run_below_floor", "template": "{API_KEY}={LETTERS_BELOW_FLOOR}", "shape": "opaque_value_below_floor"},
+    {"id": "code_ref_param_type_token", "template": "token: &str", "shape": "plain_assignment_value"},
+    {"id": "code_header_name_quoted_variable", "template": "headers: { 'x-api-key': resolvedProviderKey }", "shape": "plain_assignment_value"},
+    {"id": "env_name_without_credential_word", "template": "NODE_ENV=productionenvironment", "shape": "non_credential_prose"},
+    {"id": "shell_name_without_credential_word", "template": "HANDLER=processIncomingRequest", "shape": "non_credential_prose"},
+    {"id": "code_template_literal_token", "template": "const token = `tok_${id}`;", "shape": "non_credential_prose"},
+    {"id": "markdown_backtick_token_prose", "template": "fix refresh token `expiresAt` handling", "shape": "non_credential_prose"},
+    {"id": "code_camel_token_call_value", "template": "accessToken: base64Encode(raw),", "shape": "plain_assignment_value"}
   ],
   "private_looking": [
     {
@@ -523,7 +540,18 @@
     {"id": "special_char_upper_key_colon", "template": "{UPPER_PASSWORD_KEY}: {UPPER_PASSWORD_VALUE}", "shape": "assignment_punctuation"},
     {"id": "backtick_quoted_secret_value", "template": "{PASSWORD_LOWER}: `{BACKTICK_SECRET}`", "shape": "assignment_punctuation", "note": "A backtick-quoted literal without a space is a quoted value."},
     {"id": "env_letter_run_at_floor", "template": "{API_KEY}={LETTERS_OPAQUE}", "shape": "assignment_punctuation", "note": "An env line with a letter-only value of 16 characters is a credential value."},
-    {"id": "header_letter_run_at_floor", "template": "{X_API_KEY_HEADER}: {LETTERS_OPAQUE}", "shape": "assignment_punctuation"}
+    {"id": "header_letter_run_at_floor", "template": "{X_API_KEY_HEADER}: {LETTERS_OPAQUE}", "shape": "assignment_punctuation"},
+    {"id": "special_char_password_word_value", "template": "{PASSWORD_LOWER}={SPECIAL_SUMMER}", "shape": "assignment_punctuation"},
+    {"id": "dollar_prefixed_password_value", "template": "{PASSWORD}={DOLLAR_PASSWORD_VALUE}", "shape": "assignment_punctuation", "note": "A dollar sign before a letter run is part of the value; a dollar sign before digits is a positional parameter (password=$1)."},
+    {"id": "percent_encoded_password_value", "template": "{PASSWORD_LOWER}={PERCENT_PASSWORD_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "django_secret_key_special_value", "template": "SECRET_KEY={DJANGO_KEY_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "mysql_password_flag_special_value", "template": "mysql --password={MYSQL_PASSWORD_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "sendgrid_env_key_value", "template": "SENDGRID_{API_KEY}={SENDGRID_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "dotted_password_value_ends_in_digit", "template": "{PASSWORD_LOWER}={DOTTED_PASSWORD_VALUE}", "shape": "assignment_punctuation", "note": "An identifier chain that ends in a digit is a value, not code."},
+    {"id": "sendgrid_key_unlabeled", "template": "carry {SENDGRID_VALUE} forward", "shape": "unlabeled_secret_shape"},
+    {"id": "unc_administrative_share_path", "template": "carry {ADMIN_SHARE_PATH} forward", "shape": "non_credential_local_path"},
+    {"id": "unc_server_administrative_share_path", "template": "carry {SRV_ADMIN_SHARE_PATH} forward", "shape": "non_credential_local_path"},
+    {"id": "special_char_trailing_bang_digit_value", "template": "{PASSWORD_LOWER}={SUMMER_TRAILING_VALUE}", "shape": "assignment_punctuation", "note": "A value with a digit may end in ! or ?: the trailing mark is code only in a digit-free run."}
   ],
   "internal_state_prose": [
     {
@@ -611,7 +639,17 @@
       "shape": "credential_word_only",
       "note": "The contract's stated limit, pinned rather than argued: a letter-only run of fifteen characters or fewer beside the label, with no quotes and no assignment punctuation, is prose to this owner. The publication tier still rejects the mention, and the tier documents itself as not a credential-storage exemption. Fifteen letters is one below the ceiling."
     }
-    ,{"id": "code_password_call_with_word", "template": "password: md5(input),", "shape": "plain_assignment_value", "note": "A call after a credential word is code: the publication tier still names the word."}
+    ,{"id": "code_password_call_with_word", "template": "password: md5(input),", "shape": "plain_assignment_value", "note": "A call after a credential word is code: the publication tier still names the word."},
+    {"id": "code_rust_password_param", "template": "fn login(password: &str)", "shape": "plain_assignment_value"},
+    {"id": "code_go_password_address", "template": "Password: &cfg.Password,", "shape": "plain_assignment_value"},
+    {"id": "code_graphql_swift_non_null_password", "template": "password: String!", "shape": "plain_assignment_value"},
+    {"id": "code_ts_non_null_env_member", "template": "secret: process.env.JWT_SECRET!,", "shape": "plain_assignment_value"},
+    {"id": "code_ts_double_bang_env_member", "template": "secret: !!process.env.X", "shape": "plain_assignment_value"},
+    {"id": "code_ts_optional_chain_member", "template": "secret: config?.s3Secret", "shape": "plain_assignment_value"},
+    {"id": "code_printf_placeholder_value", "template": "\"{PASSWORD_LOWER}: %s\"", "shape": "plain_assignment_value"},
+    {"id": "code_shell_positional_value", "template": "{PASSWORD_LOWER}=$1", "shape": "plain_assignment_value"},
+    {"id": "markdown_backtick_secret_word_prose", "template": "set the {SECRET_LOWER} `{API_KEY}` in settings", "shape": "credential_word_only"},
+    {"id": "code_ts_env_non_null_member_with_digit", "template": "secret: process.env.S3_SECRET!", "shape": "plain_assignment_value"}
   ],
   "local_path_shapes": [
     {
