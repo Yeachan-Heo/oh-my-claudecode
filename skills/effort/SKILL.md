@@ -11,7 +11,7 @@ metadata:
 
 # Effort
 
-Estimate how much work a fix takes, as one of three levels, and say why. The estimate is for planning; it does not change the code.
+Estimate how much work a fix takes, as one of three levels, and say why. The estimate is for planning; it does not change the code. The general criteria apply to any repository.
 
 ## Input
 
@@ -21,16 +21,15 @@ Estimate how much work a fix takes, as one of three levels, and say why. The est
 
 ## Procedure
 
-1. Read `references/effort-levels.md` in this skill for the OMC categories and their levels.
-2. If the affected subsystem is unclear, read the matching section of `docs/ARCHITECTURE.md`.
-3. Place the change in the highest category it touches. One change in a LARGE area makes the whole estimate LARGE, even when most of the code is small.
-4. Check the bug type. An intermittent, flaky, platform-specific or environment-specific bug (tmux, Windows, IDE) is never SMALL, because reproducing it and testing the fix take extra time.
-5. Return only this JSON, with the reasoning in the string:
+1. Read `references/effort-levels.md` in this skill: the general criteria for each level. Its oh-my-claudecode section applies only when the repository being estimated is oh-my-claudecode, that is, its `package.json` name is `oh-my-claudecode`. In any other repository, skip that section.
+2. Place the change at the highest level that any touched part reaches, by the general criteria. In the oh-my-claudecode repository, also apply its categories. If the affected subsystem is unclear there, read the matching section of `docs/ARCHITECTURE.md`. In any other repository, read that repository's own architecture notes or README instead.
+3. Check the bug type. An intermittent, flaky, platform-specific or environment-specific bug (tmux, Windows, IDE) is never SMALL, because reproducing it and testing the fix take extra time.
+4. Return only this JSON, with the reasoning in the string:
 
 ```json
 {
   "effort_estimate": "SMALL",
-  "effort_reasoning": "One to three sentences: the files, the category and the risk that set the level."
+  "effort_reasoning": "One to three sentences: the files, the level criteria and the risk that set the level."
 }
 ```
 
@@ -45,4 +44,5 @@ Estimate how much work a fix takes, as one of three levels, and say why. The est
 ## Rules
 
 - Estimate the change, not how important the issue is.
+- Judge only the repository the issue is about. Do not carry the oh-my-claudecode categories into another repository.
 - When the evidence is thin, say so in `effort_reasoning` and rate the level the evidence supports. Do not default to SMALL.
