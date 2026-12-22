@@ -138,7 +138,6 @@ interface ToolNameFilterOptions {
   includeReportMetric?: boolean;
   includeOutput?: boolean;
   includeDesktop?: boolean;
-  includeReportMetric?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -160,7 +159,6 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeReportMetric = true,
     includeOutput = true,
     includeDesktop = true,
-    includeReportMetric = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();

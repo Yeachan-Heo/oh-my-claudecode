@@ -104,8 +104,6 @@ import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
-import { captureTerminalCommand } from './commands/capture-terminal.js';
-import { sessionImportCommand } from './commands/session-import.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
