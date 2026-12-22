@@ -654,6 +654,17 @@ describe('layout element ordering', () => {
     expect(alignHudOutput('x y', null)).toBe('x\u00A0y');
   });
 
+  it('prints a resume command longer than maxWidth whole, as the last line of render()', async () => {
+    const command = "OMC_PROVIDER_PROFILE='acme' '/home/user/.local/share/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on spare-account-2 --session 0123abcd-4567-89ef-0123-456789abcdef";
+    expect(command.length).toBeGreaterThan(100);
+    const context: HudRenderContext = {
+      ...createMockContext(),
+      accountPool: { accountId: 'a', mode: 'auto', benched: null, lastChange: null, gatewayDown: false, notice: { session: 's2', account: 'a', next: 'b', command } },
+    };
+    const output = await render(context, { ...createLayoutConfig(), maxWidth: 100 });
+    expect(output.split('\n').at(-1)).toBe(command);
+  });
+
   it('leaves the login account label out of an account session, also when the pool line is off', async () => {
     // The login label names the host login; in an account session it is not the pool account, so it is never shown there.
     const configDir = mkdtempSync(join(tmpdir(), 'omc-render-login-'));
