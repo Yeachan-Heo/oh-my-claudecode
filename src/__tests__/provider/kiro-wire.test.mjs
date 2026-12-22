@@ -104,7 +104,8 @@ describe('kiro request transform', () => {
       ],
     };
     const current = kiro.prepareRequest(body, ids).conversationState.currentMessage.userInputMessage;
-    expect(current.userInputMessageContext.toolResults).toEqual([{ content: [{ text: '[image omitted]' }], status: 'success', toolUseId: 'kiro-tool-2' }]);
+    expect(current.userInputMessageContext.toolResults).toEqual([{ content: [{ text: '[image]' }], status: 'success', toolUseId: 'kiro-tool-2' }]);
+    expect(current.images).toEqual([{ format: 'png', source: { bytes: 'AA==' } }]);
   });
 });
 
