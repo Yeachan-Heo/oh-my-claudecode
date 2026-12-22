@@ -212,7 +212,7 @@ describe('readHiddenValue with bracketed paste', () => {
     expect(tty.listenerCount('data')).toBe(0);
   });
 
-  it('refuses a paste split over reads whose end marker is split too, and reads the rest after the first part', async () => {
+  it('refuses a paste whose end marker is split over two reads, and keeps the read open until the marker is complete', async () => {
     const tty = new FakeTty();
     const pending = readHiddenValue('Value', asStream(tty), output);
     tty.type('\x1b[200~line1\r');
