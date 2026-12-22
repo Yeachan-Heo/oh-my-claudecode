@@ -184,15 +184,22 @@ function loadCommandFile(file: string, source: CustomToolsSource, taken: Set<str
 }
 
 /**
- * Loads the custom tools of every directory in customToolDirs. A file that fails is logged and skipped; the others
- * still load. Names are unique across all files.
+ * Loads the custom tools of every directory in customToolDirs. A directory that cannot be read, and a file that fails,
+ * is logged and skipped; the others still load. Names are unique across all files.
  */
 export async function loadCustomTools(source: CustomToolsSource): Promise<ToolDef[]> {
   const taken = new Set<string>();
   const tools: ToolDef[] = [];
   for (const dir of customToolDirs(source.env, source.cwd)) {
     if (!existsSync(dir)) continue;
-    for (const entry of readdirSync(dir).sort()) {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir).sort();
+    } catch (error) {
+      source.log(`${dir}: cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    for (const entry of entries) {
       const file = join(dir, entry);
       try {
         if (entry.endsWith('.mjs')) tools.push(...(await loadModuleFile(file, source, taken)));

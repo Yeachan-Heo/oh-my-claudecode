@@ -1,7 +1,7 @@
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools, buildListToolsResponse, builtinToolNames, TOOL_SWITCHES } from '../../mcp/tool-registry.js';
 import { configureCustomTools, reloadCustomTools } from '../custom/state.js';
@@ -118,6 +118,15 @@ export default () => ({
 
     await load({ OMC_ENABLE_TOOLS: 'custom', OMC_TRUST_PROJECT_TOOLS: '1' });
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('project_tool');
+  });
+
+  it('logs a configured path that cannot be read, and loads the tools of the other paths', async () => {
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    const notDirectory = join(root, 'not-a-directory');
+    writeFileSync(notDirectory, 'x');
+    await load({ OMC_ENABLE_TOOLS: 'custom', OMC_CUSTOM_TOOLS_PATHS: [notDirectory, toolsDir].join(delimiter) });
+    expect(logs.some((line) => line.startsWith(`${notDirectory}: cannot be read`))).toBe(true);
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('echo_upper');
   });
 });
 
