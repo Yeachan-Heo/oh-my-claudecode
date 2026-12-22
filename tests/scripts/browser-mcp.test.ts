@@ -35,7 +35,7 @@ import {
   startTimeOf,
 } from '../../scripts/lib/browser-session.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
-import { main as launcherMain, nodeProblem } from '../../scripts/browser-mcp.mjs';
+import { claudeInvocation, main as launcherMain, nodeProblem } from '../../scripts/browser-mcp.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = join(REPO, 'scripts', 'browser-mcp.mjs');
@@ -1075,11 +1075,20 @@ describe('dialog guard', () => {
         const message = JSON.parse(raw.toString());
         received.push(message);
         if (message.method === 'Target.setAutoAttach') {
+          // Chrome attaches pages only for the flattened protocol that the guard asks for; any other parameters are refused.
+          const params = message.params ?? {};
+          if (params.autoAttach !== true || params.waitForDebuggerOnStart !== false || params.flatten !== true || Object.keys(params).length !== 3) {
+            socket.send(JSON.stringify({ id: message.id, error: { code: -32602, message: 'unsupported setAutoAttach params' } }));
+            return;
+          }
           socket.send(JSON.stringify({ id: message.id, result: {} }));
           socket.send(JSON.stringify({
             method: 'Target.attachedToTarget',
             params: { sessionId: 'S1', targetInfo: { type: 'page', targetId: 'T1' }, waitingForDebuggerOnStart: false },
           }));
+        } else if (message.method === 'Page.enable' && message.sessionId !== 'S1') {
+          // Page.enable is sent on the attached page session; a bare one names no session of this browser.
+          socket.send(JSON.stringify({ id: message.id, error: { code: -32001, message: 'Session with given id not found.' } }));
         } else if (message.id !== undefined) {
           socket.send(JSON.stringify({ id: message.id, result: {} }));
         }
@@ -1110,6 +1119,15 @@ describe('dialog guard', () => {
     };
     return { timers, schedule };
   }
+
+  it('attaches with the flattened protocol and enables Page on the attached session', async () => {
+    received = [];
+    const guard = await startDialogGuard({ wsUrl, policy: 'must_respond', schedule: timersFake().schedule, WebSocketImpl: WebSocket });
+    await waitFor(() => received.some((m) => m.method === 'Page.enable'));
+    expect(received.find((m) => m.method === 'Target.setAutoAttach')?.params).toEqual({ autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+    expect(received.find((m) => m.method === 'Page.enable')?.sessionId).toBe('S1');
+    await guard.close();
+  });
 
   it('must_respond rejects the dialog with accept:false after 300 s without an answer', async () => {
     received = [];
@@ -1436,6 +1454,44 @@ setInterval(() => {}, 1000);
     const pid = Number(readFileSync(pidFile, 'utf8'));
     await waitFor(() => !isAlive(pid));
   }, 60_000);
+
+  it('records a starting Chrome before its endpoint answers, so the next session stops it after a SIGKILL', async () => {
+    const sb = makeSandbox({ chrome: true });
+    writeExecutable(join(sb.bin, 'silent-chrome'), `
+setInterval(() => {}, 1000);
+`);
+    const profile = managedProfile('orphan');
+    const session = pathToFileURL(join(REPO, 'scripts', 'lib', 'browser-session.mjs')).href;
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', `
+const { acquireBrowser } = await import(${JSON.stringify(session)});
+await acquireBrowser({ profile: ${JSON.stringify(profile)}, ownerPid: process.pid, env: process.env, startTimeoutMs: 60000 });
+`], { env: sandboxEnv(sb, { CHROME_PATH: join(sb.bin, 'silent-chrome') }), stdio: 'ignore' });
+    const saved: Record<string, string | undefined> = { HOME: process.env.HOME, OMC_STATE_DIR: process.env.OMC_STATE_DIR };
+    process.env.HOME = sb.home;
+    process.env.OMC_STATE_DIR = sb.state;
+    try {
+      await waitFor(() => existsSync(join(browserStateDir(sb), 'orphan.json')));
+      const orphanPid = stateFile(sb, 'orphan').chromePid;
+      holder.kill('SIGKILL');
+      await waitFor(() => holder.exitCode !== null || holder.signalCode !== null);
+      expect(isAlive(orphanPid)).toBe(true);
+
+      const started = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb), startTimeoutMs: 10_000 });
+      try {
+        expect(isAlive(orphanPid)).toBe(false);
+        expect(stateFile(sb, 'orphan').chromePid).not.toBe(orphanPid);
+        expect(started.wsEndpoint).toMatch(/^ws:\/\//);
+      } finally {
+        await releaseBrowser({ profile, ownerPid: process.pid });
+      }
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+    }
+  }, 90_000);
 
   it('stops a newly started Chrome when saving its state fails', async () => {
     const sb = makeSandbox({ chrome: true });
@@ -1898,6 +1954,25 @@ describe('browser launcher on Node.js below 22', () => {
     const code = await launcherMain(['disable'], { env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0' });
     expect(code).toBe(0);
     expect(readLines(join(sb.root, 'claude-calls.log'))).toEqual([JSON.stringify(['mcp', 'remove', '--scope', 'user', 'omc-browser'])]);
+  });
+});
+
+describe('claude CLI invocation', () => {
+  it('runs claude directly off Windows', () => {
+    expect(claudeInvocation(['mcp', 'remove'], 'linux')).toEqual({ file: 'claude', args: ['mcp', 'remove'], shell: false });
+  });
+
+  it('starts claude.cmd through a shell on Windows and quotes a script path with spaces', () => {
+    const script = 'C:\\Program Files\\OMC\\scripts\\browser-mcp.mjs';
+    expect(claudeInvocation(['mcp', 'add', '--', 'node', script, 'run'], 'win32')).toEqual({
+      file: `claude mcp add -- node "${script}" run`,
+      args: [],
+      shell: true,
+    });
+  });
+
+  it('refuses an argument that cmd.exe would expand', () => {
+    expect(() => claudeInvocation(['mcp', 'add', 'a%PATH%b'], 'win32')).toThrow(/cmd\.exe/);
   });
 });
 

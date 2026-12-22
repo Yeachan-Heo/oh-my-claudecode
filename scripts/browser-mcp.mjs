@@ -138,23 +138,43 @@ async function runSession({ profile, env }) {
   }
 }
 
+/** Quotes one argument for cmd.exe. A quote, a percent sign or a bang cannot pass through cmd.exe unchanged, so it is refused. */
+function quoteForCmd(arg) {
+  if (/[\r\n\0"%!]/.test(arg)) throw new Error(`cannot pass ${JSON.stringify(arg)} through cmd.exe`);
+  return arg === '' || /[\s&|<>()^]/.test(arg) ? `"${arg}"` : arg;
+}
+
+/**
+ * The claude CLI as spawnSync runs it. On Windows npm installs claude as claude.cmd, which only a shell starts, so the
+ * arguments go into one command line with each argument quoted. Elsewhere claude runs directly.
+ */
+export function claudeInvocation(args, platform = process.platform) {
+  if (platform !== 'win32') return { file: 'claude', args, shell: false };
+  return { file: ['claude', ...args.map(quoteForCmd)].join(' '), args: [], shell: true };
+}
+
+function runClaude(args, options) {
+  const invocation = claudeInvocation(args);
+  return spawnSync(invocation.file, invocation.args, { ...options, shell: invocation.shell });
+}
+
 // Every `claude mcp remove` names the user scope: without it the CLI removes the name from whichever scope holds it, which
 // can be a checked-in or local entry this launcher did not add, and refuses when the name sits in several scopes.
 function registerServer(env, profile) {
   // `claude mcp add` refuses a name that is already registered, and a plugin update changes SCRIPT_PATH, so an entry an
   // earlier enable left is dropped first. Dropping a name that is not registered fails, which is expected, so it is silent.
-  const previous = spawnSync('claude', ['mcp', 'remove', '--scope', 'user', SERVER_NAME], { stdio: 'ignore', env });
+  const previous = runClaude(['mcp', 'remove', '--scope', 'user', SERVER_NAME], { stdio: 'ignore', env });
   if (previous.error) throw new Error(`cannot run claude: ${previous.error.message}`);
   // The registered command carries the profile, so every session the server starts uses the profile named at enable.
   const runArgs = profile === undefined ? ['run'] : ['run', '--profile', profile];
-  return spawnSync('claude', ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', 'node', SCRIPT_PATH, ...runArgs], {
+  return runClaude(['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', 'node', SCRIPT_PATH, ...runArgs], {
     stdio: 'inherit',
     env,
   });
 }
 
 function unregisterServer(env) {
-  return spawnSync('claude', ['mcp', 'remove', '--scope', 'user', SERVER_NAME], { stdio: 'inherit', env });
+  return runClaude(['mcp', 'remove', '--scope', 'user', SERVER_NAME], { stdio: 'inherit', env });
 }
 
 async function deepCheck({ profile, env, out, npx }) {
