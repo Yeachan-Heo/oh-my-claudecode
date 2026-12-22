@@ -2,11 +2,11 @@
  * Connector platform sources: reply records from Telegram updates (text replies and button presses), Discord messages,
  * and Slack Socket Mode envelopes. Every record carries the id of the message it replies to.
  */
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DiscordBotNotificationConfig, TelegramNotificationConfig } from "../../notifications/types.js";
+import type { DiscordBotNotificationConfig, SlackBotNotificationConfig, TelegramNotificationConfig } from "../../notifications/types.js";
 import { createInboundBuffer } from "../inbound-buffer.js";
 import { handleSlackEnvelope, pollDiscord, pollTelegram, runPlatformSources, telegramRecord, discordRecord } from "../sources.js";
 
@@ -169,6 +169,7 @@ describe("slack socket envelopes", () => {
         type: "events_api",
         payload: { event: { type: "message", text: "approved", user: "U1", channel: "C1", ts: "1700.2", thread_ts: "1700.1" } },
       },
+      "C1",
       (record) => seen.push(record),
     );
     expect(ack).toBe(JSON.stringify({ envelope_id: "env-1" }));
@@ -179,8 +180,93 @@ describe("slack socket envelopes", () => {
 
   it("acknowledges an envelope it does not turn into a record", () => {
     const seen: unknown[] = [];
-    const ack = handleSlackEnvelope({ envelope_id: "env-2", type: "hello" }, (record) => seen.push(record));
+    const ack = handleSlackEnvelope({ envelope_id: "env-2", type: "hello" }, "C1", (record) => seen.push(record));
     expect(ack).toBe(JSON.stringify({ envelope_id: "env-2" }));
     expect(seen).toEqual([]);
+  });
+
+  it("drops a thread reply from another channel and still acknowledges it", () => {
+    const seen: unknown[] = [];
+    const ack = handleSlackEnvelope(
+      {
+        envelope_id: "env-3",
+        type: "events_api",
+        payload: { event: { type: "message", text: "elsewhere", user: "U1", channel: "C2", ts: "1700.3", thread_ts: "1700.1" } },
+      },
+      "C1",
+      (record) => seen.push(record),
+    );
+    expect(ack).toBe(JSON.stringify({ envelope_id: "env-3" }));
+    expect(seen).toEqual([]);
+  });
+});
+
+describe("discord first start", () => {
+  it("reads only the newest message and replays no history", async () => {
+    const urls: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      urls.push(url);
+      return new Response(
+        JSON.stringify([{ id: "950", channel_id: "c1", content: "old", author: { id: "u1", username: "bob" }, message_reference: { message_id: "700" } }]),
+        { status: 200 },
+      );
+    });
+    const result = await pollDiscord({ token: "bot-token", channelId: "c1", fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(urls[0]).toContain("limit=1");
+    expect(urls[0]).not.toContain("after=");
+    expect(result).toEqual({ records: [], lastId: "950" });
+  });
+});
+
+describe("slack socket loop", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("starts the short retry pause again once a socket has opened", async () => {
+    vi.useFakeTimers();
+    const dir = mkdtempSync(join(tmpdir(), "relay-slack-"));
+    const controller = new AbortController();
+    let calls = 0;
+    const fetchImpl = vi.fn(async () => {
+      calls += 1;
+      // The first call is refused; every later one hands out a socket that opens and closes at once.
+      if (calls === 1) return new Response(JSON.stringify({ ok: false, error: "ratelimited" }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, url: "wss://slack.example/socket" }), { status: 200 });
+    });
+    class OpenThenClose {
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        queueMicrotask(() => {
+          this.onopen?.();
+          this.onclose?.();
+        });
+      }
+      send(_data: string): void {}
+      close(): void {}
+    }
+    const running = runPlatformSources({
+      slack: { enabled: true, appToken: "xapp-1", channelId: "C1" } as SlackBotNotificationConfig,
+      buffer: createInboundBuffer(join(dir, "inbound.jsonl")),
+      cursorFile: join(dir, "cursors.json"),
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      WebSocketImpl: OpenThenClose,
+    });
+    try {
+      // Refused at 0 s, retried after the 2 s pause; the socket opens and closes, so the next retry is 2 s again, not 5 s.
+      await vi.advanceTimersByTimeAsync(4_500);
+      expect(fetchImpl).toHaveBeenCalledTimes(3);
+    } finally {
+      controller.abort();
+      await vi.runAllTimersAsync();
+      await running;
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
