@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { listClaims, readClaim, serializeClaim, writeClaimUnsafe } from './claims.js';
 import {
   appendSnapshotUnsafe,
   historyEnabled,
@@ -70,7 +71,9 @@ export type WikiLifecycleInput =
 export type WikiLifecycleEffect =
   | { kind: 'write'; filename: string; revisionBefore: number; revisionAfter: number; sha256After: string }
   | { kind: 'create'; filename: string; sha256After: string }
-  | { kind: 'archive'; filename: string; sha256: string; revision?: number };
+  | { kind: 'archive'; filename: string; sha256: string; revision?: number }
+  /** filename is the merged page the claim named as its subject before the merge */
+  | { kind: 'claim'; filename: string; claimId: string; subjectBefore: string; sha256After: string };
 
 export interface WikiLifecycleReceipt {
   requestId: string;
@@ -326,6 +329,20 @@ function merge(
     writeTracked(root, updated, requestId, 'merge', effects);
   }
 
+  // Claims about the archived page name the survivor now: the subject lookup reads the tags of the page the archive removes.
+  for (const claim of listClaims(root)) {
+    if (claim.frontmatter.subject !== other.filename) continue;
+    const moved = { frontmatter: { ...claim.frontmatter, subject: survivor.filename }, text: claim.text };
+    writeClaimUnsafe(root, moved);
+    effects.push({
+      kind: 'claim',
+      filename: other.filename,
+      claimId: claim.frontmatter.id,
+      subjectBefore: other.filename,
+      sha256After: sha256Hex(Buffer.from(serializeClaim(moved), 'utf-8')),
+    });
+  }
+
   // The archived page keeps its current version in its history, so reads at earlier times still find it.
   mkdirSync(archiveDir, { recursive: true });
   const bytes = readFileSync(from);
@@ -357,13 +374,23 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
     if (effect.kind === 'archive') {
       const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
       if (existsSync(archived)) assertNotBlacklisted(root, [readFileSync(archived, 'utf-8')]);
-    } else if (effect.kind !== 'create') {
+    } else if (effect.kind === 'write') {
       const bytes = readSnapshotBytes(wikiDir, effect.filename, effect.revisionBefore);
       if (bytes) assertNotBlacklisted(root, [bytes.toString('utf-8')]);
     }
   }
   const steps: Array<() => void> = [];
   for (const effect of [...target.effects].reverse()) {
+    if (effect.kind === 'claim') {
+      const claim = readClaim(root, effect.claimId);
+      if (!claim || sha256Hex(Buffer.from(serializeClaim(claim), 'utf-8')) !== effect.sha256After) {
+        throw new Error(`claim ${effect.claimId} changed since ${targetId}; undo refused`);
+      }
+      steps.push(() => {
+        writeClaimUnsafe(root, { frontmatter: { ...claim.frontmatter, subject: effect.subjectBefore }, text: claim.text });
+      });
+      continue;
+    }
     if (effect.kind === 'archive') {
       const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
       const restored = join(wikiDir, effect.filename);

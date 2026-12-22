@@ -7,10 +7,47 @@ import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
+import { execFileSync } from 'child_process';
+import { projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
 import { ensureWikiDir, getWikiDir, readIndex } from '../storage.js';
 import { commitWikiSessionEndCaptureIntent, onSessionEnd, onSessionStart } from '../session-hooks.js';
 import { readPage } from '../storage.js';
-import { getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
+import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
+
+describe('Wiki session start notice for note conflicts', () => {
+  const DEPLOY_SCHEDULE = 'Deploy runs every week on thursday at noon in production.';
+  const DEPLOY_PLAN = 'Deploy runs every week on friday at noon in production.';
+  let root: string;
+  let originalCwd: string;
+  let originalGuard: string | undefined;
+
+  beforeEach(async () => {
+    originalCwd = process.cwd();
+    originalGuard = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+    root = fs.realpathSync(await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-session-notes-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(async () => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    if (originalGuard === undefined) delete process.env.OMC_MEMORY_GUARD;
+    else process.env.OMC_MEMORY_GUARD = originalGuard;
+    await fsp.rm(root, { recursive: true, force: true });
+  });
+
+  it('reports a conflict between two notes when the wiki directory does not exist', async () => {
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_SCHEDULE, workingDirectory: root });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: root });
+    expect(fs.existsSync(getWikiDir(root))).toBe(false);
+
+    expect(onSessionStart({ cwd: root }).additionalContext).toBe('[Memory: 1 conflict waiting for review]');
+  });
+});
 
 describe('Wiki Session Hooks', () => {
   let tempDir: string;

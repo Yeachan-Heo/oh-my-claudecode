@@ -8,6 +8,7 @@ import { join } from 'path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 
 const SCRIPT = join(process.cwd(), 'scripts', 'memory-write-guard.mjs');
+const PRE_TOOL_ENFORCER = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const DEPLOY_PLAN = 'Deploy runs every week on friday at noon in production.';
 const DEPLOY_SCHEDULE = 'Deploy runs every week on thursday at noon in production.';
 
@@ -93,6 +94,16 @@ describe('memory-write-guard hook (native memory files)', () => {
       tool_name: 'Write',
       tool_input: { file_path: memoryFile('a.md'), content: 'Set api_key=abc for the deploy' },
     });
+
+    expect(output).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision: 'deny' });
+    expect(output.permissionDecisionReason).toContain('BLACKLISTED:bl-deadbeef');
+  });
+
+  it('pre-tool-enforcer.mjs denies a Write to a native memory file whose content matches the blacklist', () => {
+    const output = run({
+      tool_name: 'Write',
+      tool_input: { file_path: memoryFile('a.md'), content: 'Set api_key=abc for the deploy' },
+    }, '1', {}, PRE_TOOL_ENFORCER);
 
     expect(output).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision: 'deny' });
     expect(output.permissionDecisionReason).toContain('BLACKLISTED:bl-deadbeef');
