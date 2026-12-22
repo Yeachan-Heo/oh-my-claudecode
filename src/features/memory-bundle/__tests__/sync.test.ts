@@ -16,7 +16,7 @@ function skillFiles(project: string): string[] {
   return ['.omc/skills', '.agents/skills']
     .flatMap((folder) => {
       const dir = join(project, folder);
-      return existsSync(dir) ? readdirSync(dir, { recursive: true }).filter((name) => name.endsWith('.md')).map((name) => `${folder}/${name}`) : [];
+      return existsSync(dir) ? readdirSync(dir, { encoding: 'utf8', recursive: true }).filter((name) => name.endsWith('.md')).map((name) => `${folder}/${name}`) : [];
     })
     .sort();
 }
