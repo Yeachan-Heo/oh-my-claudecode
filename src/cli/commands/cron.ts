@@ -268,8 +268,11 @@ function executeScript(cwd: string, job: CronJob, script: { relPath: string; int
   return { kind: 'output', text: truncateUtf8(stdout, MAX_OUTPUT_BYTES) };
 }
 
-/** Send through notify with exactly the job's platforms switched on; no other platform, adapter included, gets the output. */
-async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<boolean> {
+/**
+ * Send through notify with exactly the job's platforms switched on; no other platform, adapter included, gets the output.
+ * Returns the job's platforms that did not confirm delivery; an empty list means every one of them did.
+ */
+async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<CronPlatform[]> {
   const saved = new Map<string, string | undefined>();
   for (const [platform, switchName] of Object.entries(PLATFORM_SWITCHES)) {
     saved.set(switchName, process.env[switchName]);
@@ -288,7 +291,7 @@ async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<b
       tmuxSession: '',
       platforms: job.platforms,
     });
-    return result?.anySuccess === true;
+    return job.platforms.filter((platform) => !result?.results.some((r) => r.platform === platform && r.success));
   } finally {
     for (const [switchName, value] of saved) {
       if (value === undefined) delete process.env[switchName];
@@ -427,10 +430,12 @@ export async function runCronJob(options: { cwd: string; name: string }): Promis
     saveLastOutput(cwd, job.name, outcome.text);
     return { exitCode: 0, message: '' };
   }
-  if (await deliverNotify(job, cwd, outcome.text)) return { exitCode: 0, message: '' };
+  // Delivered only when every platform of the job confirmed it. The run is not retried, so the platforms that did confirm are not sent again.
+  const undelivered = await deliverNotify(job, cwd, outcome.text);
+  if (undelivered.length === 0) return { exitCode: 0, message: '' };
 
   const file = saveLastOutput(cwd, job.name, outcome.text);
-  return refuse(`cron ${job.name}: no notification platform delivered; output saved to ${file}`);
+  return refuse(`cron ${job.name}: not delivered to ${undelivered.join(', ')}; output saved to ${file}`);
 }
 
 function report(result: CronResult): void {
