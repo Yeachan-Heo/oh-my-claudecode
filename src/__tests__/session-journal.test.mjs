@@ -357,6 +357,17 @@ describe('session journal: the hooks', () => {
     expect(sessionStart('compact', { ...ON, ...jev })).not.toContain(JOURNAL_HEADER);
   });
 
+  it('names the subagent of a SessionStart with no agent by its claimed compaction record: its own block, not the main thread\'s', () => {
+    const jev = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(root, 'jev') };
+    promptHook(PROMPT_B, { session_id: 's1' });
+    promptHook('The subagent is checking the parser module.', { session_id: 's1', agent_id: 'a1' });
+    spoolRecord(join(root, 'jev'), 's1', { event: 'compact', result: 'fallback', agent_id: 'a1' });
+    const context = sessionStart('compact', { ...ON, ...jev });
+    expect(context.split(JOURNAL_HEADER)).toHaveLength(2);
+    expect(context).toContain('The subagent is checking the parser module.');
+    expect(context).not.toContain(PROMPT_B);
+  });
+
   it('names the subagent of a SessionStart by its transcript: its own block, not the main thread\'s', () => {
     promptHook(PROMPT_B, { session_id: 's1' });
     promptHook('The subagent is checking the parser module.', { session_id: 's1', agent_id: 'a1' });
@@ -450,6 +461,17 @@ describe('session journal: the hooks', () => {
     expect(rows[1].v).toEqual([{ text: 'Port the journal', status: 'in_progress' }]);
     expect(rows[2]).toMatchObject({ t: 'error', tool: 'Bash' });
     expect(rows[2].text).toContain('2 tests failed');
+  });
+
+  it('an edit error stays open through a read of its file, and closes at the next successful edit of that file', () => {
+    const FAILED_EDIT = { tool_name: 'Edit', tool_input: { file_path: 'foo.ts' }, error: 'old_string not found in foo.ts' };
+    const READ = { tool_name: 'Read', tool_input: { file_path: 'foo.ts' } };
+    const journalDir = join(project, '.omc');
+    expect(toolHook('post-tool-use-failure.mjs', FAILED_EDIT, ON).map((row) => row.t)).toEqual(['error']);
+    expect(toolHook('post-tool-verifier.mjs', READ, ON).map((row) => row.t)).toEqual(['error']);
+    expect(journalBlock(journalDir, 'h1')).toContain('Edit failed: foo.ts');
+    expect(toolHook('post-tool-verifier.mjs', EDIT, ON).map((row) => row.t)).toEqual(['error', 'ok', 'file']);
+    expect(journalBlock(journalDir, 'h1')).not.toContain('Open errors:');
   });
 
   it('a user interrupt writes no error row, an ordinary failure one', () => {

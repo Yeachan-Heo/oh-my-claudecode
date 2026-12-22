@@ -1611,12 +1611,14 @@ function retiredAgentPreflightNotice(env = process.env) {
 
 /**
  * The session journal's block after a compaction (scripts/lib/session-journal.mjs, OMC_COMPACT_STATE=1), of the agent this SessionStart is for
- * (journalAgentOf). '' when the session has no rows; any failure leaves session start unchanged.
+ * (journalAgentOf: the transcript's or the SessionStart's agent, else the agent of the compaction record it claims). '' when the session has
+ * no rows; any failure leaves session start unchanged.
  */
 async function journalStateBlock(omcRoot, sessionId, data) {
   try {
     const { journalAgentOf, journalBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
-    return journalBlock(omcRoot, sessionId, journalAgentOf(data));
+    const { claimedCompactionAgent } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
+    return journalBlock(omcRoot, sessionId, journalAgentOf(data, claimedCompactionAgent(data)));
   } catch {
     return '';
   }

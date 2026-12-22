@@ -608,6 +608,18 @@ function claim(entries, data, now) {
   return fresh.find((x) => x.record.agent_id === null || x.record.agent_id === undefined) || fresh[0];
 }
 
+/**
+ * The agent of the compaction record SessionStart claims (see claim), null for the main thread or when none is claimed. The session journal
+ * names its agent by this when the SessionStart names none. Reads the spool only: afterSessionStart claims the record again.
+ */
+export function claimedCompactionAgent(data, env = process.env) {
+  const sessionId = data?.session_id || data?.sessionId;
+  // The same switches as the registry path of session-start (jevCompactionAfterSessionStart): without them no record is claimed.
+  if (!sessionId || data.source !== 'compact' || !(env.OMC_JEV || '').includes('compaction') || !compactionEnabled(env)) return null;
+  const claimed = claim(readSpool(join(stateDirOf(env), 'compaction-spool'), sessionId), data, Date.now());
+  return claimed?.record.agent_id ?? null;
+}
+
 // The owner's prohibitions a SessionStart after a compaction puts back into the context (the module writes them, see hooks/jev-compaction.mjs keepBinding).
 const bindingOn = (env) => String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active';
 // The binding file of the claimed record: read and removed here, whatever it holds; its blocks count only when its ts is the record's.

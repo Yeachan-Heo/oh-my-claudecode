@@ -3,7 +3,7 @@
  * Session journal (OMC_COMPACT_STATE=1). One JSONL file per session and agent under <state root>/state/session-journal/, with
  * the prompts the user typed and the events of the work-state registry (see deriveCompactionEvents in jev-compaction-state.mjs).
  * Rows are only appended: `seq` is the line number when the file is read and `turn` the count of prompt rows before a row, so
- * parallel hooks need no lock. Each open error has a marker file of its own next to the journal, named by its digest, so a tool call
+ * parallel hooks need no lock. Each open error has a marker file of its own next to the journal, named by its tool and digest, so a tool call
  * reads no row and parallel errors never overwrite one another. After a compaction journalBlock builds the
  * block SessionStart adds: a deterministic function of the rows, with no model and no clock. session_resume reads a row back.
  *
@@ -11,6 +11,7 @@
  * a hook outputs. The journal works without the Jev compaction point.
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -82,15 +83,16 @@ export function journalPath(stateRoot, sessionId, agentId = null) {
 }
 
 /**
- * The agent a SessionStart's journal belongs to, named as the registry names it: the agent of its transcript, else its agent_id.
+ * The agent a SessionStart's journal belongs to, named as the registry names it: the agent of its transcript, else its agent_id, else
+ * `claimedAgent` (the agent of the compaction record SessionStart claims, see claimedCompactionAgent in jev-compaction-state.mjs).
  * null for the main thread.
  */
-export function journalAgentOf(data) {
-  return transcriptAgent(data?.transcript_path) ?? data?.agent_id ?? null;
+export function journalAgentOf(data, claimedAgent = null) {
+  return transcriptAgent(data?.transcript_path) ?? data?.agent_id ?? claimedAgent ?? null;
 }
 
-// The marker of an open error: a file of its own next to the journal, named by the error's digest.
-const markerOf = (path, key) => path.replace(/\.jsonl$/, `.open-${key}.json`);
+// The marker of an open error: a file of its own next to the journal, named by the error's tool and digest.
+const markerOf = (path, tool, key) => path.replace(/\.jsonl$/, `.open-${createHash('sha256').update(keyOf(tool, key)).digest('hex')}.json`);
 
 function fileSize(path) {
   try { return statSync(path).size; } catch { return 0; }
@@ -144,7 +146,7 @@ export function recordPrompt(stateRoot, sessionId, agentId, prompt, env = proces
 
 /**
  * Appends the registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input (deriveCompactionEvents). An `ok`
- * row names the error it resolves by its tool and key; the open errors are kept in the marker file, not read from the rows.
+ * row closes only the open error of the same tool and key: the open errors are kept in one marker file per tool and key, not read from the rows.
  */
 export function recordToolEvent(kind, data, stateRoot, { env = process.env, listRecord = null } = {}) {
   try {
@@ -156,14 +158,15 @@ export function recordToolEvent(kind, data, stateRoot, { env = process.env, list
     const rawInput = data.tool_input ?? data.toolInput;
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
     const key = errorDigest(tool, input);
-    const events = deriveCompactionEvents(kind, data, env, listRecord, existsSync(markerOf(path, key)) ? { tool, key } : null)
+    const marker = markerOf(path, tool, key);
+    const events = deriveCompactionEvents(kind, data, env, listRecord, existsSync(marker) ? { tool, key } : null)
       .map((event) => (event.t === 'ok' ? { ...event, tool, key } : event));
     if (events.length === 0) return;
     // An error's marker is written after its row and a success's marker is removed before its row. Once every hook has finished, an error
-    // that the rows leave open still has its marker, so a later success of its key closes it.
-    for (const event of events) if (event.t === 'ok') rmSync(markerOf(path, event.key), { force: true });
+    // that the rows leave open still has its marker, so a later success of the same tool and key closes it.
+    if (events.some((event) => event.t === 'ok')) rmSync(marker, { force: true });
     if (!appendRows(path, events)) return;
-    for (const event of events) if (event.t === 'error') atomicWriteFileSync(markerOf(path, event.key), JSON.stringify({ tool, key: event.key }));
+    if (events.some((event) => event.t === 'error')) atomicWriteFileSync(marker, '');
   } catch { /* the journal never breaks a hook */ }
 }
 
