@@ -196,6 +196,18 @@ describe('omc tracker dupcheck verdicts', () => {
     expect(result.items[0].reasons).toContain('frame src/export/csv.py');
   });
 
+  it('reports duplicate_of from a frame given with --frames, without an error code or a frame in the body', async () => {
+    // The frame reaches the scoring only through the frames input; the body names no file and the title has no error code.
+    const result = await dupcheck(
+      { title: 'Export CSV misses header row', body: '', frames: ['src/export/csv.py:5'] },
+      { run: fakeGh() },
+    );
+
+    expect(result.verdict).toBe('duplicate_of');
+    expect(result.items[0]).toMatchObject({ kind: 'issue', number: 4 });
+    expect(result.items[0].reasons).toContain('frame src/export/csv.py');
+  });
+
   it('does not count a sibling file as a frame hit', async () => {
     // "index.js" is inside "src/reindex.js" as text, but not as a path segment: no frame hit, so no duplicate.
     const issues: FakeIssue[] = [
