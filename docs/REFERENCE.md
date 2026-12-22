@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (128 Total)](#skills-128-total)
+- [Skills (130 Total)](#skills-130-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -915,8 +915,7 @@ omc mcp add @owner/server --scope project --yes             # Claude Code projec
 - `--scope user` (default) adds the entry to the OMC MCP registry and syncs Claude and Codex config from it. An entry of the same name in the registry or in the Claude config is overwritten, and the question and a warning name those files. A manual `[mcp_servers.<name>]` table in Codex's `config.toml` is kept: Codex gets no entry from the add, and the command exits `1`. A Claude config that is not valid JSON stops a first add before anything is written; on a later add the registry is written, the Claude config is left unchanged, and the command exits `1`. Each such file is named in the output
 - `--scope project` runs `claude mcp add-json --scope project <name> <json>`; it refuses any sensitive input, because the value would go into the repository's `.mcp.json` (meant to be committed) and onto the `claude` command line (visible in `ps`). Use `--scope user` for such a server
 - The name is the server name in lowercase with dashes (`@Owner/My Server` becomes `owner-my-server`)
-- A server with inputs always runs over stdio; its input values are passed as the `--config` JSON of the Smithery CLI
-- A server without inputs and with an https deployment address is added as a direct `http` entry only when its host name resolves to public addresses at the time of the add. Claude Code or Codex connects to the address later, resolves the name again and follows redirects. OMC does not make that connection and does not check it, so a later change of the address (DNS rebinding, or a redirect to a private address) is not stopped by OMC
+- Every server is added as a stdio entry that runs through the Smithery CLI (`npx -y @smithery/cli run <server>`), whatever connections it declares. Its input values, when it has any, are passed as the `--config` JSON of the Smithery CLI. The deployment address from the registry is never written: a direct `http` entry would make Claude Code or Codex connect later to an address that OMC cannot check at that moment
 - `--input key=value` is repeatable. A missing required input, an unknown key, or a value that does not match its type (number, true/false) stops the command before anything is written
 - Sensitive input values are never printed. An input is sensitive when its name or schema says so (for example `apiKey`, `privateKey`, `accessKey`, `passphrase`, `credentials`, `authorization`, `cookie`, `connectionString`, `dsn`, `databaseUrl`), or when its value is a URL with a password in it (`scheme://user:password@host`), whatever the input is called
 - A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry is always written with mode `0600`; a Claude or Codex config file that the add creates is `0600` too, and a directory created for them is `0700`. An existing Claude or Codex config keeps its mode, so when one of them is readable by other local users the command warns with its path before the value is written; run `chmod 600` on that file to keep the value from them
@@ -1241,7 +1240,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (128 Total)
+## Skills (130 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1302,11 +1301,13 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `fix-ci`                  | Classify CI failures (real/flaky/environmental) and fix the real ones          | `/oh-my-claudecode:fix-ci`                  |
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
+| `debate`                  | Multi-model debate: read-only seats, verdict tally; reports, never applies     | `/oh-my-claudecode:debate`                  |
 | `goal-draft`              | Turn a fuzzy intention into a /goal condition the Goal evaluator can judge; writes it for the user to apply | `/oh-my-claudecode:goal-draft`              |
 | `guard`                   | Session guard: careful Bash asks; freeze blocks writes outside a directory     | `/oh-my-claudecode:guard`                   |
 | `hillclimb`                 | Sustained single-metric climbing loop: hypothesis, measurement, one commit per verified win | `/oh-my-claudecode:hillclimb`               |
 | `harbor`                  | Shipyard intake gate: verify external issues and PRs, hand a signature docket  | `/oh-my-claudecode:harbor`                  |
 | `handoff`                 | Write a handoff file that carries the session into a fresh one, loaded once after `/clear` | `/oh-my-claudecode:handoff`                 |
+| `hook-author`             | Write and debug Claude Code hooks; probe a hook on a sample event                | `/oh-my-claudecode:hook-author`             |
 | `how`                     | Two-pass subsystem walkthrough: explore, then explain with file:line citations | `/oh-my-claudecode:how`                     |
 | `hud`                     | Configure HUD/statusline                                                        | `/oh-my-claudecode:hud`                     |
 | `import-session`          | Import a Codex or Claude transcript as a redacted context document, then read it in ranges | `/oh-my-claudecode:import-session`          |
@@ -1432,8 +1433,10 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:fix-ci`                               | Classify CI failures and fix the real ones                                                    |
 | `/oh-my-claudecode:fix-merge-conflicts`                  | Resolve conflicts preserving both sides' intent                                               |
 | `/oh-my-claudecode:get-pr-comments`                       | Fetch and triage review threads                                                               |
+| `/oh-my-claudecode:debate <decision> [--rounds N] [--seats a,b,c]` | Multi-model debate: read-only seats, verdict tally, reports and never applies a verdict |
 | `/oh-my-claudecode:harbor [sweep\|look at #N\|what's ready?]` | Sweep external issues and PRs, verify claims, hand a signature docket                    |
 | `/oh-my-claudecode:hillclimb <target>`                   | Sustained single-metric climbing loop                                                          |
+| `/oh-my-claudecode:hook-author`                          | Write and debug hooks; probe a hook on a sample event                                          |
 | `/oh-my-claudecode:hud [setup\|minimal\|focused\|full\|status]` | Configure HUD/statusline                                                               |
 | `/oh-my-claudecode:drydock [--check]`                   | Lay the shipyard harness keel in a repo (two faces seeded day one; every other surface appears on first use); --check audits drift |
 | `/oh-my-claudecode:launch <brief\|spec-path> [--serial]` | Run the shipyard governed delivery pipeline (spec -> tickets -> frontier)                      |

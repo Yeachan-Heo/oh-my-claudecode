@@ -30,6 +30,7 @@ export const TOOL_CATEGORIES = {
   GITLAB: 'gitlab',
   TELEGRAM: 'telegram',
   CODEGRAPH: 'codegraph',
+  SEMANTIC: 'semantic',
   HINDSIGHT: 'hindsight',
   RESEARCH: 'research',
   SSH: 'ssh',
