@@ -125,7 +125,6 @@
   "devDependencies": {
     "@anthropic-ai/sdk": "^0.78.0",
     "@discordjs/rest": "2.6.3",
-    "@discordjs/voice": "0.18.0",
     "@discordjs/ws": "2.0.4",
     "@eslint/js": "^9.39.2",
     "@types/node": "^22.19.7",
@@ -145,6 +144,7 @@
     "vitest": "^4.1.11"
   },
   "optionalDependencies": {
+    "@discordjs/voice": "0.19.2",
     "maxmind": "^5.1.1"
   },
   "engines": {
