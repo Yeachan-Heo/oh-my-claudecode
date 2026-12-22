@@ -235,6 +235,8 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
 
   describe('launch descriptor', () => {
     it('runs the provider through docker run with the contract name, not a host path', () => {
+      // The leader directory is outside git, so the state root falls back to the home directory unless OMC_STATE_DIR is set.
+      delete process.env.OMC_STATE_DIR;
       const env = { ...process.env, ...CONTAINER_ENV };
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
       expect(descriptor.binary).toBe(join(FAKE_BIN, 'docker'));
@@ -244,7 +246,10 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       ]));
       const imageAt = descriptor.args.indexOf('img:1');
       expect(descriptor.args.slice(imageAt)).toEqual(['img:1', 'claude', ...buildLaunchArgs('claude', CONFIG)]);
-      expect(descriptor.args.some((arg) => arg.includes(homedir()))).toBe(false);
+      // The only argument that names the home directory is the read-write mount of the team state root. The container
+      // needs it for the startup trigger, the inbox and `omc team api`. Any other argument with the home directory fails here.
+      const stateRoot = teamStateRoot('/w/t1', 't1');
+      expect(descriptor.args.filter((arg) => arg.includes(homedir()))).toEqual([`${stateRoot}:${stateRoot}:rw`]);
       expect(containerRuntimeOfDescriptor(descriptor, containerNameFor('t1', 'worker-1', '/w/t1'))).toBe('docker');
       expect(descriptor.args).toEqual(expect.arrayContaining(['-i', '-t']));
     });
