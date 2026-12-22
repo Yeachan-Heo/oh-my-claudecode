@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { addReplanHint } from '../../scripts/lib/replan-hints.mjs';
+import { ultragoalDecisionsPath } from '../ultragoal/artifacts.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT_PATH = join(root, 'scripts', 'keyword-detector.mjs');
@@ -138,6 +139,28 @@ describe('keyword-detector replan hints', () => {
 
       expect(context).toContain('[RALPLAN INIT]');
       expect(context).not.toContain(BLOCK_MARK);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('reads the decisions of the only plan under plans/ when the hook has no plan id', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'replan-hints-plan-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+      const decisions = ultragoalDecisionsPath(cwd, 'plan-a');
+      mkdirSync(dirname(decisions), { recursive: true });
+      writeFileSync(decisions, `${JSON.stringify({
+        decision_kind: 'human_reward',
+        reward: 5,
+        reason_summary: 'Planned slice shipped with evidence.',
+        preview_id: 'plan1',
+        ts: new Date().toISOString(),
+      })}\n`);
+
+      const block = blockOf(runDetector('/ralplan zaplanuj X', cwd, { OMC_REPLAN_HINTS: '1' }));
+
+      expect(block).toContain('Planned slice shipped with evidence.');
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
