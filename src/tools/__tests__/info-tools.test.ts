@@ -173,6 +173,19 @@ describe('omc_info report', () => {
     expect(text).not.toContain('ss@');
   });
 
+  it('masks a URL password up to the last @ before the first /, also when it holds # or ?', async () => {
+    process.env.ANTHROPIC_BASE_URL = 'https://user:pa#ss@gateway.example';
+    const hash = await report({ section: 'env' });
+    expect(hash).toContain('ANTHROPIC_BASE_URL=https://<masked>@gateway.example');
+    expect(hash).not.toContain('pa#ss');
+    process.env.ANTHROPIC_BASE_URL = 'https://user:pa?ss@gateway.example';
+    const question = await report({ section: 'env' });
+    expect(question).toContain('ANTHROPIC_BASE_URL=https://<masked>@gateway.example');
+    expect(question).not.toContain('pa?ss');
+    process.env.ANTHROPIC_BASE_URL = 'https://user:pw@gateway.example/v1@x';
+    expect(await report({ section: 'env' })).toContain('ANTHROPIC_BASE_URL=https://<masked>@gateway.example/v1@x');
+  });
+
   it('reads the permission mode of the session named by CLAUDE_CODE_SESSION_ID, not OMC_SESSION_ID', async () => {
     recordMode('info-sid-server', 'plan');
     recordMode('info-sid-cli', 'default');
