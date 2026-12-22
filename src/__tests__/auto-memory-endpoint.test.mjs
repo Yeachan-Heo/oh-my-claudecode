@@ -237,11 +237,50 @@ describe('auto memory with the endpoint backend', () => {
     const file = writeSession(box, 'slow', 20 * HOUR);
     mkdirSync(storeOf(box), { recursive: true });
     writeFileSync(join(storeOf(box), 'jobs.json'), JSON.stringify({ slow: { mtimeMs: statSync(file).mtimeMs, state: 'pending', attempts: 2, at: 1 } }));
-    const srv = await endpoint({ status: 503 });
+    const srv = await endpoint({ status: 400 });
     try {
       const profile = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1] });
       expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: profile })).status).toBe(0);
       expect(JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8')).slow.state).toBe('failed');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('three starts against an unavailable endpoint charge no attempt; the session is extracted once the endpoint answers', async () => {
+    const box = sandbox();
+    writeSession(box, 'down', 20 * HOUR);
+    const state = { status: 503 };
+    const srv = await endpoint(state);
+    try {
+      const env = { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1] }) };
+      for (let start = 0; start < 3; start += 1) expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(extractRequests(srv)).toHaveLength(3);
+      expect(JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8')).down.attempts ?? 0).toBe(0);
+      state.status = undefined;
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(readFileSync(join(storeOf(box), 'raw', 'down.md'), 'utf8')).toContain('Single extract.');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a session the endpoint refuses alone fails by itself; the sessions in its batch are asked alone and extracted', async () => {
+    const box = sandbox();
+    writeSession(box, 'p', 20 * HOUR, 'Poison text ZZ-POISON.');
+    writeSession(box, 'a', 21 * HOUR);
+    writeSession(box, 'b', 22 * HOUR);
+    const srv = await endpoint({ rejectIf: (raw) => (raw.includes('ZZ-POISON') ? 400 : undefined) });
+    try {
+      const profile = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 3 });
+      expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: profile })).status).toBe(0);
+      expect(existsSync(join(storeOf(box), 'raw', 'a.md'))).toBe(true);
+      expect(existsSync(join(storeOf(box), 'raw', 'b.md'))).toBe(true);
+      expect(existsSync(join(storeOf(box), 'raw', 'p.md'))).toBe(false);
+      const jobs = JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8'));
+      expect(jobs.a.state).toBe('done');
+      expect(jobs.b.state).toBe('done');
+      expect(jobs.p).toMatchObject({ state: 'pending', attempts: 1 });
     } finally {
       await srv.close();
     }

@@ -223,12 +223,24 @@ async function summarize(env, dir, report, holdFile) {
   report.skills = skills.length;
 }
 
+// A fatal answer to one session's own request (the endpoint read it and refused it, e.g. too large) is that session's verdict and
+// the pass goes on. Any other failure is thrown: a claude failure (it carries claudeCall) or an endpoint error that was never sent.
+function ownVerdictOf(error, sid, failures) {
+  if (error?.kind !== 'fatal' || error.claudeCall || error.code) throw error;
+  failures.set(sid, error);
+}
+
 // The extracts of one batch into `answers` (session id -> { text, costUsd }). A batch is one request; a session whose header is
-// missing in the answer is asked alone. Throws when a request fails; the answers written before stay in `answers`.
-async function extractAnswers(env, batch, holdFile, answers) {
+// missing in the answer is asked alone. Throws when a request fails, except a fatal answer to one session's own request (see
+// ownVerdictOf); the answers written before stay in `answers`.
+async function extractAnswers(env, batch, holdFile, answers, failures) {
   if (batch.length === 1) {
-    const { text, costUsd } = await ask(env, EXTRACT_ROLE, extractPrompt(batch[0].condensed), holdFile);
-    answers.set(batch[0].session.sid, { text, costUsd });
+    try {
+      const { text, costUsd } = await ask(env, EXTRACT_ROLE, extractPrompt(batch[0].condensed), holdFile);
+      answers.set(batch[0].session.sid, { text, costUsd });
+    } catch (error) {
+      ownVerdictOf(error, batch[0].session.sid, failures);
+    }
     return;
   }
   // A batch the endpoint refuses as a whole (a fatal answer, such as a request too large for its context) is asked session by session.
@@ -249,8 +261,12 @@ async function extractAnswers(env, batch, holdFile, answers) {
   // The answers copied above stay even when a single request below fails; a session still without an answer is asked alone.
   for (const { session, condensed } of batch) {
     if (answers.has(session.sid)) continue;
-    const single = await ask(env, EXTRACT_ROLE, extractPrompt(condensed), holdFile);
-    answers.set(session.sid, { text: single.text, costUsd: single.costUsd });
+    try {
+      const single = await ask(env, EXTRACT_ROLE, extractPrompt(condensed), holdFile);
+      answers.set(session.sid, { text: single.text, costUsd: single.costUsd });
+    } catch (error) {
+      ownVerdictOf(error, session.sid, failures);
+    }
   }
 }
 
@@ -296,7 +312,6 @@ const isDone = (job, session) => job?.mtimeMs === session.mtimeMs && job.state !
 // The failed attempts of a session whose last attempt is pending for the same transcript time. A session pending after this many
 // attempts is marked failed, so it cannot hold the queue for the sessions behind it.
 const MAX_PENDING_ATTEMPTS = 3;
-const RETRY_KINDS = ['retriable', 'exhausted', 'refused'];
 const attemptsOf = (jobs, session) => (jobs[session.sid]?.mtimeMs === session.mtimeMs ? jobs[session.sid].attempts ?? 0 : 0);
 
 // Phase 1 reads at most `limit` sessions that are not in the registry yet, in batches of the backend's batch size. Phase 2 runs
@@ -342,9 +357,10 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     const batch = queue.slice(start, start + batchSize);
     const answers = new Map();
     let failure = null;
+    const failures = new Map();
     renewLease(dir, owner);
     try {
-      await extractAnswers(env, batch, holdFile, answers);
+      await extractAnswers(env, batch, holdFile, answers, failures);
     } catch (error) {
       failure = error;
     }
@@ -352,9 +368,9 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     const rest = batch.filter(({ session }) => !answers.get(session.sid)?.text);
     // The claude call itself failed (see claudeCall in lib/background-model.mjs); an empty answer is not a failed call.
     const claudeFailed = failure?.claudeCall === 'unstarted' || failure?.claudeCall === 'failed';
-    // A fatal error of the endpoint backend (a broken profile, a refused request) is not a verdict on the sessions: they wait and
-    // the pass stops, so a configuration fault costs one request per rebuild and burns no session.
-    const stops = claudeFailed || (failure !== null && (RETRY_KINDS.includes(failure.kind) || (endpointBackend && failure.kind === 'fatal')));
+    // An error the endpoint threw (exhausted, refused, a transport error, a 5xx, a broken profile) means no request reached the model:
+    // the pass stops and the sessions wait for the next run, uncharged. A fatal answer to a session's own request is judged per session.
+    const stops = claudeFailed || (failure !== null && failure.claudeCall === undefined);
     if (stops) report.unavailable = true;
     // The binary did not start: the same failure would repeat for every session, so the run stops and nothing is recorded.
     if (failure?.claudeCall === 'unstarted') break;
@@ -367,17 +383,26 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
         jobs[session.sid] = { mtimeMs: session.mtimeMs, state: attempts < MAX_FAILED_ATTEMPTS ? 'retry' : 'failed', attempts, at: now };
         report.failed += 1;
       }
-    } else if (failure) {
-      for (const { session } of rest) {
-        const attempts = attemptsOf(jobs, session) + 1;
-        const pending = stops && attempts < MAX_PENDING_ATTEMPTS;
-        jobs[session.sid] = { mtimeMs: session.mtimeMs, state: pending ? 'pending' : 'failed', attempts, at: now };
-        report[pending ? 'pending' : 'failed'] += 1;
-      }
     } else {
-      // A failed session is not retried for the same transcript time: the model call is paid for once.
-      for (const { session } of rest) jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'failed', at: now };
-      report.failed += rest.length;
+      for (const { session } of rest) {
+        const own = failures.get(session.sid);
+        if (own || failure?.claudeCall === 'empty') {
+          // Its own request was sent and gave no usable answer: charged per transcript time. On the endpoint a fatal answer is retried
+          // until MAX_PENDING_ATTEMPTS; a claude call that answered empty is failed at once.
+          const attempts = attemptsOf(jobs, session) + 1;
+          const pending = endpointBackend && attempts < MAX_PENDING_ATTEMPTS;
+          jobs[session.sid] = { mtimeMs: session.mtimeMs, state: pending ? 'pending' : 'failed', attempts, at: now };
+          report[pending ? 'pending' : 'failed'] += 1;
+        } else if (failure) {
+          // Never sent to the model (see stops above): not charged, the next run asks it again.
+          jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'pending', attempts: attemptsOf(jobs, session), at: now };
+          report.pending += 1;
+        } else {
+          // A failed session is not retried for the same transcript time: the model call is paid for once.
+          jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'failed', at: now };
+          report.failed += 1;
+        }
+      }
     }
     writeJobs(dir, jobs);
     if (stops) break;
