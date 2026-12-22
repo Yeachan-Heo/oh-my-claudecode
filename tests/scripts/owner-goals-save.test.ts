@@ -101,10 +101,8 @@ function activeCount(store: Store): number {
 }
 
 describe('owner-goals save-goals: store location', () => {
-  it('prints the project root and the store folder with no arguments, and writes nothing', () => {
-    const out = JSON.parse(runSave([]).stdout) as { root: string; store: string };
-
-    expect(out).toEqual({ root: realpathSync(project), store: join(realpathSync(project), '.omc', 'owner-goals') });
+  it('prints the project root with no arguments, and writes nothing', () => {
+    expect(runSave([]).stdout).toBe(`${realpathSync(project)}\n`);
     expect(existsSync(storeDir())).toBe(false);
   });
 

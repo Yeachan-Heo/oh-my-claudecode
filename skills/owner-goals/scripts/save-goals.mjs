@@ -3,7 +3,7 @@
 // is covered when the prompt of its minute (the `at` of the quote, the header of owner-prompts.md) contains it. Uncovered quotes are
 // dropped; a position left without its quotes is dropped; a write that would leave nothing is refused. An update that brings a new uncovered
 // quote is refused too, and nothing is written. Rules are suggested in rules-suggested.md and never stored elsewhere by this script.
-// With no arguments it prints the project root and the store folder, and writes nothing.
+// With no arguments it prints the project root, and writes nothing.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, copyFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -156,7 +156,6 @@ function parseOptions(argv) {
 }
 
 export function main(argv, root = process.cwd()) {
-  if (argv.length === 0) return { root: rootOf(root), store: storeDir(root) };
   const values = parseOptions(argv);
   const store = storeDir(root);
   mkdirSync(store, { recursive: true });
@@ -211,7 +210,8 @@ export function main(argv, root = process.cwd()) {
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 if (isMain) {
   try {
-    process.stdout.write(`${JSON.stringify(main(process.argv.slice(2)))}\n`);
+    if (process.argv.length === 2) process.stdout.write(`${rootOf()}\n`);
+    else process.stdout.write(`${JSON.stringify(main(process.argv.slice(2)))}\n`);
   } catch (error) {
     process.stderr.write(`${error.message}\n`);
     process.exitCode = 1;
