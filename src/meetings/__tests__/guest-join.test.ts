@@ -77,6 +77,19 @@ describe('joinAsGuest (Teams)', () => {
     expect(page.elements[TEAMS.name].value).toBe('Bot');
   });
 
+  it('waits for the join button the client draws after the form', async () => {
+    const page = new FakePage({
+      [TEAMS.name]: { value: '' },
+      [TEAMS.camera.selector]: { pressed: true },
+      [TEAMS.mic.selector]: { pressed: false },
+    });
+    page.later(10, (p) => {
+      p.elements[TEAMS.join] = { onClick: leaveOnJoin };
+    });
+    expect(await runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({ status: 'joined' });
+    expect(page.clicks).toContain(TEAMS.join);
+  });
+
   it('returns passcode-required without typing a name or clicking join', async () => {
     const page = new FakePage({
       [TEAMS.passcode]: { value: '' },

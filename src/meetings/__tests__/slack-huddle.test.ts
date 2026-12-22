@@ -73,6 +73,15 @@ describe('joinSlackHuddle', () => {
     expect(page.clicks).toEqual([SLACK.mic.selector, SLACK.join]);
   });
 
+  it('waits for the join button the client draws after the microphone control', async () => {
+    const page = new FakePage({ [SLACK.mic.selector]: { pressed: false } });
+    page.later(10, (p) => {
+      p.elements[SLACK.join] = { onClick: leaveOnJoin };
+    });
+    expect(await runFlow(joinSlackHuddle(page, HUDDLE))).toEqual({ status: 'joined', muted: true });
+    expect(page.clicks).toEqual([SLACK.mic.selector, SLACK.join]);
+  });
+
   it('does not report joined while the join button stays on the page', async () => {
     const page = new FakePage({
       [SLACK.mic.selector]: { pressed: true },
