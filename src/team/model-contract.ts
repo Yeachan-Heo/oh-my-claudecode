@@ -577,6 +577,9 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     }
     providerConfigSha256 = descriptor.provider_config_sha256;
   }
+  if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
+    throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
+  }
   const args = descriptor.provider === 'cursor'
     ? [
         '--force',
