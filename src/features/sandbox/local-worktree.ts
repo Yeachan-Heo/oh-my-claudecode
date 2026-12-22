@@ -588,23 +588,47 @@ function holdsSnapshots(path: string): boolean {
   }
 }
 
+/** The registry files and module stores that still hold snapshots under a branch, as full paths. */
+interface HeldSnapshots {
+  registries: string[];
+  stores: string[];
+}
+
 /**
- * The registries of a branch's own providers, when they hold snapshots: deleting the branch would strand their refs. A
- * checkout's provider writes its registry under that checkout's state root. Without a shared state root that is the
- * branch's own `.omc/state/sandbox`, used by the branch root and by every submodule in it, nested and deinitialized ones
- * included. The directory is read whole, so git is not asked about the checkouts, whose `.git` may already be gone. A
- * shared state root holds the registries of other checkouts too, and a registry records no root path to match them by,
- * so there the checkouts are walked through their gitlinks instead.
+ * What still holds snapshots under a branch: deleting the branch would strand their refs. Without a shared state root a
+ * checkout's provider writes its registry under the branch's own `.omc/state/sandbox`, which is read whole, so git is not
+ * asked about the checkouts. A checkout with its own workspace marker writes under its own `.omc` instead, so the
+ * registries of the checkouts that still have a `.git` are also asked for by path. A checkout without `.git` is skipped:
+ * git would answer for the enclosing repository. A shared state root holds the registries of other checkouts too, and a
+ * registry records no root path to match them by, so there the registries are asked for by the checkouts' paths, and the
+ * module stores under the branch's git directory are scanned as well: a deinitialized checkout has no path left to ask,
+ * and its module store keeps the retention refs of the snapshots it took.
  */
-function nestedSnapshotRegistries(location: string): string[] {
-  if (!existsSync(location)) return [];
+function heldSnapshots(root: string, location: string): HeldSnapshots {
+  const held: HeldSnapshots = { registries: [], stores: [] };
+  if (!existsSync(location)) return held;
+  const candidates = new Set<string>();
   if (hasSharedStateRoot(location)) {
-    return branchCheckouts(location)
-      .map((checkout) => registryPathFor(checkout))
-      .filter((path) => holdsSnapshots(path))
-      .map((path) => basename(path));
+    for (const checkout of branchCheckouts(location)) candidates.add(registryPathFor(checkout));
+    const gitDir = branchGitDir(root, location);
+    if (gitDir !== undefined) {
+      for (const store of moduleStoresUnder(join(gitDir, 'modules'))) {
+        if (holdsRetentionRefs(gitDir, store)) held.stores.push(store);
+      }
+    }
+  } else {
+    const dir = join(location, OmcPaths.STATE, 'sandbox');
+    for (const name of registryNames(dir)) candidates.add(join(dir, name));
+    for (const checkout of branchCheckouts(location)) {
+      if (existsSync(join(checkout, '.git'))) candidates.add(registryPathFor(checkout));
+    }
   }
-  const dir = join(location, OmcPaths.STATE, 'sandbox');
+  held.registries = [...candidates].filter((path) => holdsSnapshots(path));
+  return held;
+}
+
+/** The names of the registry files in `dir`; a missing directory holds none. */
+function registryNames(dir: string): string[] {
   let names: string[];
   try {
     names = readdirSync(dir);
@@ -612,7 +636,66 @@ function nestedSnapshotRegistries(location: string): string[] {
     if ((error as { code?: unknown }).code === 'ENOENT') return [];
     throw new SandboxError('registry_invalid', `cannot read ${dir}: ${(error as Error).message}`);
   }
-  return names.filter((name) => /^registry-.+\.json$/.test(name) && holdsSnapshots(join(dir, name)));
+  return names.filter((name) => /^registry-.+\.json$/.test(name));
+}
+
+/** The git directory of a branch's checkout, whose `modules/` holds the stores of its submodules, or undefined when none names it. */
+function branchGitDir(root: string, location: string): string | undefined {
+  if (existsSync(join(location, '.git'))) return moduleStore(location);
+  // Without a `.git`, `rev-parse` would name the enclosing repository: the admin directory is matched by the `gitdir` file.
+  const admins = join(resolve(root, git(root, ['rev-parse', '--git-common-dir'])), 'worktrees');
+  if (!existsSync(admins)) return undefined;
+  const checkout = realpathSync(location);
+  for (const name of readdirSync(admins)) {
+    const admin = join(admins, name);
+    try {
+      if (realpathSync(dirname(readRegularFile(join(admin, 'gitdir')).trim())) === checkout) return admin;
+    } catch {
+      // An admin directory without a readable `gitdir` file names no checkout.
+    }
+  }
+  return undefined;
+}
+
+/** The module stores below `modulesDir`, nested ones included; a submodule name with slashes nests its store in directories. */
+function moduleStoresUnder(modulesDir: string): string[] {
+  if (!existsSync(modulesDir)) return [];
+  const stores: string[] = [];
+  for (const entry of readdirSync(modulesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const path = join(modulesDir, entry.name);
+    if (existsSync(join(path, 'HEAD')) && existsSync(join(path, 'objects'))) {
+      stores.push(path, ...moduleStoresUnder(join(path, 'modules')));
+    } else {
+      stores.push(...moduleStoresUnder(path));
+    }
+  }
+  return stores;
+}
+
+/** Whether a module store holds a retention ref of a snapshot or a module pin, under either prefix. */
+function holdsRetentionRefs(gitDir: string, store: string): boolean {
+  const refs = git(gitDir, [
+    '--git-dir',
+    store,
+    '--work-tree',
+    store,
+    'for-each-ref',
+    '--count=1',
+    '--format=%(refname)',
+    'refs/omc/sandbox',
+    'refs/omc/sandboxes',
+  ]);
+  return refs !== '';
+}
+
+/** The held snapshots' locations for the refusal: the registries' directories in full, and the module stores. */
+function describeHeld(held: HeldSnapshots): string {
+  const parts: string[] = [];
+  const dirs = [...new Set(held.registries.map((path) => dirname(path)))];
+  if (dirs.length > 0) parts.push(`registries in ${dirs.join(', ')}`);
+  if (held.stores.length > 0) parts.push(`module stores ${held.stores.join(', ')}`);
+  return parts.join('; ');
 }
 
 /**
@@ -816,11 +899,11 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
             `branch ${branchIsolationId} contains live worktrees: ${descendants.join(', ')}; destroy them first`,
           );
         }
-        const nested = nestedSnapshotRegistries(branch.location);
-        if (nested.length > 0) {
+        const held = heldSnapshots(root, branch.location);
+        if (held.registries.length + held.stores.length > 0) {
           throw new SandboxError(
             'branch_has_snapshots',
-            `branch ${branchIsolationId} contains snapshots still held in ${nested.join(', ')}; release them first`,
+            `branch ${branchIsolationId} contains snapshots still held (${describeHeld(held)}); restore their checkouts before release (git submodule update --init in the branch, or git worktree repair where a .git is gone), then release them`,
           );
         }
         removeBranchWorktree(root, branch.location);
