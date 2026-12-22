@@ -6,7 +6,7 @@
 // The answer must start with `TOKEN: <control token>` from pending.json, carry `VERDICT: <word>` with one of the
 // four audit words (OKAY, ITERATE, REJECT, INSUFFICIENT_EVIDENCE) and one `SUMMARY:` line (advisor-verdict.cjs, profile
 // `audit`). A valid answer is masked, cut to 2000 characters and written to <state root>/audits/<id>/verdict.md; the
-// pointer <state root>/audits/latest.json {sessionId, verdictPath, verdict, consumed: false} lets the next start after
+// pointer <state root>/audits/latest.json {sessionId, verdictPath, verdict, publishedAt, consumed: false} lets the next start after
 // /clear show it once. Exit codes: 0 written, 2 usage error, 3 invalid answer (nothing written).
 // verdictHook (called by subagent-tracker.mjs on every stop) never fails the session: it writes only when the payload is the
 // critic's and carries the token.
@@ -40,7 +40,7 @@ export async function judgeAnswer({ sessionId, cwd, answer }) {
   writeFileSync(verdictPath, `${text}\n`, { mode: 0o600 });
   const latestPath = join(stateRoot, 'audits', 'latest.json');
   const published = withStateFileLockSync(latestPath, () => {
-    atomicWriteFileSync(latestPath, `${JSON.stringify({ sessionId, verdictPath, verdict: parsed.verdict, consumed: false })}\n`);
+    atomicWriteFileSync(latestPath, `${JSON.stringify({ sessionId, verdictPath, verdict: parsed.verdict, publishedAt: new Date().toISOString(), consumed: false })}\n`);
     return true;
   });
   if (!published.value || (!published.acquired && !published.callbackRan)) {

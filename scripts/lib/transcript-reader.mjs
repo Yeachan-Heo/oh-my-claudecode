@@ -4,6 +4,7 @@
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
 // Each record gives one entry per content block:
 //   { ts, role, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent }
+// A tool_result entry also has `isError`: the is_error flag of its block (a failed tool call).
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
 // such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
 // written by the assistant), 'notification' (native task-notification envelopes in user-role text), 'text' (assistant
@@ -75,7 +76,7 @@ export function entriesOf(record, agent = null) {
       entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: targetOf(block.input), chars: serialized.length });
     } else if (block.type === 'tool_result') {
       const text = resultText(block.content);
-      entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, text, chars: text.length });
+      entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, isError: block.is_error === true, text, chars: text.length });
     } else if (block.type === 'image') {
       entries.push({ ...base, kind: 'image' });
     }

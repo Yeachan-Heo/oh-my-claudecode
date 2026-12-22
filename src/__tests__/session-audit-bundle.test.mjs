@@ -630,6 +630,86 @@ describe('session audit bundle', () => {
     expect(text).not.toContain('ASSISTANT_META_MARKER');
   });
 
+  it('carries the is_error flag of a tool result into its trace entry', () => {
+    const sid = 'sess-is-error';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Uruchom testy.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'npm test' } }, { type: 'tool_use', id: 'b2', name: 'Bash', input: { command: 'npm run build' } }] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'b1', is_error: true, content: 'FAIL src/a.test.ts' }, { type: 'tool_result', tool_use_id: 'b2', content: 'built' }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-is-error') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.trace.map((e) => [e.target, e.isError])).toEqual([['npm test', true], ['npm run build', false]]);
+  });
+
+  it('masks npm auth tokens and URL passwords in tool results', () => {
+    const sid = 'sess-auth-secrets';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Sprawdz konfiguracje.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'Bash', input: { command: 'npm config list' } }, { type: 'tool_use', id: 'c2', name: 'Bash', input: { command: 'npm config get registry' } }] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: '//registry.npmjs.org/:_authToken=npmSecretToken4471\nregistry = "https://registry.npmjs.org/"' }, { type: 'tool_result', tool_use_id: 'c2', content: 'postgres://app:dbPassSecret9921@db.internal/app' }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-auth-secrets') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    expect(text).not.toContain('npmSecretToken4471');
+    expect(text).not.toContain('dbPassSecret9921');
+    expect(text).toContain('db.internal');
+  });
+
+  it('marks the workspace diff as failed when git cannot produce it', () => {
+    const repo = join(root, 'repo-diff-failed');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+    git('add', 'app.js');
+    git('commit', '-q', '-m', 'init');
+    // The branch names a commit that is not in the object store, so `git diff HEAD` fails.
+    const ref = execFileSync('git', ['symbolic-ref', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    writeFileSync(join(repo, '.git', ref), '1111111111111111111111111111111111111111\n');
+    const sid = 'sess-diff-failed';
+    writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Zmien plik.' } }) + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-diff-failed') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.workspace.kind).toBe('git');
+    expect(bundle.workspace.diffFailed).toBe(true);
+  });
+
+  it('keeps the trace reserve when the requests, notifications and workspace fill the rest of the bundle', () => {
+    const repo = join(root, 'repo-trace-reserve');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+    git('add', 'app.js');
+    git('commit', '-q', '-m', 'init');
+    writeFileSync(join(repo, 'app.js'), `${wordsOf(40000)}\n`);
+    for (let i = 1; i <= 4; i += 1) writeFileSync(join(repo, `notes-${i}.txt`), `${wordsOf(8000)}\n`);
+    const sid = 'sess-trace-reserve';
+    const user = (n, content) => line({ type: 'user', sessionId: sid, timestamp: ts(n), message: { role: 'user', content } });
+    const note = (n) => `<task-notification>\n<task-id>bg${n}</task-id>\n<status>completed</status>\n<summary>${wordsOf(3900)}</summary>\n</task-notification>`;
+    const reads = Array.from({ length: 8 }, (_, i) => ({ type: 'tool_use', id: `r${i}`, name: 'Read', input: { file_path: `f${i}.txt` } }));
+    const results = Array.from({ length: 8 }, (_, i) => ({ type: 'tool_result', tool_use_id: `r${i}`, content: wordsOf(1500) }));
+    writeSessionTranscript(sid, [
+      user(1, wordsOf(8000)),
+      user(2, wordsOf(8000)),
+      user(3, wordsOf(8000)),
+      user(4, note(1)),
+      user(5, note(2)),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(6), message: { id: 'm1', role: 'assistant', content: reads } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(7), message: { role: 'user', content: results } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', repo, '--focus', wordsOf(2000)], { env: { OMC_STATE_DIR: join(root, 'state-trace-reserve') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.workspace.diffTruncatedChars).toBeGreaterThan(0);
+    expect(bundle.droppedEntries).toBe(0);
+    expect(bundle.trace).toHaveLength(8);
+  });
+
   it('refuses --out: the bundle is written only under the audit directory, and no file is written at the given path', () => {
     const sid = 'sess-out';
     writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Hej.' } }) + '\n');

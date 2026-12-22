@@ -26,6 +26,7 @@ import { pathToFileURL } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { maskSecrets } from './lib/jev-mask.mjs';
 import { AUDIT_MODEL, AUDIT_ROLE, childPrompt } from './lib/session-audit-prompt.mjs';
 import { judgeAnswer } from './session-audit-verdict.mjs';
 
@@ -93,11 +94,12 @@ export function chunks(text) {
   return out;
 }
 
-// The secret rules of the bundle: mask() (redact.cjs), then redactPatterns (advisor-input.cjs). A grep line starts with
-// `file:line:`, which hides the line start from the NAME=value rule, so that rule also reads the text after each such prefix.
+// The secret rules of the bundle, in order: mask() (redact.cjs), maskSecrets (jev-mask.mjs: URL passwords, `_authToken=` and
+// other name=value secrets; git SHAs stay), then redactPatterns (advisor-input.cjs). A grep line starts with `file:line:`, which
+// hides the line start from the NAME=value rule, so that rule also reads the text after each such prefix.
 const GREP_PREFIX_LINE = /^([^:\n]+?[:-]\d+[:-])(.*)$/gm;
 function secretsOut(text) {
-  const masked = redactPatterns(mask(String(text ?? '')));
+  const masked = redactPatterns(maskSecrets(mask(String(text ?? '')), { keepGitHashes: true }));
   return masked.replace(GREP_PREFIX_LINE, (all, prefix, rest) => prefix + redactPatterns(rest));
 }
 
@@ -507,7 +509,7 @@ function traceCandidates(entries, { cwd = null, anchorRoot = null } = {}) {
     if (entry.kind !== 'tool_use') continue;
     const answer = results.get(entry.toolUseId);
     const withheld = withheldTarget(entry, cwd, anchorRoot);
-    candidates.push({ ts: entry.ts, kind: 'tool', tool: entry.tool, agent: entry.agent, target: entry.target, result: answer && !withheld ? answer.text : null, resultWithheld: withheld });
+    candidates.push({ ts: entry.ts, kind: 'tool', tool: entry.tool, agent: entry.agent, target: entry.target, result: answer && !withheld ? answer.text : null, resultWithheld: withheld, isError: answer?.isError === true });
   }
   return candidates
     .map((candidate, index) => ({ candidate, index }))
@@ -535,7 +537,7 @@ function traceOf(candidates, budget) {
     const cost = (target ?? '').length + excerpt.length;
     if (used + cost > budget) break;
     used += cost;
-    const entry = { ts: c.ts, kind: c.kind, tool: c.tool, agent: c.agent ?? null, target, resultChars: masked ? masked.length : 0 };
+    const entry = { ts: c.ts, kind: c.kind, tool: c.tool, agent: c.agent ?? null, target, resultChars: masked ? masked.length : 0, isError: c.isError === true };
     if (c.resultWithheld) entry.resultWithheld = true;
     if (masked && masked.length > LIMITS.toolResultChars) entry.truncatedChars = masked.length - LIMITS.toolResultChars;
     entry.result = chunks(excerpt);
@@ -565,8 +567,8 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
   const { requests, dropped: droppedRequests } = requestsOf(entries);
   const { notifications: taskNotifications, dropped: droppedTaskNotifications } = taskNotificationsOf(entries);
   const artifactPaths = artifactPathsOf(entries);
-  // The trace keeps at least LIMITS.traceMinChars. The workspace takes what the other sections leave, the artifact snapshots
-  // take what the workspace leaves, and the trace gets the rest (up to traceChars).
+  // The trace keeps at least LIMITS.traceMinChars: the workspace and the artifact snapshots take what the other sections leave
+  // beyond that reserve (room starts without it), and the trace gets what they leave, the reserve included (up to traceChars).
   const length = (texts) => texts.reduce((sum, t) => sum + t.length, 0);
   let room = Math.max(0, LIMITS.totalChars - LIMITS.traceMinChars - focusText.length
     - length(requests.map((r) => r.text.join('')))
@@ -576,7 +578,7 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
   room -= workspaceChars(workspace);
   const artifactSnapshots = artifactSnapshotsOf(cwd, entries, workspace, excludeDirs, Math.min(LIMITS.artifactSnapshotChars, room));
   room -= length(artifactSnapshots.map((s) => s.path.join('') + s.content.join('')));
-  const traceBudget = Math.max(0, Math.min(LIMITS.traceChars, room));
+  const traceBudget = Math.max(0, Math.min(LIMITS.traceChars, room + LIMITS.traceMinChars));
   const { trace, dropped: droppedEntries } = traceOf(traceCandidates(entries, { cwd, anchorRoot: repositoryRootOf(cwd) }), traceBudget);
   const body = {
     schema: 'omc.session-audit.bundle/1',
