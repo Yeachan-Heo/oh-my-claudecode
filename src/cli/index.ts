@@ -287,6 +287,8 @@ program
   .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
   .helpOption(false)
   .allowUnknownOption()
+  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own `--` must stay.
+  .passThroughOptions()
   .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
   .action(async (args: string[]) => {
     process.exitCode = await sparkshellCommand(args || []);
