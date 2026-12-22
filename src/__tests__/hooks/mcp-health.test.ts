@@ -226,11 +226,30 @@ describe('MCP_HEALTH_REFRESH_TIMEOUT_MS', () => {
 });
 
 describe('mcpListCommands', () => {
-  it('tries claude directly first on Windows, and cmd.exe second', () => {
-    expect(mcpListCommands('win32', {})).toEqual([
-      { command: 'claude', args: ['mcp', 'list'], verbatim: false, viaShell: false },
-      { command: 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true, viaShell: true },
+  const cmdAttempt = { command: 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true, viaShell: true };
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'mcp-list-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('takes claude.exe from PATH by its full path first on Windows, and cmd.exe second', () => {
+    const exe = join(dir, 'claude.exe');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    expect(mcpListCommands('win32', { PATH: dir })).toEqual([
+      { command: exe, args: ['mcp', 'list'], verbatim: false, viaShell: false },
+      cmdAttempt,
     ]);
+  });
+
+  it('never runs a bare claude, so the current directory is not searched, and cmd.exe alone when claude.exe is not on PATH', () => {
+    expect(mcpListCommands('win32', { PATH: '' })).toEqual([cmdAttempt]);
+    expect(mcpListCommands('win32', {})).toEqual([cmdAttempt]);
     expect(mcpListCommands('linux', {})).toEqual([{ command: 'claude', args: ['mcp', 'list'], verbatim: false, viaShell: false }]);
   });
 });
@@ -288,38 +307,62 @@ describe('refreshMcpHealth on win32', () => {
   const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
   const notFound = Object.assign(new Error('spawnSync claude ENOENT'), { code: 'ENOENT' });
 
+  let pathDir: string;
+
   beforeEach(() => {
     Object.defineProperty(process, 'platform', { value: 'win32' });
     vi.mocked(spawnSync).mockReset();
+    pathDir = mkdtempSync(join(tmpdir(), 'mcp-health-win32-'));
+    vi.stubEnv('PATH', pathDir);
   });
 
   afterEach(() => {
+    // mockReset restores the implementation given to vi.fn(actual.spawnSync), so the mockReturnValue of one test does not reach later tests.
+    vi.mocked(spawnSync).mockReset();
     if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
     vi.unstubAllEnvs();
+    rmSync(pathDir, { recursive: true, force: true });
   });
+
+  // A native install puts claude.exe on PATH: an executable file in a PATH directory.
+  function putClaudeExeOnPath(): string {
+    const exe = join(pathDir, 'claude.exe');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    return exe;
+  }
 
   function commandsRun(): unknown[] {
     return vi.mocked(spawnSync).mock.calls.map((call) => call[0]);
   }
 
-  it('runs claude directly, and cmd.exe only when claude is not found', () => {
+  it('runs claude.exe from PATH, and cmd.exe only when claude.exe is not found', () => {
+    const exe = putClaudeExeOnPath();
     vi.mocked(spawnSync).mockImplementation(((command: string) => (
-      command === 'claude' ? { error: notFound, status: null, stdout: '' } : { error: undefined, status: 1, stdout: '' }
+      command === exe ? { error: notFound, status: null, stdout: '' } : { error: undefined, status: 1, stdout: '' }
     )) as never);
     expect(refreshMcpHealth('C:\\work\\project')).toBeNull();
-    expect(commandsRun()).toEqual(['claude', process.env.COMSPEC || 'cmd.exe']);
+    expect(commandsRun()).toEqual([exe, process.env.COMSPEC || 'cmd.exe']);
   });
 
-  it('does not run cmd.exe when claude runs', () => {
+  it('runs only cmd.exe when claude.exe is not on PATH, and never a bare claude', () => {
     vi.mocked(spawnSync).mockReturnValue({ error: undefined, status: 1, stdout: '' } as never);
     expect(refreshMcpHealth('C:\\work\\project')).toBeNull();
-    expect(commandsRun()).toEqual(['claude']);
+    expect(commandsRun()).toEqual([process.env.COMSPEC || 'cmd.exe']);
+  });
+
+  it('does not run cmd.exe when claude.exe runs', () => {
+    const exe = putClaudeExeOnPath();
+    vi.mocked(spawnSync).mockReturnValue({ error: undefined, status: 1, stdout: '' } as never);
+    expect(refreshMcpHealth('C:\\work\\project')).toBeNull();
+    expect(commandsRun()).toEqual([exe]);
   });
 
   it('runs nothing through cmd.exe when cwd is a UNC path', () => {
+    const exe = putClaudeExeOnPath();
     vi.mocked(spawnSync).mockReturnValue({ error: notFound, status: null, stdout: '' } as never);
     expect(refreshMcpHealth('\\\\server\\share\\project')).toBeNull();
-    expect(commandsRun()).toEqual(['claude']);
+    expect(commandsRun()).toEqual([exe]);
   });
 
   it('gives the child a MCP_TIMEOUT below the spawnSync limit', () => {
@@ -328,6 +371,12 @@ describe('refreshMcpHealth on win32', () => {
     refreshMcpHealth('C:\\work\\project');
     const options = vi.mocked(spawnSync).mock.calls[0][2] as { env: Record<string, string>; timeout: number };
     expect(Number(options.env.MCP_TIMEOUT)).toBeLessThan(options.timeout);
+  });
+});
+
+describe('spawnSync after the win32 tests', () => {
+  it('is the real function again, so a later test spawns a real process', () => {
+    expect(spawnSync(process.execPath, ['-e', ''], { encoding: 'utf-8' }).status).toBe(0);
   });
 });
 

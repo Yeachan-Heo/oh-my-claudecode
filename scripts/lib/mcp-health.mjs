@@ -16,6 +16,7 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 import { isTruthyProviderFlag } from './provider-env-helpers.mjs';
+import { findOnPath } from './browser-profiles.mjs';
 import { childEnv } from './windows-search.mjs';
 
 // claude's own MCP startup limit is 30 s by default (MCP_TIMEOUT), so claude gives up on a slow server first and reports
@@ -99,17 +100,18 @@ function hasListBody(text) {
 }
 
 /**
- * The spawn attempts for `claude mcp list`, in order. On Windows an npm install puts claude.cmd on PATH, which spawn runs
- * only through cmd.exe (src/cli/tmux-utils.ts reaches claude the same way), so claude is tried directly first and cmd.exe
- * only when claude is not found.
+ * The spawn attempts for `claude mcp list`, in order. On Windows a bare name is looked up in the current directory before
+ * PATH, so claude.exe is run by its full path found on PATH only (findOnPath never reads the current directory). An npm
+ * install puts claude.cmd on PATH, which spawn runs only through cmd.exe (src/cli/tmux-utils.ts reaches claude the same
+ * way), so cmd.exe is the attempt after claude.exe, and the only one when claude.exe is not on PATH.
  */
 export function mcpListCommands(platform = process.platform, env = process.env) {
-  const direct = { command: 'claude', args: ['mcp', 'list'], verbatim: false, viaShell: false };
-  if (platform !== 'win32') return [direct];
-  return [
-    direct,
-    { command: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true, viaShell: true },
-  ];
+  if (platform !== 'win32') return [{ command: 'claude', args: ['mcp', 'list'], verbatim: false, viaShell: false }];
+  const attempts = [];
+  const exe = findOnPath('claude.exe', env);
+  if (exe) attempts.push({ command: exe, args: ['mcp', 'list'], verbatim: false, viaShell: false });
+  attempts.push({ command: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true, viaShell: true });
+  return attempts;
 }
 
 // claude gives up on a slow server after MCP_TIMEOUT; the spawnSync kill is only the backstop above that limit, so the
