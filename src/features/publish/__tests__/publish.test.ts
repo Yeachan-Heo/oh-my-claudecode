@@ -5,6 +5,7 @@ import { join } from 'path';
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 import { cloudflarePagesAssetId, createCloudflarePagesProvider } from '../../../tools/artifact/cloudflare-pages.js';
 import { deleteArtifact } from '../../../tools/artifact/core.js';
+import { artifactProviders } from '../../../tools/artifact/providers.js';
 import { listProjectTranscripts, type SessionTarget } from '../../session-artifacts.js';
 import { redactSession, renderSessionPage, type PublishSession } from '../render-html.js';
 import { publishSession } from '../publish-session.js';
@@ -30,6 +31,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
@@ -448,9 +450,44 @@ describe('T3c delete of the Cloudflare Pages deployment', () => {
     const { fetchFn } = cloudflareFake({ deleteStatus: 400, failure: 'cannot delete the active deployment' });
     mkdirSync(join(root, '.omc', 'artifacts'), { recursive: true });
     writeFileSync(join(root, '.omc', 'artifacts', 'session-abc.json'), JSON.stringify(receipt));
-    const deps = { root, providers: { 'cloudflare-pages': createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }) } };
+    vi.stubGlobal('fetch', fetchFn);
+    const deps = { root, providers: artifactProviders(CLOUD_ENV) };
     await expect(deleteArtifact('session-abc', deps)).rejects.toThrow('cannot delete the active deployment');
     expect(existsSync(join(root, '.omc', 'artifacts', 'session-abc.json'))).toBe(true);
+  });
+});
+
+describe('T3d a published session is removed through the production provider map', () => {
+  const receipt = {
+    id: 'session-abc',
+    status: 'published',
+    provider: 'cloudflare-pages',
+    target: 'cloudflare-pages:acc/omc-demo',
+    url: 'https://omc-demo.pages.dev',
+    objects: ['index.html'],
+    state: { project: 'omc-demo', deploymentId: 'dep-1' },
+    updated: '2026-12-20T10:00:00.000Z',
+  };
+  const receiptFile = () => join(root, '.omc', 'artifacts', 'session-abc.json');
+
+  beforeEach(() => {
+    mkdirSync(join(root, '.omc', 'artifacts'), { recursive: true });
+    writeFileSync(receiptFile(), JSON.stringify(receipt));
+  });
+
+  it('deletes the deployment and then the receipt when the switch and the credentials are set', async () => {
+    const { fetchFn, calls } = cloudflareFake();
+    vi.stubGlobal('fetch', fetchFn);
+    const result = await deleteArtifact('session-abc', { root, providers: artifactProviders(CLOUD_ENV) });
+    expect(result).toContain('Deleted session-abc from Cloudflare Pages');
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(['DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-1']);
+    expect(existsSync(receiptFile())).toBe(false);
+  });
+
+  it('is not registered without OMC_PUBLISH=1, so the delete is refused and the receipt is kept', async () => {
+    const providers = artifactProviders({ ...CLOUD_ENV, OMC_PUBLISH: '' });
+    await expect(deleteArtifact('session-abc', { root, providers })).rejects.toThrow('is not configured');
+    expect(existsSync(receiptFile())).toBe(true);
   });
 });
 

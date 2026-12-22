@@ -30,6 +30,11 @@ export interface CloudflarePagesSettings {
   readonly createProject: boolean;
 }
 
+/** Whether `omc publish` is on: OMC_PUBLISH is exactly 1. */
+export function publishSwitchOn(env: NodeJS.ProcessEnv): boolean {
+  return env.OMC_PUBLISH === '1';
+}
+
 export function cloudflarePagesSettings(env: NodeJS.ProcessEnv): CloudflarePagesSettings {
   return {
     accountId: env.CLOUDFLARE_ACCOUNT_ID || env.CF_ACCOUNT_ID || undefined,
@@ -232,7 +237,9 @@ export function createCloudflarePagesProvider(options: { env: NodeJS.ProcessEnv;
       await call(
         fetchFn,
         'DELETE',
-        `/accounts/${encodeURIComponent(c.accountId)}/pages/projects/${encodeURIComponent(name)}/deployments/${encodeURIComponent(deploymentId)}`,
+        // force: Cloudflare refuses a non-production deployment that has an active alias unless it is forced. The id is the
+        // one this receipt names, so only the page of this session is removed.
+        `/accounts/${encodeURIComponent(c.accountId)}/pages/projects/${encodeURIComponent(name)}/deployments/${encodeURIComponent(deploymentId)}?force=true`,
         c.apiToken,
       );
     },

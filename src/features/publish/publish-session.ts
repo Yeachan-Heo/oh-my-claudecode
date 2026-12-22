@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { cloudflarePagesSettings, createCloudflarePagesProvider } from '../../tools/artifact/cloudflare-pages.js';
+import { cloudflarePagesSettings, createCloudflarePagesProvider, publishSwitchOn } from '../../tools/artifact/cloudflare-pages.js';
 import { collectArtifactFiles, publishArtifact } from '../../tools/artifact/core.js';
 import type { SessionTarget } from '../session-artifacts.js';
 import { redactSession, renderSessionPage, type PublishSession } from './render-html.js';
@@ -21,11 +21,6 @@ export interface PublishSessionInput {
 export interface PublishSessionResult {
   readonly exitCode: number;
   readonly lines: readonly string[];
-}
-
-/** Whether the publish switch is on: OMC_PUBLISH is exactly 1. */
-function publishEnabled(env: NodeJS.ProcessEnv): boolean {
-  return env.OMC_PUBLISH === '1';
 }
 
 /**
@@ -59,7 +54,7 @@ export function sessionArtifactId(sessionId: string): string {
  * checked by the same refusal as the publish, so both paths reach the same outcome.
  */
 export async function publishSession(input: PublishSessionInput): Promise<PublishSessionResult> {
-  if (!publishEnabled(input.env)) {
+  if (!publishSwitchOn(input.env)) {
     return { exitCode: 1, lines: ['Publishing is off. Set OMC_PUBLISH=1 to enable omc publish.'] };
   }
   // The transcript holds the messages; a SessionMetrics summary does not, so it is not enough to publish.
