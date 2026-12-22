@@ -94,7 +94,6 @@ describe('launcher of background sessions', () => {
     for (const dir of [home, join(home, '.claude'), project, logsRoot]) mkdirSync(dir, { recursive: true });
     // The fake starter writes its argv (JSON) to FAKE_ARGV and its working directory to FAKE_ARGV.cwd, and pretends to be `claude --bg`.
     writeFileSync(starter, `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs';
 const argv = process.argv.slice(2);
 writeFileSync(process.env.FAKE_ARGV, JSON.stringify(argv));
 writeFileSync(process.env.FAKE_ARGV + '.cwd', process.cwd());
@@ -107,7 +106,6 @@ console.log('backgrounded · ab12cd34 · ' + name);
     chmodSync(starter, 0o755);
     // The fake session counter of the pool gate: prints a JSON array of FAKE_SESSIONS_FILE sessions (pid null counts).
     writeFileSync(sessionCounter, `#!/usr/bin/env node
-import { existsSync, readFileSync } from 'node:fs';
 const file = process.env.FAKE_SESSIONS_FILE;
 const n = file && existsSync(file) ? Number(readFileSync(file, 'utf8')) : 0;
 console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
