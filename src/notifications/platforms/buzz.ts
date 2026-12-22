@@ -5,11 +5,16 @@
  * Settings come from the environment: OMC_BUZZ_RELAY_URL, OMC_BUZZ_PRIVATE_KEY (hex), OMC_BUZZ_HOME_CHANNEL (the
  * channel that notifications and pairing codes go to), OMC_BUZZ_CHANNELS (comma-separated extra channels to watch).
  * The private key reaches the CLI only through the child process environment, never through argv or logs.
+ * Own event ids and reply roots live in the global state file (buzz-state.json), not in memory: the process that sends
+ * a notification and the reply listener that reads the replies are different processes.
  */
 
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import { writeSecureJson } from "./secure-json.js";
 
 /** Kind of a chat message; other kinds the CLI returns are never delivered. */
 const CHAT_KIND = 9;
@@ -24,6 +29,8 @@ const CLI_TIMEOUT_MS = 30_000;
 const SEEN_LIMIT = 5000;
 const THREAD_ROOT_LIMIT = 512;
 const OWN_EVENT_LIMIT = 512;
+/** A send gives up after this long, as the other adapters' sends do. */
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface BuzzSettings {
   relayUrl: string;
@@ -92,20 +99,54 @@ function isTaggedTo(event: { tags?: unknown }, pubkey: string): boolean {
   return Array.isArray(event.tags) && event.tags.some((tag) => Array.isArray(tag) && tag[0] === "p" && tag[1] === pubkey);
 }
 
-/** Thread root of each inbound event id, so a reply anchored on a thread message joins the root's thread. */
-const threadRoots = new Map<string, string | undefined>();
-/** Event ids this adapter published, so a reply to one of them is delivered. */
-const ownEventIds = new Set<string>();
-
-function remember<T>(map: Map<string, T>, key: string, value: T, limit: number): void {
-  map.delete(key);
-  map.set(key, value);
-  while (map.size > limit) map.delete(map.keys().next().value as string);
+/** What the hook process and the reply listener share: the event ids this adapter published and the reply root of each known event. */
+interface BuzzState {
+  /** Event ids this adapter published, so a reply to one of them is delivered. */
+  ownEvents: string[];
+  /** Reply root of each event this adapter sent or delivered; the event itself when it has no root. */
+  threads: Record<string, string>;
 }
 
-function rememberOwn(id: string): void {
-  ownEventIds.add(id);
-  while (ownEventIds.size > OWN_EVENT_LIMIT) ownEventIds.delete(ownEventIds.values().next().value as string);
+function buzzStatePath(): string {
+  return getGlobalOmcStatePath("notify", "buzz-state.json");
+}
+
+/** Read the state file; a missing or broken file reads as empty. */
+function readBuzzState(file: string): BuzzState {
+  const state: BuzzState = { ownEvents: [], threads: {} };
+  if (!existsSync(file)) return state;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf-8")) as { ownEvents?: unknown; threads?: unknown };
+    if (Array.isArray(parsed.ownEvents)) {
+      state.ownEvents = parsed.ownEvents.filter((id): id is string => typeof id === "string");
+    }
+    if (typeof parsed.threads === "object" && parsed.threads !== null) {
+      for (const [id, root] of Object.entries(parsed.threads)) {
+        if (typeof root === "string") state.threads[id] = root;
+      }
+    }
+  } catch {
+    return { ownEvents: [], threads: {} };
+  }
+  return state;
+}
+
+/** Read, change and rewrite the state file (owner-only, atomic). The newest entries are kept within the limits. */
+function updateBuzzState(file: string, change: (state: BuzzState) => void): void {
+  const state = readBuzzState(file);
+  change(state);
+  state.ownEvents = state.ownEvents.slice(-OWN_EVENT_LIMIT);
+  const ids = Object.keys(state.threads);
+  for (const id of ids.slice(0, Math.max(0, ids.length - THREAD_ROOT_LIMIT))) delete state.threads[id];
+  writeSecureJson(file, state);
+}
+
+/** Record an event this adapter sent: its replies are delivered, and a later notification can reply under it. */
+function recordOwnEvent(file: string, id: string): void {
+  updateBuzzState(file, (state) => {
+    if (!state.ownEvents.includes(id)) state.ownEvents.push(id);
+    state.threads[id] = id;
+  });
 }
 
 interface CliResult {
@@ -115,7 +156,13 @@ interface CliResult {
 }
 
 /** Run the `buzz` CLI with argv only (never a shell). The key travels in the child environment only. */
-function runBuzz(settings: BuzzSettings, args: string[], env: NodeJS.ProcessEnv, stdin?: string): Promise<CliResult> {
+function runBuzz(
+  settings: BuzzSettings,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  stdin?: string,
+  timeoutMs: number = CLI_TIMEOUT_MS,
+): Promise<CliResult> {
   return new Promise((resolve) => {
     const childEnv: NodeJS.ProcessEnv = { BUZZ_RELAY_URL: settings.relayUrl, BUZZ_PRIVATE_KEY: settings.privateKey };
     if (env.PATH !== undefined) childEnv.PATH = env.PATH;
@@ -123,10 +170,11 @@ function runBuzz(settings: BuzzSettings, args: string[], env: NodeJS.ProcessEnv,
     const child = spawn("buzz", args, {
       env: childEnv,
       stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+      windowsHide: true,
     });
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => child.kill("SIGKILL"), CLI_TIMEOUT_MS);
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
     child.stdout?.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf-8")));
     child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf-8")));
     child.on("error", (error) => {
@@ -167,10 +215,12 @@ export async function sendBuzz(payload: NotificationPayload, env: NodeJS.Process
   if (!settings.homeChannel) return { platform: "buzz", success: false, error: "OMC_BUZZ_HOME_CHANNEL is not set" };
   const args = ["messages", "send", "--channel", settings.homeChannel, "--content", "-"];
   if (payload.replyThread) {
-    const anchor = payload.replyThread;
-    args.push("--reply-to", threadRoots.get(anchor) ?? anchor);
+    // Only an event id this adapter has seen is a Buzz anchor; another platform's thread id is left out.
+    const threads = readBuzzState(buzzStatePath()).threads;
+    const root = Object.hasOwn(threads, payload.replyThread) ? threads[payload.replyThread] : undefined;
+    if (root !== undefined) args.push("--reply-to", root);
   }
-  const result = await runBuzz(settings, args, env, payload.message);
+  const result = await runBuzz(settings, args, env, payload.message, SEND_TIMEOUT_MS);
   if (result.code !== 0) return { platform: "buzz", success: false, error: `buzz messages send failed: ${cliFailure(settings, result)}` };
   let eventId: unknown;
   try {
@@ -184,8 +234,9 @@ export async function sendBuzz(payload: NotificationPayload, env: NodeJS.Process
   if (typeof eventId !== "string" || eventId.trim() === "") {
     return { platform: "buzz", success: false, error: "buzz messages send returned no accepted event" };
   }
-  rememberOwn(eventId.trim());
-  return { platform: "buzz", success: true, messageId: eventId.trim() };
+  const id = eventId.trim();
+  recordOwnEvent(buzzStatePath(), id);
+  return { platform: "buzz", success: true, messageId: id };
 }
 
 function delay(ms: number, signal: AbortSignal): Promise<void> {
@@ -234,6 +285,7 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
   const cursors = new Map<string, number>();
   const directMessages = new Set<string>();
   const startedAt = Math.floor(Date.now() / 1000);
+  const delivery: Delivery = { selfPubkey, seen, statePath: buzzStatePath(), log, onMessage };
   let sweep = 0;
   while (!signal.aborted) {
     if (sweep % DM_REFRESH_EVERY === 0) {
@@ -257,7 +309,7 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
       for (const event of parseObjects(result.stdout)) {
         const created = typeof event.created_at === "number" ? event.created_at : 0;
         cursors.set(channel, Math.max(cursors.get(channel) ?? startedAt, created));
-        deliver(event, channel, selfPubkey, directMessages.has(channel), seen, onMessage);
+        deliver(event, channel, directMessages.has(channel), delivery);
       }
     }
     if (signal.aborted) return;
@@ -265,14 +317,17 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
   }
 }
 
-function deliver(
-  event: CliObject,
-  channel: string,
-  selfPubkey: string,
-  direct: boolean,
-  seen: Set<string>,
-  onMessage: InboundHandler,
-): void {
+/** What one event is checked against: this identity, the seen ids, the state file, the log and the handler. */
+interface Delivery {
+  selfPubkey: string;
+  seen: Set<string>;
+  statePath: string;
+  log: (message: string) => void;
+  onMessage: InboundHandler;
+}
+
+function deliver(event: CliObject, channel: string, direct: boolean, delivery: Delivery): void {
+  const { selfPubkey, seen, statePath, log, onMessage } = delivery;
   const id = typeof event.id === "string" ? event.id : "";
   if (id === "" || seen.has(id)) return;
   seen.add(id);
@@ -283,9 +338,16 @@ function deliver(
   if (pubkey === "" || pubkey === selfPubkey || content.trim() === "") return;
   const root = nip10Root(event);
   const parent = nip10Parent(event);
-  remember(threadRoots, id, root, THREAD_ROOT_LIMIT);
-  const addressed = isTaggedTo(event, selfPubkey) || (parent !== undefined && ownEventIds.has(parent));
+  // The state is read now, not when the sweep began: a notification sent during the sweep must already count.
+  const addressed = isTaggedTo(event, selfPubkey) || (parent !== undefined && readBuzzState(statePath).ownEvents.includes(parent));
   if (!direct && !addressed) return;
+  try {
+    updateBuzzState(statePath, (state) => {
+      state.threads[id] = root ?? id;
+    });
+  } catch (error) {
+    log(`WARN: buzz could not save reply state: ${String(error)}`);
+  }
   onMessage({
     platform: "buzz",
     chat: channel,

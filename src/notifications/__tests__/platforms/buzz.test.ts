@@ -1,7 +1,7 @@
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buzzSettings, nip10Parent, nip10Root, runBuzzInbound, sendBuzz } from "../../platforms/buzz.js";
 import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
 import type { InboundMessage } from "../../inbound-router.js";
@@ -13,6 +13,17 @@ const ALICE = "2".repeat(64);
 const HOME_CHANNEL = "chan-home";
 const OTHER_CHANNEL = "chan-other";
 const DM = "dm-1";
+
+let omcHome = "";
+beforeEach(() => {
+  // The shared state file lives under OMC_HOME; each test gets its own directory.
+  omcHome = mkdtempSync(join(homedir(), "omc-buzz-test-"));
+  vi.stubEnv("OMC_HOME", omcHome);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(omcHome, { recursive: true, force: true });
+});
 
 interface FakeBuzz {
   dir: string;
@@ -79,12 +90,18 @@ const payload: NotificationPayload = {
 };
 
 /** Run the inbound loop for a number of sweeps over every watched channel, then stop. */
-async function runSweeps(fakeEnv: NodeJS.ProcessEnv, sweeps: number, onMessage: (message: InboundMessage) => void, log = (_: string) => {}) {
+async function runSweeps(
+  fakeEnv: NodeJS.ProcessEnv,
+  sweeps: number,
+  onMessage: (message: InboundMessage) => void,
+  log = (_: string) => {},
+  run: typeof runBuzzInbound = runBuzzInbound,
+) {
   const settings = buzzSettings(fakeEnv);
   if (!settings) throw new Error("test settings missing");
   const controller = new AbortController();
   let slept = 0;
-  await runBuzzInbound({
+  await run({
     settings,
     onMessage,
     signal: controller.signal,
@@ -95,6 +112,12 @@ async function runSweeps(fakeEnv: NodeJS.ProcessEnv, sweeps: number, onMessage: 
       if (slept >= sweeps) controller.abort();
     },
   });
+}
+
+/** The adapter module as a separate process sees it: a fresh instance with none of this process's memory. */
+async function freshBuzz() {
+  vi.resetModules();
+  return import("../../platforms/buzz.js");
 }
 
 function collect(): { messages: InboundMessage[]; onMessage: (message: InboundMessage) => void } {
@@ -143,14 +166,24 @@ describe("buzz send", () => {
     expect(log).toContain("key-in-environment");
   });
 
-  it("replies to the thread root when the anchor is a message inside a thread", async () => {
+  it("replies under the thread root of an event that the listener delivered in another process", async () => {
     const fake = fakeBuzz({ messages: { [HOME_CHANNEL]: [chatEvent("ev-thread", ALICE, [...addressedToSelf, ["e", "root-9", "", "root"], ["e", "parent-9", "", "reply"]])] } });
     const fakeEnv = env(fake);
     const { messages, onMessage } = collect();
     await runSweeps(fakeEnv, 1, onMessage);
     expect(messages).toHaveLength(1);
-    await sendBuzz({ ...payload, replyThread: "ev-thread" }, fakeEnv);
+    const hook = await freshBuzz();
+    await hook.sendBuzz({ ...payload, replyThread: "ev-thread" }, fakeEnv);
     expect(readFileSync(fake.log, "utf-8")).toContain("messages send --channel chan-home --content - --reply-to root-9");
+  });
+
+  it("leaves the reply anchor out when it is not an event id of this adapter", async () => {
+    const fake = fakeBuzz();
+    const result = await sendBuzz({ ...payload, replyThread: "1234567890" }, env(fake));
+    expect(result.success).toBe(true);
+    const log = readFileSync(fake.log, "utf-8");
+    expect(log).toContain("messages send --channel chan-home --content -");
+    expect(log).not.toContain("--reply-to");
   });
 
   it("reports an error without a home channel, and when the CLI cannot start", async () => {
@@ -228,6 +261,16 @@ describe("buzz inbound", () => {
     const { messages, onMessage } = collect();
     await runSweeps(fakeEnv, 1, onMessage);
     expect(messages).toEqual([expect.objectContaining({ messageId: "ev-answer", replyTo: "sent-1", text: "yes" })]);
+  });
+
+  it("delivers a reply to a notification that another process sent", async () => {
+    const fake = fakeBuzz({ messages: { [HOME_CHANNEL]: [chatEvent("ev-answer-2", ALICE, [["e", "sent-1", "", "reply"]], "yes")] } });
+    const fakeEnv = env(fake);
+    await sendBuzz(payload, fakeEnv);
+    const listener = await freshBuzz();
+    const { messages, onMessage } = collect();
+    await runSweeps(fakeEnv, 1, onMessage, undefined, listener.runBuzzInbound);
+    expect(messages).toEqual([expect.objectContaining({ messageId: "ev-answer-2", replyTo: "sent-1", text: "yes" })]);
   });
 
   it("logs a failed poll and keeps running without delivering anything", async () => {
