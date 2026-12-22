@@ -809,15 +809,16 @@ function shellCommand(tokens) {
 // The long options the verdict tests, per subcommand. git takes any unique prefix of a long option (reset --har, clean --f, branch --forc), so a
 // word that abbreviates one of them is read as that option; the verdict tests the full name.
 const RESET_LONGS = ['--hard'];
-const CLEAN_LONGS = ['--force', '--dry-run', '--no-dry-run', '--exclude'];
-const BRANCH_LONGS = ['--delete', '--force', '--format', '--sort'];
+const CLEAN_LONGS = ['--force', '--dry-run', '--no-dry-run', '--exclude', '--no-force', '--no-interactive', '--no-quiet'];
+const BRANCH_LONGS = ['--delete', '--force', '--format', '--set-upstream', '--set-upstream-to', '--show-current', '--sort'];
 
 // The long option a word names, with the value it carries (--exclude=x): the full name of the option of longs that it abbreviates, or the word as written.
 function fullLongOption(word, longs) {
   if (!word.startsWith('--')) return word;
   const eq = word.indexOf('=');
   const name = eq === -1 ? word : word.slice(0, eq);
-  // An abbreviation of two or more options is ambiguous, and git refuses it, so it is read as written.
+  // The list makes an abbreviation unique only when git does too (each list holds every long option of its command that starts with the prefix
+  // of a tested one, as git 2.47 lists them). An abbreviation the list leaves open is read as written, and git refuses it.
   const full = longs.filter((long) => long.startsWith(name)).length === 1 ? longOption(longs, name) : undefined;
   return full === undefined ? word : full + word.slice(name.length);
 }
@@ -946,23 +947,27 @@ function withoutRedirections(args) {
 }
 
 // Whether a checkout or restore pathspec names the whole tree, so the command discards every dirty tracked file. Git reads the magic
-// first: `:/` and `:(top)` anchor the pattern at the top, and `:!`, `:^` and `:(exclude)` take paths out. A pathspec with exclude magic is
-// refused whatever else the command names: without `--` the first word can be a tree-ish, and git then checks out every path of that
-// tree but the excluded ones. The rest is resolved the way git resolves it: `.` and empty segments drop out, and `..` cancels the
-// segment before it. Nothing left, or one segment of stars (`*`, `**`), names every path. A `..` above the top is dropped as well: the
-// directory the command runs in is not known here, so the rest is judged alone. Other magic words are ignored, so `:(glob)*`, which
-// git applies to the top-level names only, is refused too, a conservative extra refusal.
+// first: `:/` and `:(top)` anchor the pattern at the top. The rest is resolved the way git resolves it: `.` and empty segments drop out,
+// and `..` cancels the segment before it. Nothing left names every path, and so does one segment made of stars and question marks with a
+// star (`*`, `**`, `?*`, `*?`) or `[!/]*`. Under `:(glob)`, where a star stays inside one segment, a run of `**` and `*` segments that starts
+// with `**` (`**/*`) names every path too; without glob magic `**/*` matches only the paths with a slash, so it passes. A `..` above the top
+// is dropped as well: the directory the command runs in is not known here, so the rest is judged alone. Other magic words are ignored, so
+// `:(glob)*`, which names only the top level, is refused too, a conservative extra refusal. An empty string names nothing here: the caller
+// decides what an empty word from a substitution means.
+const ONE_SEGMENT_EVERY_PATH = /^(?:\[!\/\])?[*?]*\*[*?]*$/;
 function namesWholeTree(pathspec) {
+  if (pathspec === '') return false;
   let pattern = pathspec;
+  let glob = false;
   if (pattern.startsWith(':(')) {
     const close = pattern.indexOf(')');
     if (close === -1) return false;
-    if (pattern.slice(2, close).split(',').includes('exclude')) return true;
+    glob = pattern.slice(2, close).split(',').includes('glob');
     pattern = pattern.slice(close + 1);
   } else if (pattern.startsWith(':')) {
     const magic = /^[!^/]*/.exec(pattern.slice(1))[0];
-    if (magic.includes('!') || magic.includes('^')) return true;
     pattern = pattern.slice(1 + magic.length);
+    if (pattern.startsWith(':')) pattern = pattern.slice(1); // the colon that ends a short magic
   }
   const segments = [];
   for (const segment of pattern.split('/')) {
@@ -970,7 +975,19 @@ function namesWholeTree(pathspec) {
     if (segment === '..') segments.pop();
     else segments.push(segment);
   }
-  return segments.length === 0 || (segments.length === 1 && /^\*+$/.test(segments[0]));
+  if (segments.length === 0) return true;
+  if (segments.length === 1) return ONE_SEGMENT_EVERY_PATH.test(segments[0]);
+  return glob && segments[0] === '**' && segments.every((segment) => segment === '**' || segment === '*');
+}
+
+// Whether a pathspec carries exclude magic (`:!foo`, `:^foo`, `:/!foo`, `:(exclude)foo`): git takes those paths out of the others.
+function excludesPath(pathspec) {
+  if (pathspec.startsWith(':(')) {
+    const close = pathspec.indexOf(')');
+    return close !== -1 && pathspec.slice(2, close).split(',').includes('exclude');
+  }
+  if (pathspec.startsWith(':')) return /[!^]/.test(/^[!^/]*/.exec(pathspec.slice(1))[0]);
+  return false;
 }
 
 // topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
@@ -1053,7 +1070,18 @@ function destructiveLabel(tokens, topLevel = false) {
               !(index > 0 && valueOptions.has(args[index - 1])),
           )
         : pathspecArgs;
-    if (pathspecs.some((pathspec) => namesWholeTree(pathspec))) {
+    // An empty word is a substitution (or a quoted empty string) the guard cannot read. After `--`, and in restore, it is a pathspec and may
+    // name the whole tree. Before `--` a checkout takes it as the tree-ish (`git checkout $(git rev-parse HEAD)`), which is not judged.
+    const emptyNamesTree = separator !== -1 || subcommand === 'restore';
+    const names = (pathspec) => (pathspec === '' ? emptyNamesTree : namesWholeTree(pathspec));
+    // After `--` exclude magic only takes paths out of the positive pathspecs (`-- src ':!src/gen'` narrows src). Without `--`, or when no
+    // positive pathspec is named, git checks out every path but the excluded ones, so exclude magic is refused.
+    const refused =
+      separator === -1
+        ? pathspecs.some((pathspec) => excludesPath(pathspec) || names(pathspec))
+        : pathspecs.filter((pathspec) => !excludesPath(pathspec)).some(names) ||
+          (pathspecs.every(excludesPath) && pathspecs.length > 0);
+    if (refused) {
       return subcommand === 'checkout' ? LABELS.checkout : LABELS.restore;
     }
   }
