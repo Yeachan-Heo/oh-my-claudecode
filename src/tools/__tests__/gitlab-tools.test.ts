@@ -209,6 +209,8 @@ beforeEach(() => {
   gitLog = join(root, 'git-calls.log');
   routesFile = join(root, 'routes.json');
   realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  // The work directory is a git repository: validateWorkingDirectory fails closed on a directory without its own .git.
+  execFileSync(realGit, ['init', '-q', work]);
   process.chdir(work);
   process.env.PATH = `${bin}${delimiter}${savedEnv.get('PATH') ?? ''}`;
   process.env.FAKE_GLAB_LOG = glabLog;
@@ -320,7 +322,12 @@ describe.skipIf(IS_WINDOWS)('gitlab_view', () => {
     expect(textOf(issue)).toContain('Crash');
     expect(textOf(diff)).toContain('+added');
     expect(textOf(file)).toContain('export const a = 1;');
-    expect(glabArgs()).toContainEqual(['api', `projects/${PROJECT}/repository/files/src%2Fa.ts?ref=main`]);
+    expect(glabArgs()).toContainEqual([
+      'api',
+      `projects/${PROJECT}/repository/files/src%2Fa.ts?ref=main`,
+      '--hostname',
+      'gitlab.com',
+    ]);
   });
 
   it('takes the project from the origin remote when project is not given', async () => {
