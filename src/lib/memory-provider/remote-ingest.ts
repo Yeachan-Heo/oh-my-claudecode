@@ -36,6 +36,13 @@ const MIN_NEXT_BATCH_MS = 500;
 const LOCK_STALE_MS = 5000;
 /** The spool holds at most this many envelopes; the oldest go first, with a row in dropped.jsonl. */
 const MAX_SPOOL_ENVELOPES = 500;
+/** dropped.jsonl keeps its newest rows only: refused envelopes with their body and reason, pauses, and the cap of the spool. */
+const DROPPED_ROWS = 500;
+/** Refusals in a row with no envelope accepted between them stop the send. The refusals then stay in the spool. */
+const REFUSALS_BEFORE_PAUSE = 3;
+/** The pause after such a stop: 60 s, doubled at each further stop with no envelope accepted in between, at most 15 min. */
+const PAUSE_FIRST_S = 60;
+const PAUSE_MAX_S = 900;
 const RETRY_AFTER_DEFAULT_S = 60;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
@@ -144,9 +151,26 @@ function writeSpool(root: string, lines: string[]): void {
   atomicWriteFileSync(remoteSpoolPath(root), lines.length > 0 ? `${lines.join('\n')}\n` : '');
 }
 
-function appendRow(root: string, row: Record<string, unknown>): void {
+/**
+ * Appends rows to dropped.jsonl, keeping the newest DROPPED_ROWS. The rows hold envelopes, so the file is replaced atomically,
+ * and the atomic write makes it private (0600).
+ */
+function appendRows(root: string, rows: Record<string, unknown>[]): void {
+  if (rows.length === 0) return;
   mkdirSync(remoteDirOf(root), { recursive: true });
-  writeFileSync(join(remoteDirOf(root), 'dropped.jsonl'), `${JSON.stringify(row)}\n`, { flag: 'a' });
+  const path = join(remoteDirOf(root), 'dropped.jsonl');
+  const kept = existsSync(path) ? readFileSync(path, 'utf-8').split('\n').filter(line => line.trim() !== '') : [];
+  const lines = [...kept, ...rows.map(row => JSON.stringify(row))].slice(-DROPPED_ROWS);
+  atomicWriteFileSync(path, `${lines.join('\n')}\n`);
+}
+
+// The envelope of a spool line for a row of dropped.jsonl; a line that is not JSON is kept as text.
+function envelopeValue(line: string): unknown {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return line;
+  }
 }
 
 /** One envelope into the inbox, in a file of its own: written without the lock, merged into the spool by the lock holder. */
@@ -160,37 +184,54 @@ function queueEnvelope(root: string, line: string): void {
   renameSync(temporary, join(dir, `${name}.jsonl`));
 }
 
-/** Moves the inbox into the spool, oldest first. Caller holds the spool lock. */
-function mergeInbox(root: string): void {
+/**
+ * Moves the inbox into the spool, oldest first. Caller holds the spool lock. Returns how many of the oldest envelopes
+ * the cap dropped from the head of the spool.
+ */
+function mergeInbox(root: string): number {
   const dir = inboxDirOf(root);
-  if (!existsSync(dir)) return;
+  if (!existsSync(dir)) return 0;
   const files = readdirSync(dir).filter(name => name.endsWith('.jsonl')).sort();
-  if (files.length === 0) return;
+  if (files.length === 0) return 0;
   const lines = readSpool(root);
   for (const file of files) {
     lines.push(...readFileSync(join(dir, file), 'utf-8').split('\n').filter(line => line.trim() !== ''));
   }
-  if (lines.length > MAX_SPOOL_ENVELOPES) {
-    appendRow(root, { ts: new Date().toISOString(), event: 'remote_dropped', reason: 'spool_full', count: lines.length - MAX_SPOOL_ENVELOPES });
-    lines.splice(0, lines.length - MAX_SPOOL_ENVELOPES);
+  const trimmed = Math.max(0, lines.length - MAX_SPOOL_ENVELOPES);
+  if (trimmed > 0) {
+    appendRows(root, [{ ts: new Date().toISOString(), event: 'remote_dropped', reason: 'spool_full', count: trimmed }]);
+    lines.splice(0, trimmed);
   }
   writeSpool(root, lines);
   for (const file of files) rmSync(join(dir, file), { force: true });
+  return trimmed;
 }
 
 interface RemoteState {
-  /** Epoch ms before which nothing is sent (a 429 answer). */
+  /** Epoch ms before which nothing is sent (a 429 answer, or a pause after refusals). */
   retryAfter: number;
+  /** The length of the last pause after refusals, in seconds; 0 once an envelope has been accepted. */
+  pauseS: number;
+  /** Refusals in a row since the last accepted envelope, over all calls. */
+  refusals: number;
+  /** The statuses (400, 422 or 413) of the refused envelopes that stay at the head of the spool, oldest first. */
+  held: number[];
 }
 
 function readRemoteState(root: string): RemoteState {
   const path = join(remoteDirOf(root), 'state.json');
-  if (!existsSync(path)) return { retryAfter: 0 };
+  const fresh: RemoteState = { retryAfter: 0, pauseS: 0, refusals: 0, held: [] };
+  if (!existsSync(path)) return fresh;
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<RemoteState>;
-    return { retryAfter: typeof parsed.retryAfter === 'number' ? parsed.retryAfter : 0 };
+    return {
+      retryAfter: typeof parsed.retryAfter === 'number' ? parsed.retryAfter : 0,
+      pauseS: typeof parsed.pauseS === 'number' ? parsed.pauseS : 0,
+      refusals: typeof parsed.refusals === 'number' ? parsed.refusals : 0,
+      held: Array.isArray(parsed.held) ? parsed.held.filter(status => typeof status === 'number') : [],
+    };
   } catch {
-    return { retryAfter: 0 };
+    return fresh;
   }
 }
 
@@ -235,84 +276,115 @@ async function post(config: RemoteIngestConfig, lines: string[], fetchImpl: type
   }
 }
 
-interface SendResult {
-  /** The leading envelopes that are done (accepted, or dropped because the service refuses them): they leave the spool. */
-  done: number;
-  /** Set when sending must stop: a failure, or a wait the service asked for. */
-  stop: { retryAfterS?: number } | null;
+/** The status the service gave one envelope of a batch: 202 accepted, 400 or 422 refused as malformed, 413 refused as too large. */
+type Verdict = 202 | 400 | 413 | 422;
+
+/** The refusals in a row, counted over all calls; the limit stops the send. */
+interface Run {
+  refusals: number;
 }
 
-// How the service answered one envelope of a batch: accepted, refused as malformed (400 or 422), or refused as too large (413).
-type Verdict = { outcome: 'accepted' } | { outcome: 'rejected'; status: 400 | 422 } | { outcome: 'too_large' };
-
 interface Probe {
-  /** The leading envelopes that were resolved, in order. */
+  /** The statuses of the leading envelopes that were resolved, in order. */
   verdicts: Verdict[];
-  /** Set when sending must stop: a failure, or a wait the service asked for. */
-  stop: { retryAfterS?: number } | null;
+  /** Set when sending must stop: a failure, a wait the service asked for, or the refusals limit. */
+  stop: { kind: 'failed' } | { kind: 'retry'; retryAfterS: number } | { kind: 'refusals' } | null;
 }
 
 // A batch the service refuses as too large, or with 400 or 422, is split in halves, down to one envelope. The resolved part
 // is always a prefix, because the left half is resolved before the right one is sent.
-async function probe(config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch, deadline: number): Promise<Probe> {
+async function probe(config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch, deadline: number, run: Run): Promise<Probe> {
   const answer = await post(config, lines, fetchImpl, deadline);
-  if (answer.status === 202) return { verdicts: lines.map((): Verdict => ({ outcome: 'accepted' })), stop: null };
-  if (answer.status === 429) return { verdicts: [], stop: { retryAfterS: answer.retryAfterS } };
-  if (answer.status === 'failed') return { verdicts: [], stop: {} };
+  if (answer.status === 202) {
+    run.refusals = 0;
+    return { verdicts: lines.map((): Verdict => 202), stop: null };
+  }
+  if (answer.status === 429) return { verdicts: [], stop: { kind: 'retry', retryAfterS: answer.retryAfterS } };
+  if (answer.status === 'failed') return { verdicts: [], stop: { kind: 'failed' } };
   if (lines.length === 1) {
-    const verdict: Verdict = answer.status === 413 ? { outcome: 'too_large' } : { outcome: 'rejected', status: answer.status === 400 ? 400 : 422 };
-    return { verdicts: [verdict], stop: null };
+    run.refusals += 1;
+    return { verdicts: [answer.status], stop: run.refusals >= REFUSALS_BEFORE_PAUSE ? { kind: 'refusals' } : null };
   }
   const middle = Math.ceil(lines.length / 2);
-  const left = await probe(config, lines.slice(0, middle), fetchImpl, deadline);
+  const left = await probe(config, lines.slice(0, middle), fetchImpl, deadline, run);
   if (left.stop) return left;
-  const right = await probe(config, lines.slice(middle), fetchImpl, deadline);
+  const right = await probe(config, lines.slice(middle), fetchImpl, deadline, run);
   return { verdicts: [...left.verdicts, ...right.verdicts], stop: right.stop };
 }
 
-// The envelopes of a batch leave the spool when the service accepted one of them; a refused envelope is dropped with a row
-// only then, so the refusal is about that envelope and not about the service. A batch refused with 400 or 422 and no accepted
-// envelope stays whole: nothing in it is known to be bad, and the service may refuse every envelope (an incompatible version).
-async function sendBatch(root: string, config: RemoteIngestConfig, lines: string[], fetchImpl: typeof fetch, deadline: number): Promise<SendResult> {
-  const { verdicts, stop } = await probe(config, lines, fetchImpl, deadline);
-  const accepted = verdicts.some(verdict => verdict.outcome === 'accepted');
-  if (!accepted && verdicts.some(verdict => verdict.outcome === 'rejected')) return { done: 0, stop: stop ?? {} };
-  for (const verdict of verdicts) {
-    if (verdict.outcome === 'accepted') continue;
-    appendRow(root, {
-      ts: new Date().toISOString(),
-      event: 'remote_dropped',
-      reason: verdict.outcome === 'too_large' ? 'too_large' : 'rejected',
-      http_status: verdict.outcome === 'too_large' ? 413 : verdict.status,
-    });
-  }
-  return { done: verdicts.length, stop };
+// Applies the verdicts of one batch to the spool. An accepted envelope leaves the spool. A refused one leaves it too, with its
+// body and reason in dropped.jsonl, even when nothing else in the batch was accepted. The exception is the run of refusals that
+// stopped the send (paused): it stays at the head of the spool, because the service may be the one that is wrong. An accepted
+// envelope proves that the service works, so it settles the refusals before it, the held head included.
+function settle(root: string, state: RemoteState, pending: string[], start: number, batch: string[], verdicts: Verdict[], paused: boolean): void {
+  if (verdicts.length === 0) return;
+  const last = verdicts.lastIndexOf(202);
+  const removed = paused ? last + 1 : verdicts.length;
+  const stamp = new Date().toISOString();
+  const refused = (line: string, status: number): Record<string, unknown> => ({
+    ts: stamp,
+    event: 'remote_dropped',
+    reason: status === 413 ? 'too_large' : 'rejected',
+    http_status: status,
+    envelope: envelopeValue(line),
+  });
+  const rows: Record<string, unknown>[] = [];
+  if (last >= 0) state.held.forEach((status, i) => rows.push(refused(pending[i], status)));
+  for (let i = 0; i < removed; i++) if (verdicts[i] !== 202) rows.push(refused(batch[i], verdicts[i]));
+  // The rows first: a crash between the two writes repeats no envelope and loses none.
+  appendRows(root, rows);
+  const kept = paused ? verdicts.slice(last + 1) : [];
+  const keptLines = paused ? batch.slice(last + 1, verdicts.length) : [];
+  const head = last >= 0 ? [] : pending.slice(0, start);
+  writeSpool(root, [...head, ...keptLines, ...pending.slice(start + verdicts.length)]);
+  state.held = [...(last >= 0 ? [] : state.held), ...kept];
+  if (last >= 0) state.pauseS = 0;
 }
 
 /**
- * Sends the spool, oldest first, in batches, while the budget left holds the next batch (MIN_NEXT_BATCH_MS). An accepted batch leaves the spool. A wait from a 429
- * answer is kept in the state file: nothing is sent before it ends. Caller holds the spool lock.
+ * Sends the spool, oldest first, in batches, while the budget left holds the next batch (MIN_NEXT_BATCH_MS). An accepted envelope
+ * leaves the spool, and so does a refused one (settle). Three refusals in a row with no envelope accepted between them stop the
+ * send: they stay at the head of the spool, the next calls start after them, and nothing is sent before the pause ends. A wait
+ * from a 429 answer is kept in the state file the same way. Caller holds the spool lock.
  */
 export async function flushRemoteSpool(root: string, config: RemoteIngestConfig, now: number, fetchImpl: typeof fetch, deadline: number): Promise<void> {
-  mergeInbox(root);
-  if (readRemoteState(root).retryAfter > now) return;
-  let lastBatchMs = 0;
-  // A request cut off by the deadline may still be received by the service and answered to no one, and the spool would then
-  // send it again. So a batch starts only when the budget left holds at least the time the last batch took.
-  while (deadline - Date.now() >= Math.max(lastBatchMs, MIN_NEXT_BATCH_MS)) {
-    const pending = readSpool(root);
-    if (pending.length === 0) return;
-    const started = Date.now();
-    const result = await sendBatch(root, config, pending.slice(0, BATCH_ENVELOPES), fetchImpl, deadline);
-    lastBatchMs = Date.now() - started;
-    if (result.done > 0) writeSpool(root, pending.slice(result.done));
-    if (result.stop) {
-      if (result.stop.retryAfterS !== undefined) {
-        writeRemoteState(root, { retryAfter: now + result.stop.retryAfterS * 1000 });
+  const state = readRemoteState(root);
+  const before = JSON.stringify(state);
+  state.held = state.held.slice(mergeInbox(root));
+  // The held head cannot be longer than the spool: a spool edited or removed by hand resets it.
+  if (state.held.length > readSpool(root).length) state.held = [];
+  const run: Run = { refusals: state.refusals };
+  if (state.retryAfter <= now) {
+    let lastBatchMs = 0;
+    // A request cut off by the deadline may still be received by the service and answered to no one, and the spool would then
+    // send it again. So a batch starts only when the budget left holds at least the time the last batch took.
+    while (deadline - Date.now() >= Math.max(lastBatchMs, MIN_NEXT_BATCH_MS)) {
+      const pending = readSpool(root);
+      const start = state.held.length;
+      if (pending.length <= start) break;
+      const batch = pending.slice(start, start + BATCH_ENVELOPES);
+      const started = Date.now();
+      const result = await probe(config, batch, fetchImpl, deadline, run);
+      lastBatchMs = Date.now() - started;
+      const paused = result.stop?.kind === 'refusals';
+      settle(root, state, pending, start, batch, result.verdicts, paused);
+      if (result.stop?.kind === 'retry') state.retryAfter = now + result.stop.retryAfterS * 1000;
+      if (paused) {
+        state.pauseS = state.pauseS === 0 ? PAUSE_FIRST_S : Math.min(state.pauseS * 2, PAUSE_MAX_S);
+        state.retryAfter = now + state.pauseS * 1000;
+        appendRows(root, [{
+          ts: new Date(now).toISOString(),
+          event: 'remote_paused',
+          reason: 'refused_in_a_row',
+          refusals: run.refusals,
+          retry_after_s: state.pauseS,
+        }]);
       }
-      return;
+      if (result.stop) break;
     }
   }
+  state.refusals = run.refusals;
+  if (JSON.stringify(state) !== before) writeRemoteState(root, state);
 }
 
 /**
@@ -340,7 +412,7 @@ export async function captureRemoteEvent(input: {
     if (offRecordSwitchOn(input.env ?? process.env) && offRecordMarkedSync(envelope.session_id, input.env ?? process.env)) return;
     const line = JSON.stringify(envelope);
     if (Buffer.byteLength(line, 'utf8') > ENVELOPE_BYTES) {
-      appendRow(root, { ts: new Date(now).toISOString(), session_id: envelope.session_id, event: 'remote_dropped', reason: 'oversize' });
+      appendRows(root, [{ ts: new Date(now).toISOString(), session_id: envelope.session_id, event: 'remote_dropped', reason: 'oversize' }]);
       return;
     }
     queueEnvelope(root, line);
