@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
+import { acquireFileLockSync, releaseFileLockSync } from "../../../lib/file-lock.js";
 import {
   ERROR_COMMENT,
   REPLY_SEGMENT_BYTES,
@@ -11,10 +13,36 @@ import {
 import { createGithubFixture, githubComment, githubThread, type GithubFixture } from "./github-fixtures.js";
 
 const ROUTE = "acme/app#issue:12";
+const COMMENTS = "repos/acme/app/issues/12/comments";
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const CONNECTED = "2000-01-01T00:00:00.000Z";
 
 let fx: GithubFixture;
 let options: GithubChannelOptions;
+
+function pollDir(): string {
+  return join(fx.dir, "state", "channels", "github", "omcbot");
+}
+
+/** Writes the poll state the channel reads at the start of a poll. */
+function seedPoll(state: { connectedAt: string; cursor: string | null; seen: string[] }): void {
+  mkdirSync(pollDir(), { recursive: true });
+  writeFileSync(join(pollDir(), "poll.json"), JSON.stringify(state));
+}
+
+function assignedEvent(id: number, actor: string, createdAt: string) {
+  return { id, event: "assigned", created_at: createdAt, actor: { login: actor, type: "User" }, assignee: { login: "omcbot", type: "Bot" } };
+}
+
+function reviewRequestedEvent(id: number, actor: string, createdAt: string) {
+  return {
+    id,
+    event: "review_requested",
+    created_at: createdAt,
+    actor: { login: actor, type: "User" },
+    requested_reviewer: { login: "omcbot", type: "Bot" },
+  };
+}
 
 beforeEach(() => {
   fx = createGithubFixture();
@@ -26,8 +54,17 @@ beforeEach(() => {
     claudeCommand: join(fx.bin, "claude"),
     ghCommand: join(fx.bin, "gh"),
   };
+  // Every fixture is dated after CONNECTED, so the first poll sees all of them.
+  seedPoll({ connectedAt: CONNECTED, cursor: null, seen: [] });
   fx.setFixture("notifications", [githubThread("1", "mention", 12)]);
-  fx.setFixture("repos/acme/app/issues/12/comments", [
+  fx.setFixture("repos/acme/app/issues/12", {
+    id: 1012,
+    title: "Issue",
+    body: "",
+    user: { login: "alice", type: "User" },
+    created_at: "2026-12-19T00:00:00Z",
+  });
+  fx.setFixture(COMMENTS, [
     githubComment(101, "dependabot[bot]", "Bot", "automated note"),
     githubComment(102, "alice", "User", "@omcbot sprawdź"),
   ]);
@@ -56,7 +93,7 @@ describe("GitHub channel: inbound", () => {
   });
 
   it("resumes the route's session for the second request of the same route", async () => {
-    fx.setFixture("repos/acme/app/issues/12/comments", [
+    fx.setFixture(COMMENTS, [
       githubComment(102, "alice", "User", "@omcbot sprawdź"),
       githubComment(103, "alice", "User", "@omcbot i jeszcze to"),
     ]);
@@ -71,7 +108,7 @@ describe("GitHub channel: inbound", () => {
   });
 
   it("refuses a sender outside the allow list without running claude", async () => {
-    fx.setFixture("repos/acme/app/issues/12/comments", [githubComment(104, "mallory", "User", "@omcbot hi")]);
+    fx.setFixture(COMMENTS, [githubComment(104, "mallory", "User", "@omcbot hi")]);
 
     const decisions = await pollGithubOnce(options);
 
@@ -81,7 +118,7 @@ describe("GitHub channel: inbound", () => {
 
   it("runs claude for a machine author that names the bot, when it is on the allow list", async () => {
     options.allowedLogins = ["alice", "dependabot[bot]"];
-    fx.setFixture("repos/acme/app/issues/12/comments", [githubComment(105, "dependabot[bot]", "Bot", "@omcbot check")]);
+    fx.setFixture(COMMENTS, [githubComment(105, "dependabot[bot]", "Bot", "@omcbot check")]);
 
     const decisions = await pollGithubOnce(options);
 
@@ -96,29 +133,178 @@ describe("GitHub channel: inbound", () => {
     expect(fx.claudeCalls()).toHaveLength(1);
   });
 
-  it("answers an assignment from the issue text and marks the thread read", async () => {
+  it("answers an assignment from the issue text, authorized by the assigner, and marks the thread read", async () => {
     fx.setFixture("notifications", [githubThread("2", "assign", 13)]);
-    fx.setFixture("repos/acme/app/issues/13", { title: "Fix it", body: "please", user: { login: "alice", type: "User" } });
+    fx.setFixture("repos/acme/app/issues/13", {
+      id: 1013,
+      title: "Fix it",
+      body: "please",
+      user: { login: "bob", type: "User" },
+      created_at: "2026-12-19T00:00:00Z",
+    });
+    fx.setFixture("repos/acme/app/issues/13/timeline", [assignedEvent(9001, "alice", "2026-12-19T00:00:00Z")]);
 
     const decisions = await pollGithubOnce(options);
 
-    expect(decisions).toMatchObject([{ outcome: "answered", routeKey: "acme/app#issue:13" }]);
+    expect(decisions).toMatchObject([{ outcome: "answered", routeKey: "acme/app#issue:13", key: "acme/app#issue:13:assign:9001" }]);
     const calls = fx.claudeCalls();
     expect(calls).toHaveLength(1);
     expect(calls[0].at(-1)).toContain("Fix it");
+    expect(calls[0].at(-1)).toContain("from @alice");
     expect(fx.ghCalls()).toContain("api --method PATCH notifications/threads/2");
+  });
+
+  it("answers a review request by the account that made it, not by the author of the pull request", async () => {
+    fx.setFixture("notifications", [githubThread("4", "review_requested", 14, "pulls")]);
+    fx.setFixture("repos/acme/app/issues/14", {
+      id: 1014,
+      title: "Pull",
+      body: "please look",
+      user: { login: "bob", type: "User" },
+      created_at: "2026-12-19T00:00:00Z",
+    });
+    fx.setFixture("repos/acme/app/issues/14/timeline", [reviewRequestedEvent(501, "alice", "2026-12-19T00:00:00Z")]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "answered", routeKey: "acme/app#pr:14", key: "acme/app#pr:14:review_requested:501" }]);
+    expect(fx.claudeCalls()[0].at(-1)).toContain("from @alice");
+  });
+
+  it("answers a second review request for the same pull request, which the first one did not cover", async () => {
+    fx.setFixture("notifications", [githubThread("4", "review_requested", 14, "pulls")]);
+    fx.setFixture("repos/acme/app/issues/14", {
+      id: 1014,
+      title: "Pull",
+      body: "please look",
+      user: { login: "bob", type: "User" },
+      created_at: "2026-12-19T00:00:00Z",
+    });
+    fx.setFixture("repos/acme/app/issues/14/timeline", [reviewRequestedEvent(501, "alice", "2026-12-19T00:00:00Z")]);
+    expect(await pollGithubOnce(options)).toMatchObject([{ outcome: "answered", key: "acme/app#pr:14:review_requested:501" }]);
+
+    // The author pushed fixes and asked again: the thread is notified again, with a new timeline event.
+    const now = new Date().toISOString();
+    fx.setFixture("notifications", [{ ...githubThread("4", "review_requested", 14, "pulls"), updated_at: now }]);
+    fx.setFixture("repos/acme/app/issues/14/timeline", [
+      reviewRequestedEvent(501, "alice", "2026-12-19T00:00:00Z"),
+      reviewRequestedEvent(502, "alice", now),
+    ]);
+
+    expect(await pollGithubOnce(options)).toMatchObject([{ outcome: "answered", key: "acme/app#pr:14:review_requested:502" }]);
+    expect(fx.claudeCalls()).toHaveLength(2);
+  });
+
+  it("reads a mention in the description of a new pull request, in its inline comments and in its reviews", async () => {
+    fx.setFixture("notifications", [githubThread("3", "mention", 14, "pulls")]);
+    fx.setFixture("repos/acme/app/issues/14", {
+      id: 1014,
+      title: "New pull",
+      body: "@omcbot review the description",
+      user: { login: "alice", type: "User" },
+      created_at: "2026-12-19T00:00:00Z",
+    });
+    fx.setFixture("repos/acme/app/issues/14/comments", []);
+    fx.setFixture("repos/acme/app/pulls/14/comments", [githubComment(201, "alice", "User", "@omcbot on line 4")]);
+    fx.setFixture("repos/acme/app/pulls/14/reviews", [
+      { id: 301, body: "@omcbot check the review text", user: { login: "alice", type: "User" }, submitted_at: "2026-12-19T00:00:00Z" },
+      { id: 302, body: null, user: { login: "alice", type: "User" }, submitted_at: "2026-12-19T00:00:00Z" },
+    ]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([
+      { outcome: "answered", key: "acme/app#pr:14:body:1014" },
+      { outcome: "answered", key: "acme/app#pr:14:inline:201" },
+      { outcome: "answered", key: "acme/app#pr:14:review:301" },
+    ]);
+    const prompts = fx.claudeCalls().map((args) => args.at(-1) ?? "");
+    expect(prompts).toHaveLength(3);
+    expect(prompts[0]).toContain("review the description");
+    expect(prompts[1]).toContain("on line 4");
+    expect(prompts[2]).toContain("check the review text");
+  });
+
+  it("reads every page of notifications before the window moves", async () => {
+    const others = Array.from({ length: 50 }, (_, index) => githubThread(`s${index}`, "subscribed", 200 + index));
+    fx.setFixture("notifications", [...others, githubThread("1", "mention", 12)]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([
+      { outcome: "skipped", reason: "machine_author" },
+      { outcome: "answered", routeKey: ROUTE },
+    ]);
+    expect(fx.ghCalls().some((call) => call.includes("page=2"))).toBe(true);
+  });
+
+  it("reads a thread's comments unread since its last read, even before the poll window", async () => {
+    seedPoll({ connectedAt: "2026-12-01T00:00:00.000Z", cursor: "2026-12-22T00:00:00.000Z", seen: [] });
+    fx.setFixture("notifications", [
+      { ...githubThread("1", "mention", 12), updated_at: "2026-12-22T00:00:00Z", last_read_at: "2026-12-20T00:00:00Z" },
+    ]);
+    fx.setFixture(COMMENTS, [githubComment(110, "alice", "User", "@omcbot unread since the last read", "2026-12-20T12:00:00Z")]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "answered", routeKey: ROUTE }]);
+    expect(decisions).toHaveLength(1);
+  });
+
+  it("does not answer a backlog from before the channel was connected", async () => {
+    seedPoll({ connectedAt: "2026-12-21T00:00:00.000Z", cursor: null, seen: [] });
+    fx.setFixture("notifications", [{ ...githubThread("1", "mention", 12), updated_at: "2026-12-22T00:00:00Z" }]);
+    fx.setFixture(COMMENTS, [githubComment(120, "alice", "User", "@omcbot from before the connection", "2020-01-01T00:00:00Z")]);
+
+    expect(await pollGithubOnce(options)).toEqual([]);
+    expect(fx.claudeCalls()).toHaveLength(0);
+    expect(fx.ghCalls().some((call) => call.includes("comments?since="))).toBe(true);
+  });
+
+  it("does not answer the bot's own comment, even when it names the bot", async () => {
+    fx.setFixture(COMMENTS, [githubComment(107, "omcbot", "User", "@omcbot my own reply"), githubComment(102, "alice", "User", "@omcbot sprawdź")]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "answered", key: `${ROUTE}:comment:102` }]);
+    expect(decisions).toHaveLength(1);
+    expect(fx.claudeCalls()).toHaveLength(1);
+  });
+
+  it("does not answer a comment that does not name the bot, and posts nothing", async () => {
+    fx.setClaudeFails(true);
+    fx.setFixture(COMMENTS, [githubComment(106, "alice", "User", "plain question")]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toEqual([{ outcome: "skipped", reason: "not_addressed", routeKey: ROUTE, key: `${ROUTE}:comment:106` }]);
+    expect(fx.claudeCalls()).toHaveLength(0);
+    expect(fx.posts()).toEqual([]);
+  });
+
+  it("does not run or post again when a restart lost the saved key after the reply was posted", async () => {
+    await pollGithubOnce(options);
+    expect(fx.posts()).toHaveLength(1);
+
+    // The process stopped after the POST and before the key was saved: the saved list is gone.
+    seedPoll({ connectedAt: CONNECTED, cursor: null, seen: [] });
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([{ outcome: "skipped", reason: "machine_author" }, { outcome: "already_answered" }]);
+    expect(fx.posts()).toHaveLength(1);
+    expect(fx.claudeCalls()).toHaveLength(1);
   });
 });
 
 describe("GitHub channel: replies and failures", () => {
-  it("posts one failure comment after three failed attempts to a mention", async () => {
+  it("posts one failure comment after three failed attempts to a mention, and logs the error", async () => {
     fx.setClaudeFails(true);
 
     const decisions = await pollGithubOnce(options);
 
     expect(decisions).toMatchObject([
       { outcome: "skipped", reason: "machine_author" },
-      { outcome: "failed", attempts: 3, errorComment: true },
+      { outcome: "failed", attempts: 3, error: expect.stringContaining("boom"), errorComment: { outcome: "sent" } },
     ]);
     expect(fx.claudeCalls()).toHaveLength(3);
     expect(fx.posts()).toEqual([ERROR_COMMENT]);
@@ -127,22 +313,13 @@ describe("GitHub channel: replies and failures", () => {
   it("posts a failure comment for an assignment without a mention", async () => {
     fx.setClaudeFails(true);
     fx.setFixture("notifications", [githubThread("2", "assign", 13)]);
-    fx.setFixture("repos/acme/app/issues/13", { title: "Fix it", body: "", user: { login: "alice", type: "User" } });
+    fx.setFixture("repos/acme/app/issues/13", { id: 1013, title: "Fix it", body: "", user: { login: "bob", type: "User" }, created_at: "2026-12-19T00:00:00Z" });
+    fx.setFixture("repos/acme/app/issues/13/timeline", [assignedEvent(9002, "alice", "2026-12-19T00:00:00Z")]);
 
     const decisions = await pollGithubOnce(options);
 
-    expect(decisions).toMatchObject([{ outcome: "failed", attempts: 3, errorComment: true }]);
+    expect(decisions).toMatchObject([{ outcome: "failed", attempts: 3, errorComment: { outcome: "sent" } }]);
     expect(fx.posts()).toEqual([ERROR_COMMENT]);
-  });
-
-  it("posts no failure comment for an unmentioned request that is not an assignment", async () => {
-    fx.setClaudeFails(true);
-    fx.setFixture("repos/acme/app/issues/12/comments", [githubComment(106, "alice", "User", "plain question")]);
-
-    const decisions = await pollGithubOnce(options);
-
-    expect(decisions).toMatchObject([{ outcome: "failed", attempts: 3, errorComment: false }]);
-    expect(fx.posts()).toEqual([]);
   });
 
   it("splits a 100 000 character answer into three comments under the comment cap", async () => {
@@ -160,17 +337,30 @@ describe("GitHub channel: replies and failures", () => {
     }
   });
 
-  it("does not send a comment again after its POST was refused and its outcome is unknown", async () => {
+  it("does not send a comment again after its POST was refused, and records the refusal", async () => {
     fx.setPostFails(true);
 
     const first = await pollGithubOnce(options);
     fx.setPostFails(false);
     const second = await pollGithubOnce(options);
 
-    expect(first).toMatchObject([{ outcome: "skipped" }, { outcome: "send_unknown" }]);
+    expect(first).toMatchObject([{ outcome: "skipped" }, { outcome: "send_unknown", error: expect.stringContaining("refused") }]);
     expect(second).toEqual([]);
     expect(fx.posts()).toHaveLength(1);
     expect(fx.claudeCalls()).toHaveLength(1);
+  });
+
+  it("keeps the poll going after one thread fails, and records the failure", async () => {
+    fx.setFixture("notifications", [githubThread("5", "mention", 13), githubThread("1", "mention", 12)]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([
+      { outcome: "thread_failed", key: "thread:5", attempts: 3, error: expect.stringContaining("no fixture") },
+      { outcome: "skipped", reason: "machine_author" },
+      { outcome: "answered", routeKey: ROUTE },
+    ]);
+    expect(fx.ghCalls().filter((call) => call.includes("issues/13")).length).toBe(3);
   });
 
   it("posts no failure comment and decides nothing when the channel is stopped during a run", async () => {
@@ -181,6 +371,19 @@ describe("GitHub channel: replies and failures", () => {
     expect(fx.claudeCalls()).toEqual([]);
     expect(fx.posts()).toEqual([]);
     expect(fx.ghCalls().some((call) => call.includes("PATCH"))).toBe(false);
+  });
+
+  it("refuses a poll while another poll of the account holds its lock, and runs nothing", async () => {
+    mkdirSync(pollDir(), { recursive: true });
+    const held = acquireFileLockSync(join(pollDir(), "poll.lock"));
+    expect(held).not.toBeNull();
+    try {
+      await expect(pollGithubOnce(options)).rejects.toThrow("another poll of this GitHub account is running");
+      expect(fx.claudeCalls()).toEqual([]);
+      expect(fx.posts()).toEqual([]);
+    } finally {
+      if (held !== null) releaseFileLockSync(held);
+    }
   });
 });
 
