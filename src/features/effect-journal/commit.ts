@@ -6,7 +6,8 @@
  * never sent (the creator marks it dispatched before it calls the provider), so the first retry claims it and sends the
  * accept; the claim is one locked transition, so two racing retries send one accept. A claim that did not move the record
  * is never allowed to send accept, and a recovered intent is requalified against the current rules and provider. A lost
- * answer leaves the record as outcome_unknown until the owner settles it.
+ * answer leaves the record as outcome_unknown until the owner settles it. While one caller holds the accept fence of a
+ * record, no other caller queries it, so an accept still in flight is never moved to outcome_unknown.
  */
 
 import { z } from 'zod';
@@ -15,12 +16,14 @@ import { callProvider, PROVIDER_TIMEOUT_MS, readProviderDecision, readProviderDe
 import { EffectKeySchema, EffectScopeSchema, isBoundedJsonValue } from './schemas.js';
 import {
   beginEffect,
+  effectRecordPath,
   findEffectRecordsByKey,
   isTerminalState,
   readEffectRecord,
   sha256Hex,
   transitionEffect,
 } from './journal.js';
+import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
 import type { EffectDecision, EffectRecord, TransitionResult } from './types.js';
 
 const EFFECT_ID_MAX_CHARS = 200;
@@ -76,7 +79,7 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
 
   const binding = { effect_kind: input.effect_kind, args: checked.args, session_id: options.sessionId ?? null };
   const bindingSha256 = sha256Hex(canonicalJson(binding));
-  let record = readEffectRecord(options.stateDir, input.effect_kind, input.effect_id);
+  const record = readEffectRecord(options.stateDir, input.effect_kind, input.effect_id);
   if (record) {
     if (record.binding_sha256 !== bindingSha256) {
       return { ok: false, error: 'binding_conflict', message: `effect ${input.effect_id} was already recorded with other arguments` };
@@ -97,11 +100,24 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
     timeoutMs: options.timeoutMs ?? PROVIDER_TIMEOUT_MS,
   };
   const guarantee = requiredGuarantee(options.rules, input.effect_kind);
+  if (!record && guarantee) {
+    // Describe sends no accept, so qualification runs before the fence; a racing caller may still settle the key.
+    const refusal = await qualifyProvider(locator, guarantee);
+    if (refusal) return refusalUnlessSettled(locator, refusal);
+  }
+  const fence = acquireAcceptFence(locator);
+  if (!fence) return outcomeWhileFenced(locator);
+  try {
+    return await commitFenced(locator, guarantee);
+  } finally {
+    releaseFileLockSync(fence);
+  }
+}
+
+/** Runs with the accept fence held: this caller alone creates, claims, accepts or queries the record. */
+async function commitFenced(locator: Locator, guarantee: string | undefined): Promise<EffectCommitOutcome> {
+  let record = readEffectRecord(locator.stateDir, locator.scope, locator.key);
   if (!record) {
-    if (guarantee) {
-      const refusal = await qualifyProvider(locator, guarantee);
-      if (refusal) return refusalUnlessSettled(locator, refusal);
-    }
     const began = beginEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256 });
     if (began.status === 'created') return dispatchFromClaim(locator, claimIntent(locator));
     record = began.record;
@@ -119,6 +135,25 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
   }
   if (isTerminalState(record.state)) return outcomeOf(record, true);
   return queryProvider(locator);
+}
+
+/**
+ * The accept fence: a lock file beside the record, held by one caller for all provider work on that record. Its holder is
+ * never reclaimed while alive. A fence left by a process that is gone is reclaimed after two provider timeouts, since the
+ * describe and the accept or query run under it are each bounded by the timeout.
+ */
+function acquireAcceptFence(locator: Locator): FileLockHandle | null {
+  const fencePath = `${effectRecordPath(locator.stateDir, locator.scope, locator.key)}.accept.lock`;
+  return acquireFileLockSync(fencePath, { timeoutMs: 0, staleLockMs: 2 * locator.timeoutMs });
+}
+
+/** Another caller holds the fence: report the stored outcome, or outcome_unknown while its provider call is running. */
+function outcomeWhileFenced(locator: Locator): EffectCommitOutcome {
+  const current = readEffectRecord(locator.stateDir, locator.scope, locator.key);
+  if (current && current.binding_sha256 !== locator.bindingSha256) {
+    return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
+  }
+  return current && isTerminalState(current.state) ? outcomeOf(current, true) : unknownOutcome(locator.key);
 }
 
 /** Settle an unconfirmed effect with the owner's decision. Only an interactive terminal can do this. */
