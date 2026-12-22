@@ -92,7 +92,7 @@ export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitF
     workerCount,
     leaderBranchName = 'omc-team-test-leader',
     teamName = 'test-team',
-    keepLeaderBranchCheckedOut = false,
+    keepLeaderBranchCheckedOut = true,
   } = opts;
 
   // Guard: never allow main/master as leader branch (M3)
@@ -120,7 +120,6 @@ export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitF
   git(repoRoot, ['commit', '-m', 'chore: initial commit']);
 
   if (!keepLeaderBranchCheckedOut) {
-    // Most integration tests do not need the leader branch checked out.
     git(repoRoot, ['checkout', '--detach']);
   }
 

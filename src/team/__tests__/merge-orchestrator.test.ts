@@ -148,7 +148,7 @@ function on(match: (args: readonly string[], cwd?: string) => boolean, handler: 
 
 const leaderHeadSha = 'leader-head-sha';
 
-function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
+function defaultHappyPath(repoRoot: string, leaderBranch: string): void {
   let leaderTip = leaderHeadSha;
   const leaderHistory = new Set([leaderTip]);
   const leaderRef = `refs/heads/${leaderBranch}`;
@@ -162,19 +162,15 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'worktree' && args[1] === 'list',
     () => '',
   );
-  // Return the leader tip before and after the mocked merge.
+  let candidate = leaderTip;
+  let workerTip = '';
   on(
     (args) => args[0] === 'rev-parse' && (args[1] === leaderRef || args[1] === 'HEAD'),
-    () => `${leaderTip}\n`,
+    (args, cwd) => args[1] === leaderRef || cwd === repoRoot ? leaderTip : candidate,
   );
   // git fetch — succeed silently.
   on(
     (args) => args[0] === 'fetch',
-    () => '',
-  );
-  // git reset --hard — succeed.
-  on(
-    (args) => args[0] === 'reset' && args[1] === '--hard',
     () => '',
   );
   // git diff-index --quiet HEAD --
@@ -182,21 +178,34 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'diff-index',
     () => '',
   );
-  // git checkout
   on(
-    (args) => args[0] === 'checkout',
-    () => '',
+    (args) => args[0] === 'checkout' && args.includes('--detach'),
+    (args) => {
+      candidate = args[args.length - 1];
+      return '';
+    },
   );
   on(
-    (args) => args[0] === 'symbolic-ref' && args[args.length - 1] === 'HEAD',
-    (_args, cwd) => cwd?.includes('worktrees')
-      ? `refs/heads/omc-team/demo-team/${basename(cwd)}\n` : leaderRef,
+    (args, cwd) => args[0] === 'symbolic-ref' && cwd?.includes('worktrees') === true,
+    (_args, cwd) => `refs/heads/omc-team/demo-team/${basename(cwd ?? '')}\n`,
+  );
+  on(
+    (args) => args[0] === 'branch' && args[1] === '--show-current',
+    (_args, cwd) => cwd === repoRoot ? leaderBranch : '',
   );
   on(
     (args) => args[0] === 'merge' && args[1] === '--no-ff',
     (args) => {
-      leaderHistory.add(args[args.length - 1]);
-      leaderTip = `merged-${leaderHistory.size}-sha`;
+      workerTip = args[args.length - 1];
+      candidate = `merged-${workerTip}`;
+      return '';
+    },
+  );
+  on(
+    (args, cwd) => args[0] === 'merge' && args.includes('--ff-only') && cwd === repoRoot,
+    (args) => {
+      leaderTip = args[args.length - 1];
+      leaderHistory.add(workerTip);
       leaderHistory.add(leaderTip);
       return '';
     },
@@ -206,6 +215,7 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'merge-base' && args[1] === '--is-ancestor',
     (args) => {
       const [, , , ancestor, descendant] = args;
+      if (descendant === candidate && (ancestor === workerTip || leaderHistory.has(ancestor))) return '';
       if (ancestor === descendant || ancestor === leaderHeadSha) return '';
       if ((descendant === leaderRef || descendant === leaderTip) && leaderHistory.has(ancestor)) return '';
       return { throwStatus: 1 };
@@ -258,7 +268,7 @@ describe('Git process construction', () => {
       }
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cmd: 'git',
-        args: ['worktree', 'add', '--force', expect.any(String), cfg.leaderBranch],
+        args: ['worktree', 'add', '--detach', expect.any(String), `refs/heads/${cfg.leaderBranch}`],
         cwd: repoRoot,
         options: expect.objectContaining({ stdio: 'pipe', windowsHide: true }),
       }));
@@ -537,7 +547,7 @@ describe('commit watcher + auto-merge', () => {
     }
   });
 
-  it('runs preflight reset before each merge', async () => {
+  it('prepares a detached candidate and fast-forwards only in the leader', async () => {
     const repoRoot = makeRepoRoot();
     try {
       const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
@@ -562,10 +572,14 @@ describe('commit watcher + auto-merge', () => {
 
       await handle.pollOnce();
 
-      const resetCalls = mocks.calls.filter(
-        (c) => c.cmd === 'git' && c.args[0] === 'reset' && c.args[1] === '--hard',
-      );
-      expect(resetCalls.length).toBeGreaterThanOrEqual(1);
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        cwd: handle.getState().mergerWorktreePath,
+        args: ['checkout', '--detach', '--force', leaderHeadSha],
+      }));
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        cwd: repoRoot,
+        args: ['merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', 'merged-sha-B'],
+      }));
 
       await handle.drainAndStop();
     } finally {
@@ -573,14 +587,12 @@ describe('commit watcher + auto-merge', () => {
     }
   });
 
-  it('serialises concurrent merges via the mutex', async () => {
+  it('bases the next candidate on the published merge when fan-out rebase cannot start', async () => {
     const repoRoot = makeRepoRoot();
     try {
-      const cfg = defaultConfig(repoRoot);
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
-      // Both workers advance concurrently. Merges must not interleave —
-      // each merge sequence is preflight-reset → merge-tree → checkout → merge.
       const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
       const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
       let aCount = 0;
@@ -604,24 +616,22 @@ describe('commit watcher + auto-merge', () => {
         () => '',
       );
 
+      // A refused rebase leaves Bob's original tip eligible after Alice publishes.
+      on((args) => args[0] === 'rebase', () => ({ throwStatus: 1 }));
+
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      await new Promise((r) => setTimeout(r, 350));
+      await handle.pollOnce();
 
-      // Inspect the call order — for each merge, we expect a preflight reset
-      // before the actual merge call. With a working mutex the pattern should
-      // be: reset, [merge-tree, ...], merge, ...reset, [merge-tree...], merge.
       const sequence = mocks.calls
-        .filter((c) => c.cmd === 'git')
-        .map((c) => c.args[0]);
-      // We don't assert exact ordering, but we DO assert that the number of
-      // 'merge' (--no-ff) calls equals the number of preceding 'reset --hard'
-      // calls (within tolerance) — i.e. one preflight per merge.
-      const merges = sequence.filter((s) => s === 'merge').length;
-      const resets = sequence.filter((s) => s === 'reset').length;
-      expect(resets).toBeGreaterThanOrEqual(merges);
+        .filter(({ args }) => args[0] === 'merge' || (args[0] === 'checkout' && args.includes('--detach')))
+        .map(({ args }) => args.at(-1));
+      expect(sequence).toEqual([
+        leaderHeadSha, 'a-1', 'merged-a-1',
+        'merged-a-1', 'b-1', 'merged-b-1',
+      ]);
 
       await handle.drainAndStop();
     } finally {
@@ -1306,7 +1316,7 @@ describe('drainAndStop suppresses fan-out rebase', () => {
 // ---------------------------------------------------------------------------
 
 describe('leader ref prefix and merger reuse', () => {
-  it('passes the stripped leader branch name to git worktree add for a refs/heads/ leader', async () => {
+  it('uses a fully qualified leader ref exactly once for a detached merger', async () => {
     const repoRoot = makeRepoRoot();
     try {
       const cfg = { ...defaultConfig(repoRoot), leaderBranch: 'refs/heads/feat/integration' };
@@ -1317,35 +1327,8 @@ describe('leader ref prefix and merger reuse', () => {
 
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cmd: 'git',
-        args: ['worktree', 'add', '--force', expect.any(String), 'feat/integration'],
+        args: ['worktree', 'add', '--detach', expect.any(String), cfg.leaderBranch],
       }));
-    } finally {
-      rmSync(repoRoot, { recursive: true, force: true });
-    }
-  });
-
-  it('switches a reused merger that is on a detached HEAD back to the leader branch', async () => {
-    const repoRoot = makeRepoRoot();
-    try {
-      const cfg = defaultConfig(repoRoot);
-      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
-      mkdirSync(mergerPath, { recursive: true });
-      on(
-        (args) => args[0] === 'worktree' && args[1] === 'list',
-        () => `worktree ${mergerPath}\n`,
-      );
-      on(
-        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
-        () => ({ throwStatus: 1 }),
-      );
-      defaultHappyPath(repoRoot, cfg.leaderBranch);
-
-      const handle = await startMergeOrchestrator(cfg);
-      await handle.drainAndStop();
-
-      expect(mocks.calls.some((c) =>
-        c.args[0] === 'checkout' && c.args.includes(cfg.leaderBranch) && c.cwd === mergerPath,
-      )).toBe(true);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
@@ -1428,7 +1411,7 @@ describe('leader ref prefix and merger reuse', () => {
     }
   });
 
-  it('switches a reused merger that is on another branch back to the leader branch', async () => {
+  it('keeps work pending if a registered merger cannot detach', async () => {
     const repoRoot = makeRepoRoot();
     try {
       const cfg = defaultConfig(repoRoot);
@@ -1437,72 +1420,24 @@ describe('leader ref prefix and merger reuse', () => {
       on(
         (args) => args[0] === 'worktree' && args[1] === 'list',
         () => `worktree ${mergerPath}\n`,
-      );
-      on(
-        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
-        () => 'refs/heads/other-branch\n',
-      );
-      defaultHappyPath(repoRoot, cfg.leaderBranch);
-
-      const handle = await startMergeOrchestrator(cfg);
-      await handle.drainAndStop();
-
-      expect(mocks.calls.some((c) =>
-        c.args[0] === 'checkout' && c.args.includes(cfg.leaderBranch) && c.cwd === mergerPath,
-      )).toBe(true);
-    } finally {
-      rmSync(repoRoot, { recursive: true, force: true });
-    }
-  });
-
-  it('leaves a reused merger alone when it is already on the leader branch', async () => {
-    const repoRoot = makeRepoRoot();
-    try {
-      const cfg = defaultConfig(repoRoot);
-      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
-      mkdirSync(mergerPath, { recursive: true });
-      on(
-        (args) => args[0] === 'worktree' && args[1] === 'list',
-        () => `worktree ${mergerPath}\n`,
-      );
-      on(
-        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
-        () => `refs/heads/${cfg.leaderBranch}\n`,
-      );
-      defaultHappyPath(repoRoot, cfg.leaderBranch);
-
-      const handle = await startMergeOrchestrator(cfg);
-      await handle.drainAndStop();
-
-      expect(mocks.calls.some((c) => c.args[0] === 'checkout' && c.cwd === mergerPath)).toBe(false);
-    } finally {
-      rmSync(repoRoot, { recursive: true, force: true });
-    }
-  });
-
-  it('reports the git error when a reused merger cannot be switched to the leader branch', async () => {
-    const repoRoot = makeRepoRoot();
-    try {
-      const cfg = defaultConfig(repoRoot);
-      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
-      mkdirSync(mergerPath, { recursive: true });
-      on(
-        (args) => args[0] === 'worktree' && args[1] === 'list',
-        () => `worktree ${mergerPath}\n`,
-      );
-      on(
-        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
-        () => 'refs/heads/other-branch\n',
       );
       on(
         (args, cwd) => args[0] === 'checkout' && cwd === mergerPath,
         () => ({ throwStatus: 128, stderr: 'fatal: Unable to create index.lock: File exists.' }),
       );
       defaultHappyPath(repoRoot, cfg.leaderBranch);
-
-      await expect(startMergeOrchestrator(cfg)).rejects.toThrow(
-        /merger worktree.*feat\/integration.*index\.lock/,
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === 'refs/heads/omc-team/demo-team/alice',
+        () => 'worker-commit',
       );
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice', leaderHeadSha);
+      expect((await handle.drainAndStop()).unmerged).toEqual([
+        { workerName: 'alice', reason: 'worker-base-unknown' },
+      ]);
+      expect(mocks.calls.some(c => c.args[0] === 'checkout' && c.cwd === mergerPath)).toBe(true);
+      expect(mocks.calls.some(c => c.args[0] === 'merge')).toBe(false);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }

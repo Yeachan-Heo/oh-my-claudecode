@@ -5,7 +5,7 @@
 // Responsibilities:
 //   - Watch each registered worker branch HEAD (commit watcher).
 //   - On observed SHA change: drive auto-merge from a dedicated "merger" worktree
-//     into the leader branch (mutex-serialised, with pre-flight reset).
+//     and fast-forward the leader worktree under the same mutex.
 //   - On clean merge: fan-out auto-rebase to every other registered worker, with
 //     the M1 existing-rebase short-circuit, sentinel pause/resume, and M4 dirty
 //     audit on resolution.
@@ -147,7 +147,7 @@ interface WorkerTips {
   leaderSha: string;
 }
 
-type PendingReason = 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'drain-timeout';
+type PendingReason = 'publication-blocked' | 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'drain-timeout';
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
@@ -213,6 +213,7 @@ function assertRuntimeV2Gate(): void {
 
 export type OrchestratorEventType =
   | 'commit_observed'
+  | 'publication_blocked'
   | 'merge_attempted'
   | 'merge_succeeded'
   | 'merge_conflict'
@@ -314,36 +315,17 @@ function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
 
 function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch: string): void {
   ensureDirWithMode(dirname(mergerPath));
-  if (existsSync(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath)) {
-    // Reuse only a merger attached to the leader branch. A detached or stale
-    // merger fails the symbolic-ref check before every merge.
-    let head: string | undefined;
-    try {
-      head = gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD');
-    } catch {
-      head = undefined; // detached HEAD: symbolic-ref --quiet exits 1
-    }
-    if (head !== `refs/heads/${leaderBranch}`) {
-      try {
-        execFileSync('git', ['checkout', '--force', '--ignore-other-worktrees', leaderBranch], {
-          cwd: mergerPath,
-          stdio: 'pipe',
-          windowsHide: true,
-        });
-      } catch (err) {
-        const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
-        throw new Error(`Could not switch merger worktree ${mergerPath} to ${leaderBranch}: ${stderr || String(err)}`);
-      }
-    }
-    return; // reuse
-  }
-  // First-time create — allow the hidden merger worktree to check out the
-  // leader branch even when the normal leader repo already has it checked out.
-  execFileSync('git', ['worktree', 'add', '--force', mergerPath, leaderBranch], {
-    cwd: repoRoot,
-    stdio: 'pipe',
-    windowsHide: true,
-  });
+  if (existsSync(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath)) return;
+  gitOutput(repoRoot, 'worktree', 'add', '--detach', mergerPath, `refs/heads/${leaderBranch}`);
+}
+
+function leaderBlocker(repoRoot: string, leaderBranch: string): string | undefined {
+  const gitDir = gitOutput(repoRoot, 'rev-parse', '--absolute-git-dir');
+  const operation = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_START',
+    'rebase-merge', 'rebase-apply', 'sequencer'].find(marker => existsSync(join(gitDir, marker)));
+  if (operation) return `Git operation in progress: ${operation}`;
+  if (gitOutput(repoRoot, 'status', '--porcelain', '--untracked-files=no')) return 'Leader has tracked changes';
+  if (gitOutput(repoRoot, 'branch', '--show-current') !== leaderBranch) return 'Leader branch changed';
 }
 
 function fetchLeaderBranch(worktreePath: string, leaderBranch: string): void {
@@ -385,7 +367,6 @@ export async function startMergeOrchestrator(
   const drainTimeoutMs = config.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
   const mergerPath = mergerWorktreePathFor(config.repoRoot, config.teamName);
   const leaderBranchName = config.leaderBranch.replace(/^refs\/heads\//, '');
-  const leaderRef = `refs/heads/${leaderBranchName}`;
 
   // Validate paths stay under the shared OMC team root (defence-in-depth).
   // mergerPath lives under getOmcRoot(...)/team, which in a .omc-workspace
@@ -693,7 +674,7 @@ export async function startMergeOrchestrator(
 
         if (status === 'eligible') {
           await logEvent({ type: 'merge_attempted', worker: entry.workerName, data: { targetSha: workerSha } });
-          if (!tipsMatch(entry, tips) || gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') !== leaderRef) {
+          if (!tipsMatch(entry, tips)) {
             return 'worker-base-unknown';
           }
         }
@@ -701,7 +682,8 @@ export async function startMergeOrchestrator(
 
         // The conflict preview reads attributes from the merger worktree.
         if (status === 'eligible') {
-          gitOutput(mergerPath, 'reset', '--hard', leaderRef);
+          // Detach even a legacy merger that still shares the leader branch.
+          gitOutput(mergerPath, 'checkout', '--detach', '--force', tips.leaderSha);
         } else {
           // Refresh the scratch index and files without writing the shared leader ref.
           gitOutput(mergerPath, 'read-tree', '--reset', '-u', tips.leaderSha);
@@ -721,8 +703,7 @@ export async function startMergeOrchestrator(
 
         fetchLeaderBranch(mergerPath, leaderBranchName);
         if (rebaseStateDir(wtPath)) return 'rebase-in-progress';
-        if (isHookPaused(wtPath) || !tipsMatch(entry, tips)
-            || gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') !== leaderRef) {
+        if (isHookPaused(wtPath) || !tipsMatch(entry, tips)) {
           return 'worker-base-unknown';
         }
         if (!canProcess(entry, deadline)) return 'drain-timeout';
@@ -731,7 +712,7 @@ export async function startMergeOrchestrator(
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
           canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
-            && gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') === leaderRef
+            && !gitOutput(mergerPath, 'branch', '--show-current')
             && canProcess(entry, deadline),
         });
         if (!result) {
@@ -745,10 +726,30 @@ export async function startMergeOrchestrator(
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
         }
 
-        // A post-merge hook can undo the merge before Git returns.
+        const candidate = result.mergeCommit;
+        if (!candidate || !isAncestor(workerSha, candidate) || !isAncestor(tips.leaderSha, candidate)) {
+          return 'worker-base-unknown';
+        }
+
+        // Keep the verified base on refusal so the same worker tip can be retried.
+        try {
+          const blocker = leaderBlocker(config.repoRoot, leaderBranchName);
+          if (blocker) throw new Error(blocker);
+          if (!tipsMatch(entry, tips)) throw new Error('Leader or worker tip changed');
+          if (rebaseStateDir(wtPath) || isHookPaused(wtPath)) return 'rebase-in-progress';
+          if (!canProcess(entry, deadline)) return 'drain-timeout';
+          gitOutput(config.repoRoot, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', candidate);
+        } catch (err) {
+          await logEvent({
+            type: 'publication_blocked', worker: entry.workerName,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+          return 'publication-blocked';
+        }
+
+        // A leader post-merge hook can undo publication before Git returns.
         entry.baseSha = undefined;
-        const mergedLeaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
-        if (!isAncestor(workerSha, mergedLeaderSha)) return 'worker-base-unknown';
+        if (gitRevParseHead(config.repoRoot, leaderBranchName) !== candidate) return 'worker-base-unknown';
         entry.baseSha = workerSha;
         entry.consecutiveFailures = 0;
         await logEvent({

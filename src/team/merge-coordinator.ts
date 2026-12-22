@@ -232,12 +232,12 @@ export function mergeWorkerBranch(
       throw new Error('A merge is already in progress: conclude or abort it before merging');
     }
 
-    // Ensure we're on the base branch
-    execFileSync('git', ['checkout', baseBranch], {
-      cwd: repoRoot, stdio: 'pipe', windowsHide: true
-    });
-
-    if (target) {
+    // The orchestrator already detached at the pinned base for conflict preview.
+    if (!target) {
+      execFileSync('git', ['checkout', baseBranch], {
+        cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      });
+    } else {
       try {
         // Checkout can run a hook that changes the leader ref or starts a worker rebase.
         const head = execFileSync('git', ['rev-parse', 'HEAD'], {
