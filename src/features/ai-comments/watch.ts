@@ -80,6 +80,8 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   } catch {
     // watchTree reports a root that cannot be watched.
   }
+  // Directories already logged as repositories of their own (see reportNested).
+  const reported = new Set<string>();
   const context: FileContext = {
     root,
     rootReal,
@@ -97,7 +99,6 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   const watchers = new Map<string, FSWatcher>();
   // The directories git ignores, found once: their watches would cost inotify watches and deliver nothing.
   const ignored = ignoredDirectories(root);
-  const reported = new Set<string>();
   let stopped = false;
 
   const flush = () => {
@@ -327,7 +328,7 @@ function processFile(context: FileContext, rel: string): void {
     if (sendable.length > 0) {
       // Notes are context only. Delivered actions stay in the file's text as unmarked context, but are not marked for action again.
       // Masked before the lines are split and cut: a secret can span lines or start in column 0, and the masking keeps the line count.
-      const masked = maskSecrets(content);
+      const masked = maskFile(content, comments);
       const notes = comments.filter((comment) => comment.kind === 'note');
       // Committed and uncommitted requests go in separate deliveries: the origin says whether the session may act on the batch.
       // A note travels only with the batch of its own origin: a note on a committed line in an uncommitted batch would be marked as a request.
@@ -509,6 +510,18 @@ function maskSecrets(text: string): string {
   return masked;
 }
 
+/**
+ * The text with its secrets masked (see maskSecrets). A masked block can take the line of an AI comment inside it: that line then shows
+ * the masked text of the comment alone, so the session still gets the request.
+ */
+function maskFile(content: string, comments: readonly AiComment[]): string {
+  const lines = maskSecrets(content).split(/\r?\n/);
+  for (const comment of comments) {
+    if (!lines[comment.line - 1].includes(comment.text)) lines[comment.line - 1] = maskSecrets(comment.text);
+  }
+  return lines.join('\n');
+}
+
 /** A request with its key (see keyComments). */
 interface KeyedComment {
   key: string;
@@ -524,28 +537,31 @@ interface Batch {
 const promptLength = (prompt: string): number => Array.from(prompt).length;
 
 /**
- * Splits a group of requests into batches whose prompts stay within MAX_PROMPT_CHARS: a request joins the batch before it while the prompt
- * still fits. The notes of the origin are context in every batch; a batch that they make too long is shown without them.
+ * Splits a group of requests into batches whose prompts stay within MAX_PROMPT_CHARS. A batch keeps the notes of the origin while they fit
+ * with its requests; they are left out only of a batch that they make too long for one request.
  */
 function batchRequests(file: string, content: string, notes: readonly AiComment[], group: readonly KeyedComment[]): Batch[] {
-  const promptOf = (requests: readonly KeyedComment[]): string => {
-    const shown = requests.map(({ comment }) => comment);
-    const withNotes = buildAiCommentPrompt([{ file, content, comments: [...notes, ...shown] }]);
-    if (promptLength(withNotes) <= MAX_PROMPT_CHARS) return withNotes;
-    return buildAiCommentPrompt([{ file, content, comments: shown }]);
-  };
+  const promptWith = (requests: readonly KeyedComment[], withNotes: readonly AiComment[]): string =>
+    buildAiCommentPrompt([{ file, content, comments: [...withNotes, ...requests.map(({ comment }) => comment)] }]);
+  const fits = (prompt: string): boolean => promptLength(prompt) <= MAX_PROMPT_CHARS;
+  const keepsNotes = (requests: readonly KeyedComment[]): boolean => fits(promptWith(requests, notes));
   const groups: KeyedComment[][] = [];
   let current: KeyedComment[] = [];
   for (const request of group) {
-    if (current.length > 0 && promptLength(promptOf([...current, request])) <= MAX_PROMPT_CHARS) {
-      current.push(request);
-      continue;
+    if (current.length > 0) {
+      // A batch that keeps its notes takes only a request that still fits with them. A batch without them takes only a request that does
+      // not fit with its notes alone, and that fits without them.
+      const joins = keepsNotes(current) ? keepsNotes([...current, request]) : !keepsNotes([request]) && fits(promptWith([...current, request], []));
+      if (joins) {
+        current.push(request);
+        continue;
+      }
+      groups.push(current);
     }
-    if (current.length > 0) groups.push(current);
     current = [request];
   }
   if (current.length > 0) groups.push(current);
-  return groups.map((requests) => ({ prompt: promptOf(requests), requests }));
+  return groups.map((requests) => ({ prompt: promptWith(requests, keepsNotes(requests) ? notes : []), requests }));
 }
 
 /** True while a merge that is not committed is in progress (MERGE_HEAD exists). */

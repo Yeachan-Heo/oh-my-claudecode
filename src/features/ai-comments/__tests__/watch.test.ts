@@ -27,6 +27,10 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void
   }
 }
 
+/** The request lines (`# AI! request N`) of the prompts, as the prompts mark them. */
+const requestLines = (prompts: string[]): string[] =>
+  prompts.flatMap((prompt) => prompt.split('\n')).filter((line) => /^█# AI! request \d+$/.test(line));
+
 describe('startAiCommentWatch with a tmux sink', () => {
   let dir: string;
   let repo: string;
@@ -86,6 +90,23 @@ describe('startAiCommentWatch with a tmux sink', () => {
     }
   });
 
+  it('shows the comment of a line that a key block erases with its masked text, when BEGIN and END are far apart', async () => {
+    const begin = ['-----BEGIN ', 'PRIVATE KEY', '-----'].join('');
+    const end = ['-----END ', 'PRIVATE KEY', '-----'].join('');
+    const body = (part: string, count: number) => Array.from({ length: count }, (_, i) => `MIIEvgIBADANBgkqhkiG9w0BAQ${part}${i}`);
+    // BEGIN is line 1, the comment is line 20 and END is line 40.
+    writeFileSync(join(repo, 'key.yaml'), [begin, ...body('a', 18), '# AI! handle CRLF', ...body('b', 19), end, 'after = 1'].join('\n') + '\n');
+    const prompts: string[] = [];
+    const watch = watchPrompts(prompts);
+    try {
+      await waitFor(() => prompts.length === 1);
+      expect(prompts[0]).not.toContain('MIIEvgIBADANBgkqhkiG9w0BAQ');
+      expect(prompts[0].split('\n')).toContain('█AI! handle CRLF');
+    } finally {
+      watch.close();
+    }
+  });
+
   it('masks a long line before it is cut, so a token that the cut would split is not sent', async () => {
     // The line is longer than the clip: only its first and last 200 characters reach the prompt, and the token runs across both cuts.
     const token = 'Tk9a7Lp2qR4sWx8vZb3nMc6yHd1fGj5k'.repeat(25);
@@ -113,8 +134,8 @@ describe('startAiCommentWatch with a tmux sink', () => {
       expect(prompts[0]).not.toContain('MIIEpAIB');
       expect(prompts[0]).not.toContain('MIIEowIB');
       expect(prompts[0]).toContain('│[REDACTED]');
-      // The masked block keeps its five lines, so the comment is still on line 3 of the file and shown as the marked line.
-      expect(prompts[0].split('\n')).toContain('█');
+      // The block takes the comment's line too: the marked line shows the masked text of the comment alone.
+      expect(prompts[0].split('\n')).toContain('█AI! keep this key out of the prompt');
       expect(prompts[0]).toContain('│after = 1');
     } finally {
       watch.close();
@@ -597,12 +618,43 @@ describe('startAiCommentWatch: git state and nested repositories', () => {
     }
   });
 
-  it('cuts a prompt over the size limit and says so', async () => {
+  it('splits a prompt over the size limit into batches, each within it, and sends each request once', async () => {
     const watch = watchRepo();
     try {
       writeFileSync(join(repo, 'many.py'), Array.from({ length: 1000 }, (_, i) => `# AI! request ${i}`).join('\n') + '\n');
+      await waitFor(() => requestLines(deliveries).length >= 1000);
+      await sleep(300);
+      expect(deliveries.length).toBeGreaterThan(1);
+      for (const prompt of deliveries) expect(prompt.length).toBeLessThanOrEqual(8000);
+      expect(requestLines(deliveries).sort()).toEqual(Array.from({ length: 1000 }, (_, i) => `█# AI! request ${i}`).sort());
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('keeps the notes of a file in every batch while they fit with a request', async () => {
+    const note = '# keep the public API stable AI';
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'api.py'), [note, ...Array.from({ length: 1000 }, (_, i) => `# AI! request ${i}`)].join('\n') + '\n');
+      await waitFor(() => requestLines(deliveries).length >= 1000);
+      await sleep(300);
+      expect(deliveries.length).toBeGreaterThan(1);
+      for (const prompt of deliveries) expect(prompt).toContain(`█${note}`);
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('leaves the notes out of a batch that they make too long for one request', async () => {
+    const notes = Array.from({ length: 25 }, (_, i) => `# note ${i} ${'n'.repeat(380)} AI`);
+    const filler = Array.from({ length: 15 }, () => 'x = 1');
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'long.py'), [...notes, ...filler, '# AI! fix it'].join('\n') + '\n');
       await waitFor(() => deliveries.length === 1);
-      expect(deliveries[0]).toContain('[prompt cut at 8000 characters');
+      expect(deliveries[0]).toContain('█# AI! fix it');
+      expect(deliveries[0]).not.toContain('nnnnn');
     } finally {
       watch.close();
     }
@@ -715,6 +767,43 @@ describe('startAiCommentWatch when a delivery fails', () => {
 
       expect(errors.join('\n')).toContain('retried on the next change of the file');
       expect(existsSync(join(omcRoot, 'state', 'watch', 'sent.json'))).toBe(false);
+    } finally {
+      watch.close();
+      console.error = originalError;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it('after a failure in the middle of a series, sends the rest once and does not send the delivered batches again', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-ai-comments-series-'));
+    const repo = join(dir, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const delivered: string[] = [];
+    let calls = 0;
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot: join(dir, 'omc'),
+      debounceMs: 50,
+      deliver: ({ prompt }) => {
+        calls += 1;
+        if (calls === 2) return false;
+        delivered.push(prompt);
+        return true;
+      },
+    });
+    const requests = Array.from({ length: 1000 }, (_, i) => `# AI! request ${i}`).join('\n') + '\n';
+    try {
+      writeFileSync(join(repo, 'many.py'), requests);
+      await waitFor(() => errors.some((line) => line.includes('delivery of many.py failed')));
+      // The batches after the failed one are not delivered yet; the next change of the file sends them.
+      writeFileSync(join(repo, 'many.py'), `${requests}x = 1\n`);
+      await waitFor(() => requestLines(delivered).length >= 1000);
+      await sleep(300);
+      expect(requestLines(delivered).sort()).toEqual(Array.from({ length: 1000 }, (_, i) => `█# AI! request ${i}`).sort());
+      expect(calls).toBeGreaterThan(2);
     } finally {
       watch.close();
       console.error = originalError;
