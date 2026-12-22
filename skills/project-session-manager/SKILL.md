@@ -200,12 +200,21 @@ Parse `{{ARGUMENTS}}` to determine:
    gh pr view <pr_number> --repo <repo> --json number,title,author,headRefName,baseRefName,body,files,url
    ```
 
-   With `OMC_PSM_PR_PRECHECK=1` run this block before the clone; it is the same check as `omc pr-precheck`:
+   With `OMC_PSM_PR_PRECHECK=1` run this block before the clone; it makes the same choice of command as `psm_pr_precheck` in `psm.sh`: the plugin script when it exists, else `omc pr-precheck`, else it stops with exit code 2:
 
    ```bash
    if [[ "$OMC_PSM_PR_PRECHECK" == 1 ]]; then
      precheck_rc=0
-     precheck_json=$(omc pr-precheck <pr_number> --repo <repo> --json) || precheck_rc=$?
+     precheck_json=""
+     precheck_script="${CLAUDE_PLUGIN_ROOT:-}/scripts/pr-safety-precheck.mjs"
+     if [[ -n "${CLAUDE_PLUGIN_ROOT:-}" && -f "$precheck_script" ]]; then
+       precheck_json=$(node "$precheck_script" <pr_number> --repo <repo> --json) || precheck_rc=$?
+     elif command -v omc >/dev/null 2>&1; then
+       precheck_json=$(omc pr-precheck <pr_number> --repo <repo> --json) || precheck_rc=$?
+     else
+       echo "PR precheck needs scripts/pr-safety-precheck.mjs in the plugin or the omc command on PATH; neither was found." >&2
+       precheck_rc=2
+     fi
      head_sha=$(jq -r '.head_sha' <<< "$precheck_json")
      echo "precheck_rc=$precheck_rc"
      echo "head_sha=$head_sha"

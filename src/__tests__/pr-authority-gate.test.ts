@@ -287,6 +287,24 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash('gh.exe pr create --fill', tidyRepo, '1', 'PowerShell'))).toBe('allow');
   });
 
+  it('reads a Windows path to gh.exe in a PowerShell call as gh, unquoted and in quotes', () => {
+    expect(decisionOf(callBash('C:\\tools\\gh.exe pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
+    expect(decisionOf(callBash('C:\\tools\\gh.exe pr create --fill', tidyRepo, '1', 'PowerShell'))).toBe('allow');
+    expect(decisionOf(callBash('& "C:\\Program Files\\GitHub CLI\\gh.exe" pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
+  });
+
+  it('takes the PowerShell ACK with spaces around = and with -R or --repo before pr', () => {
+    expect(decisionOf(callBash('$env:OMC_PR_AUTHORITY_ACK = 1; gh pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('allow');
+    expect(decisionOf(callBash('$env:OMC_PR_AUTHORITY_ACK=1; gh -R o/r pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('allow');
+    expect(decisionOf(callBash('$env:OMC_PR_AUTHORITY_ACK = "1"; gh --repo=o/r pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('allow');
+  });
+
+  it('gives the PowerShell ACK to one gh pr create only, the one directly after it', () => {
+    expect(decisionOf(callBash('$env:OMC_PR_AUTHORITY_ACK=1; gh -R o/r pr create --base main --fill; gh pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
+    expect(decisionOf(callBash('$env:OMC_PR_AUTHORITY_ACK=1; Write-Output x; gh -R o/r pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
+    expect(decisionOf(callBash('gh -R o/r pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
+  });
+
   it('refuses from a subdirectory of the repository, where the settings path is read from the root', () => {
     const result = callBash('gh pr create --fill', join(widenRepo, 'packages', 'x'));
     expect(decisionOf(result)).toBe('deny');
