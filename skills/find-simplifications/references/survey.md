@@ -36,12 +36,12 @@ Anything outside these classes needs a consumer argument before you spend time o
 
 Run in order. The first failure kills the candidate. Record the killing step.
 
-1. Own file: `search` the declaring file for other uses of the symbol.
-2. Consumers: `search` for `\bSymbol\b` across the consumer list in SKILL.md, with the list as `paths`. Give each hit its kind: production, test, docs, registry, or none. Re-run with integration tests included.
+1. Own file: `Grep` the declaring file for other uses of the symbol.
+2. Consumers: `Grep` for `\bSymbol\b` across the consumer list in SKILL.md, with the list as `paths`. Give each hit its kind: production, test, docs, registry, or none. Re-run with integration tests included.
 3. Recency: `git log -S 'Symbol' --format='%ad %h %s' --date=short`. Younger than about 90 days: record `dropped-recency` in the ledger. An empty result means the pattern matched nothing, so the age is unknown; record `dropped-recency` with that reason.
 4. Published surface: check `package.json` `exports`, `bin`, and `files`, and `.claude-plugin/plugin.json`. A hit makes the candidate report-only.
 5. Wiring: if the symbol was wired and the wiring vanished in an unrelated change, it is a regression. Hand it to `debug`.
-6. Design docs: `search` `docs/` for the symbol and file basename. A document that argues for the surface wins.
+6. Design docs: `Grep` `docs/` for the symbol and file basename. A document that argues for the surface wins.
 7. Hidden consumers: check string-keyed lookups, glob discovery, `tests/fixtures/omc-env-inventory.json`, and `bridge/`.
 
 Any consumer that cannot be named drops the candidate. Do not file it as a maybe.

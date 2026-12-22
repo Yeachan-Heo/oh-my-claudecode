@@ -177,6 +177,12 @@ it('never proposes python_repl or lsp_goto_definition, which the scientist and c
   expect(TOOLPRUNE_NEVER_PRUNED).toContain(python);
 });
 
+it('never proposes lsp_rename, which the refactor skill previews with', () => {
+  const rename = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
+  expect(TOOLPRUNE_CANDIDATES).not.toContain(rename);
+  expect(TOOLPRUNE_NEVER_PRUNED).toContain(rename);
+});
+
 function filesUnder(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
     entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)],

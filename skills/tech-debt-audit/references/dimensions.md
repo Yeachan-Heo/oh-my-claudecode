@@ -30,7 +30,7 @@ Evidence required: `file:line:col` of the escape hatch and the quoted line, plus
 
 Tests that cannot fail, tests that were switched off, and tests that pin the wrong thing: `.skip` and `.only` left behind, assertions missing from a test body, mocks of the unit under test, large snapshots nobody reads, and fixtures copied per test.
 
-Search: `search` for `it.skip`, `describe.skip`, `.only(`, and `toMatchSnapshot`. Read each hit's test body.
+Search: `Grep` for `it.skip`, `describe.skip`, `.only(`, and `toMatchSnapshot`. Read each hit's test body.
 
 Evidence required: `file:line:col` of the test name and the quoted line, plus what the test fails to check.
 
@@ -46,7 +46,7 @@ Evidence required: `file:line:col` of the manifest entry or script line, and the
 
 Synchronous file reads on a request path, caches with no bound, repeated parsing of the same file inside a loop, and network or child-process calls with no timeout.
 
-Search: `search` for `readFileSync`, `execSync`, and `setInterval`. Read the call path for each hit to see whether it runs per request or once.
+Search: `Grep` for `readFileSync`, `execSync`, and `setInterval`. Read the call path for each hit to see whether it runs per request or once.
 
 Evidence required: `file:line:col` of the call and the quoted line, plus the path that makes it hot.
 
@@ -54,7 +54,7 @@ Evidence required: `file:line:col` of the call and the quoted line, plus the pat
 
 Empty `catch` blocks, catches that return a default and hide the cause, errors compared by message text, `finally` blocks that swallow errors, and promises started without a handler.
 
-Search: `search` for `catch {`, `catch (e) {}`, and `.catch(() =>`. Read each handler body.
+Search: `Grep` for `catch {`, `catch (e) {}`, and `.catch(() =>`. Read each handler body.
 
 Evidence required: `file:line:col` of the handler and the quoted line, plus what the caller now cannot learn.
 
@@ -62,7 +62,7 @@ Evidence required: `file:line:col` of the handler and the quoted line, plus what
 
 Shell commands assembled by string concatenation, secrets in code or fixtures, paths built from input without a containment check, dynamic code evaluation, and files created with broad permissions.
 
-Search: `search` for `exec(`, `spawn(` with a string argument, `eval(`, and `chmod`. Trace one input path for each hit.
+Search: `Grep` for `exec(`, `spawn(` with a string argument, `eval(`, and `chmod`. Trace one input path for each hit.
 
 Evidence required: `file:line:col` of the sink and the quoted line, plus the input that reaches it.
 

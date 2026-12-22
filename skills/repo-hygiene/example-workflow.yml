@@ -5,6 +5,8 @@
 # installed plugin has no skills/repo-hygiene/SKILL.md, so the prompts never run as plain text. No release tag ships
 # repo-hygiene yet: v5.21.0 and v5.22.0 do not contain it. Bump OMC_RELEASE_TAG to the first release that does.
 # The install syntax is the one README.md documents; the marketplace name `omc` is from .claude-plugin/marketplace.json.
+# Stack: the fix job runs `npm ci`, `npx tsc`, `npx vitest run` and `npm run lint`, so the repository needs an npm project with
+# a package-lock.json, TypeScript, Vitest and a `lint` script. Other stacks need their own commands in the fix job and its allowedTools.
 #
 # Three jobs keep the write token away from the model:
 #   scan    reads the repository, writes findings; no write scope.
@@ -15,9 +17,8 @@
 name: repo-hygiene
 
 on:
+  # No schedule: each run pushes a new repo-hygiene/<run_id> branch, and a weekly run would stack unmerged ones.
   workflow_dispatch:
-  schedule:
-    - cron: "0 6 * * 1"
 
 permissions: {}
 

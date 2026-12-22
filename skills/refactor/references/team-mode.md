@@ -28,7 +28,7 @@ Each stream's edits are already in the shared checkout, and nothing is copied ba
 1. The lead accepts a stream only after its executor reports every step passing.
 2. A stream that fails stops. Its executor does not start its next step. It restores only the files it edited in the failing step, with the edit tool, and never a file another stream owns. The lead does not accept the stream.
 3. Other streams finish their own checks. A stream that passed is not reverted because a sibling failed.
-4. After every stream has finished or stopped, the verifier runs on the shared checkout. A verifier failure is a new Phase 5 step that the lead runs in order with one agent, on the files that failed.
+4. After every stream has finished or stopped, the verifier runs on the shared checkout. A verifier failure is a new Phase 5 step that the lead runs in order with one agent, on the files that failed. Do not let the team skill's `team-fix` stage run on these files: it assigns fixes without the stream ownership above, so two fixes could edit the same file.
 5. The refactor is complete only when every stream is accepted and the verifier passes on the shared checkout. A stream that is not accepted stays open until the lead resolves it.
 
 ## Limits

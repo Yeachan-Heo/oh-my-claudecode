@@ -74,8 +74,10 @@ REPRO_REFERENCE_AGENT=codex \
 "$H/scripts/run_pair_capture.sh" \
   .omc/repro-runs/slash-help \
   "codex exec '/help'" \
-  "npm test -- --runInBand"
+  "<target-cli> exec '/help'"
 ```
+
+Both commands run the same scenario: replace `<target-cli>` with the command of the project under test, which takes the same prompt as the reference. A test-suite command captures nothing of that scenario.
 
 For Claude Code, set `REPRO_REFERENCE_AGENT=claude-code` and replace the first
 command with the discovered Claude Code command. When `REPRO_REFERENCE_AGENT`

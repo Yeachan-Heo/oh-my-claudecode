@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -52,6 +52,55 @@ function hasDelegationNotice(output: Record<string, unknown>): boolean {
       'additionalContext' in hookSpecificOutput,
   );
 }
+
+const RETIRED_SKILL_STUBS = [
+  'ultrawork', 'ultraqa', 'ccg', 'deep-dive', 'sciomc', 'learner', 'mcp-setup', 'merge-readiness',
+  'omc-reference', 'omc-teams', 'writer-memory',
+];
+
+function invokeSkill(skill: string, cwd: string) {
+  const result = spawnSync('node', [hookScript], {
+    input: JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Skill',
+      tool_input: { skill },
+      session_id: 'retired-skill-template-test',
+      cwd,
+    }),
+    encoding: 'utf-8',
+  });
+  expect(result.status).toBe(0);
+}
+
+function skillStateFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return skillStateFiles(path);
+    return entry.name === 'skill-active-state.json' ? [path] : [];
+  });
+}
+
+describe('pre-tool-use template retired skill names', () => {
+  it.each(RETIRED_SKILL_STUBS)('writes no skill state when the retired %s is invoked', (skill) => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-retired-skill-'));
+    try {
+      invokeSkill(skill, dir);
+      expect(skillStateFiles(dir)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still writes skill state for a live medium-protection skill', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-retired-skill-'));
+    try {
+      invokeSkill('plan', dir);
+      expect(skillStateFiles(dir)).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('pre-tool-use template source extension detection', () => {
   it('does not warn for .json with stderr redirect', () => {

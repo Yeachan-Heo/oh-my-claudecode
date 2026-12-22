@@ -279,10 +279,10 @@ surface is now four canonical workflows — `plan` → `execute` → `review` �
 
 If you use `/ultrawork`, `/ultraqa`, `/ccg`, `/sciomc`, `/deep-dive`,
 `/omc-teams`, `/setup`, `/mcp-setup`, `/learner`, or `/writer-memory`, those
-names no longer run a workflow. Eleven of the removed names (`ultrawork`,
+names no longer run their own workflow. Eleven of the removed names (`ultrawork`,
 `ultraqa`, `merge-readiness`, `deep-dive`, `sciomc`, `ccg`, `omc-teams`,
 `mcp-setup`, `omc-reference`, `learner`, `writer-memory`) ship as manual stubs
-that only point to the replacement in the table below. `ultrapilot`, `swarm`,
+that say the name was removed, then carry out the task with the replacement in the table below. `ultrapilot`, `swarm`,
 `pipeline`, `setup` and `local-build-reminder` have no stub.
 
 ### Removed skills and commands

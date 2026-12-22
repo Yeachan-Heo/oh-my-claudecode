@@ -59,7 +59,7 @@ For each plan step, in order:
 
 Tool rules:
 
-- `lsp_rename` returns the edit list only and applies nothing. Use it to preview, then apply the edits with the edit tool.
+- `lsp_rename` without `apply: true` returns the edit list only; do not pass `apply`. Use the list to preview, then apply the edits with the edit tool. Only `apply: true` with `OMC_LSP_APPLY=1` set writes the edits.
 - `ast_grep_replace` defaults to `dryRun: true`. Review the preview against the plan, then set `dryRun: false` for that pattern only.
 
 ## Phase 6: Verify
