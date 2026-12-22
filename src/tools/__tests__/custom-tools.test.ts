@@ -1,11 +1,13 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools, buildListToolsResponse, builtinToolNames, TOOL_SWITCHES } from '../../mcp/tool-registry.js';
+import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { configureCustomTools, reloadCustomTools } from '../custom/state.js';
+import { killActiveCustomCommands } from '../custom/command-tool.js';
 
 let root: string;
 let toolsDir: string;
@@ -131,6 +133,15 @@ export default () => ({
     expect(logs.some((line) => line.startsWith(`${notDirectory}: cannot be read`))).toBe(true);
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('echo_upper');
   });
+
+  it('skips a module whose factory never returns, and loads the other tools', async () => {
+    writeModule(toolsDir, 'a_hang.mjs', 'export default () => new Promise(() => {});\n');
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    expect(logs.join('\n')).toContain('a_hang.mjs: failed to load: module factory timed out');
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('echo_upper');
+  }, 15_000);
 });
 
 describe('custom tools: command files', () => {
@@ -160,9 +171,12 @@ describe('custom tools: command files', () => {
     writeFileSync(join(toolsDir, 'count.json'), JSON.stringify(COUNT));
     await load({ OMC_ENABLE_TOOLS: 'custom' });
 
+    // An injected touch of an absolute path would create that file and change the byte count of the output.
+    const word = `x"; touch ${join(root, 'pwn')}; "`;
     const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'count_chars');
-    const result = await tool!.handler({ WORD: 'x"; touch pwn; "' });
+    const result = await tool!.handler({ WORD: word });
     expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain(`\n${Buffer.byteLength(word)}\n`);
     expect(existsSync(join(root, 'pwn'))).toBe(false);
   });
 
@@ -189,16 +203,17 @@ describe('custom tools: command files', () => {
     }
   });
 
-  it('stops a command that runs past timeoutMs with an error, and kills it', async () => {
-    const marker = `omc-custom-timeout-${process.pid}-${Date.now()}`;
+  it('stops a command that runs past timeoutMs with an error, and kills its whole process group', async () => {
+    const pidFile = join(root, 'sleep.pid');
     writeFileSync(
       join(toolsDir, 'sleep.json'),
       JSON.stringify({
         name: 'sleep_tool',
         description: 'Sleeps.',
-        command: `sleep 30; : ${marker}`,
+        // The background sleep is in the shell's process group, not the shell itself.
+        command: `sleep 30 & echo $! > "${pidFile}"; wait`,
         params: {},
-        timeoutMs: 200,
+        timeoutMs: 1000,
       }),
     );
     await load({ OMC_ENABLE_TOOLS: 'custom' });
@@ -206,10 +221,28 @@ describe('custom tools: command files', () => {
     const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'sleep_tool');
     const started = Date.now();
     const result = await tool!.handler({});
-    expect(Date.now() - started).toBeLessThan(1500);
+    expect(Date.now() - started).toBeLessThan(3000);
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('timeout');
-    expect(processesMatching(marker)).toEqual([]);
+    expect(await stopsWithin(readPid(pidFile))).toBe(true);
+  });
+
+  it('kills a running command and its background processes when the server shuts down', async () => {
+    const pidFile = join(root, 'long.pid');
+    writeFileSync(
+      join(toolsDir, 'long.json'),
+      JSON.stringify({ name: 'long_tool', description: 'Runs long.', command: `sleep 30 & echo $! > "${pidFile}"; wait`, params: {} }),
+    );
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'long_tool');
+    const call = tool!.handler({});
+    while (!existsSync(pidFile) || !readFileSync(pidFile, 'utf8').endsWith('\n')) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    killActiveCustomCommands();
+    expect(await stopsWithin(readPid(pidFile))).toBe(true);
+    await call;
   });
 
   it('refuses a command that the Bash rules refuse, and logs why', async () => {
@@ -233,19 +266,33 @@ describe('custom tools: command files', () => {
   });
 });
 
-/** PIDs of the processes whose command line contains the marker. */
-function processesMatching(marker: string): string[] {
+function readPid(file: string): number {
+  return Number(readFileSync(file, 'utf8').trim());
+}
+
+/** True when the process no longer runs. A zombie, exited but not reaped yet, counts as stopped. */
+function processStopped(pid: number): boolean {
   try {
-    return execFileSync('pgrep', ['-f', marker], { encoding: 'utf8' }).split('\n').filter(Boolean);
+    return execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim().startsWith('Z');
   } catch {
-    return []; // pgrep exits 1 when nothing matches
+    return true; // ps exits 1 when no process has this PID
   }
+}
+
+/** Polls for up to two seconds until the process has stopped. */
+async function stopsWithin(pid: number): Promise<boolean> {
+  for (let waited = 0; waited < 2000; waited += 50) {
+    if (processStopped(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return processStopped(pid);
 }
 
 describe('custom tools: built-in names', () => {
   const GROUP_SELECTORS = ['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS'];
 
   it.each([
+    'acp_run',
     'agent_result',
     'agent_yield',
     'report_metric',
@@ -264,10 +311,11 @@ describe('custom tools: built-in names', () => {
 
   it('reserves every name a switch adds, and fails when the registry reads a switch missing from TOOL_SWITCHES', () => {
     const reads = new Set<string>();
+    // Only the acp group is enabled, so the probe also reaches its switch OMC_ACP.
     const probe = new Proxy({} as Record<string, string | undefined>, {
       get: (_target, key) => {
         if (typeof key === 'string') reads.add(key);
-        return undefined;
+        return key === 'OMC_ENABLE_TOOLS' ? 'acp' : undefined;
       },
     });
     buildAllTools(probe);
@@ -275,7 +323,7 @@ describe('custom tools: built-in names', () => {
     expect(switches).toEqual([...TOOL_SWITCHES].sort());
 
     const reserved = builtinToolNames();
-    const allOn = Object.fromEntries(TOOL_SWITCHES.map((name) => [name, '1']));
+    const allOn = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','), ...Object.fromEntries(TOOL_SWITCHES.map((name) => [name, '1'])) };
     const missing = buildAllTools(allOn).map((tool) => tool.name).filter((name) => !reserved.has(name));
     expect(missing).toEqual([]);
   });

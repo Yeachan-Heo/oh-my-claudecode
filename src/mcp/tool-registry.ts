@@ -134,6 +134,7 @@ export const TOOL_SWITCHES = [
   'OMC_DESKTOP',
   'OMC_REPO_MAP',
   'OMC_AGENT_YIELD',
+  'OMC_ACP',
 ] as const;
 
 /**

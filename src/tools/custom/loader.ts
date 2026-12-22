@@ -17,12 +17,14 @@ import { getGlobalOmcConfigPath } from '../../utils/paths.js';
 import { commandTool } from './command-tool.js';
 import {
   CUSTOM_CALL_LIMIT_MS,
+  CUSTOM_LOAD_LIMIT_MS,
   CUSTOM_RESULT_LIMIT_BYTES,
   DESCRIPTION_LIMIT,
   NAME_PATTERN,
   errorResult,
   frameCustomResult,
   withCallLimit,
+  withLimit,
 } from './shared.js';
 
 /** The environment the loader reads: passed in, so tests do not change process.env. */
@@ -146,13 +148,16 @@ async function loadModuleFile(file: string, source: CustomToolsSource, taken: Se
   };
   // A variable specifier stays a runtime import when the server is bundled to CJS: the bundler cannot resolve it.
   const specifier = `${pathToFileURL(file).href}?v=${source.version}`;
-  const mod = (await import(/* @vite-ignore */ specifier)) as Record<string, unknown>;
-  if (typeof mod.default !== 'function') throw new Error('the module has no default export function');
-  const made = await (mod.default as (api: unknown) => unknown)({
-    cwd: source.cwd,
-    exec: (program: string, args: readonly string[] = []) => execProgram(source.cwd, program, args),
-    logger,
-    z,
+  // The import and the factory share one limit: a module that never settles is skipped, and startup does not wait for it.
+  const made = await withLimit('module factory', CUSTOM_LOAD_LIMIT_MS, async () => {
+    const mod = (await import(/* @vite-ignore */ specifier)) as Record<string, unknown>;
+    if (typeof mod.default !== 'function') throw new Error('the module has no default export function');
+    return (mod.default as (api: unknown) => unknown)({
+      cwd: source.cwd,
+      exec: (program: string, args: readonly string[] = []) => execProgram(source.cwd, program, args),
+      logger,
+      z,
+    });
   });
   const tools: ToolDef[] = [];
   for (const raw of Array.isArray(made) ? made : [made]) {

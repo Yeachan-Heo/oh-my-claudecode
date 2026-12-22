@@ -37,8 +37,9 @@ const interopTools: ToolDef[] = interopToolsEnabled
   : [];
 
 // The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
-const allTools: ToolDef[] = [
-  ...(registryTools as unknown as ToolDef[]),
+// Custom tools are loaded by the standalone server only, so custom_tools_reload would answer with an error here.
+export const allTools: ToolDef[] = [
+  ...(registryTools as unknown as ToolDef[]).filter((tool) => tool.category !== TOOL_CATEGORIES.CUSTOM),
   ...interopTools,
 ];
 

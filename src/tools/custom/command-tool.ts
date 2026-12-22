@@ -11,7 +11,7 @@ import { z } from 'zod';
 import type { ToolDef } from '../../mcp/tool-registry.js';
 import { bashInterceptRules, denyBashCommand } from '../../../scripts/lib/bash-intercept.mjs';
 import { evaluateRoleBash } from '../../../scripts/lib/role-bash-guard.mjs';
-import { killProcessTree } from '../../platform/process-utils.js';
+import { killProcessTree, killProcessTreeSync } from '../../platform/process-utils.js';
 import {
   CUSTOM_CALL_LIMIT_MS,
   CUSTOM_RESULT_LIMIT_BYTES,
@@ -113,6 +113,15 @@ export function commandTool(
   };
 }
 
+/** The PIDs of the shells of the commands that run now; each one leads its own process group. */
+const activeCommands = new Set<number>();
+
+/** Kills the process group of every running command. The server calls it at shutdown, before it exits. */
+export function killActiveCustomCommands(): void {
+  for (const pid of activeCommands) killProcessTreeSync(pid, 'SIGKILL');
+  activeCommands.clear();
+}
+
 type RunResult = { code: number | null; stdout: string; stderr: string; timedOut: boolean };
 
 /**
@@ -139,12 +148,15 @@ function runCommand(
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    const pid = child.pid;
+    if (pid !== undefined) activeCommands.add(pid);
     const chunks: { stdout: Buffer[]; stderr: Buffer[] } = { stdout: [], stderr: [] };
     const kept = { stdout: 0, stderr: 0 };
     let settled = false;
     const finish = (result: RunResult): void => {
       if (settled) return;
       settled = true;
+      if (pid !== undefined) activeCommands.delete(pid);
       clearTimeout(timer);
       resolve(result);
     };
@@ -166,6 +178,7 @@ function runCommand(
     child.on('error', (error) => {
       if (settled) return;
       settled = true;
+      if (pid !== undefined) activeCommands.delete(pid);
       clearTimeout(timer);
       reject(error);
     });

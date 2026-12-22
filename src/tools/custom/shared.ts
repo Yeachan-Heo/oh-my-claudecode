@@ -7,6 +7,8 @@ import { capToolText, frameUntrusted } from '../tool-output.js';
 
 /** A custom tool result, in bytes (UTF-8), frame included. */
 export const CUSTOM_RESULT_LIMIT_BYTES = 64 * 1024;
+/** A module file whose import and factory run longer than this is skipped at load. */
+export const CUSTOM_LOAD_LIMIT_MS = 5_000;
 /** A custom tool call that runs longer than this is answered with an error. */
 export const CUSTOM_CALL_LIMIT_MS = 60_000;
 /** The longest description a custom tool may carry. */
@@ -26,13 +28,15 @@ export function errorResult(text: string): Awaited<ReturnType<ToolDef['handler']
 }
 
 /** Rejects a call that runs past the call limit. The handler's own work is not stopped. */
-export async function withCallLimit<T>(name: string, run: () => Promise<T>): Promise<T> {
+export function withCallLimit<T>(name: string, run: () => Promise<T>): Promise<T> {
+  return withLimit(name, CUSTOM_CALL_LIMIT_MS, run);
+}
+
+/** Rejects `run` when it has not settled within `ms`. The work itself is not stopped, only abandoned. */
+export async function withLimit<T>(name: string, ms: number, run: () => Promise<T>): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const limit = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`${name} timed out after ${CUSTOM_CALL_LIMIT_MS} ms`)),
-      CUSTOM_CALL_LIMIT_MS,
-    );
+    timer = setTimeout(() => reject(new Error(`${name} timed out after ${ms} ms`)), ms);
     timer.unref();
   });
   try {
