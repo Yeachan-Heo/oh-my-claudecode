@@ -54,7 +54,7 @@ Quotes stay verbatim, in the language they were typed.
    `--start YYYY-MM-DD --end YYYY-MM-DD` reads a past period instead, both days included. The export reports how many prompts it kept and how many it
    excluded as agent-written; read `excluded-agent-written-prompts.md` only when a kept prompt looks agent-written.
 
-2. Map the prompts. Give a subagent `references/map-prompt.md` with the prompts file (`.omc/owner-goals/prompts/owner-prompts.md`, or
+2. Map the prompts. Give a subagent `references/map-prompt.md`, the absolute project root (`pwd` after the locator) and the prompts file below it (`.omc/owner-goals/prompts/owner-prompts.md`, or
    `.omc/owner-goals/prompts/new-owner-prompts.md` with `--since`). It writes `.omc/owner-goals/owner-map.md` and a goals file
    (`.omc/owner-goals/goals.json`) with `focus_areas`, `asks` and `rules`. Each position
    has quotes; a rule has 2 to 4 quotes, each at most 240 characters. Each quote carries `at`, the `YYYY-MM-DD HH:MM` of the prompt
@@ -64,13 +64,15 @@ Quotes stay verbatim, in the language they were typed.
 
    ```bash
    for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs")"
+   # full run
    node "$S/save-goals.mjs" --goals .omc/owner-goals/goals.json --prompts .omc/owner-goals/prompts/owner-prompts.md --map .omc/owner-goals/owner-map.md
+   # after --since only
    node "$S/save-goals.mjs" --goals .omc/owner-goals/goals.json --prompts .omc/owner-goals/prompts/owner-prompts.md --carried-before "YYYY-MM-DD HH:MM"
    ```
 
    A quote no prompt of its minute covers is dropped, unless the stored goals already hold it. A position left without quotes is
-   dropped. An update that brings a new uncovered quote stops and writes nothing. The first command is a full run: unnamed positions
-   are marked `dropped`. The second, after `--since`, keeps their status (`--carried-before` takes the `--since` minute). The result
+   dropped. An update that brings a new uncovered quote stops and writes nothing. Run one: the first is a full run that marks unnamed positions
+   `dropped`; the second, only after `--since`, keeps their status (`--carried-before` takes the `--since` minute). The result
    is `.omc/owner-goals/owner-goals.json`.
 
 4. Rules are never stored automatically. The save writes `rules-suggested.md`. Take the lines one at a time: for each line the owner
