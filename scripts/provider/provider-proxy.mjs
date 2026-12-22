@@ -2265,21 +2265,16 @@ export async function commandStart(opts, env) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
+  const replaceServer = async (state, what) => {
+    if (await stopServer(dir, state)) return null;
+    process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what} and could not be stopped; its state files are kept\n`);
+    return EXIT.FAILURE;
+  };
   const alreadyRunning = async (state) => {
-    if (normalizeTarget(state.target) !== opts.upstream.target) {
-      if (await stopServer(dir, state)) return null;
-      process.stderr.write(`provider-proxy: pid=${state.pid} runs another target and could not be stopped; its state files are kept\n`);
-      return EXIT.FAILURE;
-    }
+    if (normalizeTarget(state.target) !== opts.upstream.target) return replaceServer(state, 'another target');
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
-    if (health && (health.translation ?? '') !== translationOf(opts)) {
-      await stopServer(dir, state);
-      return false;
-    }
-    if (health && (health.values ?? '') !== valuesOf(opts)) {
-      await stopServer(dir, state);
-      return false;
-    }
+    if (health && (health.translation ?? '') !== translationOf(opts)) return replaceServer(state, 'another translation');
+    if (health && (health.values ?? '') !== valuesOf(opts)) return replaceServer(state, 'other values');
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
     process.stdout.write(`already running pid=${state.pid} port=${state.port} limit=${limit}${note}\n`);
