@@ -30,6 +30,7 @@ interface Scenario {
   stream: string;
   origin?: boolean;
   failRun?: number;
+  nodeFails?: boolean;
 }
 
 function probe(scenario: Scenario): { status: number; stdout: string; stderr: string; runs: number } {
@@ -39,6 +40,10 @@ function probe(scenario: Scenario): { status: number; stdout: string; stderr: st
     mkdirSync(bin);
     writeFileSync(join(bin, 'claude'), FAKE_CLAUDE);
     chmodSync(join(bin, 'claude'), 0o755);
+    if (scenario.nodeFails) {
+      writeFileSync(join(bin, 'node'), '#!/usr/bin/env bash\nexit 1\n');
+      chmodSync(join(bin, 'node'), 0o755);
+    }
     const stream = join(dir, 'stream.jsonl');
     writeFileSync(stream, scenario.stream);
 
@@ -63,7 +68,7 @@ function probe(scenario: Scenario): { status: number; stdout: string; stderr: st
   }
 }
 
-describe('native-first-probe.sh', () => {
+(process.platform === 'win32' ? describe.skip : describe)('native-first-probe.sh', () => {
   it('counts a bare native-first call that is followed by more than a pipe buffer of output', () => {
     const stream = init(['native-first']) + skillCall('native-first') + Array.from({ length: 300 }, filler).join('');
     const result = probe({ stream });
@@ -97,6 +102,14 @@ describe('native-first-probe.sh', () => {
     expect(result.stderr).toContain('run 2 failed');
     expect(result.stdout).not.toContain('verdict:');
     expect(result.runs).toBe(2);
+  });
+
+  it('stops with exit 2 and no verdict when the run log cannot be scanned', () => {
+    const result = probe({ stream: init(['native-first']) + skillCall('native-first'), nodeFails: true });
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('could not read the run log');
+    expect(result.stdout).not.toContain('verdict:');
   });
 
   it('stops before any run when the repo has no origin remote', () => {

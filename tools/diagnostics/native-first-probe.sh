@@ -17,6 +17,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 command -v claude >/dev/null || { echo "claude is not on PATH" >&2; exit 2; }
+command -v node >/dev/null || { echo "node is not on PATH" >&2; exit 2; }
 git -C "$REPO" remote get-url origin >/dev/null 2>&1 || { echo "$REPO has no origin remote" >&2; exit 2; }
 
 # Prints "<listed> <hit>" for a stream-json file. listed is 1 when the init event's skill list names native-first, bare or plugin-namespaced.
@@ -50,7 +51,8 @@ for run in $(seq 1 "$RUNS"); do
     echo "run $run failed (claude exited $?)" >&2
     exit 2
   }
-  read -r listed hit <<<"$(scan "$stream")"
+  scanned=$(scan "$stream") || { echo "could not read the run log of run $run" >&2; exit 2; }
+  read -r listed hit <<<"$scanned"
   if [ "$run" -eq 1 ] && [ "$listed" -ne 1 ]; then
     echo "native-first is not in the session skill list: the plugin from this branch is not installed in $REPO, or disable-model-invocation is still set" >&2
     exit 2
