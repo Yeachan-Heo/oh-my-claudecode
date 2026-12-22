@@ -46,9 +46,12 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has fifteen opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus acp, binary, sandbox and artifact (artifact last).
-    expect(OPT_IN_GROUPS).toHaveLength(15);
+  it('has seventeen opt-in groups, each a category of the registry', () => {
+    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and sandbox.
+    expect(OPT_IN_GROUPS).toHaveLength(17);
+    expect(OPT_IN_GROUPS).toContain('path');
+    expect(OPT_IN_GROUPS).toContain('geoip');
+    expect(OPT_IN_GROUPS).toContain('sandbox');
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
     expect(OPT_IN_GROUPS).toContain('sandbox');
