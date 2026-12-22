@@ -9,6 +9,8 @@ level: 3
 Ultragoal breaks a brief into an ordered set of goals, records start/checkpoint/blocker/failure events in a durable append-only ledger, and tells the active Claude agent how to drive the Claude Code `/goal` slash command alongside the plan. It does not — and cannot — mutate Claude `/goal` state from the shell; it persists durable repo state and prints a model-facing handoff that the active agent must act on in-session.
 </Purpose>
 
+Before any work, read [enforcement.md](enforcement.md); it binds every step.
+
 <Use_When>
 - The user wants a durable, repo-native way to track an ultragoal across multiple Claude sessions or worktrees
 - The work is large enough to warrant multiple ordered "stories" with attempt counts and per-story evidence
@@ -101,7 +103,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
 
 </How_To_Use>
 
-Iron Law, rationalization table and Terminal State: [enforcement.md](enforcement.md). After `ultragoal: DONE`, invoke `verify` before reporting completion.
+After `ultragoal: DONE`, invoke `verify` before reporting completion.
 
 <Important_Limitations>
 - The shell cannot invoke or mutate Claude Code `/goal` state. `omc ultragoal` only persists durable artifacts and prints instructions that the active Claude agent reads and acts on in-session.

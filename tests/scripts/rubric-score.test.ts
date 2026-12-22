@@ -7,7 +7,16 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync, symlinkSync } from 'node:fs';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  existsSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,6 +51,17 @@ afterEach(() => {
 
 function cli(args: string[]) {
   return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+}
+
+// A copy of the script whose rubrics.json is the given text, so the real profile file is never touched.
+function scriptWithRubricFile(content: string): string {
+  const root = mkdtempSync(join(tmpdir(), 'rubric-score-config-'));
+  mkdirSync(join(root, 'scripts', 'lib'), { recursive: true });
+  copyFileSync(SCRIPT, join(root, 'scripts', 'rubric-score.mjs'));
+  copyFileSync(join(REPO, 'scripts', 'lib', 'windows-search.mjs'), join(root, 'scripts', 'lib', 'windows-search.mjs'));
+  mkdirSync(join(root, 'skills', 'refine', 'references'), { recursive: true });
+  writeFileSync(join(root, 'skills', 'refine', 'references', 'rubrics.json'), content);
+  return root;
 }
 
 function cliScore(profile: string, scores: unknown, dir = runDir) {
@@ -125,6 +145,25 @@ describe('freezeRubric', () => {
     expect(freezeRubric(runDir, profileRubric('plan'))).toEqual({ sha256: first.sha256, created: false });
   });
 
+  it('writes no rubric.json unless the call wins the lock, even when a dangling link holds the lock path', () => {
+    symlinkSync(join(runDir, 'missing-target'), join(runDir, 'rubric.lock'));
+    expect(() => freezeRubric(runDir, profileRubric('plan'))).toThrow();
+    expect(existsSync(join(runDir, 'rubric.json'))).toBe(false);
+  });
+
+  it('throws RubricChangedError without writing rubric.json when the lock holds another rubric', () => {
+    writeFileSync(join(runDir, 'rubric.lock'), `${JSON.stringify({ sha256: '0'.repeat(64) })}\n`);
+    expect(() => freezeRubric(runDir, profileRubric('plan'))).toThrow(RubricChangedError);
+    expect(existsSync(join(runDir, 'rubric.json'))).toBe(false);
+  });
+
+  it('restores rubric.json when a matching lock has no rubric file left by an interrupted first call', () => {
+    const { sha256 } = freezeRubric(runDir, profileRubric('plan'));
+    rmSync(join(runDir, 'rubric.json'));
+    expect(freezeRubric(runDir, profileRubric('plan'))).toEqual({ sha256, created: false });
+    expect(existsSync(join(runDir, 'rubric.json'))).toBe(true);
+  });
+
   it('throws RubricChangedError when a criterion weight differs from the baseline', () => {
     freezeRubric(runDir, profileRubric('plan'));
     const changed = profileRubric('plan');
@@ -162,6 +201,23 @@ describe('scripts/rubric-score.mjs CLI', () => {
   it('accepts a repeated call with the same profile in the same run dir', () => {
     expect(cliScore('plan', [4, 4, 4, 4, 4]).status).toBe(0);
     expect(cliScore('plan', [3, 3, 3, 3, 3]).status).toBe(0);
+  });
+
+  it('exits 1, not 2, when rubrics.json is truncated or lacks its profile fields', () => {
+    for (const content of ['{"profiles": {', '{"profiles": {}}']) {
+      const root = scriptWithRubricFile(content);
+      try {
+        const result = spawnSync(
+          process.execPath,
+          [join(root, 'scripts', 'rubric-score.mjs'), '--run-dir', runDir, '--profile', 'plan', '--scores', '[4,4,4,4,4]'],
+          { encoding: 'utf8' },
+        );
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain('rubric config');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
   });
 
   it('exits 2 on an unknown profile, bad JSON or a wrong number of scores', () => {

@@ -1,3 +1,7 @@
+## PreToolUse /goal guard
+
+The PreToolUse guard blocks tool calls until it observes an active `/goal`. A `--claude-goal-json` snapshot reconciles the ledger only and does not satisfy the guard. When the handoff asks for `/goal`, ask the user to type it and wait: tool calls stay blocked until then.
+
 ## Iron Law
 
 ```text

@@ -332,4 +332,14 @@ describe("enforcement patterns in process skills", () => {
     expect(sectionLines(text, "Iron Law")?.join("\n")).toContain("THE FINAL STORY ALSO NEEDS A CLEAN FINAL GATE");
     expect(sectionLines(text, "Terminal State")?.join("\n")).toContain("OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS");
   });
+
+  it("tells the ultragoal model in SKILL.md itself to read enforcement.md before any work", () => {
+    const text = readFileSync(join(REPO_ROOT, "skills", "ultragoal", "SKILL.md"), "utf-8");
+    expect(text).toMatch(/^Before any work, read \[enforcement\.md\]\(enforcement\.md\)/m);
+  });
+
+  it("states in enforcement.md that the /goal guard blocks tool calls until a /goal is active", () => {
+    const text = readFileSync(join(REPO_ROOT, "skills", "ultragoal", "enforcement.md"), "utf-8");
+    expect(text).toContain("blocks tool calls until it observes an active `/goal`");
+  });
 });

@@ -17,6 +17,7 @@ within it.
 NO FINDING REPORTED WITHOUT A VERIFIED FAILURE SCENARIO
 ```
 
+The Iron Law covers correctness and risk findings. A reuse, simplification, coverage or standards finding quotes the rule it breaks or gives its code location instead.
 ## Goal
 Find what is actually wrong, ranked by severity, with enough detail to act on.
 
@@ -55,14 +56,14 @@ Keep each sub-agent brief under ~400 words and pointed at one axis. Aggregate wi
 
 | Excuse | Reality |
 |--------|---------|
-| "This is only style, it does not matter" | No finding is reported without a verified failure scenario. |
+| "This is only style, it does not matter" | Correctness and risk findings need a verified failure scenario; style and convention findings quote their rule or give the code location. |
 | "It looks wrong, I will flag it without checking" | Verify before reporting. A plausible finding that does not reproduce is noise. |
 | "The author obviously meant this" | Check intent against the task, spec, or ticket, and quote its source line. |
 | "I will fix it myself to save time" | Review never authors the change it judges. Hand the fix back to the author. |
 | "Everything is severe, so rank it high" | State severity honestly; do not pad the list to look thorough. |
 
 ## Output
-- Findings, most-severe first, each with file, line, and concrete failure scenario
+- Findings, most-severe first, each with file, line, and either a concrete failure scenario (correctness, risk) or the quoted rule or code location (other lenses)
 - What was checked and found clean
 - Anything that could not be assessed
 
@@ -75,6 +76,6 @@ When gates are configured, record `{ gate, mode, verdict }` for each gate in a Q
 ## Terminal State
 
 ```text
-This phase is complete ONLY when every finding has file, line, severity and a failure scenario, or the result states no findings, and every configured gate has a verdict.
-Then invoke `verify` to prove any fix against the same scenario, only when there are findings to fix. With no findings, report and stop. Do not author the fix from here.
+This phase is complete ONLY when every finding has file, line, severity and either a failure scenario (correctness, risk) or the quoted rule or code location (other lenses), or the result states no findings, and every configured gate has a verdict.
+In a launch or team run, return to the caller. Otherwise, with findings, hand them to the author; once the author has applied the fix, invoke `verify` to prove it against the same scenario. With no findings, report and stop. Do not author the fix from here.
 ```
