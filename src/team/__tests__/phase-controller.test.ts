@@ -1,11 +1,25 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import { inferPhase, type PhaseableTask } from '../phase-controller.js';
+
+const SWITCH = 'OMC_TEAM_PHASE_STRICT_FAILURES';
 
 function task(status: string, metadata?: PhaseableTask['metadata']): PhaseableTask {
   return { status, metadata };
 }
 
-describe('inferPhase', () => {
+let savedSwitch: string | undefined;
+
+beforeEach(() => {
+  savedSwitch = process.env[SWITCH];
+  delete process.env[SWITCH];
+});
+
+afterEach(() => {
+  if (savedSwitch === undefined) delete process.env[SWITCH];
+  else process.env[SWITCH] = savedSwitch;
+});
+
+describe('inferPhase with OMC_TEAM_PHASE_STRICT_FAILURES unset', () => {
   it('empty task list → initializing', () => {
     expect(inferPhase([])).toBe('initializing');
   });
@@ -22,13 +36,11 @@ describe('inferPhase', () => {
     expect(inferPhase([task('completed'), task('pending')])).toBe('executing');
   });
 
-  it('permanentlyFailed tasks counted as failed not completed', () => {
-    const tasks = [
+  it('all permanentlyFailed with default metadata → fixing (unchanged default)', () => {
+    expect(inferPhase([
       task('completed', { permanentlyFailed: true }),
       task('completed', { permanentlyFailed: true }),
-    ];
-    // All are permanentlyFailed with default maxRetries=3, retryCount=0 → has retries → fixing
-    expect(inferPhase(tasks)).toBe('fixing');
+    ])).toBe('fixing');
   });
 
   it('all genuinely completed → completed', () => {
@@ -50,5 +62,82 @@ describe('inferPhase', () => {
 
   it('single in_progress → executing', () => {
     expect(inferPhase([task('in_progress')])).toBe('executing');
+  });
+
+  it('one completed + one failed with retries exhausted → executing (unchanged default)', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('failed', { retryCount: 3, maxRetries: 3 }),
+    ])).toBe('executing');
+  });
+
+  it('one completed + one permanentlyFailed without retry metadata → fixing (unchanged default)', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('completed', { permanentlyFailed: true }),
+    ])).toBe('fixing');
+  });
+
+  it('one completed + one permanentlyFailed with retries exhausted → executing (unchanged default)', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('completed', { permanentlyFailed: true, retryCount: 3, maxRetries: 3 }),
+    ])).toBe('executing');
+  });
+
+  it('only the value 1 enables the strict rules', () => {
+    process.env[SWITCH] = '0';
+    expect(inferPhase([
+      task('completed'),
+      task('failed', { retryCount: 3, maxRetries: 3 }),
+    ])).toBe('executing');
+  });
+});
+
+describe('inferPhase with OMC_TEAM_PHASE_STRICT_FAILURES=1', () => {
+  beforeEach(() => {
+    process.env[SWITCH] = '1';
+  });
+
+  it('all permanentlyFailed with default metadata → failed', () => {
+    expect(inferPhase([
+      task('completed', { permanentlyFailed: true }),
+      task('completed', { permanentlyFailed: true }),
+    ])).toBe('failed');
+  });
+
+  it('permanentlyFailed task without retry metadata → failed, not fixing', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('completed', { permanentlyFailed: true }),
+    ])).toBe('failed');
+  });
+
+  it('permanentlyFailed task with a pending task still queued → executing', () => {
+    expect(inferPhase([
+      task('completed', { permanentlyFailed: true }),
+      task('pending'),
+    ])).toBe('executing');
+  });
+
+  it('failed with retries remaining → fixing', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('failed', { retryCount: 0, maxRetries: 3 }),
+    ])).toBe('fixing');
+  });
+
+  it('one completed + one failed with retries exhausted → failed (not stuck executing)', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('failed', { retryCount: 3, maxRetries: 3 }),
+    ])).toBe('failed');
+  });
+
+  it('one completed + one permanentlyFailed with retries exhausted → failed (not stuck executing)', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('completed', { permanentlyFailed: true, retryCount: 3, maxRetries: 3 }),
+    ])).toBe('failed');
   });
 });
