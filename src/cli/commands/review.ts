@@ -107,7 +107,7 @@ export async function reviewCommand(args: string[], cwd = process.cwd()): Promis
     console.error(REVIEW_HELP);
     process.exitCode = 1;
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(printable(error instanceof Error ? error.message : String(error)));
     process.exitCode = 1;
   }
 }

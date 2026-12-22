@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { win32 } from 'node:path';
 import { Command } from 'commander';
 import { isToolGroupEnabled } from '../../../scripts/lib/tool-groups.mjs';
 import * as store from '../../../scripts/lib/secret-store.mjs';
@@ -35,22 +36,43 @@ export interface CommandLaunch {
   windowsVerbatimArguments?: boolean;
 }
 
+/** The names that a Windows PATH lookup takes: letters, digits, and . _ + - (g++ is one). */
+export const WINDOWS_COMMAND_NAME = /^[A-Za-z0-9._+-]+$/;
+
 /**
- * The launch of `omc secret proxy -- <command>`. On Windows npm installs commands such as npm, npx and wrangler as .cmd shims,
- * which CreateProcess cannot start: the name is resolved on PATH (an empty or invalid name throws) and a .cmd or .bat runs through
- * cmd.exe with every argument quoted for cmd. Elsewhere the command runs as given.
+ * The launch of `omc secret proxy -- <command>`. A name with a path separator or a drive letter runs as given; a bare name is looked up
+ * on PATH by `resolve`. On Windows npm installs commands such as npm, npx and wrangler as .cmd shims, which CreateProcess cannot start:
+ * a .cmd or .bat runs through cmd.exe (from ComSpec, else SystemRoot) with every argument quoted for cmd. Elsewhere the command runs as given.
  */
-export function commandLaunch(argv: string[], platform: NodeJS.Platform, resolve: (name: string) => string): CommandLaunch {
+export function commandLaunch(
+  argv: string[],
+  platform: NodeJS.Platform,
+  resolve: (name: string) => string,
+  env: NodeJS.ProcessEnv = process.env,
+): CommandLaunch {
   const [name, ...args] = argv;
   if (name === undefined || name.trim() === '') throw new Error('omc secret proxy needs a command after --');
   if (platform !== 'win32') return { command: name, args };
-  const program = resolve(name);
+  const program = /[\\/]|^[A-Za-z]:/.test(name) ? win32.normalize(name) : resolve(name);
   if (!/\.(cmd|bat)$/i.test(program)) return { command: program, args };
   return {
-    command: 'cmd.exe',
-    args: ['/d', '/s', '/c', `"${[program, ...args].map(quoteForCmd).join(' ')}"`],
+    command: env.ComSpec || win32.join(env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe'),
+    args: ['/d', '/s', '/c', `"${[program, ...args].map(cmdArgument).join(' ')}"`],
     windowsVerbatimArguments: true,
   };
+}
+
+/**
+ * One word for the cmd.exe line. cmd.exe expands a % even inside quotes, so such an argument is refused. A quoted word keeps its
+ * trailing backslashes doubled: the program reads a backslash before the closing quote as an escaped quote otherwise.
+ */
+function cmdArgument(arg: string): string {
+  if (arg.includes('%')) {
+    throw new Error('cmd.exe would expand the % of an argument of a .cmd or .bat command: pass the value through a file or an environment variable');
+  }
+  const quoted = quoteForCmd(arg);
+  if (quoted === arg) return quoted;
+  return quoteForCmd(arg.replace(/\\+$/, (slashes) => slashes + slashes));
 }
 
 const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = ['SIGTERM', 'SIGHUP'];
@@ -173,8 +195,10 @@ export function secretCommand(): Command {
       const names = (options.names ?? '').split(',').map((name) => name.trim()).filter(Boolean);
       if (names.length === 0) throw new Error('omc secret proxy needs --names with the protected secrets the command uses');
       // The launch is checked before the proxy starts, so a bad command name fails here and not after the proxy is listening.
+      // A Windows command is looked up on PATH without the non-standard-location warning that would repeat on every run.
       const { resolveCliBinaryPath } = await import('../../team/model-contract.js');
-      const launch = commandLaunch(commandArgs, process.platform, resolveCliBinaryPath);
+      const launch = commandLaunch(commandArgs, process.platform, (name) =>
+        resolveCliBinaryPath(name, { namePattern: WINDOWS_COMMAND_NAME, warnNonStandard: false }));
       // The proxy loads only here: the other commands do not start TLS and HTTP clients.
       const { startEgressProxy } = await import('../../../scripts/lib/secret-egress-proxy.mjs');
       const session = await startEgressProxy({ dir: store.secretsDir(), names });

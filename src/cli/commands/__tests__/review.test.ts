@@ -161,6 +161,25 @@ describe('omc review', () => {
     expect(out).toContain('invented');
   });
 
+  it('prints the error for a damaged review without its control characters', async () => {
+    await mkdir(join(cwd, '.omc', 'reviews'), { recursive: true });
+    await writeFile(reviewFile('bad'), JSON.stringify({
+      schemaVersion: 1,
+      reviewId: 'bad',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      verdict: 'x\u001b[2J',
+      openQuestions: [],
+      findings: [],
+    }));
+
+    await reviewCommand(['show', reviewFile('bad')]);
+
+    const out = errored.join('\n');
+    expect(process.exitCode).toBe(1);
+    expect(out).not.toContain('\u001b');
+    expect(out).toContain('[2J');
+  });
+
   it('prints the usage and exits non-zero for an unknown subcommand', async () => {
     await reviewCommand(['frobnicate']);
 

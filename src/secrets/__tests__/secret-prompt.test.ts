@@ -62,6 +62,13 @@ describe('readHiddenValue with keys that are not text', () => {
     await expect(pending).resolves.toBe('sk-123');
   });
 
+  it('keeps a one-line value whose Enter is pasted inside the bracketed paste', async () => {
+    const tty = new FakeTty();
+    const pending = readHiddenValue('Value', asStream(tty), output);
+    tty.type('\x1b[200~sk-123\r\x1b[201~');
+    await expect(pending).resolves.toBe('sk-123');
+  });
+
   it('drops a key sequence that arrives split across two data events', async () => {
     const tty = new FakeTty();
     const pending = readHiddenValue('Value', asStream(tty), output);

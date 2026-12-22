@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { commandLaunch, runCommand, secretCommand, valueFromFile } from '../../cli/commands/secret.js';
-import { resolveCliBinaryPath } from '../../team/model-contract.js';
 
 let home: string;
 let savedEnv: Record<string, string | undefined>;
@@ -108,8 +107,8 @@ describe('omc secret proxy command', () => {
   const fixed = (path: string) => () => path;
 
   it('runs a Windows .cmd shim through cmd.exe, with each argument quoted for cmd', () => {
-    expect(commandLaunch(['npm', 'run', 'build'], 'win32', fixed('C:\\Program Files\\nodejs\\npm.cmd'))).toEqual({
-      command: 'cmd.exe',
+    expect(commandLaunch(['npm', 'run', 'build'], 'win32', fixed('C:\\Program Files\\nodejs\\npm.cmd'), { ComSpec: 'C:\\Windows\\system32\\cmd.exe' })).toEqual({
+      command: 'C:\\Windows\\system32\\cmd.exe',
       args: ['/d', '/s', '/c', '""C:\\Program Files\\nodejs\\npm.cmd" run build"'],
       windowsVerbatimArguments: true,
     });
@@ -129,10 +128,42 @@ describe('omc secret proxy command', () => {
     expect(commandLaunch(['npm', '-v'], 'linux', resolve)).toEqual({ command: 'npm', args: ['-v'] });
   });
 
-  it('refuses an empty command, and a name on Windows that is not a valid command name', () => {
+  it('refuses an empty command', () => {
     expect(() => commandLaunch([], 'linux', fixed('x'))).toThrow('needs a command after --');
     expect(() => commandLaunch(['  '], 'win32', fixed('x'))).toThrow('needs a command after --');
-    expect(() => commandLaunch(['../evil'], 'win32', resolveCliBinaryPath)).toThrow('Invalid CLI binary name');
+  });
+
+  it('runs an absolute or relative path as given on Windows, without a PATH lookup', () => {
+    const noLookup = (): string => {
+      throw new Error('a path is not looked up on PATH');
+    };
+    expect(commandLaunch(['C:/tools/node.exe', '-v'], 'win32', noLookup)).toEqual({ command: 'C:\\tools\\node.exe', args: ['-v'] });
+    expect(commandLaunch(['.\\bin\\tool.exe'], 'win32', noLookup)).toEqual({ command: 'bin\\tool.exe', args: [] });
+    expect(commandLaunch(['../evil'], 'win32', noLookup)).toEqual({ command: '..\\evil', args: [] });
+  });
+
+  it('looks up a bare name with + on PATH, such as g++', () => {
+    const resolve = vi.fn((name: string) => `C:\\mingw\\bin\\${name}.exe`);
+    expect(commandLaunch(['g++', '-v'], 'win32', resolve)).toEqual({ command: 'C:\\mingw\\bin\\g++.exe', args: ['-v'] });
+    expect(resolve).toHaveBeenCalledWith('g++');
+  });
+
+  it('starts cmd.exe from ComSpec, or from SystemRoot when ComSpec is unset, and never from the project directory', () => {
+    const npm = fixed('C:\\Program Files\\nodejs\\npm.cmd');
+    expect(commandLaunch(['npm', '-v'], 'win32', npm, { ComSpec: 'D:\\Win\\system32\\cmd.exe' }).command).toBe('D:\\Win\\system32\\cmd.exe');
+    expect(commandLaunch(['npm', '-v'], 'win32', npm, { SystemRoot: 'D:\\Win' }).command).toBe('D:\\Win\\System32\\cmd.exe');
+  });
+
+  it('refuses a % in an argument of a .cmd command, since cmd.exe would expand it even inside quotes', () => {
+    expect(() => commandLaunch(['npm', 'run', 'x', 'https://h/a%20b'], 'win32', fixed('C:\\nodejs\\npm.cmd'), {})).toThrow('cmd.exe would expand the %');
+  });
+
+  it('quotes an argument with a space and a trailing backslash so that the closing quote is not read as escaped', () => {
+    expect(commandLaunch(['tool.cmd', 'C:\\My Dir\\'], 'win32', fixed('C:\\bin\\tool.cmd'), {})).toEqual({
+      command: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/d', '/s', '/c', '"C:\\bin\\tool.cmd "C:\\My Dir\\\\""'],
+      windowsVerbatimArguments: true,
+    });
   });
 
   it.skipIf(process.platform === 'win32')('passes SIGTERM to the command and removes its listeners once it has exited', async () => {

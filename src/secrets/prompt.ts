@@ -71,8 +71,8 @@ export function readHiddenValue(
         }
         if (character === '\r' || character === '\n' || character === '\u0004') {
           // The line ends here. Only the \n of a \r\n pair may follow it in the same data event: more text is a multi-line value.
-          let rest = characters.slice(index + 1).join('');
-          if (character === '\r' && rest.startsWith('\n')) rest = rest.slice(1);
+          // A bracketed paste ends with ESC [ 201 ~, and a value pasted with its Enter ends with a line end: neither is more text.
+          const rest = characters.slice(index + 1).join('').replace(/\u001b\[201~/g, '').replace(/(\r\n|\r|\n)+$/, '');
           return finish(rest === '' ? undefined : new Error('the value has more than one line: pass a multi-line value with --value-file'));
         }
         if (character === '\u0003') return finish(new Error('cancelled'));

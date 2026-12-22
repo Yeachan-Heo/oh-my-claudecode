@@ -121,6 +121,16 @@ describe('model-contract', () => {
       mockSpawnSync.mockRestore();
     });
 
+    it('resolveCliBinaryPath takes a name pattern from the caller, and the default still refuses g++', () => {
+      const mockSpawnSync = vi.mocked(spawnSync);
+      mockSpawnSync.mockReturnValue({ status: 0, stdout: '/usr/local/bin/g++\n', stderr: '', pid: 0, output: [], signal: null });
+
+      clearResolvedPathCache();
+      expect(() => resolveCliBinaryPath('g++')).toThrow('Invalid CLI binary name');
+      expect(resolveCliBinaryPath('g++', { namePattern: /^[A-Za-z0-9._+-]+$/ })).toBe('/usr/local/bin/g++');
+      clearResolvedPathCache();
+    });
+
     it('resolveCliBinaryPath rejects a PATH entry that symlinks into /tmp', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
       const mockRealpath = vi.mocked(realpathSync);
