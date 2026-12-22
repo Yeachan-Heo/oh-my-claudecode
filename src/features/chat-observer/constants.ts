@@ -14,6 +14,8 @@ export const QUEUE_LIMIT = 20;
 export const QUEUE_MAX_WAIT_MS = 10 * 60_000;
 /** A window whose write fails is tried this many times in all, then it is dropped with the reason logged. */
 export const MAX_WRITE_ATTEMPTS = 3;
+/** Wait before a failed write is tried again; it doubles after each failure. */
+export const RETRY_BASE_MS = 30_000;
 /** How often the observer checks the open windows against the clock. */
 export const TICK_MS = 5_000;
 

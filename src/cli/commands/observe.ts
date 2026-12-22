@@ -79,6 +79,10 @@ async function runReplay(options: ObserveOptions & { replay: string }): Promise<
     replay: true,
   });
   await replayEvents(readReplayFile(options.replay), observer);
+  // A window the model never wrote is a failed replay, not a success with an empty wiki.
+  if (observer.abandoned > 0) {
+    fail(`${observer.abandoned} window(s) were not written; see the log above.`, 1);
+  }
 }
 
 async function runImessage(options: ObserveOptions): Promise<void> {

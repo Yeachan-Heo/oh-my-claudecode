@@ -111,6 +111,14 @@ export class WindowCollector {
     return handed;
   }
 
+  /** Hand over the open window of one chat or thread if it has gone quiet or is too old at `now`; other chats are left alone. */
+  tickKey(key: string, now: number): ChatWindow[] {
+    const state = this.states.get(key);
+    if (!state?.open || state.lastAt === null) return [];
+    if (now - state.lastAt >= this.options.quietMs || now - state.open.openedAt >= this.options.maxAgeMs) return [this.handOver(state)];
+    return [];
+  }
+
   /** Hand over every open window, for a clean shutdown. */
   drain(): ChatWindow[] {
     const handed: ChatWindow[] = [];
@@ -219,7 +227,8 @@ export class WindowQueue {
   }
 
   push(window: ChatWindow, now: number, delivery: Delivery = LIVE_DELIVERY): boolean {
-    if (!delivery.replay && this.items.length >= this.limit) {
+    // Only live windows count against the limit; a history read is never refused.
+    if (!delivery.replay && this.items.filter(item => !item.delivery.replay).length >= this.limit) {
       this.log('skipped a window: the queue is full');
       return false;
     }

@@ -1,6 +1,7 @@
-import { MAX_WRITE_ATTEMPTS, QUEUE_LIMIT, QUEUE_MAX_WAIT_MS, TICK_MS } from './constants.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { MAX_WRITE_ATTEMPTS, QUEUE_LIMIT, QUEUE_MAX_WAIT_MS, RETRY_BASE_MS, TICK_MS } from './constants.js';
 import type { ChatEvent, ChatSource } from './types.js';
-import { WindowCollector, WindowQueue, type ChatWindow, type Delivery, type WindowOptions } from './windows.js';
+import { WindowCollector, WindowQueue, windowKey, type ChatWindow, type Delivery, type WindowOptions } from './windows.js';
 
 export interface ChatObserverOptions {
   /** Names the source in log lines. */
@@ -16,23 +17,29 @@ export interface ChatObserverOptions {
   now?: () => number;
   /** Every window of this observer is a history read, as a replay file is (see RunOptions.replay). */
   replay?: boolean;
+  /** Wait before a failed write is tried again; it doubles after each failure. Defaults to RETRY_BASE_MS. */
+  retryBaseMs?: number;
 }
 
 /** How a source's events reach the observer, given to runSource. */
 export interface RunOptions {
   /**
    * A history read: the event time is the clock, and no window is refused or skipped for the queue, since the source
-   * has the events stored already. Without it the events are live: the wall clock is used and the queue limits apply.
+   * has the events stored already. It lasts until the source reports that its history is read (see runSource). Without
+   * it the events are live: the wall clock is used and the queue limits apply.
    */
   replay?: boolean;
   /** Called with each window once it is written. A window whose write failed is not reported here. */
   onStored?: (window: ChatWindow) => void;
+  /** How often a live run checks the open windows; defaults to TICK_MS. */
+  tickMs?: number;
 }
 
 /**
  * Feeds chat events into windows and hands the windows to `handle` one at a time. Nothing is kept about a window
  * once it is written. A window whose write fails is tried again, up to MAX_WRITE_ATTEMPTS times in all, with the reason
- * logged each time; a live window the queue cannot take in time is skipped and logged.
+ * logged each time and a wait that doubles after each failure; a live window the queue cannot take in time is skipped
+ * and logged.
  */
 export class ChatObserver {
   private readonly collector: WindowCollector;
@@ -42,12 +49,18 @@ export class ChatObserver {
   private lastSeen: number;
   private pumping = false;
   private idleWaiters: Array<() => void> = [];
+  private abandonedCount = 0;
 
   constructor(private readonly options: ChatObserverOptions) {
     this.collector = new WindowCollector(options.windows);
     this.clock = options.now ?? Date.now;
     this.lastSeen = this.clock();
     this.queue = new WindowQueue(QUEUE_LIMIT, QUEUE_MAX_WAIT_MS, message => options.log(`${options.sourceId}: ${message}`));
+  }
+
+  /** Windows dropped after their last failed write. */
+  get abandoned(): number {
+    return this.abandonedCount;
   }
 
   /** Add one event, after the direct-chat and chat-list filters. A chat without a known name is not written. */
@@ -66,6 +79,15 @@ export class ChatObserver {
   tick(now: number = this.clock(), run: RunOptions = {}): void {
     this.lastSeen = now;
     this.enqueue(this.collector.tick(now), now, this.deliveryOf(run));
+  }
+
+  /**
+   * Check only the open window of one chat or thread, at the event time of an event about to be added. A history read
+   * uses this, so an event from one thread does not close the window of its channel.
+   */
+  tickKey(key: string, now: number, run: RunOptions = {}): void {
+    this.lastSeen = now;
+    this.enqueue(this.collector.tickKey(key, now), now, this.deliveryOf(run));
   }
 
   /** Hand over every open window, for a clean shutdown. */
@@ -108,9 +130,13 @@ export class ChatObserver {
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           if (entry.attempts + 1 < MAX_WRITE_ATTEMPTS) {
+            const wait = (this.options.retryBaseMs ?? RETRY_BASE_MS) * 2 ** entry.attempts;
             this.queue.retry(entry, this.lastSeen);
-            this.options.log(`${this.options.sourceId}: a window was not written, it is tried again: ${reason}`);
+            this.options.log(`${this.options.sourceId}: a window was not written, it is tried again in ${wait} ms: ${reason}`);
+            // The pump waits too: a failed write usually means the model cannot be reached for any window.
+            await delay(wait);
           } else {
+            this.abandonedCount += 1;
             this.options.log(`${this.options.sourceId}: a window was not written after ${MAX_WRITE_ATTEMPTS} tries: ${reason}`);
           }
           continue;
@@ -134,28 +160,37 @@ export class ChatObserver {
 /**
  * Runs a source until it stops (Ctrl+C or SIGTERM stops it). A live run checks the open windows every few seconds on
  * the wall clock. A history run (`replay`) takes the clock from each event instead, so a backfill closes its windows
- * as the chat did. The windows still open at the end are handed over once.
+ * as the chat did; when the source reports that its history is read (the `onCaughtUp` callback), the run becomes live
+ * and the wall clock takes over, so a quiet chat is still handed over. The windows still open at the end are handed over once.
  */
 export async function runSource(source: ChatSource, observer: ChatObserver, run: RunOptions = {}): Promise<void> {
-  const timer = run.replay ? null : setInterval(() => observer.tick(undefined, run), TICK_MS);
+  let history = run.replay === true;
+  const live: RunOptions = { ...run, replay: false };
+  const timer = setInterval(() => {
+    if (!history) observer.tick(undefined, live);
+  }, run.tickMs ?? TICK_MS);
   const stop = (): void => {
     void source.stop();
   };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
-  const deliver = run.replay
-    ? (event: ChatEvent): void => {
-      observer.tick(event.ts, run);
+  const deliver = (event: ChatEvent): void => {
+    if (history) {
+      observer.tickKey(windowKey(event), event.ts, run);
       observer.accept(event, event.ts, run);
+    } else {
+      observer.accept(event, undefined, live);
     }
-    : (event: ChatEvent): void => observer.accept(event, undefined, run);
+  };
   try {
-    await source.start(deliver);
+    await source.start(deliver, () => {
+      history = false;
+    });
   } finally {
-    if (timer) clearInterval(timer);
+    clearInterval(timer);
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
-    observer.drain(run);
+    observer.drain(history ? run : live);
     await observer.settle();
   }
 }
@@ -163,7 +198,7 @@ export async function runSource(source: ChatSource, observer: ChatObserver, run:
 /** Replays events in file order: the clock is the event time, and every window closes as the chat would close it. */
 export async function replayEvents(events: ChatEvent[], observer: ChatObserver): Promise<void> {
   for (const event of events) {
-    observer.tick(event.ts);
+    observer.tickKey(windowKey(event), event.ts);
     observer.accept(event, event.ts);
   }
   observer.drain();

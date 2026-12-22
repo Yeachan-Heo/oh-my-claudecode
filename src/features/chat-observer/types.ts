@@ -26,9 +26,12 @@ export interface ChatEvent {
   direct: boolean;
 }
 
-/** A source of chat events. `start` resolves when the source has stopped, and `stop` ends it. */
+/**
+ * A source of chat events. `start` resolves when the source has stopped, and `stop` ends it. A source with a history to
+ * read calls `onCaughtUp` once that history is delivered; the events after it are live.
+ */
 export interface ChatSource {
   readonly id: string;
-  start(onEvent: (event: ChatEvent) => void): Promise<void>;
+  start(onEvent: (event: ChatEvent) => void, onCaughtUp?: () => void): Promise<void>;
   stop(): Promise<void>;
 }
