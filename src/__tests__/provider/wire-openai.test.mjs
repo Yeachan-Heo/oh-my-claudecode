@@ -241,6 +241,34 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   }, 15000);
 
+  // The provider breaks the connection after one chunk. The client gets an error event and never a message_stop.
+  async function brokenStream(model, frame) {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      res.write(`data: ${JSON.stringify(frame)}\n\n`, () => res.destroy());
+    });
+    const c = newCase('broken');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, model, stream: true });
+      expect(reply.status).toBe(200);
+      const events = sseEvents(reply.text).filter((e) => e.event !== 'ping');
+      expect(events[0].event).toBe('message_start');
+      expect(events.at(-1)).toMatchObject({ event: 'error', data: { type: 'error', error: { type: 'api_error' } } });
+      expect(events.map((e) => e.event)).not.toContain('message_stop');
+    } finally {
+      await c.stop();
+    }
+  }
+
+  it('chat-completions stream broken by the provider: the client gets an error event and no message_stop', async () => {
+    await brokenStream('chat-model', { id: 'c4', choices: [{ delta: { content: 'a' }, finish_reason: null }] });
+  }, 15000);
+
+  it('responses stream broken by the provider: the client gets an error event and no message_stop', async () => {
+    await brokenStream('resp-model', { type: 'response.output_text.delta', delta: 'a' });
+  }, 15000);
+
   it('chat-completions tools: split argument fragments join into the input; the tool id is mapped and maps back in tool_result', async () => {
     const fake = await fakeProvider((rec, res, n) => {
       if (n === 1) {

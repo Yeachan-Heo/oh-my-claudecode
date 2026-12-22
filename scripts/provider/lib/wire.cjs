@@ -440,11 +440,14 @@ class AnthropicEvents {
     this.finished = true;
   }
 
+  // Ends the answer with an error event. Returns the frames to send; once the answer has ended, nothing new is added.
   fail(message) {
-    if (this.finished) return;
-    this.closeAll();
-    this.emit('error', { error: { type: 'api_error', message } });
-    this.finished = true;
+    if (!this.finished) {
+      this.closeAll();
+      this.emit('error', { error: { type: 'api_error', message } });
+      this.finished = true;
+    }
+    return this.take();
   }
 }
 
