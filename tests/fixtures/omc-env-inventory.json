@@ -614,6 +614,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_BACKUP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_BACKUP_INTERVAL_HOURS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_BACKUP_RETAIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WATCH_ROOTS",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },
