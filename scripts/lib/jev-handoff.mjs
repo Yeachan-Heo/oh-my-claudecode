@@ -10,12 +10,12 @@
 //   OMC_JEV_HANDOFF_FILE      base name of the handoff file (default HANDOFF.md)
 //   OMC_JEV_HANDOFF_MARKER    the takeover line the successor appends: "<marker> <successor name> <ISO time>" (default "TAKEN OVER:")
 //   OMC_JEV_HANDOFF_COMMAND   the launcher command allowed in handoff mode and printed in the steps (default jev-session);
-//                             the first word of a Bash command must be this name or a path that ends with it, so it is
-//                             a wrapper on PATH that runs scripts/jev-session.mjs
+//                             the first word of a Bash command must be this name or a path whose base name is it (with
+//                             OMC_JEV_HANDOFF_STRICT=1: a path to the same file as the launcher found on PATH, a wrapper that runs scripts/jev-session.mjs)
 //   OMC_JEV_HANDOFF_WARN_MIB  warning threshold in MiB (default 20); OMC_JEV_HANDOFF_STEP_MIB: the growth between warnings (default 1)
 import { createHash } from 'crypto';
-import { existsSync, lstatSync, readSync, closeSync, statSync } from 'fs';
-import { basename, dirname, join, resolve } from 'path';
+import { existsSync, lstatSync, readSync, closeSync, realpathSync, statSync } from 'fs';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'path';
 import { acquireStateFileLockAtPathSync, atomicWriteFileSync, releaseStateFileLockSync } from './atomic-write.mjs';
 import { jevLogFiles, jevLogGroups, resolveJevTimeoutMs } from '../jev-resolve.mjs';
 import { openRegularFile, readRegularFile } from './regular-file.mjs';
@@ -87,15 +87,102 @@ export function isHandoffFileName(path, env = process.env) {
   return basename(String(path || '').replace(/\\/g, '/')) === handoffFileName(env);
 }
 
-// Bash in handoff mode only with one launcher command: the first word is the launcher command or a path that ends with
-// /<launcher command>; refused: `;`, `&&`, `||`, `|`, `&`, `$(`, backtick, `>`, `<`, a new line.
-export function isLauncherCommand(command, env = process.env) {
+// Strict (OMC_JEV_HANDOFF_STRICT=1): Bash (PowerShell) in handoff mode only with one launcher command: the first word is the launcher command, or a path whose real
+// path is the real path of the launcher found on PATH; the arguments are only --role, --brief, --name and --coordinator, once each
+// (launcherArgs). Refused: `;`, `&`, `|`, `<`, `>`, `$`, backtick, globs and braces, a new line, a doubled quote, in bash a backslash and, in PowerShell, a double quote inside a word.
+// The switch OMC_JEV_HANDOFF_STRICT=1 turns on the strict grammar (launcherArgs) and the launcher-on-PATH rule: a bare launcher word is refused
+// when an empty or relative PATH entry comes before the launcher. By default the released check runs.
+function handoffStrict(env) {
+  return String(env?.OMC_JEV_HANDOFF_STRICT ?? '').trim() === '1';
+}
+
+export function isLauncherCommand(command, env = process.env, options = {}) {
+  if (handoffStrict(env)) return launcherArgs(command, env, options) !== null;
+  return releasedLauncherCommand(command, env);
+}
+
+// The released check: the first word is the launcher command or a path whose base name is it; `;`, `&&`, `||`, `|`, `&`, `$(`, backtick, `>`,
+// `<` and a new line are refused.
+function releasedLauncherCommand(command, env) {
   if (typeof command !== 'string') return false;
   const text = command.trim();
   if (!text || /[;&|<>`\n\r]|\$\(/.test(text)) return false;
   const first = text.split(/\s+/)[0];
   const name = launcherCommand(env);
-  return first === name || basename(first.replace(/\\/g, '/')) === name;
+  if (first === name) return true;
+  return basename(first.replace(/\\/g, '/')) === name;
+}
+
+// The words of a command line as the shell passes them to the launcher (quotes removed), or null for a construct this check does not
+// read. Outside quotes `;&|<>()*?[]{},@!` could add or split words, so they are refused; `$` and backtick expand; in bash a backslash
+// escapes, in PowerShell it is a plain character.
+function commandWords(text, shell) {
+  if (/[$`\r\n]/.test(text) || /(["'])\1/.test(text) || (shell !== 'powershell' && text.includes('\\'))) return null;
+  const words = [];
+  let word = null;
+  let quote = '';
+  for (const c of text) {
+    if (quote) {
+      if (c === quote) quote = '';
+      else word += c;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+      word ??= '';
+    } else if (/\s/.test(c)) {
+      if (word !== null) words.push(word);
+      word = null;
+    } else if (/[;&|<>()*?[\]{},@!]/.test(c)) {
+      return null;
+    } else {
+      word = (word ?? '') + c;
+    }
+  }
+  if (quote) return null;
+  if (word !== null) words.push(word);
+  // PowerShell hands an embedded double quote to the child's command line unescaped: the launcher would read the rest as more arguments.
+  if (shell === 'powershell' && words.some((w) => w.includes('"'))) return null;
+  return words;
+}
+
+// The first word: the launcher command itself, or a path with its base name whose real path is the real path of the launcher on PATH
+// (a file of that name in the session's directory does not pass). Either form needs the launcher on PATH.
+function isLauncherWord(word, env, cwd) {
+  const name = launcherCommand(env);
+  if (word !== name && basename(word.replace(/\\/g, '/')) !== name) return false;
+  const onPath = launcherOnPath(name, env);
+  if (onPath === null) return false;
+  if (word === name) return true; // the shell runs the first file of that name on PATH, which is the one found above
+  try { return realpathSync(resolve(cwd || '.', word)) === onPath; } catch { return false; }
+}
+
+// The real path of the first file of that name on PATH of the given environment; null when there is none, or when an entry is empty or
+// relative: the shell searches the working directory for such an entry, so no launcher is trusted on that PATH.
+function launcherOnPath(name, env) {
+  for (const dir of String(env?.PATH ?? '').split(delimiter)) {
+    if (!isAbsolute(dir)) return null;
+    const file = join(dir, name);
+    try { if (statSync(file).isFile()) return realpathSync(file); } catch { /* not in this directory */ }
+  }
+  return null;
+}
+
+const HANDOFF_LAUNCHER_FLAGS = ['--role', '--brief', '--name', '--coordinator'];
+
+// The launcher's arguments as the launcher reads them: { role, brief, name, coordinator } (the flags present), or null when the first word
+// is not the launcher, a word is not one of these flags followed by one value, a flag repeats (the launcher would read the last one), or
+// a value starts with `-` (the launcher would read a flag as a value).
+function launcherArgs(command, env, { cwd = '', shell = 'bash' } = {}) {
+  if (typeof command !== 'string') return null;
+  const words = commandWords(command.trim(), shell);
+  if (!words?.length || !isLauncherWord(words[0], env, cwd)) return null;
+  const args = {};
+  for (let i = 1; i < words.length; i += 2) {
+    const flag = words[i];
+    const value = words[i + 1];
+    if (!HANDOFF_LAUNCHER_FLAGS.includes(flag) || value === undefined || value.startsWith('-') || Object.hasOwn(args, flag.slice(2))) return null;
+    args[flag.slice(2)] = value;
+  }
+  return args;
 }
 
 // sha256 of a content (the provenance check of the takeover line).
@@ -158,6 +245,13 @@ function registerHandoffWrite(handoffFile, sessionId, state, toolName, toolInput
 function argumentValue(command, name) {
   const m = String(command || '').match(new RegExp(`(?:^|\\s)--${name}(?:[ =]\\s*)("([^"]*)"|'([^']*)'|[^\\s]+)`));
   return m ? (m[2] ?? m[3] ?? m[1]).trim() : '';
+}
+
+// The flag appears more than once: argumentValue reads the first value, the launcher reads the last one, so the call is refused instead.
+// Quotes and backslashes do not hide the flag: "--brief", '--brief' and \--brief count as one.
+function repeatedFlag(command, name) {
+  const plain = String(command || '').replace(/["'\\]/g, '');
+  return [...plain.matchAll(new RegExp(`(?:^|\\s)--${name}(?=[\\s=]|$)`, 'g'))].length > 1;
 }
 
 // The outcome of the last launcher call of this handoff, from the launcher's own journal (sessions.jsonl in the Jev log directory, with
@@ -229,9 +323,11 @@ export function handoffModeTools(toolName, toolInput, { cwd = '', sessionStateDi
   if (toolName === 'Read' || toolName === 'Grep' || toolName === 'Glob') return true;
   if (toolName === 'ToolSearch' || toolName === 'ListAgents' || toolName === 'SendMessage') return true;
   if (toolName === 'Bash' || toolName === 'PowerShell') {
-    if (!isLauncherCommand(input.command ?? '', env)) return false;
+    const command = input.command ?? '';
     const handoffState = state && typeof state === 'object' ? state : null;
-    const brief = argumentValue(input.command ?? '', 'brief');
+    const brief = handoffStrict(env)
+      ? launcherArgs(command, env, { cwd, shell: toolName === 'PowerShell' ? 'powershell' : 'bash' })?.brief
+      : (isLauncherCommand(command, env) && !repeatedFlag(command, 'brief') ? argumentValue(command, 'brief') : '');
     if (!handoffState?.handoff_path || !brief) return false;
     if (resolve(brief) !== resolve(String(handoffState.handoff_path))) return false;
     return launcherGate({ state: handoffState, logDir, now, env }).allow;
@@ -519,7 +615,7 @@ export function overrideUltragoalDenial({ stateDir, handoffFile, sessionId, data
       state = { ...state, successor_started: true }; // a start seen in the launcher's journal is kept in the state
       writeHandoffState(handoffFile, sessionId, state);
     }
-    const launcherCall = (toolName === 'Bash' || toolName === 'PowerShell') && isLauncherCommand(toolInput.command ?? '', env);
+    const launcherCall = (toolName === 'Bash' || toolName === 'PowerShell') && isLauncherCommand(toolInput.command ?? '', env, { cwd: String(data.cwd ?? ''), shell: toolName === 'PowerShell' ? 'powershell' : 'bash' });
     const permitted = handoffModeTools(toolName, toolInput, context);
     const unlockedLauncher = permitted && launcherCall && !locked;
     if (permitted && !unlockedLauncher) {

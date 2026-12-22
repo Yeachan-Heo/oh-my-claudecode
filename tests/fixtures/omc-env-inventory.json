@@ -470,6 +470,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_SESSION_STRICT",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_STATE_OMIT_IDS",
       "class": "public"
     },
