@@ -44,6 +44,7 @@ import {
   teamWorkspaceHash,
 } from "./state-paths.js";
 import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
+import { replanStateAnchor } from "../features/replan-hints/config.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
 import {
   loadTeamRoutingState,
@@ -11821,7 +11822,7 @@ export async function shutdownTeamV2(
   const result = await shutdownTeamState(teamName, cwd, options);
   if (result.outcome === "cleaned") {
     const { releaseTeamStartOf } = await import("../features/usage-ledger/index.js");
-    await releaseTeamStartOf(getOmcRoot(cwd), teamName);
+    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), teamName);
   }
   return result;
 }

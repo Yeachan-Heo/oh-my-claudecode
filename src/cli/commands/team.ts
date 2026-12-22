@@ -22,6 +22,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec } from '../tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { replanStateAnchor } from '../../features/replan-hints/config.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
 const RESERVED_TEAM_SUBCOMMANDS = new Set(['list', 'ls', 'resume', 'logs', 'attach']);
@@ -862,7 +863,8 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   // starts (team.roleRouting can send a worker to another CLI). The reservation is alive from its admission and is released when
   // the start fails or when the team is shut down (shutdownTeamV2).
   const { admitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
-  const stateRoot = getOmcRoot(cwd);
+  // Same state root as the shutdown (below) and the hook: a start from a subdirectory reserves at the repo root.
+  const stateRoot = getOmcRoot(replanStateAnchor(cwd));
   const { plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
   const spend = await admitTeamStartOf(stateRoot, {
     agentTypes: [...plan.startupAssignments.values()].map((assignment) => assignment.agentType),
@@ -1026,7 +1028,7 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
   if (!config) {
     // With the state gone, no shutdown is left to release the team's spend reservation.
     const { releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
-    await releaseTeamStartOf(getOmcRoot(cwd), teamName);
+    await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), teamName);
     console.log(`No team state found for ${teamName}`);
     return;
   }
