@@ -2035,6 +2035,8 @@ async function main() {
         ...advisories,
         await whatsNewNoticeMessage(),
         beads,
+        // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
+        referencesMessage(rawDirectory),
       ].filter(Boolean));
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({

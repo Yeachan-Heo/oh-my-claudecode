@@ -181,6 +181,39 @@ describe('project references: session block and @alias mentions', () => {
     expect(output.hookSpecificOutput.additionalContext).toContain('[OMC REFERENCES]');
   });
 
+  it('starts the clone outside a git repository and lists the repository once it exists', async () => {
+    const url = makeRemote();
+    writeUser({ r: { repository: url, branch: 'main', description: 'remote docs' } });
+    const cache = referenceCacheDir(url, 'main');
+    const runSessionStart = () => spawnSync(process.execPath, [sessionStart], {
+      cwd: project,
+      encoding: 'utf8',
+      timeout: 30000,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'refs-bg', cwd: project }),
+      env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'claude') },
+    });
+    runSessionStart();
+    for (let i = 0; i < 300 && !existsSync(join(cache, 'README')); i += 1) {
+      await new Promise((done) => setTimeout(done, 100));
+    }
+    expect(existsSync(join(cache, 'README'))).toBe(true);
+    const result = runSessionStart();
+    expect(JSON.parse(result.stdout.trim()).hookSpecificOutput.additionalContext).toContain(`@r: ${cache}`);
+  }, 60000);
+
+  it('keeps the mention next to a keyword prompt', () => {
+    writeProject({ docs: { path: '../d', description: 'api docs' } });
+    const result = spawnSync(process.execPath, [keywordDetector], {
+      cwd: project,
+      encoding: 'utf8',
+      timeout: 30000,
+      input: JSON.stringify({ prompt: 'ralph porównaj z @docs/a.ts', cwd: project, session_id: 'refs' }),
+      env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'claude') },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout.trim()).hookSpecificOutput.additionalContext).toContain(`@docs = ${join(project, 'd')}`);
+  });
+
   it('reaches the keyword detector output for a mention', () => {
     writeProject({ docs: { path: '../d', description: 'api docs' } });
     const result = spawnSync(process.execPath, [keywordDetector], {
