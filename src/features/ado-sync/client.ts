@@ -14,6 +14,13 @@ const MAX_RETRIES = 3;
 const BACKOFF_MS = 1000;
 const MAX_RETRY_AFTER_MS = 60_000;
 const JSON_PATCH = 'application/json-patch+json';
+const CONTINUATION_HEADER = 'x-ms-continuationtoken';
+
+/** The parsed body of a 2xx response and its headers. */
+interface Exchange {
+  body: unknown;
+  headers: Headers;
+}
 
 export class AdoError extends Error {
   /** The HTTP status, or null when no response arrived. */
@@ -102,6 +109,11 @@ export class AdoClient {
 
   /** A request, with the retries of its kind. The body of a 2xx response is parsed as JSON. */
   async send(request: AdoRequest): Promise<unknown> {
+    return (await this.exchange(request)).body;
+  }
+
+  /** The body and the headers of a 2xx response, with the retries of the request's kind. */
+  private async exchange(request: AdoRequest): Promise<Exchange> {
     const attempts = readsOnly(request) ? MAX_RETRIES + 1 : 1;
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -114,7 +126,7 @@ export class AdoClient {
     }
   }
 
-  private async once(request: AdoRequest): Promise<unknown> {
+  private async once(request: AdoRequest): Promise<Exchange> {
     const query = new URLSearchParams({ 'api-version': API_VERSION, ...(request.query ?? {}) });
     const url = `${this.connection.baseUrl}${request.path}?${query.toString()}`;
     const headers: Record<string, string> = {
@@ -125,6 +137,7 @@ export class AdoClient {
     const where = `${request.method} ${request.path}`;
 
     let response: Response;
+    let text: string;
     try {
       response = await fetch(url, {
         method: request.method,
@@ -132,32 +145,44 @@ export class AdoClient {
         body: request.body === undefined ? undefined : JSON.stringify(request.body),
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
+      text = await response.text();
     } catch (error) {
       throw new AdoError(`request failed: ${where}: ${error instanceof Error ? error.message : String(error)}`, null);
     }
-    const text = await response.text();
     if (!response.ok) {
       const retryAfter = retryAfterOf(response.headers.get('retry-after'));
       const hint = retryAfter === null ? '' : `, Retry-After ${retryAfter / 1000} s`;
       throw new AdoError(`ADO ${response.status} for ${where}${hint}`, response.status, retryAfter);
     }
     try {
-      return JSON.parse(text) as unknown;
+      return { body: JSON.parse(text) as unknown, headers: response.headers };
     } catch {
       throw new AdoError(`unreadable response for ${where}`, response.status);
     }
   }
 
-  /** The team projects of the organization (or of the server). */
+  /** The team projects of the organization (or of the server), every page: the service names the next page in the continuation header. */
   async projects(): Promise<string[]> {
-    const body = await this.send({ method: 'GET', path: '/_apis/projects' });
-    const value = (body as { value?: unknown } | null)?.value;
-    if (!Array.isArray(value)) throw new AdoError('unreadable project list', 200);
-    return value.map((project) => {
-      const name = (project as { name?: unknown } | null)?.name;
-      if (typeof name !== 'string') throw new AdoError('unreadable project list', 200);
-      return name;
-    });
+    const names: string[] = [];
+    let token: string | null = null;
+    for (;;) {
+      const { body, headers }: Exchange = await this.exchange({
+        method: 'GET',
+        path: '/_apis/projects',
+        ...(token === null ? {} : { query: { continuationToken: token } }),
+      });
+      const value = (body as { value?: unknown } | null)?.value;
+      if (!Array.isArray(value)) throw new AdoError('unreadable project list', 200);
+      for (const project of value) {
+        const name = (project as { name?: unknown } | null)?.name;
+        if (typeof name !== 'string') throw new AdoError('unreadable project list', 200);
+        names.push(name);
+      }
+      const next = headers.get(CONTINUATION_HEADER);
+      if (next === null || next === '') return names;
+      if (next === token) throw new AdoError('unreadable project list: the continuation token repeats', 200);
+      token = next;
+    }
   }
 
   /** A new Task with this title, in the initial state of the process template. */

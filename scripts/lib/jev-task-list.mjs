@@ -322,6 +322,9 @@ const cut = (text, max) => {
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 };
 
+// The text the list keeps for a text: trimmed, masked and cut as the list saves it. A key taken from it is the key of the task the list holds.
+export const listTextOf = (text) => cut(text, CONTENT_MAX);
+
 // A model sometimes sends an array argument of an MCP tool as a JSON string.
 function arrayOf(value) {
   if (Array.isArray(value)) return value;

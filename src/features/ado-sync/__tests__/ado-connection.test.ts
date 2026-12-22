@@ -5,8 +5,10 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tasksCommand } from '../../../cli/commands/tasks.js';
+import { AdoClient } from '../client.js';
+import type { AdoConnection } from '../config.js';
 import { type FakeAdo, startFakeAdo } from './fake-ado.js';
 
 const PAT = 'pat-under-test-0123456789';
@@ -61,6 +63,45 @@ afterEach(async () => {
 });
 
 describe('omc tasks ado projects', () => {
+  it('lists the projects of every page, following the continuation token of the service', async () => {
+    await server.close();
+    server = await startFakeAdo((request) => {
+      if (request.path !== '/_apis/projects') return undefined;
+      if (request.query.get('continuationToken') === 'page-2') return { status: 200, json: { count: 1, value: [{ name: 'Gamma' }] } };
+      return { status: 200, headers: { 'x-ms-continuationtoken': 'page-2' }, json: { count: 2, value: [{ name: 'Alpha' }, { name: 'Beta' }] } };
+    });
+
+    const result = await tasksCommand(['ado', 'projects'], { cwd: CWD, processEnv: processEnv() });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('Gamma');
+    expect(server.requests.filter((request) => request.path === '/_apis/projects')).toHaveLength(2);
+  });
+
+  it('answers a response body that cannot be read with a refusal of the request, not with the raw error', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: () => Promise.reject(new Error('socket hang up')),
+    } as unknown as Response);
+    const connection: AdoConnection = {
+      baseUrl: server.url,
+      pat: PAT,
+      stateMap: { pending: 'New', in_progress: 'Active', completed: 'Closed' },
+      reconcileInterval: 10,
+    };
+    try {
+      await expect(new AdoClient(connection).createTask('Alpha', 'Task')).rejects.toMatchObject({
+        name: 'AdoError',
+        status: null,
+        message: expect.stringContaining('request failed: POST /Alpha/_apis/wit/workitems/$Task'),
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it('prints the projects of the organization, one name per line, and sends the token only as the basic credential', async () => {
     const result = await tasksCommand(['ado', 'projects'], { cwd: CWD, processEnv: processEnv() });
 
