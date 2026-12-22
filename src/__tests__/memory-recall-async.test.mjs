@@ -254,6 +254,57 @@ describe('memory recall delivered in the background (OMC_MEMORY_RECALL_DELIVERY=
     expect(additionalContextOf(runPostTool(cwd, 'once-1', env).stdout)).not.toContain('wiki:deploy-steps');
   });
 
+  it('does not deliver an item the state already holds as injected, and delivers the other items', () => {
+    const cwd = tempDir('recall-async-dedupe-');
+    writePage(cwd, {
+      filename: 'deploy.md',
+      content: 'Deploy stary tekst.',
+      frontmatter: {
+        title: 'Deploy', tags: [], created: '2026-12-01T00:00:00.000Z', updated: '2026-12-01T00:00:00.000Z',
+        sources: [], links: [], category: 'decision', confidence: 'high', schemaVersion: 1,
+        recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00',
+      },
+    });
+    // The synchronous part of this prompt injects the page, and the state records it as injected in this turn.
+    const sync = runHook(recallPayload(cwd, 'dedupe-1', 'jak ustaliliśmy wcześniej, kiedy robimy deploy?'), { OMC_MEMORY_RECALL: 'on' });
+    expect(additionalContextOf(sync.stdout)).toContain('czwartek');
+    // A worker that settled late left a handle with that page and with a new note.
+    const handle = bridge.recallHandlePath(cwd, 'dedupe-1');
+    mkdirSync(dirname(handle), { recursive: true });
+    writeFileSync(handle, JSON.stringify({
+      runId: 'run-dedupe', pid: null, procStart: null, startedAt: new Date().toISOString(), settledAt: new Date().toISOString(),
+      items: [
+        { id: 'wiki:deploy', sha256: 'stary', preview: 'Deploy stary tekst.', text: 'Deploy stary tekst.' },
+        { id: 'wiki:kawa', sha256: 'nowy', preview: 'Nowa notatka o kawie.', text: 'Nowa notatka o kawie.' },
+      ],
+    }));
+    const env = asyncEnv(fakeClaude(cwd, { seconds: 0, ids: [] }));
+    const delivered = additionalContextOf(runPostTool(cwd, 'dedupe-1', env).stdout);
+    expect(delivered).toContain('Nowa notatka o kawie.');
+    expect(delivered).not.toContain('Deploy stary tekst.');
+  });
+
+  it('answers with the synchronous part and the worker item together when the worker settles in the wait', () => {
+    const cwd = tempDir('recall-async-both-');
+    writePage(cwd, {
+      filename: 'deploy.md',
+      content: 'Deploy notes.',
+      frontmatter: {
+        title: 'Deploy', tags: [], created: '2026-12-01T00:00:00.000Z', updated: '2026-12-01T00:00:00.000Z',
+        sources: [], links: [], category: 'decision', confidence: 'high', schemaVersion: 1,
+        recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00',
+      },
+    });
+    writeRollbackPage(cwd);
+    // The synchronous part finds the deploy page; the worker, given time by the wait, selects only the rollback page.
+    const env = { ...asyncEnv(fakeClaude(cwd, { seconds: 0, ids: ['wiki:deploy-rollback'] })), OMC_RECALL_WAIT_MS: '5000' };
+    const hook = runHook(recallPayload(cwd, 'both-1', 'jak ustaliliśmy wcześniej, kiedy robimy deploy?'), env);
+    expect(hook.status).toBe(0);
+    const context = additionalContextOf(hook.stdout);
+    expect(context).toContain('czwartek');
+    expect(context).toContain('Procedura cofnięcia wdrożenia po błędzie');
+  });
+
   it('leaves the delivery to the main thread: a PostToolUse of a subagent does not take it', async () => {
     const cwd = tempDir('recall-async-agent-');
     writeRollbackPage(cwd);
