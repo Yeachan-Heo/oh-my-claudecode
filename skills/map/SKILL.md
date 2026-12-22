@@ -84,6 +84,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A brief is vague | `sharpen`; playback before starting: `in-your-own-words` |
 | A reply was too dense | `bro` |
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
+| A prompt, skill or spec must shrink for a model reader without losing rules | `compress-file` (manual: `/oh-my-claudecode:compress-file`) |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
 | Reference pages need their pattern and structure taken apart | `content-anatomy` |
 | The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` |
