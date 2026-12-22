@@ -67,6 +67,20 @@ export function appendEvent(db: EventsDb, event: ObservationEvent): void;
 /** Observations, newest first. */
 export function observationRows(db: EventsDb, limit?: number): ObservationRow[];
 
+/** Observations whose `files` list has `file` as one entry, newest first. */
+export function observationRowsForFile(db: EventsDb, file: string, limit?: number): ObservationRow[];
+
+/** Stores one observation and returns its id. */
+export function insertObservation(
+  db: EventsDb,
+  session: string,
+  ts: number,
+  observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
+): number;
+
+/** The mem id of a row of the mem index: the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. */
+export function memRowId(kind: string, reference: string, position: number): string;
+
 /** Summaries, newest first. */
 export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];
 
