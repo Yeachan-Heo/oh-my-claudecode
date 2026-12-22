@@ -24,6 +24,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { getClaudeConfigDir } from './config-dir.mjs';
+import { hardenWindowsExeSearch } from './windows-search.mjs';
 
 const DAY_MS = 86_400_000;
 
@@ -273,6 +274,7 @@ export async function ownerStats(file) {
 
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 if (isMain) {
+  hardenWindowsExeSearch();
   const args = process.argv.slice(2);
   if (args.length === 2 && args[0] === '--stats') {
     transcriptStats(args[1]).then(
