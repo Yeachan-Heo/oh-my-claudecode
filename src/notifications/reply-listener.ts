@@ -55,7 +55,6 @@ import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js"
 import {
   lookupByMessageId,
   lookupBySessionId,
-  loadAllMappings,
   lockRegistryIfEmpty,
   removeMessagesByPane,
   pruneStale,
@@ -614,16 +613,11 @@ function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig
 }
 
 /**
- * The session a routed message goes to: the session of a session route, or for a pane route the session of the pane's
- * latest registry entry. Undefined when the registry names none.
+ * The disposition of a message accepted into a route. Only a session route names its session: the latest registry entry
+ * of a pane may belong to an earlier session in that pane, so a pane route leaves its waiting entry to match by pane.
  */
-function routeSession(match: RouteMatch): string | undefined {
-  return match.route.target.session ?? loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === match.paneId)?.sessionId;
-}
-
-/** The disposition of a message accepted into a route: the session it goes to when known, and the pane it injects into. */
 export function routeDisposition(match: RouteMatch): InboundDisposition {
-  return { accepted: true, sessionId: routeSession(match), paneId: match.paneId };
+  return { accepted: true, sessionId: match.route.target.session, paneId: match.paneId };
 }
 
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
@@ -678,16 +672,42 @@ async function handleAdapterMessage(
   const decision = decideAdapterMessage(message, {
     routes: config.routes ?? [],
     allowed: (platform, senderId) => senderAllowed(platform, senderId),
-    firstSeen: (platform, messageId) => !adapterDeduper.has(adapterMessageKey(platform, messageId)),
+    firstSeen: (platform, messageId) => !adapterDeduper.pending(adapterMessageKey(platform, messageId)),
     lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
     paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
   });
-  // Remembered only when its action did not fail, so a redelivered message whose injection failed is tried again.
+  if (decision.action === "drop" && decision.reason === "duplicate") return { accepted: false };
+  // An action holds its message in flight: a copy that arrives before the action ends is a duplicate. A drop holds nothing.
+  if (decision.action !== "drop") adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
+  let result: AdapterActionResult;
+  try {
+    result = await actOnAdapterDecision(message, decision, config, state, rateLimiter);
+  } catch (error) {
+    recordAdapterMessage(adapterDeduper, message, "failed");
+    throw error;
+  }
+  recordAdapterMessage(adapterDeduper, message, result.outcome);
+  return result.disposition;
+}
+
+/** What the action of a decided adapter message ended with: the outcome that settles the message, and its disposition. */
+interface AdapterActionResult {
+  outcome: AdapterMessageOutcome;
+  disposition: InboundDisposition;
+}
+
+/** Perform the action of a decided adapter message. A failed action reports the outcome that releases the message. */
+async function actOnAdapterDecision(
+  message: InboundMessage,
+  decision: ReturnType<typeof decideAdapterMessage>,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<AdapterActionResult> {
   let outcome: AdapterMessageOutcome = "handled";
   let disposition: InboundDisposition = { accepted: false };
   switch (decision.action) {
     case "drop":
-      if (decision.reason === "duplicate") return { accepted: false };
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
       if (decision.reason === "sender-not-allowed") {
         const adapter = platformAdapter(message.platform);
@@ -702,12 +722,13 @@ async function handleAdapterMessage(
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
       break;
     case "route":
-      if (routeInbound(message, config)) {
-        disposition = routeDisposition(decision.match);
-      } else {
+      if (!routeInbound(message, config)) {
         log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
         outcome = "failed";
+        break;
       }
+      // A message the activation keeps as context is queued but not accepted: no waiting entry is made for it.
+      if (chatRouting().activation.injects(decision.match, message)) disposition = routeDisposition(decision.match);
       break;
     case "reply": {
       const { mapping } = decision;
@@ -736,8 +757,7 @@ async function handleAdapterMessage(
       break;
     }
   }
-  recordAdapterMessage(adapterDeduper, message, outcome);
-  return disposition;
+  return { outcome, disposition };
 }
 
 const ROUTE_PLATFORM_LABEL: Record<string, string> = {

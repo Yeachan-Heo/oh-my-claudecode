@@ -18,6 +18,7 @@ const DEDUP_LIMIT = 5000;
 /** Remembers message keys for a while, so a redelivered message is injected once. */
 export class MessageDeduper {
   private readonly remembered = new Map<string, number>();
+  private readonly inFlight = new Set<string>();
 
   constructor(
     private readonly ttlMs = DEDUP_TTL_MS,
@@ -29,6 +30,22 @@ export class MessageDeduper {
   has(key: string): boolean {
     const rememberedAt = this.remembered.get(key);
     return rememberedAt !== undefined && this.now() - rememberedAt < this.ttlMs;
+  }
+
+  /** True when `key` is remembered or its action is in flight: a copy of the message is then a duplicate. */
+  pending(key: string): boolean {
+    return this.inFlight.has(key) || this.has(key);
+  }
+
+  /** Mark `key` as in flight: its action is running, so a copy that arrives before it ends is a duplicate. */
+  reserve(key: string): void {
+    this.inFlight.add(key);
+  }
+
+  /** End the action on `key`: remembered when the action did not fail, released otherwise. */
+  settle(key: string, outcome: AdapterMessageOutcome): void {
+    this.inFlight.delete(key);
+    if (outcome === "handled") this.remember(key);
   }
 
   /** Remember `key` from now on; the oldest keys go first once the limit is reached. */
@@ -102,7 +119,7 @@ export type AdapterDecision =
 export interface AdapterInboundContext {
   routes: readonly ReplyRoute[];
   allowed(platform: string, senderId: string): boolean;
-  /** True when the message is not handled yet, i.e. not remembered. Only the caller's remember step writes. */
+  /** True when the message is neither remembered nor in flight: a copy that is not first is a duplicate. */
   firstSeen(platform: string, messageId: string): boolean;
   /** The notification a message replies to, from the session registry. */
   lookupReply(platform: string, messageId: string): SessionMapping | null;
@@ -127,13 +144,13 @@ export function decideAdapterMessage(message: InboundMessage, context: AdapterIn
 export type AdapterMessageOutcome = "handled" | "failed";
 
 /**
- * Remember a message once its action did not fail. A failed action (injection refused, rate limit, route not queued)
- * leaves the message unremembered, so a redelivery is tried again rather than dropped as a duplicate.
+ * End the action on a message. It is remembered once its action did not fail. A failed action (injection refused, rate
+ * limit, route not queued, or an exception) releases it, so a redelivery is tried again rather than dropped as a duplicate.
  */
 export function recordAdapterMessage(
   deduper: MessageDeduper,
   message: InboundMessage,
   outcome: AdapterMessageOutcome,
 ): void {
-  if (outcome === "handled") deduper.remember(adapterMessageKey(message.platform, message.messageId));
+  deduper.settle(adapterMessageKey(message.platform, message.messageId), outcome);
 }
