@@ -102,6 +102,8 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(p.rescue).toEqual({ mode: 'off', threshold: 2, advisorLimit: 2 });
     expect(p.guard.blockedCommands).toContain('provider-worker');
     expect(p.guard.blockedCommands).toContain('provider-slot-hold');
+    // The local service command stops the model server of every worker of the profile: a worker must not run it.
+    expect(p.guard.blockedCommands).toContain('provider-local-service');
   });
 
   it('tuned non-default values are fixtures: a profile with them loads and keeps them', () => {

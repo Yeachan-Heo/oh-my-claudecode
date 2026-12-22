@@ -400,6 +400,8 @@ export interface TeamManifestV2 {
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: 'disabled' | 'detached' | 'named';
+  /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
+  pr_flow_base_branch?: string;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
@@ -503,6 +505,8 @@ export interface TeamConfig {
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: 'disabled' | 'detached' | 'named';
+  /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
+  pr_flow_base_branch?: string;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
   hud_pane_id: string | null;
