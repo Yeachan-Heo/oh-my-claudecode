@@ -80,6 +80,33 @@ describe('omc tasks events', () => {
     expect(JSON.parse(result.stderr ?? '').code).toBe('events_journal_truncated');
   });
 
+  it('export honors --since: it writes the records after the checkpoint', async () => {
+    const lines: string[] = [];
+    const result = await events(['export'], { since: '5', write: (text: string) => lines.push(text) });
+
+    expect(result.code).toBe(0);
+    expect(seqsOf(lines)).toEqual([6, 7, 8]);
+  });
+
+  it('export ends with code 0 when the reader closes the pipe while a batch waits for drain', async () => {
+    const logs = join(TMP, 'epipe-export-logs');
+    const exportEnv = env({ OMC_TASK_LIST_LOG_DIR: logs, OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' });
+    L.recordListCall(
+      { session_id: 'epipe-export-session', tool_name: LIST_TOOL, tool_input: { items: [{ content: 'task 1', status: 'pending' }] }, tool_use_id: 'epipe-export-1' },
+      exportEnv,
+    );
+    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((() => false) as unknown as typeof process.stdout.write);
+    try {
+      const running = events(['export'], { processEnv: exportEnv });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      process.stdout.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      const result = await running;
+      expect(result.code).toBe(0);
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
   it('export waits for stdout to drain when the stream applies backpressure between batches', async () => {
     const logs = join(TMP, 'backpressure-logs');
     for (let n = 1; n <= 2; n += 1) {
@@ -237,6 +264,37 @@ describe('omc tasks events export with an unreadable record in the middle of the
     expect(result.code).toBe(2);
     expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 2 });
     expect(existsSync(join(CWD, 'hole.jsonl'))).toBe(false);
+  });
+});
+
+describe('omc tasks events with a record missing from the middle of the journal', () => {
+  const missingLogs = () => join(TMP, 'missing-logs');
+
+  beforeAll(() => {
+    for (let n = 1; n <= 3; n += 1) {
+      L.recordListCall(
+        { session_id: 'missing-session', tool_name: LIST_TOOL, tool_input: { items: Array.from({ length: n }, (_, i) => ({ content: `task ${i + 1}`, status: 'pending' })) }, tool_use_id: `missing-${n}` },
+        env({ OMC_TASK_LIST_LOG_DIR: missingLogs(), OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      );
+    }
+    rmSync(join(missingLogs(), 'journal', '000000000002.json'));
+  });
+
+  it('tail prints the records before the gap and exits 2 with events_journal_hole', async () => {
+    const lines: string[] = [];
+    const result = await events(['tail'], { processEnv: env({ OMC_TASK_LIST_LOG_DIR: missingLogs() }), write: (text: string) => lines.push(text) });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 2 });
+    expect(seqsOf(lines)).toEqual([1]);
+  });
+
+  it('export refuses the whole journal with the same hole and writes no file', async () => {
+    const result = await events(['export', 'missing.jsonl'], { processEnv: env({ OMC_TASK_LIST_LOG_DIR: missingLogs() }) });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 2 });
+    expect(existsSync(join(CWD, 'missing.jsonl'))).toBe(false);
   });
 });
 

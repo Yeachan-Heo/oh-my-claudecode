@@ -1202,9 +1202,13 @@ export function readJournal(since, limit, env = process.env) {
   for (const name of names) {
     if (numberOf(name) <= since) continue;
     if (records.length >= limit) break;
-    // The numbers run without a gap on disk. A number above the next one is a record that a parallel append numbered first and is still linking
-    // (the listing is not a snapshot): the batch stops before it and the next read returns it. Pruning removes only the oldest records.
-    if (numberOf(name) !== next) break;
+    // A number the listing does not show is a write in flight when it is above the head read before the listing: the batch stops before it, and
+    // the next read returns it. At or below the head it is gone for good (removed, or a partly restored journal): a hole, as an unreadable record is.
+    if (numberOf(name) !== next) {
+      if (next > head) break;
+      if (records.length === 0) return { truncated: true, since, floor: numberOf(name), head: top, records: [] };
+      return { truncated: false, since, floor, head: top, records, hole: next };
+    }
     next += 1;
     const { record } = readRecord(join(dir, name));
     if (!record) {

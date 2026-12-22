@@ -300,15 +300,29 @@ describe('retention of the event journal', () => {
     expect(L.readJournal(50, 100, environment)).toMatchObject({ truncated: false, since: 50, floor: 0, head: 50, records: [] });
   });
 
-  it('stops a read before a number that is not on disk yet, and returns it with the next read', () => {
+  it('stops a read before a number above the head that is not on disk yet (seq=3), and returns it with the next read', () => {
     const c = fresh();
-    seedJournal(c, 5, [1, 2, 3, 5]);
+    // the head is 3: number 4 is being linked, so the listing stops before it
+    seedJournal(c, 3, [1, 2, 3, 5]);
     const environment = envFor(c);
 
+    expect(L.readJournal(0, 100, environment)).toMatchObject({ truncated: false, head: 5, records: [{ seq: 1 }, { seq: 2 }, { seq: 3 }] });
+    expect(L.readJournal(0, 100, environment).hole).toBeUndefined();
     expect(L.readJournal(3, 100, environment)).toMatchObject({ truncated: false, since: 3, head: 5, records: [] });
 
     seedJournal(c, 5, [1, 2, 3, 4, 5]);
     expect(L.readJournal(3, 100, environment).records.map((r) => r.seq)).toEqual([4, 5]);
+  });
+
+  it('reports a number at or below the head that is missing as a hole, not as a write in flight (seq=5)', () => {
+    const c = fresh();
+    // the head is 5: number 4 cannot be in flight, so it is gone for good
+    seedJournal(c, 5, [1, 2, 3, 5]);
+    const environment = envFor(c);
+
+    expect(L.readJournal(0, 100, environment)).toMatchObject({ truncated: false, head: 5, hole: 4 });
+    expect(L.readJournal(0, 100, environment).records.map((r) => r.seq)).toEqual([1, 2, 3]);
+    expect(L.readJournal(3, 100, environment)).toMatchObject({ truncated: true, since: 3, floor: 5, records: [] });
   });
 
   it('keeps reading from the oldest record that a row floor leaves', () => {

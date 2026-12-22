@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { request, type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import { startTaskEventsServer, type TaskEventsServer } from '../../lib/task-eve
 // The directory listing of the journal is counted, so an idle stream that polls is visible.
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual, readdirSync: vi.fn(actual.readdirSync) };
+  return { ...actual, readdirSync: vi.fn(actual.readdirSync), lstatSync: vi.fn(actual.lstatSync) };
 });
 
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
@@ -66,12 +66,13 @@ afterAll(async () => {
 
 describe('omc tasks events serve: idle streams', () => {
   it('does not list the journal directory on every poll of a stream that has nothing new', async () => {
+    const beforeOpen = vi.mocked(readdirSync).mock.calls.length;
     const stream = await open(server.port, '/v0/tasks/events:watch?since=2');
     expect(stream.status).toBe(200);
     await sleep(100);
     const listed = vi.mocked(readdirSync).mock.calls.length;
-    // The control: the watch listed the journal before it answered, so the mock does see the listings of this path.
-    expect(vi.mocked(readdirSync).mock.calls.filter(([dir]) => String(dir).endsWith('journal'))).not.toHaveLength(0);
+    // The control: the watch listed the journal while it opened, so the mock sees the listings of this path (the calls before the open are not counted).
+    expect(vi.mocked(readdirSync).mock.calls.slice(beforeOpen).filter(([dir]) => String(dir).endsWith('journal'))).not.toHaveLength(0);
 
     // Two poll intervals (POLL_MS is one second) with no new record.
     await sleep(2200);
@@ -79,4 +80,50 @@ describe('omc tasks events serve: idle streams', () => {
     const journalListings = vi.mocked(readdirSync).mock.calls.slice(listed).filter(([dir]) => String(dir).endsWith('journal'));
     expect(journalListings).toHaveLength(0);
   }, 10_000);
+});
+
+describe('omc tasks events serve: a backlog', () => {
+  it('reads each record of a backlog once and sends all of it, to a reader that takes it slowly', async () => {
+    const processEnv = { ...env(), OMC_TASK_LIST_LOG_DIR: join(TMP, 'backlog-logs'), OMC_TASK_JOURNAL_RETAIN_ROWS: '0' };
+    const N = 1200;
+    const body = 'x'.repeat(1000);
+    for (let n = 1; n <= N; n += 1) {
+      L.recordListCall({ session_id: 'backlog-session', tool_name: LIST_TOOL, tool_input: { items: [{ content: `${body} ${n}`, status: 'pending' }] }, tool_use_id: `backlog-${n}` }, processEnv);
+    }
+    const backlog = await startTaskEventsServer({ env: processEnv, port: 0 });
+    try {
+      // the lstat of a record is its read: one per record the server reads from the journal
+      const before = vi.mocked(lstatSync).mock.calls.length;
+      const ids = await new Promise<number[]>((resolve, reject) => {
+        const got: number[] = [];
+        let rest = '';
+        const req = request({ host: '127.0.0.1', port: backlog.port, path: '/v0/tasks/events:watch?since=0', method: 'GET' }, (res: IncomingMessage) => {
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => {
+            const lines = (rest + chunk).split('\n');
+            rest = lines.pop() ?? '';
+            for (const line of lines) {
+              const match = /^id: (\d+)$/.exec(line);
+              if (match) got.push(Number(match[1]));
+            }
+            if (got.length >= N) {
+              req.destroy();
+              resolve(got);
+            }
+          });
+          // a slow reader: the response fills, and the server waits for its drain
+          res.pause();
+          setTimeout(() => res.resume(), 300);
+        });
+        req.on('error', (error) => { if ((error as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(error); });
+        req.end();
+      });
+      const reads = vi.mocked(lstatSync).mock.calls.slice(before).filter(([path]) => /\d{12}\.json$/.test(String(path))).length;
+      expect(ids).toEqual(Array.from({ length: N }, (_, i) => i + 1));
+      // each record once, plus the probe of the watch before the stream opened
+      expect(reads).toBeLessThanOrEqual(N + 2);
+    } finally {
+      await backlog.close();
+    }
+  }, 120_000);
 });

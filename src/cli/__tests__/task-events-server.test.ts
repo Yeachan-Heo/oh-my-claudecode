@@ -262,15 +262,19 @@ describe('omc tasks events serve', () => {
     try {
       const reader = await open(server.port, `/v0/tasks/events:watch?since=${from}`);
       expect(reader.status).toBe(200);
-      await waitFor(() => writes.length >= 1);
+      await waitFor(() => writes.length >= 3);
       await sleep(1200);
-      expect(writes).toHaveLength(1);
-      for (let i = 0; i < 100 && writes.length < 3; i += 1) {
+      // the batch of three is written whole; then nothing is read while the response is full
+      expect(writes).toHaveLength(3);
+      for (let n = 24; n <= 26; n += 1) save(n);
+      await sleep(1200);
+      expect(writes).toHaveLength(3);
+      for (let i = 0; i < 100 && writes.length < 6; i += 1) {
         stream?.emit('drain');
         await sleep(20);
       }
-      await waitFor(() => reader.text().includes(`id: ${from + 3}`));
-      expect(reader.text().match(/^id: \d+$/gm)).toEqual([`id: ${from + 1}`, `id: ${from + 2}`, `id: ${from + 3}`]);
+      await waitFor(() => reader.text().includes(`id: ${from + 6}`));
+      expect(reader.text().match(/^id: \d+$/gm)).toEqual(Array.from({ length: 6 }, (_, i) => `id: ${from + i + 1}`));
     } finally {
       spy.mockRestore();
     }

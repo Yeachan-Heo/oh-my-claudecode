@@ -12,6 +12,8 @@ const LIMIT_DEFAULT = 1000;
 const LIMIT_MAX = 10000;
 const STREAMS_MAX = 48;
 const POLL_MS = 1000;
+// The records a stream reads from the journal per batch: a backlog is read batch by batch, never whole.
+const DRAIN_BATCH = 500;
 const HEARTBEAT_MS_DEFAULT = 20_000;
 const RETRY_MS = 3000;
 const NUMBER_TEXT = /^\d{1,15}$/;
@@ -108,22 +110,24 @@ export async function startTaskEventsServer(options: TaskEventsServerOptions): P
     };
     const drain = (): void => {
       if (closed || paused) return;
-      const batch = readJournal(cursor, LIMIT_MAX, env);
+      const batch = readJournal(cursor, DRAIN_BATCH, env);
       if (batch.truncated) {
         res.write(`event: truncated\ndata: ${JSON.stringify({ code: 'events_journal_truncated', since: cursor, floor: batch.floor, head: batch.head })}\n\n`);
         finish();
         return;
       }
+      let room = true;
       for (const record of batch.records) {
-        const room = res.write(`id: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`);
+        room = res.write(`id: ${record.seq}\ndata: ${JSON.stringify(record)}\n\n`);
         cursor = record.seq;
-        // The rest of the batch is read again from the cursor once the response has drained.
-        if (!room) {
-          paused = true;
-          res.once('drain', resume);
-          return;
-        }
       }
+      // The whole batch is written. A response that reports full stops the reads until its drain; a full batch has more behind it: read on the next turn.
+      if (!room) {
+        paused = true;
+        res.once('drain', resume);
+        return;
+      }
+      if (batch.records.length === DRAIN_BATCH) setImmediate(drain);
     };
     const resume = (): void => {
       paused = false;
