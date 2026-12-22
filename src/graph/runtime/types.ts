@@ -277,7 +277,7 @@ export interface ProgressReporter {
 export type RuntimeProgressEvent =
   | { readonly type: "run_started"; readonly run_id: string; readonly goal: string }
   | { readonly type: "replayed"; readonly records: number; readonly epoch: number }
-  | { readonly type: "activation_started"; readonly node_id: string; readonly attempt_no: number }
+  | { readonly type: "activation_started"; readonly node_id: string; readonly attempt_no: number; readonly when?: "unavailable"; readonly skipped?: true }
   | { readonly type: "node_result"; readonly node_id: string; readonly outcome: "succeeded" | "failed" | "approved" | "denied" | "answered" | "expired" | "join_resolved" | "gated" }
   | { readonly type: "run_ended"; readonly terminal: "succeeded" | "failed" | "suspended"; readonly summary: string };
 

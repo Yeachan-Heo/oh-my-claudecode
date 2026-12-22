@@ -9,6 +9,8 @@
 import { request as httpsRequest, type RequestOptions } from "https";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
+import { createReadStream, statSync } from "fs";
+import { randomBytes } from "crypto";
 import type { Socket } from "net";
 import type {
   DiscordNotificationConfig,
@@ -28,6 +30,7 @@ import type {
 
 import {
   parseMentionAllowedMentions,
+  validateMention,
   validateSlackMention,
   validateSlackChannel,
   validateSlackUsername,
@@ -41,6 +44,8 @@ import {
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
+/** Idle limit for the answer to a document upload, which starts once the whole file is sent. */
+const DOCUMENT_RESPONSE_TIMEOUT_MS = 60_000;
 
 /** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
 const DISPATCH_TIMEOUT_MS = 15_000;
@@ -118,6 +123,15 @@ function getTelegramProxyUrl(): URL | undefined {
   }
 }
 
+/** Decodes a proxy URL credential; a bare '%' that is not an escape is kept as typed. */
+function decodeProxyCredential(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function createTelegramProxyConnection(
   proxyUrl: URL,
   timeoutMs: number = SEND_TIMEOUT_MS,
@@ -126,12 +140,17 @@ function createTelegramProxyConnection(
     _options: unknown,
     callback: (err: Error | null, socket?: Socket) => void,
   ) => {
-    const proxyHost = proxyUrl.hostname;
+    // URL.hostname keeps the brackets of an IPv6 literal; the socket needs them without.
+    const proxyHost = proxyUrl.hostname.replace(/^\[(.*)\]$/, "$1");
     const proxyPort = Number(
       proxyUrl.port || (proxyUrl.protocol === "https:" ? 443 : 80),
     );
     const connectSocket = proxyUrl.protocol === "https:"
-      ? tlsConnect({ host: proxyHost, port: proxyPort, servername: proxyHost })
+      ? tlsConnect({
+        host: proxyHost,
+        port: proxyPort,
+        servername: proxyHost.includes(":") ? undefined : proxyHost,
+      })
       : netConnect({ host: proxyHost, port: proxyPort });
 
     let tlsSocket: Socket | undefined;
@@ -152,7 +171,7 @@ function createTelegramProxyConnection(
     connectSocket.once(proxyUrl.protocol === "https:" ? "secureConnect" : "connect", () => {
       const auth = proxyUrl.username || proxyUrl.password
         ? `Proxy-Authorization: Basic ${Buffer.from(
-            `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`,
+            `${decodeProxyCredential(proxyUrl.username)}:${decodeProxyCredential(proxyUrl.password)}`,
           ).toString("base64")}\r\n`
         : "";
       connectSocket.write(
@@ -199,14 +218,16 @@ function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
   timeoutMs: number = SEND_TIMEOUT_MS,
+  method: "sendMessage" | "sendDocument" = "sendMessage",
+  contentType = "application/json",
 ): RequestOptions {
   const options: RequestOptions = {
     hostname: TELEGRAM_API_HOST,
-    path: `/bot${botToken}/sendMessage`,
+    path: `/bot${botToken}/${method}`,
     method: "POST",
     family: 4, // Force IPv4 - fetch/undici has IPv6 issues on some systems
     headers: {
-      "Content-Type": "application/json",
+      "Content-Type": contentType,
       "Content-Length": bodyLength,
     },
     timeout: timeoutMs,
@@ -227,11 +248,13 @@ function telegramRequestOptions(
  */
 function composeDiscordContent(
   message: string,
-  mention: string | undefined,
+  rawMention: string | undefined,
 ): {
   content: string;
   allowed_mentions: { parse: string[]; users?: string[]; roles?: string[] };
 } {
+  // Re-validate here: callers may pass a mention that never went through config.ts.
+  const mention = validateMention(rawMention);
   const mentionParsed = parseMentionAllowedMentions(mention);
   const allowed_mentions = {
     parse: [] as string[], // disable implicit @everyone/@here
@@ -547,6 +570,161 @@ export async function sendTelegram(
   }
 }
 
+/** Largest file the Bot API accepts through sendDocument. */
+const TELEGRAM_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024;
+
+export interface TelegramDocumentInput {
+  /** Absolute path of a regular file; the caller has checked that it lies inside the project. */
+  filePath: string;
+  /** Name shown in the chat. Quotes and line breaks are replaced. */
+  fileName: string;
+  caption?: string;
+}
+
+/**
+ * Send a file to a Telegram chat with sendDocument. The file is streamed from disk as multipart/form-data, so it is
+ * never held in memory. Each refusal (configuration, token, not a regular file, over the Bot API limit) sends no request.
+ * Error texts never contain the bot token.
+ */
+export async function sendTelegramDocument(
+  config: TelegramNotificationConfig,
+  input: TelegramDocumentInput,
+): Promise<NotificationResult> {
+  const fail = (error: string): NotificationResult => ({
+    platform: "telegram",
+    success: false,
+    error: config.botToken ? error.split(config.botToken).join("****") : error,
+  });
+
+  if (!config.enabled || !config.botToken || !config.chatId) {
+    return { platform: "telegram", success: false, error: "Not configured" };
+  }
+  if (!validateTelegramToken(config.botToken)) {
+    return { platform: "telegram", success: false, error: "Invalid bot token format" };
+  }
+
+  let size: number;
+  try {
+    const stats = statSync(input.filePath);
+    if (!stats.isFile()) return fail("Not a regular file");
+    if (stats.size > TELEGRAM_MAX_DOCUMENT_BYTES) return fail("File is larger than 50 MiB");
+    size = stats.size;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+    return fail(`Cannot read file (${code})`);
+  }
+
+  const boundary = `omc${randomBytes(16).toString("hex")}`;
+  const safeName = input.fileName.replace(/["\r\n]/g, "_");
+  const fieldPart = (name: string, value: string): string =>
+    `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+  const head = Buffer.from(
+    fieldPart("chat_id", config.chatId) +
+      (input.caption ? fieldPart("caption", input.caption) : "") +
+      `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeName}"\r\n` +
+      "Content-Type: application/octet-stream\r\n\r\n",
+    "utf-8",
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, "utf-8");
+
+  return new Promise<NotificationResult>((resolve) => {
+    let settled = false;
+    let fileSent = false;
+
+    const req = httpsRequest(
+      telegramRequestOptions(
+        head.length + size + tail.length,
+        config.botToken,
+        SEND_TIMEOUT_MS,
+        "sendDocument",
+        `multipart/form-data; boundary=${boundary}`,
+      ),
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf-8");
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            let messageId: string | undefined;
+            try {
+              const body = JSON.parse(text);
+              if (body?.result?.message_id !== undefined) messageId = String(body.result.message_id);
+            } catch {
+              // Non-fatal: the file was sent, only the message id is lost
+            }
+            finish({ platform: "telegram", success: true, messageId });
+            return;
+          }
+          let description: string | undefined;
+          try {
+            const body = JSON.parse(text);
+            if (typeof body?.description === "string") description = body.description;
+          } catch {
+            // Keep the status line only
+          }
+          finish(fail(`HTTP ${res.statusCode}${description ? `: ${description}` : ""}`));
+        });
+      },
+    );
+
+    // Every path that ends the upload stops the file read too, so a failed request does not leave the file open.
+    // `end` is the last byte, inclusive. An empty file has none: end 0 reads at most one byte, and the size check catches it.
+    const fileStream = createReadStream(input.filePath, { start: 0, end: Math.max(size - 1, 0) });
+    let readBytes = 0;
+    fileStream.on("data", (chunk: Buffer | string) => {
+      readBytes += Buffer.byteLength(chunk);
+    });
+
+    function finish(result: NotificationResult): void {
+      if (settled) return;
+      settled = true;
+      fileStream.destroy();
+      if (!fileSent) req.destroy();
+      resolve(result);
+    }
+
+    req.on("error", (e) => {
+      finish(fail(e.message));
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      finish(fail("Request timeout"));
+    });
+    // A response that ends before its body is complete never emits end: resolve on the abort instead.
+    const onResponseAborted = (): void => {
+      req.destroy();
+      finish(fail("Response aborted"));
+    };
+    req.on("response", (res) => {
+      res.on("aborted", onResponseAborted);
+      res.on("error", onResponseAborted);
+      res.on("close", () => {
+        if (!res.complete) onResponseAborted();
+      });
+    });
+
+    fileStream.on("error", (e) => {
+      req.destroy();
+      finish(fail(`Cannot read file (${(e as NodeJS.ErrnoException).code ?? "unknown"})`));
+    });
+    fileStream.on("end", () => {
+      if (settled) return;
+      // The file changed size between the stat and the read: the declared Content-Length would not match the body.
+      if (readBytes !== size) {
+        req.destroy();
+        finish(fail("File changed while reading"));
+        return;
+      }
+      // The upload is done. Telegram can take longer than the idle limit to answer a large document.
+      fileSent = true;
+      req.setTimeout(DOCUMENT_RESPONSE_TIMEOUT_MS);
+      req.end(tail);
+    });
+    req.write(head);
+    fileStream.pipe(req, { end: false });
+  });
+}
+
 /**
  * Compose Slack message text with mention prefix.
  * Slack mentions use formats like <@U12345678>, <!channel>, <!here>, <!everyone>,
@@ -831,6 +1009,9 @@ function getEffectivePlatformConfig<T>(
 /**
  * Dispatch notifications to all enabled platforms for an event.
  *
+ * When platforms is given (a list or a set), only those platforms are sent to,
+ * even if other platforms are enabled in the config.
+ *
  * Runs all sends in parallel with an overall timeout.
  * Individual failures don't block other platforms.
  */
@@ -840,11 +1021,12 @@ export async function dispatchNotifications(
   payload: NotificationPayload,
   platformMessages?: Map<NotificationPlatform, string>,
   /** When given, only these platforms are sent to; omitted means every configured platform. */
-  platforms?: readonly NotificationPlatform[],
+  platforms?: readonly NotificationPlatform[] | ReadonlySet<NotificationPlatform>,
 ): Promise<DispatchResult> {
   const promises: Promise<NotificationResult>[] = [];
   const allowed = (platform: NotificationPlatform): boolean =>
-    !platforms || platforms.includes(platform);
+    !platforms ||
+    (platforms instanceof Set ? platforms.has(platform) : (platforms as readonly NotificationPlatform[]).includes(platform));
 
   /** Get payload for a platform, using per-platform message if available. */
   const payloadFor = (platform: NotificationPlatform): NotificationPayload =>
