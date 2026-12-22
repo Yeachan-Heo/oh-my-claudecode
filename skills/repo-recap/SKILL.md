@@ -46,6 +46,7 @@ Recap a repository from its live GitHub state, ready to paste into a team channe
 | Summary | Executive summary | Résumé exécutif | Podsumowanie wykonawcze |
 | No PRs | No open PRs. | Aucune PR ouverte. | Brak otwartych PR. |
 | No issues | No open issues. | Aucune issue ouverte. | Brak otwartych issues. |
+| Issues off | Issues are turned off for this repository. | Les issues sont désactivées pour ce dépôt. | Issues są wyłączone dla tego repozytorium. |
 | No releases | No recent releases. | Aucune release récente. | Brak ostatnich wydań. |
 | Copied | Copied to clipboard. | Copié dans le presse-papier. | Skopiowano do schowka. |
 
@@ -62,7 +63,7 @@ Sections separated by `---`. Every PR and issue number is a link to its `url` fi
 
 Status for PRs: `draft` when `isDraft`; otherwise `changes requested`, `approved`, `review required`, or `—` for an empty `reviewDecision`.
 
-Empty sections show only the "No ..." line from the language table.
+Empty sections show only the "No ..." line from the language table. When the collector output has `issuesDisabled: true`, the Open issues section shows the "Issues off" line instead of "No issues", and the summary says issues are turned off. Never report such a repository as having zero open issues.
 
 Titles longer than 60 characters are cut with `…`. Keep each table compact; the whole recap fits one screen.
 

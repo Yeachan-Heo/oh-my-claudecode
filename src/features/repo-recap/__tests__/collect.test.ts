@@ -337,6 +337,21 @@ describe('formatRepoRecapSummary', () => {
     expect(text).toContain('open issues: 0+');
   });
 
+  it('says that issues are turned off, instead of a count of zero', () => {
+    const text = formatRepoRecapSummary({
+      repo: { nameWithOwner: 'o/r', url: 'https://github.com/o/r' },
+      pullRequests: classifyPrs([], new Set()),
+      issues: [],
+      releases: [],
+      mergedPullRequests: [],
+      ownAuthors: { source: 'collaborators', logins: [] },
+      truncated: { openPullRequests: false, openIssues: false },
+      issuesDisabled: true,
+    });
+    expect(text).toContain('open issues: issues are turned off for this repository');
+    expect(text).not.toContain('open issues: 0');
+  });
+
   it('groups PRs by a non-empty author only, so empty logins form no cluster', () => {
     const { prs, clusters } = classifyPrs([pr(1, '', 20, 1, ['a']), pr(2, '', 30, 1, ['b']), pr(3, '', 40, 1, ['c'])], new Set(['']));
     expect(clusters).toEqual([]);

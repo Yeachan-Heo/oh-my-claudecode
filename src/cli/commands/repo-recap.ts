@@ -21,7 +21,11 @@ export function formatRepoRecapSummary(data: RepoRecapData): string {
   if (clusters.length > 0) {
     lines.push(`clusters: ${clusters.map((c) => `${c.author} (${c.count})`).join(', ')}`);
   }
-  lines.push(`open issues: ${data.issues.length}${data.truncated.openIssues ? '+' : ''}`);
+  lines.push(
+    data.issuesDisabled
+      ? 'open issues: issues are turned off for this repository'
+      : `open issues: ${data.issues.length}${data.truncated.openIssues ? '+' : ''}`,
+  );
   lines.push(`releases listed: ${data.releases.length}`);
   lines.push(`merged PRs listed: ${data.mergedPullRequests.length}`);
   lines.push(
