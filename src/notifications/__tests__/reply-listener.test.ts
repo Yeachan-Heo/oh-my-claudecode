@@ -495,9 +495,12 @@ describe("reply-listener", () => {
       // The else blocks only increment error counters
       const successBlocks = source.match(/if \(success\) \{[\s\S]*?messagesInjected/g);
       expect(successBlocks).not.toBeNull();
-      // one for Discord, one for Telegram, one for Slack inline, one for processSlackSocketMessage, and one for a
-      // routed chat message, which gets no confirmation message (see deliverRoutedMessages)
-      expect(successBlocks!.length).toBe(5);
+      // Six matches: one for the reply case of the inbound handler (a failed injection there only counts an error, and
+      // sends no confirmation), one for Discord, one for Telegram, one for Slack inline, one for processSlackSocketMessage,
+      // and one for a routed chat message, which gets no confirmation message (see deliverRoutedMessages). The Discord
+      // match starts at the `if (success)` in injectReply, which only logs, because the regex runs from there to the
+      // Discord messagesInjected.
+      expect(successBlocks!.length).toBe(6);
     });
   });
 
