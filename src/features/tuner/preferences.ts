@@ -30,7 +30,8 @@ export interface PreferenceTuneReport {
   lines: string[];
 }
 
-// The user messages of the project written after `sinceMs`, the newest MAX_STATEMENTS of them, oldest first.
+// The user messages of the project written after `sinceMs`, the oldest MAX_STATEMENTS of them, oldest first.
+// The newer ones wait for a later run, so no message is skipped for good.
 // A transcript last written before `sinceMs` holds no newer message, so it is not read.
 function userStatementsAfter(files: TranscriptFile[], sinceMs: number): TranscriptMessage[] {
   return files
@@ -38,7 +39,7 @@ function userStatementsAfter(files: TranscriptFile[], sinceMs: number): Transcri
     .flatMap((file) => readMessages(file))
     .filter((message) => message.role === 'user' && Number.isFinite(message.ts) && message.ts > sinceMs)
     .sort((a, b) => a.ts - b.ts)
-    .slice(-MAX_STATEMENTS);
+    .slice(0, MAX_STATEMENTS);
 }
 
 // Texts are compared without case, surrounding space and the final punctuation.
@@ -87,8 +88,11 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
   if (!memory) return report;
 
   const files = projectTranscriptFiles(projectRoot);
-  for (const directive of activeDirectives(memory.userDirectives, now)) {
-    if (directive.provisional) continue;
+  // The directives checked longest ago come first, so a run that stops at the daily limit does not always skip the same ones.
+  const due = activeDirectives(memory.userDirectives, now)
+    .filter((directive) => !directive.provisional)
+    .sort((a, b) => (a.checkedAt ?? 0) - (b.checkedAt ?? 0));
+  for (const directive of due) {
     const statements = userStatementsAfter(files, directive.checkedAt ?? directive.timestamp);
     if (statements.length === 0) continue;
 
@@ -106,10 +110,18 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
       continue;
     }
     report.calls += 1;
-    const judged = judgeAnswer(directive, statements, call.text, now);
+    const proposal = parseCorrection(call.text);
+    if (!proposal) {
+      // The messages stay unchecked, so the next run asks about them again.
+      report.lines.push(`${directive.directive}: the answer is not the expected JSON object; the messages are checked again on the next run`);
+      continue;
+    }
+    const judged = judgeAnswer(directive, statements, proposal, now);
+    // The check time is the newest message sent: a message that was not sent waits for the next run.
     // The check time and the proposal are saved in one write, so a run that stops in between loses neither.
+    const checkedAt = Math.max(...statements.map((message) => message.ts));
     await updateDirective(projectRoot, directiveId(directive), (target) => {
-      target.checkedAt = now;
+      target.checkedAt = checkedAt;
       if (judged.provisional && !target.provisional) target.provisional = judged.provisional;
     });
     report.lines.push(judged.line);
@@ -121,12 +133,11 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
 function judgeAnswer(
   directive: UserDirective,
   statements: TranscriptMessage[],
-  answer: string,
+  proposal: { correction: string; evidence: string },
   now: number,
 ): { line: string; provisional?: DirectiveProvisional } {
   const prefix = `${directive.directive}:`;
-  const proposal = parseCorrection(answer);
-  if (!proposal || !proposal.correction) return { line: `${prefix} no correction` };
+  if (!proposal.correction) return { line: `${prefix} no correction` };
   if (proposal.correction.length > MAX_CORRECTION_CHARS || proposal.correction === directive.directive.trim()) {
     return { line: `${prefix} correction refused (length or unchanged)` };
   }

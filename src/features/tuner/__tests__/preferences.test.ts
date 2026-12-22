@@ -156,6 +156,56 @@ describe('preference tuner', () => {
     expect((await directives())[0].provisional).toBeUndefined();
   });
 
+  it('a correction older than the newest 30 user messages is checked in the first run', async () => {
+    setTunerMode(box.project, 'on');
+    await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
+    const messages = Array.from({ length: 31 }, (_, index) => ({
+      role: 'user' as const,
+      text: index === 0 ? 'we use spaces now' : `Please fix lint error ${index}.`,
+      ts: new Date(NOW - HOUR + index * 1000).toISOString(),
+    }));
+    writeTranscript(box, 'sess-later', messages);
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect(readCalls(box)[0].prompt).toContain('we use spaces now');
+    expect((await directives())[0].provisional?.text).toBe('Use spaces');
+  });
+
+  it('a directive checked longest ago goes first, so the daily limit reaches the other directive the next day', async () => {
+    setTunerMode(box.project, 'on');
+    process.env.OMC_TUNER_DAILY_CALLS = '1';
+    await memoryWithDirective('Use tabs', NOW - 3 * HOUR);
+    const memory = (await loadProjectMemory(box.project))!;
+    memory.userDirectives.push({ id: 'dir-semi', timestamp: NOW - 3 * HOUR, directive: 'Use semicolons', context: '', source: 'explicit', priority: 'normal' });
+    await saveProjectMemory(box.project, memory);
+    writeTranscript(box, 'sess-day-1', [{ role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: '', evidence: '' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+    writeTranscript(box, 'sess-day-2', [{ role: 'user', text: 'Please fix the lint errors again.', ts: new Date(NOW + 24 * HOUR).toISOString() }]);
+    await tunePreferences({ directory: box.project, now: NOW + 25 * HOUR });
+
+    const calls = readCalls(box);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].prompt).toContain('Use semicolons');
+  });
+
+  it('an answer that is not the JSON object keeps the messages for the next run', async () => {
+    await setUpCorrection('we use spaces now');
+    setAnswer(box, 'I think the user means spaces.');
+
+    const first = await tunePreferences({ directory: box.project, now: NOW });
+    expect(first.lines.join('\n')).toContain('not the expected JSON object');
+
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+    await tunePreferences({ directory: box.project, now: NOW + HOUR });
+
+    expect(readCalls(box)).toHaveLength(2);
+    expect((await directives())[0].provisional?.text).toBe('Use spaces');
+  });
+
   it('a subscription limit error pauses the tuners: the next run makes no model call', async () => {
     await setUpCorrection('we use spaces now');
     process.env.FAKE_MODE = 'subscription';
