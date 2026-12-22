@@ -87,26 +87,61 @@ describe('omc channel', () => {
     expect(argv.slice(3)).toEqual(['napraw testy']);
   });
 
-  it('starts claude through cmd.exe on Windows, where the npm install is claude.cmd', async () => {
-    process.env.OMC_CHANNEL = '1';
-    // cmd.exe is replaced by a shell script that records its arguments; the platform is switched to win32 for the call.
-    const comspec = join(dir, 'fake-cmd.sh');
-    writeFileSync(comspec, '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$ARGV_OUT"\n', { mode: 0o755 });
-    process.env.COMSPEC = comspec;
-    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
-    Object.defineProperty(process, 'platform', { value: 'win32' });
-    try {
-      await channelCommand().parseAsync(['launch', '--sources', 'fake', '--', '--model', 'sonnet'], { from: 'user' });
-    } finally {
-      if (platform) Object.defineProperty(process, 'platform', platform);
-      delete process.env.COMSPEC;
+  describe('on Windows', () => {
+    /** Launches as win32. COMSPEC is a shell script that records its arguments to ARGV_OUT, as the fake claude does. */
+    async function launchOnWindows(args: string[]): Promise<void> {
+      const comspec = join(dir, 'fake-cmd.sh');
+      writeFileSync(comspec, '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$ARGV_OUT"\n', { mode: 0o755 });
+      process.env.COMSPEC = comspec;
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      try {
+        await channelCommand().parseAsync(['launch', '--sources', 'fake', '--', ...args], { from: 'user' });
+      } finally {
+        if (platform) Object.defineProperty(process, 'platform', platform);
+        delete process.env.COMSPEC;
+      }
     }
 
-    const argv = readFileSync(argvFile, 'utf8').trim().split('\n');
-    expect(argv.slice(0, 3)).toEqual(['/d', '/s', '/c']);
-    expect(argv[3]).toMatch(/^claude --mcp-config /);
-    expect(argv[3]).toContain(' --dangerously-load-development-channels=server:omc-channel --model sonnet');
-    expect(process.exitCode).toBe(0);
+    it('runs a claude.exe found on PATH directly, so its arguments reach it unchanged', async () => {
+      process.env.OMC_CHANNEL = '1';
+      await launchOnWindows(['--model', 'sonnet', 'coverage 90%']);
+
+      const argv = readFileSync(argvFile, 'utf8').trim().split('\n');
+      expect(argv.slice(0, 3)).toEqual([
+        '--mcp-config',
+        expect.any(String),
+        '--dangerously-load-development-channels=server:omc-channel',
+      ]);
+      expect(argv.slice(3)).toEqual(['--model', 'sonnet', 'coverage 90%']);
+      expect(process.exitCode).toBe(0);
+    });
+
+    it('starts claude.cmd through cmd.exe when no claude.exe is on PATH', async () => {
+      process.env.OMC_CHANNEL = '1';
+      process.env.PATH = join(dir, 'empty');
+      await launchOnWindows(['--model', 'sonnet']);
+
+      const argv = readFileSync(argvFile, 'utf8').trim().split('\n');
+      expect(argv.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+      expect(argv[3]).toMatch(/^claude --mcp-config /);
+      expect(argv[3]).toContain(' --dangerously-load-development-channels=server:omc-channel --model sonnet');
+      expect(process.exitCode).toBe(0);
+    });
+
+    it.each([
+      ['a percent sign', 'coverage 90%'],
+      ['a line break', 'line 1\nline 2'],
+      ['a space and a final backslash', 'dir with space\\'],
+    ])('refuses an argument with %s before starting claude.cmd', async (_kind, prompt) => {
+      process.env.OMC_CHANNEL = '1';
+      process.env.PATH = join(dir, 'empty');
+      await launchOnWindows([prompt]);
+
+      expect(process.exitCode).toBe(1);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Cannot start claude: an argument'));
+      expect(() => readFileSync(argvFile)).toThrow();
+    });
   });
 
   it('starts only the inbox source when --sources is not given', async () => {
