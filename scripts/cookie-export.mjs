@@ -11,6 +11,8 @@
  * ${XDG_STATE_HOME:-~/.local/state}/omc/cookies/<domain>.json and never inside a repository.
  * A profile inside the user's own browser data directory is refused: attach to that browser over CDP.
  *
+ * Firefox expiry is in milliseconds from database schema 16 on and is written in seconds.
+ *
  * Chromium values are read on Linux only. Their encryption is decrypted with the v10 key (fixed) or
  * the v11 key (keyring); from cookie database schema version 24 the plaintext starts with the SHA-256 of
  * the host key, which is checked and removed. A value that does not decrypt to printable ASCII is refused, not guessed.
@@ -36,6 +38,8 @@ const CHROMIUM_SALT = 'saltysalt';
 const CHROMIUM_IV = Buffer.alloc(16, 0x20);
 const CHROMIUM_V10_PASSWORD = 'peanuts';
 const CHROMIUM_HASHED_SCHEMA = 24;
+// From schema 16 Firefox keeps moz_cookies.expiry in milliseconds (migration 15 multiplied it by 1000).
+const FIREFOX_MILLISECOND_SCHEMA = 16;
 const CHROMIUM_CONFIG_NAMES = ['chromium', 'google-chrome', 'chromium-browser', 'BraveSoftware/Brave-Browser', 'microsoft-edge', 'vivaldi'];
 const EXIT_CODES = {
   usage: 2,
@@ -88,6 +92,7 @@ function liveRoots(env) {
   const configs = [...new Set([env.XDG_CONFIG_HOME || join(home, '.config'), join(home, '.config')])];
   return [
     join(home, '.mozilla', 'firefox'),
+    ...configs.map((config) => join(config, 'mozilla', 'firefox')),
     join(home, 'snap', 'firefox', 'common', '.mozilla', 'firefox'),
     join(home, '.var', 'app', 'org.mozilla.firefox', '.mozilla', 'firefox'),
     join(home, 'Library', 'Application Support', 'Firefox'),
@@ -125,18 +130,24 @@ function openDatabase(dbPath) {
   return new Database(dbPath, { readonly: true, fileMustExist: true });
 }
 
+// The schema version is in the database header (PRAGMA user_version); a database without one reads as 0.
+function firefoxSchemaVersion(db) {
+  return Number(db.prepare('PRAGMA user_version').get().user_version);
+}
+
 function readFirefox(profileDir, domain, fs) {
   const dbPath = join(profileDir, 'cookies.sqlite');
   if (!fs.existsSync(dbPath)) throw new CookieExportError('no_database', 'no cookies.sqlite in the profile directory');
   const db = openDatabase(dbPath);
   try {
+    const scale = firefoxSchemaVersion(db) >= FIREFOX_MILLISECOND_SCHEMA ? 1000 : 1;
     const rows = db.prepare('SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite FROM moz_cookies').all();
     return rows.filter((row) => inDomain(row.host, domain)).map((row) => ({
       name: row.name,
       value: row.value,
       domain: row.host,
       path: row.path,
-      expires: row.expiry > 0 ? row.expiry : -1,
+      expires: row.expiry > 0 ? Math.floor(row.expiry / scale) : -1,
       httpOnly: Boolean(row.isHttpOnly),
       secure: Boolean(row.isSecure),
       sameSite: SAME_SITE[row.sameSite] ?? 'Lax',
@@ -153,27 +164,32 @@ function chromiumDatabase(profileDir, fs) {
   throw new CookieExportError('no_database', 'no Cookies database in the profile directory');
 }
 
+// Chrome and Chromium keep the v11 key under different keyring applications (Chromium os_crypt freedesktop provider).
+function keyringApplication(profileDir) {
+  return realPath(profileDir).split(sep).some((segment) => segment.startsWith('google-chrome')) ? 'chrome' : 'chromium';
+}
+
 // One key per prefix, derived on first use. The keyring is queried only when a v11 value exists.
-function chromiumKeys(crypto, run) {
+function chromiumKeys(crypto, run, application) {
   const cache = new Map();
   return (prefix) => {
     if (!cache.has(prefix)) {
       let password = CHROMIUM_V10_PASSWORD;
-      if (prefix === 'v11') password = keyringPassword(run);
+      if (prefix === 'v11') password = keyringPassword(run, application);
       cache.set(prefix, crypto.pbkdf2Sync(password, CHROMIUM_SALT, 1, 16, 'sha1'));
     }
     return cache.get(prefix);
   };
 }
 
-function keyringPassword(run) {
+function keyringPassword(run, application) {
   let secret = '';
   try {
-    secret = run('secret-tool', ['lookup', 'application', 'chromium']).trim();
+    secret = run('secret-tool', ['lookup', 'application', application]).trim();
   } catch {
     secret = '';
   }
-  if (!secret) throw new CookieExportError('keyring_unavailable', 'the system keyring has no Chromium Safe Storage key');
+  if (!secret) throw new CookieExportError('keyring_unavailable', `the system keyring has no ${application} Safe Storage key`);
   return secret;
 }
 
@@ -232,7 +248,7 @@ function readChromium(profileDir, domain, { fs, crypto, run, platform }) {
   try {
     const hashed = chromiumSchemaVersion(db) >= CHROMIUM_HASHED_SCHEMA;
     const rows = db.prepare('SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite FROM cookies').all();
-    const keyFor = chromiumKeys(crypto, run);
+    const keyFor = chromiumKeys(crypto, run, keyringApplication(profileDir));
     return rows.filter((row) => inDomain(row.host_key, domain)).map((row) => ({
       name: row.name,
       value: chromiumValue(row, keyFor, crypto, hashed),

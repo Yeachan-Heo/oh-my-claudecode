@@ -45,10 +45,12 @@ function chromiumEncrypt(plain: Buffer, key: Buffer, prefix = 'v10'): Buffer {
 
 interface FirefoxRow { host: string; name: string; value: string; expiry?: number; sameSite?: number }
 
-function makeFirefoxProfile(dir: string, rows: FirefoxRow[]): void {
+// `version` is PRAGMA user_version: from 16 on Firefox keeps expiry in milliseconds, before it in seconds.
+function makeFirefoxProfile(dir: string, rows: FirefoxRow[], version = 16): void {
   mkdirSync(dir, { recursive: true });
   const db = new Database(join(dir, 'cookies.sqlite'));
   db.exec('CREATE TABLE moz_cookies (name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER, sameSite INTEGER)');
+  db.pragma(`user_version = ${version}`);
   const insert = db.prepare('INSERT INTO moz_cookies VALUES (?,?,?,?,?,?,?,?)');
   for (const row of rows) insert.run(row.name, row.value, row.host, '/', row.expiry ?? 0, 1, 1, row.sameSite ?? 0);
   db.close();
@@ -278,7 +280,7 @@ describe('cookie export from a dedicated browser profile', () => {
     makeFirefoxProfile(firefoxProfile, [
       { host: '.ex.com', name: 'lax', value: 'a', expiry, sameSite: 1 },
       { host: '.ex.com', name: 'strict', value: 'b', expiry, sameSite: 2 },
-    ]);
+    ], 15);
     expect(readCookies({ browser: 'firefox', profileDir: firefoxProfile, domain: 'ex.com', env })).toEqual(expected);
     const expiresUtc = (expiry + 11644473600) * 1e6;
     const chromiumProfile = join(root, 'profiles', 'cr-expiry');
@@ -287,6 +289,37 @@ describe('cookie export from a dedicated browser profile', () => {
       { host: '.ex.com', name: 'strict', encrypted: chromiumEncrypt(Buffer.from('b'), V10_KEY), expiresUtc, sameSite: 2 },
     ]);
     expect(readCookies({ browser: 'chromium', profileDir: chromiumProfile, domain: 'ex.com', env, platform: 'linux' })).toEqual(expected);
+  });
+
+  it('reads a Firefox expiry in milliseconds from schema 16 on, and in seconds before it', () => {
+    const seconds = 2000000000;
+    const before = join(root, 'profiles', 'ff-schema-15');
+    makeFirefoxProfile(before, [{ host: '.ex.com', name: 'sid', value: 'a', expiry: seconds }], 15);
+    expect(readCookies({ browser: 'firefox', profileDir: before, domain: 'ex.com', env })).toEqual([expect.objectContaining({ expires: seconds })]);
+    const current = join(root, 'profiles', 'ff-schema-16');
+    makeFirefoxProfile(current, [{ host: '.ex.com', name: 'sid', value: 'a', expiry: seconds * 1000 }], 16);
+    expect(readCookies({ browser: 'firefox', profileDir: current, domain: 'ex.com', env })).toEqual([expect.objectContaining({ expires: seconds })]);
+  });
+
+  it('refuses a live Firefox profile under $XDG_CONFIG_HOME/mozilla/firefox', () => {
+    const xdgEnv = { ...env, XDG_CONFIG_HOME: join(root, 'xdg-config') };
+    const live = join(xdgEnv.XDG_CONFIG_HOME, 'mozilla', 'firefox', 'abc.default');
+    makeFirefoxProfile(live, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir: live, domain: 'ex.com', env: xdgEnv }))).toBe('live_profile');
+  });
+
+  it('reads a Google Chrome v11 cookie with the key that Chrome stores under application chrome', () => {
+    const profile = join(root, 'profiles', 'google-chrome', 'Default');
+    const chromeKey = pbkdf2Sync('chrome-secret', 'saltysalt', 1, 16, 'sha1');
+    makeChromiumProfile(profile, [{ host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('abc'), chromeKey, 'v11') }]);
+    const commands: string[][] = [];
+    const run = (command: string, args: string[]) => {
+      commands.push([command, ...args]);
+      return args.at(-1) === 'chrome' ? 'chrome-secret\n' : '';
+    };
+    const cookies = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux', run });
+    expect(cookies[0]).toMatchObject({ name: 'sid', value: 'abc' });
+    expect(commands).toEqual([['secret-tool', 'lookup', 'application', 'chrome']]);
   });
 
   it('tightens the mode of an existing export file and of its directory', () => {
