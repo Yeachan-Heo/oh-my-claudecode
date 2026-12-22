@@ -390,7 +390,7 @@ describe('review rounds: report_findings, record, save-artifact and submit', () 
     expect(JSON.parse(post?.input ?? '{}')).toMatchObject({ event: 'COMMENT', commit_id: HEAD_A });
   });
 
-  it('a fails-closed new-surface finding deferred at the critical floor: the round is COMMENT, and submit keeps the saved review REQUEST CHANGES', async () => {
+  it('a fails-closed new-surface finding deferred at the critical floor: the round and submit are COMMENT, not REQUEST CHANGES', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     writeReportFile();
     const deferred = {
@@ -420,9 +420,9 @@ describe('review rounds: report_findings, record, save-artifact and submit', () 
     expect(status.rounds[0].deferred[0].id).toBe('D1');
 
     const calls: Array<{ args: string[]; input?: string }> = [];
-    // The saved review counts the deferred finding in its own verdict, and submit takes the more cautious of the two.
-    expect(submitSavedReview(calls).event).toBe('REQUEST_CHANGES');
-    expect(JSON.parse(calls.find((call) => call.args.includes('POST'))?.input ?? '{}')).toMatchObject({ event: 'REQUEST_CHANGES' });
+    // The saved review counts the deferred finding in its own verdict; with the round recorded, submit posts the round's COMMENT.
+    expect(submitSavedReview(calls).event).toBe('COMMENT');
+    expect(JSON.parse(calls.find((call) => call.args.includes('POST'))?.input ?? '{}')).toMatchObject({ event: 'COMMENT' });
   });
 
   it('a profile added after a recorded review updates the round, and submit posts its COMMENT', async () => {
@@ -446,6 +446,31 @@ describe('review rounds: report_findings, record, save-artifact and submit', () 
     const calls: Array<{ args: string[]; input?: string }> = [];
     expect(submitSavedReview(calls).event).toBe('COMMENT');
     expect(JSON.parse(calls.find((call) => call.args.includes('POST'))?.input ?? '{}')).toMatchObject({ event: 'COMMENT' });
+  });
+
+  it('a docs-nav round is not updated to full: the review is refused, and the round and submit stay COMMENT', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    writeReportFile();
+
+    expect(await report({ head: HEAD_A, profile: 'docs-nav', findings: [] })).toContain('verdict COMMENT');
+    await reviewCommand(['save-artifact', 'sess-1', join(base, 'report.md')], base);
+    await reviewCommand(RECORD, base);
+    expect((JSON.parse(last(log)) as { verdict: string }).verdict).toBe('COMMENT');
+
+    expect(await report({ head: HEAD_A, profile: 'full', findings: [] })).toContain('verdict APPROVE');
+    await reviewCommand(['save-artifact', 'sess-1', join(base, 'report.md')], base);
+    await reviewCommand(RECORD, base);
+    expect(error).toHaveBeenLastCalledWith('this review is already recorded as round 1');
+    expect(process.exitCode).toBe(1);
+    process.exitCode = 0;
+
+    log.mockClear();
+    await reviewCommand(['rounds', 'status', '--pr', String(PR), '--json'], base);
+    expect(JSON.parse(last(log))).toMatchObject({ rounds: [{ round: 1, profile: 'docs-nav', verdict: 'COMMENT' }] });
+
+    const calls: Array<{ args: string[]; input?: string }> = [];
+    expect(submitSavedReview(calls).event).toBe('COMMENT');
   });
 
   it('a saved profile stays for the same head, so the outcomes call without a profile is still COMMENT and submit keeps REQUEST CHANGES', async () => {

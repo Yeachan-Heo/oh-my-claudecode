@@ -74,8 +74,8 @@ export function reviewFingerprint(review: StoredReview): string {
 }
 
 /**
- * A profile added to a recorded review updates that round: its verdict follows the profile, and no round is numbered. The
- * round keeps its findings and its floor.
+ * A profile added to a recorded review updates that round when the round has no profile yet, or when the profile is docs-nav:
+ * its verdict follows the profile, and no round is numbered. The round keeps its findings and its floor.
  */
 function updateRoundProfile(previous: RoundsState, earlier: RoundRecord, profile: ReviewProfile, cwd: string): RecordResult {
   const verdict = roundVerdict(earlier.publish, earlier.deferred, profile);
@@ -108,8 +108,12 @@ export function recordRound(options: RecordOptions): RecordResult {
     if (earlier !== undefined) {
       // The profile of a recorded review stays: a save without one keeps the recorded profile.
       const profile = review.profile ?? earlier.profile;
-      // Nothing to add when the profile is the recorded one, or when neither review has one.
-      if (profile === undefined || profile === earlier.profile) throw new Error(`this review is already recorded as round ${earlier.round}`);
+      // A recorded docs-nav round never becomes full, so its verdict never rises to APPROVE.
+      const updates = earlier.profile === undefined || profile === 'docs-nav';
+      // Nothing to add when the profile is the recorded one, or when neither review has one, or when the update is refused.
+      if (profile === undefined || profile === earlier.profile || !updates) {
+        throw new Error(`this review is already recorded as round ${earlier.round}`);
+      }
       return updateRoundProfile(previous, earlier, profile, options.cwd);
     }
     const round = previous.round + 1;

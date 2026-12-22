@@ -1,7 +1,8 @@
 /**
  * `omc review submit`: publishes the saved review of a pull request and dismisses the account's own superseded
  * CHANGES_REQUESTED reviews. The event is the more cautious of the verdict stored in the review artifact and, while the rounds
- * are on, the verdict of the round that recorded the review (REQUEST CHANGES, then COMMENT, then APPROVE); never a flag of the caller.
+ * are on, the verdict of the round that recorded the review and the verdict of the findings that round publishes (REQUEST CHANGES,
+ * then COMMENT, then APPROVE); never a flag of the caller. A deferred finding is not published, so it does not make the event REQUEST CHANGES.
  *
  * The dismissal rules, the ledger marker and the dismissal message follow docs/design/review-auto-dismiss-stale-changes-requested.md
  * of qwen-code (Apache-2.0). Dismissals run only when the posted event is COMMENT and the plan proves coverage for the
@@ -13,7 +14,8 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { readStoredReview, type ReviewVerdict, type StoredReview } from '../../tools/review-findings-tools.js';
+import { readStoredReview, reviewVerdict, type ReviewVerdict, type StoredReview } from '../../tools/review-findings-tools.js';
+import { partitionFindings } from '../review-rounds/floor.js';
 import { readRoundsState, reviewFingerprint } from '../review-rounds/index.js';
 import { roundsEnabled } from '../review-rounds/switch.js';
 
@@ -299,19 +301,22 @@ function dismissSuperseded(ctx: DismissalContext): DismissalPass {
 }
 
 /**
- * The verdict to publish: the more cautious of the verdict stored with the review and, while the rounds are on, the verdict of
- * the round that recorded this review (matched by fingerprint).
+ * The verdict to publish. Without the rounds, or with no round recorded for this review (matched by fingerprint), it is the verdict
+ * stored with the review. With a recorded round it is the more cautious of the round's verdict and the verdict of the findings
+ * that round publishes, so a deferred blocking finding is not posted as REQUEST CHANGES.
  */
 function publishedVerdict(review: StoredReview, pr: number, cwd: string): ReviewVerdict {
   if (!roundsEnabled()) return review.verdict;
   const fingerprint = reviewFingerprint(review);
-  const recorded = readRoundsState(pr, cwd).rounds.find((round) => round.fingerprint === fingerprint)?.verdict;
-  return moreCautious(review.verdict, recorded);
+  const round = readRoundsState(pr, cwd).rounds.find((record) => record.fingerprint === fingerprint);
+  if (round === undefined) return review.verdict;
+  const published = reviewVerdict(partitionFindings(review.findings, round.floor).publish, review.profile);
+  return moreCautious(round.verdict, published);
 }
 
-function moreCautious(stored: ReviewVerdict, recorded: ReviewVerdict | undefined): ReviewVerdict {
-  if (stored === 'REQUEST CHANGES' || recorded === 'REQUEST CHANGES') return 'REQUEST CHANGES';
-  if (stored === 'COMMENT' || recorded === 'COMMENT') return 'COMMENT';
+function moreCautious(first: ReviewVerdict, second: ReviewVerdict): ReviewVerdict {
+  if (first === 'REQUEST CHANGES' || second === 'REQUEST CHANGES') return 'REQUEST CHANGES';
+  if (first === 'COMMENT' || second === 'COMMENT') return 'COMMENT';
   return 'APPROVE';
 }
 
