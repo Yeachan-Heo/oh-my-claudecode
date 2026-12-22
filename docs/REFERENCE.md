@@ -558,7 +558,7 @@ Variables read by the server process:
 | `HASS_URL`, `HASS_TOKEN` | unset | Home Assistant: the `homeassistant` channel source (`OMC_CHANNEL_SOURCES`), the tool group (`OMC_HOMEASSISTANT=1` or `OMC_ENABLE_TOOLS=homeassistant`) and the `message_channel` channel, which needs one of these switches. |
 | `OMC_EMAIL_ADDRESS`           | empty   | Required with `OMC_EMAIL=1`: the agent's own mailbox address. Mail from it is never sent to the session. |
 | `OMC_EMAIL_POLL_SECONDS`      | 15      | Poll interval of the mailbox, in whole seconds (at least 1). |
-| `OMC_EMAIL_AUTHSERV_ID`       | empty   | Authserv-id of the mail provider whose `Authentication-Results` header the source trusts. Without it every mail is dropped. The check passes for `dmarc=pass`, or for `spf` or `dkim` passing for the From domain. |
+| `OMC_EMAIL_AUTHSERV_ID`       | empty   | Authserv-id of the mail provider whose `Authentication-Results` header the source trusts. Without it every mail is dropped. The check passes for `dmarc=pass` with `header.from` equal to the From domain, or for `spf` or `dkim` passing for that domain. |
 | `OMC_EMAIL_TRUST_FROM`        | off     | `1` skips the sender authentication check. Use it only when nothing but the owner can write to the mailbox. |
 | `OMC_EMAIL_SKIP_ATTACHMENTS`  | off     | `1` does not save attachments to `.omc/email/<id>/`. |
 

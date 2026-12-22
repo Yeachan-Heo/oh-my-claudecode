@@ -26,6 +26,8 @@ export interface ChannelSourceContext {
   readonly signal: AbortSignal;
   /** Gates the event, stores it when the source is durable, and sends it. Resolves to false when the gate drops it. */
   emit(event: ChannelEvent): Promise<boolean>;
+  /** Whether the sender gate admits this sender for this source. A source checks it before it writes anything for a sender. */
+  admits?(sender: string): boolean;
   registerTool(tool: ChannelToolDefinition): void;
 }
 

@@ -132,6 +132,7 @@ export function startChannelSources(
         await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
         return true;
       },
+      admits: (sender) => gate.admit(source.name, source.trusted, sender),
       registerTool: (tool) => registerChannelTool(server, tool),
     };
     running.push(
@@ -140,6 +141,8 @@ export function startChannelSources(
           // Unacknowledged events from earlier runs go out before this run's events.
           for (const row of store?.takeForRedelivery() ?? []) {
             try {
+              // The redelivered event keeps its reply chat, so a reply to it is allowed as it was before the restart.
+              if (row.meta.chat_id !== undefined) rememberEmittedChat(source.name, String(row.meta.chat_id));
               await sendChannelEvent(server, {
                 source: source.name,
                 content: row.content,
