@@ -11,7 +11,7 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { fitToBudget, pressureBudgetChars } from '../../scripts/lib/pressure-output.mjs';
 
-const SWITCHES = ['OMC_PRESSURE_OUTPUT', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'OMC_COMPRESS_OUTPUT', 'OMC_REDACT_TOOL_OUTPUT'] as const;
+const SWITCHES = ['OMC_PRESSURE_OUTPUT', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'OMC_COMPRESS_OUTPUT', 'OMC_REDACT_TOOL_OUTPUT', 'OMC_PRESSURE_STATIC_CHARS'] as const;
 const MARKER = 'Tool output truncated by OMC pressure budget';
 
 // Distinct lines of about `chars` characters; the cut keeps the first part, so each line is kept as the original text.
@@ -197,6 +197,36 @@ describe('pressure stage in composeToolOutput', () => {
     const total = outputs.reduce((sum, out) => sum + out.length, 0);
     expect(total).toBeLessThanOrEqual(40000 + 8 * 200);
     expect(outputs.at(-1)!.length).toBeLessThanOrEqual(200);
+  });
+});
+
+describe('pressure stage: static limit, accepted count and compressed results', () => {
+  it('cuts only below OMC_PRESSURE_STATIC_CHARS: a 76800 budget passes a 100000-character result at the 25000 default', () => {
+    const text = distinctText(100000, 'sl');
+    expect(pressureCall('pressure-static-default', text, 176000, {}).updatedToolOutput).toBeUndefined();
+    const raised = pressureCall('pressure-static-raised', text, 176000, { OMC_PRESSURE_STATIC_CHARS: '100000' });
+    expect(raised.updatedToolOutput.stdout).toContain(MARKER);
+    expect(raised.updatedToolOutput.stdout.length).toBeLessThanOrEqual(76800);
+  });
+
+  it('starts the accepted count again when the HUD reports another input total', () => {
+    const session = 'pressure-reset';
+    const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' };
+    // 176000 input tokens: 12800 characters; the 3000-character result passes and 750 tokens are accepted.
+    expect(pressureCall(session, distinctText(3000, 'r1'), 176000, env).updatedToolOutput).toBeUndefined();
+    // 175000 input tokens: a fresh count gives 16000 characters, the stale 750 tokens would give 13600.
+    expect(pressureCall(session, distinctText(15000, 'r2'), 175000, env).updatedToolOutput).toBeUndefined();
+  });
+
+  it('cuts a compressed result to the budget and names the masked text before compression as the original', () => {
+    const text = distinctText(40000, 'k');
+    // 179900 input tokens: (180000 - 179900) / 1.25 x 4 = 320 characters, less than the compressed result.
+    const composed = pressureCall('pressure-compressed', text, 179900, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90', OMC_COMPRESS_OUTPUT: '1' });
+    expect(composed.savings.some((row: { kind: string }) => row.kind !== 'pressure')).toBe(true);
+    const out = composed.updatedToolOutput.stdout as string;
+    expect(out).toContain('full output: ');
+    const path = out.split('full output: ')[1].replace(/]$/, '');
+    expect(readFileSync(path, 'utf8')).toBe(text);
   });
 });
 

@@ -474,7 +474,7 @@ describe('resolveAutoCompactAnchor', () => {
     });
   });
 
-  it('falls back to total_input_tokens only when the current usage is zero', async () => {
+  it('returns null, not the cumulative total_input_tokens, when the current usage is zero', async () => {
     const sessionId = 'anchor-total-fallback';
     writeHudCache(sessionId, makeHudPayload({
       context_window: {
@@ -484,10 +484,7 @@ describe('resolveAutoCompactAnchor', () => {
       },
     }));
 
-    expect(await withWindow(() => resolveAutoCompactAnchor({ session_id: sessionId }, tempDir))).toEqual({
-      totalInputTokens: 4321,
-      windowTokens: 200000,
-    });
+    expect(await withWindow(() => resolveAutoCompactAnchor({ session_id: sessionId }, tempDir))).toBeNull();
   });
 
   it('takes the window from OMC_PRESSURE_WINDOW_TOKENS, not from context_window_size', async () => {

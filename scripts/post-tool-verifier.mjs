@@ -1358,7 +1358,9 @@ function pressureStage(composed, data, pressure, stateRoot, maskedValue) {
   const session = data.session_id || data.sessionId || 'unknown';
   const base = composed.updatedToolOutput !== undefined ? composed.updatedToolOutput : maskedValue;
   const shape = resultText('Bash', base);
-  if (!shape) return;
+  // The original is the masked result before compression: the stored file and the marker name it; the cut applies to `base`.
+  const original = resultText('Bash', maskedValue);
+  if (!shape || !original) return;
   const { totalInputTokens, windowTokens } = pressure;
   // The count is read, used and written under the state lock; a result whose lock is not acquired passes as it was.
   withPressureLock(stateRoot, session, () => {
@@ -1366,7 +1368,7 @@ function pressureStage(composed, data, pressure, stateRoot, maskedValue) {
     const budget = pressureBudgetChars({ totalInputTokens, windowTokens, autoCompactPct: autoCompactPercent(), acceptedTokens: accepted });
     let text = shape.text;
     if (budget < pressureStaticChars() && text.length > budget) {
-      const { path } = storeOriginal(stateRoot, session, shape.text);
+      const { path } = storeOriginal(stateRoot, session, original.text);
       const before = Buffer.byteLength(shape.text, 'utf8');
       text = fitToBudget(shape.text, budget, path);
       composed.updatedToolOutput = shape.key === null ? text : { ...base, [shape.key]: text };
@@ -1679,20 +1681,6 @@ async function main() {
         if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
       } catch { /* the content rules are skipped for this call */ }
     }
-    // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
-    // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
-    if (tddStateOn()) {
-      try {
-        const fields = toolName === 'Bash'
-          ? tddFieldsOfBash(toolInput.command, { failed: isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput) })
-          : TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse) ? tddFieldsOfWrite(data, directory) : [];
-        if (fields.length > 0) {
-          const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
-          recordTddFields(writePath, fields);
-        }
-      } catch { /* never breaks the hook */ }
-    }
-
     // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
     // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
     if (tddStateOn()) {

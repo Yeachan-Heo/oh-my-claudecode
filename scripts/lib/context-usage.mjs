@@ -200,9 +200,9 @@ export async function resolveHudCacheContextPercent(data, directory) {
  * The anchor of the pressure stage: the input tokens of this session from the HUD stdin cache, and the window size the user sets in
  * OMC_PRESSURE_WINDOW_TOKENS. The window is not derived from used_percentage: whether that field is the share of the auto-compaction
  * window is an owner probe, so until it passes only the window the user sets counts. The input tokens are the current usage, as the
- * HUD's getContextPercent takes them; total_input_tokens counts only when the current usage is zero. Null when either is missing.
- * total_input_tokens is the cumulative count of the session as the HUD reads it: right after a clear or a compact the HUD can still hold
- * the old count while the current usage is zero, so the anchor can read high until the next response.
+ * HUD's getContextPercent takes them. Null when either is missing or the current usage is zero.
+ * total_input_tokens is the cumulative count of the session, not the window occupancy, so it is never the anchor: right after a clear or a
+ * compact the current usage can be zero, and then nothing is cut until the next response.
  */
 export async function resolveAutoCompactAnchor(data, directory) {
   const windowTokens = Number(process.env.OMC_PRESSURE_WINDOW_TOKENS);
@@ -214,9 +214,8 @@ export async function resolveAutoCompactAnchor(data, directory) {
   const parts = [usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens];
   if (parts.some((value) => value !== undefined && value !== null && !(Number.isFinite(value) && value >= 0))) return null;
   const currentTokens = parts.reduce((sum, value) => sum + (value ?? 0), 0);
-  const totalInputTokens = currentTokens > 0 ? currentTokens : contextWindow?.total_input_tokens;
-  if (!Number.isFinite(totalInputTokens) || totalInputTokens < 0) return null;
-  return { totalInputTokens, windowTokens };
+  if (!(currentTokens > 0)) return null;
+  return { totalInputTokens: currentTokens, windowTokens };
 }
 
 /**
