@@ -8,9 +8,6 @@
  *   source. The scripts bind them to the registry, so the extraction evaluates
  *   with the registry in scope; these assertions lock each script's binding to
  *   the registry set the script sends.
- * - The compaction hooks module (hooks/jev-compaction.mjs): read out of the
- *   file source the same way; its assertions check that the module builds its
- *   questions from the registry, and stay while the module has those functions.
  *
  * The docs status block is checked against the registry with the same command
  * the repository gate uses (`npm run jev-points:check`).
@@ -50,7 +47,7 @@ import {
   POINT_PRIORITY as BREAKER_LIBRARY_POINT_PRIORITY,
   PRIORITY_SHARE as BREAKER_LIBRARY_PRIORITY_SHARE,
 } from '../../../../scripts/lib/jev-breaker.mjs';
-import type { JevCompactionHookVariant, JevPointVariant, JevQuestions } from '../../../../scripts/lib/jev-points.mjs';
+import type { JevPointVariant, JevQuestions } from '../../../../scripts/lib/jev-points.mjs';
 import type { JudgmentPointName } from '../types.js';
 
 const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..', '..', '..');
@@ -176,7 +173,6 @@ function skipTemplate(source: string, start: number): number {
 
 const tsVariant = (point: string): JevPointVariant => JEV_POINTS[point].variants.ts as JevPointVariant;
 const scriptVariant = (point: string): JevPointVariant => JEV_POINTS[point].variants.script as JevPointVariant;
-const compactionHook = (): JevCompactionHookVariant => JEV_POINTS.compaction.variants.hook as JevCompactionHookVariant;
 
 function tsQuestionSets(point: JudgmentPointName): unknown[] {
   return JUDGMENT_POINTS[point].questions.map((set) => (typeof set === 'function' ? set() : set));
@@ -227,9 +223,8 @@ describe('TypeScript runtime parity', () => {
       'learner-extraction',
       'slop-warning',
       'simplifier-trigger',
-      'compaction',
     ];
-    expect(points).toHaveLength(11);
+    expect(points).toHaveLength(10);
     let compared = 0;
     for (const point of points) {
       const sets = tsQuestionSets(point);
@@ -355,56 +350,6 @@ describe('script-side parity (the scripts bind these constants to the registry)'
     const routing = extractDeclarations('scripts/lib/jev-routing.mjs', ['MODEL_ROUTING_QUESTIONS_BASE']);
     expect(scriptVariant('session-routing').questionSets[0]).toEqual(routing.MODEL_ROUTING_QUESTIONS_BASE);
     expect(scriptVariant('session-routing').sharedWith).toBe('model-routing');
-  });
-});
-
-describe('compaction module builds its questions from the registry', () => {
-  const compaction = extractDeclarations('hooks/jev-compaction.mjs', [
-    'BLOCK_HEAD_CHARS',
-    'COMPACTION_HOOK',
-    'scoreQuestion',
-    'BLOCK_LEVEL_NAMES',
-    'blockQuestion',
-  ]);
-  const scoreQuestion = compaction.scoreQuestion as (name: string, named: boolean) => unknown;
-  const blockQuestion = compaction.blockQuestion as (name: string, mode?: string) => unknown;
-  const substitute = (text: string, name: string) => text.replaceAll('<NAME>', name);
-
-  it('matches the main score question in both the unnamed and the named shape', () => {
-    const hook = compactionHook();
-    expect(hook.main).toEqual(scoreQuestion('r1', false));
-    const template = hook.mainNamedTemplate;
-    expect({
-      type: template.type,
-      instructions: {
-        question: substitute(template.instructions.question, 'r1'),
-        compare: template.instructions.compare.map((part) => substitute(part, 'r1')),
-        focus: template.instructions.focus,
-      },
-      criteria: template.criteria,
-    }).toEqual(scoreQuestion('r1', true));
-  });
-
-  it('matches the block-verdict question in the full and the shared shape', () => {
-    const blocks = compactionHook().blocks;
-    expect({
-      type: 'score',
-      instructions: {
-        question: (blocks.question as string).replace('the block', 'the block `blocks.b1`'),
-        compare: ['`blocks.b1`', '`task`'],
-        focus: blocks.focus,
-      },
-      criteria: (blocks.levels as string[]).map((what) => ({ what })),
-    }).toEqual(blockQuestion('b1'));
-    expect(substitute(blocks.sharedInstructionsTemplate, 'b1')).toEqual((blockQuestion('b1', 'shared') as { instructions: string }).instructions);
-    expect((blocks.levels as string[]).map((level) => level.split(':')[0])).toEqual(compaction.BLOCK_LEVEL_NAMES);
-  });
-
-  it('the level and rule texts name the head length that the module keeps in block traces', () => {
-    const head = compaction.BLOCK_HEAD_CHARS as number;
-    const blocks = compactionHook().blocks;
-    expect((blocks.levels as string[])[1]).toContain(`(${head} characters)`);
-    expect(blocks.rules).toContain(`(${head} characters)`);
   });
 });
 

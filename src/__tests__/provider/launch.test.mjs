@@ -252,23 +252,10 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     }
   });
 
-  // Jev switches of the profile (launch.*): both are off by default.
+  // Jev switch of the profile (launch.disableJevInPrintMode): off by default.
   describe('Jev switches', () => {
-    const switches = { launch: { disableJevInPrintMode: true, jevWithoutCompaction: true } };
+    const switches = { launch: { disableJevInPrintMode: true } };
     const current = 'all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active';
-    const afterwards = 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active';
-
-    it('(14) the copy has OMC_JEV with compaction:off (inherited from the process env, the other entries as in the input); a value from the --settings file is transformed too; the process env wins over the file; inherited off stays off; empty: no entry', async () => {
-      const f = fixture(switches);
-      const r = await f.run(bg(f, 'p'), { OMC_JEV: current });
-      expect(r.status, r.stderr).toBe(0);
-      expect(f.copyOf(r).env.OMC_JEV).toBe(afterwards);
-      const withFile = fixture(switches, { settingsBody: { env: { SESSION_ROLE: 'lane', OMC_JEV: 'all:shadow,compaction:active' } } });
-      expect(withFile.copyOf(await withFile.run(bg(withFile, 'p'))).env.OMC_JEV).toBe('all:shadow,compaction:off');
-      expect(withFile.copyOf(await withFile.run(bg(withFile, 'p'), { OMC_JEV: 'all:active' })).env.OMC_JEV).toBe('all:active,compaction:off');
-      expect(f.copyOf(await f.run(bg(f, 'p'), { OMC_JEV: 'off' })).env.OMC_JEV).toBe('off');
-      expect('OMC_JEV' in f.copyOf(await f.run(bg(f, 'p'), { OMC_JEV: '' })).env).toBe(false);
-    });
 
     it('(14b) -p without an inherited value: OMC_JEV=off in the env block of the copy and in the child env; the arguments with -p untouched', async () => {
       const f = fixture(switches);

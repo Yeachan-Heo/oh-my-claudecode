@@ -294,24 +294,6 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(settings.removeAccountsSession(session).env).toEqual({ KEEP: '1' });
     expect(settings.removeAccountsSession(same).env).toEqual({});
   });
-  it('(13) jevWithoutCompaction: compaction:active becomes off; bare compaction becomes off; a missing entry is appended; off and empty stay; the rest keeps its order', () => {
-    const cases = [
-      ['all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active', 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active'],
-      ['all:active,compaction', 'all:active,compaction:off'],
-      ['all:active', 'all:active,compaction:off'],
-      ['compaction:active', 'compaction:off'],
-      ['off', 'off'],
-      ['', ''],
-    ];
-    for (const [input, expected] of cases) {
-      expect(settings.jevWithoutCompaction(input), input).toBe(expected);
-    }
-    // OFF in any case is the master switch only with OMC_JEV_SESSION_STRICT=1: then it stays as it is; released it is a named entry.
-    expect(settings.jevWithoutCompaction('OFF', true), 'OFF strict').toBe('OFF');
-    expect(settings.jevWithoutCompaction('Off', true), 'Off strict').toBe('Off');
-    expect(settings.jevWithoutCompaction('OFF'), 'OFF released').toBe('OFF,compaction:off');
-  });
-
   it('(22b) workerArgs: appends the git rule to an existing --append-system-prompt (both forms), adds its own when absent, drops --dangerously-skip-permissions, leaves arguments after -- untouched', () => {
     const first = settings.workerArgs(['-p', '--dangerously-skip-permissions', '--append-system-prompt', 'OLD', '--', 'PROMPT']);
     expect(first).toEqual(['-p', '--append-system-prompt', `OLD\n${settings.GIT_RULE}`, '--tools', settings.EXECUTOR_TOOLS, '--permission-mode', 'dontAsk', '--setting-sources', settings.PROJECT_SETTING_SOURCES, '--', 'PROMPT']);

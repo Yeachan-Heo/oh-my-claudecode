@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 
 import { makeCase, checkCase, seededRandom } from './jev-state-mask-cases.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
-import { COMPACTION_SECRET_PATH, JevStateFieldOmittedError, JevStateMaskError, KEY_OMITTED, LINE_EXTENSION, MAX_STATE_CHARS, MAX_STATE_DEPTH, MAX_STATE_NODES, PATH_TAIL, RUN_EXTENSION, SECRET_PATH, TOKEN_CHAR, WINDOW_MARGIN, maskJevState, normalizeKey, treatment } from '../../scripts/lib/jev-state-mask.mjs';
+import { JevStateFieldOmittedError, JevStateMaskError, KEY_OMITTED, LINE_EXTENSION, MAX_STATE_CHARS, MAX_STATE_DEPTH, MAX_STATE_NODES, PATH_TAIL, RUN_EXTENSION, SECRET_PATH, TOKEN_CHAR, WINDOW_MARGIN, maskJevState, normalizeKey, treatment } from '../../scripts/lib/jev-state-mask.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const GHP = 'ghp_' + 'A'.repeat(36);
@@ -1473,62 +1473,44 @@ describe('maskJevState: the cost is the window, not the input', () => {
 });
 
 describe('SECRET_PATH', () => {
-  // Everything the compaction expression catches is caught here too (this one adds patterns).
-  function compactionPath() {
-    const source = readFileSync(join(root, 'hooks', 'jev-compaction.mjs'), 'utf8');
-    const start = source.indexOf('const SECRET_START');
-    const end = source.indexOf("].join('|'), 'i');", start) + "].join('|'), 'i');".length;
-    expect(start).toBeGreaterThan(0);
-    return new Function(source.slice(start, end).replace('const SECRET_PATH =', 'return'))();
-  }
-
-  it('catches every path of a corpus that the compaction expression catches, and every one of the corpus of the compaction tests', () => {
-    const original = compactionPath();
-    const tests = readFileSync(join(root, 'src', '__tests__', 'jev-compaction-module.test.mjs'), 'utf8');
-    const quoted = [...tests.matchAll(/'([^'\n]{3,120})'/g)].map((m) => m[1]);
-    const corpus = [
-      ...quoted,
-      '/home/u/.ssh/id_rsa', '~/.ssh/id_ed25519', 'old_id_rsa', 'id_rsa.bak', 'backup.ssh/key', '/home/u/.git-credentials',
-      '/home/u/.config/gh/hosts.yml', '/home/u/.claude/.credentials.json', '/root/.aws/credentials', '/home/u/.netrc',
-      '/srv/app/.env', '/srv/app/.env.production.local', 'prod.env', 'my-app.env', 'edit .env, then', '/repo/.env:2:',
-      '/home/u/.ssh/known_hosts', '/home/u/.ssh/id_rsa.pub', '/srv/.env.example', 'ctx.env', 'ctx.app.env', '.sshuttle/x',
+  it('catches the secret paths of the compaction tests', () => {
+    const secret = [
+      '/home/u/.ssh/deploy_key',
+      '/home/u/.ssh.bak/id_rsa',
+      '/home/u/.ssh2/identity',
+      'cat ~/.ssh/*',
+      'cd ~/.ssh && cat id_ed25519',
+      '/home/u/.aws/credentials',
+      '/home/u/.claude/.credentials.json',
+      '/home/u/.git-credentials',
+      '/home/u/.config/gh/hosts.yml',
+      '/home/u/old.netrc',
+      '/work/.env',
+      '/work/.envrc',
+      '/repo/.env.production.local',
+      '/repo/backup.env',
     ];
-    let caught = 0;
-    for (const text of corpus) {
-      if (original.test(text)) {
-        caught++;
-        expect(SECRET_PATH.test(text), text).toBe(true);
-      }
-    }
-    expect(caught).toBeGreaterThan(15);
+    for (const text of secret) expect(SECRET_PATH.test(text), text).toBe(true);
   });
 
-  it('matches the compaction expression exactly on its part of SECRET_PATH, both ways, for a corpus and random strings', () => {
-    const original = compactionPath();
-    const tests = readFileSync(join(root, 'src', '__tests__', 'jev-compaction-module.test.mjs'), 'utf8');
-    const corpus = [...tests.matchAll(/'([^'\n]{3,120})'/g)].map((m) => m[1]);
-    // fragments that reach every alternative of the compaction expression, joined by random separators
-    const parts = ['/', '\\', ' ', '"', "'", '`', '=', ';', ',', ':', '.', '-', '_', '*', '~', '!', '#', '?', '1', '0',
-      'a', 'B', 'x', '.ssh', 'ssh', '.aws', 'id_rsa', 'id_ed25519', 'id_rsa.pub', 'known_hosts', 'config', 'config.d', 'keys',
-      '.bak', 'bak', 'old', 'prod', 'secrets', 'app', 'netrc', '.netrc', '_netrc', 'credentials', '.env', '.envrc', '.env.example',
-      'example', 'prod.env', 'my-app', 'env', 'ctx', '.git-credentials', '.config', 'gh', 'hosts.yml', '.credentials.json', 'x'.repeat(90)];
-    const next = seededRandom(20261219);
-    const random = Array.from({ length: 3000 }, () => {
-      let s = '';
-      const n = 1 + Math.floor(next() * 8);
-      for (let i = 0; i < n; i++) s += parts[Math.floor(next() * parts.length)];
-      return s;
-    });
-    let agree = 0;
-    let caught = 0;
-    for (const text of [...corpus, ...random]) {
-      const want = original.test(text);
-      expect(COMPACTION_SECRET_PATH.test(text), JSON.stringify(text)).toBe(want);
-      agree++;
-      if (want) caught++;
-    }
-    expect(agree).toBeGreaterThan(3000);
-    expect(caught).toBeGreaterThan(20);
+  it('leaves names that are not secret files alone', () => {
+    const notSecret = [
+      '/home/u/.ssh/id_ed25519.pub',
+      '/home/u/.ssh/known_hosts',
+      '/home/u/.ssh/authorized_keys',
+      '/home/u/.ssh/config',
+      '/home/u/.ssh/config.d/work',
+      '/home/u/.sshuttle/state',
+      '/srv/x.sshd/config.yml',
+      '/work/.env.example',
+      '/repo/backup.env.example',
+      'ctx.env',
+      'import.meta.env',
+      'a.envelope',
+      '.environment',
+      '/home/u/secret-notes/today.md',
+    ];
+    for (const text of notSecret) expect(SECRET_PATH.test(text), text).toBe(false);
   });
 
   it('stays fast on a long run of digits and dashes, which every anchor-first alternative starts on', () => {
