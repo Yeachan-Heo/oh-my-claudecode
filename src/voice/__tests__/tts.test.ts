@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { engineEnv, splitArgv, synthesizeToFile } from "../index.js";
+import { engineEnv, splitArgv, synthesizeToFile } from "../tts.js";
 
 function fakeEngine(dir: string, name: string, body: string): void {
   const path = join(dir, name);
