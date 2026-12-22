@@ -80,6 +80,13 @@ const PLATFORM_SWITCHES: Record<CronPlatform, string> = {
   slack: 'OMC_SLACK',
   webhook: 'OMC_WEBHOOK',
 };
+/** Job platform -> the notification platform ids it covers. A bot is the same chat as its webhook and shares its OMC_<ID> switch (escalation.ts:205-206). */
+const PLATFORM_TARGETS: Record<CronPlatform, readonly string[]> = {
+  telegram: ['telegram'],
+  discord: ['discord', 'discord-bot'],
+  slack: ['slack', 'slack-bot'],
+  webhook: ['webhook'],
+};
 
 type ScriptCheck = { ok: true; relPath: string; interpreter: string } | { ok: false; reason: string };
 type ScriptOutcome = { kind: 'silent' } | { kind: 'output'; text: string };
@@ -289,9 +296,13 @@ async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<C
       cronOutput: text,
       tmuxPaneId: '',
       tmuxSession: '',
-      platforms: job.platforms,
+      platforms: job.platforms.flatMap((platform) => PLATFORM_TARGETS[platform]),
     });
-    return job.platforms.filter((platform) => !result?.results.some((r) => r.platform === platform && r.success));
+    // A platform is delivered when every variant it dispatched confirmed; a variant that was not dispatched is not counted.
+    return job.platforms.filter((platform) => {
+      const sent = result?.results.filter((r) => PLATFORM_TARGETS[platform].includes(r.platform)) ?? [];
+      return sent.length === 0 || sent.some((r) => !r.success);
+    });
   } finally {
     for (const [switchName, value] of saved) {
       if (value === undefined) delete process.env[switchName];

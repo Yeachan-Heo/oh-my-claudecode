@@ -327,6 +327,25 @@ describe('omc cron run', () => {
     }
   });
 
+  it('delivers a discord job through its Discord bot, which shares the OMC_DISCORD switch, and passes only that bot', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['discord'] });
+    process.env.OMC_DISCORD_NOTIFIER_BOT_TOKEN = 'bot-token';
+    process.env.OMC_DISCORD_NOTIFIER_CHANNEL = 'channel-1';
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [{ platform: 'discord-bot', success: true }],
+      anySuccess: true,
+    });
+    try {
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
+      const [, , , , platforms] = dispatchNotifications.mock.calls[0] as unknown as [unknown, string, unknown, unknown, Set<string>];
+      expect([...platforms]).toEqual(['discord-bot']);
+    } finally {
+      delete process.env.OMC_DISCORD_NOTIFIER_BOT_TOKEN;
+      delete process.env.OMC_DISCORD_NOTIFIER_CHANNEL;
+    }
+  });
+
   it('a run is delivered only when every platform of the job confirms it; the failing one is named and the output saved', async () => {
     registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram', 'webhook'] });
     dispatchNotifications.mockResolvedValueOnce({
