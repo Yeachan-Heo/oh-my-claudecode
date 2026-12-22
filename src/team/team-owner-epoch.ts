@@ -134,8 +134,9 @@ function probeProcessStartIdentityForPlatform(
       // uptime-relative value, so pairing it with the PID remains unique
       // across reboots without a separate boot identifier.
       const command = `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`;
+      // Bounded: a PowerShell that does not answer in time is an unknown identity, not a hang of the hook.
       const ticks = exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
-        { encoding: 'utf8', windowsHide: true }).trim();
+        { encoding: 'utf8', windowsHide: true, timeout: 1000 }).trim();
       return /^[1-9]\d*$/.test(ticks)
         ? { identity: `win32:${ticks}`, precise: true }
         : { identity: null, precise: false };

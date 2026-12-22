@@ -35,7 +35,8 @@ vi.mock('../../../team/runtime-v2.js', async (_importOriginal) => {
 });
 
 import { absPath, TeamPaths } from '../../../team/state-paths.js';
-import { cleanupSessionOwnedTeams, rebindSessionOwnedTeamsOnTransition, recordTeamLeaderTransition } from '../index.js';
+import { cleanupSessionOwnedTeams, rebindSessionOwnedTeamsOnTransition } from '../index.js';
+import { recordTeamLeaderTransition } from '../team-leader-transition.js';
 import { prepareCoreManifest } from '../cleanup-manifest.js';
 import { executeSessionEndAction } from '../worker.js';
 

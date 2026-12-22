@@ -805,11 +805,18 @@ export async function saveTeamConfigAtRevision(
  * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
  * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
  */
+const REBIND_LEADER_ATTEMPTS = 3;
+
 export async function rebindTeamLeaderSession(teamName: string, cwd: string, fromSessionId: string, toSessionId: string): Promise<boolean> {
-  const current = await readRevisionedTeamConfig(teamName, cwd);
-  if (!current || current.config.leader_session_id !== fromSessionId) return false;
-  const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
-  return saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, { leaderSessionRebind: { from: fromSessionId } });
+  for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
+    // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
+    const current = await readRevisionedTeamConfig(teamName, cwd);
+    if (!current || current.config.leader_session_id !== fromSessionId) return false;
+    const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
+    if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, { leaderSessionRebind: { from: fromSessionId } })) return true;
+  }
+  process.stderr.write(`[omc] team ${teamName}: leader hand-over to session ${toSessionId} lost ${REBIND_LEADER_ATTEMPTS} revision races; the team keeps its previous leader.\n`);
+  return false;
 }
 
 export async function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null> {
@@ -1016,7 +1023,7 @@ export async function saveTeamConfig(config: TeamConfig, cwd: string, expectedRe
     if (current && !Object.hasOwn(current, 'state_revision') && !validateLegacyTeamConfig(current, config.name)) throw new Error('invalid_persisted_state');
     if (current) {
       assertTeamInstanceConfigImmutable(current, config);
-      assertLeaderSessionIdImmutable(current, config);
+      assertLeaderSessionIdTransition(current, config, {});
     }
     if (!current && config.tmux_server_identity !== undefined) {
       throw new Error('tmux_server_identity_immutable');

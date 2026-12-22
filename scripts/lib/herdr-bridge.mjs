@@ -43,6 +43,10 @@ const AUTHORITY_LOCK_BUSY_REASON = 'authority lock busy: no report sent';
 const PANE_ID_PATTERN = /^w[0-9a-z]+:p[0-9a-z]+$/i;
 // Bounds the start-identity probe of an owner process. A probe that cannot answer in time (a cold PowerShell on Windows) keeps the pid-only check.
 const OWNER_START_PROBE_MS = 300;
+// Windows: the start probe runs PowerShell, which does not answer within the probe bound; the pid-only check applies there.
+function ownerStartProbe(pid) {
+  return process.platform === 'win32' ? null : processStartIdentity(pid, OWNER_START_PROBE_MS);
+}
 const BLOCKING_NOTIFICATIONS = new Set([
   'permission_prompt',
   'elicitation_dialog',
@@ -418,7 +422,7 @@ function claimPaneAuthority(stateRoot, { paneId, sessionId, ownerPid, seq, lock 
     const existing = readJson(path);
     if (Number.isFinite(existing?.seq) && existing.seq > seq) return { acquired: true, claimed: false, raw };
     const now = new Date().toISOString();
-    const ownerStart = processStartIdentity(ownerPid, OWNER_START_PROBE_MS);
+    const ownerStart = ownerStartProbe(ownerPid);
     mkdirSync(dirname(path), { recursive: true });
     atomicWriteFileSync(path, `${JSON.stringify({
       pane_id: paneId,
@@ -488,7 +492,7 @@ function paneOwnedByLiveOtherSession(stateRoot, paneId, sessionId, ownerPid) {
 function recordOwnerAlive(record) {
   if (!ownerAlive(record.owner_pid)) return false;
   if (typeof record.owner_start !== 'string') return true;
-  const current = processStartIdentity(record.owner_pid, OWNER_START_PROBE_MS);
+  const current = ownerStartProbe(record.owner_pid);
   if (current === 'absent') return false;
   return current === null || current === record.owner_start;
 }
