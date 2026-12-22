@@ -304,6 +304,22 @@ describe("buzz listener resilience", () => {
     expect(messages).toEqual([expect.objectContaining({ messageId: "ev-late" })]);
   });
 
+  it("does not let a sender's future timestamp move the cursor past later messages", async () => {
+    const future = Math.floor(Date.now() / 1000) + 3600;
+    const fake = fakeBuzz({
+      messages: { [HOME_CHANNEL]: [{ ...chatEvent("ev-future", ALICE, addressedToSelf), created_at: future }] },
+    });
+    await runSweeps(env(fake), 2, () => {});
+    const sinces = readFileSync(fake.log, "utf-8")
+      .split("\n")
+      .filter((line) => line.includes("messages get --channel chan-home"))
+      .map((line) => Number(/--since (\d+)/.exec(line)?.[1]));
+    expect(sinces).toHaveLength(2);
+    const now = Math.floor(Date.now() / 1000);
+    expect(sinces[1]).toBeLessThanOrEqual(now);
+    expect(sinces[1]).toBeGreaterThanOrEqual(now - 300);
+  });
+
   it("removes the abort listener once a wait is over", async () => {
     const controller = new AbortController();
     for (let i = 0; i < 5; i += 1) await delay(1, controller.signal);

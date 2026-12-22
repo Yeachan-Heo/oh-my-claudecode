@@ -29,6 +29,8 @@ const CLI_TIMEOUT_MS = 30_000;
 const SEEN_LIMIT = 5000;
 const THREAD_ROOT_LIMIT = 512;
 const OWN_EVENT_LIMIT = 512;
+/** Seconds fetched before the cursor, so an event stamped or relayed late is still returned. */
+const CURSOR_OVERLAP_S = 60;
 /** Pauses between identity lookups that failed, in milliseconds; the last value repeats. */
 const IDENTITY_RETRY_MS = [2000, 5000, 10000, 30000, 60000];
 /** A send gives up after this long, as the other adapters' sends do. */
@@ -317,14 +319,16 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
     const channels = [...new Set([...(settings.homeChannel ? [settings.homeChannel] : []), ...settings.channels, ...directMessages])];
     for (const channel of channels) {
       if (signal.aborted) return;
-      const since = cursors.get(channel) ?? startedAt;
+      const since = (cursors.get(channel) ?? startedAt) - CURSOR_OVERLAP_S;
       const result = await runBuzz(settings, ["messages", "get", "--channel", channel, "--limit", String(FETCH_LIMIT), "--since", String(since)], env);
       if (result.code !== 0) {
         log(`WARN: buzz messages get failed: ${cliFailure(settings, result)}`);
         continue;
       }
       for (const event of parseObjects(result.stdout)) {
-        const created = typeof event.created_at === "number" ? event.created_at : 0;
+        // The sender stamps created_at: a stamp in the future must not move the cursor past messages still to come.
+        const stamped = typeof event.created_at === "number" ? event.created_at : 0;
+        const created = Math.min(stamped, Math.floor(Date.now() / 1000));
         cursors.set(channel, Math.max(cursors.get(channel) ?? startedAt, created));
         deliver(event, channel, directMessages.has(channel), delivery);
       }
