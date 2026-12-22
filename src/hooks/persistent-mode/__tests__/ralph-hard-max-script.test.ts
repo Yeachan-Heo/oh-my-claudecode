@@ -93,7 +93,7 @@ function runStopHook(hookPath: string, scenario: Scenario) {
 
   return {
     output: JSON.parse(result.stdout.trim()) as { decision?: string; reason?: string },
-    state: JSON.parse(readFileSync(statePath, 'utf-8')) as { active: boolean; max_iterations: number },
+    state: JSON.parse(readFileSync(statePath, 'utf-8')) as { active: boolean; iteration: number; max_iterations: number },
   };
 }
 
@@ -200,6 +200,15 @@ describe.each([
     expect(output.reason).toContain('EXTENDED');
     expect(state.active).toBe(true);
     expect(state.max_iterations).toBe(60);
+  });
+
+  it('raises the iteration below max_iterations and blocks the stop', () => {
+    // scripts/persistent-mode.mjs: iteration < maxIter writes iteration + 1 and the header `[RALPH LOOP - ITERATION N/M]`.
+    const { output, state } = runStopHook(hookPath(), { iteration: 1, maxIterations: 5 });
+    expect(output.decision).toBe('block');
+    expect(output.reason).toContain('[RALPH LOOP - ITERATION 2/5]');
+    expect(state.iteration).toBe(2);
+    expect(state.active).toBe(true);
   });
 
   it('still extends max_iterations below the hard max', () => {
