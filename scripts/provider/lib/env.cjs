@@ -169,7 +169,7 @@ function advisorControls(env, skipped = () => {}) {
 }
 
 // Allow-list for executor environments (built from these names, not by removing known ones).
-const BASE_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'TZ', 'TERM', 'COLORTERM', 'TMUX', 'TMUX_PANE', 'SHELL', 'LOGNAME', 'DISABLE_AUTOUPDATER', 'DISABLE_ERROR_REPORTING']);
+const BASE_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'TZ', 'TERM', 'COLORTERM', 'TMUX', 'TMUX_PANE', 'SHELL', 'LOGNAME', 'DISABLE_AUTOUPDATER', 'DISABLE_ERROR_REPORTING', 'OMC_KIRO']);
 const SESSION_ENV = Object.freeze(['SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'XDG_RUNTIME_DIR', 'OMC_STATE_DIR']);
 const WORKER_ENV = Object.freeze(['OMC_WORKER_LAUNCH_ATTEMPT_ID', 'OMC_STATE_DIR']);
 const BASE_PREFIXES = Object.freeze(['LC_', 'OMC_TEAM_']);
