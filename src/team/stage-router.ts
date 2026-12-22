@@ -165,8 +165,8 @@ function resolveExternalModel(
   }
   // No builtin default for these: each CLI picks its model from its own configuration.
   if (provider === 'opencode') return model(defaults?.opencodeModel) ?? '';
-  if (provider === 'blackbox') return model(defaults?.blackboxModel) ?? '';
-  if (provider === 'openhands') return model(defaults?.openhandsModel) ?? '';
+  // blackbox and openhands take no model option from omc; loader refuses a configured one.
+  if (provider === 'blackbox' || provider === 'openhands') return '';
   return model(defaults?.geminiModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel;
 }
 

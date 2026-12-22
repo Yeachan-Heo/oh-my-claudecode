@@ -683,6 +683,11 @@ export function validateTeamConfig(config: PluginConfig): void {
       }
     }
 
+    if (spec.model !== undefined && (provider === "blackbox" || provider === "openhands")) {
+      throw new Error(
+        `[OMC] team.roleRouting.${rawRoleKey}.model: provider "${provider}" takes no model option from OMC; its CLI picks the model from its own configuration. Remove the model`,
+      );
+    }
     if (spec.model !== undefined && !isValidModelValue(spec.model)) {
       throw new Error(
         `[OMC] team.roleRouting.${rawRoleKey}.model: must be a tier name (HIGH|MEDIUM|LOW) or a non-empty model ID string`,

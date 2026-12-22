@@ -366,8 +366,8 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     binary: 'opencode',
     installInstructions: 'Install the opencode CLI, configure its model, and set its permission rules in its own config (the launch passes no permission flag); then verify with `opencode --version`.',
     supportsPromptMode: false,
-    buildLaunchArgs(_model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      return [...extraFlags];
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      return [...(model ? ['--model', model] : []), ...extraFlags];
     },
     parseOutput(rawOutput: string): string {
       return rawOutput.trim();
@@ -379,7 +379,8 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
     binary: 'blackbox',
     installInstructions: 'Install the Blackbox CLI with `npm install -g @blackbox_ai/blackbox-cli`, run `blackbox configure`, then verify with `blackbox --version`.',
     supportsPromptMode: false,
-    buildLaunchArgs(_model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      refuseModelOption('blackbox', model);
       return ['--yolo', ...extraFlags];
     },
     parseOutput(rawOutput: string): string {
@@ -390,10 +391,11 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   openhands: {
     agentType: 'openhands',
     binary: 'openhands',
-    installInstructions: 'Install OpenHands with `uv tool install openhands --python 3.12`, configure ~/.openhands/settings.json, then verify with `openhands --version`.',
+    installInstructions: 'Install OpenHands with `uv tool install openhands --python 3.12`, configure it with `openhands` (it writes agent_settings.json under ~/.openhands, or under OPENHANDS_PERSISTENCE_DIR when set), then verify with `openhands --version`.',
     supportsPromptMode: true,
     promptModeFlag: '-t',
-    buildLaunchArgs(_model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      refuseModelOption('openhands', model);
       return ['--headless', '--json', '--exit-without-confirmation', ...extraFlags];
     },
     parseOutput(rawOutput: string): string {
@@ -508,13 +510,28 @@ export function validateCliAvailable(agentType: CliAgentType): void {
  * Workers receive no LLM_* variables (the launch allow-list does not carry them), so openhands must find its
  * model in its own settings file. Without the file it waits for input.
  */
+/** The settings file OpenHands CLI reads its model and key from: OPENHANDS_PERSISTENCE_DIR when set, else ~/.openhands. */
+function openhandsSettingsPath(): string {
+  const dir = process.env.OPENHANDS_PERSISTENCE_DIR?.trim() || join(homedir(), '.openhands');
+  return join(dir, 'agent_settings.json');
+}
+
 function assertOpenhandsSettings(): void {
-  if (!existsSync(join(homedir(), '.openhands', 'settings.json'))) {
+  const settings = openhandsSettingsPath();
+  if (!existsSync(settings)) {
     throw new Error(
-      `CLI agent 'openhands' needs ~/.openhands/settings.json (its model and key); workers do not receive LLM_MODEL. ` +
+      `CLI agent 'openhands' needs ${settings} (its model and key); workers do not receive LLM_MODEL. ` +
       `Create the file with openhands, then start the team again.`,
     );
   }
+}
+
+/** blackbox and openhands take no model option from OMC; a configured model is refused, never dropped. */
+function refuseModelOption(agentType: 'blackbox' | 'openhands', model: string | undefined): void {
+  if (!model) return;
+  throw new Error(
+    `CLI agent '${agentType}' takes no model option from OMC; its CLI picks the model from its own configuration. Remove the model.`,
+  );
 }
 
 export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
@@ -800,15 +817,15 @@ export function resolveDefaultWorkerModel(
   if (agentType === 'claude') return resolveClaudeWorkerModel(env);
   // A custom provider has no configured default model; its model comes from the role routing.
   if (!isBuiltinAgentType(agentType)) return undefined;
-  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
+  // blackbox and openhands take no model option from OMC, so they have no default model key.
+  if (agentType === 'blackbox' || agentType === 'openhands') return undefined;
+  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude' | 'blackbox' | 'openhands'>, keyof ExternalModelsDefaults> = {
     codex: 'codexModel',
     gemini: 'geminiModel',
     antigravity: 'antigravityModel',
     grok: 'grokModel',
     cursor: 'cursorModel',
     opencode: 'opencodeModel',
-    blackbox: 'blackboxModel',
-    openhands: 'openhandsModel',
   };
   const configuredValue = defaults?.[providerConfigKeys[agentType]];
   const configured = typeof configuredValue === 'string' ? configuredValue.trim() : undefined;
@@ -830,7 +847,7 @@ export function resolveDefaultWorkerModel(
 export function normalizeExternalModelsDefaults(defaults?: ExternalModelsDefaults): ExternalModelsDefaults | undefined {
   if (!defaults || typeof defaults !== 'object') return undefined;
   const normalized: ExternalModelsDefaults = {};
-  for (const key of ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel', 'blackboxModel', 'openhandsModel'] as const) {
+  for (const key of ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel'] as const) {
     const value = defaults[key];
     if (typeof value === 'string' && value.trim()) normalized[key] = value.trim();
   }
@@ -849,7 +866,7 @@ export function resolveExternalModelsDefaults(
   for (const [provider, key] of [
     ['CODEX', 'codexModel'], ['GEMINI', 'geminiModel'], ['GROK', 'grokModel'],
     ['CURSOR', 'cursorModel'], ['ANTIGRAVITY', 'antigravityModel'],
-    ['OPENCODE', 'opencodeModel'], ['BLACKBOX', 'blackboxModel'], ['OPENHANDS', 'openhandsModel'],
+    ['OPENCODE', 'opencodeModel'],
   ] as const) {
     if (normalized[key]) continue;
     const value = [env[`OMC_EXTERNAL_MODELS_DEFAULT_${provider}_MODEL`], env[`OMC_${provider}_DEFAULT_MODEL`]]
