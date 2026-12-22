@@ -1270,6 +1270,79 @@ export function parsedDeliveryStages(command, seen = new Set(), out = []) {
   return out;
 }
 
+// The bodies of here-documents that are data, as [start, end) ranges of the text: the body of a cat that no pipe or subshell joins, and whose output a
+// commit message or a pull request text reads (a substitution of git commit, gh pr or gh issue, as an argument). A body that a shell or any other command
+// may run stays a command, and so does a body in a backtick text or in a substitution of any other command.
+function dataHeredocRanges(command) {
+  const parsed = tokenizeBash(command);
+  if (parsed.errors.length > 0 || hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return [];
+  const ranges = [];
+  const isTextCommand = (words) => {
+    const [first, second] = words.map((word) => decodedWordValue(word, command));
+    return (first === 'git' && second === 'commit') || (first === 'gh' && (second === 'pr' || second === 'issue'));
+  };
+  // mode: 'top' for the command line, 'text' for a substitution that is an argument of a text command, 'none' for any other substitution.
+  const visit = (tokens, mode) => {
+    for (const simple of simpleCommands(tokens)) {
+      const name = simple.words[0] === undefined ? '' : decodedWordValue(simple.words[0], command);
+      const joined = PIPE_OR_GROUP_OPERATORS.has(simple.before) || PIPE_OR_GROUP_OPERATORS.has(simple.after);
+      if (mode !== 'none' && !joined && name === 'cat') {
+        for (const redir of simple.redirs) {
+          if (redir.value !== '<<' && redir.value !== '<<-') continue;
+          const doc = parsed.heredocs.find((h) => h.redirStart === redir.start);
+          if (doc && doc.terminated && (doc.quoted || !/[$`]/.test(doc.body))) ranges.push([doc.start, doc.end]);
+        }
+      }
+      const argumentMode = mode === 'top' && isTextCommand(simple.words) ? 'text' : 'none';
+      for (const word of simple.words) {
+        walkParts(word.parts, (part) => {
+          if (part.kind === 'cmdsub') visit(part.tokens, argumentMode);
+        });
+      }
+    }
+  };
+  visit(parsed.tokens, 'top');
+  return ranges;
+}
+
+// Operators that join a command to a pipeline or a subshell: a cat next to one of them is not data.
+const PIPE_OR_GROUP_OPERATORS = new Set(['|', '|&', '(', ')']);
+
+// The simple commands of a token list, each with its words, its redirections and the operators before and after it (null at the ends).
+function simpleCommands(tokens) {
+  const out = [];
+  let current = null;
+  let lastOp = null;
+  for (const token of tokens) {
+    if (token.type === 'op') {
+      if (current) {
+        current.after = token.value;
+        out.push(current);
+        current = null;
+      }
+      lastOp = token.value;
+    } else if (token.type === 'word' || token.type === 'redir') {
+      if (!current) {
+        current = { words: [], redirs: [], before: lastOp, after: null };
+        lastOp = null;
+      }
+      if (token.type === 'word') current.words.push(token);
+      else current.redirs.push(token);
+    }
+  }
+  if (current) out.push(current);
+  return out;
+}
+
+// Blanks the ranges of a text: each character of a range becomes a blank, a newline stays, so the offsets of the text do not change.
+function blankRanges(text, ranges) {
+  let out = text;
+  for (const [start, end] of ranges) {
+    out = out.slice(0, start) + out.slice(start, end).replace(/[^\n]/g, ' ') + out.slice(end);
+  }
+  return out;
+}
+
 // The pushes and merges of a command, each with the directory it runs in: { stage, dir, targetUncertain, unread }, stage push or merge. The directory of
 // a top-level push or merge is the directory of the shell when it runs (topLevelSegments follows cd, pushd, popd and subshells) and git -C adds to it.
 // A push or merge nested in a shell text, or one the walk does not place, has an uncertain directory. A count of pushes and merges that differs
@@ -1280,7 +1353,8 @@ export function deliveryTargets(command, cwd) {
   const previousBudget = activeBudget;
   activeBudget = freshBudget();
   try {
-    const commands = shellCommands(command);
+    // The data bodies of here-documents are blanked first: their words are not commands, as the second reading (parsedDeliveryStages) does not read them.
+    const commands = shellCommands(blankRanges(command, dataHeredocRanges(command)));
     const topLevel = commands.length;
     const segments = topLevelSegments(command, cwd);
     // A top-level push or merge takes its location from the segment of the walk that reads the same words, searched from the segment after the last

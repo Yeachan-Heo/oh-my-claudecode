@@ -256,6 +256,24 @@ describe('deliveryTargets', () => {
   ])('marks the push after %s as uncertain', (_name, command) => {
     expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true }]);
   });
+
+  it('does not read the body of a cat that prints a commit message as a command', () => {
+    expect(deliveryTargets("cat <<'EOF' > notes.md\ngit push origin main\nEOF", '/here')).toEqual([]);
+    expect(deliveryTargets('git commit -m "$(cat <<\'EOF\'\ngit push origin main\nEOF\n)"', '/here')).toEqual([]);
+    expect(deliveryTargets("cat <<'EOF' > notes.md\ngit push origin main\nEOF\ngit push origin main", '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+    ]);
+  });
+
+  it.each([
+    ['a shell that reads the body', "bash <<'EOF'\ngit push origin main\nEOF"],
+    ['a cat piped to a shell', "cat <<'EOF' | sh\ngit push origin main\nEOF"],
+    ['a subshell cat piped to a shell', "(cat <<'EOF'\ngit push origin main\nEOF\n) | sh"],
+    ['a shell text of a commit substitution', 'bash -c "$(cat <<\'EOF\'\ngit push origin main\nEOF\n)"'],
+    ['an unquoted body with a substitution', 'cat <<EOF > x\n$(git push origin main)\nEOF'],
+  ])('keeps the body of %s as a command, so its push is uncertain', (_name, command) => {
+    expect(deliveryTargets(command, '/here').some((target) => target.targetUncertain)).toBe(true);
+  });
 });
 
 describe('delivery check hook targets', () => {
