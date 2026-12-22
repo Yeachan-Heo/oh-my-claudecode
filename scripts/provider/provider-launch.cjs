@@ -63,24 +63,28 @@ if (profile.localService && argv.includes('--bg') && profile.localService.idleSt
 // "Local OpenAI-compatible endpoints") sets OMC_PROVIDER_TRANSLATED_MAIN=1 for its own session, and this launcher reads that variable here.
 // Nothing records a probe result; the owner sets the variable to allow a translated main session. Background tasks and workers keep the
 // translation. The variable is removed from the session by the variable allow-list.
-// The fallback profile of the account pool takes over the session when the main one runs out (provider-proxy.mjs toFallback), so its models count too.
+// The fallback profile of the account pool takes over the session when the main one runs out (provider-proxy.mjs toFallback).
+// Only the main profile decides whether the start needs the gateway. A broken fallback is reported and the session starts without it;
+// a translated fallback is reported too, and it counts for the translated-main rule only where the running gateway can switch to it.
 let fallbackProfile = null;
 if (profile.accountPool?.fallbackProfile) {
+  const fallbackName = profile.accountPool.fallbackProfile;
   try {
-    fallbackProfile = loadProfile(process.env, { name: profile.accountPool.fallbackProfile, file: profile.file }).profile;
+    fallbackProfile = loadProfile(process.env, { name: fallbackName, file: profile.file }).profile;
   } catch (e) {
-    if (e instanceof ProfileError) fail(e.exit, `${e.message}; start aborted`);
-    throw e;
+    if (!(e instanceof ProfileError)) throw e;
+    console.error(`provider-launch: fallback profile "${fallbackName}" (fallback of "${profile.name}") is unusable: ${e.message}; the session starts without it`);
   }
 }
-const sessionModels = [profile, fallbackProfile].filter(Boolean).flatMap((p) => Object.values(p.models));
+if (fallbackProfile && !endpoint.viaProxy && translatesModels(fallbackProfile)) console.error(`provider-launch: fallback profile "${fallbackProfile.name}" (fallback of "${profile.name}") translates its models (wireApi): it is used only through the account gateway, which is not running; the session starts without it`);
+const sessionModels = [profile, endpoint.viaProxy ? fallbackProfile : null].filter(Boolean).flatMap((p) => Object.values(p.models));
 if (process.env.OMC_PROVIDER_TRANSLATED_MAIN !== '1' && sessionModels.some((entry) => entry && typeof entry === 'object' && entry.wireApi && entry.wireApi !== 'anthropic')) {
   fail(2, 'a model with wireApi other than anthropic is not allowed in the main session without OMC_PROVIDER_TRANSLATED_MAIN=1 (set by the tool-use probe for its own session); start aborted');
 }
 // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
 if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) fail(3, 'the profile has a subscription account (oauth-token): it starts only through the account gateway; start aborted');
-// A profile that translates its models, or whose fallback profile does, is answered only through the gateway too: without a running gateway the start ends here.
-if (!endpoint.viaProxy && (translatesModels(profile) || (fallbackProfile !== null && translatesModels(fallbackProfile)))) fail(3, 'the profile translates its models (wireApi): it starts only through the account gateway, which is not running; start aborted');
+// A profile that translates its models is answered only through the gateway too: without a running gateway the start ends here.
+if (!endpoint.viaProxy && translatesModels(profile)) fail(3, 'the profile translates its models (wireApi): it starts only through the account gateway, which is not running; start aborted');
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
 const read = settingsLib.readKey(profile, process.env, helperPath);
 if (read.error) fail(3, read.error);
@@ -103,10 +107,10 @@ if (read.error) fail(3, read.error);
   mkdirSync(copiesDir, { recursive: true, mode: 0o700 });
   const copy = join(copiesDir, `${profile.name.replace(/[^A-Za-z0-9._-]/g, '_')}-${process.pid}.json`);
   const background = argv.includes('--bg');
-  // The copy holds the provider key: a session removes it when it ends and when the start is refused after the copy was written. A background
-  // session outlives the launcher and keeps its copy until the sweep removes it (older than two days, its launcher gone).
-  const discard = () => { if (!background) { try { unlinkSync(copy); } catch { /* not there */ } } };
-  const refuse = (code, text) => { discard(); fail(code, text); };
+  // The copy holds the provider key: it is removed when the start is refused or fails, and when a session without --bg ends. A background
+  // session outlives the launcher and keeps its copy after a normal end until the sweep removes it (older than two days, its launcher gone).
+  const removeCopy = () => { try { unlinkSync(copy); } catch { /* not there */ } };
+  const refuse = (code, text) => { removeCopy(); fail(code, text); };
   try {
     settingsLib.addProvider(settings, {
       profile,
@@ -160,19 +164,20 @@ if (read.error) fail(3, read.error);
   // A managed local model service of the profile (localService) must answer before the child starts: the start takes a lease for it,
   // and the release below (child end or start error) gives the lease back together with the slot.
   const release = () => {
-    discard();
+    if (!background) removeCopy();
     try { releaseSlot(slot.file); } catch { /* a failed release does not change the exit code */ }
     if (profile.localService) localService.release(profile, process.env);
   };
   if (profile.localService) {
     const service = await localService.acquire(profile, process.env);
     if (!service.ok) {
+      removeCopy();
       release();
       fail(6, `${service.reason}; start aborted${service.tail ? `\n${service.tail}` : ''}`);
     }
   }
   let child;
-  const startError = (e) => { release(); fail(127, `cannot start ${starter}: ${e.code || e.message}`); };
+  const startError = (e) => { removeCopy(); release(); fail(127, `cannot start ${starter}: ${e.code || e.message}`); };
   try {
     child = spawn(starter, argv, {
       stdio: 'inherit',
