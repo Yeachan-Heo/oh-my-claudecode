@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import { pairingPaths } from "../platforms/pairing.js";
+import { registerMessage } from "../session-registry.js";
 import { registerPlatform, type InboundDisposition, type InboundHandler } from "../platforms/registry.js";
 
 // The state paths are fixed when reply-listener.ts is loaded, so the state directory must be set before that.
@@ -319,6 +320,48 @@ describe("a routed message is accepted only when its conversation's activation i
       accepted: true,
       paneId: "%61",
     });
+  });
+});
+
+describe("a message is remembered once its action ends without a failure, and a failed one is tried again", () => {
+  useFakeChatEnv();
+  const config = { includePrefix: false, maxMessageLength: 500 } as unknown as ReplyListenerDaemonConfig;
+  const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+
+  beforeEach(() => {
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.sendToPane.mockReturnValue(true);
+    registerMessage({
+      platform: FAKE_ID,
+      messageId: "bot-root",
+      sessionId: "s-fake",
+      tmuxPaneId: "%62",
+      tmuxSessionName: "",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+    });
+  });
+
+  it("a failed injection is released: its redelivery is injected, and a further delivery is a duplicate", async () => {
+    const deliver = startDaemonInbound(config, state);
+    const reply = fakeMessage({ messageId: "reply-1", replyTo: "bot-root", text: "run it" });
+    mocks.sendToPane.mockReturnValueOnce(false);
+
+    await expect(deliver(reply)).resolves.toEqual({ accepted: false });
+    await expect(deliver(reply)).resolves.toEqual({ accepted: true, sessionId: "s-fake" });
+    const injections = mocks.sendToPane.mock.calls.length;
+    await expect(deliver(reply)).resolves.toEqual({ accepted: false });
+    expect(mocks.sendToPane.mock.calls.length).toBe(injections);
+  });
+
+  it("two copies that arrive together are injected once", async () => {
+    const deliver = startDaemonInbound(config, state);
+    const reply = fakeMessage({ messageId: "reply-2", replyTo: "bot-root", text: "once" });
+    const before = mocks.sendToPane.mock.calls.length;
+
+    const results = await Promise.all([deliver(reply), deliver(reply)]);
+    expect(results.filter((result) => result.accepted)).toHaveLength(1);
+    expect(mocks.sendToPane.mock.calls.length - before).toBe(1);
   });
 });
 

@@ -672,16 +672,42 @@ async function handleAdapterMessage(
   const decision = decideAdapterMessage(message, {
     routes: config.routes ?? [],
     allowed: (platform, senderId) => senderAllowed(platform, senderId),
-    firstSeen: (platform, messageId) => !adapterDeduper.has(adapterMessageKey(platform, messageId)),
+    firstSeen: (platform, messageId) => !adapterDeduper.pending(adapterMessageKey(platform, messageId)),
     lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
     paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
   });
-  // Remembered only when its action did not fail, so a redelivered message whose injection failed is tried again.
+  if (decision.action === "drop" && decision.reason === "duplicate") return { accepted: false };
+  // An action holds its message in flight: a copy that arrives before the action ends is a duplicate. A drop holds nothing.
+  if (decision.action !== "drop") adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
+  let result: AdapterActionResult;
+  try {
+    result = await actOnAdapterDecision(message, decision, config, state, rateLimiter);
+  } catch (error) {
+    recordAdapterMessage(adapterDeduper, message, "failed");
+    throw error;
+  }
+  recordAdapterMessage(adapterDeduper, message, result.outcome);
+  return result.disposition;
+}
+
+/** What the action of a decided adapter message ended with: the outcome that settles the message, and its disposition. */
+interface AdapterActionResult {
+  outcome: AdapterMessageOutcome;
+  disposition: InboundDisposition;
+}
+
+/** Perform the action of a decided adapter message. A failed action reports the outcome that releases the message. */
+async function actOnAdapterDecision(
+  message: InboundMessage,
+  decision: ReturnType<typeof decideAdapterMessage>,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<AdapterActionResult> {
   let outcome: AdapterMessageOutcome = "handled";
   let disposition: InboundDisposition = { accepted: false };
   switch (decision.action) {
     case "drop":
-      if (decision.reason === "duplicate") return { accepted: false };
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
       if (decision.reason === "sender-not-allowed") {
         const adapter = platformAdapter(message.platform);
@@ -731,8 +757,7 @@ async function handleAdapterMessage(
       break;
     }
   }
-  recordAdapterMessage(adapterDeduper, message, outcome);
-  return disposition;
+  return { outcome, disposition };
 }
 
 const ROUTE_PLATFORM_LABEL: Record<string, string> = {
