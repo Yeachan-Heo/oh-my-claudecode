@@ -28,8 +28,9 @@
  */
 
 import process from 'node:process';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, realpathSync } from 'fs';
 import { resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import {
@@ -1163,41 +1164,34 @@ function snapshotTarget(target, directory, cleanLabel) {
   });
 }
 
-async function main() {
+// The verdict on the Bash command of a hook input: { deny } with the text that refuses it, { note } with the context line of the snapshot
+// that the call leaves, or null. The hook below prints it; the sandbox guard of pre-tool-enforcer.mjs calls it for each bash run of
+// sandbox_run and sandbox_batch, so both judge a command by the same rules.
+export async function guardrailsVerdict(payload) {
   const guard = process.env.OMC_GIT_GUARDRAILS;
   const preserve = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
   const prFlowRequested = process.env.OMC_TEAM_PR_FLOW === '1';
-  if (guard === '0' && preserve === 'off' && !prFlowRequested) process.exit(0);
-
-  const raw = await readStdin(3000);
-  let payload = null;
-  try {
-    payload = JSON.parse(raw);
-  } catch {
-    process.exit(0);
-  }
+  if (guard === '0' && preserve === 'off' && !prFlowRequested) return null;
 
   // Blocking requires both a destructive command and an active guard. The
   // command parse is pure and cheap; the mode lookup reads state and runs git,
   // so only pay for it when the command could actually be blocked (#4221).
   const command = commandFromPayload(payload);
-  if (!command) process.exit(0);
+  if (!command) return null;
   const data = payload && typeof payload === 'object' ? payload : {};
   const directory = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
 
   // The team PR flow is enforced for workers whatever OMC_GIT_GUARDRAILS says.
+  activePrFlow = null;
   const prFlow = prFlowContext(process.env, directory);
   if (prFlow) {
     const reason = prFlowViolation(command, prFlow);
-    if (reason) {
-      process.stderr.write(`${prFlowMessage(reason)}\n`);
-      process.exit(2);
-    }
+    if (reason) return { deny: `${prFlowMessage(reason)}\n` };
     activePrFlow = prFlow;
   }
 
   const target = destructiveCommandLabel(command, directory);
-  if (!target) process.exit(0);
+  if (!target) return null;
   const { label } = target;
 
   let activeMode = null;
@@ -1210,19 +1204,38 @@ async function main() {
   const snapshot = preserve === 'off' || label === LABELS.push ? null : snapshotTarget(target, directory, label === LABELS.clean);
   const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
   if (preserve === 'require' && incomplete !== null) {
-    process.stderr.write(
-      `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
-    );
-    process.exit(2);
+    return {
+      deny: `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
+    };
   }
   if (activeMode !== null && guard !== '0') {
     const note = snapshot?.path ? `\n${preservedNote(snapshot)}` : '';
-    process.stderr.write(`${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}${note}\n`);
+    return { deny: `${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}${note}\n` };
+  }
+  return snapshot?.path ? { note: preservedNote(snapshot) } : null;
+}
+
+async function main() {
+  // With the guard off and no snapshot, the hook exits before it reads its input.
+  if (process.env.OMC_GIT_GUARDRAILS === '0' && preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' && process.env.OMC_TEAM_PR_FLOW !== '1') {
+    process.exit(0);
+  }
+
+  const raw = await readStdin(3000);
+  let payload = null;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    process.exit(0);
+  }
+  const verdict = await guardrailsVerdict(payload);
+  if (verdict?.deny) {
+    process.stderr.write(verdict.deny);
     process.exit(2);
   }
-  if (snapshot?.path) {
+  if (verdict?.note) {
     process.stdout.write(
-      `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: preservedNote(snapshot) } })}\n`,
+      `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: verdict.note } })}\n`,
     );
   }
   process.exit(0);
@@ -1233,4 +1246,12 @@ function preservedNote(snapshot) {
   return `Dirty worktree preserved at ${snapshot.path}${ref}.`;
 }
 
-await main();
+// Runs as the hook. pre-tool-enforcer.mjs imports this module for guardrailsVerdict only, so the entry check keeps main off then.
+const isMain = (() => {
+  try {
+    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+if (isMain) await main();

@@ -4,10 +4,11 @@
  * Every hook run gets its own temporary home, state and log directories.
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'fs';
-import { tmpdir } from 'os';
-import { join } from 'path';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { homedir, tmpdir } from 'os';
+import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
 
 vi.unmock('child_process');
 vi.unmock('node:child_process');
@@ -16,6 +17,7 @@ import { spawnSync } from 'child_process';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const EXPLORE = 'oh-my-claudecode:explore';
+const SESSION_ID = 'ses-sandbox-guard';
 
 let tmp = '';
 let homeDir = '';
@@ -58,11 +60,17 @@ function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.Process
   return env;
 }
 
-function callTool(toolName: string, toolInput: Record<string, unknown>, agentType: string | null = null, extraEnv: Record<string, string | undefined> = {}) {
+function callTool(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  agentType: string | null = null,
+  extraEnv: Record<string, string | undefined> = {},
+  cwd: string = projectDir,
+) {
   const payload: Record<string, unknown> = {
     hook_event_name: 'PreToolUse',
-    session_id: 'ses-sandbox-guard',
-    cwd: projectDir,
+    session_id: SESSION_ID,
+    cwd,
     tool_name: toolName,
     tool_input: toolInput,
     tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}`,
@@ -73,7 +81,7 @@ function callTool(toolName: string, toolInput: Record<string, unknown>, agentTyp
   }
   return spawnSync(process.execPath, [SCRIPT_PATH], {
     input: JSON.stringify(payload),
-    env: hookEnv({ OMC_ROLE_BASH_GUARD: 'deny', ...extraEnv }),
+    env: hookEnv({ OMC_ROLE_BASH_GUARD: 'deny', OMC_ENABLE_TOOLS: 'sandbox', ...extraEnv }),
     encoding: 'utf8',
     timeout: 60000,
     windowsHide: true,
@@ -137,5 +145,42 @@ describe('sandbox guard (pre-tool-enforcer.mjs)', () => {
   it('judges every bash command of sandbox_batch', () => {
     expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok', 'rm -rf /'], queries: [] }, EXPLORE))).toContain('ROLE BASH');
     expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok'], queries: [] }, EXPLORE))).toBeNull();
+  });
+
+  it('judges only the sandbox tools of this server, and only while the sandbox group is enabled', () => {
+    expect(reasonOf(callTool('mcp__inny__sandbox_run', { language: 'python', code: 'import subprocess' }))).toBeNull();
+    expect(reasonOf(callTool('mcp__inny__sandbox_run', { language: 'bash', code: 'rm -rf /' }, EXPLORE))).toBeNull();
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'python', code: 'import subprocess' }, null, { OMC_ENABLE_TOOLS: undefined }))).toBeNull();
+  });
+});
+
+describe('sandbox guard under an active unattended mode', () => {
+  let modeRoot = '';
+  let modeDir = '';
+
+  beforeAll(async () => {
+    // The mode state sits in the project's own state root, so the project is created under the home directory.
+    modeRoot = mkdtempSync(join(homedir(), 'omc-sandbox-guard-'));
+    modeDir = join(modeRoot, 'project');
+    mkdirSync(modeDir, { recursive: true });
+    const { writePath } = await resolveSessionStatePathsForHook(modeDir, 'ralph', SESSION_ID);
+    mkdirSync(dirname(writePath), { recursive: true });
+    writeFileSync(writePath, JSON.stringify({ active: true, session_id: SESSION_ID }));
+  });
+
+  afterAll(() => {
+    rmSync(modeRoot, { recursive: true, force: true });
+  });
+
+  it('refuses git reset --hard and git push --force in a bash run, and allows a read-only command', () => {
+    const run = (code: string) => reasonOf(callTool(SANDBOX_RUN, { language: 'bash', code }, null, { OMC_STATE_DIR: undefined }, modeDir));
+    expect(run('git reset --hard')).toContain('unattended ralph run is active');
+    expect(run('git push --force origin main')).toContain('unattended ralph run is active');
+    expect(run('git status')).toBeNull();
+  });
+
+  it('refuses a destructive command in a sandbox_batch', () => {
+    const reason = reasonOf(callTool(SANDBOX_BATCH, { commands: ['git status', 'git reset --hard'] }, null, { OMC_STATE_DIR: undefined }, modeDir));
+    expect(reason).toContain('unattended ralph run is active');
   });
 });

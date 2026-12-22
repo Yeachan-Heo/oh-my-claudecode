@@ -49,6 +49,7 @@ import { openContentRules, preToolContentDecision } from './lib/content-rules.mj
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
@@ -2825,7 +2826,7 @@ function isDevFileCall(toolName) {
   return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName);
 }
 
-// Warnings of the opt-in shell checks (OMC_SHELL_CHECKS=1) ride on whatever output the hook emits, unless it denies.
+// Notes of the Bash checks (the opt-in shell checks, OMC_SHELL_CHECKS=1, and the snapshot note of the git guardrails) ride on whatever output the hook emits, unless it denies.
 let shellCheckContext = '';
 function withShellCheckContext(output) {
   if (!shellCheckContext || !output || typeof output !== 'object') return output;
@@ -3383,20 +3384,68 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   } catch { return null; }
 }
 
-// Sandbox guard (sandbox_run, sandbox_batch, always on): a python or node program that imports a module on the deny list is refused, and
-// a bash run is refused when the Bash intercept (OMC_BASH_INTERCEPT) would refuse the same command. The role profiles of a sandbox
-// bash run are in evaluateRoleBashGuard. Fail-open: an error here passes the call.
-function evaluateSandboxGuard(toolName, data, stateDir) {
+// The checks of the Bash tool for one bash command of a sandbox run: { deny } with the reason, or { notes } for the context of the call.
+// The git guardrails are the verdict the git guardrails hook gives the Bash tool; that module is loaded only for a bash run.
+async function bashCommandChecks(command, data, cwd, stateDir) {
+  const notes = [];
+  const { guardrailsVerdict } = await import('./git-guardrails.mjs');
+  const guardrails = await guardrailsVerdict({ ...data, cwd, tool_input: { command } });
+  if (guardrails?.deny) return { deny: guardrails.deny.trimEnd() };
+  if (guardrails?.note) notes.push(guardrails.note);
+  if (process.env.OMC_SHELL_CHECKS === '1') {
+    const { runShellChecks } = await import('./lib/shell-checks.mjs');
+    const verdict = runShellChecks('Bash', { tool_name: 'Bash', tool_input: { command }, cwd }, { logDir: join(stateDir, 'shell-checks') });
+    if (verdict?.decision === 'deny' && verdict.reason) return { deny: verdict.reason };
+    if (verdict?.context) notes.push(verdict.context);
+  }
+  if (process.env.OMC_ROOT_SEARCH_GUARD === '1') {
+    const { rootSearchTarget } = await import('./lib/root-search.mjs');
+    const rootHit = rootSearchTarget('Bash', { command }, { cwd });
+    if (rootHit) return { deny: rootHit.reason };
+  }
+  return { notes };
+}
+
+// Sandbox guard (sandbox_run and sandbox_batch of this server, judged while the sandbox group is enabled). A python or node program that
+// imports a module on the deny list is refused. A bash run gets the checks of the Bash tool (bashCommandChecks), the Bash intercept
+// (OMC_BASH_INTERCEPT) included; the role profiles of a bash run are in evaluateRoleBashGuard. In the careful mode (sessionGuard) a bash
+// run asks, after every run of the call has passed its refusals. Returns the hook output of a deny or an ask, or null; the notes of the
+// checks ride on the output of a passing call. Fail-open: an error here passes the call.
+async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, directory) {
   if (!SANDBOX_TOOL_PATTERN.test(toolName)) return null;
+  if (!isToolGroupEnabled('sandbox', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
   try {
     const rules = bashInterceptRules().rules;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const notes = [];
+    let careful = null;
     for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
-      const reason = sandboxImportDenial(run.language, run.code) ?? (run.language === 'bash' ? denyBashCommand(run.code, rules)?.reason : null);
+      let reason = sandboxImportDenial(run.language, run.code);
+      if (!reason && run.language === 'bash') {
+        reason = denyBashCommand(run.code, rules)?.reason ?? null;
+        if (!reason) {
+          const checks = await bashCommandChecks(run.code, data, cwd, stateDir);
+          reason = checks.deny ?? null;
+          notes.push(...(checks.notes ?? []));
+        }
+        if (!reason && sessionGuard?.careful && careful === null) careful = carefulLabel(run.code) || null;
+      }
       if (!reason) continue;
       appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'deny', reason: reason.slice(0, 300) });
       return {
         continue: true,
         hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+      };
+    }
+    if (notes.length) shellCheckContext = [shellCheckContext, ...notes].filter(Boolean).join('\n\n');
+    if (careful) {
+      return {
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'ask',
+          permissionDecisionReason: `[GUARD] ${careful}: confirm to run it, or lift the careful mode with the guard skill.`,
+        },
       };
     }
   } catch (error) {
@@ -3732,10 +3781,12 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
-    const sandboxDeny = evaluateSandboxGuard(toolName, data, stateDir);
-    if (sandboxDeny) {
-      sandboxDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('sandbox-guard', sandboxDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-      emitPreToolUseOutput(sandboxDeny, data);
+    const sandboxOutput = await evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, directory);
+    if (sandboxOutput) {
+      if (sandboxOutput.hookSpecificOutput.permissionDecision === 'deny') {
+        sandboxOutput.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('sandbox-guard', sandboxOutput.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      }
+      emitPreToolUseOutput(sandboxOutput, data);
       return;
     }
 
