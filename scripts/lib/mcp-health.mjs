@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
+import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 import { isTruthyProviderFlag } from './provider-env-helpers.mjs';
 import { childEnv } from './windows-search.mjs';
 
@@ -98,12 +99,25 @@ function hasListBody(text) {
 }
 
 /**
- * The spawn arguments of `claude mcp list`. On Windows an npm install puts claude.cmd on PATH, which spawn runs only
- * through cmd.exe; src/cli/tmux-utils.ts reaches claude the same way.
+ * The spawn attempts for `claude mcp list`, in order. On Windows an npm install puts claude.cmd on PATH, which spawn runs
+ * only through cmd.exe (src/cli/tmux-utils.ts reaches claude the same way), so claude is tried directly first and cmd.exe
+ * only when claude is not found.
  */
-export function mcpListCommand(platform = process.platform, env = process.env) {
-  if (platform !== 'win32') return { command: 'claude', args: ['mcp', 'list'], verbatim: false };
-  return { command: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true };
+export function mcpListCommands(platform = process.platform, env = process.env) {
+  const direct = { command: 'claude', args: ['mcp', 'list'], verbatim: false, viaShell: false };
+  if (platform !== 'win32') return [direct];
+  return [
+    direct,
+    { command: env.COMSPEC || 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true, viaShell: true },
+  ];
+}
+
+// claude gives up on a slow server after MCP_TIMEOUT; the spawnSync kill is only the backstop above that limit, so the
+// limit handed to claude stays below the kill.
+function mcpChildEnv(env) {
+  const limit = MCP_HEALTH_REFRESH_TIMEOUT_MS - 10_000;
+  const requested = Number(env.MCP_TIMEOUT);
+  return { ...childEnv(env), MCP_TIMEOUT: String(requested > 0 ? Math.min(requested, limit) : 30_000) };
 }
 
 /**
@@ -112,16 +126,21 @@ export function mcpListCommand(platform = process.platform, env = process.env) {
  * Blocking: call only from the detached refresh child or the doctor command.
  */
 export function refreshMcpHealth(cwd, nowMs = Date.now()) {
-  const list = mcpListCommand();
-  const result = spawnSync(list.command, list.args, {
-    cwd,
-    encoding: 'utf-8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: MCP_HEALTH_REFRESH_TIMEOUT_MS,
-    windowsHide: true,
-    windowsVerbatimArguments: list.verbatim,
-    env: childEnv(process.env),
-  });
+  let result = null;
+  for (const list of mcpListCommands()) {
+    // cmd.exe cannot run in a UNC directory: its output would come from another directory, so nothing is run or stored.
+    if (list.viaShell && cwd.startsWith('\\')) return null;
+    result = spawnSync(list.command, list.args, {
+      cwd,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: MCP_HEALTH_REFRESH_TIMEOUT_MS,
+      windowsHide: true,
+      windowsVerbatimArguments: list.verbatim,
+      env: mcpChildEnv(process.env),
+    });
+    if (result.error?.code !== 'ENOENT') break;
+  }
   if (result.error || result.status !== 0) return null;
   const servers = parseMcpList(result.stdout);
   // Text without a parsed row means a list in a shape the parser does not read: storing it would report every required server as not listed.
@@ -170,6 +189,27 @@ export function readMcpHealth(cwd, maxAgeMs = MCP_HEALTH_MAX_AGE_MS, nowMs = Dat
 export function requiredMcpServers(omcConfig) {
   const value = omcConfig?.mcp?.required;
   return Array.isArray(value) ? value.filter((name) => typeof name === 'string' && name !== '') : [];
+}
+
+/**
+ * The server names listed in `mcp.required` of the OMC config file. A missing file means none. Throws with the path as the
+ * message when the file cannot be read or parsed (a byte order mark is skipped), or when `mcp.required` is not a list of
+ * names: a broken config is never read as an empty one.
+ */
+export function readRequiredServers(configPath) {
+  let config;
+  try {
+    config = JSON.parse(stripLeadingUtf8Bom(readFileSync(configPath, 'utf-8')));
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw new Error(configPath);
+  }
+  const required = config?.mcp?.required;
+  if (required === undefined) return [];
+  if (!Array.isArray(required) || required.some((name) => typeof name !== 'string' || name === '')) {
+    throw new Error(configPath);
+  }
+  return required;
 }
 
 /** True when tool search is off, so the host does not report failed servers to the model (ENABLE_TOOL_SEARCH=false or the experimental-betas switch). */

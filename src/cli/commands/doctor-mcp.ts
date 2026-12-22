@@ -6,37 +6,14 @@
  * or when the list cannot be read at all; other failed servers are shown as warnings and keep the exit code at 0.
  */
 
-import { readFileSync } from 'fs';
 import { join } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { refreshMcpHealth } from '../../../scripts/lib/mcp-health.mjs';
+import { readRequiredServers, refreshMcpHealth } from '../../../scripts/lib/mcp-health.mjs';
 
 interface DoctorRow {
   name: string;
   status: string;
   required: boolean;
-}
-
-/**
- * The `mcp.required` list of the OMC config, or [] when there is no config file. Throws when the file does not parse or
- * `mcp.required` is not a list of names, so that a broken config is reported instead of read as an empty one.
- */
-function readRequiredServers(): string[] {
-  const path = join(getClaudeConfigDir(), '.omc-config.json');
-  let config: unknown;
-  try {
-    // JSON.parse rejects a byte order mark, which some editors write.
-    config = JSON.parse(readFileSync(path, 'utf-8').replace(/^\uFEFF/, ''));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw new Error(`${path}: ${(error as Error).message}`);
-  }
-  const required = (config as { mcp?: { required?: unknown } } | null)?.mcp?.required;
-  if (required === undefined) return [];
-  if (!Array.isArray(required) || required.some((name) => typeof name !== 'string' || name === '')) {
-    throw new Error(`${path}: mcp.required must be a list of server names`);
-  }
-  return required;
 }
 
 // Server names come from the project's .mcp.json, which may hold terminal control sequences.
@@ -57,9 +34,9 @@ function rowsOf(servers: Array<{ name: string; status: string }>, required: stri
 export function doctorMcpCommand(cwd: string = process.cwd()): number {
   let required: string[];
   try {
-    required = readRequiredServers();
+    required = readRequiredServers(join(getClaudeConfigDir(), '.omc-config.json'));
   } catch (error) {
-    console.error(`[OMC] cannot read the OMC config: ${(error as Error).message}`);
+    console.error(`[OMC] cannot read the OMC config (invalid JSON, or mcp.required is not a list of server names): ${(error as Error).message}`);
     return 1;
   }
   let health: ReturnType<typeof refreshMcpHealth> = null;

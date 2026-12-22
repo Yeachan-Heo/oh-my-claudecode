@@ -39,7 +39,7 @@ import {
   MCP_HEALTH_REFRESH_INTERVAL_MS,
   readMcpHealth,
   refreshMcpHealth,
-  requiredMcpServers,
+  readRequiredServers,
   toolSearchDisabled,
 } from './lib/mcp-health.mjs';
 import { childEnv } from './lib/windows-search.mjs';
@@ -2237,9 +2237,15 @@ async function main() {
       try {
         const health = readMcpHealth(directory, MCP_HEALTH_MAX_AGE_MS);
         let notice = null;
-        if (health) {
+        let required = null;
+        try {
+          required = readRequiredServers(join(configDir, '.omc-config.json'));
+        } catch (error) {
+          messages.push(`<system-reminder>\n[OMC] MCP health: cannot read mcp.required from ${error.message} (invalid JSON, or not a list of server names); the MCP notice is not shown.\n</system-reminder>`);
+        }
+        if (health && required) {
           notice = mcpHealthNotice(health, {
-            required: requiredMcpServers(readJsonFile(join(configDir, '.omc-config.json'))),
+            required,
             toolSearchOff: toolSearchDisabled(process.env),
           });
           if (notice) messages.push(notice);

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { createHash } from 'crypto';
-import { execFileSync, spawnSync } from 'child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'os';
 import { delimiter, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -12,14 +12,21 @@ import {
   MCP_HEALTH_REFRESH_INTERVAL_MS,
   MCP_HEALTH_REFRESH_TIMEOUT_MS,
   mcpHealthNotice,
-  mcpListCommand,
+  mcpListCommands,
   parseMcpList,
   readMcpHealth,
   refreshMcpHealth,
+  readRequiredServers,
   requiredMcpServers,
   toolSearchDisabled,
 } from '../../../scripts/lib/mcp-health.mjs';
 import type { McpHealthRecord, McpServerStatus } from '../../../scripts/lib/mcp-health.mjs';
+
+// spawnSync is a spy that calls the real function unless a test sets its implementation.
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
 
 const NOW = Date.parse('2026-12-18T10:00:00.000Z');
 const HOUR_MS = 60 * 60 * 1000;
@@ -218,10 +225,109 @@ describe('MCP_HEALTH_REFRESH_TIMEOUT_MS', () => {
   });
 });
 
-describe('mcpListCommand', () => {
-  it('runs claude through cmd.exe on Windows, where an npm install is claude.cmd', () => {
-    expect(mcpListCommand('win32', {})).toEqual({ command: 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true });
-    expect(mcpListCommand('linux', {})).toEqual({ command: 'claude', args: ['mcp', 'list'], verbatim: false });
+describe('mcpListCommands', () => {
+  it('tries claude directly first on Windows, and cmd.exe second', () => {
+    expect(mcpListCommands('win32', {})).toEqual([
+      { command: 'claude', args: ['mcp', 'list'], verbatim: false, viaShell: false },
+      { command: 'cmd.exe', args: ['/d', '/s', '/c', 'claude mcp list'], verbatim: true, viaShell: true },
+    ]);
+    expect(mcpListCommands('linux', {})).toEqual([{ command: 'claude', args: ['mcp', 'list'], verbatim: false, viaShell: false }]);
+  });
+});
+
+describe('readRequiredServers', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-mcp-required-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // The message of the error that fn throws, or 'no error'.
+  function messageOf(fn: () => unknown): string {
+    try {
+      fn();
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return 'no error';
+  }
+
+  it('reads mcp.required from a file that starts with a byte order mark', () => {
+    const path = join(dir, '.omc-config.json');
+    writeFileSync(path, `\uFEFF${JSON.stringify({ mcp: { required: ['gh'] } })}`);
+    expect(readRequiredServers(path)).toEqual(['gh']);
+  });
+
+  it('returns an empty list when the file is missing or has no mcp.required', () => {
+    const path = join(dir, '.omc-config.json');
+    expect(readRequiredServers(path)).toEqual([]);
+    writeFileSync(path, '{}');
+    expect(readRequiredServers(path)).toEqual([]);
+  });
+
+  it('throws with the path only when the file is not valid JSON', () => {
+    const path = join(dir, '.omc-config.json');
+    writeFileSync(path, '{"mcp": ');
+    expect(messageOf(() => readRequiredServers(path))).toBe(path);
+  });
+
+  it('throws with the path only when mcp.required is not a list of names', () => {
+    const path = join(dir, '.omc-config.json');
+    writeFileSync(path, JSON.stringify({ mcp: { required: 'gh' } }));
+    expect(messageOf(() => readRequiredServers(path))).toBe(path);
+    writeFileSync(path, JSON.stringify({ mcp: { required: ['gh', 3] } }));
+    expect(messageOf(() => readRequiredServers(path))).toBe(path);
+  });
+});
+
+describe('refreshMcpHealth on win32', () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const notFound = Object.assign(new Error('spawnSync claude ENOENT'), { code: 'ENOENT' });
+
+  beforeEach(() => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    vi.mocked(spawnSync).mockReset();
+  });
+
+  afterEach(() => {
+    if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+    vi.unstubAllEnvs();
+  });
+
+  function commandsRun(): unknown[] {
+    return vi.mocked(spawnSync).mock.calls.map((call) => call[0]);
+  }
+
+  it('runs claude directly, and cmd.exe only when claude is not found', () => {
+    vi.mocked(spawnSync).mockImplementation(((command: string) => (
+      command === 'claude' ? { error: notFound, status: null, stdout: '' } : { error: undefined, status: 1, stdout: '' }
+    )) as never);
+    expect(refreshMcpHealth('C:\\work\\project')).toBeNull();
+    expect(commandsRun()).toEqual(['claude', process.env.COMSPEC || 'cmd.exe']);
+  });
+
+  it('does not run cmd.exe when claude runs', () => {
+    vi.mocked(spawnSync).mockReturnValue({ error: undefined, status: 1, stdout: '' } as never);
+    expect(refreshMcpHealth('C:\\work\\project')).toBeNull();
+    expect(commandsRun()).toEqual(['claude']);
+  });
+
+  it('runs nothing through cmd.exe when cwd is a UNC path', () => {
+    vi.mocked(spawnSync).mockReturnValue({ error: notFound, status: null, stdout: '' } as never);
+    expect(refreshMcpHealth('\\\\server\\share\\project')).toBeNull();
+    expect(commandsRun()).toEqual(['claude']);
+  });
+
+  it('gives the child a MCP_TIMEOUT below the spawnSync limit', () => {
+    vi.stubEnv('MCP_TIMEOUT', '120000');
+    vi.mocked(spawnSync).mockReturnValue({ error: undefined, status: 1, stdout: '' } as never);
+    refreshMcpHealth('C:\\work\\project');
+    const options = vi.mocked(spawnSync).mock.calls[0][2] as { env: Record<string, string>; timeout: number };
+    expect(Number(options.env.MCP_TIMEOUT)).toBeLessThan(options.timeout);
   });
 });
 
@@ -447,6 +553,25 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
       await new Promise((resolveWait) => setTimeout(resolveWait, 100));
     }
   }
+
+  it('reads a config that starts with a byte order mark', async () => {
+    writeFileSync(join(claudeDir, '.omc-config.json'), `\uFEFF${JSON.stringify({ mcp: { required: ['gh'] } })}`);
+    const seeded = seedHealth([{ name: 'gh', status: 'failed' }]);
+
+    const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1' });
+    expect(additionalContext).toContain('gh: failed (required)');
+    await waitForRefresh(seeded);
+  }, 60_000);
+
+  it('names the config path and shows no MCP notice when the config is not valid JSON', () => {
+    const configPath = join(claudeDir, '.omc-config.json');
+    writeFileSync(configPath, '{"mcp": ');
+    seedHealth([{ name: 'gh', status: 'failed' }]);
+
+    const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1' });
+    expect(additionalContext).toContain(`cannot read mcp.required from ${configPath}`);
+    expect(additionalContext).not.toContain('gh: failed');
+  });
 
   it('shows a failed required server in a block of at most 600 bytes, without the connected ones', async () => {
     setConfig({ mcp: { required: ['gh'] } });
