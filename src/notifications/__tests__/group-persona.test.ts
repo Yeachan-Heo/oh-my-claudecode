@@ -396,7 +396,7 @@ describe("group persona: headless turn runner", () => {
     expect(second).toContain("--resume");
   });
 
-  it("gives the persona no tools: the full argument list has an empty --tools and no --allowedTools", async () => {
+  it("gives the persona no tools and no MCP servers: the full argument list has an empty --tools, --strict-mcp-config, --disallowedTools mcp__*, and no --allowedTools", async () => {
     const bin = join(dir, "bin");
     const argsFile = join(dir, "tools-args.txt");
     mkdirSync(bin, { recursive: true });
@@ -413,6 +413,9 @@ describe("group persona: headless turn runner", () => {
       "none",
       "--tools",
       "",
+      "--strict-mcp-config",
+      "--disallowedTools",
+      "mcp__*",
       "--session-id",
       routeSessionId("dummy:room-2#0"),
       "--",
