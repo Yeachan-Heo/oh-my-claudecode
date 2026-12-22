@@ -17,6 +17,8 @@ Ask several models the same question, let them critique each other, check their 
 - Quorum needs two valid seats. A round with fewer ends as `failed`.
 - With `disableExternalLLM` only `claude` seats run; other providers make the command exit 1.
 
+On a plugin-only install, where `omc` is not on PATH, replace the `omc` prefix in every command below with `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs` (the same CLI). If neither form is available, STOP and report the failure.
+
 ## Run
 
 1. Start the round: `omc council run "<task>" --context-file <file>`. Repeat `--context-file` for each artifact. The command prints the run directory and returns at once.
