@@ -2420,9 +2420,13 @@ async function answerSkipped(fallback) {
 
 // Main
 async function main() {
-  // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838). DISABLE_OMC is applied by run.cjs before this script starts.
+  // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
-  if (_skipHooks.includes('keyword-detector')) {
+  if (
+    process.env.DISABLE_OMC === '1' ||
+    process.env.DISABLE_OMC === 'true' ||
+    _skipHooks.includes('keyword-detector')
+  ) {
     await answerSkipped({ continue: true });
     return;
   }
