@@ -323,17 +323,33 @@ export function isSensitiveStateLocation(dir: string): boolean {
 
 /**
  * The OMC root of a team container worker: the leader's, which is the directory three levels above the mounted
- * team state root `<omc root>/state/team/<team>`. The container may mask `.git` and has no host HOME, so this
- * makes no git or home lookup. Null unless the container launch set OMC_TEAM_IN_CONTAINER=1.
+ * team state root `<omc root>/state/team/<team>`. It is returned only for the leader's own directory
+ * (OMC_TEAM_LEADER_CWD), where `omc team api` resolves the leader root. A worker's worktree keeps the root the host
+ * would resolve, so its sessions, logs and notepad stay under the worktree. The container may mask `.git` and has
+ * no host HOME, so this makes no git or home lookup. Null unless the container launch set OMC_TEAM_IN_CONTAINER=1.
  */
-function containerTeamOmcRoot(env: NodeJS.ProcessEnv): string | null {
+function containerTeamOmcRoot(worktreeRoot: string | undefined, env: NodeJS.ProcessEnv): string | null {
   if (env.OMC_TEAM_IN_CONTAINER !== '1') return null;
+  const leaderCwd = env.OMC_TEAM_LEADER_CWD?.trim();
+  if (!worktreeRoot || !leaderCwd || !isAbsolute(leaderCwd)) return null;
+  if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd)) return null;
   const stateRoot = env.OMC_TEAM_STATE_ROOT?.trim();
   if (!stateRoot || !isAbsolute(stateRoot)) return null;
   const teamRoot = resolve(stateRoot);
   const stateDir = dirname(dirname(teamRoot));
   if (basename(dirname(teamRoot)) !== 'team' || basename(stateDir) !== 'state') return null;
   return dirname(stateDir);
+}
+
+function comparablePath(path: string): string {
+  const resolved = resolve(path);
+  let canonical = resolved;
+  try {
+    canonical = realpathSync(resolved);
+  } catch {
+    // A missing path is compared lexically.
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
 function resolveNonGitFallbackRoot(): string {
@@ -1278,7 +1294,7 @@ export function getOmcRoot(
   env: NodeJS.ProcessEnv = process.env,
   warn: (message: string) => void = console.warn,
 ): string {
-  const containerRoot = containerTeamOmcRoot(env);
+  const containerRoot = containerTeamOmcRoot(worktreeRoot, env);
   if (containerRoot) return containerRoot;
   const customDir = env.OMC_STATE_DIR;
   if (customDir) {
