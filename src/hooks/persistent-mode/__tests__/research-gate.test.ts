@@ -202,6 +202,28 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     expect(result.systemMessage).toBeUndefined();
   });
 
+  it('a second run (started, completed, or with only a ledger) does not replace or remove the marker of the open run', async () => {
+    const otherRun = 'run-gate-other';
+    const otherDir = join(repo, '.omc', 'research', 'runs', otherRun);
+    await writeRun('active');
+    callResearchTool('mcp__t__research_start');
+    await mkdir(otherDir, { recursive: true });
+    await writeFile(join(otherDir, 'run.json'), JSON.stringify({ researchSessionID: otherRun, status: 'active' }));
+    callResearchTool('mcp__t__research_start', { researchSessionID: otherRun });
+    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).researchSessionID).toBe(RUN_ID);
+
+    await writeFile(join(otherDir, 'run.json'), JSON.stringify({ researchSessionID: otherRun, status: 'closed' }));
+    callResearchTool('mcp__t__research_complete', { researchSessionID: otherRun, final: true });
+    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).researchSessionID).toBe(RUN_ID);
+
+    await rm(join(otherDir, 'run.json'));
+    await writeFile(join(otherDir, 'ledger.json'), JSON.stringify({ claims: [], evidence: [] }));
+    callResearchTool('mcp__t__research_ledger', { researchSessionID: otherRun });
+    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).researchSessionID).toBe(RUN_ID);
+
+    expect((await stop()).shouldBlock).toBe(true);
+  });
+
   it('a Stop that the gate blocked is released when the re-entry of the same turn arrives (stop_hook_active)', async () => {
     await writeRun('active');
     await writeMarker(sessionId);

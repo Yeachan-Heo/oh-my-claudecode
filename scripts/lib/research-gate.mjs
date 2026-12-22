@@ -47,7 +47,8 @@ function removeFile(path) {
 
 /**
  * Writes or removes the marker of a session after a research_* tool call. Errors go to stderr and never reach the hook
- * output. The marker is refreshed for every call of the same run; its blocks count and progress mark are kept.
+ * output. The marker is refreshed for every call of the same run; its blocks count and progress mark are kept. A marker
+ * of another run that is still open is kept as it is: a call of a second run neither replaces nor removes it.
  */
 export async function syncResearchGateMarker(directory, sessionId, toolName, toolInput, env = process.env) {
   if (env.OMC_RESEARCH_GATE !== '1') return;
@@ -63,6 +64,10 @@ export async function syncResearchGateMarker(directory, sessionId, toolName, too
     const { writePath } = await resolveSessionStatePathsForHook(directory, RESEARCH_GATE_STATE, sessionId);
     const previous = readJsonOrNull(writePath);
     const sameRun = previous?.researchSessionID === researchSessionID;
+    if (!sameRun && isUsableMarker(previous, sessionId) && isSafeResearchRunId(previous.researchSessionID)
+      && readJsonOrNull(join(omcRoot, 'research', 'runs', previous.researchSessionID, 'run.json'))?.status === 'active') {
+      return;
+    }
 
     if (run?.status === 'closed' || run?.status === 'incomplete') {
       if (sameRun) removeFile(writePath);
