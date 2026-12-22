@@ -303,7 +303,7 @@ function nextRound(reviews: Reviews, login: string): number {
   return highest + 1;
 }
 
-/** The id of the account's review that already holds this report on this head with this event, if one is published. */
+/** The account's review that already holds this report on this head with this event, if one is published. */
 function findPostedReview(
   reviews: Reviews,
   login: string,
