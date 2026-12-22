@@ -26,11 +26,12 @@ fi
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 
-# Status word of the server $1 in the list file $2: the word at the character position of the Status header on the
-# server's row. The other columns, Args included, are never read, so a word such as disabled inside Args does not count.
+# Status word of the server $1 in the list file $2: the word at the character position of the Status header of the table
+# that holds the server's row. Codex prints one table per transport (stdio and HTTP) with its own Status position, so every
+# Name header sets the position again. The other columns, Args included, are never read.
 server_status() {
   awk -v name="$1" '
-    !pos && $1 == "Name" { pos = index($0, "Status"); next }
+    $1 == "Name" { pos = index($0, "Status"); next }
     pos && $1 == name { word = substr($0, pos); split(word, field, " "); print field[1]; exit }
   ' "$2"
 }

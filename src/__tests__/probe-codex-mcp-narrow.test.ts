@@ -114,6 +114,24 @@ describe('probe-codex-mcp-narrow.sh verdict', () => {
     expect(verdictOf(runProbe(base, keyed))).toBe('not narrowed (server not listed as disabled with the key)');
   });
 
+  it('reads the status of a stdio server from its own table when an HTTP table with a longer Status column comes first', () => {
+    const httpHeader = `${'Name'.padEnd(9)}${'Url'.padEnd(44)}Status\n`;
+    const httpRow = `${'api'.padEnd(9)}${'http://127.0.0.1:1/a/longer/path/mcp'.padEnd(44)}enabled\n`;
+    const base = `${httpHeader}${httpRow}\n${HEADER}omc      omc      mcp   enabled\n`;
+    const keyed = `${httpHeader}${httpRow}\n${HEADER}omc      omc      mcp   disabled\n`;
+
+    expect(verdictOf(runProbe(base, keyed))).toBe('narrowed');
+  });
+
+  it('reads the status of an HTTP server from its own table when a stdio table with a shorter Status column comes first', () => {
+    const httpHeader = `${'Name'.padEnd(9)}${'Url'.padEnd(44)}Status\n`;
+    const httpRow = (status: string) => `${'omc'.padEnd(9)}${'http://127.0.0.1:1/a/longer/path/mcp'.padEnd(44)}${status}\n`;
+    const base = `${HEADER}api      omc      mcp   enabled\n\n${httpHeader}${httpRow('enabled')}`;
+    const keyed = `${HEADER}api      omc      mcp   enabled\n\n${httpHeader}${httpRow('disabled')}`;
+
+    expect(verdictOf(runProbe(base, keyed))).toBe('narrowed');
+  });
+
   it('is not narrowed when codex refuses the key', () => {
     const list = `${HEADER}omc      omc      mcp   enabled\n`;
 
