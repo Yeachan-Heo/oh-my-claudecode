@@ -28,7 +28,9 @@ const SECRET_NAME_WORD = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS/
  * A value of 8 characters or more assigned to a name that ends in a secret word. The quote and the separator may stand between the
  * name and the value, so the JSON form `"name": "value"` matches too.
  */
-const ASSIGNMENT = /\b[A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS)["'`]?\s*([:=])\s*["'`]?([^\s"'`,;]{8,})/gi;
+const ASSIGNMENT = /\b([A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS))["'`]?\s*([:=])\s*["'`]?([^\s"'`,;]{8,})/gi;
+/** A bare PASS, PWD or key is a word of prose when it is followed by a colon: "All tests pass", "PWD: /root/projekt", "primary key: x". */
+const BARE_PROSE_NAME = /^(?:PASS|PWD|KEY)$/i;
 /** A base64 run of 40 characters or more; `+` and `/` are the base64 characters that a plain word or a path does not use. */
 const BASE64_RUN = /[A-Za-z0-9+/]{40,}={0,2}/g;
 /** The length a path segment needs to be taken for key material. */
@@ -72,11 +74,15 @@ function shannonBits(text: string): number {
 
 /**
  * Whether a secret-named assignment carries a value. With `=` a value of 8 characters or more counts. With `:` a value of letters
- * only is a word of prose ("password: required"), and a URL is a link; both pass.
+ * only is a word of prose ("password: required"), and a URL is a link; both pass. After a bare PASS, PWD or key the value counts only
+ * when it is mixed case with a digit, the shape of a random token: a count, a path or an identifier passes.
  */
 function hasAssignedSecret(text: string): boolean {
-  for (const [, separator = '', value = ''] of text.matchAll(ASSIGNMENT)) {
-    if (separator === ':' && (/^[A-Za-z]+$/.test(value) || /^https?:\/\//i.test(value))) continue;
+  for (const [, name = '', separator = '', value = ''] of text.matchAll(ASSIGNMENT)) {
+    if (separator === ':') {
+      if (/^[A-Za-z]+$/.test(value) || /^https?:\/\//i.test(value)) continue;
+      if (BARE_PROSE_NAME.test(name) && !hasMixedCase(value)) continue;
+    }
     return true;
   }
   return false;

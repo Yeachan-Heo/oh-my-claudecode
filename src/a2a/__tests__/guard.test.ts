@@ -50,6 +50,17 @@ describe('secret scan', () => {
     expect(scanSecrets('All tests pass: 42/42')).toEqual([]);
   });
 
+  it('passes a bare PASS, PWD or key with a colon when the value is a count, a path or an identifier', () => {
+    expect(scanSecrets('All tests pass: 1234/1234')).toEqual([]);
+    expect(scanSecrets('PWD: /root/projekt')).toEqual([]);
+    expect(scanSecrets('primary key: user_id_v2')).toEqual([]);
+  });
+
+  it('still flags a secret-named value with a colon, and a bare key with a random-looking value', () => {
+    expect(scanSecrets('password: Xy9kLm2Qw8Zr')).toContain('assigned-secret');
+    expect(scanSecrets('key: Xy9kLm2Qw8Zr')).toContain('assigned-secret');
+  });
+
   it('passes a PR link, a branch name and file paths', () => {
     expect(scanSecrets('https://github.com/Yeachan-Heo/oh-my-claudecode/pull/6014')).toEqual([]);
     expect(scanSecrets('fix/issue-5842-windows-pidfile-cleanup')).toEqual([]);
