@@ -512,7 +512,7 @@ function tddBashOutcome(rawResponse, fallbackText) {
   // Read tool output may prefix every line with its line number and an arrow; strip it only for failure matching.
   const failureText = text.replace(/^\s*\d+→/gm, '');
   if (!object) {
-    return { interrupted: false, failed: isNonZeroExitWithOutput(failureText) || CLAUDE_FAILED_EXIT_LINE.test(failureText), text, authoritativeExit: false };
+    return { interrupted: false, failed: isNonZeroExitWithOutput(failureText) || CLAUDE_FAILED_EXIT_LINE.test(failureText) || hasTestFailureSummary(failureText), text, authoritativeExit: false };
   }
   if (object.interrupted === true || object.is_interrupt === true) {
     return { interrupted: true, failed: false, text, authoritativeExit: false };
@@ -526,14 +526,15 @@ function tddBashOutcome(rawResponse, fallbackText) {
       || object.isError === true
       || isNonZeroExitWithOutput(failureText)
       || CLAUDE_FAILED_EXIT_LINE.test(failureText)
+      || hasTestFailureSummary(failureText)
       || /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(failureText);
   return { interrupted: false, failed, text, authoritativeExit };
 }
 
-// A Read of a background output file is only a completion when the content carries a terminal test result:
-// a failure marker or a test-runner completion summary. A progress/header read keeps the mapping for a later read.
-const TDD_BACKGROUND_READ_FAILURE_PATTERNS = [
-  /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+failed\b/i,
+// A failed test run, by its runner summary: Jest, Vitest, pytest, Go, TAP, Cargo, dotnet (`Failed!`) and Gradle or Maven (`BUILD FAILED`).
+// The foreground result (tddBashOutcome) and the output file of a background run (tddBackgroundReadOutcome) share this list.
+const TEST_FAILURE_SUMMARY_PATTERNS = [
+  /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*[1-9]\d*\s+failed\b/i,
   /\b[1-9]\d*\s+failed\b[^\n]*\bin\s+\d/i,
   /\b[1-9]\d*\s+errors?\b[^\n]*\bin\s+\d/i,
   /^\s*(?:FAIL|FAILED)\b/m,
@@ -545,6 +546,10 @@ const TDD_BACKGROUND_READ_FAILURE_PATTERNS = [
   /^\s*test\s+.+\s+FAILED\s*$/m,
   /^--- FAIL:/m,
 ];
+
+function hasTestFailureSummary(text) {
+  return TEST_FAILURE_SUMMARY_PATTERNS.some((pattern) => pattern.test(text));
+}
 const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
   /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+passed\b/i,
   /\b\d+\s+(?:passed|passing)\s+in\b/i,
@@ -604,7 +609,7 @@ function tddBackgroundReadOutcome(rawResponse, fallbackText) {
     }
     return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
   }
-  if (outcome.failed || TDD_BACKGROUND_READ_FAILURE_PATTERNS.some((pattern) => pattern.test(failureText))) {
+  if (outcome.failed || hasTestFailureSummary(failureText)) {
     return { ...outcome, failed: true, terminal: true };
   }
   if (TDD_BACKGROUND_READ_SUCCESS_PATTERNS.some((pattern) => pattern.test(failureText)) || hasTapSuccessSummary(failureText)) {
@@ -1728,7 +1733,7 @@ async function main() {
             }
           } else {
             const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
-            if (!outcome.interrupted) fields = tddFieldsOfBash(toolInput.command, { failed: outcome.failed });
+            if (!outcome.interrupted) fields = tddFieldsOfBash(toolInput.command, { failed: outcome.failed, output: outcome.text });
           }
         } else if (isTaskOutputTool) {
           const taskId = tddTaskOutputTaskId(toolInput, toolOutput);

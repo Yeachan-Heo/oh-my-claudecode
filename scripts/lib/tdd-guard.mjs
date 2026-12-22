@@ -12,7 +12,7 @@
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
@@ -44,10 +44,12 @@ const MODES = new Map([
 // The tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them (isTddWriteCall).
 const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 // The MCP write tools of this plugin (server `t`), by bare name (the name without its server prefix): ast_grep_replace writes only with
-// dryRun false (its default is true), lsp_rename only with apply true and OMC_LSP_APPLY=1 (lsp/apply-edit.ts lspApplyEnabled).
+// dryRun false (its default is true), lsp_rename only with apply true and OMC_LSP_APPLY=1 (lsp/apply-edit.ts lspApplyEnabled), and
+// lsp_replace_symbol whenever OMC_LSP_APPLY=1 (it has no apply flag and refuses without the variable).
 const TDD_MCP_WRITE_TOOLS = new Map([
   ['ast_grep_replace', (input) => input.dryRun === false],
   ['lsp_rename', (input) => input.apply === true && process.env.OMC_LSP_APPLY === '1'],
+  ['lsp_replace_symbol', () => process.env.OMC_LSP_APPLY === '1'],
 ]);
 
 /** The bare name of a tool: an MCP name without its server prefix (mcp__plugin_oh-my-claudecode_t__ast_grep_replace is ast_grep_replace). */
@@ -71,7 +73,7 @@ const TEST_PROJECT_DIR = /\.[A-Za-z0-9]*Tests$/;
 const TEST_FILE_PATTERNS = [
   /\.test\./, /\.spec\./, /_test\.go$/, /^test_.*\.py$/, /_test\.py$/,
   /[a-z0-9]Tests?\.(?:cs|swift|java|kt|php)$/,
-  /^conftest\.py$/, /^(?:vitest|jest|test)\.setup\.[cm]?[jt]sx?$/, /^setupTests\.[cm]?[jt]sx?$/,
+  /^conftest\.py$/, /^(?:vitest|jest|test|playwright|mocha|global)\.setup\.[cm]?[jt]sx?$/, /^setupTests\.[cm]?[jt]sx?$/,
 ];
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java', '.kt', '.rb', '.php', '.cs', '.c', '.cc', '.cpp', '.h', '.hpp', '.swift', '.scala']);
 
@@ -150,12 +152,23 @@ export function isGuardedSource(rel) {
   return !isTestPath(rel);
 }
 
-/** True when the rules refuse a write to `rel`: a source file (isGuardedSource), or an MCP write to a directory or a pattern (`src`, `.`,
- * `src/**`). Those carry no source extension but can rewrite sources. Test files and test directories are not guarded. */
-export function isGuardedWrite(toolName, rel) {
+function isDirectoryPath(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** True when the rules refuse a write to `rel` (relative to `root`): a source file (isGuardedSource), or an MCP write to a directory or a
+ * pattern. A pattern (`src/**`, `src/*.Core`) and a path without an extension are refused; a path with an extension is refused only when
+ * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files and test directories are not guarded. */
+export function isGuardedWrite(toolName, rel, root) {
   if (isGuardedSource(rel)) return true;
-  if (TDD_WRITE_TOOLS.has(toolName) || rel.split('/').includes('.omc')) return false;
-  return extname(basename(rel)) === '' && !isTestPath(rel);
+  if (TDD_WRITE_TOOLS.has(toolName) || rel.split('/').includes('.omc') || isTestPath(rel)) return false;
+  const name = basename(rel);
+  if (name.includes('*') || extname(name) === '') return true;
+  return isDirectoryPath(join(root, rel));
 }
 
 const isStamp = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -295,8 +308,8 @@ export function isTestCommand(command) {
  * caller decides; see post-tool-verifier.mjs). A PostToolUse event without a failure marker is an exit code 0: Claude Code
  * reports a non-zero exit as a failure.
  */
-export function tddFieldsOfBash(command, { failed }) {
-  if (!isTestCommand(command)) return [];
+export function tddFieldsOfBash(command, { failed, output }) {
+  if (!isTestCommand(command) || tddTestNotRun(output)) return [];
   return failed ? ['lastRedAt'] : ['lastGreenAt'];
 }
 
@@ -374,13 +387,27 @@ export function tddTaskOutputTerminal(status) {
   return !(status && TASK_OUTPUT_NON_TERMINAL.has(status));
 }
 
-// No test ran: the runner found no test script or no test files (npm, bun, yarn, vitest, jest). Such a run is neither red nor green.
+// No test ran: the runner found no test script or no test files (npm, bun, yarn, vitest, jest). Such a run is neither red nor green,
+// unless the same output also shows that tests ran (TEST_EVIDENCE_PATTERNS): a monorepo may print one such line for a package
+// without tests and a summary for another package.
 const TEST_NOT_RUN_PATTERN = /\bMissing script:|\bScript not found\b|\bCommand \\?"test\\?" not found|\bCouldn't find a script named|\bNo test files found\b|\bNo tests found\b/;
+// Evidence that tests ran: a non-zero count of passed or failed tests (a zero count is no evidence), a FAIL or ok line (in a
+// JSON-stringified output the line break is the two characters \n), a `--- PASS:` or `--- FAIL:` line (Go), a `test result:` line
+// (Cargo), a `Passed!` or `Failed!` line (dotnet) and a `BUILD SUCCESS` or `BUILD FAILED` line (Maven).
+const TEST_EVIDENCE_PATTERNS = [
+  /\b[1-9]\d*\s+(?:passed|failed|passing|failing)\b/i,
+  /(?:^|\\n|\n)\s*(?:FAIL|FAILED|ok)\b/m,
+  /^\s*--- (?:PASS|FAIL):/m,
+  /\btest result:/i,
+  /\b(?:Passed|Failed)!/,
+  /\bBUILD (?:SUCCESS|FAILED)\b/,
+];
 
-/** True when the output of a test command says that no test ran. The callers record neither a red nor a green run for it. */
+/** True when the output of a test command says that no test ran and shows no evidence that one did. The callers record neither a red nor
+ * a green run for it: foreground (tddFieldsOfBash), TaskOutput and the output file of a background run. */
 export function tddTestNotRun(output) {
   const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
-  return TEST_NOT_RUN_PATTERN.test(text);
+  return TEST_NOT_RUN_PATTERN.test(text) && !TEST_EVIDENCE_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 /** True when a TaskOutput result reports a failed test command. */

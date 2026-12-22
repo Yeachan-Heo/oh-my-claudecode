@@ -1362,6 +1362,47 @@ describe('TDD guard, redirections, test layouts and MCP writes (order and strict
     expect(preSource().denied, 'a TaskOutput without tests is not a red run').toBe(true);
   });
 
+  it('an output file with a failed test records red even when another package in it found no test', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-mixed-red', STRICT);
+    READ_FILE('/tmp/bg-mixed-red.output', 'No tests found, exiting with code 0\n\n Test Files 1 failed (1)\n Tests 1 failed (1)\n', STRICT);
+    expect(preSource().denied, 'a failed test is a red run whatever another package printed').toBe(false);
+  });
+
+  it('an output file with passed tests records green even when another package in it found no test', () => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-mixed-green', TDD_ALWAYS);
+    READ_FILE('/tmp/bg-mixed-green.output', 'No test files found, exiting with code 0\n\n Test Files 1 passed (1)\n Tests 6 passed (6)\n', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the passed tests are a green run, so the source write is refused').toBe(true);
+  });
+
+  it('a TaskOutput result of a run with a failed test and a package without tests records red', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-mono-red', STRICT);
+    READ_BACKGROUND_OUTPUT('bg-mono-red', '<task_id>bg-mono-red</task_id>\n<status>failed</status>\n<output>No tests found, exiting with code 0\n Tests 1 failed (1)</output>', STRICT);
+    expect(preSource().denied, 'a failed TaskOutput is a red run whatever another package printed').toBe(false);
+  });
+
+  it.each<[string, string]>([
+    ['npx jest', 'No tests found, exiting with code 0'],
+    ['npx vitest run --passWithNoTests', 'No test files found, exiting with code 0'],
+  ])('a foreground %s with exit 0 that found no test records no green', (command, message) => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    POST_BASH(command, message, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, `${command} is not a green run`).toBe(false);
+  });
+
+  it('lsp_replace_symbol is not a write without OMC_LSP_APPLY=1', () => {
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'mcp__t__lsp_replace_symbol', tool_input: { file: 'src/a.ts', symbol: 'a', new_body: 'b' } }, TDD_ALWAYS);
+    expect(run.denied, run.detail).toBe(false);
+  });
+
+  it('ast_grep_replace with dryRun false on a directory whose name has a dot is refused by the order rule', () => {
+    mkdirSync(join(ws, 'src', 'MyApp.Core'), { recursive: true });
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'mcp__t__ast_grep_replace', tool_input: { path: 'src/MyApp.Core', dryRun: false } }, TDD_ALWAYS);
+    expect(run.denied, `a directory is a write target: ${run.detail}`).toBe(true);
+  });
+
   it.each<[string, boolean]>([
     ['with run_in_background', true],
     ['without run_in_background', false],
@@ -1404,6 +1445,7 @@ describe('TDD guard, redirections, test layouts and MCP writes (order and strict
   it.each<[string, string]>([
     ['dotnet test', 'Passed!  - Failed: 0, Passed: 3, Skipped: 0, Total: 3'],
     ['gradle test', 'BUILD SUCCESSFUL in 3s'],
+    ['npx jest', 'Tests: 0 failed, 6 passed, 6 total'],
   ])('%s with a passing summary records green', (command, output) => {
     POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
     POST_BASH(command, output, TDD_ALWAYS);
@@ -1494,6 +1536,13 @@ describe('TDD guard, redirections, test layouts and MCP writes (order and strict
     ['Edit of a Vitest setup file', 'Edit', { file_path: 'vitest.setup.ts', old_string: 'a', new_string: 'b' }, false],
     ['Edit of an application setup module', 'Edit', { file_path: 'app.setup.ts', old_string: 'a', new_string: 'b' }, true],
     ['another server\'s lsp_rename with apply true is still a write by bare name', 'mcp__other__lsp_rename', { file: 'src/a.ts', apply: true }, true],
+    ['ast_grep_replace on a pattern with a star with dryRun false', 'mcp__t__ast_grep_replace', { path: 'src/*.Core', dryRun: false }, true],
+    ['ast_grep_replace on a file that is no directory with dryRun false', 'mcp__t__ast_grep_replace', { path: 'src/notes.json', dryRun: false }, false],
+    ['lsp_replace_symbol with OMC_LSP_APPLY=1', 'mcp__t__lsp_replace_symbol', { file: 'src/a.ts', symbol: 'a', new_body: 'b' }, true],
+    ['lsp_replace_symbol with OMC_LSP_APPLY=1, plugin server name', 'mcp__plugin_oh-my-claudecode_t__lsp_replace_symbol', { file: 'src/a.ts', symbol: 'a', new_body: 'b' }, true],
+    ['Edit of a Playwright setup file', 'Edit', { file_path: 'playwright.setup.ts', old_string: 'a', new_string: 'b' }, false],
+    ['Edit of a Mocha setup file', 'Edit', { file_path: 'mocha.setup.js', old_string: 'a', new_string: 'b' }, false],
+    ['Edit of a global setup file', 'Edit', { file_path: 'global.setup.ts', old_string: 'a', new_string: 'b' }, false],
   ])('%s is refused by the order rule only when it writes', (_label, tool, input, writes) => {
     const run = runHook('pre-tool-enforcer.mjs', { tool_name: tool, tool_input: input }, { ...TDD_ALWAYS, OMC_LSP_APPLY: '1' });
     expect(run.denied, `${tool} is a write: ${writes}; ${run.detail}`).toBe(writes);
