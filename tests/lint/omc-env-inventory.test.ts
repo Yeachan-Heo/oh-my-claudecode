@@ -67,6 +67,11 @@ function environmentReads(program: ts.Program): Set<string> {
           || !binding.initializer) return false;
       expr = binding.initializer;
     }
+    // A fallback such as `options.env ?? process.env` reads the environment when either side does.
+    if (ts.isBinaryExpression(expr) && (expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+        || expr.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+      return isEnvironment(expr.left) || isEnvironment(expr.right);
+    }
     return ts.isPropertyAccessExpression(expr) && expr.name.text === "env"
       && ts.isIdentifier(expr.expression) && expr.expression.text === "process";
   }
@@ -193,6 +198,19 @@ describe("OMC_* environment variable inventory", () => {
     `;
     const program = ts.createProgram(["example.ts"], options, host);
     expect(environmentReads(program)).toEqual(new Set(["OMC_LOCAL", "OMC_INDEX", "OMC_KEY"]));
+  });
+
+  it("tracks a fallback alias of the environment", () => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    host.readFile = () => `
+      function read(settings: NodeJS.ProcessEnv | undefined) {
+        const env = settings ?? process.env;
+        return env.OMC_FALLBACK_ALIAS;
+      }
+    `;
+    const program = ts.createProgram(["example.ts"], options, host);
+    expect(environmentReads(program)).toEqual(new Set(["OMC_FALLBACK_ALIAS"]));
   });
 
   it("resolves default bindings and iterated keys only at read sites", () => {
