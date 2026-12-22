@@ -154,6 +154,7 @@ describe('omc sparkshell', () => {
   it.each([
     { name: 'a password with spaces around =', prefix: 'pass', cut: 'word = hunter2swordfish ', value: 'hunter2swordfish' },
     { name: 'an Authorization header with a Bearer scheme', prefix: 'Auth', cut: 'horization: Bearer abc123def ', value: 'abc123def' },
+    { name: 'a password after two spaces', prefix: 'pass', cut: 'word  hunter2swordfish ', value: 'hunter2swordfish' },
   ])('drops the value after the words a cut leaves between the name and it: $name', async ({ prefix, cut, value }) => {
     const dir = fakeClaudeDir();
     // The cut starts inside the name, so the tail (the last 100 bytes) is the rest of the name, the words between it and the value, the

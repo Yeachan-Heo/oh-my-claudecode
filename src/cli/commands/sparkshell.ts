@@ -36,8 +36,9 @@ const PEM_END_LINE = /-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: 
 const KEY_BODY_LINE = /^[A-Za-z0-9+\/]{16,}=*\r?$/;
 // Where a cut of a line-less output may end: a space, a tab, a newline or a comma.
 const CUT_BOUNDARY = /[\s,]/;
-// A word that can stand between a cut name and its value: a lone `=` or `:`, or the scheme of an Authorization header.
-const CUT_SKIPPED_WORD = /^(?:[=:]|Bearer|Basic|Bot)$/i;
+// A word that can stand between a cut name and its value: the empty one between two spaces or tabs, a lone `=` or `:`, or the
+// scheme of an Authorization header.
+const CUT_SKIPPED_WORD = /^(?:|[=:]|Bearer|Basic|Bot)$/i;
 // After the command exits, its output is read for this long: a background process that inherited the pipes keeps them open.
 const EXIT_GRACE_MS = 500;
 
