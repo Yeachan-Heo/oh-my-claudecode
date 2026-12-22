@@ -60,8 +60,9 @@
     "prompt-ssot:measure": "tsx scripts/measure-prompt-ssot.ts",
     "jev-points:build": "node scripts/build-jev-points-docs.mjs",
     "jev-points:check": "node scripts/build-jev-points-docs.mjs --check",
-    "build": "npm run build:contained-fs && node scripts/generate-skill-entitlements.mjs --verify && node scripts/build-runtime-record-schemas.mjs && tsc -p tsconfig.build.json && node scripts/build-workflow-stage-prompts.mjs && node scripts/build-skill-bridge.mjs && node scripts/build-mcp-server.mjs && node scripts/build-lsp-daemon.mjs && npm run build:tool-worker && npm run generate:prompt-projections && npm run build:claude-md-coordinator && npm run build:runtime-cli && npm run build:team-server && npm run build:cli",
+    "build": "npm run build:contained-fs && node scripts/generate-skill-entitlements.mjs --verify && node scripts/build-runtime-record-schemas.mjs && tsc -p tsconfig.build.json && node scripts/build-workflow-stage-prompts.mjs && node scripts/build-skill-bridge.mjs && node scripts/build-mcp-server.mjs && node scripts/build-lsp-daemon.mjs && npm run build:tool-worker && npm run generate:prompt-projections && npm run build:claude-md-coordinator && npm run build:runtime-cli && npm run build:team-server && npm run build:channel-server && npm run build:cli",
     "build:bridge": "node scripts/build-skill-bridge.mjs",
+    "build:channel-server": "node scripts/build-channel-server.mjs",
     "build:claude-md-coordinator": "node scripts/build-claude-md-coordinator.mjs",
     "build:cli": "node scripts/build-cli.mjs",
     "build:runtime-cli": "node scripts/build-runtime-cli.mjs",
@@ -101,7 +102,7 @@
     "verify:skill-entitlements": "node scripts/generate-skill-entitlements.mjs --verify",
     "generate:prompt-projections": "node scripts/generate-prompt-projections.mjs",
     "verify:prompt-projections": "node scripts/generate-prompt-projections.mjs --verify",
-    "eval:plugin": "npm run build && claude plugin eval .",
+    "eval:plugin": "npm run build && claude plugin eval . --allow-tools Write Edit",
     "build:contained-fs": "node scripts/build-contained-fs.mjs",
     "postinstall": "node scripts/postinstall-contained-fs.mjs"
   },
@@ -113,7 +114,9 @@
     "ajv": "^8.18.0",
     "better-sqlite3": "^12.10.0",
     "chalk": "^5.3.0",
+    "chardet": "^2.2.0",
     "commander": "^12.1.0",
+    "iconv-lite": "^0.7.3",
     "jsonc-parser": "^3.3.1",
     "markdown-it": "^15.0.3",
     "safe-regex": "^2.1.1",
@@ -137,7 +140,8 @@
     "prettier": "^3.4.2",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.53.0",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.11",
+    "ws": "^8.23.3"
   },
   "optionalDependencies": {
     "maxmind": "^5.1.1"

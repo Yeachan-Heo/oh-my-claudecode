@@ -9,10 +9,12 @@ import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -364,6 +366,34 @@ async function runAgentPool(data) {
 
 // A step past its cap can leave its handler holding timers or sockets, which would keep the process
 // alive until run.cjs kills it and drops its output. Once stdout is flushed, exit with the exit code.
+// A Bash tool failure reaches this hook for both a test command that ran and failed and a command that failed before
+// execution (for example a spawn EACCES or a failed `cd` in the accepted `cd <dir> && <test>` form). Only the former
+// belongs to the test lifecycle.
+function isAcceptedCdPrefix(command) {
+  return /^\s*cd\s+(?:"(?:\\.|[^"])*"|'[^']*'|(?:\\.|[^\s;&|])+)\s*&&/.test(String(command ?? ''));
+}
+
+function isCdSetupFailure(text) {
+  return /(?:^|\n)\s*(?:[^\n:]{1,40}:\s*){0,3}cd:\s+[^\n]*(?:No such file|not found|can't cd|cannot access|permission denied|not a directory)/i.test(text);
+}
+
+function isBashTestExecutionFailure(failure, command = '') {
+  const text = typeof failure === 'string' ? failure : failure && typeof failure === 'object' ? JSON.stringify(failure) : '';
+  if (!text.trim()) return false;
+  const hasTestFailure = /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+failed\b/i.test(text)
+    || /^\s*(?:FAIL|FAILED)\b/m.test(text);
+  const hasExitFailure = /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(text)
+    || /\bexit\s+(?:code|status)\s*[:=]?\s*[1-9]\d*\b/i.test(text);
+  // Explicit test evidence wins even when assertion output mentions EACCES/ENOENT/permission denied.
+  if (hasTestFailure) return true;
+  if (hasExitFailure) {
+    if (isAcceptedCdPrefix(command) && isCdSetupFailure(text)) return false;
+    // Shell exit 126/127 without a test failure summary is a launch error (not executable / not found).
+    return !/^(?:Error: )?Exit code (?:126|127)\s*$/m.test(text);
+  }
+  return false;
+}
+
 function exitAfterAgentPoolTimeout() {
   if (!agentPoolStepTimedOut) return;
   process.stdout.write('', () => process.exit(process.exitCode ?? 0));
@@ -431,6 +461,27 @@ async function main() {
     const error = data.error || '';
     const isInterrupt = data.is_interrupt || false;
     const directory = data.cwd || data.directory || process.cwd();
+
+    // Opt-in TDD guard (OMC_TDD_GUARD): a failed test command is a red run. A background task keeps its mapping until its
+    // TaskOutput result is recorded. A user interrupt is not a run.
+    if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
+      try {
+        const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+        const fields = toolName === 'Bash' && isBashTestExecutionFailure(error, command) ? tddFieldsOfBash(command, { failed: true }) : [];
+        if (fields.length > 0) {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+          recordTddFields(writePath, fields);
+        } else if (toolName === 'TaskOutput') {
+          const taskId = tddTaskOutputTaskId(data.tool_input, error);
+          const status = tddTaskOutputStatus(error);
+          // A failed poll (for example an unreadable output file) is not a failed test result: keep the mapping for a later poll.
+          if (taskId && tddTaskOutputTerminal(status) && tddTaskOutputFailed(error, status)) {
+            const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+            tddFieldsOfTaskOutput(writePath, taskId, { failed: true });
+          }
+        }
+      } catch { /* never breaks the hook */ }
+    }
 
     // Ignore user interrupts
     if (isInterrupt) {
@@ -542,6 +593,9 @@ async function main() {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
     }
 
+    // Opt-in (OMC_PAGE_RECOVERY=1): a WebFetch error that names a block points at the recovery skill.
+    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedErrorHint(toolName, toolInput, error) : null;
+
     // Inject continuation guidance so the model analyzes the error instead of stopping.
     // Without this, PostToolUseFailure returns silently and the model may end its turn.
     // The PostToolUse hook (post-tool-verifier.mjs) provides similar guidance for
@@ -556,6 +610,7 @@ async function main() {
     } else {
       guidance = `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
     }
+    if (pageRecoveryHint) guidance = `${guidance} ${pageRecoveryHint}`;
 
     console.log(JSON.stringify({
       continue: true,
