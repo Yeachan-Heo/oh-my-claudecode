@@ -43,17 +43,24 @@ export function trimTree(text, budget = TREE_BUDGET_BYTES) {
   if (bytes(text) <= budget) return text;
   const lines = text.split('\n');
   const focused = lines.flatMap((line, index) => (isFocusedRow(line) ? [index] : []));
-  // Room for the marker (its longest form) and for every focused row, so the rows that must stay always fit.
-  const reserve = bytes(marker(lines.length))
-    + focused.reduce((sum, index) => sum + bytes(lines[index]) + 1, 0);
-  if (reserve > budget) return trimFocusedRows(lines, focused, budget);
+  const isFocused = new Set(focused);
+  // The bytes of the focused rows not yet taken from the start, so that the rows which must stay always fit, and the room for the
+  // marker (its longest form). A focused row taken from the start moves from `reserve` to `used`, so it is counted once.
+  const markerBytes = bytes(marker(lines.length));
+  let reserve = focused.reduce((sum, index) => sum + bytes(lines[index]) + 1, 0);
+  if (reserve + markerBytes > budget) return trimFocusedRows(lines, focused, budget);
 
   let end = 0;
   let used = 0;
   while (end < lines.length) {
     const size = bytes(lines[end]) + 1;
-    if (used + size + reserve > budget) break;
-    used += size;
+    if (isFocused.has(end)) {
+      used += size;
+      reserve -= size;
+    } else {
+      if (used + size + reserve + markerBytes > budget) break;
+      used += size;
+    }
     end += 1;
   }
 
@@ -102,21 +109,24 @@ export function computerFailureNote(toolName, error) {
 }
 
 /**
- * Trims the tree of a computer-use tool result. Only text blocks that hold an element tree are changed. Returns
- * `{ changed, value }`, where `value` is the result with the trimmed blocks.
+ * Trims the tree of a computer-use tool result. The result is an object with a `content` array of blocks, or the array itself. Only
+ * text blocks that hold an element tree are changed. Returns `{ changed, value }`, where `value` has the shape of the input with the
+ * trimmed blocks.
  */
 export function observeComputerResult(toolName, toolResponse, budget = TREE_BUDGET_BYTES) {
   const unchanged = { changed: false, value: toolResponse };
   if (!isComputerTool(toolName)) return unchanged;
-  if (!toolResponse || typeof toolResponse !== 'object' || !Array.isArray(toolResponse.content)) return unchanged;
+  const blocks = Array.isArray(toolResponse) ? toolResponse : toolResponse?.content;
+  if (!Array.isArray(blocks)) return unchanged;
 
   let changed = false;
-  const content = toolResponse.content.map((block) => {
+  const content = blocks.map((block) => {
     if (block?.type !== 'text' || typeof block.text !== 'string' || !isTreeText(block.text)) return block;
     const text = trimTree(block.text, budget);
     if (text === block.text) return block;
     changed = true;
     return { ...block, text };
   });
-  return changed ? { changed, value: { ...toolResponse, content } } : unchanged;
+  if (!changed) return unchanged;
+  return { changed, value: Array.isArray(toolResponse) ? content : { ...toolResponse, content } };
 }

@@ -11,6 +11,8 @@ import {
   observeComputerResult,
   trimTree,
 } from '../../scripts/computer-observe.mjs';
+import { computerGuardReason } from '../../scripts/computer-guard.mjs';
+import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 
 const ROOT = process.cwd();
 const RUN_CJS = join(ROOT, 'scripts', 'run.cjs');
@@ -22,6 +24,8 @@ const CUA_TYPE = 'mcp__cua__type_text';
 const CUA_LAUNCH = 'mcp__cua__launch_app';
 const CUA_TREE = 'mcp__cua__get_window_state';
 const CUA_FAILURE = 'mcp__cua__get_window_state';
+const CUA_SET_VALUE = 'mcp__cua__set_value';
+const CUA_TYPE_CHARS = 'mcp__cua__type_text_chars';
 // 'ghp_' followed by 36 characters: the shape of a GitHub token.
 const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
 
@@ -109,6 +113,30 @@ describe('computer guard (PreToolUse, opt-in OMC_COMPUTER=1)', () => {
     expect(runThroughRunner(GUARD, preToolUse(CUA_TYPE, { text: 'hello world' }), on).hookSpecificOutput).toBeUndefined();
   });
 
+  it('denies the other text-typing tools with a credential in their text or value field', () => {
+    expect(computerGuardReason(preToolUse(CUA_TYPE_CHARS, { text: GITHUB_TOKEN }))).not.toBeNull();
+    expect(computerGuardReason(preToolUse(CUA_SET_VALUE, { value: GITHUB_TOKEN }))).not.toBeNull();
+    expect(computerGuardReason(preToolUse(CUA_SET_VALUE, { value: 'hello world' }))).toBeNull();
+  });
+
+  it('denies a terminal by a short name, a path, a .exe name, or a long name or bundle id', () => {
+    const terminals = [
+      { name: 'pwsh' }, { name: 'D:\\tools\\pwsh.exe' }, { name: 'cmd' }, { name: 'CMD.EXE' }, { name: 'kgx' },
+      { bundle_id: 'org.gnome.Console' }, { name: 'ptyxis' }, { name: 'ghostty' }, { name: 'foot' },
+      { launch_path: '/usr/bin/foot' }, { name: 'urxvt' },
+    ];
+    for (const input of terminals) {
+      expect(computerGuardReason(preToolUse(CUA_LAUNCH, input))).not.toBeNull();
+    }
+  });
+
+  it('allows a program that only contains a short denied name, such as foot in footage', () => {
+    const programs = [{ name: 'footage' }, { name: 'Footnote' }, { launch_path: '/opt/barefoot/bin/notes' }, { name: 'cmdline-tools' }];
+    for (const input of programs) {
+      expect(computerGuardReason(preToolUse(CUA_LAUNCH, input))).toBeNull();
+    }
+  });
+
   it('does nothing without OMC_COMPUTER=1', () => {
     const out = runThroughRunner(GUARD, preToolUse(CUA_TYPE, { text: GITHUB_TOKEN }));
     expect(out.hookSpecificOutput).toBeUndefined();
@@ -136,6 +164,47 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
     expect(bytes(blocks[0].text)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
     expect(hasFocusedRow(blocks[0].text)).toBe(true);
     expect(blocks[1]).toEqual(image);
+  });
+
+  it('cuts a result that is only the array of blocks, as an object result is cut', () => {
+    const image = { type: 'image', data: 'iVBORw0KGgoAAAANSUhEUg==', mimeType: 'image/png' };
+    const blocks = [{ type: 'text', text: treeText() }, image];
+    const direct = observeComputerResult(CUA_TREE, blocks);
+    expect(direct.changed).toBe(true);
+    expect(Array.isArray(direct.value)).toBe(true);
+    expect(bytes(direct.value[0].text)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(hasFocusedRow(direct.value[0].text)).toBe(true);
+    expect(direct.value[1]).toEqual(image);
+
+    const out = runDirect(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: CUA_TREE,
+      tool_input: { pid: 42, window_id: 7 },
+      tool_response: blocks,
+    }, { OMC_COMPUTER: '1' });
+    const replaced = out.hookSpecificOutput.updatedToolOutput;
+    expect(Array.isArray(replaced)).toBe(true);
+    expect(bytes(replaced[0].text)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(hasFocusedRow(replaced[0].text)).toBe(true);
+  });
+
+  it('masks a credential that lies across the cut before the cut, so no part of it is returned', () => {
+    // The row starts with `  [7] <text> "` (14 bytes), then the filler, then the URL. The password starts at byte 11938 of the row.
+    // The cut of the focused row keeps 11945 bytes (the budget less the marker and ROW_MARK, see fitRow), so it splits the password.
+    const password = 'S3cretPassw0rd';
+    const url = `postgres://admin:${password}@db`;
+    const row = `  [7] <text> "${'x'.repeat(11907)}${url}${'x'.repeat(20000)}" focused`;
+    const out = runDirect(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: CUA_TREE,
+      tool_input: { pid: 42, window_id: 7 },
+      tool_response: { content: [{ type: 'text', text: ['window_id=7 pid=42 elements=2', row].join('\n') }] },
+    }, { OMC_COMPUTER: '1', OMC_REDACT_TOOL_OUTPUT: '1' });
+    expect(JSON.stringify(out)).not.toContain('S3c');
+    const blocks = out.hookSpecificOutput.updatedToolOutput;
+    expect(bytes(blocks[0].text)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(blocks[0].text).toContain('[focused row trimmed]');
+    expect(blocks[0].text).toContain('admin:***@db');
   });
 
   it('answers without a replacement when the switch is off', () => {
@@ -171,6 +240,17 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
     expect(cut).not.toContain(decoy);
   });
 
+  it('keeps the rows after a large focused row near the head, and counts that row once', () => {
+    const focusedRow = `  [1] <text> "${'y'.repeat(5980)}" focused`;
+    const rows = Array.from({ length: 100 }, (_, i) => `row-${i} ${'z'.repeat(90)}`);
+    const cut = trimTree(['window header', focusedRow, ...rows].join('\n'), TREE_BUDGET_BYTES);
+    expect(bytes(cut)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(cut.split('\n')).toContain(focusedRow);
+    expect(cut.split('\n').filter(line => line === focusedRow)).toHaveLength(1);
+    expect(cut).toContain('row-0 ');
+    expect(cut).toContain('lines omitted');
+  });
+
   it('cuts a focused row that alone exceeds the budget to the budget, and marks the cut', () => {
     const row = `  [7] <text> "${'x'.repeat(20000)}" focused`;
     const cut = trimTree(['window header', row].join('\n'), TREE_BUDGET_BYTES);
@@ -187,6 +267,27 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
     expect(cut.split('\n')).toContain(small);
     expect(cut).toContain('  [2] <text> "yyy');
     expect(cut.split('\n').filter((line) => line.endsWith(' [focused row trimmed]'))).toHaveLength(1);
+  });
+});
+
+describe('computer observation failure (composeToolOutput, OMC_COMPUTER=1)', () => {
+  it('keeps the result and adds a notice when the cut fails', () => {
+    // A result whose content cannot be read makes the cut throw; the masking is off in this case.
+    const unreadable = { get content() { throw new Error('unreadable'); } };
+    const saved = { OMC_COMPUTER: process.env.OMC_COMPUTER, OMC_REDACT_TOOL_OUTPUT: process.env.OMC_REDACT_TOOL_OUTPUT };
+    process.env.OMC_COMPUTER = '1';
+    process.env.OMC_REDACT_TOOL_OUTPUT = '';
+    try {
+      const out = composeToolOutput({ tool_name: CUA_TREE, tool_response: unreadable }, 'tree');
+      expect(out.updatedToolOutput).toBeUndefined();
+      expect(out.message).toBe('tree | [OBSERVE] the element tree was not trimmed');
+      expect(out.rows).toEqual([{ tool_name: CUA_TREE, reason: 'cut-error' }]);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 });
 

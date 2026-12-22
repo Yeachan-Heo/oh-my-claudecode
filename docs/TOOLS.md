@@ -1096,8 +1096,6 @@ Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `s
 
 While the group is enabled, the server tells the client when a registry file changes, so the next tool list shows the new hosts without a restart.
 
-While the group is enabled, the server tells the client when a registry file changes, so the next tool list shows the new hosts without a restart.
-
 ### Registry commands
 
 `omc ssh` writes both registry files. `omc ssh list` reads them.
@@ -1126,7 +1124,7 @@ The first call to a host runs a short probe that records its system and shell. T
 
 This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
 
-### Tool
+---
 
 ## Research Ledger
 
