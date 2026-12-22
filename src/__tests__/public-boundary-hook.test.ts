@@ -154,6 +154,10 @@ describe('public boundary guard: gh write commands', () => {
     expect(reasonOf(bash('gh release create v1.2 --notes-file ~/notes.md'))).toContain('local_path');
   });
 
+  it('reads the notes of a release whose -p switch is grouped with -n', () => {
+    expect(reasonOf(bash('gh release create v1.0.0 -pn "log in /home/ala/x"'))).toContain('local_path');
+  });
+
   it('reads the comment of gh issue close and the body of gh pr merge', () => {
     expect(reasonOf(bash('gh issue close 3 --comment "fixed in /home/ala/x"'))).toContain('local_path');
     expect(reasonOf(bash('gh pr merge 3 --body "merged from /home/ala/x"'))).toContain('local_path');
@@ -588,6 +592,8 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
     expect(reasonOf(bash('git rebase main && git push'))).toBeNull();
     expect(reasonOf(bash('git rebase --onto main -X ours origin && git push'))).toBeNull();
+    expect(reasonOf(bash('git rebase --empty drop origin/main && git push'))).toBeNull();
+    expect(reasonOf(bash('git rebase --whitespace fix origin/main && git push'))).toBeNull();
     writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
     expect(reasonOf(bash('git rebase -X ours --onto main origin && git push'))).toContain('a commit or a branch change comes before this push');
   });

@@ -48,11 +48,12 @@ const GH_GIST_FILE_FLAGS = new Set(['--add', '-a']);
 // no value flag ends it. A letter that is a value flag of the command is read as one first (see ghValueFlags).
 const GH_SWITCH_FLAGS = new Set(['-c', '-d', '-e', '-f', '-w']);
 // The short switches of one write command that GH_SWITCH_FLAGS does not hold: `pr review -ab` is approve and then the body,
-// `pr merge -sdb` is squash, then delete-branch and the body, and `gist create -p` is --public.
+// `pr merge -sdb` is squash, then delete-branch and the body, `gist create -p` is --public, and `release create -p` is a switch.
 const GH_COMMAND_SWITCH_FLAGS = new Map([
   ['pr review', new Set(['-a', '-r'])],
   ['pr merge', new Set(['-m', '-r', '-s'])],
   ['gist create', new Set(['-p'])],
+  ['release create', new Set(['-p'])],
 ]);
 // Wrappers that run the command after them, and the options of a wrapper that take a value.
 const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'sudo']);
@@ -623,7 +624,7 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
 }
 
 // The options of `git rebase` that take a value: the value is not an argument of the rebase.
-const REBASE_VALUE_OPTIONS = new Set(['--onto', '-X', '--strategy-option', '-s', '--strategy', '-x', '--exec']);
+const REBASE_VALUE_OPTIONS = new Set(['--onto', '-X', '--strategy-option', '-s', '--strategy', '-x', '--exec', '--empty', '--whitespace']);
 
 // Whether a `git rebase` names a branch, which changes the branch HEAD names: `rebase <upstream> <branch>`, or `rebase --root
 // <branch>`. `rebase <upstream>` alone only rebases the current branch.
