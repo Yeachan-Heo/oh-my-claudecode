@@ -746,6 +746,34 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PRESENCE_ACTIVE_SECONDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_CMD",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_GATE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_HINT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_PROFILE_ACTIVE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_PROFILE_AWAY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRESENCE_SKIP_EVENTS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_PRESERVE_DIRTY",
       "class": "public"
     },
