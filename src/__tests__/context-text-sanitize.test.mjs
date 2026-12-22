@@ -142,6 +142,8 @@ describe('context-text-sanitize module', () => {
       ['</notepad-contextx> </system-reminderx>', '</notepad-contextx> </system-reminderx>'],
       ['</mnemosyne> </skill-metadata', '<\\/mnemosyne> </skill-metadata'],
       ['</mnemosynex> </skill-metadatax>', '</mnemosynex> </skill-metadatax>'],
+      ['</project-registers> </project-registersx>', '<\\/project-registers> </project-registersx>'],
+      ['</top-of-mind> </top-of-mindx>', '<\\/top-of-mind> </top-of-mindx>'],
       ['<<system-reminder>', '<<\\system-reminder>'],
       ['a>b </system-reminder', 'a>b </system-reminder'],
     ];
@@ -755,7 +757,7 @@ describe('session-start with the text cleaning switch', () => {
       if (workspaceId) writeFileSync(join(fixture.project, '.omc-workspace'), `{"id":"${workspaceId}"}\n`);
       const registry = join(fixture.stateDir, 'jev-log', 'compaction-registry');
       mkdirSync(registry, { recursive: true });
-      writeFileSync(join(registry, `${sessionId}--main.jsonl`), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+      writeFileSync(join(registry, `${sessionId}.main.jsonl`), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
       const out = runHook('session-start.mjs', {
         hook_event_name: 'SessionStart', session_id: sessionId, cwd: fixture.project, source: 'compact',
       // parseJevEnv turns the point off without a key; the placeholder enables the local compaction point only (OMC_JEV names no other point).
