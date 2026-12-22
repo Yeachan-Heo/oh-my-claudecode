@@ -95,6 +95,14 @@ describe('readIdentity', () => {
     expect(vi.mocked(mintInstallationToken)).not.toHaveBeenCalled();
   });
 
+  it('sets GH_HOST to the tenant host of a ghe.com app profile whose API base URL is on api. of that tenant, with the ghe.com token variable', async () => {
+    writeConfig({ ...APP, apiBaseUrl: 'https://api.tenant.ghe.com' });
+    const env = await readIdentity('acme/widgets').env();
+    expect(env.GH_HOST).toBe('tenant.ghe.com');
+    expect(env.GH_TOKEN).toBe('minted-token');
+    expect(env.GH_ENTERPRISE_TOKEN).toBeUndefined();
+  });
+
   it('sets GH_HOST to github.com for an app profile on github.com', async () => {
     writeConfig(APP);
     expect((await readIdentity('acme/widgets').env()).GH_HOST).toBe('github.com');
