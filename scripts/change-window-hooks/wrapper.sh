@@ -1,9 +1,19 @@
 #!/bin/sh
 # Installed by the change window (omc change-window install). It runs the hook this file replaces, from the hooks
 # directory that was in effect before, and then the window check. Uninstall restores the previous hooks path.
-# The entry lives in the plugin directory; when a plugin update removes it, the operation is refused with the way out.
-if [ ! -f @ENTRY@ ]; then
-  echo "change window: the hook entry is missing; run omc change-window uninstall" >&2
-  exit 1
+# The entry lives in the plugin directory, and Node.js at the path the install recorded. When a plugin update removes the entry
+# or Node.js moves, the replaced hook still runs; commits and pushes are refused with the way out, because the window cannot
+# be checked. The other hooks pass.
+if [ ! -x @NODE@ ] || [ ! -f @ENTRY@ ]; then
+  if [ -x @PREVIOUS@/@HOOK@ ]; then
+    @PREVIOUS@/@HOOK@ "$@" || exit $?
+  fi
+  case @HOOK@ in
+    pre-commit|pre-push)
+      echo "change window: the hook entry is missing; run omc change-window uninstall" >&2
+      exit 1
+      ;;
+  esac
+  exit 0
 fi
 exec @NODE@ @ENTRY@ hook @HOOK@ @PREVIOUS@ "$@"

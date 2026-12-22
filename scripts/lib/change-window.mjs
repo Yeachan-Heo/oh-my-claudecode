@@ -205,6 +205,7 @@ export const CONFIG_PATH = join('.omc', 'change-window.json');
 const STATE_DIR = join('.omc', 'change-window');
 const CLOCK_NAME = 'clock';
 const LOCATOR_NAME = 'locator.json';
+const WIRING_NAME = 'omc-change-window';
 const HOOKS_NAME = 'hooks';
 const ENTRY_NAME = 'change-window-hook.mjs';
 const WRAPPER_NAME = 'wrapper.sh';
@@ -268,16 +269,26 @@ function stateDirOf(root) {
   return join(root, STATE_DIR);
 }
 
+// The hooks, the SSH wrapper and the locator are shared by every worktree of the repository, so they live in the git common
+// directory. Removing a worktree or running `git clean` in one does not remove them, so git keeps running the replaced hooks.
+function commonDirOf(root) {
+  return resolve(root, git(root, ['rev-parse', '--git-common-dir']).replace(/\n$/, ''));
+}
+
+function wiringDirOf(root) {
+  return join(commonDirOf(root), WIRING_NAME);
+}
+
 function hooksDirOf(root) {
-  return join(stateDirOf(root), HOOKS_NAME);
+  return join(wiringDirOf(root), HOOKS_NAME);
 }
 
 function locatorOf(root) {
-  return join(stateDirOf(root), LOCATOR_NAME);
+  return join(wiringDirOf(root), LOCATOR_NAME);
 }
 
 function sshWrapperOf(root) {
-  return join(stateDirOf(root), SSH_NAME);
+  return join(wiringDirOf(root), SSH_NAME);
 }
 
 function configOf(root) {
@@ -310,6 +321,20 @@ export function readConfig(root) {
   return existsSync(path) ? normalizeConfig(JSON.parse(readFileSync(path, 'utf8'))) : null;
 }
 
+/**
+ * The config that governs `root`: its own, or else the config of a worktree that still has the window installed. The window
+ * belongs to the repository, so a worktree without a config of its own is not left unguarded.
+ */
+export function effectiveConfig(root) {
+  const own = readConfig(root);
+  if (own !== null) return own;
+  for (const worktree of readLocator(root)?.worktrees ?? []) {
+    const config = readConfig(worktree);
+    if (config !== null) return config;
+  }
+  return null;
+}
+
 function scriptPath(...parts) {
   return join(packageRoot(), 'scripts', ...parts);
 }
@@ -323,40 +348,34 @@ function writeWrapper(path, template, values) {
 
 /**
  * Installs the window in `root`: writes the config, one wrapper per client hook, and points core.hooksPath at the wrappers.
- * The previous core.hooksPath value and the previous hooks directory are kept in the locator; a reinstall keeps them.
+ * The wiring belongs to the repository. Its previous values are kept once in the locator, and every installing worktree is
+ * listed there, so install and uninstall in any order restore the values that were in place before the first install.
  */
 export function installChangeWindow(root, config) {
   const hooksDir = hooksDirOf(root);
-  const locator = readLocator(root) ?? {
-    version: 1,
-    hooksPath: localConfig(root, 'core.hooksPath'),
-    previousHooksDir: effectiveHooksDir(root),
-    sshManaged: false,
-    previousSshCommand: localConfig(root, 'core.sshCommand'),
-  };
-  if (resolve(locator.previousHooksDir) === resolve(hooksDir)) {
-    throw new ChangeWindowError('the previous hooks directory is the change window directory; run uninstall first');
+  let locator = readLocator(root);
+  if (locator === null) {
+    if (resolve(effectiveHooksDir(root)) === resolve(hooksDir)) {
+      throw new ChangeWindowError('the previous hooks directory is the change window directory; run uninstall first');
+    }
+    const sshEffective = gitOptional(root, ['config', '--get', 'core.sshCommand']);
+    locator = {
+      version: 2,
+      hooksPath: localConfig(root, 'core.hooksPath'),
+      previousHooksDir: effectiveHooksDir(root),
+      sshManaged: false,
+      sshLocal: localConfig(root, 'core.sshCommand'),
+      sshPrevious: sshEffective === null ? null : sshEffective.replace(/\n$/, ''),
+      worktrees: [],
+    };
   }
   const template = readFileSync(scriptPath('change-window-hooks', WRAPPER_NAME), 'utf8');
   const entry = scriptPath(ENTRY_NAME);
-  mkdirSync(hooksDir, { recursive: true });
+  mkdirSync(dirname(configOf(root)), { recursive: true });
   atomicWriteFileSync(configOf(root), `${JSON.stringify(config, null, 2)}\n`);
-  if (config.mode === 'strict') {
-    // The previous command runs after the refusal check; without a previous command git's default ssh runs.
-    const previous = locator.previousSshCommand ?? 'ssh';
-    writeWrapper(sshWrapperOf(root), readFileSync(scriptPath('change-window-hooks', SSH_TEMPLATE_NAME), 'utf8'), {
-      NODE: process.execPath,
-      ENTRY: entry,
-      COMMAND: `${previous} "$@"`,
-    });
-    git(root, ['config', '--local', 'core.sshCommand', shellQuote(sshWrapperOf(root))]);
-    locator.sshManaged = true;
-  } else if (locator.sshManaged) {
-    restoreLocalConfig(root, 'core.sshCommand', locator.previousSshCommand);
-    rmSync(sshWrapperOf(root), { force: true });
-    locator.sshManaged = false;
-  }
-  atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
+  if (!locator.worktrees.includes(root)) locator.worktrees.push(root);
+  mkdirSync(hooksDir, { recursive: true });
+  syncSshWiring(root, locator, entry);
   for (const name of CLIENT_HOOKS) {
     writeWrapper(join(hooksDir, name), template, {
       NODE: process.execPath,
@@ -366,19 +385,48 @@ export function installChangeWindow(root, config) {
     });
   }
   git(root, ['config', '--local', 'core.hooksPath', hooksDir]);
+  atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
   return { hooksDir };
 }
 
-/** Removes the window and restores the git values that were in place before the install. False when none is installed. */
+// The SSH wrapper routes SSH commands while a strict window is installed in any worktree; otherwise core.sshCommand is restored.
+// The command it runs is the effective core.sshCommand of the install (global, included or local), or else GIT_SSH read at run
+// time: git ignores GIT_SSH once core.sshCommand is set, so the wrapper must reproduce that order.
+function syncSshWiring(root, locator, entry) {
+  const strict = locator.worktrees.some((worktree) => readConfig(worktree)?.mode === 'strict');
+  if (strict) {
+    const command = locator.sshPrevious ?? '"${GIT_SSH:-ssh}"';
+    writeWrapper(sshWrapperOf(root), readFileSync(scriptPath('change-window-hooks', SSH_TEMPLATE_NAME), 'utf8'), {
+      NODE: process.execPath,
+      ENTRY: entry,
+      COMMAND: `${command} "$@"`,
+    });
+    git(root, ['config', '--local', 'core.sshCommand', shellQuote(sshWrapperOf(root))]);
+    locator.sshManaged = true;
+  } else if (locator.sshManaged) {
+    restoreLocalConfig(root, 'core.sshCommand', locator.sshLocal);
+    rmSync(sshWrapperOf(root), { force: true });
+    locator.sshManaged = false;
+  }
+}
+
+/**
+ * Removes the window of `root`. The wiring stays while another worktree still has the window installed, and is removed with
+ * the git values restored once no worktree has it. False when none is installed.
+ */
 export function uninstallChangeWindow(root) {
   const locator = readLocator(root);
   if (locator === null) return false;
-  restoreLocalConfig(root, 'core.hooksPath', locator.hooksPath);
-  if (locator.sshManaged) restoreLocalConfig(root, 'core.sshCommand', locator.previousSshCommand);
-  rmSync(hooksDirOf(root), { recursive: true, force: true });
-  rmSync(sshWrapperOf(root), { force: true });
-  rmSync(locatorOf(root), { force: true });
   rmSync(configOf(root), { force: true });
+  locator.worktrees = locator.worktrees.filter((worktree) => worktree !== root && existsSync(configOf(worktree)));
+  if (locator.worktrees.length > 0) {
+    syncSshWiring(root, locator, scriptPath(ENTRY_NAME));
+    atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
+    return true;
+  }
+  restoreLocalConfig(root, 'core.hooksPath', locator.hooksPath);
+  if (locator.sshManaged) restoreLocalConfig(root, 'core.sshCommand', locator.sshLocal);
+  rmSync(wiringDirOf(root), { recursive: true, force: true });
   return true;
 }
 
@@ -393,9 +441,14 @@ function wrapperIsIntact(path, entry) {
 
 /** The problems of an installed window, one line each. An empty list means the window is intact. */
 export function verifyChangeWindow(root) {
-  if (readLocator(root) === null) return ['not installed: the locator is missing'];
+  const locator = readLocator(root);
+  if (locator === null) return ['not installed: the locator is missing'];
   const problems = [];
-  if ((statSync(locatorOf(root)).mode & 0o777) !== 0o600) problems.push('the locator is not mode 0600');
+  // Node reports every file on Windows as mode 0666, so the mode is checked on POSIX only.
+  if (process.platform !== 'win32' && (statSync(locatorOf(root)).mode & 0o777) !== 0o600) {
+    problems.push('the locator is not mode 0600');
+  }
+  if (!locator.worktrees.includes(root)) problems.push('this worktree is not listed as installed; run install here or uninstall');
   try {
     if (readConfig(root) === null) problems.push('the config is missing');
   } catch (error) {
@@ -425,13 +478,22 @@ function isExecutable(path) {
   }
 }
 
+/**
+ * The program and arguments that run a hook file. Windows does not start a script by its shebang, so the hook goes through sh,
+ * as git runs its own hook scripts there.
+ */
+export function hookCommand(hook, args, platform = process.platform) {
+  return platform === 'win32' ? { command: 'sh', args: [hook, ...args] } : { command: hook, args };
+}
+
 /** Runs the hook that the window replaced, with the git arguments and standard input. Its exit code is returned. */
 function runPreviousHook(name, previousDir, args, input) {
   const hook = join(previousDir, name);
   if (!isExecutable(hook)) return 0;
+  const { command, args: argv } = hookCommand(hook, args);
   const result = input === undefined
-    ? spawnSync(hook, args, { stdio: 'inherit' })
-    : spawnSync(hook, args, { input, stdio: ['pipe', 'inherit', 'inherit'] });
+    ? spawnSync(command, argv, { stdio: 'inherit' })
+    : spawnSync(command, argv, { input, stdio: ['pipe', 'inherit', 'inherit'] });
   if (result.error) throw result.error;
   return result.status ?? 1;
 }
@@ -439,7 +501,7 @@ function runPreviousHook(name, previousDir, args, input) {
 /** The window in `root` at `now`: whether it is installed, its config, whether it blocks now, and the pending changes. */
 export function windowStatus(root, now) {
   const installed = readLocator(root) !== null;
-  const config = readConfig(root);
+  const config = effectiveConfig(root);
   const pending = readLedger(root).filter((entry) => entry.state === 'pending').length;
   const blocked = config !== null && isBlocked(now, config);
   return {
@@ -461,25 +523,46 @@ function writeLedger(root, entries) {
   atomicWriteFileSync(ledgerOf(root), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
 }
 
-// The tree is reachable from the branch when one of its recent commits has it. The walk is bounded: a pending change lands
-// on the tip, so its commit is among the newest; a larger walk overflows git's output buffer and the change stays pending.
-const RECENT_TREES = 2000;
+// The walk over a branch is bounded: a pending change lands on the tip, so its commit is among the newest; a larger walk
+// overflows git's output buffer and the change stays pending.
+const RECENT_COMMITS = 2000;
 
-function branchHoldsTree(root, branch, tree) {
-  const trees = gitOptional(root, ['log', `--max-count=${RECENT_TREES}`, '--format=%T', `refs/heads/${branch}`, '--']);
-  return trees !== null && trees.split('\n').includes(tree);
+function parentsOf(root, sha) {
+  const line = gitOptional(root, ['rev-list', '--parents', '-n', '1', sha]);
+  return line === null ? [] : line.trim().split(' ').slice(1);
 }
 
-// A push is landed when a remote-tracking ref holds the commit that was refused: the branch may hold the same tree already.
+// A commit change lands when a commit outside the refused HEAD has the refused index tree and the refused parent. The refused
+// HEAD itself never lands a change: a record made on a clean checkout is not a commit that was created.
+function commitLanded(root, entry) {
+  if (!entry.branch || !entry.indexTree) return false;
+  const [head = null] = entry.heads;
+  const args = ['log', `--max-count=${RECENT_COMMITS}`, '--format=%T %P', `refs/heads/${entry.branch}`];
+  if (head !== null) args.push('--not', head);
+  const lines = gitOptional(root, args);
+  if (lines === null) return false;
+  const headParents = head === null ? [] : parentsOf(root, head);
+  return lines.split('\n').some((line) => {
+    const [tree, ...rest] = line.split(' ');
+    if (tree !== entry.indexTree) return false;
+    const parents = rest.filter((parent) => parent !== '');
+    if (head === null) return parents.length === 0;
+    const sameParents = parents.length === headParents.length && parents.every((parent, index) => parent === headParents[index]);
+    return parents.includes(head) || sameParents;
+  });
+}
+
+// A push is landed when every commit it sent is held by a remote-tracking ref.
 function pushLanded(root, entry) {
-  if (!entry.head) return false;
-  const holders = gitOptional(root, ['for-each-ref', '--contains', entry.head, '--format=%(refname)', 'refs/remotes']);
-  return holders !== null && holders.trim() !== '';
+  if (entry.heads.length === 0) return false;
+  return entry.heads.every((head) => {
+    const holders = gitOptional(root, ['for-each-ref', '--contains', head, '--format=%(refname)', 'refs/remotes']);
+    return holders !== null && holders.trim() !== '';
+  });
 }
 
 function changeLanded(root, entry) {
-  if (entry.kind === 'push') return pushLanded(root, entry);
-  return Boolean(entry.branch && entry.indexTree) && branchHoldsTree(root, entry.branch, entry.indexTree);
+  return entry.kind === 'push' ? pushLanded(root, entry) : commitLanded(root, entry);
 }
 
 /** Marks each pending change whose index tree a local branch holds as landed. Returns the counts. */
@@ -508,11 +591,17 @@ export function resolveChange(root, id, state, now) {
 export function runSshRoute({ args }) {
   if (!args.some((arg) => arg.includes('git-receive-pack'))) return 0;
   const root = repoRoot(process.cwd());
-  const config = readConfig(root);
-  if (config === null) return 0;
+  const config = effectiveConfig(root);
+  if (config === null) {
+    if (readLocator(root) === null) return 0;
+    process.stderr.write(NO_CONFIG_MESSAGE);
+    return 1;
+  }
+  if (config.mode !== 'strict') return 0;
   const now = changeWindowNow(root);
   if (!isBlocked(now, config)) return 0;
-  return refuse(root, 'push', pushIdentity(root, args.join(' ')), nextEligibleAt(now, config), now);
+  // git sends the ref lines to the remote through this route, not to the hook, so the refused push names no commits.
+  return refuse(root, 'push', pushIdentity(root, ''), nextEligibleAt(now, config), now);
 }
 
 /**
@@ -536,7 +625,9 @@ export function changeWindowAdvisory(cwd, env = process.env) {
 }
 
 // The hooks that check the window. reference-transaction checks only in strict mode.
-const GUARDED_HOOKS = ['pre-commit', 'pre-push', 'reference-transaction'];
+const GUARDED_HOOKS = ['pre-commit', 'pre-merge-commit', 'pre-push', 'reference-transaction'];
+
+const NO_CONFIG_MESSAGE = 'change window: no change window config is left in this repository; run omc change-window install here or uninstall\n';
 
 // The stdin of a hook that git feeds with ref lines ("<old> <new> <ref>"): pre-push and reference-transaction.
 const READS_STDIN = ['pre-push', 'reference-transaction'];
@@ -544,7 +635,7 @@ const READS_STDIN = ['pre-push', 'reference-transaction'];
 // The change that a blocked git operation would deliver, or null when the operation delivers none. A ref update delivers a
 // commit when its new value is a commit that no local branch or remote-tracking branch holds yet.
 function changeKind(name, config, args, input, root) {
-  if (name === 'pre-commit') return 'commit';
+  if (name === 'pre-commit' || name === 'pre-merge-commit') return 'commit';
   if (name === 'pre-push') return 'push';
   if (config.mode === 'strict' && args[0] === 'prepared' && introducesCommit(root, input)) return 'commit';
   return null;
@@ -556,8 +647,8 @@ export function introducesCommit(root, input) {
     const [, next, ref] = line.trim().split(' ');
     // A symbolic ref update sends `ref:<name>` as its new value: it moves no commit.
     if (!ref || !(ref === 'HEAD' || ref.startsWith('refs/heads/')) || ZERO_OID.test(next) || !OBJECT_ID.test(next)) continue;
-    const holders = gitOptional(root, ['for-each-ref', '--contains', next, '--format=%(refname)', 'refs/heads', 'refs/remotes']);
-    // A commit that no branch holds is new. When git cannot tell, the update is treated as new: the window fails closed.
+    const holders = gitOptional(root, ['for-each-ref', '--contains', next, '--format=%(refname)', 'refs/heads', 'refs/remotes', 'refs/tags']);
+    // A commit that no branch, remote-tracking branch or tag holds is new. When git cannot tell, the update is treated as new: the window fails closed.
     if (holders === null || holders.trim() === '') return true;
   }
   return false;
@@ -566,28 +657,35 @@ export function introducesCommit(root, input) {
 // The identity of a commit: the parent, the branch, the tree of the index and the staged diff. A commit blocked by
 // pre-commit and by reference-transaction has the same identity, so it is one ledger entry.
 function commitIdentity(root) {
+  const head = gitOptional(root, ['rev-parse', '-q', '--verify', 'HEAD'])?.trim() ?? null;
   return {
-    head: gitOptional(root, ['rev-parse', '-q', '--verify', 'HEAD'])?.trim() ?? null,
+    heads: head === null ? [] : [head],
     branch: gitOptional(root, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() ?? null,
     indexTree: gitOptional(root, ['write-tree'])?.trim() ?? null,
     diffSha256: digest(gitOptional(root, ['diff', '--cached', '--binary']) ?? ''),
   };
 }
 
-// The identity of a push: the HEAD commit and its tree, and the ref lines that git sends to pre-push.
+// The identity of a push: the commits that the ref lines of pre-push send, and the ref lines themselves. A push that sends no
+// commit (it deletes a ref) has no heads, so its entry stays pending until it is resolved.
 function pushIdentity(root, input) {
   return {
-    head: gitOptional(root, ['rev-parse', '-q', '--verify', 'HEAD'])?.trim() ?? null,
+    heads: pushedCommits(input),
     branch: gitOptional(root, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() ?? null,
-    indexTree: gitOptional(root, ['rev-parse', '-q', '--verify', 'HEAD^{tree}'])?.trim() ?? null,
+    indexTree: null,
     diffSha256: digest(input),
   };
+}
+
+// The new values of the ref lines ("<local ref> <local sha> <remote ref> <remote sha>") that name a commit. Deletions send none.
+function pushedCommits(input) {
+  return input.split('\n').map((line) => line.trim().split(' ')[1] ?? '').filter((sha) => OBJECT_ID.test(sha) && !ZERO_OID.test(sha));
 }
 
 /** Records the change in the ledger once: the same checkout, heads, trees and diff is one entry, whatever its state. */
 function recordChange(root, kind, identity, now) {
   const checkout = realpathSync(root);
-  const changeId = digest(JSON.stringify([kind, checkout, identity.head, identity.branch, identity.indexTree, identity.diffSha256]));
+  const changeId = digest(JSON.stringify([kind, checkout, identity.heads, identity.branch, identity.indexTree, identity.diffSha256]));
   const existing = readLedger(root).find((entry) => entry.change_id === changeId);
   if (existing) return existing;
   const entry = { change_id: changeId, kind, ...identity, checkout, at: formatInstant(now), state: 'pending' };
@@ -613,12 +711,9 @@ export function runClientHook({ name, previousDir, args }) {
   const previous = runPreviousHook(name, previousDir, args, input);
   if (previous !== 0 || !GUARDED_HOOKS.includes(name)) return previous;
   const root = repoRoot(process.cwd());
-  const config = readConfig(root);
+  const config = effectiveConfig(root);
   if (config === null) {
-    // The hooks path is shared by all worktrees of the repository; a worktree without the config cannot tell the schedule.
-    // A ref update that moves no new commit (git worktree add points its ref at a commit a branch holds) is let through.
-    if (name === 'reference-transaction' && !introducesCommit(root, input)) return 0;
-    process.stderr.write('change window: no change window config in this worktree; run omc change-window install here or uninstall\n');
+    process.stderr.write(NO_CONFIG_MESSAGE);
     return 1;
   }
   const kind = changeKind(name, config, args, input, root);
