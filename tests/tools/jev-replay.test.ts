@@ -18,7 +18,7 @@ const KEY_A = 'replay-test-key-a-7f3c9d1e';
 const KEY_B = 'replay-test-key-b-2b8a0c44';
 const HEADER = 'result\tconfidence\tpoint\tjev_model';
 const QUESTIONS = { route: { type: 'noul', instructions: 'Is the routing right?', criteria: { yes: 'the routing is right' } } };
-/** The two question sets of loop-continuation as the hooks write them: the Noul call and the Score call of the same state. */
+/** The two question sets of model-routing as the hooks write them: the Noul call and the Score call of the same state. */
 const NOUL_SET = { task_complete: { type: 'noul', instructions: 'Is the task complete?', criteria: {} } };
 const SCORE_SET = {
   iteration_progress: {
@@ -151,7 +151,7 @@ function B_REPLY(state: unknown): Reply {
   return n === 1 ? noulReply(0.8, 0.8, 'stub-b-1') : noulReply(0.2, 0.6, 'stub-b-1');
 }
 
-/** A loop-continuation answer to the question set a request carries: noul for task_complete, score for iteration_progress. */
+/** A model-routing answer to the question set a request carries: noul for task_complete, score for iteration_progress. */
 function setReply(questions: unknown, answer: { noul: number; score: number; confidence: number; model: string }): Reply {
   if (Object.hasOwn(questions as object, 'task_complete')) {
     return { body: { answers: { task_complete: { type: 'noul', noul: answer.noul, confidence: answer.confidence } }, model: answer.model } };
@@ -159,11 +159,11 @@ function setReply(questions: unknown, answer: { noul: number; score: number; con
   return { body: { answers: { iteration_progress: { type: 'score', score: answer.score, confidence: answer.confidence } }, model: answer.model } };
 }
 
-/** The two rows the hooks log for one loop-continuation state: the Noul call (task_complete) and the Score call (iteration_progress). */
+/** The two rows the hooks log for one model-routing state: the Noul call (task_complete) and the Score call (iteration_progress). */
 function loopRows(n: number): Array<Record<string, unknown>> {
   return [
-    row({ n }, { point: 'loop-continuation', answers: { task_complete: { type: 'noul', noul: 0.9, confidence: 0.9 } } }),
-    row({ n }, { point: 'loop-continuation', answers: { iteration_progress: { type: 'score', score: 3, confidence: 0.9 } } }),
+    row({ n }, { point: 'model-routing', answers: { task_complete: { type: 'noul', noul: 0.9, confidence: 0.9 } } }),
+    row({ n }, { point: 'model-routing', answers: { iteration_progress: { type: 'score', score: 3, confidence: 0.9 } } }),
   ];
 }
 
@@ -609,10 +609,10 @@ describe('jev_replay.mjs with two stub endpoints', () => {
     try {
       const questions = scratch('noul-set.json', JSON.stringify(NOUL_SET));
       // Each state has a Noul row and a Score row; the empty answers name no question set at all.
-      const log = logFile([...loopRows(1), ...loopRows(2), ...loopRows(3), row({ n: 4 }, { point: 'loop-continuation', answers: {} })]);
+      const log = logFile([...loopRows(1), ...loopRows(2), ...loopRows(3), row({ n: 4 }, { point: 'model-routing', answers: {} })]);
       const r = await replay(['--log', log, '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
       expect(r.status, r.stderr).toBe(0);
-      expect(r.stdout).toBe([HEADER, '1\t0.800000\tloop-continuation\tstub-b-1', '0\t0.600000\tloop-continuation\tstub-b-1', '\t\tloop-continuation\t', ''].join('\n'));
+      expect(r.stdout).toBe([HEADER, '1\t0.800000\tmodel-routing\tstub-b-1', '0\t0.600000\tmodel-routing\tstub-b-1', '\t\tmodel-routing\t', ''].join('\n'));
       expect(ns(a)).toEqual([1, 2, 3]);
       expect(ns(b)).toEqual([1, 2, 3]);
       expect(a.seen[0].body.questions).toEqual(NOUL_SET);
@@ -636,7 +636,7 @@ describe('jev_replay.mjs with two stub endpoints', () => {
       const questions = scratch('score-set.json', JSON.stringify(SCORE_SET));
       const r = await replay(['--log', logFile([...loopRows(1), ...loopRows(2), ...loopRows(3)]), '--questions', questions, '--endpoint-a', a.url, '--endpoint-b', b.url]);
       expect(r.status, r.stderr).toBe(0);
-      expect(r.stdout).toBe([HEADER, '1\t0.700000\tloop-continuation\tstub-b-1', '0\t0.600000\tloop-continuation\tstub-b-1', '\t\tloop-continuation\t', ''].join('\n'));
+      expect(r.stdout).toBe([HEADER, '1\t0.700000\tmodel-routing\tstub-b-1', '0\t0.600000\tmodel-routing\tstub-b-1', '\t\tmodel-routing\t', ''].join('\n'));
       expect(ns(a)).toEqual([1, 2, 3]);
       expect(ns(b)).toEqual([1, 2, 3]);
       expect(a.seen[0].body.questions).toEqual({ iteration_progress: { type: 'score', instructions: 'How much progress?', criteria: ['No progress', 'Minor progress', 'Moderate progress', 'Substantial progress'] } });
