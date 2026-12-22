@@ -34,7 +34,7 @@ export interface DiscordNotificationConfig {
   username?: string;
   /** Optional mention to prepend to messages (e.g. "<@123456>" for user, "<@&789>" for role) */
   mention?: string;
-  /** Tags put above each message, e.g. "@here", "role:123" (migrated from the legacy stopHookCallbacks tagList) */
+  /** Tags put above the session-end message, e.g. "@here", "role:123" (migrated from the legacy stopHookCallbacks tagList) */
   tagList?: string[];
 }
 
@@ -58,7 +58,7 @@ export interface TelegramNotificationConfig {
   chatId: string;
   /** Parse mode: Markdown or HTML (default: Markdown) */
   parseMode?: "Markdown" | "HTML";
-  /** Tags put above each message, e.g. "@alice" (migrated from the legacy stopHookCallbacks tagList) */
+  /** Tags put above the session-end message, e.g. "@alice" (migrated from the legacy stopHookCallbacks tagList) */
   tagList?: string[];
 }
 
