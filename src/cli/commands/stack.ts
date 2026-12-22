@@ -32,7 +32,7 @@ interface PrView {
   baseRefName: string;
   headRefName: string;
   headRefOid: string;
-  statusCheckRollup?: Array<{ conclusion?: string }>;
+  statusCheckRollup?: Array<{ __typename?: string; conclusion?: string; state?: string }>;
   reviewDecision?: string;
   mergeable?: string;
 }
@@ -63,10 +63,16 @@ function mergeBaseOf(a: string, b: string): string | null {
   }
 }
 
+// CheckRun conclusions that end a run without success. A legacy StatusContext carries a `state` instead.
+const FAILED_CHECK_CONCLUSIONS = new Set(['FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STALE', 'STARTUP_FAILURE']);
+const FAILED_STATUS_STATES = new Set(['FAILURE', 'ERROR']);
+
 function blockersOf(child: PrView): string[] {
   const blockers: string[] = [];
   for (const check of child.statusCheckRollup ?? []) {
-    if (check.conclusion === 'FAILURE') blockers.push('checks:FAILURE');
+    const failedStatus = check.state !== undefined && FAILED_STATUS_STATES.has(check.state);
+    const failedRun = check.conclusion !== undefined && FAILED_CHECK_CONCLUSIONS.has(check.conclusion);
+    if (failedStatus || failedRun) blockers.push('checks:FAILURE');
   }
   if (child.reviewDecision === 'CHANGES_REQUESTED') blockers.push('review:CHANGES_REQUESTED');
   if (child.mergeable === 'CONFLICTING') blockers.push('merge:CONFLICTING');

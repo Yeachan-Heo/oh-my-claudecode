@@ -124,6 +124,28 @@ describe('omc stack status', () => {
     expect(text).toContain('Do not force-push without explicit approval.');
   });
 
+  it('counts a failing legacy status context as a checks blocker', async () => {
+    const head = commit('a.txt', 'one');
+    fakePr('feat/one', {
+      title: 'One', state: 'OPEN', baseRefName: 'main', headRefName: 'feat/one', headRefOid: head,
+      statusCheckRollup: [{ __typename: 'StatusContext', context: 'legacy', state: 'FAILURE' }],
+      reviewDecision: '', mergeable: 'MERGEABLE',
+    });
+    const text = await runStatus(['--branch', 'feat/one']);
+    expect(text).toContain('blockers: checks:FAILURE');
+  });
+
+  it('counts a cancelled check run as a checks blocker', async () => {
+    const head = commit('a.txt', 'one');
+    fakePr('feat/one', {
+      title: 'One', state: 'OPEN', baseRefName: 'main', headRefName: 'feat/one', headRefOid: head,
+      statusCheckRollup: [{ __typename: 'CheckRun', conclusion: 'CANCELLED' }],
+      reviewDecision: '', mergeable: 'MERGEABLE',
+    });
+    const text = await runStatus(['--branch', 'feat/one']);
+    expect(text).toContain('blockers: checks:FAILURE');
+  });
+
   it('reports the retarget state when the parent merged and the child still targets its branch', async () => {
     const base = commit('a.txt', 'one');
     git(['branch', 'feat/one']);
