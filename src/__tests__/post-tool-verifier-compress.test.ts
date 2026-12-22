@@ -378,4 +378,22 @@ describe('the hook process', () => {
     expect(existsSync(idle)).toBe(false);
     expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-store'))).toBe(true);
   });
+
+  it('prunes the request originals under the home directory in a run that writes no row', () => {
+    const dir = join(home, '.omc', 'state', 'compress');
+    const old = join(dir, 'sess-old-request');
+    const fresh = join(dir, 'sess-fresh-request');
+    mkdirSync(old, { recursive: true });
+    mkdirSync(fresh, { recursive: true });
+    writeFileSync(join(old, 'abc123def456.txt'), 'old original');
+    writeFileSync(join(fresh, 'abc123def456.txt'), 'fresh original');
+    const then = new Date(Date.now() - 40 * 24 * 3600 * 1000);
+    utimesSync(old, then, then);
+    rmSync(`${dir}.pruned`, { force: true });
+
+    runHook({ tool_name: 'Bash', session_id: 'hook-home-prune', tool_response: bashResult('ok') });
+
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+  });
 });

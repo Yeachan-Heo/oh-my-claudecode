@@ -34,7 +34,7 @@ import { compressToolOutput, indexOriginal, originalPath, storeOriginal } from '
 import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO, compressedMarker, isCompressedOutput } from './lib/tool-output-cut.mjs';
 import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePaths } from './lib/compress-rules.mjs';
-import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
+import { appendSavingsRows, pruneHomeOriginals, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
@@ -1494,6 +1494,8 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+    // The originals of the request compression live under the home directory and are pruned in every run, not only when a saving row is written.
+    try { pruneHomeOriginals(join(homedir(), '.omc', 'state', 'compress')); } catch { /* best-effort: a busy or changed directory is pruned in a later run */ }
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, data);
     contextText = await loadContextText();
