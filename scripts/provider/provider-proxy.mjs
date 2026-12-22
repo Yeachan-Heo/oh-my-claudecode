@@ -885,10 +885,10 @@ function streamTranslated(res, upstreamRes, translator, idleMs) {
   });
 }
 
-// The stream translator of a translated route. mask(text) removes the known secrets from every error text.
-function translatorFor(route, mask) {
-  if (route.wireApi === 'kiro') return new kiroWire.KiroStream(route.model, route.ids, mask);
-  return wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, mask });
+// The stream translator of a translated route. redact(text) removes the known secrets from every error text.
+function translatorFor(route, redact) {
+  if (route.wireApi === 'kiro') return new kiroWire.KiroStream(route.model, route.ids, redact);
+  return wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact });
 }
 
 // A Kiro 200 answer read to its first frame: its failure (null when the answer is fine) and the response to answer with.
@@ -944,12 +944,11 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     }
     const text = decodeBody(buffer, upstreamRes.headers['content-encoding']);
     if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
-    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids));
+    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids, (value) => redactText(value, secrets)));
   } catch (error) {
+    const status = error instanceof wire.WireError ? error.status : 502;
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
-    // A Kiro failure inside the answer keeps the status it had (a context overflow stays a 400, not a retryable 502).
-    const status = route.wireApi === 'kiro' && error instanceof wire.WireError ? error.status : 502;
-    sendJson(res, status, wireErrorBody(status, message));
+    sendJson(res, status, wireErrorBody(status, redactText(message, secrets)));
   }
 }
 
@@ -1502,7 +1501,7 @@ function startServer(opts, auth, clientToken, onReady) {
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
       const pathOnly = target.split('?')[0];
-      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
+      if (pathOnly === '/v1/messages/count_tokens' && (wire.usesTranslation(models) || wire.usesTranslation(fallbackRoute?.models))) {
         status = 404;
         sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
         return;

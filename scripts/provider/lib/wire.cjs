@@ -22,8 +22,8 @@ const MAX_ERROR_TEXT = 2000;
 const MAX_EVENT_BYTES = 64 * 1024 * 1024;
 // One server-sent ping frame; the caller sends it after a second without output.
 const PING_FRAME = 'event: ping\ndata: {"type":"ping"}\n\n';
-// Claude Code's one-million marker at the end of a model id.
-const ONE_MILLION = /\[1m\]$/i;
+// Claude Code's context-window suffix ("[1m]", "[200k]") at the end of a model id: it is not part of a provider's model id.
+const CONTEXT_SUFFIX = /\[\d+[mk]\]$/i;
 // The prefix of a local server's model name; the server knows the id without it.
 const LOCAL_PREFIX = 'local/';
 // Content blocks with no provider equivalent that are dropped on purpose: the model's own reasoning.
@@ -42,15 +42,15 @@ class WireError extends Error {
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const count = (value) => (Number.isFinite(value) ? value : 0);
-const bareModelId = (id) => id.trim().replace(ONE_MILLION, '');
+const bareModelId = (id) => id.trim().replace(CONTEXT_SUFFIX, '');
 
 // True when at least one tier of the profile needs translation.
 function usesTranslation(models) {
   return isObject(models) && TIERS.some((tier) => isObject(models[tier]) && (models[tier].wireApi ?? 'anthropic') !== 'anthropic');
 }
 
-// wireApi of the tier whose id is the requested model (opus, sonnet, haiku order). The one-million marker is ignored on both
-// sides. A model that no tier names gets the wireApi of the sonnet tier when the profile translates (a profile translates all
+// wireApi of the tier whose id is the requested model (opus, sonnet, haiku order). The context-window suffix is ignored on
+// both sides. A model that no tier names gets the wireApi of the sonnet tier when the profile translates (a profile translates all
 // of its tiers or none), else anthropic.
 function wireApiFor(models, modelId) {
   if (!isObject(models) || typeof modelId !== 'string') return 'anthropic';
@@ -64,10 +64,10 @@ function wireApiFor(models, modelId) {
   return fallback.wireApi ?? 'anthropic';
 }
 
-// The model name the provider knows: the one-million marker and the local/ prefix are dropped.
+// The model name the provider knows: the context-window suffix and the local/ prefix are dropped.
 function providerModel(model) {
   if (typeof model !== 'string') return model;
-  const bare = model.replace(ONE_MILLION, '');
+  const bare = bareModelId(model);
   return bare.startsWith(LOCAL_PREFIX) ? bare.slice(LOCAL_PREFIX.length) : bare;
 }
 
@@ -287,7 +287,7 @@ function toResponsesRequest(body, ids) {
 
 // The provider request for an Anthropic request body: { path, body } with path relative to the provider base URL.
 // Fields without a provider equivalent (thinking, cache_control, metadata, output_config except effort) are not copied.
-// The model name goes out without the one-million marker and without the local/ prefix (see providerModel).
+// The model name goes out without the context-window suffix and without the local/ prefix (see providerModel).
 // The local/ rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
 function prepareRequest(wireApi, body, ids) {
   const sent = { ...body, model: providerModel(body.model) };
@@ -357,9 +357,20 @@ function responsesToAnthropic(json, model, ids) {
   });
 }
 
+// An answer that reports its own failure (status failed, or an error object) becomes a WireError of the class the provider
+// error has: a context overflow is a 400 with the capability token, anything else a 502 with the provider's message.
+function answerFailure(json, redact) {
+  if (json.status !== 'failed' && !isObject(json.error)) return null;
+  const error = isObject(json.error) ? json.error : { message: 'upstream answer failed' };
+  const failure = classifyUpstreamError(502, JSON.stringify({ error }), redact);
+  return new WireError(failure.error.message, failure.status);
+}
+
 // The Anthropic message for a complete provider answer of the given wire format.
-function toAnthropicResponse(wireApi, json, model, ids) {
+function toAnthropicResponse(wireApi, json, model, ids, redact) {
   if (!isObject(json)) throw new WireError('upstream answer is not a JSON object', 502);
+  const failure = answerFailure(json, redact);
+  if (failure) throw failure;
   if (wireApi === 'responses') return responsesToAnthropic(json, model, ids);
   return chatToAnthropic(json, model, ids);
 }
@@ -411,14 +422,10 @@ function messageOf(error) {
   return 'upstream error';
 }
 
-function codeOf(error) {
-  return isObject(error) ? String(error.code ?? error.type ?? '') : '';
-}
-
 // The Anthropic error of a failed answer. The text is masked before it is cut, so a secret never reaches the client in pieces.
 // A context overflow becomes a 400 invalid_request_error that carries the capability token the host recognizes.
-function errorEnvelope(status, message, code, mask) {
-  const text = mask(message).slice(0, MAX_ERROR_TEXT);
+function errorEnvelope(status, message, code, redact) {
+  const text = redact(message).slice(0, MAX_ERROR_TEXT);
   if (OVERFLOW.test(code) || OVERFLOW.test(message)) {
     return { status: 400, error: { type: 'invalid_request_error', message: `capability_rejected: prompt_too_long. ${text}` } };
   }
@@ -428,14 +435,14 @@ function errorEnvelope(status, message, code, mask) {
 // Anthropic event writer shared by both stream translators. Blocks stay open until their stop: text
 // closes when a tool starts; tool blocks close at the end of the answer.
 class AnthropicEvents {
-  constructor(model, mask = (text) => text) {
+  constructor(model, redact = (text) => text) {
     this.model = model;
-    this.mask = mask;
+    this.redact = redact;
     this.frames = [];
     this.nextIndex = 0;
-    this.textIndex = null;
-    this.toolIndex = new Map();
-    this.openIndexes = [];
+    this.textBlock = null;
+    this.toolBlocks = new Map();
+    this.queue = [];
     this.inputTokens = 0;
     this.outputTokens = 0;
     this.finished = false;
@@ -462,43 +469,65 @@ class AnthropicEvents {
     return this.take();
   }
 
-  startBlock(block) {
-    const index = this.nextIndex++;
-    this.emit('content_block_start', { index, content_block: block });
-    this.openIndexes.push(index);
-    return index;
+  // Blocks reach the client one at a time. A block opened while another is still open waits in the queue, with its
+  // events, until every block before it has stopped, so the client never sees two open blocks.
+  openBlock(content) {
+    const block = { content, index: null, events: [], closed: false };
+    this.queue.push(block);
+    this.advance();
+    return block;
   }
 
-  stopBlock(index) {
-    const at = this.openIndexes.indexOf(index);
-    if (at === -1) return;
-    this.openIndexes.splice(at, 1);
-    this.emit('content_block_stop', { index });
+  // Sends the events of the block at the front of the queue and moves on once that block has stopped.
+  advance() {
+    while (this.queue.length > 0) {
+      const block = this.queue[0];
+      if (block.index === null) {
+        block.index = this.nextIndex++;
+        this.emit('content_block_start', { index: block.index, content_block: block.content });
+      }
+      for (const [type, data] of block.events) this.emit(type, { index: block.index, ...data });
+      block.events = [];
+      if (!block.closed) return;
+      this.emit('content_block_stop', { index: block.index });
+      this.queue.shift();
+    }
+  }
+
+  blockEvent(block, type, data) {
+    block.events.push([type, data]);
+    this.advance();
+  }
+
+  closeBlock(block) {
+    block.closed = true;
+    this.advance();
   }
 
   text(delta) {
-    if (this.textIndex === null) this.textIndex = this.startBlock({ type: 'text', text: '' });
-    this.emit('content_block_delta', { index: this.textIndex, delta: { type: 'text_delta', text: delta } });
+    if (this.textBlock === null) this.textBlock = this.openBlock({ type: 'text', text: '' });
+    this.blockEvent(this.textBlock, 'content_block_delta', { delta: { type: 'text_delta', text: delta } });
   }
 
   tool(key, id, name) {
-    if (this.toolIndex.has(key)) return;
-    if (this.textIndex !== null) {
-      this.stopBlock(this.textIndex);
-      this.textIndex = null;
+    if (this.toolBlocks.has(key)) return;
+    if (this.textBlock !== null) {
+      this.closeBlock(this.textBlock);
+      this.textBlock = null;
     }
-    this.toolIndex.set(key, this.startBlock({ type: 'tool_use', id, name, input: {} }));
+    this.toolBlocks.set(key, this.openBlock({ type: 'tool_use', id, name, input: {} }));
   }
 
   toolArgs(key, partial) {
-    const index = this.toolIndex.get(key);
-    if (index === undefined || typeof partial !== 'string' || partial === '') return;
-    this.emit('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: partial } });
+    const block = this.toolBlocks.get(key);
+    if (block === undefined || typeof partial !== 'string' || partial === '') return;
+    this.blockEvent(block, 'content_block_delta', { delta: { type: 'input_json_delta', partial_json: partial } });
   }
 
   closeAll() {
-    for (const index of [...this.openIndexes].sort((a, b) => a - b)) this.stopBlock(index);
-    this.textIndex = null;
+    for (const block of this.queue) block.closed = true;
+    this.textBlock = null;
+    this.advance();
   }
 
   // True once the provider has named the stop reason (see ChatStream).
@@ -517,17 +546,24 @@ class AnthropicEvents {
     this.finished = true;
   }
 
-  // Ends the stream with an error event. The event stays in the frame buffer for the next take (the stream's own push or end).
-  abort(message, code = '') {
+  // A failure the provider reported inside the stream. A context overflow keeps the capability token, as the HTTP answer does.
+  failUpstream(error) {
+    const detail = isObject(error) ? error : {};
+    const failure = classifyUpstreamError(502, JSON.stringify({ error: { code: detail.code, type: detail.type, message: messageOf(error) } }), this.redact);
+    this.abort(failure.error.message, failure.error.type);
+  }
+
+  // Emits the error event that ends the answer. The frames wait for take(), which push and end return.
+  abort(message, type = 'api_error') {
     if (this.finished) return;
     this.closeAll();
-    this.emit('error', { error: errorEnvelope(undefined, message, code, this.mask).error });
+    this.emit('error', { error: { type, message: this.redact(message) } });
     this.finished = true;
   }
 
-  // The error event text for a stream that failed from outside (a transport error or an idle limit).
-  fail(message, code = '') {
-    this.abort(message, code);
+  // Ends the answer with an error event. Returns the frames to send; once the answer has ended, nothing new is added.
+  fail(message, type = 'api_error') {
+    this.abort(message, type);
     return this.take();
   }
 }
@@ -535,8 +571,8 @@ class AnthropicEvents {
 // Chat Completions chunks: text deltas, tool_calls with index and argument fragments, finish_reason, a usage
 // chunk (when include_usage was sent) and the [DONE] line.
 class ChatStream extends AnthropicEvents {
-  constructor(model, ids, mask) {
-    super(model, mask);
+  constructor(model, ids, redact) {
+    super(model, redact);
     this.ids = ids;
     this.parser = new SseParser();
     this.stopReason = null;
@@ -623,7 +659,7 @@ class ChatStream extends AnthropicEvents {
       return;
     }
     if (isObject(json.error)) {
-      this.abort(messageOf(json.error), codeOf(json.error));
+      this.failUpstream(json.error);
       return;
     }
     if (isObject(json.usage)) {
@@ -649,8 +685,8 @@ class ChatStream extends AnthropicEvents {
 
 // Responses stream events, told apart by their type field.
 class ResponsesStream extends AnthropicEvents {
-  constructor(model, ids, mask) {
-    super(model, mask);
+  constructor(model, ids, redact) {
+    super(model, redact);
     this.ids = ids;
     this.parser = new SseParser();
   }
@@ -713,15 +749,13 @@ class ResponsesStream extends AnthropicEvents {
         const usage = isObject(response.usage) ? response.usage : {};
         this.inputTokens = count(usage.input_tokens);
         this.outputTokens = count(usage.output_tokens);
-        this.finish(responsesStopReason(this.toolIndex.size > 0, response.incomplete_details?.reason));
+        this.finish(responsesStopReason(this.toolBlocks.size > 0, response.incomplete_details?.reason));
         return;
       }
       case 'response.failed':
-      case 'error': {
-        const failure = json.response?.error ?? json.error ?? json;
-        this.abort(messageOf(failure), codeOf(failure));
+      case 'error':
+        this.failUpstream(json.response?.error ?? json.error ?? json);
         return;
-      }
       default:
         return;
     }
@@ -730,17 +764,17 @@ class ResponsesStream extends AnthropicEvents {
 
 // Translator for one streamed answer: start() once, push(text) for each provider chunk, end(rest) at the end of the
 // provider stream, fail(message) when the stream breaks. Each call returns the Anthropic event text to send; `finished`
-// turns true at the answer's end. mask(text) removes the known secrets from every error text before it is sent.
-function createStreamTranslator(wireApi, { model, ids, mask }) {
-  if (wireApi === 'responses') return new ResponsesStream(model, ids, mask);
-  return new ChatStream(model, ids, mask);
+// turns true at the answer's end. redact(text) removes the known secrets from every error text before it is sent.
+function createStreamTranslator(wireApi, { model, ids, redact }) {
+  if (wireApi === 'responses') return new ResponsesStream(model, ids, redact);
+  return new ChatStream(model, ids, redact);
 }
 
 // --- errors ---------------------------------------------------------------------------------------
 
 // The Anthropic error for a failed provider answer. Any other error keeps its status and the provider's text, masked by
-// mask(text) before it is cut to MAX_ERROR_TEXT characters.
-function classifyUpstreamError(status, body, mask = (text) => text) {
+// redact(text) before it is cut to MAX_ERROR_TEXT characters.
+function classifyUpstreamError(status, body, redact = (text) => text) {
   const text = Buffer.isBuffer(body) ? body.toString('utf8') : String(body ?? '');
   let json = null;
   try {
@@ -754,7 +788,7 @@ function classifyUpstreamError(status, body, mask = (text) => text) {
     ?? (isObject(json) && typeof json.message === 'string' && json.message !== '' ? json.message : null)
     ?? (text.trim() || `upstream answered ${status}`);
   const code = error ? String(error.code ?? error.type ?? '') : '';
-  return errorEnvelope(status, message, code, mask);
+  return errorEnvelope(status, message, code, redact);
 }
 
 module.exports = {

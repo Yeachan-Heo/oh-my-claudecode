@@ -16,7 +16,7 @@
 // drops ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN and CLAUDE_CODE_OAUTH_TOKEN.
 //
 // Test-only variables: OMC_PROVIDER_API_KEY_FILE, OMC_PROVIDER_BASE_URL (loopback only, only together
-// with the key file) and OMC_PROVIDER_CLAUDE_BIN.
+// with the key file), OMC_PROVIDER_MODEL_CATALOG_URL (loopback only, read by the catalog refresh) and OMC_PROVIDER_CLAUDE_BIN.
 //
 // Exit codes: 2 bad configuration or usage, 3 no key or no slot, 4 quota gate refusal, 6 the local model service of the profile is not
 // ready (its last stderr lines follow the message), 127 `claude`
@@ -161,9 +161,6 @@ if (read.error) fail(3, read.error);
     throw e;
   }
   if (!slot.ok) refuse(3, slot.reason);
-  // The model catalog refresh runs detached and is bounded by its own timeout, so it never delays the start. It starts only for a start that is
-  // allowed to go on: a refusal (keys, gate, slot, binary) downloads nothing.
-  startCatalogRefresh(process.env, stateDirOf(profile, process.env));
   // spawn, not spawnSync: SIGTERM/SIGINT/SIGHUP sent to the launcher go to the child, and the launcher ends only after the child
   // (with its exit code or 128 + the signal number); the slot is released when the child ends. A launcher killed with SIGKILL
   // passes nothing on and leaves the child orphaned: the quota guard ends the tree at STOP.
@@ -182,6 +179,9 @@ if (read.error) fail(3, read.error);
       fail(6, `${service.reason}; start aborted${service.tail ? `\n${service.tail}` : ''}`);
     }
   }
+  // The model catalog refresh runs detached and is bounded by its own timeout, so it never delays the start. It starts only for a start that is
+  // allowed to go on: a refusal (keys, gate, slot, binary, local service) downloads nothing.
+  startCatalogRefresh(process.env, stateDirOf(profile, process.env));
   let child;
   const startError = (e) => { removeCopy(); release(); fail(127, `cannot start ${starter}: ${e.code || e.message}`); };
   try {

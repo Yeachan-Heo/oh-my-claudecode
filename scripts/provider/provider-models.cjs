@@ -18,6 +18,9 @@ const { readKey } = require('./lib/settings.cjs');
 const kiro = require('./lib/kiro-wire.cjs');
 
 const { mask } = require('./lib/redact.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const PROBE_TIMEOUT_MS = 3000;
 const KIRO_TIMEOUT_MS = 10000;

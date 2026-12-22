@@ -475,7 +475,7 @@ class KiroStream extends wire.AnthropicEvents {
     if (isExceptionFrame(frame)) {
       const { status, message } = exceptionOf(frame);
       this.failStatus = status;
-      this.abort(message);
+      this.failUpstream({ message });
       this.done = true;
       return;
     }
@@ -498,7 +498,7 @@ class KiroStream extends wire.AnthropicEvents {
     const id = typeof payload.toolUseId === 'string' ? payload.toolUseId : '';
     if (id === '') return;
     // One client id per tool call: it is minted on the frame that opens the call, not on every later fragment.
-    if (!this.toolIndex.has(id)) {
+    if (!this.toolBlocks.has(id)) {
       if (typeof payload.name !== 'string' || payload.name === '') return;
       this.tool(id, this.ids.toClient(id), payload.name);
       this.sawTool = true;
@@ -509,8 +509,8 @@ class KiroStream extends wire.AnthropicEvents {
   }
 
   stopTool(key) {
-    const index = this.toolIndex.get(key);
-    if (index !== undefined) this.stopBlock(index);
+    const block = this.toolBlocks.get(key);
+    if (block !== undefined) this.closeBlock(block);
   }
 
   end(rest) {
