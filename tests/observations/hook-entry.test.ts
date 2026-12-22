@@ -310,13 +310,19 @@ describe('observation hooks as processes', () => {
     mkdirSync(join(omcRoot, 'state', 'observations'), { recursive: true });
     writeFileSync(eventsDbPath(omcRoot), 'this file is not a sqlite database\n'.repeat(100));
     const payload = { hook_event_name: 'SessionStart', source: 'startup', cwd: proj };
-    const base = { OMC_HOOK_BACKGROUND_CHILD: '1', HOME: home };
+    // Each run gets a home of its own. A run in a shared home would leave the HUD reminder marker, and the second run would not
+    // repeat the reminder: the two outputs would differ for a reason that has nothing to do with the database.
+    const homeWithout = join(root, 'home-without');
+    const homeDamaged = join(root, 'home-damaged');
+    mkdirSync(homeWithout);
+    mkdirSync(homeDamaged);
 
-    const without = runHook('session-start.mjs', payload, base);
-    const damaged = runHook('session-start.mjs', payload, { ...base, OMC_OBSERVATIONS: '1' });
+    const without = runHook('session-start.mjs', payload, { OMC_HOOK_BACKGROUND_CHILD: '1', HOME: homeWithout });
+    const damaged = runHook('session-start.mjs', payload, { OMC_HOOK_BACKGROUND_CHILD: '1', HOME: homeDamaged, OMC_OBSERVATIONS: '1' });
 
     const lastLine = (out: string) => JSON.parse(out.trim().split('\n').pop() ?? '');
     expect(lastLine(without)).toHaveProperty('hookSpecificOutput');
+    expect(lastLine(without).hookSpecificOutput.additionalContext).toContain('HUD not configured');
     expect(lastLine(damaged)).toEqual(lastLine(without));
   });
 });
