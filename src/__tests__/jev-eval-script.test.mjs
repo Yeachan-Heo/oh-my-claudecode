@@ -29,20 +29,20 @@ function entry(point, mode, heuristic, jev, durationMs, state = null) {
 }
 
 const FIXTURE = [
-  // interleaved points: model-routing and intent alternate
+  // interleaved points: model-routing and session-routing alternate
   entry('model-routing', 'shadow', 'haiku', { type: 'choice', choice: 'haiku' }, 40),
-  entry('model-routing', 'shadow', 'build', { type: 'choice', choice: 'build' }, 10, { prompt: 'add a hook' }),
+  entry('session-routing', 'shadow', 'build', { type: 'choice', choice: 'build' }, 10, { prompt: 'add a hook' }),
   entry('model-routing', 'degraded', 'haiku', null, 60),
-  entry('model-routing', 'shadow', 'build', { type: 'choice', choice: 'query' }, 20, { prompt: 'add a hook' }),
+  entry('session-routing', 'shadow', 'build', { type: 'choice', choice: 'query' }, 20, { prompt: 'add a hook' }),
   // twin boolean vs Jev Noul: comparable, agrees
-  entry('model-routing', 'shadow', true, { type: 'noul', noul: true }, 30),
+  entry('session-routing', 'shadow', true, { type: 'noul', noul: true }, 30),
   // twin number vs Jev Score: comparable, agrees
-  entry('model-routing', 'shadow', 3, { type: 'score', score: 3 }, 40),
+  entry('session-routing', 'shadow', 3, { type: 'score', score: 3 }, 40),
   // twin string vs Jev Score: incommensurable -> nonComparable, not disagreement
-  entry('model-routing', 'shadow', 'build', { type: 'score', score: 3 }, 50),
+  entry('session-routing', 'shadow', 'build', { type: 'score', score: 3 }, 50),
   // malformed lines: unparseable, and parsed but unattributable
   'not json at all',
-  JSON.stringify({ point: 'model-routing', mode: 7, heuristic: 'x', jev: null, durationMs: 1 }),
+  JSON.stringify({ point: 'session-routing', mode: 7, heuristic: 'x', jev: null, durationMs: 1 }),
 ].join('\n') + '\n';
 
 function writeFixture(name, text) {
@@ -101,8 +101,8 @@ describe('analyzeLog per-point stats', () => {
     expect(report.malformed).toBe(2);
   });
 
-  it('produces correct stats for intent', () => {
-    const intent = report.points.find((p) => p.point === 'model-routing');
+  it('produces correct stats for session-routing', () => {
+    const intent = report.points.find((p) => p.point === 'session-routing');
     expect(intent).toBeDefined();
     expect(intent.requests).toBe(5);
     expect(intent.modes).toEqual({ shadow: 5, active: 0, degraded: 0, off: 0, cap: 0, 'circuit-open': 0 });
@@ -140,7 +140,7 @@ describe('analyzeLog per-point stats', () => {
 
   it('renders a human-readable report', () => {
     const text = formatReport(report);
-    expect(text).toContain('== intent ==');
+    expect(text).toContain('== session-routing ==');
     expect(text).toContain('agreement: 75.0%');
     expect(text).toContain('malformed: 2');
   });
@@ -152,13 +152,14 @@ describe('calls held back by the cap or an open breaker', () => {
       entry('model-routing', 'shadow', false, { type: 'noul', noul: false }, 1000),
       entry('model-routing', 'circuit-open', false, null, 2),
       entry('model-routing', 'cap', false, null, 3),
+      entry('delegation', 'circuit-open', 'small', null, 1),
     ].join('\n') + '\n';
     const report = analyzeLog(text, 'held-back.jsonl');
     const slop = report.points.find((p) => p.point === 'model-routing');
     expect(slop.requests).toBe(3);
     expect(slop.modes).toMatchObject({ shadow: 1, cap: 1, 'circuit-open': 1 });
     expect(slop.durationMs).toEqual({ mean: 1000, p95: 1000 });
-    const taskSize = report.points.find((p) => p.point === 'model-routing');
+    const taskSize = report.points.find((p) => p.point === 'delegation');
     expect(taskSize.durationMs).toEqual({ mean: 0, p95: 0 });
   });
 });
@@ -171,7 +172,7 @@ describe('CLI surface', () => {
     expect(Object.keys(report)).toEqual(['logPath', 'totalLines', 'malformed', 'points']);
     expect(report.totalLines).toBe(9);
     expect(report.malformed).toBe(2);
-    const intent = report.points.find((p) => p.point === 'model-routing');
+    const intent = report.points.find((p) => p.point === 'session-routing');
     expect(intent.agreementRate).toBe(0.75);
     expect(intent.durationMs.p95).toBe(50);
   });
