@@ -178,6 +178,12 @@ describe('omc hub serve startup', () => {
     expect(await isListening(port)).toBe(false);
   });
 
+  it('exits 1 when the secret has a character a URL would change, before listening', async () => {
+    const port = await freePort();
+    expect(await hubCommand('serve', ['--port', String(port)], { OMC_HUB: '1', OMC_HUB_SECRET: `${SECRET}+x` })).toBe(1);
+    expect(await isListening(port)).toBe(false);
+  });
+
   it('listens on the port with the switch on and valid options, and returns 0', async () => {
     const port = await freePort();
     const listened: NetServer[] = [];

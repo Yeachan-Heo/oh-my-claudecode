@@ -140,7 +140,7 @@ and permission requests. It starts only with `OMC_HUB=1`. Without `OMC_HUB_SECRE
 non-loopback `--host` or a `--public-url` without the secret exits with code 1 before the port opens.
 
 - Secret: sent as `Authorization: Bearer <secret>`, or set once by a visit to `/?secret=<secret>`, which stores it in an
-  `HttpOnly; SameSite=Strict` cookie and redirects to `/` without the secret in the address. The comparison is constant-time.
+  `HttpOnly; SameSite=Strict` cookie and redirects to `/` without the secret in the address. The comparison is constant-time. The secret uses only letters, digits, `_` and `-`, so the visit URL needs no encoding.
   That visit puts the secret in the request address, so a proxy or server access log in front of `--public-url` keeps it:
   scripts send the Bearer header, and those logs stay private. Wrong attempts are not limited or delayed.
 - Host and Origin: the Host header must be loopback or the `--public-url` host, which blocks DNS rebinding. A change that
