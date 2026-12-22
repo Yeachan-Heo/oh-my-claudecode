@@ -118,6 +118,45 @@ describe('event-watch GitHub polling', () => {
     expect(ids).toEqual(['gh:x/y:pr:7:MERGED', 'gh:x/y:pr:7:MERGED']);
   });
 
+  it('reports a pull request created 30 seconds before the previous poll once, when it first shows in the next poll', async () => {
+    writeGh([], []);
+    const state = createGithubState();
+    const { events, emit } = collector();
+    await observeGithub('x/y', state, emit);
+    const createdAt = new Date(state.readAtMs - 30_000).toISOString();
+    writeGh([{ number: 8, state: 'OPEN', title: 'Listed late', createdAt, updatedAt: createdAt }], []);
+    await observeGithub('x/y', state, emit);
+    await observeGithub('x/y', state, emit);
+    expect(events.map((event) => event.eventId)).toEqual(['gh:x/y:pr:8:OPEN']);
+  });
+
+  it('does not report that pull request again when it leaves the list and comes back within the slack', async () => {
+    writeGh([], []);
+    const state = createGithubState();
+    const { events, emit } = collector();
+    await observeGithub('x/y', state, emit);
+    const createdAt = new Date(state.readAtMs - 30_000).toISOString();
+    const pr = { number: 8, state: 'OPEN', title: 'Listed late', createdAt, updatedAt: createdAt };
+    writeGh([pr], []);
+    await observeGithub('x/y', state, emit);
+    writeGh([], []);
+    await observeGithub('x/y', state, emit);
+    writeGh([pr], []);
+    await observeGithub('x/y', state, emit);
+    expect(events.map((event) => event.eventId)).toEqual(['gh:x/y:pr:8:OPEN']);
+  });
+
+  it('does not report an old pull request that enters the window, even within the slack', async () => {
+    writeGh([], []);
+    const state = createGithubState();
+    const { events, emit } = collector();
+    await observeGithub('x/y', state, emit);
+    const createdAt = new Date(Date.now() - 2 * 24 * 3_600_000).toISOString();
+    writeGh([{ number: 9, state: 'OPEN', title: 'Old', createdAt, updatedAt: new Date().toISOString() }], []);
+    await observeGithub('x/y', state, emit);
+    expect(events).toEqual([]);
+  });
+
   it('makes omc event-watch --gh exit with code 1 and say so when gh is not logged in', async () => {
     process.env.OMC_EVENT_WATCH = '1';
     writeFileSync(join(fakeDir, 'fail'), '');
@@ -151,7 +190,7 @@ describe('event-watch GitHub polling', () => {
     errors.mockRestore();
     expect(code).toBe(1);
     expect(printed).not.toContain('gh is not');
-    expect(printed).toContain('no notification platform is enabled');
+    expect(printed).toContain('notifications are not enabled');
   });
 });
 

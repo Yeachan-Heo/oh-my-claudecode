@@ -7,6 +7,8 @@ const execFileAsync = promisify(execFile);
 const GH_TIMEOUT_MS = 30_000;
 const PR_LIMIT = 50;
 const RUN_LIMIT = 30;
+/** GitHub's search index and the clocks lag, so a pull request is fresh from this long before the previous poll started. */
+const FRESHNESS_SLACK_MS = 10 * 60_000;
 /** gh exits with 4 when it is not logged in. */
 const GH_NOT_LOGGED_IN_EXIT = 4;
 /** Webhook actions that change a pull request's state. Other actions (labeled, synchronize, edited) do not. */
@@ -38,6 +40,7 @@ interface GhRun {
 
 /**
  * What the observer saw last. `started` is false until the first poll succeeds.
+ * `prs` holds each pull request's state once seen, also after it leaves the list, so it is never reported as new twice.
  * `runs` holds `startedAt:state` per run, so a re-run of a finished run is a change.
  * `open` holds the runs that were not completed, or whose end nothing delivered, at the last poll; one that leaves
  * the list is read again by id, because the list only holds the newest runs.
@@ -47,7 +50,7 @@ export interface GithubState {
   prs: Map<number, string>;
   runs: Map<number, string>;
   open: Set<number>;
-  /** When the last successful poll started. A pull request the previous window did not hold is reported only for a later transition. */
+  /** When the last successful poll started. A pull request the previous window did not hold is reported only for a transition within the slack before it. */
   readAtMs: number;
 }
 
@@ -184,14 +187,14 @@ export async function observeGithub(repo: string, state: GithubState, emit: Watc
   }
 
   const baseline = !state.started;
-  const sinceMs = Math.floor(state.readAtMs / 1000) * 1000;
+  const sinceMs = Math.floor(state.readAtMs / 1000) * 1000 - FRESHNESS_SLACK_MS;
   const prsNow = new Map<number, string>();
   for (const pr of prs) {
     const previous = state.prs.get(pr.number);
     // '' stands for a pull request first seen and not delivered; it is never a real state.
     const reopenedAt = previous !== undefined && previous !== '' && previous !== 'OPEN' && pr.state === 'OPEN' ? (pr.updatedAt ?? null) : null;
     // The search lists by update time, so an old pull request can come back into the window unchanged: one the
-    // previous window did not hold is reported only for a transition after the previous poll.
+    // previous window did not hold is reported only for a transition within the slack before the previous poll.
     const transitionAt = pr.state === 'OPEN' ? pr.createdAt : pr.closedAt;
     const fresh = previous !== undefined || happenedSince(transitionAt, sinceMs);
     let stored = pr.state;
@@ -201,6 +204,11 @@ export async function observeGithub(repo: string, state: GithubState, emit: Watc
       if (outcome === 'undelivered') stored = previous ?? '';
     }
     prsNow.set(pr.number, stored);
+  }
+
+  // A pull request that left the list keeps its stored state (one entry per number), so the slack cannot report it again when it comes back.
+  for (const [number, stored] of state.prs) {
+    if (!prsNow.has(number)) prsNow.set(number, stored);
   }
 
   const runsNow = new Map<number, string>();
