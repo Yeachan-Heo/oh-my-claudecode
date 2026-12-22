@@ -966,30 +966,57 @@ function jevKeysFor(profile, env, role) {
     return value ? { slot, value } : null;
   };
   if (profile.keySlots === null) {
-    if (role === 'fallback') return [];
+    // The loopback address comes first, as in keysFor: an ambiguous pool is not an error for it.
+    if (role === 'fallback' || isLoopbackJevEndpoint(profile.baseUrl)) return [];
     const all = [];
     for (let slot = 1; slot <= 8; slot += 1) {
       const key = valueAt(slot);
       if (key) all.push(key);
     }
     if (all.length >= 2) throw Object.assign(new Error('ambiguous keys'), { code: 'key_pool_ambiguous' });
-    return isLoopbackJevEndpoint(profile.baseUrl) ? [] : all;
+    return all;
   }
   if (isLoopbackJevEndpoint(profile.baseUrl)) return [];
   return profile.keySlots.map(valueAt).filter(Boolean);
 }
 
-// One named profile of a registry text, reduced to the fields the selection reads (a valid file is assumed).
+const JEV_PROFILE_KINDS = ['openai-chat', 'jev'];
+const JEV_PROFILE_KEY_SLOTS = 8;
+const JEV_PROFILE_LOOPBACK_NAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+// The address rule of checkBaseUrl in scripts/lib/endpoint-profiles.mjs: https, or http on a loopback name; no user info.
+function jevBaseUrl(text) {
+  const url = new URL(text);
+  if (url.username || url.password) throw new Error('baseUrl carries user info');
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && JEV_PROFILE_LOOPBACK_NAMES.has(url.hostname))) {
+    throw new Error('baseUrl must be https, or http on a loopback name');
+  }
+  return text.replace(/\/+$/, '');
+}
+
+// One named profile of a registry text, reduced to the fields the selection reads. The rules of parseEndpointRegistry in
+// scripts/lib/endpoint-profiles.mjs are applied in the same order to the fields that decide the selection, so a profile the
+// scripts refuse is refused here too (registry_invalid). Null when the name is not defined.
 function jevRegistryProfile(text, name) {
   const doc = JSON.parse(stripJsoncText(text));
   if (!doc || typeof doc !== 'object' || !doc.profiles || typeof doc.profiles !== 'object' || !Object.hasOwn(doc.profiles, name)) return null;
   const raw = doc.profiles[name];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('profile must be an object');
+  const kind = raw.kind ?? 'openai-chat';
+  if (!JEV_PROFILE_KINDS.includes(kind)) throw new Error('profile kind is unknown');
+  if (raw.preset !== undefined && !Object.hasOwn(JEV_PROFILE_PRESETS, raw.preset)) throw new Error('profile preset is unknown');
   const address = raw.baseUrl ?? (raw.preset !== undefined ? JEV_PROFILE_PRESETS[raw.preset] : undefined);
   if (typeof address !== 'string') throw new Error('profile needs baseUrl');
+  const baseUrl = jevBaseUrl(address);
   const models = Array.isArray(raw.model) ? raw.model : [raw.model];
-  if (typeof models[0] !== 'string' || models[0].trim() === '') throw new Error('profile needs model');
-  return { kind: raw.kind ?? 'openai-chat', baseUrl: address.replace(/\/+$/, ''), model: models[0], keySlots: Array.isArray(raw.keySlots) ? [...raw.keySlots] : null };
+  if (models.length === 0 || models.length > 8 || !models.every((m) => typeof m === 'string' && m.trim() !== '')) throw new Error('profile needs model');
+  let keySlots = null;
+  if (raw.keySlots !== undefined) {
+    const ok = Array.isArray(raw.keySlots) && raw.keySlots.length > 0 && raw.keySlots.every((n) => Number.isInteger(n) && n >= 1 && n <= JEV_PROFILE_KEY_SLOTS);
+    if (!ok || new Set(raw.keySlots).size !== raw.keySlots.length) throw new Error('profile keySlots are not unique slots');
+    keySlots = [...raw.keySlots];
+  }
+  return { kind, baseUrl, model: models[0], keySlots };
 }
 
 function pickJevProfile(env, registryText, name, role) {
@@ -1017,11 +1044,14 @@ export function resolveJevProfile(env, registryText, breakerOpen) {
   const primary = nonBlank(env.OMC_JEV_ENDPOINT_PROFILE) ? String(env.OMC_JEV_ENDPOINT_PROFILE).trim() : undefined;
   const fallback = nonBlank(env.OMC_JEV_FALLBACK_PROFILE) ? String(env.OMC_JEV_FALLBACK_PROFILE).trim() : undefined;
   if (!primary && !fallback) return base;
+  let fallbackReason;
   if (breakerOpen && fallback) {
     const chosen = pickJevProfile(env, registryText, fallback, 'fallback');
     if (chosen.profile) return chosen;
+    fallbackReason = chosen.reason;
   }
-  if (!primary) return base;
+  // With no primary, a fallback that cannot be used is the only named profile: its failure is reported, the default address gets nothing.
+  if (!primary) return fallbackReason ? { ...base, key: undefined, reason: fallbackReason } : base;
   const chosen = pickJevProfile(env, registryText, primary, 'primary');
   // A named profile that cannot be used sends no key: the default endpoint must not get the Jev key for a text meant for the profile.
   return chosen.profile ? chosen : { ...base, key: undefined, reason: chosen.reason };
@@ -1049,11 +1079,15 @@ async function hookJevProfile($, env) {
     OMC_ENDPOINT_KEY_7: await $.env.get('OMC_ENDPOINT_KEY_7'),
     OMC_ENDPOINT_KEY_8: await $.env.get('OMC_ENDPOINT_KEY_8'),
   };
+  // The registry path as scripts/lib/endpoint-profiles.mjs builds it: HOME, else the home directory of the OS (USERPROFILE on Windows).
+  // Without either there is no default file to read, and the selection reports no_registry instead of a path under "undefined".
   const explicit = String(profileEnv.OMC_ENDPOINT_PROFILES_FILE ?? '').trim();
-  const path = explicit || `${String(profileEnv.XDG_CONFIG_HOME ?? '').trim() || `${env.HOME}/.config`}/claude-omc/endpoints.jsonc`;
+  const home = String(profileEnv.HOME ?? '').trim() || (profileEnv.OS === 'Windows_NT' ? String(profileEnv.USERPROFILE ?? '').trim() : '');
+  const configHome = String(profileEnv.XDG_CONFIG_HOME ?? '').trim() || (home ? `${slash(home)}/.config` : '');
+  const path = explicit || (configHome ? `${slash(configHome)}/claude-omc/endpoints.jsonc` : '');
   let text;
   try {
-    text = String(await $.fs.read(path));
+    text = path ? String(await $.fs.read(path)) : undefined;
   } catch {
     text = undefined;
   }
@@ -1064,7 +1098,9 @@ async function hookJevProfile($, env) {
     const shared = await sharedSettings(primaryEnv, chosen.endpoint, home);
     if (await readSharedBreaker($, shared, Date.now())) chosen = resolveJevProfile(profileEnv, text, true);
   }
-  if (!chosen.profile && !chosen.reason) return undefined;
+  // A profile that cannot be used turns Jev off (the same as jevEnvWithProfile in scripts/lib/jev-profile.mjs).
+  if (chosen.reason) return { OMC_JEV: 'off', TYPESAFE_API_KEY: '' };
+  if (!chosen.profile) return undefined;
   return { OMC_JEV_ENDPOINT: chosen.endpoint, OMC_JEV_MODEL: chosen.model, TYPESAFE_API_KEY: chosen.key ?? '' };
 }
 
