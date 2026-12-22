@@ -31,6 +31,9 @@ const settingsLib = require('./lib/settings.cjs');
 const { acquireSlot, releaseSlot } = require('./lib/slots.cjs');
 const { gate } = require('./lib/quota.cjs');
 const { resolveEndpoint } = require('./lib/proxy-state.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const fail = (code, text) => { console.error(`provider-launch: ${mask(text)}`); process.exit(code); };
 const argv = process.argv.slice(2);
@@ -88,8 +91,12 @@ if (read.error) fail(3, read.error);
   const fromProcess = process.env.OMC_JEV;
   const fromFile = typeof settings.env.OMC_JEV === 'string' ? settings.env.OMC_JEV : '';
   const inherited = fromProcess === undefined || fromProcess === '' ? fromFile : fromProcess;
+  // OMC_JEV_SESSION_STRICT is read the way OMC_JEV is: the process environment first, else the env block of the copy.
+  const strictFromProcess = process.env.OMC_JEV_SESSION_STRICT;
+  const strictFromFile = typeof settings.env.OMC_JEV_SESSION_STRICT === 'string' ? settings.env.OMC_JEV_SESSION_STRICT : '';
+  const strict = String(strictFromProcess === undefined || strictFromProcess === '' ? strictFromFile : strictFromProcess).trim() === '1';
   if (printOff) settings.env.OMC_JEV = 'off';
-  else if (profile.launch.jevWithoutCompaction && inherited) settings.env.OMC_JEV = settingsLib.jevWithoutCompaction(inherited);
+  else if (profile.launch.jevWithoutCompaction && inherited) settings.env.OMC_JEV = settingsLib.jevWithoutCompaction(inherited, strict);
   settingsLib.sweepCopies(dirname(source));
   writeFileSync(copy, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   chmodSync(copy, 0o600);

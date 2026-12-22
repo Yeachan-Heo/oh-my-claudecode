@@ -21,7 +21,7 @@ import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { admitRequest } from '../../scripts/lib/jev-breaker.mjs';
 import { parseJevEnv, resolveExcerptChars, serializeQuestions } from '../../scripts/jev-resolve.mjs';
-import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig } from '../hooks/jev/config.ts';
+import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig, parseJevCore, pointState } from '../hooks/jev/config.ts';
 import { JUDGMENT_POINTS } from '../hooks/jev/points.ts';
 import { apiOf, assistantRow, frozen, hostUsage, jevAnswers, ownerRow, para, pastedTag, until, withRows, conversation as tailConversation } from './jev-compaction-tail-harness.mjs';
 import { JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS } from '../../scripts/lib/jev-points.mjs';
@@ -52,7 +52,7 @@ function okResponse(json) {
   return { ok: true, status: 200, headers: {}, text: JSON.stringify(json) };
 }
 
-function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false, stallSettings = false, onBreakerRead, rpmReadFails = [] } = {}) {
+function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okResponse(scoreByMarker(body)), clockAfter, clockEarlyMs = 0, usage, messages = [], compactResult, writeThrows = false, diskPrefix, flakyBreakerRead = false, stallBreakerRead = false, stallRpmRead = false, rpmReadGate, rpmReadGates = {}, fsDelayMs = 0, brokenBreakerRead = false, breakerWriteDelayMs = 0, lockReadDelayMs = 0, sessionId = 'sess-1', stallModuleRead = false, stallSettings = false, onBreakerRead, rpmReadFails = [] } = {}) {
   const files = new Map();
   const mtimes = new Map();
   let flaked = false;
@@ -99,7 +99,8 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
     },
     clock: {
       after: (ms, fn) => {
-        const t = setTimeout(fn, clockAfter !== undefined && ms >= 5000 ? clockAfter : ms);
+        const delay = clockAfter !== undefined && ms >= 5000 ? clockAfter : ms;
+        const t = setTimeout(fn, Math.max(0, delay - clockEarlyMs));
         return { cancel: () => clearTimeout(t) };
       },
       sleep: async () => { throw new Error('the module must not use $.clock.sleep'); },
@@ -2512,11 +2513,11 @@ describe('jev-compaction module: shared breaker and request limit (OMC_JEV_BREAK
   const grants = (c) => (existsSync(c.settings.dir) ? readdirSync(c.settings.dir).filter((n) => n.startsWith('rpm-')) : [])
     .flatMap((n) => readFileSync(join(c.settings.dir, n), 'utf8').split('\n').filter(Boolean));
 
-  it('(c) a reservation read that outlives the decision deadline writes no slot when it completes', async () => {
+  it('(c) a reservation read that outlives the decision deadline writes no slot when it completes, even when the step timer fires a millisecond early', async () => {
     await calmMinute();
     const c = shared({ OMC_JEV_MAX_RPM: '10' });
     const gate = reservationPastDeadline();
-    const run = await compactShared(c, conversation(80), { handlers: load(), rpmReadGates: gate.rpmReadGates });
+    const run = await compactShared(c, conversation(80), { handlers: load(), rpmReadGates: gate.rpmReadGates, clockEarlyMs: 1 });
     expect(run.calls.fetch).toHaveLength(1);
     expect(run.records()[0]).toMatchObject({ held: 'deadline', requests: 1 });
     gate.release();
@@ -2978,15 +2979,34 @@ describe('jev-compaction module: shared breaker and request limit (OMC_JEV_BREAK
 });
 
 describe('jev-compaction module: mirrors and mods API', () => {
-  it('pointMode matches parseJevEnv for the named-only point', () => {
-    for (const value of [undefined, '', 'off', 'all', 'all:active', 'compaction', 'compaction:active', 'all:active,compaction', 'compaction:active,all', 'compaction:off', 'compaction: OFF', 'compaction:active,compaction:off', 'compaction:off,compaction', 'model-routing,compaction:shadow', ' compaction:active ', 'compaction:active,compaction:shadow', 'compaction:shadow,compaction:active', 'all:active,compaction:shadow', 'compaction:shadow,compaction:off,compaction']) {
-      for (const key of [undefined, 'k']) {
-        expect(pointMode(value, key), `${value} / ${key}`).toBe(parseJevEnv('compaction', { OMC_JEV: value, TYPESAFE_API_KEY: key }));
+  it('pointMode matches parseJevEnv and the TS config for the named-only point, in both readings of OMC_JEV_SESSION_STRICT', () => {
+    const values = [undefined, '', 'off', 'OFF', 'Off', ' off ', 'all', 'all:active', 'compaction', 'compaction:active', 'compaction:ACTIVE', 'compaction:Shadow', 'compaction:SHADOW', 'compaction:Off', 'compaction:disabled', 'compaction:abc', 'compaction: OFF', 'compaction:active,compaction', 'compaction:active,compaction:abc', 'all:active,compaction', 'compaction:active,all', 'compaction:off', 'compaction:active,compaction:off', 'compaction:off,compaction', 'model-routing,compaction:shadow', ' compaction:active ', 'compaction:active,compaction:shadow', 'compaction:shadow,compaction:active', 'all:active,compaction:shadow', 'compaction:shadow,compaction:off,compaction', 'OFF,compaction:active'];
+    // The hook copy, parseJevEnv and the TS config (parseJevCore through pointState) agree for every value, in the released reading and with OMC_JEV_SESSION_STRICT=1.
+    for (const strict of [false, true]) {
+      const reading = strict ? { OMC_JEV_SESSION_STRICT: '1' } : {};
+      for (const value of values) {
+        for (const key of [undefined, 'k']) {
+          const env = { OMC_JEV: value, TYPESAFE_API_KEY: key, ...reading };
+          const want = parseJevEnv('compaction', env);
+          expect(pointMode(value, key, undefined, strict), `${value} / ${key} / strict ${strict}`).toBe(want);
+          expect(pointState('compaction', parseJevCore(env)), `${value} / ${key} / strict ${strict}`).toBe(want);
+        }
       }
     }
     expect(pointMode('compaction:off', 'k')).toBe('off');
     expect(pointMode('compaction:active,compaction:off', 'k')).toBe('off');
     expect(pointMode('compaction:off,compaction:active', 'k')).toBe('active');
+    expect(pointMode('compaction:ACTIVE', 'k')).toBe('active');
+    expect(pointMode('compaction:abc', 'k')).toBe('shadow');
+    expect(pointMode('compaction:abc', 'k', undefined, true)).toBe('off');
+    expect(pointMode('compaction:active,compaction:abc', 'k')).toBe('active');
+    expect(pointMode('compaction:active,compaction:abc', 'k', undefined, true)).toBe('active');
+    expect(pointMode('compaction:active,compaction', 'k')).toBe('active');
+    expect(pointMode('compaction:active,compaction', 'k', undefined, true)).toBe('shadow');
+    expect(pointMode('compaction:Shadow', 'k', undefined, true)).toBe('shadow');
+    expect(pointMode('OFF', 'k', undefined, true)).toBe('off');
+    expect(pointMode('OFF,compaction:active', 'k')).toBe('active');
+    expect(pointMode('OFF,compaction:active', 'k', undefined, true)).toBe('active');
   });
 
   it('pointMode with an endpoint matches parseJevEnv: a literal loopback endpoint enables the point without a key', () => {
@@ -3132,7 +3152,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_CHECKPOINT', 'active', (c) => c.jevCheckpoint, true, false],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
-  const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
+  const READ_BEFORE = ['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
   const configFor = (env, settingsEnv) => { const fake = fakeDollar({ env, settingsEnv }); return readConfig(fake.$).then((cfg) => ({ cfg, calls: fake.calls })); };
 
   it('the shared breaker of a literal loopback endpoint with no key is the directory breakerSettings gives for that endpoint, and differs from the keyed one', async () => {
