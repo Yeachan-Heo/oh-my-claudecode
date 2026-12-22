@@ -1138,6 +1138,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_TRACK_RECORD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_WORKER",
       "class": "public"
     },
