@@ -160,9 +160,10 @@ function inspectWithStandIns(module: ShippingSurfaceModule, root: string) {
   throw new Error('shipping closure did not settle after 500 stand-ins');
 }
 
-// Copies this repository's manifests, hooks and scripts. The package payload has no directory entry for bridge/ or dist/:
-// such an entry would require every built file there. So bridge/repo-map-refresh.cjs is required only when a copied script
-// that SessionStart reaches names it.
+// Copies this repository's manifests and scripts, and only the SessionStart group of hooks/hooks.json. Every other hook
+// group would add scripts to parse on each inspection pass, and the requirement must come from SessionStart alone. The
+// package payload has no directory entry for bridge/ or dist/: such an entry would require every built file there. So
+// bridge/repo-map-refresh.cjs is required only because a copied script that SessionStart reaches names it.
 function createShippedRuntimeFixture(): string {
   const root = mkdtempSync(join(tmpdir(), 'omc-shipped-runtime-'));
   tempRoots.push(root);
@@ -171,7 +172,8 @@ function createShippedRuntimeFixture(): string {
   cpSync(join(REPO_ROOT, '.claude-plugin'), join(root, '.claude-plugin'), { recursive: true });
   cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
   copyFileSync(join(REPO_ROOT, '.mcp.json'), join(root, '.mcp.json'));
-  copyFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), join(root, 'hooks', 'hooks.json'));
+  const shippedHooks = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf8'));
+  writeJson(join(root, 'hooks', 'hooks.json'), { hooks: { SessionStart: shippedHooks.hooks.SessionStart } });
   copyFileSync(join(REPO_ROOT, 'docs', 'CLAUDE.md'), join(root, 'docs', 'CLAUDE.md'));
 
   const shippedPackage = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
