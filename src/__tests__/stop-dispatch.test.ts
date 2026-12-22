@@ -79,6 +79,17 @@ function runDispatch(env: NodeJS.ProcessEnv, extra: Record<string, unknown> = {}
   return { output: JSON.parse(result.stdout.trim()) as Output, elapsedMs };
 }
 
+// The simplifier answers continue through its own switch only when the global config enables it and the project has a
+// modified tracked file; without the yield it would print a block for that file.
+function enableCodeSimplifier(): void {
+  mkdirSync(join(home, '.config', 'omc'), { recursive: true });
+  writeFileSync(join(home, '.config', 'omc', 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }), 'utf-8');
+  writeFileSync(join(project, 'a.ts'), 'export const a = 1;\n', 'utf-8');
+  execFileSync('git', ['add', 'a.ts'], { cwd: project });
+  execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd: project });
+  writeFileSync(join(project, 'a.ts'), 'export const a = 2;\n', 'utf-8');
+}
+
 function decisionRows(): Array<Record<string, unknown>> {
   const log = join(realpathSync(project), '.omc', 'state', 'sessions', SESSION_ID, 'stop-primary.jsonl');
   expect(existsSync(log), log).toBe(true);
@@ -263,6 +274,7 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
   it.each([CONTEXT_GUARD, PERSISTENT_MODE, BUDGET_GUARD, WORKFLOW_DRIFT_GUARD, CODE_SIMPLIFIER])(
     'a hook run by the host with the switch on answers continue: %s',
     (script) => {
+      if (script === CODE_SIMPLIFIER) enableCodeSimplifier();
       const result = spawnSync(process.execPath, [script], {
         input: JSON.stringify(stopInput()),
         encoding: 'utf-8',
