@@ -434,7 +434,7 @@ Read assistant replies aloud, and speak requests into a tmux pane, started by a 
 - `omc voice wake get|set <words...>`: trigger words, default `hey omc`; at most 32, 64 characters each.
 - `omc voice wake run [--pane <id>]`: runs `OMC_VOICE_WAKE_CMD`; a detector line that contains a trigger (lower case, after normalization) runs one `listen` turn. Other lines start nothing, and a line that arrives during a turn is dropped. A failed turn is printed at once and the detector keeps running. SIGINT, SIGTERM or SIGHUP to omc ends the detector. A detector ended by a signal is reported by that signal's name.
 - Hands-free needs SoX (`rec`) or `OMC_VOICE_REC_CMD`. Without them the ffmpeg fallback waits for ENTER on the terminal, so a wake turn does not start by itself.
-- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status`; the speech engine does not receive it until the speech hook lands.
+- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status`; it is passed to the speech engine when a reply is read.
 
 ### Variables
 
