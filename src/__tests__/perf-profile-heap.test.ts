@@ -294,6 +294,21 @@ describe('perf-profile heap: refusals', () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('names anonymous closures in tables and accepts them for --retainers', () => {
+    const file = writeSnapshot(
+      snapshotJson([{ ...ROOT_NODE, edges: [{ type: 'internal', name: 'cb', to: 1 }] }, { name: '', type: 'closure' }]),
+    );
+    const summary = runCli(['heap', file]);
+
+    expect(summary.status, summary.stderr).toBe(0);
+    expect(summary.stdout).toContain('(anonymous)');
+
+    const retainers = runCli(['heap', file, '--retainers', '(anonymous)']);
+
+    expect(retainers.status, retainers.stderr).toBe(0);
+    expect(retainers.stdout).toContain('[end: root]');
+  });
+
   it('escapes control characters and masks token-shaped names in text output', () => {
     const file = writeSnapshot(
       snapshotJson([ROOT_NODE, { name: 'sk-abcdefghijklmnopqrstuvwx' }, { name: '\u001b[2J\n(GC roots) [end: root]' }]),

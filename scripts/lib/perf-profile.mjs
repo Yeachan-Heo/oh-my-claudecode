@@ -466,7 +466,11 @@ function parseHeapGraph(text) {
 }
 
 const nodeTypeName = (graph, i) => graph.nodeTypes[graph.nodes[i * graph.nf + graph.iType]];
-const nodeName = (graph, i) => String(graph.strings[graph.nodes[i * graph.nf + graph.iName]]);
+// V8 stores an empty name for anonymous closures; label them so rows and --retainers can name them.
+const nodeName = (graph, i) => {
+  const name = String(graph.strings[graph.nodes[i * graph.nf + graph.iName]]);
+  return name === '' && nodeTypeName(graph, i) === 'closure' ? '(anonymous)' : name;
+};
 const nodeSize = (graph, i) => graph.nodes[i * graph.nf + graph.iSize];
 const edgeTypeName = (graph, flat) => graph.edgeTypes[graph.edges[flat * graph.ef + graph.eType]];
 
