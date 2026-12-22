@@ -67,8 +67,6 @@ import { writeApprovalDecision } from "../../graph/runtime/remote-approval.js";
 import type { NotificationPayload } from "../types.js";
 
 const CHAT = "oc_chat1";
-/** The ready line lark-cli prints on stderr once `event consume` is subscribed (its events follow) */
-const READY_LINE = "[event] ready event_key=im.message.receive_v1";
 const ENV_KEYS = [
   "OMC_FEISHU",
   "OMC_FEISHU_APP_ID",
@@ -463,33 +461,33 @@ describe("Feishu reply channel", () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
-    const api = installFeishuFetch([listPage([message()]), listPage([message()])]);
+    installFeishuFetch([listPage([message()]), listPage([message()])]);
     const state = freshState();
     const limiter = new RateLimiter(10);
 
     await startLarkRealtime(config, state, limiter);
     const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
     if (!realtime) throw new Error("the realtime consumer did not start");
-    realtime.stderr(READY_LINE);
-    realtime.onEvent(realtimeEvent("om_msg_1", "1000500"));
     await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(1));
+    realtime.onEvent(realtimeEvent("om_msg_1", "1000500"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sendToPane).toHaveBeenCalledTimes(1);
 
     realtime.exit(1);
     await realtime.closed;
     await pollFeishu(config, state, limiter);
 
     // The consumer is down: the poll reads the same message again, and it is not handled a second time
-    expect(api.lists).toHaveLength(2);
-    expect(api.lists[1].searchParams.get("start_time")).toBe("1000");
     expect(sendToPane).toHaveBeenCalledTimes(1);
     expect(state.feishuLastCreateTimeMs).toBe(1000500);
+    expect(state.feishuHandledMessageIds).toEqual(["om_msg_1"]);
   });
 
   it("keeps both ids of two messages with the same create time, and injects a redelivered realtime event once", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
-    const api = installFeishuFetch([listPage([])]);
+    installFeishuFetch([listPage([])]);
     const state = freshState();
     const limiter = new RateLimiter(10);
 
@@ -500,15 +498,26 @@ describe("Feishu reply channel", () => {
     realtime.onEvent(realtimeEvent("om_b", "1000500"));
     realtime.onEvent(realtimeEvent("om_a", "1000500"));
     await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(2));
-    expect(state.feishuLastCreateTimeMs).toBe(1000500);
-    expect(state.feishuLastMessageIds).toEqual(["om_a", "om_b"]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // The events do not move the cursor: only the history read does
+    expect(state.feishuLastCreateTimeMs).toBe(1_000_000);
+    expect(state.feishuHandledMessageIds).toEqual(["om_a", "om_b"]);
 
     realtime.exit(1);
     await realtime.closed;
+    // The history now holds both messages and a third one: only the third is handled, and the cursor takes all three
+    installFeishuFetch([
+      listPage([
+        message({ message_id: "om_a", create_time: "1000500" }),
+        message({ message_id: "om_b", create_time: "1000500" }),
+        message({ message_id: "om_c", create_time: "1000500" }),
+      ]),
+    ]);
     await pollFeishu(config, state, limiter);
 
-    expect(api.lists).toHaveLength(2);
-    expect(sendToPane).toHaveBeenCalledTimes(2);
+    expect(sendToPane).toHaveBeenCalledTimes(3);
+    expect(state.feishuLastCreateTimeMs).toBe(1000500);
+    expect(state.feishuLastMessageIds).toEqual(["om_a", "om_b", "om_c"]);
   });
 
   it("does not move the cursor to a realtime event whose create time is zero", async () => {
@@ -661,12 +670,12 @@ describe("Feishu reply channel", () => {
     installFeishuFetch([listPage([])]);
     const runsRoot = mkdtempSync(join(tmpdir(), "omc-feishu-typed-"));
     mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    openGate(runsRoot, "run-1", "act-1");
     vi.mocked(lookupByMessageId).mockReturnValue({ ...mapping, approvalRef: { runsRoot, runId: "run-1", activationId: "act-1" } } as SessionMapping);
 
     await startLarkRealtime(config, freshState(), new RateLimiter(10));
     const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
     if (!realtime) throw new Error("the realtime consumer did not start");
-    realtime.stderr(READY_LINE);
     // lark-cli renders the mention as the bot's name: the event carries the text "@Bot approve"
     realtime.onEvent({ ...realtimeEvent("om_typed_1", "1000500"), content: "@Bot approve", mentions: [{ key: "@_user_1", id: "ou_bot", name: "Bot" }] });
 
@@ -688,7 +697,6 @@ describe("Feishu reply channel", () => {
 
     const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
     if (!realtime) throw new Error("the realtime consumer did not start");
-    realtime.stderr(READY_LINE);
     realtime.onEvent(realtimeEvent("om_old", "1000500"));
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(sendToPane).toHaveBeenCalledTimes(2);
@@ -698,11 +706,12 @@ describe("Feishu reply channel", () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
-    installFeishuFetch([listPage([])]);
+    const api = installFeishuFetch([listPage([])]);
     const state = freshState();
     const limiter = new RateLimiter(10);
 
     await startLarkRealtime(config, state, limiter);
+    await vi.waitFor(() => expect(api.lists).toHaveLength(1));
     const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
     if (!realtime) throw new Error("the realtime consumer did not start");
     realtime.exit(1);
@@ -718,7 +727,7 @@ describe("Feishu reply channel", () => {
     expect(sendToPane).toHaveBeenCalledTimes(1);
   });
 
-  it("starts the realtime consumer only after its backlog read succeeds, and retries the read", async () => {
+  it("starts the realtime consumer at once when the first history read fails, and the next read takes the message", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
@@ -727,11 +736,16 @@ describe("Feishu reply channel", () => {
     }));
     vi.useFakeTimers();
     try {
-      await startLarkRealtime(config, freshState(), new RateLimiter(10));
-      expect(consumers).toHaveLength(0);
-      installFeishuFetch([listPage([])]);
-      await vi.advanceTimersByTimeAsync(5_000);
-      await vi.waitFor(() => expect(consumers.some((consumer) => consumer.args.includes("im.message.receive_v1"))).toBe(true));
+      const state = freshState();
+      await startLarkRealtime(config, state, new RateLimiter(10));
+      expect(consumers.some((consumer) => consumer.args.includes("im.message.receive_v1"))).toBe(true);
+      await vi.waitFor(() => expect(state.errors).toBe(1));
+
+      installFeishuFetch([listPage([message()])]);
+      // The consumer runs, so the history is read every 30 s
+      await vi.advanceTimersByTimeAsync(30_000);
+      await pollFeishu(config, state, new RateLimiter(10));
+      expect(sendToPane).toHaveBeenCalledTimes(1);
     } finally {
       stopLarkRealtime();
       vi.useRealTimers();
@@ -834,79 +848,155 @@ describe("Feishu reply channel", () => {
     rmSync(elsewhere, { recursive: true, force: true });
   });
 
-  it("injects a message sent between the backlog read and the subscription, once", async () => {
+  it("takes a message that arrives while the consumer is silent at the next history read, and handles it once", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
-    // The backlog read finds nothing; the message comes after it and before the subscription, so the read after the ready line takes it
-    installFeishuFetch([listPage([]), listPage([message({ message_id: "om_gap", create_time: "1000500" })])]);
+    const gap = message({ message_id: "om_gap", create_time: "1000500" });
+    const api = installFeishuFetch([listPage([]), listPage([gap]), listPage([gap])]);
     const state = freshState();
+    const limiter = new RateLimiter(10);
+    // Only the clock is faked: the consumer is alive and sends nothing, so the history read decides when the gap is read
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await startLarkRealtime(config, state, limiter);
+      const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
+      if (!realtime) throw new Error("the realtime consumer did not start");
+      await vi.waitFor(() => expect(api.lists).toHaveLength(1));
 
-    await startLarkRealtime(config, state, new RateLimiter(10));
-    const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
-    if (!realtime) throw new Error("the realtime consumer did not start");
-    expect(sendToPane).not.toHaveBeenCalled();
+      // The consumer runs and the last read is recent: the poll reads nothing yet
+      await pollFeishu(config, state, limiter);
+      expect(api.lists).toHaveLength(1);
+      expect(sendToPane).not.toHaveBeenCalled();
 
-    realtime.stderr(READY_LINE);
-    await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(sendToPane).mock.calls[0][1]).toContain("use sqlite");
-    expect(state.feishuLastCreateTimeMs).toBe(1000500);
+      vi.advanceTimersByTime(30_000);
+      await pollFeishu(config, state, limiter);
+      expect(sendToPane).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(sendToPane).mock.calls[0][1]).toContain("use sqlite");
+      expect(state.feishuLastCreateTimeMs).toBe(1000500);
 
-    // The consumer then delivers the same message: it is not handled again
-    realtime.onEvent(realtimeEvent("om_gap", "1000500"));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(sendToPane).toHaveBeenCalledTimes(1);
+      // The consumer then delivers the same message: it is not handled again
+      realtime.onEvent(realtimeEvent("om_gap", "1000500"));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      vi.advanceTimersByTime(30_000);
+      await pollFeishu(config, state, limiter);
+      expect(sendToPane).toHaveBeenCalledTimes(1);
+    } finally {
+      stopLarkRealtime();
+      vi.useRealTimers();
+    }
   });
 
-  it("injects a message once when a poll read and the read after a restart overlap", async () => {
+  it("does not handle again a message the consumer took before a restart of the daemon", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
-    installFeishuFetch([listPage([]), listPage([]), listPage([message()]), listPage([message()])]);
+    installFeishuFetch([listPage([])]);
+    const state = freshState();
+    const limiter = new RateLimiter(10);
+
+    await startLarkRealtime(config, state, limiter);
+    const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
+    if (!realtime) throw new Error("the realtime consumer did not start");
+    realtime.onEvent(realtimeEvent("om_taken", "1000500"));
+    await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(1));
+    stopLarkRealtime();
+
+    // The restarted daemon carries the saved state; the history still holds the message the consumer took
+    const restarted = freshState({
+      feishuLastCreateTimeMs: state.feishuLastCreateTimeMs,
+      feishuLastMessageIds: state.feishuLastMessageIds,
+      feishuHandledMessageIds: state.feishuHandledMessageIds,
+    });
+    installFeishuFetch([listPage([message({ message_id: "om_taken", create_time: "1000500" })])]);
+    await pollFeishu(config, restarted, limiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(restarted.feishuLastCreateTimeMs).toBe(1000500);
+  });
+
+  it("gives up a history read that hangs at its limit, and the next read still runs", async () => {
+    installFeishuFetch([listPage([message()])]);
     const serve = globalThis.fetch as unknown as (input: string | URL, init?: RequestInit) => Promise<Response>;
     let listCalls = 0;
-    let releasePollRead!: () => void;
-    const pollRead = new Promise<void>((resolve) => {
-      releasePollRead = resolve;
-    });
-    // The third history read (the poll while the consumer is down) is held until the test releases it
+    // The first history read never gets its answer
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes("/open-apis/im/v1/messages?") && !url.includes("receive_id_type") && ++listCalls === 3) await pollRead;
+      if (url.includes("/open-apis/im/v1/messages?") && !url.includes("receive_id_type") && ++listCalls === 1) {
+        return new Promise<Response>(() => undefined);
+      }
       return serve(input, init);
     }));
     const state = freshState();
     const limiter = new RateLimiter(10);
     vi.useFakeTimers();
     try {
-      await startLarkRealtime(config, state, limiter);
-      const first = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
-      if (!first) throw new Error("the realtime consumer did not start");
-      first.stderr(READY_LINE);
-      await vi.waitFor(() => expect(listCalls).toBe(2));
+      const hung = pollFeishu(config, state, limiter);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await hung;
+      expect(sendToPane).not.toHaveBeenCalled();
 
-      first.exit(1);
-      await first.closed;
-      const poll = pollFeishu(config, state, limiter);
-      await vi.waitFor(() => expect(listCalls).toBe(3));
-
-      // The restart comes while the poll read is held; its read after the ready line waits behind the poll read
-      await vi.advanceTimersByTimeAsync(1_000);
-      const restarted = consumers.filter((consumer) => consumer.args.includes("im.message.receive_v1"))[1];
-      if (!restarted) throw new Error("the realtime consumer did not restart");
-      restarted.stderr(READY_LINE);
-      await vi.advanceTimersByTimeAsync(10);
-      expect(listCalls).toBe(3);
-
-      releasePollRead();
-      await poll;
-      await vi.waitFor(() => expect(listCalls).toBe(4));
-      await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(1));
-      expect(state.feishuLastCreateTimeMs).toBe(1000500);
+      await pollFeishu(config, state, limiter);
+      expect(listCalls).toBe(2);
+      expect(sendToPane).toHaveBeenCalledTimes(1);
     } finally {
-      stopLarkRealtime();
       vi.useRealTimers();
     }
+  });
+
+  it("shows the decision that stands on the card of a gate whose activation id has a dot", async () => {
+    process.env.OMC_FEISHU_PROVIDER = "1";
+    process.env.OMC_FEISHU_CONSUME = "1";
+    consumers.length = 0;
+    const api = installFeishuFetch([]);
+    const elsewhere = mkdtempSync(join(tmpdir(), "omc-feishu-dotted-"));
+    const runsRoot = join(elsewhere, "runs");
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    const ref = { runsRoot, runId: "run-1", activationId: "deploy.prod-act0" };
+    openGate(runsRoot, "run-1", "deploy.prod-act0");
+
+    await startLarkRealtime(config, freshState(), new RateLimiter(10));
+    const sent = await sendFeishu(
+      { enabled: true, appId: "cli_test", appSecret: "secret_test", chatId: CHAT, authorizedOpenIds: ["ou_alice"] },
+      { event: "approval-request", sessionId: "session-1", message: "Deploy?", timestamp: "2026-12-18T10:00:00.000Z", approval: ref },
+    );
+    expect(sent.messageId).toBe("om_sent_1");
+    // The gate takes a decision and retires its pending artifact
+    writeApprovalDecision(runsRoot, "run-1", "deploy.prod-act0", "denied", "cli");
+    rmSync(join(runsRoot, "run-1", "approvals", "pending", "deploy.prod-act0.json"));
+
+    const card = consumers.find((consumer) => consumer.args.includes("card.action.trigger"));
+    if (!card) throw new Error("the card consumer did not start");
+    card.onEvent({
+      event_id: "ev-1",
+      operator_id: "ou_alice",
+      message_id: "om_sent_1",
+      chat_id: CHAT,
+      action_value: JSON.stringify({ kind: "approval", decision: "approve", digest: approvalDigest(ref, "Approval requested") }),
+    });
+
+    await vi.waitFor(() => expect(api.patches).toHaveLength(1));
+    expect(JSON.stringify(api.patches[0].body)).toContain("Decision already recorded");
+    expect(JSON.stringify(api.patches[0].body)).not.toContain("no decision was recorded");
+    expect(writeApprovalDecision).not.toHaveBeenCalledWith(runsRoot, "run-1", "deploy.prod-act0", "approved", "reply:feishu-card");
+    rmSync(elsewhere, { recursive: true, force: true });
+  });
+
+  it("tells a reply to a gate that already holds its decision that the decision is recorded, not that none was", async () => {
+    const runsRoot = mkdtempSync(join(tmpdir(), "omc-feishu-text-decided-"));
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    vi.mocked(lookupByMessageId).mockReturnValue({ ...mapping, approvalRef: { runsRoot, runId: "run-1", activationId: "act-1" } } as SessionMapping);
+    openGate(runsRoot, "run-1", "act-1");
+    writeApprovalDecision(runsRoot, "run-1", "act-1", "denied", "cli");
+    rmSync(join(runsRoot, "run-1", "approvals", "pending", "act-1.json"));
+    const api = installFeishuFetch([listPage([message({ message_id: "om_reply_decided", body: { content: JSON.stringify({ text: "approve" }) } })])]);
+
+    await pollFeishu(config, freshState(), new RateLimiter(10));
+    await vi.waitFor(() => expect(api.sends.some((send) => send.body.content.includes("already has a recorded decision"))).toBe(true));
+    expect(api.sends.some((send) => send.body.content.includes("no decision was recorded"))).toBe(false);
+    expect(writeApprovalDecision).not.toHaveBeenCalledWith(runsRoot, "run-1", "act-1", "approved", "reply:feishu");
+    expect(sendToPane).not.toHaveBeenCalled();
+    rmSync(runsRoot, { recursive: true, force: true });
   });
 
   it("tells a reply that its gate no longer waits, and records no decision", async () => {

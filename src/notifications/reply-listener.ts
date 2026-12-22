@@ -69,13 +69,13 @@ import { pollXMentions } from "./x-poll.js";
 import { larkRouteName, captureItem, markProcessing, readItem, reactProcessing } from "./lark-inbox.js";
 import { larkProviderEnabled } from "./lark-profiles.js";
 import {
-  BoundedWorkQueue,
   feishuMessageFromEvent,
   startLarkEventConsumer,
   type LarkConsumerHandle,
 } from "./lark-consume.js";
 import { GATE_CLOSED_TEXT, handleCardAction, patchDecidedElsewhereCard, patchGateClosedCard, patchResultCard, type ApprovalDecision } from "./lark-cards.js";
 import { listPendingApprovals, writeApprovalDecision } from "../graph/runtime/remote-approval.js";
+import { assertSafeContainedFileName } from "../graph/runtime/safe-fs.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
 import { parseMentionAllowedMentions } from "./config.js";
@@ -175,6 +175,8 @@ export interface ReplyListenerState {
   feishuLastCreateTimeMs?: number | null;
   /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
   feishuLastMessageIds?: string[];
+  /** Feishu message IDs the realtime consumer or a history read handled, newest last and bounded: a restart does not handle them again */
+  feishuHandledMessageIds?: string[];
   messagesInjected: number;
   errors: number;
   lastError?: string;
@@ -533,7 +535,13 @@ function approvalGateWaits(ref: NonNullable<SessionMapping["approvalRef"]>): boo
  * after the pending artifact is retired. Ids that are not plain names do not name a file.
  */
 function approvalDecisionStands(ref: NonNullable<SessionMapping["approvalRef"]>): boolean {
-  if (!/^[A-Za-z0-9_-]+$/.test(ref.runId) || !/^[A-Za-z0-9_-]+$/.test(ref.activationId)) return false;
+  // The ids are checked as writeApprovalDecision checks them: every id it accepts names its decision file
+  try {
+    assertSafeContainedFileName(ref.runId);
+    assertSafeContainedFileName(ref.activationId);
+  } catch {
+    return false;
+  }
   return existsSync(join(ref.runsRoot, ref.runId, "approvals", "decisions", `${ref.activationId}.json`));
 }
 
@@ -1612,8 +1620,8 @@ export async function pollFeishu(
     return;
   }
 
-  // The realtime consumer delivers the events while it runs. While it starts, the backlog read owns the cursor
-  if (larkStarting || (larkRealtime?.running() ?? false)) return;
+  // While the realtime consumer runs, its events deliver the messages at once and the history is read every LARK_HISTORY_LIVE_READ_MS
+  if ((larkRealtime?.running() ?? false) && Date.now() - lastHistoryReadAt < LARK_HISTORY_LIVE_READ_MS) return;
 
   await readHistory(config, state, rateLimiter, {
     appId: feishuAppId,
@@ -1625,9 +1633,16 @@ export async function pollFeishu(
 
 /**
  * The history reads of the daemon run one after the other: each reads the cursor the previous one left, so two reads never
- * hand the same message twice (a poll, the backlog before a start and the read after a consumer's ready line can overlap).
+ * hand the same message twice. Only the reads move the cursor; the realtime consumer does not.
  */
 let historyReads: Promise<boolean> = Promise.resolve(true);
+/** The read that waits in the chain and has not started: a request meanwhile gets this read, so events that come together read once */
+let historyReadWaiting: Promise<boolean> | null = null;
+/** When the last history read started; while the realtime consumer runs, the history is read this often */
+let lastHistoryReadAt = 0;
+const LARK_HISTORY_LIVE_READ_MS = 30_000;
+/** A history read that does not finish in this time is given up, so a hung request does not hold the reads behind it */
+const HISTORY_READ_TIMEOUT_MS = 20_000;
 
 function readHistory(
   config: ReplyListenerDaemonConfig,
@@ -1635,9 +1650,35 @@ function readHistory(
   rateLimiter: RateLimiter,
   target: FeishuTarget,
 ): Promise<boolean> {
-  const read = historyReads.then(() => readFeishuHistory(config, state, rateLimiter, target));
+  if (historyReadWaiting !== null) return historyReadWaiting;
+  const read = historyReads.then(() => {
+    historyReadWaiting = null;
+    lastHistoryReadAt = Date.now();
+    return readHistoryWithLimit(config, state, rateLimiter, target);
+  });
+  historyReadWaiting = read;
   historyReads = read;
   return read;
+}
+
+/** One history read, given up with false when it runs past HISTORY_READ_TIMEOUT_MS; a given-up read takes no more messages */
+function readHistoryWithLimit(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  target: FeishuTarget,
+): Promise<boolean> {
+  const attempt = { abandoned: false };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => {
+      attempt.abandoned = true;
+      state.errors++;
+      log(`WARN: Feishu history read did not finish in ${HISTORY_READ_TIMEOUT_MS} ms; the next read goes on`);
+      resolve(false);
+    }, HISTORY_READ_TIMEOUT_MS);
+  });
+  return Promise.race([readFeishuHistory(config, state, rateLimiter, target, attempt), limit]).finally(() => clearTimeout(timer));
 }
 
 /** Reads the chat from the saved cursor and hands each new message to its handler. The first run only sets the cursor. */
@@ -1646,6 +1687,7 @@ async function readFeishuHistory(
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
   target: FeishuTarget,
+  attempt: { abandoned: boolean },
 ): Promise<boolean> {
   try {
     const cursorMs = state.feishuLastCreateTimeMs;
@@ -1663,11 +1705,13 @@ async function readFeishuHistory(
     let cursor = cursorMs;
     let seenIds = state.feishuLastMessageIds ?? [];
     for (const msg of messages) {
+      // A read given up at its limit takes no more messages: the next read takes them from the cursor it left
+      if (attempt.abandoned) return false;
       const createMs = Number(msg.create_time);
       if (!Number.isFinite(createMs)) continue;
       if (createMs < cursor || (createMs === cursor && seenIds.includes(msg.message_id))) continue;
 
-      // AT-MOST-ONCE: the cursor is saved before the message is acted on
+      // AT-MOST-ONCE: the cursor is saved before the message is acted on, whether or not it is handled now
       if (createMs > cursor) {
         cursor = createMs;
         seenIds = [msg.message_id];
@@ -1678,8 +1722,10 @@ async function readFeishuHistory(
       state.feishuLastMessageIds = seenIds;
       writeDaemonState(state);
 
-      rememberHandledMessage(msg.message_id);
-      await handleFeishuMessage(msg, config, target, state, rateLimiter);
+      // The realtime consumer or an earlier read took this message: it is not handled again
+      if (isHandledFeishuMessage(state, msg.message_id)) continue;
+      markHandledFeishuMessage(state, msg.message_id);
+      await handleInOrder(state, () => handleFeishuMessage(msg, config, target, state, rateLimiter));
     }
     return true;
   } catch (error) {
@@ -1733,53 +1779,45 @@ async function fetchFeishuMessages(
   }
 }
 
-/**
- * Moves the Feishu cursor past a realtime message before the queue takes it, so the polling that resumes when the
- * consumer exits does not read it again. Same rule as pollFeishu: the cursor is the newest create time with the ids
- * seen at that time. A message the queue drops is not read again either.
- */
-function recordRealtimeCursor(state: ReplyListenerState, msg: FeishuMessage): void {
-  const createMs = Number(msg.create_time);
-  // Number('') and Number('0') are finite: a create time of zero would start the polling at the beginning of the chat
-  if (!Number.isFinite(createMs) || createMs <= 0) return;
-  const cursor = state.feishuLastCreateTimeMs;
-  const seenIds = state.feishuLastMessageIds ?? [];
-  if (cursor == null || createMs > cursor) {
-    state.feishuLastCreateTimeMs = createMs;
-    state.feishuLastMessageIds = [msg.message_id];
-  } else if (createMs === cursor && !seenIds.includes(msg.message_id)) {
-    state.feishuLastMessageIds = [...seenIds, msg.message_id];
-  } else {
-    return;
-  }
+/** Whether the consumer or a history read already handled the message */
+function isHandledFeishuMessage(state: ReplyListenerState, messageId: string): boolean {
+  return state.feishuHandledMessageIds?.includes(messageId) ?? false;
+}
+
+/** Marks a message handled before its handler runs, and saves the mark: a restart does not handle it again */
+function markHandledFeishuMessage(state: ReplyListenerState, messageId: string): void {
+  state.feishuHandledMessageIds = [...(state.feishuHandledMessageIds ?? []), messageId].slice(-HANDLED_FEISHU_MESSAGE_LIMIT);
   writeDaemonState(state);
 }
 
-/** Remembers a message that the backlog read or the consumer took: a redelivered event of it is not handled again */
-function rememberHandledMessage(messageId: string): void {
-  realtimeMessageIds.add(messageId);
-  const oldest = realtimeMessageIds.values().next().value;
-  if (realtimeMessageIds.size > REALTIME_MESSAGE_ID_LIMIT && oldest !== undefined) realtimeMessageIds.delete(oldest);
+/** The handlers of the Feishu messages run one at a time, in the order the messages were taken */
+let feishuHandling: Promise<void> = Promise.resolve();
+/** Messages taken from the consumer or a history read whose handler has not finished */
+let feishuQueued = 0;
+
+/** Runs a handler after the handlers taken before it; a failure is counted and logged, and the next handler still runs */
+function handleInOrder(state: ReplyListenerState, handler: () => Promise<void>): Promise<void> {
+  feishuQueued++;
+  const run = feishuHandling
+    .then(handler)
+    .catch((error: unknown) => {
+      state.errors++;
+      log(`WARN: Lark event failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    })
+    .finally(() => {
+      feishuQueued--;
+    });
+  feishuHandling = run;
+  return run;
 }
 
-/** The realtime consumer of the assistant app, while it runs pollFeishu does not poll */
+/** The realtime consumer of the assistant app; while it runs, pollFeishu reads the history less often */
 let larkRealtime: LarkConsumerSupervisor | null = null;
 /** The consumer of the approval card clicks, stopped with the message consumer */
 let larkCardConsumer: LarkConsumerSupervisor | null = null;
-/** True from the start of the backlog read until the consumers run: pollFeishu does not read meanwhile */
-let larkStarting = false;
-/** The next try of the backlog read after a failed one; a failed read starts no consumer */
-let larkStartRetry: ReturnType<typeof setTimeout> | undefined;
-const LARK_START_RETRY_MS = 5_000;
-/** Message ids the realtime consumer handled since the daemon started; a redelivered event is not handled twice */
-const realtimeMessageIds = new Set<string>();
-const REALTIME_MESSAGE_ID_LIMIT = 500;
 /** A consumer that exits without being stopped starts again after 1 s, 2 s, 4 s ... up to one minute */
 const LARK_RESTART_BASE_MS = 1_000;
 const LARK_RESTART_MAX_MS = 60_000;
-
-/** The first stderr line of `lark-cli event consume` once the consumer is subscribed; events follow it */
-const LARK_READY_MARKER = "[event] ready";
 
 /** A lark-cli consumer that is started again when it exits, until it is stopped */
 interface LarkConsumerSupervisor {
@@ -1797,49 +1835,23 @@ function superviseLarkConsumer(options: {
   args: string[];
   secret: string;
   onEvent: (event: unknown) => void;
-  /**
-   * Runs when the consumer reports its ready line. The events wait until it returns true; false stops the consumer, which
-   * then starts again after a pause.
-   */
-  onReady?: () => Promise<boolean>;
 }): LarkConsumerSupervisor {
   let stopped = false;
   let failures = 0;
   let current: LarkConsumerHandle | null = null;
   let restart: ReturnType<typeof setTimeout> | undefined;
-  /** Events that came before the ready hook ran; they are handed on in order once it has run */
-  const waiting: unknown[] = [];
   const redact = (text: string): string => {
     const clean = redactTokens(text);
     return options.secret === "" ? clean : clean.split(options.secret).join("[redacted]");
   };
   const start = (): void => {
     const startedAt = Date.now();
-    // Without a ready hook the events go on at once; with one they wait until the hook has run
-    let open = options.onReady === undefined;
-    let readying = false;
     const handle: LarkConsumerHandle = startLarkEventConsumer({
       command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
       args: options.args,
-      onEvent: (event) => {
-        if (open) options.onEvent(event);
-        else waiting.push(event);
-      },
+      onEvent: options.onEvent,
       onError: (error) => log(`WARN: lark-cli ${options.label}: ${redact(error instanceof Error ? error.message : String(error))}`),
-      onStderr: (line) => {
-        log(`lark-cli ${options.label} stderr: ${redact(line)}`);
-        if (readying || options.onReady === undefined || !line.startsWith(LARK_READY_MARKER)) return;
-        readying = true;
-        void options.onReady().then((caught) => {
-          if (stopped) return;
-          if (!caught) {
-            handle.stop();
-            return;
-          }
-          open = true;
-          for (const event of waiting.splice(0)) options.onEvent(event);
-        });
-      },
+      onStderr: (line) => log(`lark-cli ${options.label} stderr: ${redact(line)}`),
     });
     current = handle;
     void handle.closed.then((code) => {
@@ -1869,9 +1881,10 @@ function superviseLarkConsumer(options: {
   };
 }
 
-/** Handlers of realtime Lark events that run at the same time, and the events that may wait. One handler at a time keeps the order of the chat. */
-const LARK_CONSUME_CONCURRENCY = 1;
+/** Realtime events taken while this many messages wait for their handler are left to the history read */
 const LARK_CONSUME_CAPACITY = 64;
+/** Message ids kept as handled in the daemon state */
+const HANDLED_FEISHU_MESSAGE_LIMIT = 500;
 
 /**
  * Start `lark-cli event consume im.message.receive_v1` for the assistant app instead of polling it. It needs
@@ -1881,7 +1894,7 @@ const LARK_CONSUME_CAPACITY = 64;
  * @internal Exported for testing only.
  */
 export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void> {
-  if (larkRealtime !== null || larkStarting || !larkProviderEnabled(process.env) || process.env.OMC_FEISHU_CONSUME !== "1") return;
+  if (larkRealtime !== null || !larkProviderEnabled(process.env) || process.env.OMC_FEISHU_CONSUME !== "1") return;
   if (!config.feishuAppId || !config.feishuAppSecret || !config.feishuChatId) return;
   const target: FeishuTarget = {
     appId: config.feishuAppId,
@@ -1889,45 +1902,27 @@ export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state
     chatId: config.feishuChatId,
     domain: config.feishuDomain ?? "feishu",
   };
-  // The messages since the saved cursor are read before the consumers start, so the realtime cursor cannot pass them.
-  // A failed read starts no consumer: it is tried again, and the polling reads the chat meanwhile
-  larkStarting = true;
-  const backlogRead = await readHistory(config, state, rateLimiter, target);
-  if (!larkStarting) return; // stopped while the backlog was read
-  larkStarting = false;
-  if (!backlogRead) {
-    larkStartRetry = setTimeout(() => {
-      larkStartRetry = undefined;
-      void startLarkRealtime(config, state, rateLimiter);
-    }, LARK_START_RETRY_MS);
-    return;
-  }
-  const queue = new BoundedWorkQueue<FeishuMessage>({
-    concurrency: LARK_CONSUME_CONCURRENCY,
-    capacity: LARK_CONSUME_CAPACITY,
-    run: (msg) => handleFeishuMessage(msg, config, target, state, rateLimiter),
-    onError: (error) => {
-      state.errors++;
-      log(`WARN: Lark event failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
-    },
-  });
-  // The history since the saved cursor is read once the consumer is subscribed: a message sent before the subscription is
-  // read then, and the events that come meanwhile wait for that read
+  // The consumer runs at once. A message is handled once, whichever of the event and the history read takes it first;
+  // the history read that each event asks for takes the messages the events miss
   larkRealtime = superviseLarkConsumer({
     label: "message consumer",
     args: ["event", "consume", "im.message.receive_v1"],
     secret: target.appSecret,
-    onReady: () => readHistory(config, state, rateLimiter, target),
     onEvent: (event) => {
       const msg = feishuMessageFromEvent(event);
       if (!msg || msg.chat_id !== target.chatId) return;
-      // Feishu may deliver an event again: a message the cursor, the backlog or this consumer already took is not handled twice
-      if (state.feishuLastMessageIds?.includes(msg.message_id) || realtimeMessageIds.has(msg.message_id)) return;
-      rememberHandledMessage(msg.message_id);
-      recordRealtimeCursor(state, msg);
-      if (!queue.push(msg)) log(`WARN: Lark event queue full; dropped ${queue.dropped} event(s) so far`);
+      if (!isHandledFeishuMessage(state, msg.message_id)) {
+        if (feishuQueued < LARK_CONSUME_CAPACITY) {
+          markHandledFeishuMessage(state, msg.message_id);
+          void handleInOrder(state, () => handleFeishuMessage(msg, config, target, state, rateLimiter));
+        } else {
+          log(`WARN: Lark event queue full; message ${msg.message_id} is read from the history`);
+        }
+      }
+      void readHistory(config, state, rateLimiter, target);
     },
   });
+  void readHistory(config, state, rateLimiter, target);
 
   // Approval cards: a click is a card.action.trigger line of its own consumer. The card record names the app that sent
   // the card, and Feishu delivers a click only to that app, so a click of another app's card is ignored.
@@ -1975,9 +1970,6 @@ export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state
 
 /** Stops the realtime consumers of the assistant app; the daemon calls it on shutdown. */
 export function stopLarkRealtime(): void {
-  larkStarting = false;
-  clearTimeout(larkStartRetry);
-  larkStartRetry = undefined;
   larkRealtime?.stop();
   larkRealtime = null;
   larkCardConsumer?.stop();
@@ -2010,11 +2002,11 @@ async function finishLarkGateCard(
   }
 }
 
-/** Tells the chat that the gate of a reply no longer waits, so the reply recorded nothing. */
-async function sendGateClosedNotice(target: FeishuTarget): Promise<void> {
+/** Tells the chat the outcome of a reply to a gate that no longer waits: no decision was recorded, or the one that stands is kept */
+async function sendGateNotice(target: FeishuTarget, text: string): Promise<void> {
   try {
     const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
-    await sendFeishuText({ domain: target.domain, chatId: target.chatId, text: GATE_CLOSED_TEXT, token });
+    await sendFeishuText({ domain: target.domain, chatId: target.chatId, text, token });
   } catch (error) {
     if (error instanceof FeishuApiError && error.invalidToken) invalidateTenantToken(target.appId, target.domain);
     log(`WARN: Failed to send the gate notice: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
@@ -2023,6 +2015,9 @@ async function sendGateClosedNotice(target: FeishuTarget): Promise<void> {
 
 /** Confirmation text sent to the Feishu chat after a reply was injected */
 const FEISHU_INJECTED_CONFIRMATION = "Injected into Claude Code session.";
+
+/** The text of a reply to a gate that no longer waits while its decision stands: the reply changed nothing, the decision is kept */
+const DECISION_STANDS_TEXT = "The gate already has a recorded decision, so this reply changed nothing.";
 
 /** The text of a Feishu text message without the `@_user_N` placeholders of mentions; null when it is not text. */
 function parseFeishuText(content: string | undefined): string | null {
@@ -2238,8 +2233,10 @@ async function handleFeishuMessage(
   if (mapping.approvalRef) {
     // A gate that no longer waits takes no decision from a reply: the chat is told so, as the card is
     if (parseApprovalReply(text) !== null && !approvalGateWaits(mapping.approvalRef)) {
+      // A decision that stands is named as recorded; only a gate that holds none is told that nothing was recorded
+      const decided = approvalDecisionStands(mapping.approvalRef);
       log(`Feishu reply on approval message ${msg.parent_id} ignored: approval ${mapping.approvalRef.runId}/${mapping.approvalRef.activationId} is no longer waiting`);
-      await sendGateClosedNotice(target);
+      await sendGateNotice(target, decided ? DECISION_STANDS_TEXT : GATE_CLOSED_TEXT);
       return;
     }
     const decision = handleApprovalReply(mapping.approvalRef, text, "feishu");
@@ -2656,6 +2653,7 @@ export function startReplyListener(
         discordLastMessageId: carried?.discordLastMessageId ?? null,
         feishuLastCreateTimeMs: carried?.feishuLastCreateTimeMs,
         feishuLastMessageIds: carried?.feishuLastMessageIds,
+        feishuHandledMessageIds: carried?.feishuHandledMessageIds,
         messagesInjected: 0,
         errors: 0,
         generation,
