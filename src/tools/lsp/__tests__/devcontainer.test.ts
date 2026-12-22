@@ -463,6 +463,39 @@ describe('devcontainer LSP helpers', () => {
     }
   });
 
+  it('runs docker discovery asynchronously so the event loop stays responsive', async () => {
+    process.env.OMC_LSP_CONTAINER_ID = 'slow-container';
+    mockExecFile.mockImplementation(((
+      command: string,
+      _args: ReadonlyArray<string>,
+      _options: unknown,
+      callback: (error: Error | null, stdout?: string, stderr?: string) => void,
+    ) => {
+      expect(command).toBe('docker');
+      setTimeout(() => {
+        callback(null, dockerInspectResult({
+          Id: 'slow-container',
+          State: { Running: true },
+          Config: { Labels: {} },
+          Mounts: [{ Source: workspaceRoot, Destination: DEFAULT_WORKSPACE_FOLDER }]
+        }), '');
+      }, 200);
+    }) as unknown as typeof execFile);
+
+    const mod = await import('../devcontainer.js');
+    let settled = false;
+    const pending = mod.resolveDevContainerContext(workspaceRoot).finally(() => {
+      settled = true;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    await expect(pending).resolves.toMatchObject({
+      containerId: 'slow-container',
+      containerWorkspaceRoot: DEFAULT_WORKSPACE_FOLDER
+    });
+  });
+
   it('does not map encoded backslashes or remote hosts in container URIs', async () => {
     const mod = await import('../devcontainer.js');
     const context = { containerId: 'c1', hostWorkspaceRoot: workspaceRoot, containerWorkspaceRoot: DEFAULT_WORKSPACE_FOLDER };

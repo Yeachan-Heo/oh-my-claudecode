@@ -702,7 +702,6 @@ describe('LSP daemon server and client', () => {
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
-});
 
   it('rejects a call that exceeds the line limit after path normalization', async () => {
     const paths = pathsIn('normalized-oversized');
@@ -715,6 +714,7 @@ describe('LSP daemon server and client', () => {
       method: 'call',
       tool: 'lsp_hover',
       args: { file: '' },
+      context: { cwd, groupedOutput: false },
     }).length;
     const normalizedPrefix = path.resolve(cwd, 'x').length - 1;
     const relative = 'x'.repeat(LSP_DAEMON_MAX_LINE_LENGTH - baseLength);
@@ -739,6 +739,7 @@ describe('LSP daemon server and client', () => {
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   }, 30_000);
+});
 
 describe('LSP daemon wire protocol', () => {
   it('LineReader keeps a multi-byte character split across chunks intact', () => {
