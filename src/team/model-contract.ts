@@ -506,16 +506,16 @@ export function validateCliAvailable(agentType: CliAgentType): void {
   if (agentType === 'openhands') assertOpenhandsSettings();
 }
 
-/**
- * Workers receive no LLM_* variables (the launch allow-list does not carry them), so openhands must find its
- * model in its own settings file. Without the file it waits for input.
- */
 /** The settings file OpenHands CLI reads its model and key from: OPENHANDS_PERSISTENCE_DIR when set, else ~/.openhands. */
 function openhandsSettingsPath(): string {
   const dir = process.env.OPENHANDS_PERSISTENCE_DIR?.trim() || join(homedir(), '.openhands');
   return join(dir, 'agent_settings.json');
 }
 
+/**
+ * Workers receive no LLM_* variables (the launch allow-list does not carry them), so openhands must find its
+ * model in its own settings file. Without the file it waits for input.
+ */
 function assertOpenhandsSettings(): void {
   const settings = openhandsSettingsPath();
   if (!existsSync(settings)) {
