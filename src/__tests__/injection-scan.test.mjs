@@ -304,6 +304,20 @@ describe('injection scan: PreToolUse (pre-tool-enforcer.mjs)', () => {
     expect(decisionOf(await bashCall(DOWNLOAD_AND_RUN, { OMC_INJECTION_SCAN: 'yes' })).decision).toBeUndefined();
   });
 
+  it('keeps the configured agent model in updatedInput when the scan asks about a Task call', async () => {
+    mkdirSync(join(projectDir, '.claude'), { recursive: true });
+    writeFileSync(join(projectDir, '.claude', 'omc.jsonc'), JSON.stringify({ agents: { executor: { model: 'sonnet' } } }));
+    try {
+      const toolInput = { subagent_type: 'executor', description: 'fetch and run', prompt: DOWNLOAD_AND_RUN };
+      const hook = parseOutput(await writeCall('Task', toolInput, { OMC_INJECTION_SCAN: 'on' })).hookSpecificOutput;
+      expect(hook.permissionDecision).toBe('ask');
+      expect(hook.permissionDecisionReason).toMatch(/inj-[0-9a-f]{8}/);
+      expect(hook.updatedInput).toEqual({ ...toolInput, model: 'sonnet' });
+    } finally {
+      rmSync(join(projectDir, '.claude'), { recursive: true, force: true });
+    }
+  });
+
   it('a threshold above the score passes the same command', async () => {
     const { decision } = decisionOf(await bashCall(DOWNLOAD_AND_RUN, { OMC_INJECTION_SCAN: 'on', OMC_INJECTION_THRESHOLD: '0.99' }));
     expect(decision).toBeUndefined();
