@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { backgroundBatchSize, backgroundRefusal, completeInBackground } from '../../scripts/lib/background-model.mjs';
+import { backgroundBatchSize, backgroundRefusal, completeInBackground, recordFirstUse } from '../../scripts/lib/background-model.mjs';
 
 const boxes = [];
 afterAll(() => {
@@ -75,6 +75,28 @@ describe('background model: backend choice', () => {
   it('an unknown backend is fatal', async () => {
     const b = box();
     await expect(completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'carrier-pigeon' }), holdFile: b.hold })).rejects.toMatchObject({ kind: 'fatal' });
+  });
+});
+
+describe('background model: refusal and first use', () => {
+  it('refuses a primary profile without keySlots when two endpoint keys are set, the same ambiguity complete() would fail on', () => {
+    const b = box();
+    const file = join(b.root, 'endpoints.jsonc');
+    writeFileSync(file, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'http://localhost:9/v1', model: 'm1' } } }));
+    const base = { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file };
+    expect(backgroundRefusal({ ...base, OMC_ENDPOINT_KEY_1: 'k1', OMC_ENDPOINT_KEY_2: 'k2' })).toEqual(expect.any(String));
+    expect(backgroundRefusal({ ...base, OMC_ENDPOINT_KEY_1: 'k1' })).toBeUndefined();
+  });
+
+  it('records the first use of a remote profile once in the state directory; a local profile is not recorded', () => {
+    const stateDir = join(box().root, 'state');
+    const remote = { name: 'fast', baseUrl: 'https://api.example.com/v1' };
+    expect(recordFirstUse(stateDir, remote, 'session memory')).toBe(true);
+    expect(recordFirstUse(stateDir, remote, 'session memory')).toBe(false);
+    const seen = JSON.parse(readFileSync(join(stateDir, 'endpoint-first-use.json'), 'utf8'));
+    expect(seen.fast).toMatchObject({ baseUrl: 'https://api.example.com/v1', purpose: 'session memory' });
+    expect(recordFirstUse(stateDir, { name: 'local', baseUrl: 'http://localhost:9/v1' }, 'session memory')).toBe(false);
+    expect(seen.local).toBeUndefined();
   });
 });
 

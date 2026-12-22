@@ -2011,6 +2011,15 @@ describe('scripts/lib/provider-args.mjs', () => {
     ]);
   });
 
+  it('keeps the copilot prompt off argv when it is piped on stdin, whatever cmd.exe would read in it', () => {
+    const prompt = 'review & run | cat < a > b "quoted"\n<tag>\n--agent-prompt';
+    expect(buildProviderArgs('copilot', prompt, { pipePromptViaStdin: true })).toEqual(['--no-ask-user']);
+    expect(buildProviderArgs('copilot', prompt, { pipePromptViaStdin: true, model: 'gpt-x' })).toEqual([
+      '--no-ask-user', '--model', 'gpt-x',
+    ]);
+    expect(buildProviderArgs('copilot', prompt)).toEqual(['-p', prompt, '--no-ask-user']);
+  });
+
   it('maps each provider to its CLI binary', () => {
     expect(PROVIDER_BINARIES).toEqual({
       claude: 'claude',

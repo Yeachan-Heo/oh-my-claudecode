@@ -107,7 +107,9 @@ async function send(profile, attempt, messages, { fetchImpl, timeoutMs }) {
     let body;
     try {
       body = await response.json();
-    } catch {
+    } catch (error) {
+      // The body is read under the same timer: a timeout or a dropped connection here is a transport failure, not a bad answer.
+      if (!(error instanceof SyntaxError)) throw new ProviderCallError('retriable', `request failed: ${error?.name === 'AbortError' ? 'timeout' : error?.message ?? 'network error'}`);
       throw new ProviderCallError('fatal', 'the response is not JSON');
     }
     const content = body?.choices?.[0]?.message?.content;
