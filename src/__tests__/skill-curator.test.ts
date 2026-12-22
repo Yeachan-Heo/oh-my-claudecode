@@ -16,6 +16,7 @@ import {
   applyCuration,
   archiveSkill,
   idleClockStart,
+  isObservationGap,
   isSkillLocked,
   latestArchiveOf,
   listArchived,
@@ -103,6 +104,35 @@ afterEach(() => {
 });
 
 describe('usage counter (sub-step a)', () => {
+  it('ends the observation run when a skill was injected while the switch was off', () => {
+    const path = writeUserSkill('off-use', 'extracted', NOW - 90 * DAY);
+    writeSchedule({ lastRunAt: NOW - 8 * DAY, sessionStartAt: NOW - 5 * DAY, activityWhileDisabledAt: null, trackingStartedAt: NOW - 60 * DAY });
+
+    delete process.env.OMC_SKILL_CURATOR;
+    markSkillsInjected('off-session', [path], projectRoot);
+    process.env.OMC_SKILL_CURATOR = '1';
+
+    const schedule = readSchedule();
+    expect(schedule.activityWhileDisabledAt).not.toBeNull();
+    expect(isObservationGap(schedule, NOW)).toBe(true);
+  });
+
+  it('starts a new observation run at the next enabled session start after unobserved use', () => {
+    writeSchedule({
+      lastRunAt: NOW - 8 * DAY,
+      sessionStartAt: NOW - 5 * DAY,
+      activityWhileDisabledAt: NOW - DAY,
+      trackingStartedAt: NOW - 60 * DAY,
+    });
+
+    expect(runSkillCuratorAtSessionStart(NOW)).toBeNull();
+
+    const schedule = readSchedule();
+    expect(schedule.trackingStartedAt).toBe(NOW);
+    expect(schedule.sessionStartAt).toBe(NOW);
+    expect(schedule.activityWhileDisabledAt).toBeNull();
+  });
+
   it('treats a skill written after its last injection as a new generation', () => {
     const path = writeUserSkill('reborn', 'extracted', NOW - 90 * DAY);
     utimesSync(path, NOW / 1000, NOW / 1000);
@@ -241,6 +271,25 @@ describe('curation plan and apply (sub-step b)', () => {
     expect(decisions).toEqual({ '/p/.omc/skills/P.md': 'report', '/u/L.md': 'skipped' });
   });
 
+  it('finds learned skills under a configured CLAUDE_CONFIG_DIR', async () => {
+    const claudeDir = join(tmp, 'claude-config');
+    const learned = join(claudeDir, 'skills', 'omc-learned', 'configured.md');
+    mkdirSync(dirname(learned), { recursive: true });
+    writeFileSync(learned, skillBody('configured', 'extracted'));
+    const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    vi.resetModules();
+    try {
+      const scan = await import('../hooks/learner/curator-scan.js');
+
+      expect(scan.scanCuratorSkills(projectRoot, 'user').map((skill) => skill.path)).toContain(learned);
+    } finally {
+      if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+      vi.resetModules();
+    }
+  });
+
   it('archives the file, records its sha256 in the ledger, and marks it archived', () => {
     const archivedSource = writeUserSkill('A', 'extracted', NOW - 90 * DAY);
     const bytes = readFileSync(archivedSource);
@@ -259,6 +308,24 @@ describe('curation plan and apply (sub-step b)', () => {
     expect(row?.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
     expect(readSkillUsage()[archivedSource].state).toBe('archived');
     expect(readdirSync(skillCuratorPaths().archiveDir)).toHaveLength(1);
+  });
+
+  it('reserves an archive name under the curator lifecycle lock, so concurrent archives cannot overwrite one another', () => {
+    const path = writeUserSkill('guarded', 'extracted', NOW - 90 * DAY);
+    mkdirSync(skillCuratorPaths().root, { recursive: true });
+    const lock = acquireFileLockSync(lockPathFor(join(skillCuratorPaths().root, 'lifecycle')));
+    expect(lock).not.toBeNull();
+    try {
+      expect(() => archiveSkill(path, NOW)).toThrow(/file lock/);
+    } finally {
+      releaseFileLockSync(lock!);
+    }
+    expect(existsSync(path)).toBe(true);
+
+    const archive = archiveSkill(path, NOW);
+
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(archive)).toBe(true);
   });
 
   it('keeps the rest of the pass when one planned archive fails, and reports it', () => {
@@ -722,7 +789,12 @@ describe('run schedule helpers (review fix)', () => {
 
     markCurationRun(NOW);
 
-    expect(readSchedule()).toEqual({ lastRunAt: NOW, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
+    expect(readSchedule()).toEqual({
+      lastRunAt: NOW,
+      sessionStartAt: NOW - HOUR,
+      activityWhileDisabledAt: null,
+      trackingStartedAt: NOW - 5 * DAY,
+    });
   });
 
   it('records a session end and removes that session from the active set', () => {

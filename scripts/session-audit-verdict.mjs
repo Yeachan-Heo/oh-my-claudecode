@@ -15,6 +15,7 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { atomicWriteFileSync, withStateFileLockSync } from './lib/atomic-write.mjs';
 
 const require = createRequire(import.meta.url);
 const verdictLib = require('./provider/lib/advisor-verdict.cjs');
@@ -37,7 +38,14 @@ export async function judgeAnswer({ sessionId, cwd, answer }) {
   const verdictPath = join(auditDir, 'verdict.md');
   mkdirSync(auditDir, { recursive: true, mode: 0o700 });
   writeFileSync(verdictPath, `${text}\n`, { mode: 0o600 });
-  writeFileSync(join(stateRoot, 'audits', 'latest.json'), `${JSON.stringify({ sessionId, verdictPath, verdict: parsed.verdict, consumed: false })}\n`, { mode: 0o600 });
+  const latestPath = join(stateRoot, 'audits', 'latest.json');
+  const published = withStateFileLockSync(latestPath, () => {
+    atomicWriteFileSync(latestPath, `${JSON.stringify({ sessionId, verdictPath, verdict: parsed.verdict, consumed: false })}\n`);
+    return true;
+  });
+  if (!published.value || (!published.acquired && !published.callbackRan)) {
+    throw new Error('session audit: could not publish latest.json');
+  }
   return { status: 'ok', verdict: parsed.verdict, verdictPath };
 }
 
@@ -62,14 +70,16 @@ function parseArgs(argv) {
 }
 
 // SubagentStop payload: the critic of the audit (agent_type ends with `critic`) whose last message carries the pending token.
-// subagent-tracker.mjs calls it on every stop; it never throws.
+// subagent-tracker.mjs calls it on every stop; it never throws. Returns true when the message was a token-validated audit
+// answer (so the stop verdict gate can accept the audit vocabulary).
 export async function verdictHook(payload) {
-  if (!payload || typeof payload !== 'object') return;
-  if (!/(^|:)critic$/.test(String(payload.agent_type ?? ''))) return;
-  if (typeof payload.session_id !== 'string' || typeof payload.last_assistant_message !== 'string') return;
+  if (!payload || typeof payload !== 'object') return false;
+  if (!/(^|:)critic$/.test(String(payload.agent_type ?? ''))) return false;
+  if (typeof payload.session_id !== 'string' || typeof payload.last_assistant_message !== 'string') return false;
   try {
-    await judgeAnswer({ sessionId: payload.session_id, cwd: payload.cwd || process.cwd(), answer: payload.last_assistant_message });
-  } catch { /* an invalid or missing bundle writes nothing */ }
+    const result = await judgeAnswer({ sessionId: payload.session_id, cwd: payload.cwd || process.cwd(), answer: payload.last_assistant_message });
+    return result?.status === 'ok';
+  } catch { /* an invalid or missing bundle writes nothing */ return false; }
 }
 
 async function main(argv) {

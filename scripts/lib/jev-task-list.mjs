@@ -975,7 +975,10 @@ const isBehind = ({ settledName, lastEvent }, name) => name <= settledName || ev
 // What a file holds that is not the list nor the clock of the fold: if two files have the same, writing the second changes nothing.
 const signature = (record) => JSON.stringify({ ...record, rev: undefined, folded: undefined, last_event_ms: undefined });
 
-// The list the events give: { record, broken, absorbed, changed, done, generation }. `start` is the list file as readRecord gave it ({ record,
+// The part of a list record a reader of the journal sees: the session, the agent, the tool and the items (not the base or the clock).
+const listSignature = (record) => JSON.stringify([record.session_id, record.agent, record.tool, record.items]);
+
+// The list the events give: { record, broken, absorbed, changed, listChanged, done, generation }. `start` is the list file as readRecord gave it ({ record,
 // broken }), `events` the folder as pendingEvents gave it, `now` the clock.
 // The events are replayed in the order of their names on `base`, the list before the window. The ones older than the window (more than
 // LATE_EVENT_MS behind the clock and the newest call seen) are settled: they go into `base` for good (`absorbed`, removed by syncList, their
@@ -1021,6 +1024,7 @@ export function foldEvents(start, events, key, env, now = Date.now()) {
   let atEnd = atBase;
   for (const event of ordered.slice(toBase.length)) atEnd = step(atEnd, event);
   const absorbed = [...toBase, ...late].map(({ name }) => name);
+  const last = [...toBase, ...late, ...ordered.slice(toBase.length)].at(-1)?.event ?? null; // the call the list is shown after (the journal names its op)
   if (!atEnd.record) return { record: snap ?? null, broken: atEnd.broken, absorbed, changed: false, done, generation };
   const record = {
     ...listFields(atEnd.record),
@@ -1030,11 +1034,13 @@ export function foldEvents(start, events, key, env, now = Date.now()) {
     rev: revOf(snap),
   };
   const changed = !snap || signature(record) !== signature(snap);
+  // The journal gets a record only when what a reader sees changed: a fold that only moves the base (a refused call settles an older one) is not one.
+  const listChanged = !snap || listSignature(record) !== listSignature(snap);
   // A fold that writes the file puts every call it settles in the marks, those that changed nothing too: they are named in `folded` and removed
   // with the write, and an older call that becomes visible after it (a moved tree) is behind them, as it is behind a call that changed the list.
   if (changed && toBase.length) record.base_name = toBase[toBase.length - 1].name;
   if (changed) record.rev += 1;
-  return { record, broken: false, absorbed, changed, done, generation };
+  return { record, broken: false, absorbed, changed, listChanged, done, generation, last };
 }
 
 // Folds the events of the folder into a list: what the events give, and what a reader sees.
@@ -1045,6 +1051,162 @@ function fold(path, key, env) {
 
 // The list file after a fold that changed it: the record and the names of the events settled so far (the newest EVENTS_KEPT).
 export const foldedRecord = (f) => ({ ...f.record, folded: [...f.done, ...f.absorbed].slice(-Math.max(EVENTS_KEPT, f.absorbed.length)) });
+
+// --- event journal of the lists (opt-in: OMC_TASK_JOURNAL=1) -----------------------------------------------------------------
+// Every fold that syncList publishes is one numbered record in <logdir>/journal/: the list after the fold, and the operation of the last call the
+// fold took in (a fold can take several pending calls of one folder at once; one record covers them all, and `op` names the last of them). The number is the next one of the file journal/seq, taken under its own lock; the record is written to a temp file and
+// linked to its name, which never overwrites an existing record. A failed write is a row in task-list.jsonl and never breaks the hook.
+export const journalDir = (env = process.env) => join(taskListLogDir(env), 'journal');
+export const journalOn = (env = process.env) => env.OMC_TASK_LIST === '1' && env.OMC_TASK_JOURNAL === '1';
+
+// The operation of the last call a fold took in, from that call: replace, start, done, drop, advance, create, update or complete.
+function journalOp(tool, input) {
+  if (tool === 'TodoWrite' || input?.items !== undefined) return 'replace';
+  if (tool === 'TaskCreate') return 'create';
+  if (tool === 'TaskUpdate') return input?.status === 'completed' ? 'complete' : 'update';
+  if (input?.start !== undefined) return 'start';
+  if (input?.done !== undefined) return 'done';
+  if (input?.drop !== undefined) return 'drop';
+  if (input?.advance === true) return 'advance';
+  if (input?.append !== undefined) return 'create';
+  return 'update';
+}
+
+// The number of the next record: one more than the highest number ever assigned. A valid journal/seq holds that number and is used as it is,
+// without listing the journal. Only a seq file that is missing or holds no number makes the listing decide, so a lost or corrupt seq file never
+// restarts the numbering below a consumer's checkpoint. A number whose record already exists is skipped (a record linked before journal/seq
+// was written). A lost seq write leaves a record unnumbered in the seq file: readers see the head before it until the next append.
+function nextJournalSeq(dir, seqPath) {
+  let highest = null;
+  try {
+    const text = readFileSync(seqPath, 'utf8').trim();
+    if (/^\d{1,12}$/.test(text)) highest = Number(text);
+  } catch { /* no seq file yet */ }
+  if (highest === null) {
+    highest = 0;
+    for (const name of readdirSync(dir)) {
+      if (JOURNAL_RECORD.test(name)) highest = Math.max(highest, Number(name.slice(0, 12)));
+    }
+  }
+  let seq = highest + 1;
+  while (existsSync(join(dir, `${String(seq).padStart(12, '0')}.json`))) seq += 1;
+  return seq;
+}
+
+// Appends the record of one published list change. Runs under the list's lock (see syncList). Fail-open: any failure is a row in task-list.jsonl.
+function appendJournal(list, last, env) {
+  const dir = journalDir(env);
+  const seqPath = join(dir, 'seq');
+  try {
+    mkdirSync(dir, { recursive: true });
+    let stored = 0;
+    const written = withFileLock(seqPath, () => {
+      const seq = nextJournalSeq(dir, seqPath);
+      const name = `${String(seq).padStart(12, '0')}.json`;
+      const tmp = join(dir, `${name}.${randomBytes(6).toString('hex')}.tmp`);
+      const body = JSON.stringify({
+        v: LIST_RECORD_VERSION, seq, ts: new Date().toISOString(), session_id: list.session_id, agent: list.agent,
+        op: journalOp(last?.tool_name, last?.tool_input), tool: list.tool, items: list.items,
+      });
+      try {
+        const fd = openSync(tmp, 'wx', 0o600);
+        try { writeAll(fd, body); } finally { closeSync(fd); }
+        linkSync(tmp, join(dir, name));
+      } finally {
+        try { unlinkSync(tmp); } catch { /* moved by the link, or never created */ }
+      }
+      atomicWriteFileSync(seqPath, String(seq));
+      stored = seq;
+    }, env);
+    if (!written) storeEvent('journal_append_failed', seqPath, env);
+    else if (stored % JOURNAL_PRUNE_EVERY === 0) pruneJournal(env);
+  } catch {
+    storeEvent('journal_append_failed', seqPath, env);
+  }
+}
+
+// Retention of the journal. A record is kept while one of two floors protects it: the newest OMC_TASK_JOURNAL_RETAIN_ROWS records (100000),
+// and the records younger than OMC_TASK_JOURNAL_RETAIN_DAYS days (7). A floor of 0 is off; with both off nothing is removed. Only the oldest
+// records go, up to the first one a floor protects. Runs every JOURNAL_PRUNE_EVERY records and from `omc tasks events prune`. Fail-open.
+export const JOURNAL_PRUNE_EVERY = 1000;
+const JOURNAL_RECORD = /^\d{12}\.json$/;
+const DAY_MS = 24 * 3600 * 1000;
+
+function retainFloor(value, fallback) {
+  if (value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+// The time a record was written (its ts); NaN when the file cannot be read, which leaves it to the rows floor and the age floor alike.
+const recordTime = (path) => {
+  try { return Date.parse(JSON.parse(readFileSync(path, 'utf8')).ts); } catch { return NaN; }
+};
+
+export function pruneJournal(env = process.env, now = Date.now()) {
+  const days = retainFloor(env.OMC_TASK_JOURNAL_RETAIN_DAYS, 7);
+  const rows = retainFloor(env.OMC_TASK_JOURNAL_RETAIN_ROWS, 100000);
+  if (days === 0 && rows === 0) return 0;
+  const dir = journalDir(env);
+  try {
+    const names = readdirSync(dir).filter((n) => JOURNAL_RECORD.test(n)).sort();
+    const cutoff = now - days * DAY_MS;
+    // the first index the rows floor protects (the newest `rows` records); records are sorted by number, and their times too
+    const byRows = rows > 0 ? names.length - rows : Infinity;
+    let first = 0;
+    while (first < names.length && first < byRows && !(days > 0 && recordTime(join(dir, names[first])) >= cutoff)) first += 1;
+    for (const name of names.slice(0, first)) {
+      try { unlinkSync(join(dir, name)); } catch { /* removed by another prune */ }
+    }
+    return first;
+  } catch {
+    storeEvent('journal_prune_failed', dir, env);
+    return 0;
+  }
+}
+
+// The highest number ever assigned (journal/seq), 0 when there is none. Records pruned away keep it.
+const readJournalSeq = (path) => {
+  try { const n = Number(readFileSync(path, 'utf8').trim()); return Number.isInteger(n) ? n : 0; } catch { return 0; }
+};
+
+// The head of the journal: the highest number ever assigned. One small read, no listing: the readers that poll use it to see whether anything
+// is new.
+export const journalHead = (env = process.env) => readJournalSeq(join(journalDir(env), 'seq'));
+
+// The records after the checkpoint `since` (oldest first, at most `limit`), for the readers of the journal. A checkpoint below the oldest
+// retained record is refused (truncated: true, with the window): a pruned journal is never handed over as if it were whole. The record
+// since+1 must be on disk whenever a number above since has been assigned, so a journal with no record left at all is truncated too.
+// `floor` is the oldest number still on disk (0 when none), `head` the highest number ever assigned.
+export function readJournal(since, limit, env = process.env) {
+  const dir = journalDir(env);
+  // The seq is read before the listing: a record is linked before the seq that names it is written, so every number up to the head is
+  // listed when the head was read first. A head read after the listing could name a record the listing missed.
+  const head = readJournalSeq(join(dir, 'seq'));
+  let names = [];
+  try { names = readdirSync(dir).filter((n) => JOURNAL_RECORD.test(n)).sort(); } catch { /* no journal yet */ }
+  const numberOf = (name) => Number(name.slice(0, 12));
+  const floor = names.length ? numberOf(names[0]) : 0;
+  const newest = names.length ? numberOf(names.at(-1)) : 0;
+  const top = Math.max(head, newest);
+  // A checkpoint above the head is a journal that was wiped or restored: the numbering restarted, so the reader resyncs.
+  if (since > top || (since < top && (floor === 0 || since + 1 < floor))) return { truncated: true, since, floor, head: top, records: [] };
+  const records = [];
+  for (const name of names) {
+    if (numberOf(name) <= since) continue;
+    if (records.length >= limit) break;
+    const { record } = readRecord(join(dir, name));
+    if (!record) {
+      // A listed record that cannot be read (pruned after the listing, or corrupt) is a hole: the batch never runs past it. With no record
+      // before it, a reader whose checkpoint sits before the hole is refused, as a pruned window is, with the hole's successor as the floor.
+      // With records before it, they are returned and `hole` names the unreadable one: a reader that wants the whole journal (export) refuses.
+      if (records.length === 0) return { truncated: true, since, floor: numberOf(name) + 1, head: top, records: [] };
+      return { truncated: false, since, floor, head: top, records, hole: numberOf(name) };
+    }
+    records.push(record);
+  }
+  return { truncated: false, since, floor, head: top, records };
+}
 
 // Under the lock: fold, write the list, then remove the events that went into `base` (retention: the folder holds the events of the window, and
 // whatever no fold under the lock has taken yet). An event file whose name is already in `folded` is a leftover of a fold that was interrupted
@@ -1078,6 +1240,7 @@ export function syncList(sessionId, key, env = process.env) {
     const next = foldedRecord(f);
     if (!publishJson(path, next, current, env)) return;
     saved = next;
+    if (journalOn(env) && f.listChanged) appendJournal(next, f.last, env);
     remove(f.absorbed);
   }, env, SYNC_STALE_MS);
   return ok ? saved : false;

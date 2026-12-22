@@ -547,6 +547,11 @@ export interface CuratorSchedule {
   /** Epoch milliseconds of the most recent injection observation (a session start while the switch is on). */
   sessionStartAt: number | null;
   /**
+   * Epoch milliseconds of a skill injection seen while the switch was off. Usage is not recorded then, so the
+   * observation run is broken: the next session start with the switch on begins a new one.
+   */
+  activityWhileDisabledAt?: number | null;
+  /**
    * Epoch milliseconds where the current observation run starts. Usage is recorded only while the switch is on, so a
    * run ends at a gap (see isObservationGap), and the next session start with the switch on begins a new one.
    */
@@ -616,11 +621,28 @@ export function readSchedule(): CuratorSchedule {
     return {
       lastRunAt: typeof parsed.lastRunAt === 'number' ? parsed.lastRunAt : null,
       sessionStartAt: typeof parsed.sessionStartAt === 'number' ? parsed.sessionStartAt : null,
+      activityWhileDisabledAt:
+        typeof parsed.activityWhileDisabledAt === 'number' ? parsed.activityWhileDisabledAt : null,
       trackingStartedAt: typeof parsed.trackingStartedAt === 'number' ? parsed.trackingStartedAt : null,
     };
   } catch {
-    return { lastRunAt: null, sessionStartAt: null, trackingStartedAt: null };
+    return { lastRunAt: null, sessionStartAt: null, activityWhileDisabledAt: null, trackingStartedAt: null };
   }
+}
+
+/**
+ * Records that a skill was injected while the switch was off. Nothing is counted for curation then, so the observation
+ * run cannot be trusted after this point (see isObservationGap). Best-effort and once per timestamp; the injection
+ * hook must never fail because of it.
+ */
+export function noteActivityWhileDisabled(now: number): void {
+  const { stateFile } = skillCuratorPaths();
+  mkdirSync(dirname(stateFile), { recursive: true });
+  withFileLockSync(lockPathFor(stateFile), () => {
+    const schedule = readSchedule();
+    if (typeof schedule.activityWhileDisabledAt === 'number' && schedule.activityWhileDisabledAt >= now) return;
+    writeSchedule({ ...schedule, activityWhileDisabledAt: now });
+  }, { timeoutMs: 1000 });
 }
 
 /** A session start with the switch on older than this ends the observation run: the usage since then is not observed. */
@@ -678,7 +700,10 @@ function writeCuratorSessions(sessions: CuratorSessions): void {
  * switch is on, so the time since such a gap must not count as idle time.
  */
 export function isObservationGap(schedule: CuratorSchedule, now: number): boolean {
-  return schedule.sessionStartAt === null || now - schedule.sessionStartAt > OBSERVATION_GAP_MS;
+  if (schedule.sessionStartAt === null || now - schedule.sessionStartAt > OBSERVATION_GAP_MS) return true;
+  // An injection while the switch was off was not counted. If it came after the last enabled session start, elapsed
+  // time no longer says anything about that skill's use, even when the two session starts are less than 7 days apart.
+  return typeof schedule.activityWhileDisabledAt === 'number' && schedule.activityWhileDisabledAt > schedule.sessionStartAt;
 }
 
 /**

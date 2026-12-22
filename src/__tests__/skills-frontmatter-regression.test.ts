@@ -126,6 +126,7 @@ describe('shipped skill frontmatter', () => {
       expect(quotedTarget.test(detector), `${skillName} is a keyword-detector target`).toBe(false);
     }
   });
+
   it('keeps aside manual-only, so its entry stays out of the always-on listing', () => {
     expect(parseShippedSkillFrontmatter('aside')['disable-model-invocation']).toBe(true);
   });
