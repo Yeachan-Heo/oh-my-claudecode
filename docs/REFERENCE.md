@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (122 Total)](#skills-122-total)
+- [Skills (125 Total)](#skills-125-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -761,6 +761,47 @@ omc backup compare ~/omc-backup.ndjson ~/omc-restored
 - `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
 - `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.
 
+### `omc memory directives`
+
+```bash
+omc memory directives list
+omc memory directives list --json
+omc memory directives remove dir-1a2b3c4d
+```
+
+- Works on the project memory of the current directory (same file as `project_memory_read`)
+- `list` prints each directive with its id and whether it is `active` or `expired`; `--json` prints the same entries as the MCP read
+- `remove <id>` deletes one directive by id and exits with 1 when the id is not found
+- Directives added with `ttl` (for example `2h`) or `expiresAt` stop applying when they expire; expired entries are removed when a new directive is added
+
+### `omc session timeline | turns | usage | compare | export`
+
+```bash
+omc session timeline <id>
+omc session turns <id> --json
+omc session usage --session <id> --since 7d
+omc session compare <idA> <idB>
+omc session export <id> --format md --out session.md
+```
+
+- Read one session transcript (and its `subagents/` transcripts) from the current project; `--project all` reads every local project
+- `timeline` lists prompts, tool calls, compactions, and subagent calls in time order
+- `turns` prints one line per user turn with tool calls and response characters
+- `usage` sums input, output, and cache tokens per model; a repeated message id counts once
+- `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
+- `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
+- `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out
+
+### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
+
+With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
+
+- `rebuild [--limit N]` runs one rebuild of this project now. `--limit` is from 1 to 8 (default 8). Without `OMC_AUTO_MEMORY=1` it exits with code 2 before it starts anything.
+- `view` prints the summary; `clear` deletes the store of this project only.
+- `skills list` lists the skill drafts; `skills promote <name> [--force]` copies one draft into `.omc/skills`. A rebuild never writes drafts into the project.
+- The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
+- The summary and the drafts are heuristic. Check them against the repository before relying on them.
+
 ### `omc session import`
 
 ```bash
@@ -802,18 +843,19 @@ omc capture-terminal --from-file run.ans --cols 100 --rows 30 --out evidence/run
 - Secrets in the captured text are masked by the same rules as the compaction masking (`maskSecrets`) in every file; `--no-mask` writes the text as captured
 - Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane` or `--from-file`)
 
-### `omc memory directives`
+### `omc session discover`
 
 ```bash
-omc memory directives list
-omc memory directives list --json
-omc memory directives remove dir-1a2b3c4d
+omc session discover --since 7d
+omc session discover --session <id> --json
+omc session discover --no-rtk
 ```
 
-- Works on the project memory of the current directory (same file as `project_memory_read`)
-- `list` prints each directive with its id and whether it is `active` or `expired`; `--json` prints the same entries as the MCP read
-- `remove <id>` deletes one directive by id and exits with 1 when the id is not found
-- Directives added with `ttl` (for example `2h`) or `expiresAt` stop applying when they expire; expired entries are removed when a new directive is added
+- Counts the Bash calls of the sessions in the current project (`--project all` for every project) and groups them by command family: the first word, or the first two words for `git`, `npm`, `pnpm`, `cargo`, `go` and `docker`
+- Prints counts and result bytes only; no command text or arguments are printed
+- Asks `rtk rewrite` (the `rtk` binary on PATH) about the 500 heaviest distinct commands and reports how many calls it would rewrite; `rewritable` is `null` when rtk is not on PATH or with `--no-rtk`
+- `adoption` is the share of calls whose command already starts with `rtk`
+- Subagent transcripts are reported apart as `podagenci` and do not change the main totals
 
 ### `omc session timeline | turns | usage | compare | export`
 
@@ -956,6 +998,45 @@ With `OMC_AUTO_COMMIT=1`, the first write of a turn saves the user's own dirty t
 
 - `OMC_AUTO_COMMIT_DIRTY=off`: the user's dirty files are not saved apart; they stay out of the turn commit unless the turn changes them.
 - `omc undo [--yes]` removes the HEAD turn commit after a `pre-undo` checkpoint. It refuses a commit without the `OMC-Session:` trailer, a commit already in a remote branch, and a commit whose files have uncommitted changes. Without `--yes` it only shows the commit.
+
+### `omc finalize`
+
+Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook releases with that message).
+
+```bash
+omc finalize init            # propose commands from package.json
+omc finalize init --yes      # save the proposal (after you confirm it)
+omc finalize run             # run every command and write its receipt
+omc finalize check [--lanes unit,types-lint] [--json]
+omc finalize record-review --verdict APPROVE --evidence "what was reviewed"   # a review set by hand
+omc finalize require --session <id>
+```
+
+- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale. `omc finalize run` refuses a repository without a commit or with uncommitted changes, so commit the work (and the finalize section) first. Receipts and reviews are kept per repository, so repositories that share one state root do not overwrite each other.
+- A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit).
+- `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
+- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked). It names the missing commands. It blocks at most 3 times per session and commit. A stop_hook_active re-entry never blocks: it releases the stop with a message. A message that ends with a question is not a claim.
+- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
+- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it.
+
+### `omc ci-evidence`
+
+Signed evidence that one push run passed on GitHub. The commands run only when you type them; no hook calls them. OMC reads the run through `gh api`, so `gh` holds the credentials and OMC never reads or passes a token.
+
+```bash
+omc ci-evidence collect --policy ci-policy.json --run <id> --attempt <n> --out bundle.json
+omc ci-evidence challenge --bundle bundle.json --out challenge.json
+omc ci-evidence sign --bundle bundle.json --challenge challenge.json --key key.pem --policy ci-policy.json --out signed.json
+omc ci-evidence verify --bundle bundle.json --signature signed.json --public-key pub.pem
+```
+
+- Policy (`ci-policy.json`): `repository`, `repositoryId`, `workflowId`, `workflowPath`, `branch`, `commit` (40 lowercase hex), `checks` (job name to the step names that must succeed), `pins` (path to SHA-256). Limits: 32 pinned files, 32 checked jobs, 32 steps per job, 100 jobs in the run, 256 KiB per document, a result at most 7 days old. A missing field or an exceeded limit exits 2.
+- `collect` accepts only a successful `push` run of the policy repository, workflow, branch and commit. Each required step must have succeeded exactly once. Each pinned path must be a regular file in the commit whose content has the pinned SHA-256.
+- A challenge carries a 32-byte random nonce and is valid for one hour. Its nonce is journaled in `<state>/ci-evidence/nonces.jsonl`. `sign` accepts a challenge once.
+- `sign` collects the run again and refuses unless the bundle digest is reproduced. The key is an Ed25519 PEM. The key and the challenge must be single-link regular files with mode 0600.
+- `collect`, `challenge` and `sign` exit 2 on a refused input and write no file. `verify` exits 0 when the record matches and 1 otherwise.
+- `omc finalize run --ci-evidence signed.json --ci-bundle bundle.json --ci-public-key pub.pem` verifies the record for HEAD. It needs `OMC_CI_EVIDENCE=1` (default off), and the flags exit 1 without it. A finalize command whose name is a job of that CI run gets its receipt from the run and is not run again. The other commands run as usual.
+- Boundaries: the evidence states what GitHub reports for the run. It does not show that the test set was complete or that the runner was not altered. Keep the signing key outside the agent's working directory. Evidence is not archived with immutable retention.
 
 ### `omc finalize`
 
@@ -1353,7 +1434,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (122 Total)
+## Skills (125 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 

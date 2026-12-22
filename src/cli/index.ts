@@ -63,6 +63,7 @@ import { consentGrantCommand, consentListCommand, consentRevokeCommand } from '.
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
+import { doctorMcpCommand } from './commands/doctor-mcp.js';
 import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { kmCommand } from './commands/km.js';
@@ -321,7 +322,6 @@ program
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
   });
-
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -2209,6 +2209,7 @@ Examples:
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
   $ omc doctor jev                              Check the Jev key, endpoint and model
   $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
+  $ omc doctor mcp                              List this project's MCP servers and their status
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
   .hook('preAction', (thisCommand) => {
@@ -2263,6 +2264,18 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await doctorBinaryCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('mcp')
+  .description('List the MCP servers of this project as claude mcp list reports them (exit 1 when a server in mcp.required is not connected)')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor mcp                              Show each server's status
+
+Servers named in mcp.required of .omc-config.json are marked (required). The exit code is 1 when one of them is not connected or the list cannot be read.`)
+  .action(() => {
+    process.exit(doctorMcpCommand());
   });
 
 doctorCmd
@@ -2480,10 +2493,13 @@ compressCmd
   .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
   .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
   .option('--by <field>', 'group the totals by tool, kind, rule or agent')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
 Examples:
   $ omc compress stats                          Savings of the last 7 days
   $ omc compress stats --since today --by tool  Today's savings per tool
   $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
+  .action((options) => {
     process.exit(compressStatsCommand(options));
   });
 
@@ -2491,6 +2507,8 @@ compressCmd
   .command('simulate <file>')
   .description('Show what the generic cut would save on a file (writes nothing; command filters are not simulated)')
   .option('--tool <name>', 'tool whose result the file is (default Bash)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
 Examples:
   $ omc compress simulate build.log             Kind and sizes of the generic cut of a Bash result
   $ omc compress simulate page.html --tool WebFetch --json

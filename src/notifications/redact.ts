@@ -100,6 +100,7 @@ export function redactTokens(
 ): string {
   // The Bearer and Bot rules mask any word after the word "bot" or "bearer", ordinary prose included. A caller whose text
   // is prose as well as error strings (mission text, assistant replies) passes tokenShapedAuthorization: only a token-shaped value is masked.
+  // A caller with conversation text passes prose: only a value an Authorization header names is masked.
   // A caller with conversation text passes prose: only a value named by an Authorization header is masked.
   const rules = options.prose ? PROSE_TOKEN_RULES : options.tokenShapedAuthorization ? TOKEN_SHAPED_RULES : TOKEN_RULES;
   if (!(options.keyShapes ?? keyShapesEnabled())) {

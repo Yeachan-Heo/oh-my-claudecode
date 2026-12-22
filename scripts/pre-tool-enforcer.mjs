@@ -49,12 +49,13 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal, absoluteWriteTargets, bashWriteRels, readTddRules, tddStateTarget } from './lib/tdd-guard.mjs';
+import { writeDeckEntry } from './lib/deck-events.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
 import { hookIntegrityMode } from './lib/hook-integrity.mjs';
 import { bashWriteTargets, anyPathJudge } from './lib/bash-write-targets.mjs';
 import { tokenizeBash } from './lib/shell-parse.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
-import { writeDeckEntry } from './lib/deck-events.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isTddSkill, readTddRules, readTddState, recordTddFields, relativeWritePath, tddStateTarget, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
@@ -3936,6 +3937,46 @@ async function main() {
           return;
         }
       } catch { /* fail-open */ }
+    }
+
+
+    // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory is not written by the model.
+    const integrityDeny = await evaluateHookIntegrityGuard(toolName, data, directory);
+    if (integrityDeny) {
+      integrityDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('hook-integrity', integrityDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(integrityDeny, data);
+      return;
+    }
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory, omcRoot);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
+      return;
+    }
+
+    // Opt-in public boundary (OMC_PUBLIC_BOUNDARY=1): private text must not leave the machine through gh, git push or a
+    // GitHub MCP write. A push whose commits cannot be read is refused: the check is not skipped.
+    if (process.env.OMC_PUBLIC_BOUNDARY === '1') {
+      const { publicBoundaryDenial } = await import('./lib/public-boundary.mjs');
+      const boundaryReason = publicBoundaryDenial({
+        toolName,
+        toolInput: data.tool_input ?? data.toolInput ?? {},
+        cwd: directory,
+        configPath: join(getClaudeConfigDir(), '.omc-config.json'),
+      });
+      if (boundaryReason) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('public-boundary', boundaryReason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
     }
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
