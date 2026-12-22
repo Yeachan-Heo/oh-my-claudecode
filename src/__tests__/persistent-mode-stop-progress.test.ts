@@ -500,6 +500,20 @@ describe("persistent-mode Stop background wait and context output", () => {
   });
 });
 
+describe("persistent-mode Stop finalize gate on the ultragoal release paths", () => {
+  it("a completion claim on the reinforcement-ceiling release is checked by the finalize gate and blocks", async () => {
+    const sid = "finalize-ceiling-release";
+    fs.mkdirSync(path.join(PROJECT, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(PROJECT, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    await writeState(sid, { reinforcement_count: 1, max_reinforcements: 1 });
+    const r = runHook({ OMC_FINALIZE: "1" }, sid, { last_assistant_message: "all done" });
+    expect(r.status).toBe(0);
+    const out = json(r);
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
+  });
+});
+
 describe("persistent-mode Stop progress with ultragoal steering", () => {
   it("releases Stop at the seventh block when only annotate_ledger rows are added between the blocks", async () => {
     const sid = "steer-annotate-only";
