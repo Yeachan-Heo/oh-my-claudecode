@@ -39,12 +39,34 @@ export function redactProviderText(text: string, apiKey: string | undefined): st
   return redactTokens(literal, { keyShapes: true });
 }
 
-/** Cuts provider prose to PROVIDER_TEXT_MAX_CHARS, keeping its head and its tail, with a marker in the middle. */
+/** The end of a head of at most `max` code units: one unit less when the cut would split a surrogate pair. */
+function headEnd(text: string, max: number): number {
+  const end = Math.min(max, text.length);
+  const code = text.charCodeAt(end - 1);
+  return end < text.length && code >= 0xd800 && code <= 0xdbff ? end - 1 : end;
+}
+
+/** The start of a tail of at most `max` code units: one unit later when the cut would split a surrogate pair. */
+function tailStart(text: string, max: number): number {
+  const start = Math.max(0, text.length - max);
+  const code = text.charCodeAt(start);
+  return start > 0 && code >= 0xdc00 && code <= 0xdfff ? start + 1 : start;
+}
+
+/** The head of `text`, at most `max` code units long, without a surrogate pair cut in two. */
+export function cutHead(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(0, headEnd(text, max));
+}
+
+/**
+ * Cuts provider prose to PROVIDER_TEXT_MAX_CHARS, keeping its head and its tail, with a marker in the middle. Neither
+ * end of the cut splits a surrogate pair.
+ */
 export function cutProviderText(text: string): string {
   if (text.length <= PROVIDER_TEXT_MAX_CHARS) return text;
   const budget = PROVIDER_TEXT_MAX_CHARS - 1;
   const headLength = Math.floor(budget / 2);
-  return `${text.slice(0, headLength)}…${text.slice(-(budget - headLength))}`;
+  return `${text.slice(0, headEnd(text, headLength))}…${text.slice(tailStart(text, budget - headLength))}`;
 }
 
 /**
