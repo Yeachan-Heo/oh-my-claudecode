@@ -16,7 +16,7 @@ import type {
   DiscordGatewayAdapterLibraryMethods,
 } from '@discordjs/voice';
 import type { RESTOptions } from '@discordjs/rest';
-import { appendUtterance } from './transcript.js';
+import { appendUtterance, markEnded } from './transcript.js';
 
 /** GUILDS, bit 0: GUILD_CREATE arrives with it, and each guild gets the /vc command when it does. */
 const GUILDS_INTENT = 1 << 0;
@@ -380,6 +380,14 @@ export async function startDiscordVoice(
     } catch (error) {
       deps.log(`discord voice connection in guild ${guildId} was already gone: ${error instanceof Error ? error.message : String(error)}`);
     }
+    // The meeting ends after the recognitions queued so far have written their lines, so the last line is not refused.
+    recognitions = recognitions.then(() => {
+      try {
+        markEnded(entry.meetingId);
+      } catch (error) {
+        deps.log(`discord voice meeting ${entry.meetingId} not marked ended: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
   }
 
   function leaveChannel(guildId: string): boolean {
@@ -524,13 +532,21 @@ export function productionDeps(): DiscordVoiceDeps {
 /** Transport of the REST client. Tests pass a fake; production leaves the library default in place. */
 export type RestTransport = NonNullable<Partial<RESTOptions>['makeRequest']>;
 
-/** @discordjs/voice is not part of the default install. Version 0.19 needs Node 22.12 or newer, so the import fails without it. */
-async function importVoice() {
+/**
+ * The four packages of the Discord voice channel are not part of the default install, and @discordjs/voice needs Node
+ * 22.12 or newer. A missing package fails with one message that names all four and the install command for them.
+ */
+async function importDiscordPackages() {
   try {
-    return await import('@discordjs/voice');
+    return await Promise.all([
+      import('@discordjs/ws'),
+      import('@discordjs/rest'),
+      import('@discordjs/voice'),
+      import('opusscript'),
+    ]);
   } catch (error) {
     throw new Error(
-      `Discord voice channel needs @discordjs/voice 0.19 on Node 22.12 or newer, and it is not part of the default install. Install it in the OMC package directory with "npm install @discordjs/voice@0.19.2": ${error instanceof Error ? error.message : String(error)}`,
+      `Discord voice channel needs @discordjs/voice 0.19 on Node 22.12 or newer, with @discordjs/ws, @discordjs/rest and opusscript; none of them is part of the default install. Install all four in the OMC package directory with "npm install @discordjs/voice@0.19.2 @discordjs/ws@2.0.4 @discordjs/rest@2.6.3 opusscript@0.1.1": ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
@@ -538,12 +554,7 @@ async function importVoice() {
 export async function loadDiscordLibs(makeRequest?: RestTransport): Promise<DiscordLibs> {
   // The key is left out when there is no transport: an undefined value would replace the library default.
   const restOptions = makeRequest ? { version: '10' as const, makeRequest } : { version: '10' as const };
-  const [ws, rest, voice, opus] = await Promise.all([
-    import('@discordjs/ws'),
-    import('@discordjs/rest'),
-    importVoice(),
-    import('opusscript'),
-  ]);
+  const [ws, rest, voice, opus] = await importDiscordPackages();
   return {
     createShard: (token) => {
       const manager = new ws.WebSocketManager({

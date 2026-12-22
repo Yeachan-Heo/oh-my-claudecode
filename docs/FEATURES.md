@@ -479,7 +479,7 @@ The libraries of these two features (`@discordjs/ws`, `@discordjs/rest`, `@disco
 
 - `omc meet transcript start <id> [--notes-interval <minutes>]`: records the meeting and writes notes every interval (5 minutes by default) until stopped.
 - `omc meet transcript add <id> <speaker> <text...>`: appends one spoken line.
-- `omc meet transcript list`: the meetings with a transcript, newest first, each running or ended.
+- `omc meet transcript list`: the meetings with a transcript, newest first, each running or ended. A Discord voice meeting is ended when its connection leaves or is dropped, after the lines queued before that are written.
 - `omc meet transcript status <id>`: the number of lines and whether the meeting ended.
 - `omc meet transcript stop <id>`: ends the meeting. A last notes pass runs, and no more lines are accepted.
 - `omc meet join <provider> <url> --name <name> [--mic on|off]`: joins a Teams or Zoom meeting as a guest in the browser profile. The flow stops at a login, a verification code, a passcode, a CAPTCHA or an admission by the organiser and reports it for the person to handle.
