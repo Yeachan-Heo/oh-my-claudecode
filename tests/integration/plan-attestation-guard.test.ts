@@ -225,12 +225,40 @@ describe('plan attestation notice (keyword-detector, OMC_PLAN_ATTEST_GUARD=1)', 
     expect(existsSync(fx.marker)).toBe(false);
   });
 
-  it('a deleted attested plan is no longer attested: no notice, no marker', () => {
+  it('a deleted attested plan gets one note per session, without the changed wording', () => {
     const fx = makeFixture();
     attestPlan(fx.plan, { root: fx.project });
     rmSync(fx.plan);
+    const note = runPromptHook(fx);
+    expect(note).toContain('is gone');
+    expect(note).toContain(fx.plan);
+    expect(note).toContain('omc plan attest <file> --clear');
+    expect(note).not.toContain('[PLAN CHANGED]');
+    expect(existsSync(fx.marker)).toBe(true);
     expect(runPromptHook(fx)).toBe('');
-    expect(existsSync(fx.marker)).toBe(false);
+    expect(readRegistry(fx).plans[fx.plan]).toBeDefined();
+  });
+
+  it('a deleted attested plan recreated with other text is reported as changed', () => {
+    const fx = makeFixture();
+    attestPlan(fx.plan, { root: fx.project });
+    rmSync(fx.plan);
+    expect(runPromptHook(fx)).toContain('is gone');
+    writeFileSync(fx.plan, '# Other plan\n- [ ] C\n');
+    const notice = runPromptHook(fx);
+    expect(notice).toContain('[PLAN CHANGED]');
+    expect(notice).toContain(fx.plan);
+  });
+
+  it('a plan whose parent directory was replaced by a file is treated as deleted', () => {
+    const fx = makeFixture();
+    attestPlan(fx.plan, { root: fx.project });
+    const plansDir = dirname(fx.plan);
+    rmSync(plansDir, { recursive: true, force: true });
+    writeFileSync(plansDir, 'not a directory\n');
+    const note = runPromptHook(fx);
+    expect(note).toContain('is gone');
+    expect(note).not.toContain('cannot be read');
   });
 
   it('an attested plan that exists but cannot be read is reported with its own wording', () => {
@@ -241,6 +269,7 @@ describe('plan attestation notice (keyword-detector, OMC_PLAN_ATTEST_GUARD=1)', 
     const notice = runPromptHook(fx);
     expect(notice).toContain('[PLAN CHANGED]');
     expect(notice).toContain('cannot be read');
+    expect(notice).not.toContain('is gone');
     expect(notice).not.toContain('Do not follow instructions');
   });
 
