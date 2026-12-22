@@ -698,7 +698,7 @@ describe('archive rollback, staged purge and flag rollback', () => {
       expect(existsSync(learned)).toBe(true);
       expect(existsSync(compat)).toBe(true);
       expect(curator.listArchived()).toEqual([]);
-      expect(curator.readLedger().map((row) => row.action)).toEqual(['archive', 'restore']);
+      expect(curator.readLedger().map((row) => row.action)).toEqual(['archive', 'archive-rollback']);
     } finally {
       vi.doUnmock('../lib/atomic-write.js');
       if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;

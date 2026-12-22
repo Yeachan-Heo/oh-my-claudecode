@@ -105,7 +105,7 @@ function archivedCopyOf(name: string): { path: string; archive: string } | null 
   const fileName = name.endsWith('.md') ? name : `${name}.md`;
   const paths = [...new Set(readLedger()
     .filter((row) => row.action === 'archive' && basename(row.path) === fileName)
-    .map((row) => row.path))];
+    .map((row) => row.path))].filter((path) => latestArchiveOf(path) !== null);
   if (paths.length > 1) {
     throw new Error(`several archived skills are named ${fileName}; pass the skill path:\n${paths.join('\n')}`);
   }

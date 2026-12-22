@@ -255,6 +255,7 @@ export function planCuration(
 // Ledger and archive
 // ---------------------------------------------------------------------------
 
+/** One ledger row. `action` is archive, restore, purge, flag, or archive-rollback, which voids the archive row of a copy an archive moved back to its path. */
 export interface LedgerRow {
   action: string;
   path: string;
@@ -360,6 +361,7 @@ export function listArchived(): string[] {
  * the path, not by the archive file name: nested skills (`<name>/SKILL.md`) all share the basename SKILL.md.
  * A copy that a purge removed is skipped, so an older surviving copy stays reachable; a copy a restore consumed is
  * still returned, so the command can report that the skill already exists instead of claiming there is no archive.
+ * A copy an archive rolled back is not on disk and has no restore row, so it is skipped as well.
  */
 export function latestArchiveOf(path: string): { path: string; archive: string } | null {
   settleStagedPurgesBeforeLookup();
@@ -395,7 +397,7 @@ export function withSkillLifecycleLock<T>(fn: () => T): T {
 /** Moves an archived skill back to the path it was archived from. Never overwrites, and the move is retryable. */
 export function restoreSkill(archive: string, path: string, now: number): void {
   withCuratorLock(() => {
-    settleStagedPurges();
+    settleStagedPurges(archive);
     if (existsSync(path)) throw new Error(`already exists: ${path}`);
     moveFileNoClobber(archive, path);
     try {
@@ -422,18 +424,21 @@ export function restoreSkill(archive: string, path: string, now: number): void {
 
 const PURGE_STAGE_SUFFIX = '.purging';
 
-/** Archive paths whose purge was staged under the suffix and not settled yet. */
+/**
+ * Archive paths whose purge was staged under the suffix and not settled yet. Only regular files count, and only when the
+ * name without the suffix is an archive name: a directory or a foreign file with the suffix is not a staged copy.
+ */
 function stagedPurgeArchives(): string[] {
   const { archiveDir } = skillCuratorPaths();
-  let names: string[];
   try {
-    names = readdirSync(archiveDir);
+    return readdirSync(archiveDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith(PURGE_STAGE_SUFFIX))
+      .map((entry) => entry.name.slice(0, -PURGE_STAGE_SUFFIX.length))
+      .filter((name) => ARCHIVE_NAME.test(name))
+      .map((name) => join(archiveDir, name));
   } catch {
     return [];
   }
-  return names
-    .filter((name) => name.endsWith(PURGE_STAGE_SUFFIX))
-    .map((name) => join(archiveDir, name.slice(0, -PURGE_STAGE_SUFFIX.length)));
 }
 
 /**
@@ -456,9 +461,18 @@ function settleStagedPurge(archive: string): void {
   moveFileNoClobber(staged, archive);
 }
 
-/** Settles every staged purge. Call under the lifecycle lock. */
-function settleStagedPurges(): void {
-  for (const archive of stagedPurgeArchives()) settleStagedPurge(archive);
+/**
+ * Settles every staged purge. Call under the lifecycle lock. An error stays with its own archive: the archive an operation
+ * acts on (`target`) gets it, and any other staged copy that cannot be settled is left as it is.
+ */
+function settleStagedPurges(target?: string): void {
+  for (const archive of stagedPurgeArchives()) {
+    try {
+      settleStagedPurge(archive);
+    } catch (error) {
+      if (archive === target) throw error;
+    }
+  }
 }
 
 /**
@@ -466,15 +480,15 @@ function settleStagedPurges(): void {
  * purge is staged, so a plain lookup creates no lock file.
  */
 function settleStagedPurgesBeforeLookup(): void {
-  if (stagedPurgeArchives().length > 0) withCuratorLock(settleStagedPurges);
+  if (stagedPurgeArchives().length > 0) withCuratorLock(() => settleStagedPurges());
 }
 
 /** Removes an archived file for good. The only operation that deletes learned skill content. */
 export function purgeArchived(archive: string, path: string, now: number): void {
   withCuratorLock(() => {
-    settleStagedPurges();
-    // A purge already recorded for this archive has nothing left to delete.
-    if (readLedger().some((row) => row.action === 'purge' && row.archive === archive)) return;
+    settleStagedPurges(archive);
+    // A purge already recorded for this archive has nothing left to delete, unless a file has come back under its name.
+    if (!existsSync(archive) && readLedger().some((row) => row.action === 'purge' && row.archive === archive)) return;
     const sha256 = sha256Hex(readFileSync(archive));
     // The archive leaves its name until the purge is recorded, so a failed ledger write can put the file back.
     const staged = `${archive}${PURGE_STAGE_SUFFIX}`;
@@ -576,11 +590,11 @@ export function archiveSkill(path: string, now: number, options: { requireIdle?:
           // Best-effort rollback; the original error is reported below.
         }
       }
-      // The file is back at its path, so the archive row that was written is compensated. A copy left in the archive keeps
+      // The file is back at its path, so the archive row that was written is voided by an archive-rollback row. A copy left in the archive keeps
       // its row, so restore still finds it.
       if (restored && ledgerWritten) {
         try {
-          appendLedger({ action: 'restore', path, archive: candidate, at: now });
+          appendLedger({ action: 'archive-rollback', path, archive: candidate, at: now });
         } catch {
           // Best-effort: the file is back at its path and the archive name stays reserved in the ledger.
         }
@@ -646,8 +660,8 @@ export function setSkillFlag(
         updateUsage((usage) => {
           const { before, createdJson } = snapshot;
           const record = usage[path];
-          if (before?.state === 'archived') {
-            // The change replaced an archived record: the archived record goes back as it was.
+          if (before?.state === 'archived' && record && JSON.stringify(record) === createdJson) {
+            // The change replaced an archived record and nothing has touched the record since: it goes back as it was.
             usage[path] = before;
           } else if (before) {
             // Only the flag this change set goes back; the rest of the record may have moved on.
