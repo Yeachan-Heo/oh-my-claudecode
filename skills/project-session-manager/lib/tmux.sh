@@ -82,6 +82,7 @@ psm_launch_claude() {
     session_name=$(psm_tmux_safe_name "$1")
     local initial_context="${2:-}"
     local claude_args="${3:-}"
+    local prompt_flag=""
 
     if ! tmux has-session -t "$session_name" 2>/dev/null; then
         echo "error|Session not found: $session_name"
@@ -112,6 +113,7 @@ psm_launch_claude() {
             # successfully created and Claude is running. The only failure is prompt
             # injection, which is secondary to the session lifecycle.
             if ! psm_inject_prompt "$session_name" "$initial_context"; then
+                prompt_flag="|prompt-timeout"
                 echo "warn|Prompt injection failed; session remains registered for manual recovery" >&2
                 echo "warn|Use: tmux attach-session -t '$session_name'" >&2
             fi
@@ -120,6 +122,7 @@ psm_launch_claude() {
             # This prevents the prompt from being delivered while a trust dialog is pending.
             # If the wait fails, keep the session registered and print recovery instructions.
             if ! psm_wait_for_claude_prompt "$session_name"; then
+                prompt_flag="|prompt-timeout"
                 echo "warn|Timed out waiting for Claude prompt; literal context not sent" >&2
                 echo "warn|If Claude is asking whether to trust this folder, answer it in tmux session: $session_name" >&2
                 echo "warn|Then send this prompt yourself: $initial_context" >&2
@@ -133,7 +136,8 @@ psm_launch_claude() {
         fi
     fi
 
-    echo "launched|$session_name"
+    # The status keeps launched|<session> and adds |prompt-timeout when Claude's prompt never appeared; callers read the flag.
+    echo "launched|${session_name}${prompt_flag}"
     return 0
 }
 

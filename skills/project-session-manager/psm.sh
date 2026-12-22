@@ -254,7 +254,13 @@ cmd_review() {
     else
         review_trust=$(psm_review_trust "$repo" "$pr_number" "$pr_info")
     fi
-    review_escalations=$(psm_review_escalations "$pr_info" "$precheck_rc" | sort -u)
+    review_previous_rc=0
+    review_previous=$(psm_review_previous_paths "$repo" "$pr_number") || review_previous_rc=$?
+    review_escalations=$(psm_review_escalations "$pr_info" "$precheck_rc" "${review_previous:-}" | sort -u)
+    if [[ "$review_previous_rc" -ne 0 ]]; then
+        # Renamed files stay unknown without the REST listing: the PR is escalated, not passed as clean.
+        review_escalations+=$'\n'files_unverified
+    fi
     review_decision=$(psm_review_decide "$review_mode" "$review_trust" "$review_escalations")
     IFS='|' read -r review_status review_backend review_note <<< "$review_decision"
     if [[ "$review_status" != "ok" ]]; then
@@ -361,6 +367,7 @@ cmd_review() {
         IFS='|' read -r tmux_status _ <<< "$tmux_result"
 
         if [[ "$tmux_status" == "error" ]]; then
+            session_name=""
             log_warn "Could not create tmux session. Continuing without tmux."
         elif [[ "$tmux_status" == "exists" ]]; then
             log_warn "Tmux session already exists"
@@ -370,8 +377,13 @@ cmd_review() {
             # Launch Claude Code with review context so it starts on the PR task
             if [[ "$no_claude" != "true" ]]; then
                 log_info "Launching Claude Code..."
-                if psm_launch_claude "$session_name" "$context_rel" "$review_claude_args"; then
+                local launch_result launch_status launch_session launch_prompt
+                launch_result=$(psm_launch_claude "$session_name" "$context_rel" "$review_claude_args") || true
+                IFS='|' read -r launch_status launch_session launch_prompt <<< "$launch_result"
+                if [[ "$launch_status" == "launched" && "$launch_prompt" != "prompt-timeout" ]]; then
                     review_started=1
+                else
+                    log_warn "Claude's prompt did not appear for PR #${pr_number}"
                 fi
             fi
         fi

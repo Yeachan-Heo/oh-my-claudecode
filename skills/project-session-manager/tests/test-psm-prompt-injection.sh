@@ -374,6 +374,7 @@ assert_contains "recovery: tmux attach session name" "trust-session" "$result"
 
 # 25. Session reports 'launched|' despite literal prompt timeout (guarded failure)
 assert_contains "launch reports launched| despite literal timeout" "launched|" "$result"
+assert_contains "launch status names the prompt timeout" "launched|trust-session|prompt-timeout" "$result"
 
 # 26. Literal prompt with PSM_SKIP_PERMISSIONS (should bypass trust dialog)
 PSM_SKIP_PERMISSIONS=1
