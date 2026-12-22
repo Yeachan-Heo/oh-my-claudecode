@@ -8,7 +8,6 @@
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 const { ProfileError, loadProfile } = require('./lib/profile.cjs');
 const service = require('./lib/local-service.cjs');
-const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
 
