@@ -1785,20 +1785,20 @@ const WORKER_STARTUP_EVIDENCE_POLICIES: Readonly<
     resubmitBudgetMs: 0,
     engagedPaneRecheckBudgetMs: 0,
   },
-  // opencode and blackbox are interactive panes, so they get the same engaged read-only recheck as codex.
+  // opencode and blackbox have no recorded pane frames, so their engaged recheck budget stays 0 until one is captured.
   opencode: {
     initialBudgetMs: 30_000,
     finalRecheckBudgetMs: 1_000,
     resubmitAttempts: 0,
     resubmitBudgetMs: 0,
-    engagedPaneRecheckBudgetMs: 30_000,
+    engagedPaneRecheckBudgetMs: 0,
   },
   blackbox: {
     initialBudgetMs: 30_000,
     finalRecheckBudgetMs: 1_000,
     resubmitAttempts: 0,
     resubmitBudgetMs: 0,
-    engagedPaneRecheckBudgetMs: 30_000,
+    engagedPaneRecheckBudgetMs: 0,
   },
   // openhands is a one-shot `-t` run, like antigravity.
   openhands: {
