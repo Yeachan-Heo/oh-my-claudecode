@@ -512,6 +512,17 @@ describe("persistent-mode Stop finalize gate on the ultragoal release paths", ()
     expect(out.decision).toBe("block");
     expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
   });
+
+  it("a finalize block on the step-limit release is the Stop's block, with no Stop released text", async () => {
+    const sid = "finalize-step-limit-block";
+    fs.mkdirSync(path.join(PROJECT, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(PROJECT, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    await writeState(sid, { reinforcement_count: 1, max_reinforcements: 1 });
+    const out = json(runHook({ OMC_FINALIZE: "1", OMC_JEV_STOP_PROGRESS: "1" }, sid, { last_assistant_message: "all done" }));
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
+    expect(String(out.reason)).not.toMatch(/Stop released/);
+  });
 });
 
 describe("persistent-mode Stop progress with ultragoal steering", () => {
