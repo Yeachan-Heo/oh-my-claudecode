@@ -208,51 +208,62 @@ Parse `{{ARGUMENTS}}` to determine:
    fi
    ```
 
-4. **Create worktree**:
-   ```bash
-   worktree_path="$HOME/.psm/worktrees/$project_alias/pr-$pr_number"
-
-   # Fetch PR branch
-   cd "$local_path"
-   git fetch origin "pull/$pr_number/head:pr-$pr_number-review"
-
-   # Create worktree
-   git worktree add "$worktree_path" "pr-$pr_number-review"
-   ```
-
-5. **Create session metadata**:
+4. **Create worktree and session metadata** (one block, run under `bash`, not zsh: the library's variable names, such as `path`, are special to zsh):
+   <!-- psm-review-context -->
    ```bash
    PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
    source "$PSM_SKILL_DIR/lib/config.sh"
    source "$PSM_SKILL_DIR/lib/worktree.sh"
-   psm_write_worktree_file "$worktree_path" .psm-session.json cat << EOF
-   {
-     "id": "$project_alias:pr-$pr_number",
-     "type": "review",
-     "project": "$project_alias",
-     "ref": "pr-$pr_number",
-     "branch": "<head_branch>",
-     "base": "<base_branch>",
-     "created_at": "$(date -Iseconds)",
-     "tmux_session": "psm_${project_alias}_pr-$pr_number",
-     "worktree_path": "$worktree_path",
-     "source_repo": "$local_path",
-     "github": {
-       "pr_number": $pr_number,
-       "pr_title": "<title>",
-       "pr_author": "<author>",
-       "pr_url": "<url>"
-     },
-     "state": "active"
-   }
+
+   psm_review_context() {
+     worktree_path="$HOME/.psm/worktrees/$project_alias/pr-$pr_number"
+     local created=0
+
+     # Stop when the worktree already exists: it may hold the user's work. Only a worktree
+     # that this call creates may be discarded below.
+     if [[ -e "$worktree_path" ]]; then
+       echo "error|Worktree already exists: $worktree_path"
+       return 1
+     fi
+
+     cd "$local_path" || return 1
+     git fetch origin "pull/$pr_number/head:pr-$pr_number-review" || return 1
+     git worktree add "$worktree_path" "pr-$pr_number-review" || return 1
+     created=1
+
+     psm_write_worktree_file "$worktree_path" .psm-session.json cat << EOF
+     {
+       "id": "$project_alias:pr-$pr_number",
+       "type": "review",
+       "project": "$project_alias",
+       "ref": "pr-$pr_number",
+       "branch": "<head_branch>",
+       "base": "<base_branch>",
+       "created_at": "$(date -Iseconds)",
+       "tmux_session": "psm_${project_alias}_pr-$pr_number",
+       "worktree_path": "$worktree_path",
+       "source_repo": "$local_path",
+       "github": {
+         "pr_number": $pr_number,
+         "pr_title": "<title>",
+         "pr_author": "<author>",
+         "pr_url": "<url>"
+       },
+       "state": "active"
+     }
    EOF
+     local rc=$?
+     if [[ $rc -eq 3 && $created -eq 1 ]]; then
+       psm_discard_new_worktree "$local_path" "$worktree_path" || echo "Could not remove $worktree_path; delete it by hand"
+     fi
+     return $rc
+   }
+
+   psm_review_context
    rc=$?
-   if [[ $rc -eq 3 ]]; then
-     psm_discard_new_worktree "$local_path" "$worktree_path" || echo "Could not remove $worktree_path; delete it by hand"
-   fi
    ```
 
-   Exit code 3 means the worktree has a link or a file where PSM writes; nothing was written, and the fresh worktree was discarded above. Stop the review there: do not run steps 6 to 8, and do not write `.psm-session.json` by any other method (no `cat >`, `tee` or `echo >`). Any other non-zero code stops the flow in the same way.
+   Exit code 3 means a directory sits where `.psm-session.json` must go. Nothing was written, and the worktree this call created was discarded above. Exit code 1 from the first check means a worktree already exists; exit code 1 from fetch or add means the worktree was not created. Any non-zero code stops the review here: do not run steps 6 to 8, and do not write `.psm-session.json` by any other method (no `cat >`, `tee` or `echo >`).
 
 6. **Update sessions registry**:
    ```bash

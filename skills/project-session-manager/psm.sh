@@ -61,24 +61,24 @@ psm_validate_worktree_result() {
         [[ "$remainder" == *"|"* ]] || break
         remainder="${remainder#*|}"
     done
-    local status="${fields[0]}"
+    local result_status="${fields[0]}"
     local count="${#fields[@]}"
-    local path="${fields[1]:-}"
+    local result_path="${fields[1]:-}"
     local branch="${fields[2]:-}"
-    case "$status" in
+    case "$result_status" in
         created|exists)
             # Required fields must be present and not whitespace-only, or the caller
             # could launch tmux in an empty/unusable working directory.
             case "$schema" in
                 pr)
-                    if [[ "$count" -ne 2 ]] || [[ "$path" =~ ^[[:space:]]*$ ]]; then
-                        log_error "Malformed worktree result: invalid $status record"
+                    if [[ "$count" -ne 2 ]] || [[ "$result_path" =~ ^[[:space:]]*$ ]]; then
+                        log_error "Malformed worktree result: invalid $result_status record"
                         return 1
                     fi
                     ;;
                 branched)
-                    if [[ "$count" -ne 3 ]] || [[ "$path" =~ ^[[:space:]]*$ ]] || [[ "$branch" =~ ^[[:space:]]*$ ]]; then
-                        log_error "Malformed worktree result: invalid $status record"
+                    if [[ "$count" -ne 3 ]] || [[ "$result_path" =~ ^[[:space:]]*$ ]] || [[ "$branch" =~ ^[[:space:]]*$ ]]; then
+                        log_error "Malformed worktree result: invalid $result_status record"
                         return 1
                     fi
                     ;;
@@ -226,7 +226,7 @@ cmd_review() {
         alias=$(echo "$repo" | tr '/' '-')
     fi
 
-    # Determine local path
+    # Determine the local checkout
     if [[ -z "$local_path" || ! -d "$local_path" ]]; then
         # Clone if needed
         local_path="${HOME}/Workspace/$(basename "$repo")"
@@ -409,7 +409,7 @@ cmd_fix() {
         alias=$(echo "$repo" | tr '/' '-')
     fi
 
-    # Determine local path
+    # Determine the local checkout
     if [[ -z "$local_path" || ! -d "$local_path" ]]; then
         local_path="${HOME}/Workspace/$(basename "${repo:-$alias}")"
         if [[ ! -d "$local_path" ]]; then

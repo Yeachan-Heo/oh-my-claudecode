@@ -5,22 +5,23 @@
 # Returns 0 if valid, 1 if invalid
 # Usage: validate_worktree_path <path>
 validate_worktree_path() {
-    local path="$1"
+    # Not named `path`: zsh binds that name to PATH, and this library is sourced by bash only.
+    local wt_path="$1"
     local worktree_root
     worktree_root=$(psm_get_worktree_root 2>/dev/null) || return 1
 
     # Path must exist and be a directory
-    if [[ ! -d "$path" ]]; then
+    if [[ ! -d "$wt_path" ]]; then
         return 1
     fi
 
     # Resolve to absolute paths for comparison
     local abs_path abs_root
-    abs_path=$(cd "$path" 2>/dev/null && pwd) || return 1
+    abs_path=$(cd "$wt_path" 2>/dev/null && pwd) || return 1
     abs_root=$(cd "$worktree_root" 2>/dev/null && pwd) || return 1
 
     # Check path is under root and doesn't contain ..
-    if [[ "$abs_path" != "$abs_root"/* ]] || [[ "$path" == *".."* ]]; then
+    if [[ "$abs_path" != "$abs_root"/* ]] || [[ "$wt_path" == *".."* ]]; then
         echo "error|Invalid worktree path: not under PSM root" >&2
         return 1
     fi
@@ -275,8 +276,18 @@ psm_discard_new_worktree() {
     validate_worktree_path "$worktree_path" || return 1
 
     cd "$local_repo" || return 1
-    git worktree remove --force "$worktree_path" >/dev/null 2>&1 || rm -rf -- "$worktree_path" || return 1
-    git worktree prune >/dev/null 2>&1 || true
+    if ! git worktree remove --force "$worktree_path" >/dev/null 2>&1; then
+        rm -rf -- "$worktree_path" || return 1
+        # Forget only this worktree's administrative entry. `git worktree prune` would also
+        # drop the entries of other worktrees whose directories are temporarily missing.
+        local admin_dir
+        for admin_dir in "$(git rev-parse --git-common-dir)"/worktrees/*; do
+            [[ -f "$admin_dir/gitdir" ]] || continue
+            if [[ "$(<"$admin_dir/gitdir")" == "${worktree_path}/.git" ]]; then
+                rm -rf -- "$admin_dir"
+            fi
+        done
+    fi
 
     echo "removed|$worktree_path"
     return 0

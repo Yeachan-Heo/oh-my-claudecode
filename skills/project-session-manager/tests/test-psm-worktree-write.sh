@@ -360,6 +360,108 @@ assert_equals "discard outside the root returns 1" "1" "$rc"
 assert_equals "discard outside the root keeps the directory" "keep" "$(cat "${outside_root}/keep.txt")"
 
 echo ""
+echo "=== library and entry script bind no zsh-special names ==="
+
+# `local path` binds PATH and `local status` binds the read-only status parameter in zsh.
+zsh_bound_hits="$(cd "${SCRIPT_DIR}/.." && grep -rnE '(local|declare|typeset)[[:space:]]+([^;#]*[[:space:]])?(path|status|cdpath|fpath|manpath)([[:space:]=]|$)' psm.sh lib || true)"
+assert_equals "psm.sh and lib declare no path, status, cdpath, fpath or manpath" "" "$zsh_bound_hits"
+
+# Writes a PR repo whose head holds .psm-session.json as a directory, and a clone of it.
+# Prints the clone path.
+make_context_fixture() {
+    local case_dir="$1"
+    local origin="${case_dir}/origin.git"
+    local seed="${case_dir}/seed"
+    local repo="${case_dir}/local"
+
+    git init -q --bare -b main "$origin"
+    git init -q -b main "$seed"
+    echo '{"name":"demo"}' > "${seed}/package.json"
+    git -C "$seed" add package.json
+    git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m base
+    git -C "$seed" push -q "$origin" main
+    git -C "$seed" checkout -q -b pr
+    mkdir -p "${seed}/.psm-session.json"
+    echo keep > "${seed}/.psm-session.json/keep"
+    git -C "$seed" add .psm-session.json
+    git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m pr
+    git -C "$seed" push -q "$origin" HEAD:refs/pull/1/head
+
+    git clone -q "$origin" "$repo"
+    echo "$repo"
+}
+
+# Runs the review block of SKILL.md (marked <!-- psm-review-context -->) for project demo and
+# PR 1 with the given HOME. Sets BLOCK_RC to its exit status and BLOCK_OUT to its output.
+run_context_block() {
+    local case_dir="$1" home="$2" repo="$3"
+    local skill_md="${SCRIPT_DIR}/../SKILL.md"
+    local script="${case_dir}/review-block.sh"
+    {
+        echo "project_alias=demo"
+        echo "pr_number=1"
+        echo "local_path=\"${repo}\""
+        echo "source \"${SCRIPT_DIR}/../lib/config.sh\""
+        echo "psm_init >/dev/null"
+        awk '
+            /^ *<!-- psm-review-context -->$/ { armed = 1; next }
+            armed && /^ *```bash$/ { inside = 1; armed = 0; next }
+            inside && /^ *```$/ { exit }
+            inside { sub(/^   /, ""); print }
+        ' "$skill_md" | sed "s|<skill directory>|${SCRIPT_DIR}/..|"
+        echo 'exit "$rc"'
+    } > "$script"
+    BLOCK_RC=0
+    BLOCK_OUT="$(HOME="$home" bash "$script" 2>&1)" || BLOCK_RC=$?
+}
+
+echo ""
+echo "=== review block: an existing worktree is kept ==="
+
+case_dir="$(new_case "context-existing")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+wt="${home}/.psm/worktrees/demo/pr-1"
+mkdir -p "$home"
+git -C "$repo" worktree add -q "$wt" -b user-work
+echo mine > "${wt}/user-work.txt"
+
+run_context_block "$case_dir" "$home" "$repo"
+assert_equals "existing worktree: block stops with 1" "1" "$BLOCK_RC"
+assert_contains "existing worktree: block names it" "Worktree already exists" "$BLOCK_OUT"
+assert_equals "existing worktree: user file is kept" "mine" "$(cat "${wt}/user-work.txt")"
+
+echo ""
+echo "=== review block: a failed add discards nothing ==="
+
+case_dir="$(new_case "context-add-fails")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "${home}/.psm/worktrees"
+echo blocker > "${home}/.psm/worktrees/demo"
+
+run_context_block "$case_dir" "$home" "$repo"
+assert_equals "failed add: block stops with 1" "1" "$BLOCK_RC"
+assert_equals "failed add: nothing is removed" "0" "$(printf '%s\n' "$BLOCK_OUT" | grep -c '^removed|')"
+
+echo ""
+echo "=== review block: refused new worktree is discarded, other worktrees keep their entries ==="
+
+case_dir="$(new_case "context-discard")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "$home"
+other="${home}/.psm/worktrees/demo/other"
+git -C "$repo" worktree add -q "$other" -b other-work
+rm -rf "$other"
+
+run_context_block "$case_dir" "$home" "$repo"
+assert_equals "refused new worktree: block returns 3" "3" "$BLOCK_RC"
+assert_equals "refused new worktree is removed" "missing" "$(kind_of "${home}/.psm/worktrees/demo/pr-1")"
+assert_contains "refused new worktree: discard reports removal" "removed|" "$BLOCK_OUT"
+assert_contains "missing other worktree keeps its registration" "$other" "$(git -C "$repo" worktree list --porcelain)"
+
+echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
 
 if (( FAIL > 0 )); then
