@@ -213,6 +213,25 @@ describe("rollbackToCheckpoint", () => {
     expect(git(dir, ["status", "--porcelain"])).toBe("");
   });
 
+  it("restores the snapshot under any inherited pathspec environment", () => {
+    for (const name of ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"]) {
+      const dir = makeRepo();
+      const id = createCheckpoint(dir, `rollback under ${name}`);
+      writeFileSync(join(dir, "base.txt"), "v2-broken\n");
+      writeFileSync(join(dir, "generated.txt"), "junk\n");
+      const previous = process.env[name];
+      process.env[name] = "1";
+      try {
+        rollbackToCheckpoint(dir, id, true);
+        expect(readFileSync(join(dir, "base.txt"), "utf8")).toBe("v1\n");
+        expect(existsSync(join(dir, "generated.txt"))).toBe(false);
+      } finally {
+        if (previous === undefined) delete process.env[name];
+        else process.env[name] = previous;
+      }
+    }
+  });
+
   it("refuses to discard uncommitted changes without force", () => {
     const dir = makeRepo();
     const id = createCheckpoint(dir, "safe point");

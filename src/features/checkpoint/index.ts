@@ -70,7 +70,7 @@ function git(args: readonly string[], options: GitOptions = {}): string {
 }
 
 /**
- * The environment for every git call that takes a user-supplied path or an exclusion name. Each inherited pathspec
+ * The environment for every git call that takes a path or a pathspec. Each inherited pathspec
  * variable changes how git reads those names: GIT_LITERAL_PATHSPECS turns the `:(exclude)` magic into plain text,
  * GIT_ICASE_PATHSPECS matches case variants that no magic overrides, and GIT_GLOB_PATHSPECS and GIT_NOGLOB_PATHSPECS
  * make `check-ignore` refuse the path. All four are dropped; the names are passed as they are.
@@ -353,6 +353,10 @@ export function rollbackToCheckpoint(cwd: string, checkpointId: string, force = 
     );
   }
 
-  git(["restore", "--source", full, "--staged", "--worktree", ":/"], { cwd: toplevel });
+  // `:/` is a pathspec: GIT_LITERAL_PATHSPECS would read it as a literal file name and the restore would match nothing.
+  git(["restore", "--source", full, "--staged", "--worktree", ":/"], {
+    cwd: toplevel,
+    env: pathspecFreeEnv(process.env),
+  });
   git(["clean", "-fd"], { cwd: toplevel });
 }
