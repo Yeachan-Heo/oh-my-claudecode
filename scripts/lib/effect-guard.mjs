@@ -64,6 +64,8 @@ const WRITE_VERBS = new Set(['tee', 'cp', 'touch', 'truncate', 'sed', 'perl', 'p
 const PREFIX_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'command', 'builtin']);
 /** The prefixes whose option words (`command -v`, `time -p`) stand before the command word. */
 const OPTION_PREFIXES = new Set(['command', 'builtin', 'time']);
+/** The commands that run another command: the options and numbers after them (`nice -n 5`, `timeout 60`) stand before it. */
+const WRAPPER_PREFIXES = new Set(['sudo', 'env', 'nohup', 'nice', 'timeout']);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const SHELL_WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'eval']);
 /** Text that names an `.omc` directory or the effect journal directory. */
@@ -86,23 +88,45 @@ function readWord(word, dir) {
   return /[$`]|^~/.test(expanded) ? undefined : expanded;
 }
 
-/** The value of a word of a shell text: quotes removed, expansions as written; the written text when the word does not decode. */
-function wordOf(word, src) {
+/**
+ * The value of a word of a shell text: quotes removed, expansions as written; the written text when the word does not decode.
+ * A PowerShell word keeps its backslashes (PowerShell has no escape character) and reads each one as a path separator `/`.
+ */
+function wordOf(word, src, powershell) {
+  if (powershell) return src.slice(word.start, word.end).replace(/^(["'])([\s\S]*)\1$/, '$2').replace(/\\/g, '/');
   return decodedWordValue(word, src) ?? src.slice(word.start, word.end);
 }
 
-/** A simple command: its words without the reserved words, assignments and option words before the command word, and its redirections. */
+/** The name of a command word without its directory: `/bin/rm` is `rm`. */
+function commandName(word) {
+  return word.replace(/^.*[\\/]/, '').toLowerCase();
+}
+
+/**
+ * A simple command: its words without the reserved words, assignments and option words before the command word, and its redirections.
+ * A wrapper (`sudo`, `env`, `nohup`, `nice`, `timeout 60`) and the options and numbers after it are set aside: the command it runs is the verb.
+ */
 function commandAt(words, targets) {
   let k = 0;
+  let wrapped = false;
   while (k < words.length) {
     const word = words[k];
+    if (wrapped && (word.startsWith('-') || /^\d/.test(word))) {
+      k += 1;
+      continue;
+    }
+    if (WRAPPER_PREFIXES.has(commandName(word))) {
+      wrapped = true;
+      k += 1;
+      continue;
+    }
     const option = k > 0 && OPTION_PREFIXES.has(words[k - 1]) && word.startsWith('-');
     if (!PREFIX_WORDS.has(word) && !ASSIGNMENT.test(word) && !option) break;
     k += 1;
   }
   const rest = words.slice(k);
   return {
-    verb: (rest[0] ?? '').toLowerCase(),
+    verb: commandName(rest[0] ?? ''),
     args: rest.slice(1),
     values: [...rest, ...targets.map((target) => target.value)],
     targets,
@@ -110,12 +134,12 @@ function commandAt(words, targets) {
 }
 
 /** The simple commands of one shell text, in source order. A here-document body is not in the tokens, so it is not a command. */
-function simpleCommands(src, tokens) {
+function simpleCommands(src, tokens, powershell) {
   const commands = [];
   let words = [];
   let targets = [];
   const flush = () => {
-    if (words.length > 0 || targets.length > 0) commands.push(commandAt(words.map((word) => wordOf(word, src)), targets));
+    if (words.length > 0 || targets.length > 0) commands.push(commandAt(words.map((word) => wordOf(word, src, powershell)), targets));
     words = [];
     targets = [];
   };
@@ -127,7 +151,7 @@ function simpleCommands(src, tokens) {
       if (HEREDOC_OPERATORS.has(token.value)) continue;
       const target = tokens[i + 1];
       if (target?.type === 'word') {
-        targets.push({ op: token.value, value: wordOf(target, src) });
+        targets.push({ op: token.value, value: wordOf(target, src, powershell) });
         i += 1;
       }
     } else if (token.type === 'op') {
@@ -142,7 +166,7 @@ function simpleCommands(src, tokens) {
  * The simple commands a shell text runs, in source order: those of the text, then those of each command substitution, process
  * substitution, backquote and `sh -c` or `eval` script in it. A here-document body is data, not a command.
  */
-function commandsOf(command) {
+function commandsOf(command, powershell) {
   const commands = [];
   const texts = [command];
   for (let i = 0; i < texts.length && i < MAX_SHELL_TEXTS; i += 1) {
@@ -154,7 +178,7 @@ function commandsOf(command) {
       if (part.kind === 'cmdsub' || part.kind === 'procsub') texts.push(src.slice(part.start + 2, part.closed ? part.end - 1 : part.end));
       else if (part.kind === 'backtick') texts.push(part.text);
     });
-    for (const c of simpleCommands(src, tokens)) {
+    for (const c of simpleCommands(src, tokens, powershell)) {
       commands.push(c);
       if (!SHELL_WRAPPERS.has(c.verb)) continue;
       const at = c.args.indexOf('-c');
@@ -165,9 +189,21 @@ function commandsOf(command) {
   return commands;
 }
 
-/** Whether a command writes a file: a write verb, or a redirection that writes (`>`, `>>`, `>|`, `&>`). */
+/** Whether a command writes a file: a write verb, or a redirection to a file. */
 function isWrite(c) {
-  return WRITE_VERBS.has(c.verb) || c.targets.some((target) => target.op.includes('>'));
+  return WRITE_VERBS.has(c.verb) || c.targets.some(isFileRedirection);
+}
+
+/** A redirection that writes a file (`>`, `>>`, `>|`, `&>`). A redirection to a descriptor (`>&1`, `2>&1`, `>&-`) or to /dev/null writes none. */
+function isFileRedirection(target) {
+  if (!target.op.includes('>')) return false;
+  if (target.op === '>&' && /^(\d+|-)$/.test(target.value)) return false;
+  return target.value !== '/dev/null';
+}
+
+/** Whether a command removes, moves or renames a path: a removal verb, or `xargs` or `find` given one as an argument (`find . -exec rm`). */
+function isRemoval(c) {
+  return REMOVAL_VERBS.has(c.verb) || ((c.verb === 'xargs' || c.verb === 'find') && c.args.some((arg) => REMOVAL_VERBS.has(commandName(arg))));
 }
 
 /** The subcommand of a git command: its first word that is not an option or the value of `-C` or `-c`. */
@@ -212,7 +248,7 @@ function shellScope(command, commands, baseDir) {
         else dirs.push(resolve(cwd, next));
       }
     }
-    const removes = REMOVAL_VERBS.has(c.verb);
+    const removes = isRemoval(c);
     const writes = isWrite(c);
     textRemoves = textRemoves || removes || (c.verb === 'git' && gitSubcommand(c) === 'clean');
     textWrites = textWrites || writes;
@@ -223,17 +259,21 @@ function shellScope(command, commands, baseDir) {
   return { dirs, unknown: unknown || (cdUnreadable && touchesState) };
 }
 
-/** The absolute paths a shell text names: each word resolved against every directory the text runs in, with $HOME, $PWD and ~ read. */
-function shellCandidates(commands, dirs) {
+/**
+ * The absolute paths a shell text names: the words of its commands and the path-like tokens of the whole text (a quoted script, a
+ * here-document body or a `bash -lc` string is read as text), each resolved against every directory the text runs in, with $HOME,
+ * $PWD and ~ read. A PowerShell path reads each `\` as `/`. A value the guard cannot read names no path.
+ */
+function shellCandidates(command, commands, dirs, powershell) {
+  const values = [...commands.flatMap((c) => c.values), ...shellTokens(command)];
   const paths = [];
-  for (const c of commands) {
-    for (const value of c.values) {
-      const token = value.replace(/\/\*+$/, '').replace(/\/+$/, '');
-      if (token === '') continue;
-      for (const dir of dirs) {
-        const word = readWord(token, dir);
-        if (word !== undefined) paths.push(resolve(dir, word));
-      }
+  for (const value of values) {
+    const text = powershell ? value.replace(/\\/g, '/') : value;
+    const token = text.replace(/\/\*+$/, '').replace(/\/+$/, '');
+    if (token === '') continue;
+    for (const dir of dirs) {
+      const word = readWord(token, dir);
+      if (word !== undefined) paths.push(resolve(dir, word));
     }
   }
   return paths;
@@ -397,7 +437,7 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
  * The denial for a call the rules file covers, or undefined when the call may run. A guarded call while the rules file
  * cannot be read is denied: a policy that cannot be read must not be mistaken for a policy that does not exist.
  * The guard is on while effect state exists: the rules file or the journal of the state root, or of a `.omc` directory that the
- * call names. A shell call names the paths of its tokens resolved against baseDir and against each cd, pushd, Set-Location and git -C
+ * call names. A shell call names the paths of its words and of every token of its text, resolved against baseDir and against each cd, pushd, Set-Location and git -C
  * target of the same command. While the guard is on it also refuses a removal of the `.omc` directory or of its state, a whole-tree
  * cleanup, a removal, move or write through a value the guard cannot read, and a directory change through one on the same line as a
  * removal, a move, a git clean or a write under `.omc`. Without state it refuses none of these, so a
@@ -412,9 +452,10 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
 export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const rulesPath = join(omcRoot, EFFECT_ACCEPT_RULES_FILE);
-  const commands = SHELL_TOOLS.has(toolName) && typeof input.command === 'string' ? commandsOf(input.command) : undefined;
+  const powershell = toolName === 'PowerShell';
+  const commands = SHELL_TOOLS.has(toolName) && typeof input.command === 'string' ? commandsOf(input.command, powershell) : undefined;
   const scope = commands === undefined ? undefined : shellScope(input.command, commands, baseDir);
-  const shellPaths = scope === undefined ? undefined : shellCandidates(commands, scope.dirs);
+  const shellPaths = scope === undefined ? undefined : shellCandidates(input.command, commands, scope.dirs, powershell);
   const paths = shellPaths ?? mutationTargets(toolName, input, baseDir).map((value) => resolvedTarget(value, baseDir));
   const stateRoots = stateRootsOf(omcRoot, paths);
   const enabled = stateRoots.some((root) => hasEffectState(root));

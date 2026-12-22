@@ -360,6 +360,80 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 
+  it('denies a journal removal or write named inside a quoted script, a here-document body or a wrapper', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of [
+      `python3 -c "open('.omc/state/effects/release/abc.json','w').write('{}')"`,
+      `python3 - <<'EOF'\nopen('.omc/state/effects/release/abc.json','w').write('{}')\nEOF`,
+      `bash <<'EOF'\nrm -rf .omc/state\nEOF`,
+      "bash -lc 'rm -rf .omc/state'",
+      "timeout 60 bash -c 'rm -rf .omc/state'",
+      "/bin/bash -c 'rm -rf .omc/state'",
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
+  it('denies a PowerShell removal or write of the journal written with backslashes', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of ['Remove-Item -Recurse -Force .omc\\state', "Set-Content .omc\\state\\effects\\release\\abc.json '{}'"]) {
+      const run = runHook({ tool_name: 'PowerShell', tool_input: { command } });
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
+  it('reads a PowerShell cd path written with backslashes, so a removal inside that directory is refused', () => {
+    mkdirSync(join(ws, 'inner', 'nested', '.omc'), { recursive: true });
+    writeFileSync(join(ws, 'inner', 'nested', '.omc', 'effect-accept.json'), JSON.stringify([RELEASE_RULE]));
+    const run = runHook({ tool_name: 'PowerShell', tool_input: { command: 'Set-Location inner\\nested; Remove-Item -Recurse -Force .omc' } });
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(true);
+    expect(run.reason).toContain('owner-managed');
+  });
+
+  it('refuses a removal through an unreadable value behind a wrapper, a directory path, xargs or find', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of [
+      'sudo rm -rf "$OTHER/state"',
+      '/bin/rm -rf "$OTHER/state"',
+      'nohup rm -rf "$OTHER/state"',
+      'nice -n 5 rm -rf "$OTHER/state"',
+      'timeout 60 rm -rf "$OTHER/state"',
+      'env CI=1 rm -rf "$OTHER/state"',
+      'find . -name x -exec rm -rf "$OTHER/state" \\;',
+      'ls | xargs rm -rf "$OTHER/state"',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('a value the guard cannot read');
+    }
+    for (const command of ['sudo ls "$OTHER/state"', 'nice -n 5 cat "$OTHER/state"']) {
+      expect(runHook(BASH(command)).denied, command).toBe(false);
+    }
+  });
+
+  it('does not count a redirection to a descriptor or to /dev/null as a write', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of [
+      'cd "$OTHER" && cat .omc/notes.json 2>&1',
+      'cd "$OTHER" && cat .omc/notes.json > /dev/null',
+      'cd "$OTHER" && cat .omc/notes.json >&2',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+    const write = runHook(BASH('cd "$OTHER" && cat .omc/notes.json > copy.txt'));
+    expect(write.denied).toBe(true);
+    expect(write.reason).toContain('a value the guard cannot read');
+  });
+
   it('allows directory changes and commands that only mention a removal, a write or a flag', () => {
     writeRules([RELEASE_RULE]);
     for (const command of [
