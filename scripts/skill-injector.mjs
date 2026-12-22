@@ -222,6 +222,11 @@ function topOfMindRequested() {
 // The blocks of one additionalContext field are joined with this separator.
 const CONTEXT_SEPARATOR = '\n\n';
 
+// The host field of one additionalContext is HOST_LIMIT of lib/top-of-mind.mjs. With the top-of-mind switch on, the media
+// step keeps TOP_OF_MIND_RESERVE_CHARS free (the default size of that block), so long transcripts cannot squeeze it out.
+const CONTEXT_CHARS = 9500;
+const TOP_OF_MIND_RESERVE_CHARS = 4000;
+
 // A failing top-of-mind block must not take the learned skills down with it.
 async function topOfMindContextFor(data, reservedChars) {
   try {
@@ -253,7 +258,9 @@ async function main() {
     // One additionalContext: the top-of-mind block first, then the learned skills and the media context. The host caps
     // the field, so the block gets the room that the other two leave.
     const learned = await learnedSkillsContext(data).catch(() => '');
-    const media = (mediaOn ? await mediaContextOf(data) : null) || '';
+    const learnedUsed = learned ? learned.length + CONTEXT_SEPARATOR.length : 0;
+    const topReserved = topOfMindOn ? TOP_OF_MIND_RESERVE_CHARS + CONTEXT_SEPARATOR.length : 0;
+    const media = (mediaOn ? await mediaContextOf(data, CONTEXT_CHARS - learnedUsed - topReserved) : null) || '';
     const rest = [learned, media].filter(Boolean).join(CONTEXT_SEPARATOR);
     const topOfMind = topOfMindOn
       ? await topOfMindContextFor(data, rest ? rest.length + CONTEXT_SEPARATOR.length : 0)
@@ -276,11 +283,13 @@ async function main() {
   }
 }
 
-async function mediaContextOf(data) {
+// The media text stays within maxChars; a failure is logged and contributes nothing.
+async function mediaContextOf(data, maxChars) {
   try {
     const { mediaContext } = await import('./lib/media-understanding.mjs');
-    return await mediaContext(data);
-  } catch {
+    return await mediaContext(data, maxChars);
+  } catch (error) {
+    console.error(`[omc media] ${error instanceof Error ? error.message : String(error)}`);
     return null;
   }
 }
