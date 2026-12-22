@@ -117,6 +117,8 @@ describe('computer guard (PreToolUse, opt-in OMC_COMPUTER=1)', () => {
     expect(computerGuardReason(preToolUse(CUA_TYPE_CHARS, { text: GITHUB_TOKEN }))).not.toBeNull();
     expect(computerGuardReason(preToolUse(CUA_SET_VALUE, { value: GITHUB_TOKEN }))).not.toBeNull();
     expect(computerGuardReason(preToolUse(CUA_SET_VALUE, { value: 'hello world' }))).toBeNull();
+    expect(computerGuardReason(preToolUse('mcp__cua__paste', { text: GITHUB_TOKEN }))).not.toBeNull();
+    expect(computerGuardReason(preToolUse(CUA_LAUNCH, { name: 'Keeper' }))).not.toBeNull();
   });
 
   it('denies a terminal by a short name, a path, a .exe name, or a long name or bundle id', () => {
@@ -310,6 +312,8 @@ describe('computer failure note (PostToolUseFailure, opt-in OMC_COMPUTER=1)', ()
   it('names a window that was not found and a missing permission', () => {
     expect(computerFailureNote(CUA_FAILURE, '{"code":"window_not_found"}')).toContain('window was not found');
     expect(computerFailureNote(CUA_FAILURE, '{"code":"accessibility_permission_denied"}')).toContain('permission was denied');
+    expect(computerFailureNote(CUA_FAILURE, '{"code":"window_target_not_found"}')).toContain('window was not found');
+    expect(computerFailureNote(CUA_FAILURE, 'permission denied: screen recording')).toContain('permission was denied');
   });
 
   it('adds nothing for other errors and for tools that are not computer-use tools', () => {

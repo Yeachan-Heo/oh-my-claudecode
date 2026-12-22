@@ -12,14 +12,15 @@ import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 // Matched as a substring of the lower-case application name: terminals and password managers with long names.
 export const DENIED_APPS = [
   'terminal', 'konsole', 'xterm', 'kitty', 'alacritty', 'tilix', 'terminator', 'wezterm', 'iterm', 'powershell', 'ghostty', 'ptyxis',
-  'urxvt', 'org.gnome.console', 'bitwarden', 'keepass', '1password', 'lastpass', 'dashlane', 'enpass',
+  'urxvt', 'org.gnome.console', 'gnome-console', 'windowsterminal', 'bitwarden', 'keepass', 'keeper', '1password', 'onepassword',
+  'agilebits', 'lastpass', 'dashlane', 'enpass', 'nordpass', 'roboform', 'protonpass',
 ];
 // Short names: matched only as the whole program name (the last part of the path, without a .exe suffix), so 'foot' does not deny
 // 'footage'.
-export const DENIED_PROGRAMS = ['cmd', 'pwsh', 'foot', 'kgx'];
+export const DENIED_PROGRAMS = ['cmd', 'pwsh', 'foot', 'kgx', 'bash', 'zsh', 'fish', 'sh', 'hyper', 'warp', 'wt'];
 const APP_FIELDS = ['name', 'launch_path', 'bundle_id'];
 // The driver tools that type text, and the fields that hold the text.
-const TEXT_TOOLS = /(?:type_text|type_text_chars|set_value)$/;
+const TEXT_TOOLS = /(?:type_text|type_text_chars|set_value|paste)$/;
 const TEXT_FIELDS = ['text', 'value'];
 
 // The program name of a launch value: quotes, the directory and the .exe suffix are dropped.

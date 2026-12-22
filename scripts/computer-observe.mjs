@@ -12,6 +12,8 @@ export const TREE_BUDGET_BYTES = 12000;
 const TREE_ROW = /^[\s+\-~]*\[\d+\]/;
 const QUOTED = /"(?:[^"\\]|\\.)*"/g;
 const FOCUSED = /\bfocused\b/;
+// The same pattern with a capture group: split() puts the quoted strings at the odd indexes.
+const QUOTED_SPLIT = /("(?:[^"\\]|\\.)*")/;
 
 const bytes = (text) => Buffer.byteLength(text, 'utf8');
 const isTreeText = (text) => text.split('\n').some(line => TREE_ROW.test(line));
@@ -22,6 +24,21 @@ const marker = (omitted) => `[tree trimmed: ${omitted} lines omitted]`;
 // Added to a focused row that is cut on its own, when the focused rows alone exceed the budget.
 const ROW_MARK = ' [focused row trimmed]';
 
+// A row cut by shortening its quoted values, the longest first, so the bare word `focused` outside the quotes stays. The text
+// outside the quotes is kept. The result may still be longer than `allowed`; the caller then cuts the row.
+function shrinkRow(line, allowed) {
+  const parts = line.split(QUOTED_SPLIT);
+  const quoted = parts.flatMap((part, index) => (index % 2 === 1 ? [index] : [])).sort((a, b) => parts[b].length - parts[a].length);
+  for (const index of quoted) {
+    const excess = bytes(parts.join('')) - allowed;
+    if (excess <= 0) break;
+    const inner = parts[index].slice(1, -1);
+    const room = bytes(inner) - excess;
+    parts[index] = `"${room > bytes('…') ? `${cutToBytes(inner, room - bytes('…'))}…` : ''}"`;
+  }
+  return parts.join('');
+}
+
 // The longest prefix of the text that fits the budget in bytes, cut at a character boundary.
 function cutToBytes(text, budget) {
   let low = 0;
@@ -31,6 +48,10 @@ function cutToBytes(text, budget) {
     if (bytes(text.slice(0, mid)) <= budget) low = mid;
     else high = mid - 1;
   }
+  // A cut between the two halves of a surrogate pair leaves a lone surrogate, which encodes as U+FFFD: step back over the pair.
+  const before = text.charCodeAt(low - 1);
+  const after = text.charCodeAt(low);
+  if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) low -= 1;
   return text.slice(0, low);
 }
 
@@ -80,22 +101,31 @@ function trimFocusedRows(lines, focused, budget) {
   const slotOf = (keep) => Math.floor((budget - (headOf(keep) ? bytes(headOf(keep)) + 1 : 0)) / keep);
   let keep = focused.length;
   while (keep > 0 && slotOf(keep) < bytes(ROW_MARK) + 2) keep -= 1;
+  if (keep === 0) {
+    // No focused row fits next to the marker: the marker alone is kept, and nothing when the marker does not fit either.
+    const alone = marker(lines.length);
+    return bytes(alone) <= budget ? alone : '';
+  }
   const head = headOf(keep);
-  const slot = keep > 0 ? slotOf(keep) : 0;
+  const slot = slotOf(keep);
   const rows = focused.slice(0, keep).map((index) => fitRow(lines[index], slot));
   return (head ? [head, ...rows] : rows).join('\n');
 }
 
-// The row, or its first part with ROW_MARK, in at most `slot` bytes counting its newline.
+// The row, with its quoted values shortened, or else its first part with ROW_MARK, in at most `slot` bytes counting its newline.
 function fitRow(line, slot) {
   if (bytes(line) + 1 <= slot) return line;
+  const shrunk = shrinkRow(line, slot - 1);
+  if (bytes(shrunk) + 1 <= slot) return shrunk;
   return cutToBytes(line, slot - 1 - bytes(ROW_MARK)) + ROW_MARK;
 }
 
-// The driver's error codes for a missing window and for a permission that is not granted.
+// The driver's failure texts for a missing window and for a permission that is not granted: the structured codes of the
+// qwen-cua-driver fork (window_target_not_found, window_id_not_found, px_window_not_found), and permission_denied with its
+// accessibility, screen recording and tcc forms. Upstream trycua/cua also says "... is stale or no longer running".
 const FAILURE_NOTES = [
-  [/window_not_found/, 'Computer use: the window was not found. List the windows again before acting.'],
-  [/permission_denied/, 'Computer use: permission was denied. Grant the accessibility or screen recording permission, or the permission mode the driver needs, then retry.'],
+  [/\b(?:px_)?window(?:_id|_target)?_not_found\b|no longer running/i, 'Computer use: the window was not found. List the windows again before acting.'],
+  [/permission[ _]denied/i, 'Computer use: permission was denied. Grant the accessibility or screen recording permission, or the permission mode the driver needs, then retry.'],
 ];
 
 /**
