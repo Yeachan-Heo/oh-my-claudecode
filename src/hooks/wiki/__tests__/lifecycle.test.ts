@@ -2,7 +2,7 @@
  * Tests for wiki lifecycle operations (OMC_WIKI_HISTORY=1): correct, withdraw, supersede, merge, undo.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fsp from 'fs/promises';
 import fs from 'fs';
 import path from 'path';
@@ -12,7 +12,7 @@ import { queryWiki } from '../query.js';
 import { deletePageUnsafe, listPages, readIndex, readPage, resolvePageReference, writePage } from '../storage.js';
 import { readHistoryRows, sha256Hex } from '../history.js';
 import { ingestKnowledge } from '../ingest.js';
-import { listPageVersions } from '../past-time.js';
+import { listPageVersions, readPastPage } from '../past-time.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 
 const T0 = '2026-01-10T09:00:00.000Z';
@@ -462,7 +462,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     });
 
     expect(fs.existsSync(wikiPath('southeast-university.md'))).toBe(false);
-    expect(readHistoryRows(wiki, 'southeast-university.md').map(row => row.revision)).toEqual([1, 2]);
+    expect(readHistoryRows(wiki, 'southeast-university.md').map(row => row.revision)).toEqual([1, 2, 3]);
     expect(fs.existsSync(path.join(wiki, 'archive', 'southeast-university.md'))).toBe(true);
   });
 
@@ -551,6 +551,65 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(readPage(tempDir, 'old.md')?.frontmatter.superseded_by).toBe('southeast-university.md');
     expect(readPage(tempDir, 'seu.md')?.frontmatter.aliases).toBeUndefined();
     expect(readPage(tempDir, 'seu.md')?.frontmatter.relations).toBeUndefined();
+  });
+
+  it('keeps a merge in the history after its undo, so a read between the merge and the undo finds no version', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-02-01T00:00:00.000Z'));
+      seed('seu.md', 'seu', 'SEU is a university.');
+      seed('southeast-university.md', 'Southeast University', 'The same university.');
+      runWikiLifecycle(tempDir, {
+        action: 'merge',
+        page: 'seu.md',
+        other: 'southeast-university.md',
+        requestId: 'req-merge-time',
+        reason: 'same university',
+      });
+      vi.setSystemTime(new Date('2026-02-20T00:00:00.000Z'));
+      runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-merge-time',
+        requestId: 'req-undo-time',
+        reason: 'merged by mistake',
+      });
+
+      expect(listPageVersions(tempDir, 'southeast-university.md').map(version => version.op)).toContain('merge');
+      expect(readPastPage(tempDir, 'southeast-university.md', { knownAsOf: '2026-02-10T00:00:00.000Z' })?.verdict).not.toBe('value');
+      expect(readPastPage(tempDir, 'southeast-university.md', { knownAsOf: '2026-01-20T00:00:00.000Z' })?.verdict).toBe('value');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a page that an undone correct created, so a read between the correct and its undo still finds it', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-02-01T00:00:00.000Z'));
+      seed('auth.md', 'Auth', 'old text');
+      runWikiLifecycle(tempDir, {
+        action: 'correct',
+        page: 'auth.md',
+        title: 'Auth v2',
+        content: 'new text',
+        expectedRevision: 1,
+        requestId: 'req-correct-time',
+        reason: 'new scope',
+      });
+      vi.setSystemTime(new Date('2026-02-20T00:00:00.000Z'));
+      runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-correct-time',
+        requestId: 'req-undo-correct-time',
+        reason: 'not needed',
+      });
+
+      const read = readPastPage(tempDir, 'auth-v2.md', { knownAsOf: '2026-02-10T00:00:00.000Z' });
+      expect(read?.verdict).toBe('value');
+      expect(read?.page?.content).toContain('new text');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('records the version of a page without an updated line from its creation, not from the time it was read', () => {

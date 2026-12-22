@@ -21,7 +21,6 @@ import {
   readHistoryRows,
   readSnapshotBytes,
   recordedSince,
-  removeSnapshotUnsafe,
   revisionAfterRows,
   sha256Hex,
 } from './history.js';
@@ -432,9 +431,17 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
         throw new Error(`${effect.filename} in the archive changed since ${targetId}; undo refused`);
       }
       if (existsSync(restored)) throw new Error(`a page named ${effect.filename} exists; undo refused`);
+      const page = parseFrontmatter(readFileSync(archived, 'utf-8'));
+      if (!page) throw new Error(`${effect.filename} in the archive cannot be read; undo refused`);
+      // The archive row stays, so a read between the merge and this undo still finds the page archived. The page comes
+      // back as a new version, recorded now.
       steps.push(() => {
-        renameSync(archived, restored);
-        if (effect.revision !== undefined) removeSnapshotUnsafe(wikiDir, effect.filename, effect.revision);
+        writePageUnsafe(root, {
+          filename: effect.filename,
+          frontmatter: { ...page.frontmatter, updated: nowIso() },
+          content: page.content,
+        }, { op: 'undo', requestId: undoRequestId });
+        unlinkSync(archived);
       });
       continue;
     }
@@ -445,8 +452,22 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
       throw new Error(`${filename} changed since ${targetId}; undo refused`);
     }
     if (effect.kind === 'create') {
-      // The created page has no stored versions of its own; versions a name kept from an earlier page stay.
-      steps.push(() => unlinkSync(current));
+      const created = readPage(root, filename);
+      if (!created) throw new Error(`${filename} cannot be read; undo refused`);
+      // The page is kept in the history as it stood until this undo, so a read between the operation and the undo still
+      // finds it. Versions a name kept from an earlier page stay.
+      steps.push(() => {
+        const rows = readHistoryRows(wikiDir, filename);
+        appendSnapshotUnsafe(wikiDir, filename, {
+          revision: created.frontmatter.revision ?? revisionAfterRows(rows),
+          recordedAt: recordedSince(rows, created.frontmatter.created, created.frontmatter.updated),
+          supersededAt: nowIso(),
+          op: 'undo',
+          requestId: undoRequestId,
+          bytes: readFileSync(current),
+        });
+        unlinkSync(current);
+      });
       continue;
     }
     const bytes = readSnapshotBytes(wikiDir, filename, effect.revisionBefore);
