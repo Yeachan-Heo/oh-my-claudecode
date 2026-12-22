@@ -95,8 +95,9 @@ export function checkCoverage(goals, bodies, stored = new Set()) {
   return { kept, uncovered, droppedPositions };
 }
 
-// The stored store merged with this save: positions named again are active with the new quotes; positions the save no longer names are
-// dropped, unless they were active and every quote is older than the carried-before minute. Dismissed rules are removed.
+// The stored store merged with this save: positions named again are active with the new quotes. A position the save does not name keeps its
+// status in an incremental update (carried-before given: the mapper repeats only the new positions), and becomes dropped in a full run.
+// Dismissed rules are removed.
 export function mergeStore(previous, kept, { carriedBefore, dismissed, generatedAt }) {
   const store = { schema: 1, generated_at: generatedAt };
   for (const kind of KINDS) {
@@ -104,8 +105,7 @@ export function mergeStore(previous, kept, { carriedBefore, dismissed, generated
     const positions = kept[kind].map((position) => ({ id: position.id, text: position.text, status: 'active', quotes: position.quotes }));
     for (const old of previous?.[kind] ?? []) {
       if (named.has(old.id)) continue;
-      const carried = Boolean(carriedBefore) && old.status === 'active' && old.quotes.every((quote) => quote.at < carriedBefore);
-      positions.push({ ...old, status: carried ? 'active' : 'dropped' });
+      positions.push({ ...old, status: carriedBefore ? old.status : 'dropped' });
     }
     store[kind] = kind === 'rules' ? positions.filter((rule) => !dismissed.has(rule.id)) : positions;
   }
@@ -125,6 +125,10 @@ function suggestedMarkdown(rules) {
   }
   return `${lines.join('\n')}\n`;
 }
+
+// Dismissed rules are kept with their text: the mapper reads the text to avoid a reworded rule, which gets a new id.
+const dismissedJson = (dismissed) =>
+  `${JSON.stringify([...dismissed].map(([id, text]) => ({ id, text })).sort((a, b) => a.id.localeCompare(b.id)), null, 2)}\n`;
 
 function parseOptions(argv) {
   const { values } = parseArgs({
@@ -157,19 +161,24 @@ export function main(argv, root = process.cwd()) {
   const store = storeDir(root);
   mkdirSync(store, { recursive: true });
   const dismissedFile = join(store, 'dismissed-rules.json');
-  const dismissed = new Set(readJsonIfExists(dismissedFile, []));
+  const storeFile = join(store, 'owner-goals.json');
+  const previous = readJsonIfExists(storeFile, null);
+  const dismissed = new Map(readJsonIfExists(dismissedFile, []).map((rule) => [rule.id, rule.text]));
   const newlyDismissed = values['dismiss-rule'] ?? [];
-  for (const id of newlyDismissed) dismissed.add(id);
+  for (const id of newlyDismissed) {
+    if (dismissed.has(id)) continue;
+    const rule = (previous?.rules ?? []).find((item) => item.id === id);
+    if (!rule) throw new Error(`rule ${id} is not in owner-goals.json; nothing was written`);
+    dismissed.set(id, rule.text);
+  }
 
   if (values.goals === undefined) {
-    writeAtomic(dismissedFile, `${JSON.stringify([...dismissed].sort(), null, 2)}\n`);
-    return { dismissed: [...dismissed].sort() };
+    writeAtomic(dismissedFile, dismissedJson(dismissed));
+    return { dismissed: [...dismissed.keys()].sort() };
   }
 
   const goals = readGoals(JSON.parse(readFileSync(resolve(root, values.goals), 'utf-8')));
   const bodies = promptBodies(readFileSync(resolve(root, values.prompts), 'utf-8'));
-  const storeFile = join(store, 'owner-goals.json');
-  const previous = readJsonIfExists(storeFile, null);
   const stored = new Set(KINDS.flatMap((kind) => (previous?.[kind] ?? []).flatMap((position) => position.quotes.map(quoteKey))));
   const { kept, uncovered, droppedPositions } = checkCoverage(goals, bodies, stored);
 
@@ -187,7 +196,7 @@ export function main(argv, root = process.cwd()) {
   });
   writeAtomic(storeFile, `${JSON.stringify(merged, null, 2)}\n`);
   writeAtomic(join(store, 'rules-suggested.md'), suggestedMarkdown(merged.rules));
-  if (newlyDismissed.length > 0) writeAtomic(dismissedFile, `${JSON.stringify([...dismissed].sort(), null, 2)}\n`);
+  if (newlyDismissed.length > 0) writeAtomic(dismissedFile, dismissedJson(dismissed));
   const map = values.map === undefined ? null : resolve(root, values.map);
   // The map may already sit in the store (the path the skill names); copying a file onto itself is skipped.
   if (map !== null && map !== join(store, 'owner-map.md')) copyFileSync(map, join(store, 'owner-map.md'));

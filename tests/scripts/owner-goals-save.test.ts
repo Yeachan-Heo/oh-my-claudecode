@@ -252,7 +252,22 @@ describe('owner-goals save-goals: quote coverage', () => {
 });
 
 describe('owner-goals save-goals: updates', () => {
-  it('marks a position that is gone and has newer evidence as dropped', () => {
+  it('marks a position that a full run does not name as dropped', () => {
+    const first = writeGoals('first.json', {
+      focus_areas: [{ text: 'Login parser', quotes: [FIRST] }],
+      asks: [{ text: 'Stable export path', quotes: [SECOND] }],
+    });
+    runSave(['--goals', first, '--prompts', prompts]);
+
+    const second = writeGoals('second.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST] }] });
+    runSave(['--goals', second, '--prompts', prompts]);
+
+    const store = readStore();
+    expect(store.asks[0]?.status).toBe('dropped');
+    expect(store.focus_areas[0]?.status).toBe('active');
+  });
+
+  it('keeps the status of a position an incremental update does not name, even with newer quotes', () => {
     const first = writeGoals('first.json', {
       focus_areas: [{ text: 'Login parser', quotes: [FIRST] }],
       asks: [{ text: 'Stable export path', quotes: [SECOND] }],
@@ -263,21 +278,22 @@ describe('owner-goals save-goals: updates', () => {
     runSave(['--goals', second, '--prompts', prompts, '--carried-before', '2026-12-10 09:00']);
 
     const store = readStore();
-    expect(store.asks[0]?.status).toBe('dropped');
+    expect(store.asks[0]?.status).toBe('active');
     expect(store.focus_areas[0]?.status).toBe('active');
   });
 
-  it('carries a position whose every quote is older than --carried-before', () => {
+  it('does not revive a position a full run dropped, even in an incremental update', () => {
     const first = writeGoals('first.json', {
       focus_areas: [{ text: 'Login parser', quotes: [FIRST] }],
-      asks: [{ text: 'Early ask', quotes: [FIRST] }],
+      asks: [{ text: 'Stable export path', quotes: [SECOND] }],
     });
     runSave(['--goals', first, '--prompts', prompts]);
-
     const second = writeGoals('second.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST] }] });
-    runSave(['--goals', second, '--prompts', prompts, '--carried-before', '2026-12-10 09:00']);
+    runSave(['--goals', second, '--prompts', prompts]);
 
-    expect(readStore().asks[0]?.status).toBe('active');
+    runSave(['--goals', second, '--prompts', prompts, '--carried-before', '2026-12-10 10:00']);
+
+    expect(readStore().asks[0]?.status).toBe('dropped');
   });
 
   it('stops the write when an update brings a new quote that no prompt covers, and leaves the stored file as it was', () => {
@@ -316,13 +332,23 @@ describe('owner-goals save-goals: rules and dismissal', () => {
     expect(readFileSync(join(storeDir(), 'rules-suggested.md'), 'utf-8')).toContain(ruleId);
 
     runSave(['--dismiss-rule', ruleId]);
-    expect(JSON.parse(readFileSync(join(storeDir(), 'dismissed-rules.json'), 'utf-8'))).toEqual([ruleId]);
+    expect(JSON.parse(readFileSync(join(storeDir(), 'dismissed-rules.json'), 'utf-8'))).toEqual([
+      { id: ruleId, text: 'Keep export paths stable' },
+    ]);
 
     const again = writeGoals('again.json', { rules: [{ text: 'Keep export paths stable', quotes: RULE_QUOTES }] });
     runSave(['--goals', again, '--prompts', prompts]);
 
     expect(readStore().rules).toEqual([]);
     expect(readFileSync(join(storeDir(), 'rules-suggested.md'), 'utf-8')).not.toContain(ruleId);
+  });
+
+  it('refuses to dismiss an id the store does not hold', () => {
+    const goals = writeGoals('goals.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST] }] });
+    runSave(['--goals', goals, '--prompts', prompts]);
+
+    expect(runSave(['--dismiss-rule', 'aaaaaaaaaaaa'], true).status).toBe(1);
+    expect(existsSync(join(storeDir(), 'dismissed-rules.json'))).toBe(false);
   });
 
   it('refuses a rule with fewer than two or more than four quotes', () => {
