@@ -266,18 +266,27 @@ export function headlessTurnRunner(options: HeadlessTurnOptions): TurnRunner {
     mkdirSync(workDir, { recursive: true, mode: 0o700 });
     const result = await runHeadlessTurn({
       routeKey: input.sessionKey,
-      prompt: input.prompt,
+      prompt: neutralizeMentions(input.prompt),
       cwd: workDir,
       sessionsFile: join(input.chatDir, SESSIONS_FILE),
       claudeCommand: options.claudeCommand,
       // The persona has no tools: it answers from the prompt and the channel memory, never from the files of the host.
       allowedTools: [],
-      appendSystemPrompt: input.context === "" ? undefined : input.context,
-      env: options.providerEnv,
+      appendSystemPrompt: input.context === "" ? undefined : neutralizeMentions(input.context),
+      // Attachments are off, so an @ reaches the run as text and not as a file (see neutralizeMentions).
+      env: { ...options.providerEnv, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" },
     });
     if (!result.ok) throw new Error(result.error);
     return result.stdout;
   };
+}
+
+/**
+ * A file mention is an `@` directly followed by a path. Every `@` in the text of a chat, in a sender name, in a scheduled
+ * prompt or in the channel memory gets a space after it, so the run reads it as plain text.
+ */
+function neutralizeMentions(text: string): string {
+  return text.replace(/@/g, "@ ");
 }
 
 /**
