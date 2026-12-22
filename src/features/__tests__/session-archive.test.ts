@@ -181,6 +181,20 @@ describe('omc session archive, archived, restore', () => {
     expect(gunzipSync(readFileSync(gz)).equals(longer)).toBe(true);
   });
 
+  it('keeps the subagent entries of an earlier archive when their files have gone', () => {
+    writeTranscript(SESSION, 25);
+    mkdirSync(join(projectDir, SESSION, 'subagents'), { recursive: true });
+    const sub = join(projectDir, SESSION, 'subagents', 'agent-a1.jsonl');
+    writeFileSync(sub, 'sub\n');
+    expect(sessionArchiveCommand([SESSION], {}, logger())).toBe(0);
+
+    // The subagent transcript was moved away by the host; the archive of the main transcript is written again.
+    rmSync(sub);
+    expect(sessionArchiveCommand([SESSION], {}, logger())).toBe(0);
+    expect(listArchives()[0].subagents.map((item) => item.name)).toEqual(['agent-a1.jsonl']);
+    expect(existsSync(join(archiveDir, PROJECT, SESSION, 'subagents', 'agent-a1.jsonl.gz'))).toBe(true);
+  });
+
   it('archives subagent transcripts next to the session', () => {
     writeTranscript(SESSION, 25);
     mkdirSync(join(projectDir, SESSION, 'subagents'), { recursive: true });

@@ -382,6 +382,42 @@ describe('omc session grade', () => {
     expect(parseJsonLog(logger)).toMatchObject({ skipped_active: [SESSION], graded: [] });
   });
 
+  it('grades the subagent transcripts of a session with its main transcript', async () => {
+    writeJsonl(transcriptPath(), [assistantContent(T0, [text('done')])]);
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-x.jsonl'), passingRows());
+    ageFile(transcriptPath(), HOUR_MS);
+    ageFile(join(projectDir, SESSION, 'subagents', 'agent-x.jsonl'), HOUR_MS);
+    const logger = newLogger();
+
+    // The test run is in the subagent only: the session passes only when its subagent transcript is read too.
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'bash_exit', input_match: 'npm test' }]), json: true, workingDirectory: repoRoot }, logger)).toBe(0);
+    expect(parseJsonLog(logger)).toMatchObject({ graded: [SESSION] });
+  });
+
+  it('cuts each tool call target in the advisor prompt', async () => {
+    writeJsonl(transcriptPath(), [
+      assistantContent(T0, [toolUse('b1', 'Bash', { command: `echo ${'y'.repeat(1000)}` })]),
+      toolResult(T1, 'b1', 'ok'),
+      assistantContent(T2, [text('done')]),
+    ]);
+    ageFile(transcriptPath(), HOUR_MS);
+    const stub = join(root, 'advisor-prompt.cjs');
+    writeFileSync(stub, [
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      "fs.writeFileSync(path.join(__dirname, 'prompt.txt'), process.argv[process.argv.length - 1]);",
+      "const artifact = path.join(__dirname, 'artifact.md');",
+      "fs.writeFileSync(artifact, '## Raw output\\n\\n```text\\nPASS\\n```\\n\\n## Concise summary\\n');",
+      "process.stdout.write(artifact + '\\n');",
+    ].join('\n'), 'utf-8');
+    vi.stubEnv('OMC_ASK_ADVISOR_SCRIPT', stub);
+
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'llm', criterion: 'the tests were run' }]), json: true, workingDirectory: repoRoot }, newLogger())).toBe(0);
+    const prompt = readFileSync(join(root, 'prompt.txt'), 'utf-8');
+    expect(prompt).toContain('echo ');
+    expect(prompt).not.toContain('y'.repeat(300));
+  });
+
   it('exits 1 when a grader fails and names the count in its detail', async () => {
     writeJsonl(transcriptPath(), passingRows());
     ageFile(transcriptPath(), HOUR_MS);
