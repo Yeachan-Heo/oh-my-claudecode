@@ -150,6 +150,14 @@ describe('extract-tokens script', () => {
     expect(conflicts).not.toContain('color.primary');
   });
 
+  it('reads custom properties from a rule whose selector list has :root as one selector', () => {
+    const project = fixture('root-list', {
+      'styles.css': '@import url("base.css");\n:root, [data-theme="light"] { --color-primary: #3355ee; }\n',
+    });
+    const { tokens } = runExtract(project);
+    expect(tokens.color.primary.$value).toBe('#3355ee');
+  });
+
   it('reads colors and spacing only from code, never from a comment or a string', () => {
     const project = fixture('comments-strings', {
       'tailwind.config.js': "// colors: { primary: '#000000' },\n/* spacing: { 9: '90px' } */\nconst note = \"colors: { primary: '#111111' }\";\nmodule.exports = { theme: { colors: { primary: '#3355ee' }, spacing: { 2: '8px' } } };\n",

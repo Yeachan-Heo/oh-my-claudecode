@@ -75,7 +75,10 @@ function segmentsOf(name) {
 function cssCandidates(text) {
   const css = text.replace(/\/\*[\s\S]*?\*\//g, '');
   const found = [];
-  for (const [, body] of css.matchAll(/:root\s*\{([^{}]*)\}/g)) {
+  for (const [, selectors, body] of css.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
+    // The rule counts when its selector list has :root as one selector, e.g. ":root, [data-theme=light]".
+    const list = selectors.slice(selectors.lastIndexOf(';') + 1).split(',').map((selector) => selector.trim());
+    if (!list.includes(':root')) continue;
     for (const [, name, raw] of body.matchAll(/--([\w-]+)\s*:\s*([^;]+?)\s*(?:;|$)/g)) {
       found.push({ segments: segmentsOf(name), value: raw });
     }
