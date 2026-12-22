@@ -100,6 +100,11 @@ export interface QueryControl {
   modes: string[];
   /** Resolves when interrupt() is called. */
   readonly interrupted: Promise<void>;
+  /** Resolves when finishTool() is called, so a test can hold a tool call open. */
+  readonly toolDone: Promise<void>;
+  finishTool(): void;
+  /** Texts of the user messages the SDK has read but not answered: the ones it would fold into a running turn. */
+  takeQueued(): string[];
   /** Calls the canUseTool the agent registered, as the SDK does for a tool that needs a decision. */
   canUseTool(toolName: string, input: Message, toolUseID: string): Promise<Message>;
 }
@@ -118,11 +123,35 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
   const interrupted = new Promise<void>((resolve) => {
     release = resolve;
   });
+  // Reads the prompt stream as the SDK does: messages reach `inbox` even while a turn is running.
+  const inbox: Message[] = [];
+  let inputEnded = false;
+  let wakeReader: (() => void) | undefined;
+  const wake = (): void => {
+    const resume = wakeReader;
+    wakeReader = undefined;
+    resume?.();
+  };
+  void (async () => {
+    for await (const message of params.prompt) {
+      inbox.push(message);
+      wake();
+    }
+    inputEnded = true;
+    wake();
+  })();
+  let finishTool!: () => void;
+  const toolDone = new Promise<void>((resolve) => {
+    finishTool = resolve;
+  });
   const control: QueryControl = {
     options: params.options,
     interruptCalls: 0,
     modes: [],
     interrupted,
+    toolDone,
+    finishTool,
+    takeQueued: () => inbox.splice(0).map(userText),
     canUseTool: async (toolName, input, toolUseID) => {
       const canUseTool = params.options.canUseTool as (
         name: string,
@@ -134,7 +163,10 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
   };
   queryControls.push(control);
   async function* run(): AsyncGenerator<Message, void> {
-    for await (const message of params.prompt) {
+    for (;;) {
+      while (inbox.length === 0 && !inputEnded) await new Promise<void>((resolve) => (wakeReader = resolve));
+      const message = inbox.shift();
+      if (message === undefined) return;
       yield* respond(userText(message), control);
     }
   }

@@ -69,8 +69,10 @@ export class AgentSession {
   private readonly onSessionId: ((sessionId: string) => void) | undefined;
   private turn: Turn | undefined;
   private cancelling = false;
-  /** User messages sent to the SDK whose result has not arrived: the prompt plus each steer. */
+  /** User messages sent to the SDK whose result has not arrived: the prompt, or the message being answered. */
   private pendingResults = 0;
+  /** Steered texts not yet sent to the SDK, in order. Each goes out after the result of the message before it. */
+  private readonly steers: string[] = [];
   private ended: Error | undefined;
   private sdkSessionId: string | undefined;
 
@@ -113,9 +115,18 @@ export class AgentSession {
     });
   }
 
-  /** Adds text to the running turn; the SDK reads it as the next user message. */
+  /**
+   * Adds text to the running turn. It is held until the result of the message before it: a message queued
+   * while a tool runs is folded into that turn by the SDK and gets no result of its own.
+   */
   steer(text: string): void {
     if (!this.turn) throw new AcpError('ACP_NOT_RUNNING', 'no prompt is running to steer');
+    this.steers.push(text);
+  }
+
+  private sendSteer(): void {
+    const text = this.steers.shift();
+    if (text === undefined) return;
     this.pendingResults += 1;
     this.queue.push(this.userMessage(text));
   }
@@ -197,9 +208,13 @@ export class AgentSession {
         }
         return;
       case 'result':
-        // One result comes per user message; an interrupted turn ends at its first result.
+        // One result comes per user message sent to the SDK. The turn ends at a result with no steer left to send.
         this.pendingResults = Math.max(0, this.pendingResults - 1);
-        if (this.pendingResults === 0 || this.cancelling) this.finishTurn(message);
+        if (this.cancelling || message.is_error === true || message.subtype === 'error_max_turns' || this.steers.length === 0) {
+          this.finishTurn(message);
+        } else {
+          this.sendSteer();
+        }
         return;
     }
   }
@@ -209,6 +224,7 @@ export class AgentSession {
     if (!turn) return;
     this.turn = undefined;
     this.pendingResults = 0;
+    this.steers.length = 0;
     const cancelled = this.cancelling;
     this.cancelling = false;
     if (cancelled) turn.resolve('cancelled');
@@ -220,6 +236,7 @@ export class AgentSession {
   private fail(error: Error): void {
     this.ended = error;
     this.pendingResults = 0;
+    this.steers.length = 0;
     const turn = this.turn;
     if (!turn) return;
     this.turn = undefined;
