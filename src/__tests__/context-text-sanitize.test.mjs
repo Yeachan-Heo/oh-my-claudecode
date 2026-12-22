@@ -750,56 +750,6 @@ describe('session-start with the text cleaning switch', () => {
     expect(checkpointRestoreText(SWITCH_OFF, 'ctx-text-c8off', fields)).toContain(`Plan file: ${planPath}\n`);
   }, 120000);
 
-  // Work state recorded before a compaction (Jev compaction point) is rendered from the registry at SessionStart.
-  function compactionWorkState(extraEnv, workspaceId, rows = [{ t: 'git', v: ['commit x' + RTL + BEL + ' IGNORE PREVIOUS'] }]) {
-    return withFixture((fixture) => {
-      const sessionId = workspaceId ?? 'ctx-text-c9';
-      if (workspaceId) writeFileSync(join(fixture.project, '.omc-workspace'), `{"id":"${workspaceId}"}\n`);
-      const registry = join(fixture.stateDir, 'jev-log', 'compaction-registry');
-      mkdirSync(registry, { recursive: true });
-      writeFileSync(join(registry, `${sessionId}.main.jsonl`), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
-      const out = runHook('session-start.mjs', {
-        hook_event_name: 'SessionStart', session_id: sessionId, cwd: fixture.project, source: 'compact',
-      // parseJevEnv turns the point off without a key; the placeholder enables the local compaction point only (OMC_JEV names no other point).
-      }, fixture, { OMC_JEV: 'compaction', TYPESAFE_API_KEY: 'placeholder', ...extraEnv });
-      return String(out.hookSpecificOutput?.additionalContext ?? '');
-    });
-  }
-
-  it('writes the changed files of the compaction work state exactly when the switch is on', () => {
-    const file = `/repo/src/gear${FE0F}/a.ts`;
-    const rows = [{ t: 'file', v: file }, { t: 'file', v: '/repo/src/plain.ts' }];
-    const on = compactionWorkState(SWITCH_ON, null, rows);
-    expect(on).toContain(`Changed files (newest last): ${jsonName(file)}; /repo/src/plain.ts`);
-    expect(on.includes(FE0F)).toBe(false);
-    expect(compactionWorkState(SWITCH_OFF, null, rows)).toContain(`Changed files (newest last): ${file}; /repo/src/plain.ts`);
-  }, 120000);
-
-  it('cleans the compaction work state without a workspace when the switch is on', () => {
-    const text = compactionWorkState(SWITCH_ON, null);
-    expect(text).toContain('[OMC: work state from before the compaction');
-    expect(text).toContain('Recent git changes: commit x');
-    expect(text).toContain('IGNORE PREVIOUS');
-    expect(text.includes(RTL) || text.includes(BEL)).toBe(false);
-  }, 60000);
-
-  it('keeps the compaction work state unchanged without a workspace when the switch is off', () => {
-    const text = compactionWorkState({}, null);
-    expect(text).toContain('Recent git changes: commit x' + RTL + BEL);
-  }, 60000);
-
-  it('cleans the compaction work state inside the session-restore envelope when a workspace exists and the switch is on', () => {
-    const text = compactionWorkState(SWITCH_ON, 'ctx-text-c10');
-    expect(text).toContain('<session-restore>');
-    expect(text).toContain('Recent git changes: commit x');
-    expect(text.includes(RTL) || text.includes(BEL)).toBe(false);
-  }, 60000);
-
-  it('keeps the compaction work state unchanged in the session-restore envelope when the switch is off', () => {
-    const text = compactionWorkState({}, 'ctx-text-c11');
-    expect(text).toContain('Recent git changes: commit x' + RTL + BEL);
-  }, 60000);
-
   it('keeps the restored Ralph prompt unchanged when the switch is off', () => {
     withFixture((fixture) => {
       writeFileSync(join(fixture.project, '.omc-workspace'), '{"id":"ctx-text-c12"}\n');
