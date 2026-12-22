@@ -2702,9 +2702,9 @@ function isSkillOffByState(name) {
   return skillStatesEnabled() && skillStateOf(name, skillStateListsForHook()).state === 'off';
 }
 
-function evaluateSkillStateDeny(rawSkillName) {
+function evaluateSkillStateDeny(rawSkillName, directory) {
   if (!skillStatesEnabled()) return null;
-  const key = bundledSkillKey(rawSkillName, getPluginSkillsDirs());
+  const key = bundledSkillKey(rawSkillName, { skillsDirs: getPluginSkillsDirs(), cwd: directory });
   if (!key) return null;
   const state = skillStateOf(key, skillStateListsForHook());
   if (state.state !== 'off') return null;
@@ -3977,7 +3977,7 @@ async function main() {
         // Pass rawSkillName to distinguish OMC skills from project custom skills (issue #1581)
         const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
         const rawSkillName = typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
-        const stateDeny = evaluateSkillStateDeny(rawSkillName);
+        const stateDeny = evaluateSkillStateDeny(rawSkillName, directory);
         if (stateDeny) {
           stateDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('skill-state', stateDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
           emitPreToolUseOutput(stateDeny, data);

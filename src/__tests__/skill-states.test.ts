@@ -222,6 +222,16 @@ describe('skill states in the PreToolUse Skill gate (OMC_SKILL_STATES=1)', () =>
     expect(reason).toContain('defaultDisabled');
   });
 
+  it('never denies a bare name that the user or the project defines as its own command', () => {
+    writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['tdd'] } });
+    expect(denialOf(runSkillCall(cwd, 'tdd', { OMC_SKILL_STATES: '1' })).decision).toBe('deny');
+
+    mkdirSync(join(cwd, '.claude', 'commands'), { recursive: true });
+    writeFileSync(join(cwd, '.claude', 'commands', 'tdd.md'), '# my own tdd command\n');
+    expect(denialOf(runSkillCall(cwd, 'tdd', { OMC_SKILL_STATES: '1' })).decision).not.toBe('deny');
+    expect(runExpansion(cwd, 'tdd', { OMC_SKILL_STATES: '1' })).toBe('');
+  });
+
   it('lets an enabled skill and an unlisted skill through', () => {
     for (const skill of ['autoresearch', 'oh-my-claudecode:ralph']) {
       expect(denialOf(runSkillCall(cwd, skill, { OMC_SKILL_STATES: '1' })).decision).not.toBe('deny');

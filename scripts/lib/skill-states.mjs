@@ -6,7 +6,7 @@
 // `omc-` for a Claude Code native command name), so `omc-plan` is the key of the skill in `skills/plan`.
 // Nothing here is consulted unless OMC_SKILL_STATES=1 (skillStatesEnabled).
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -60,17 +60,23 @@ export function skillStatesEnabled(env = process.env) {
   return env.OMC_SKILL_STATES === '1';
 }
 
-// The bundled skill a Skill tool input or a typed command names: `tdd`, `oh-my-claudecode:tdd`, `/oh-my-claudecode:tdd`.
-// A name in another plugin's namespace is not a bundled skill, so it gives null.
-export function bundledSkillName(raw) {
+// The name of a Skill tool input or a typed command and whether it carries the bundled namespace: `tdd`, `oh-my-claudecode:tdd`,
+// `/oh-my-claudecode:tdd`. A name in another plugin's namespace has no parse, so it gives null.
+function parseSkillName(raw) {
   if (typeof raw !== 'string') return null;
   const text = normalizeName(raw.replace(/^\//, ''));
   if (!text) return null;
   const colon = text.indexOf(':');
-  if (colon < 0) return text;
+  if (colon < 0) return { name: text, namespaced: false };
   if (text.slice(0, colon) !== NAMESPACE) return null;
   const name = text.slice(colon + 1);
-  return name && !name.includes(':') ? name : null;
+  return name && !name.includes(':') ? { name, namespaced: true } : null;
+}
+
+// The bundled skill a Skill tool input or a typed command names: `tdd`, `oh-my-claudecode:tdd`, `/oh-my-claudecode:tdd`.
+// A name in another plugin's namespace is not a bundled skill, so it gives null.
+export function bundledSkillName(raw) {
+  return parseSkillName(raw)?.name ?? null;
 }
 
 // The registered name and the aliases of a SKILL.md, read from its first frontmatter block as the skill registry reads them.
@@ -132,12 +138,36 @@ export function bundledSkillTable(skillsDirs = DEFAULT_SKILLS_DIRS) {
   return { primaries: [...new Set(invoked.values())].sort(), invoked };
 }
 
-// The state key of a Skill tool input or a typed command: the registered name of the bundled skill it invokes, or the bare name
-// when no bundled skill answers to it. Null for a name in another plugin's namespace.
-export function bundledSkillKey(raw, skillsDirs = DEFAULT_SKILLS_DIRS) {
-  const name = bundledSkillName(raw);
-  if (!name) return null;
-  return bundledSkillTable(skillsDirs).invoked.get(name) ?? name;
+// The state key of a Skill tool input or a typed command when it names a bundled skill: the registered name of that skill, else null.
+// A namespaced name answers to the registered name and the aliases of the skill. A bare name answers to them too, but only while the
+// user or the project has no command or skill of that name: their own command is never a bundled skill.
+// options: cwd (the working directory; the project is its repository root), configDir (the Claude config dir), skillsDirs.
+export function bundledSkillKey(raw, options = {}) {
+  const parsed = parseSkillName(raw);
+  if (!parsed) return null;
+  const primary = bundledSkillTable(options.skillsDirs ?? DEFAULT_SKILLS_DIRS).invoked.get(parsed.name);
+  if (!primary) return null;
+  if (parsed.namespaced) return primary;
+  return ownSkillOrCommandExists(parsed.name, options) ? null : primary;
+}
+
+// The repository root that holds `cwd`: the nearest directory with a `.git` entry (a directory, or a file in a linked worktree),
+// or `cwd` itself outside a repository. The project state file and the project's own commands and skills live under it.
+export function skillProjectRoot(cwd) {
+  const start = resolve(cwd);
+  let dir = start;
+  while (!existsSync(join(dir, '.git'))) {
+    const parent = dirname(dir);
+    if (parent === dir) return start;
+    dir = parent;
+  }
+  return dir;
+}
+
+// Whether the project or the user has a command or a skill of this name: `commands/<name>.md` or `skills/<name>/SKILL.md`.
+function ownSkillOrCommandExists(name, options) {
+  const dirs = [join(skillProjectRoot(options.cwd ?? process.cwd()), '.claude'), options.configDir ?? getClaudeConfigDir()];
+  return dirs.some((dir) => existsSync(join(dir, 'commands', `${name}.md`)) || existsSync(join(dir, 'skills', name, 'SKILL.md')));
 }
 
 export function skillStateConfigPath(scope, options = {}) {

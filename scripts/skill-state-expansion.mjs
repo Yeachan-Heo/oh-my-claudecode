@@ -20,9 +20,9 @@ async function main() {
   } catch {
     return;
   }
-  const key = bundledSkillKey(data?.command_name);
+  const key = bundledSkillKey(data?.command_name, { cwd: data?.cwd });
   if (!key) return;
-  const state = skillStateOf(key, resolveSkillStatesFailOpen());
+  const state = skillStateOf(key, resolveSkillStatesFailOpen({ cwd: data?.cwd }));
   if (state.state !== 'off') return;
   console.log(JSON.stringify({ decision: 'block', reason: skillStateDenialReason(key, state.by) }));
 }
