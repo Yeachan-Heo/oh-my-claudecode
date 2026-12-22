@@ -25,6 +25,7 @@ const COMMAND_NAMES = Object.freeze([
   'provider-team',
   'provider-task',
   'provider-slot-hold',
+  'provider-local-service',
   'provider-accounts-launch',
   'provider-quota',
   'provider-quota-guard',
@@ -654,10 +655,11 @@ function unignoredInWorkTree(files, cwd, { platform = process.platform, runGit }
 
 // Turns the compaction point of the OMC_JEV judgment points off for print-mode sessions, where
 // compaction cannot run: every compaction entry becomes compaction:off, and one is appended when
-// missing. Empty and "off" values are returned unchanged.
-function jevWithoutCompaction(value) {
+// missing. Empty and "off" values are returned unchanged. With OMC_JEV_SESSION_STRICT=1 (strict) "OFF" in any case is the master switch and is returned unchanged too.
+function jevWithoutCompaction(value, strict = false) {
   const text = String(value ?? '');
-  if (!text.trim() || text.trim() === 'off') return text;
+  const master = strict ? text.trim().toLowerCase() : text.trim();
+  if (!text.trim() || master === 'off') return text;
   const points = text.split(',').map((p) => p.trim()).filter(Boolean);
   if (points.some((p) => p.split(':')[0] === 'compaction')) {
     return points.map((p) => (p.split(':')[0] === 'compaction' ? 'compaction:off' : p)).join(',');
