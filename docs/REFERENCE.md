@@ -1327,7 +1327,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `standup`                 | Cross-branch standup: branches talk in one shared room until they agree on a consolidation plan | `/oh-my-claudecode:standup` |
 | `statechart`              | Check a TLA+ model as a Mermaid statechart; shortest path to each broken rule  | `/oh-my-claudecode:statechart`              |
 | `team`                    | Coordinated multi-agent workflow                                               | `/oh-my-claudecode:team`                    |
-| `team-report`             | Team activity report from GitHub and Discord (manual; needs `OMC_TEAM_REPORT=1`) | `/oh-my-claudecode:team-report`             |
+| `team-report`             | Team activity report from GitHub and Discord (manual; needs `OMC_TEAM_REPORT=1`; commits count only from each repository's default branch; on Windows `schedule` takes only `--period day`) | `/oh-my-claudecode:team-report`             |
 | `teach`                   | Explain a subsystem by composing how and why, with a landing check             | `/oh-my-claudecode:teach`                   |
 | `technical-writing`       | Layered prose standard for docs, RFCs, PR descriptions, commit messages        | `/oh-my-claudecode:technical-writing`       |
 | `task-list`               | Show or edit the session's task list with omc tasks (done, drop, start, rm, append, export, import) | `/oh-my-claudecode:task-list` |

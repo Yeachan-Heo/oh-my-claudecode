@@ -105,7 +105,7 @@ describe('scheduleTeamReport', () => {
   });
 
   it('puts repositories and the Discord channel into the script', () => {
-    scheduleTeamReport({ cwd, period: 'day', orgs: [], repos: ['acme/api'], discordChannel: '123456789012345678' }, env());
+    scheduleTeamReport({ cwd, period: 'day', orgs: [], repos: ['acme/api'], discordChannel: '123456789012345678', discordTokenInConfig: true }, env());
     const script = readFileSync(join(cwd, '.omc', 'cron-scripts', 'team-report-day.sh'), 'utf8');
     expect(script).toContain('--period day --repo acme/api --discord-channel 123456789012345678');
   });
@@ -115,6 +115,26 @@ describe('scheduleTeamReport', () => {
     expect(result.exitCode).toBe(1);
     expect(result.message).toContain('give at least one --org or --repo');
     expect(host.calls).toHaveLength(0);
+  });
+
+  it('refuses a Discord channel when the bot token is only in the environment, and writes nothing', () => {
+    const result = scheduleTeamReport({ cwd, period: 'day', orgs: ['acme'], repos: [], discordChannel: '123456789012345678' }, env());
+    expect(result.exitCode).toBe(1);
+    expect(result.message).toContain('only from OMC_DISCORD_NOTIFIER_BOT_TOKEN');
+    expect(host.calls).toHaveLength(0);
+    expect(existsSync(join(cwd, '.omc', 'cron-scripts', 'team-report-day.sh'))).toBe(false);
+  });
+
+  it('refuses week and month on win32 before writing the script, and still schedules day', () => {
+    const windows = { ...env(), platform: 'win32' as const, runner: () => { throw new Error('no host command expected'); } };
+    for (const period of ['week', 'month'] as const) {
+      const result = scheduleTeamReport({ cwd, period, orgs: ['acme'], repos: [] }, windows);
+      expect(result.exitCode).toBe(1);
+      expect(result.message).toContain('cannot be scheduled on Windows');
+      expect(existsSync(join(cwd, '.omc', 'cron-scripts', `team-report-${period}.sh`))).toBe(false);
+    }
+    const day = scheduleTeamReport({ cwd, period: 'day', orgs: ['acme'], repos: [] }, { ...env(), platform: 'win32', runner: () => ({ status: 0, stdout: '', stderr: '' }) });
+    expect(day.exitCode).toBe(0);
   });
 
   it('refuses a second schedule for the same period', () => {

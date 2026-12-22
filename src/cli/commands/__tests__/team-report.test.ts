@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { IntakeExecResult, IntakeRunner } from '../intake.js';
-import { teamReportCommand } from '../team-report.js';
+import { defaultDiscordToken, teamReportCommand } from '../team-report.js';
 import { DISCORD_CHANNEL, DISCORD_TOKEN, twoPageChannel } from '../../../team-report/__tests__/discord-fixture.js';
 
 const NOW = new Date('2026-12-19T00:00:00.000Z');
@@ -40,6 +40,18 @@ function healthyGh(): IntakeRunner {
 function failingGh(): IntakeRunner {
   return () => ({ status: 1, stdout: '', stderr: 'HTTP 502: bad gateway' });
 }
+
+describe('defaultDiscordToken', () => {
+  it('takes the token from OMC_DISCORD_NOTIFIER_BOT_TOKEN when there is no channel for a profile', () => {
+    vi.stubEnv('OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'env-only-token');
+    vi.stubEnv('OMC_DISCORD_NOTIFIER_CHANNEL', '');
+    try {
+      expect(defaultDiscordToken()).toBe('env-only-token');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
 
 describe('omc team-report', () => {
   let dir: string;

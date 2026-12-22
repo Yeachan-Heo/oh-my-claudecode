@@ -27,6 +27,8 @@ export interface ScheduleOptions {
   orgs: string[];
   repos: string[];
   discordChannel?: string;
+  /** True when the notification config file holds the Discord bot token. A scheduled job starts with an empty environment, so a token from the environment alone never reaches it. */
+  discordTokenInConfig?: boolean;
 }
 
 export function jobNameFor(period: ReportPeriod): string {
@@ -73,6 +75,12 @@ function unquotable(label: string, value: string): string | undefined {
 export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<CronEnv> = {}): CronResult {
   const problem = validateScope(options.orgs, options.repos, options.discordChannel);
   if (problem) return { exitCode: 1, message: problem };
+  if (options.discordChannel !== undefined && options.discordTokenInConfig !== true) {
+    return {
+      exitCode: 1,
+      message: 'the Discord bot token comes only from OMC_DISCORD_NOTIFIER_BOT_TOKEN, and a scheduled job starts with an empty environment, so every run would fail without it. Put the token in the discord-bot profile of the notifications section in .omc-config.json, or schedule without --discord-channel.',
+    };
+  }
 
   const name = jobNameFor(options.period);
   if (listCronJobs(options.cwd).some((job) => job.name === name)) {
@@ -80,6 +88,12 @@ export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<
   }
 
   const env = { ...defaultCronEnv(), ...overrides };
+  if (env.platform === 'win32' && options.period !== 'day') {
+    return {
+      exitCode: 1,
+      message: `${options.period} reports cannot be scheduled on Windows: the Windows entry takes only daily reports, because the week and month cron forms are not translated to schtasks. Use --period day, or schedule on Linux or macOS.`,
+    };
+  }
   if (!env.cliPath) return { exitCode: 1, message: 'cannot determine the omc CLI path for the scheduler entry' };
   const runtime: ScriptRuntime = {
     execPath: env.execPath,

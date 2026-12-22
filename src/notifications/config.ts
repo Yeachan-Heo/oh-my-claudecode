@@ -634,6 +634,15 @@ export function getEscalationSection(): unknown {
 }
 
 /**
+ * The discord-bot token of the `notifications` section of .omc-config.json, without environment variables. A scheduled job starts
+ * with an empty environment, so only this token reaches it.
+ */
+export function getFileDiscordBotToken(): string | undefined {
+  const notifications = readRawConfig()?.notifications as NotificationConfig | undefined;
+  return notifications?.["discord-bot"]?.botToken || undefined;
+}
+
+/**
  * Check if a platform is activated for this session.
  * Each platform requires its corresponding CLI flag:
  *   --telegram  -> OMC_TELEGRAM=1

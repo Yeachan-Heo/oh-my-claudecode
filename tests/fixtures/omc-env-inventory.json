@@ -1095,7 +1095,7 @@
     },
     {
       "name": "OMC_TEAM_REPORT",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_RESUME_BRANCH",
