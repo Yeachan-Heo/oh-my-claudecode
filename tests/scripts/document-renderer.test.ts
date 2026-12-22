@@ -327,6 +327,15 @@ describe('doc-delivery SKILL.md: step 4 runs the script command', () => {
   });
 });
 
+// A step can span several lines (step 3 has a bash block and a paragraph after it), so take every line from "N. " up to the next step.
+function skillStep(n: number): string {
+  const lines = SKILL_MD.split('\n');
+  const start = lines.findIndex((line) => line.startsWith(`${n}. `));
+  if (start === -1) return '';
+  const next = lines.findIndex((line, i) => i > start && line.startsWith(`${n + 1}. `));
+  return lines.slice(start, next === -1 ? undefined : next).join('\n');
+}
+
 describe('doc-delivery SKILL.md: --template and --renderer sit before -- in the block', () => {
   const blockLine = SKILL_MD.split('\n').find((line) => line.includes('document-renderer.mjs" --format')) ?? '';
 
@@ -337,10 +346,8 @@ describe('doc-delivery SKILL.md: --template and --renderer sit before -- in the 
   });
 
   it('steps 3 and 4 both run the shellCommand', () => {
-    const step3 = SKILL_MD.split('\n').find((line) => line.startsWith('3. ')) ?? '';
-    const step4 = SKILL_MD.split('\n').find((line) => line.startsWith('4. ')) ?? '';
-    expect(step3).toContain('run its `shellCommand`');
-    expect(step4).toContain('Run the `shellCommand`');
+    expect(skillStep(3)).toContain('run its `shellCommand`');
+    expect(skillStep(4)).toContain('Run the `shellCommand`');
   });
 
   it.skipIf(process.platform === 'win32')('a template named with a space, an apostrophe and $(...) reaches the shellCommand as one argument and runs nothing', () => {
