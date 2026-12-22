@@ -70,6 +70,8 @@ describe('omc tasks events serve: idle streams', () => {
     expect(stream.status).toBe(200);
     await sleep(100);
     const listed = vi.mocked(readdirSync).mock.calls.length;
+    // The control: the watch listed the journal before it answered, so the mock does see the listings of this path.
+    expect(vi.mocked(readdirSync).mock.calls.filter(([dir]) => String(dir).endsWith('journal'))).not.toHaveLength(0);
 
     // Two poll intervals (POLL_MS is one second) with no new record.
     await sleep(2200);
