@@ -635,6 +635,26 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
     });
 
+    it.each([
+      ['a --settings JSON that sets a foreign base URL', json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), 'the --settings JSON sets env.ANTHROPIC_BASE_URL'],
+      ['a --settings JSON that is not valid JSON', '{"env": {', 'the --settings JSON is not valid JSON'],
+      ['a --settings file that does not exist', '/nonexistent/provider-settings.json', 'does not exist to check'],
+    ])('process transport refuses %s: exit 2, claude not called, the message does not carry the foreign URL', (_, value, message) => {
+      const f = fixture({ transport: 'process' });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', value, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toContain(message);
+      expect(r.stderr).not.toContain(FOREIGN_TARGET);
+    });
+
+    it('process transport: an inline --settings JSON with an Anthropic base URL passes the check, and the child gets the token', () => {
+      const f = fixture({ transport: 'process' });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', json({ env: { ANTHROPIC_BASE_URL: ANTHROPIC_TARGET } }), 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(KEY);
+    });
+
     it('process transport: an Anthropic base URL in the --settings env block passes the check, and the child gets the token', () => {
       const f = fixture({ transport: 'process' });
       writeFileSync(f.original, json({ env: { ANTHROPIC_BASE_URL: ANTHROPIC_TARGET } }), { mode: 0o600 });

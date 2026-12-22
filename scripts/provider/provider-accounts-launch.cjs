@@ -26,7 +26,7 @@ const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/prof
 const accounts = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
 const { configDirOf, isAnthropicUrl, withoutGatewayEnv } = require('./lib/env.cjs');
-const { settingsArgFiles, subscriptionSettingsFiles, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
+const { subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
@@ -148,7 +148,7 @@ function startProcessResume(profile) {
   for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) {
     if ((process.env[name] ?? '').trim() !== '') fail(2, `${name} is set and would take precedence over the account token; start aborted`);
   }
-  const refusal = subscriptionSettingsRefusal(subscriptionSettingsFiles({ configDir: configDirOf(process.env, homedir()), projectDir: process.cwd(), settingsFiles: settingsArgFiles(argv) }));
+  const refusal = subscriptionSettingsRefusal({ configDir: configDirOf(process.env, homedir()), projectDir: process.cwd(), settingsArgs: argv });
   if (refusal) fail(2, `${refusal}; start aborted`);
   const entry = accountsOf(profile).find((item) => item.id === resume.account);
   const read = obtainKey(keySourcesOf(entry.key), process.env);

@@ -200,6 +200,19 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
     expect(r.called).toBe(false);
   });
 
+  it.each([
+    ['a --settings JSON that sets a foreign base URL', () => ['--settings', JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } })], 'the --settings JSON sets env.ANTHROPIC_BASE_URL'],
+    ['a --settings JSON that is not valid JSON', () => ['--settings', '{"env": {'], 'the --settings JSON is not valid JSON'],
+    ['a --settings file that does not exist', (f) => ['--settings', join(f.dir, 'missing-settings.json')], 'does not exist to check'],
+  ])('process transport refuses %s with exit 2 and starts no claude; the message names the source and the field only', (_, settingsArgs, message) => {
+    const f = fixture([account('sub', { file: keyFile('oauth-fixture-TOKEN-0123456789') }, { type: 'oauth-token' })], { enabled: true, transport: 'process' });
+    const r = f.run({}, ['--model', 'opus', ...settingsArgs(f)]);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain(message);
+    expect(r.stderr).not.toContain('llm.acme.example');
+    expect(r.called).toBe(false);
+  });
+
   it('gateway transport refuses a subscription account when the lead is not on the account gateway, with exit 3 and no claude', () => {
     const f = fixture([account('sub', { file: keyFile('oauth-fixture-TOKEN-0123456789') }, { type: 'oauth-token' })]);
     const r = f.run();
