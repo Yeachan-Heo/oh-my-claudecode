@@ -43,15 +43,16 @@ const RATIONALIZATION_MAX_ROWS = 8;
 const TERMINAL_MARKER = "Do not start another skill";
 const TEST_ENGINEER_RULE = "No production code without a failing test first.";
 
+// SKILL.md text, plus the pattern file it links when it keeps part of its patterns (ultragoal: enforcement.md).
 function readSkill(root: string, skill: string): string {
-  return readFileSync(join(root, "skills", skill, "SKILL.md"), "utf-8");
+  const text = readFileSync(join(root, "skills", skill, "SKILL.md"), "utf-8");
+  const linked = /\]\((enforcement\.md)\)/.exec(text);
+  return linked ? `${text}\n${readFileSync(join(root, "skills", skill, linked[1]), "utf-8")}` : text;
 }
 
 function readPattern(root: string, name: string): string {
-  const path = AGENTS_WITH_PATTERNS.includes(name)
-    ? join(root, "agents", `${name}.md`)
-    : join(root, "skills", name, "SKILL.md");
-  return readFileSync(path, "utf-8");
+  if (AGENTS_WITH_PATTERNS.includes(name)) return readFileSync(join(root, "agents", `${name}.md`), "utf-8");
+  return readSkill(root, name);
 }
 
 function writeSkill(root: string, skill: string, text: string): void {

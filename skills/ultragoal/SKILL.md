@@ -62,8 +62,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    With no goal id, this preserves the default behavior of resuming the active story or starting the first pending story. With a goal id, OMC targets exactly that named eligible story (a pending story may be started out of order); it never falls through to another story. An active different story, unknown id, completed or review-blocked story, or failed story without `--retry-failed` is rejected without state mutation. An in-progress named story is resumed without changing its attempt. This prints a model-facing handoff. The active Claude agent must read it and:
    - Set the native Claude `/goal` for this session — in standalone Claude Code neither the
      shell nor the agent can do it, so ask the user to type `/goal <aggregate objective>` and
-     wait. `--claude-goal-json` (below) reconciles the ledger only and does not satisfy the
-     PreToolUse `/goal` guard, which blocks tool calls until it observes an active `/goal`.
+     wait.
    - Work the story.
    - When the story is complete (and for the final story, after the full quality gate), share back a snapshot of the active `/goal` state and call `checkpoint`.
 
@@ -102,21 +101,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
 
 </How_To_Use>
 
-## Iron Law
-
-```text
-NO STORY COMPLETE WITHOUT CHECKPOINT EVIDENCE; THE FINAL STORY ALSO NEEDS A CLEAN FINAL GATE
-```
-
-## Rationalization table
-
-| Excuse | Reality |
-|--------|---------|
-| "The story works, so I can mark it complete now" | A story completes only through `checkpoint` with evidence. |
-| "The final review had only minor notes" | A finding without a criterion or evidence is a caveat. A finding that cites one blocks the round: record it with `record-review-blockers`. |
-| "The /goal snapshot is obvious, I can skip it" | The checkpoint carries the `--claude-goal-json` snapshot, which OMC checks for consistency. |
-| "I can start another story while this one is blocked" | Only one story is active. Resume or finish it before starting another. |
-| "The ledger does not matter, I know what is done" | The ledger is the durable state across sessions. Record every event. |
+Iron Law, rationalization table and Terminal State: [enforcement.md](enforcement.md). After `ultragoal: DONE`, invoke `verify` before reporting completion.
 
 <Important_Limitations>
 - The shell cannot invoke or mutate Claude Code `/goal` state. `omc ultragoal` only persists durable artifacts and prints instructions that the active Claude agent reads and acts on in-session.
@@ -130,10 +115,3 @@ NO STORY COMPLETE WITHOUT CHECKPOINT EVIDENCE; THE FINAL STORY ALSO NEEDS A CLEA
 - **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts. In CLI, OMC_SESSION_ID else CLAUDE_CODE_SESSION_ID; without either, `plan_id` is not recorded: pass `--plan-id`.
 - **Plan id (when applicable):** Two runs in the same workspace will conflict on shared plan artifacts. Use distinct session IDs (the hook payload session_id is already isolated per Claude Code session), or pass `--plan-id` to keep parallel ultragoal runs on separate ledgers.
 - **Parallel verdict:** supported (each session writes its own session-scoped state)
-
-## Terminal State
-
-```text
-This phase is complete ONLY when `omc ultragoal status` ends with `ultragoal: DONE (all stories resolved)`, or when the review-blocker cap `OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` is reached and the remaining blockers are handed to the user.
-After DONE, invoke `verify` to check the aggregate `/goal` condition against current evidence before reporting completion. After a cap hand-off, report the remaining blockers and stop.
-```
