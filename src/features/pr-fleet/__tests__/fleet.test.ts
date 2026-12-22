@@ -2111,6 +2111,21 @@ describe('PR fleet recovery of interrupted effects', () => {
     expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
   });
 
+  it('names the first stderr line of a refused sweep comment in the skip reason, without terminal controls', () => {
+    const fake = fakeGh(() => T0);
+    stop(fake.runner, 12, T0);
+    const refused: GhRunner = (rawArgs) => (isComment(withoutHostname(rawArgs))
+      ? { status: 1, stdout: '', stderr: '\x1b[31mHTTP 403: Resource not accessible by integration\x1b[0m\nsee the documentation' }
+      : withListing(fake)(rawArgs));
+
+    const outcomes = sweepFleetPrs(ctxAt(refused, T0 + 4 * DAY), PR_REPO);
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 12, action: 'skipped' })]);
+    const reason = outcomes[0]?.reason ?? '';
+    expect(reason).toContain('HTTP 403: Resource not accessible by integration');
+    expect(reason).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+  });
+
   it('fails the sweep without touching labels when a later listing page errors', () => {
     const fake = fakeGh(() => T0);
     stop(fake.runner, 12, T0);

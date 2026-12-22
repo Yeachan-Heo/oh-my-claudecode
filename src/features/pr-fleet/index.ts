@@ -20,6 +20,7 @@ import { z } from 'zod';
 import { lockPathFor, acquireFileLockSync, releaseFileLockSync, withFileLockSync } from '../../lib/file-lock.js';
 import { type GhRunner } from '../../factory/map-ingest.js';
 import { normalizeGhHost, resolveDefaultGhHost } from '../../lib/github-view-auth.js';
+import { terminalText } from '../../lib/terminal-text.js';
 
 export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
 export const FLEET_NEEDS_HUMAN_LABEL = 'omc:needs-human';
@@ -317,6 +318,17 @@ function ghCallName(args: string[]): string {
   const at = args.indexOf('--hostname');
   const call = at === -1 ? args : [...args.slice(0, at), ...args.slice(at + 2)];
   return call.slice(0, 2).join(' ');
+}
+
+/**
+ * The reason a skipped PR is reported with: the failed gh call plus the first non-empty line of gh's diagnostics, which
+ * is where the cause (a 403, a rate limit) is. Terminal controls are escaped.
+ */
+function skipReason(error: FleetError): string {
+  const lines = error.message.split('\n');
+  const head = lines[0] ?? '';
+  const detail = lines.slice(1).find((line) => line.trim() !== '');
+  return terminalText(detail === undefined ? head : `${head} ${detail.trim()}`);
 }
 
 /** Run one gh call; a non-zero status is an error carrying gh's own diagnostics. */
@@ -756,7 +768,7 @@ export function sweepFleetPrs(ctx: FleetContext, input: string): SweepOutcome[] 
     } catch (error) {
       // One PR's failing gh call does not stop the sweep: the candidates after it are still tried.
       if (!(error instanceof FleetError)) throw error;
-      outcomes.push({ pr: candidate.pr, action: 'skipped', reason: error.message.split('\n')[0] });
+      outcomes.push({ pr: candidate.pr, action: 'skipped', reason: skipReason(error) });
     }
   }
   return outcomes;
@@ -927,7 +939,7 @@ function finishInterruptedReleases(
     } catch (error) {
       if (!(error instanceof FleetError)) throw error;
       busy.add(entry.pr);
-      outcomes.push({ pr: entry.pr, action: 'skipped', reason: error.message.split('\n')[0] });
+      outcomes.push({ pr: entry.pr, action: 'skipped', reason: skipReason(error) });
     }
   }
   return { restored, busy };
@@ -964,7 +976,7 @@ function finishPendingStops(ctx: FleetContext, repo: string, outcomes: SweepOutc
       }, lockTimeoutMs);
     } catch (error) {
       if (!(error instanceof FleetError)) throw error;
-      outcomes.push({ pr: entry.pr, action: 'skipped', reason: error.message.split('\n')[0] });
+      outcomes.push({ pr: entry.pr, action: 'skipped', reason: skipReason(error) });
     }
   }
   return held;
