@@ -105,7 +105,14 @@ async function startFakeShip(pokeResult: (action: Action) => Record<string, unkn
   };
 }
 
-function startShip(pokeResult: (action: Action) => Record<string, unknown> = () => ({ ok: null })): Promise<FakeShip> {
+/** A direct message id: the ship and a @ud with dots every three digits. The fake ship refuses any other form, as Tlon's parser does. */
+const DM_ID = /^~zod\/\d{1,3}(\.\d{3})+$/;
+const dotsOnlyPoke = (action: Action): Record<string, unknown> => {
+  const id = (action as { json?: { diff?: { id?: unknown } } }).json?.diff?.id;
+  return typeof id === "string" && DM_ID.test(id) ? { ok: null } : { err: "bad message id" };
+};
+
+function startShip(pokeResult: (action: Action) => Record<string, unknown> = dotsOnlyPoke): Promise<FakeShip> {
   return startFakeShip(pokeResult).then((ship) => {
     servers.push(ship);
     return ship;
@@ -247,7 +254,7 @@ describe("tlon send", () => {
     expect(poke?.json).toEqual({
       ship: "~nec",
       diff: {
-        id: expect.stringMatching(/^~zod\/\d+$/),
+        id: expect.stringMatching(DM_ID),
         delta: {
           add: {
             memo: { content: [{ inline: ["hi"] }], author: "~zod", sent: expect.any(Number) },
@@ -258,6 +265,12 @@ describe("tlon send", () => {
       },
     });
     expect(ship.actions).toContainEqual(expect.objectContaining({ action: "delete" }));
+  });
+
+  it("formats the message id as a @ud with dots every three digits", async () => {
+    const { tlonDaUd } = await import("../../platforms/tlon.js");
+    expect(tlonDaUd(0)).toBe("170.141.184.475.152.167.957.503.069.145.530.368.000");
+    expect(tlonDaUd(1000)).toBe("170.141.184.475.152.167.975.949.813.219.239.919.616");
   });
 
   it("fails when the ship rejects the poke", async () => {

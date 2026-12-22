@@ -103,9 +103,9 @@ export function tlonDirectMessage(
   return text === "" ? null : { messageId: id, sender: essay.author, text };
 }
 
-/** The @ud text of the @da of `ms`, the form Tlon writs carry in their id. */
-function daUd(ms: number): string {
-  return (DA_UNIX_EPOCH + ((BigInt(ms) << 64n) / 1000n)).toString();
+/** The @ud text of the @da of `ms`, the form Tlon writs carry in their id: decimal digits grouped by threes with dots. */
+export function tlonDaUd(ms: number): string {
+  return (DA_UNIX_EPOCH + ((BigInt(ms) << 64n) / 1000n)).toString().replace(/\B(?=(\d{3})+$)/g, ".");
 }
 
 interface ChannelEvent {
@@ -336,7 +336,7 @@ export async function sendTlon(
     const pokeId = await channel.poke("chat-dm-action", {
       ship: settings.target,
       diff: {
-        id: `${settings.ship}/${daUd(sentAt)}`,
+        id: `${settings.ship}/${tlonDaUd(sentAt)}`,
         delta: {
           add: {
             memo: { content: [{ inline: [payload.message] }], author: settings.ship, sent: sentAt },
