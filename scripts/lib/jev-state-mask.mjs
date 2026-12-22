@@ -165,7 +165,7 @@ const COUNTER_KEY = /(?:tokens|(?:^|[^a-z0-9])(?:count|length|len|budget|usage|s
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // What a key name does here, all of it: the value under a key that names a secret is replaced (at any depth); a number
 // under a key that counts something stays (above); and an exact UUID under the key `session_id` of the state itself
-// (its top level: the loop-continuation point puts the id of the session there) stays, which maskSecrets would take for
+// (its top level) stays, which maskSecrets would take for
 // a token. No key name lets a string skip a rule of the text mask: under `toolInput`, `args`, in an array or anywhere
 // deeper than the top, a `session_id` or a `cwd` is a string like any other (the grid test in
 // src/__tests__/jev-state-mask.test.mjs covers every such key at every depth and parent). With a window, a name longer than

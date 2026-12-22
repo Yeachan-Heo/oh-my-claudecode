@@ -27,9 +27,6 @@ export function noulAsBoolean(answer: JevAnswerInput): boolean | null;
 /** A Noul answer as yes; an unreadable value (missing, not finite, or outside 0-1) reads as no. */
 export function noulIsYes(answer: JevAnswerInput): boolean;
 
-/** Yes for a probability from noulProbability; undefined is not yes. */
-export function isYesProbability(probability: number | undefined): boolean;
-
 /** The choice of an answer in lower case, or undefined (also for an answer marked truncated). */
 export function choiceOf(answer: JevAnswerInput): string | undefined;
 
