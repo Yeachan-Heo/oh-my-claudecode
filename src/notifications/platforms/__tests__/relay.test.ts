@@ -25,10 +25,10 @@ import {
 } from "../relay.js";
 
 const notificationConfig = vi.hoisted(() => ({ current: null as unknown }));
-vi.mock("../../config.js", async (importOriginal) => {
-  const actual = await importOriginal<Record<string, unknown>>();
-  return { ...actual, getNotificationConfig: () => notificationConfig.current };
-});
+// The factory must not load the real config.js. The real module imports platforms/registry, which imports builtin, which
+// imports relay: relay would then bind the real getNotificationConfig while this factory is still pending, and the
+// adapter would never see notificationConfig. Only getNotificationConfig is needed by the send path under test.
+vi.mock("../../config.js", () => ({ getNotificationConfig: () => notificationConfig.current }));
 // queueDelivery starts a detached drain process. The test drains the queue itself, through the connector stub.
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
