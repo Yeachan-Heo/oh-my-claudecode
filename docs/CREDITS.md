@@ -69,6 +69,8 @@ are summarized once per upstream source here rather than file-by-file.
 | `co-change` skill and `skills/co-change/scripts/check.mjs` | text | loom `.claude/skills/loom-change/SKILL.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | companion-file table layout and procedure wording |
 | `scripts/lib/root-search.mjs` refusal text | text | oh-my-pi `packages/coding-agent/src/prompts/tools/root-search-refused.md` (MIT) | refusal wording of the root search guard (OMC_ROOT_SEARCH_GUARD) |
 | `src/tools/debug/adapters.ts` defaults and selection | mechanism | oh-my-pi `dap/defaults.json` and `dap/config.ts` (MIT) | built-in debug adapter defaults and the file-type and attach selection rules, reimplemented in OMC's codebase |
+| `moonshot` skill | idea / mechanism | gjc-superkit (idea); speed lens adapted from loopx (Apache-2.0) | four-mode plan wording; the speed lens text is adapted from loopx |
+| `skills/perf-diagnosis/references/heap-leak.md` | mechanism | qwen-code `.qwen/skills/memory-leak-debug/SKILL.md` (Apache-2.0) | method adapted; the text is rewritten |
 | `scripts/lib/edit-apply.mjs` edit formats | mechanism | oh-my-pi `crates/edit` prompts (hashline and find edit formats, MIT) | hashline and find block operations reimplemented in OMC's codebase |
 | Native capability contract and quality modes | idea / mechanism | [pstack](https://github.com/cursor/plugins/tree/c6a1d764ee9eb0308ee099e17c04e566c76128b9/pstack), Lauren Tan, MIT | Design re-expression of capability constraints, comment/prose audit boundaries and stable prose-rule IDs. `docs/pstack-native-capabilities.json` records the exact 0.15.51 source manifest and deferred work; deterministic validation does not establish semantic parity. |
 
