@@ -17,20 +17,17 @@ import {
   realpathSync,
 } from "fs";
 import { join, dirname, basename } from "path";
-import { homedir } from "os";
 import { OmcPaths, getOmcRoot } from "../../lib/worktree-paths.js";
+import { USER_SKILLS_DIR } from "./constants.js";
 import { parseYamlMetadata } from "./parser.js";
 import { expandTriggers } from "./transliteration-map.js";
 import { stripLeadingUtf8Bom } from "../../utils/frontmatter.js";
 import { getGlobalOmcConfigPath, getGlobalOmcConfigCandidates } from "../../utils/paths.js";
+import { isSkillCuratorEnabled, recordSkillUsage } from "./curator.js";
+import { isStrictFuzzyEnabled } from "./matcher.js";
 
 // Re-export constants
-export const USER_SKILLS_DIR = join(
-  homedir(),
-  ".claude",
-  "skills",
-  "omc-learned",
-);
+export { USER_SKILLS_DIR };
 // GLOBAL_SKILLS_DIR now respects OMC_HOME via getGlobalOmcConfigPath
 export const GLOBAL_SKILLS_DIR = getGlobalOmcConfigPath("skills");
 export const PROJECT_SKILLS_SUBDIR = OmcPaths.SKILLS;
@@ -334,6 +331,16 @@ export function markSkillsInjected(
   };
 
   writeSessionState(projectRoot, state);
+
+  // The usage counter counts a path once per session: only paths not yet injected in this session.
+  const freshPaths = [...new Set(paths)].filter((path) => !existing.includes(path));
+  if (freshPaths.length > 0 && isSkillCuratorEnabled()) {
+    try {
+      recordSkillUsage(freshPaths, now, sessionId);
+    } catch {
+      // Usage counting is best-effort and must never break the injection hook.
+    }
+  }
 }
 
 // =============================================================================
@@ -550,10 +557,16 @@ function levenshteinDistance(str1: string, str2: string): number {
 function fuzzyMatchTrigger(prompt: string, trigger: string): number {
   const words = prompt.split(/\s+/).filter((w) => w.length > 0);
 
+  // Strict mode (OMC_SKILL_STRICT_FUZZY=1): a short prompt word ("a", "be") sits inside
+  // many triggers, so containment counts only for a word of 4+ characters that covers at
+  // least half the trigger. Off by default.
+  const strict = isStrictFuzzyEnabled();
+
   // Exact word match
   for (const word of words) {
     if (word === trigger) return 100;
-    if (word.includes(trigger) || trigger.includes(word)) {
+    const coversTrigger = !strict || (word.length >= 4 && word.length * 2 >= trigger.length);
+    if (word.includes(trigger) || (coversTrigger && trigger.includes(word))) {
       return 80;
     }
   }

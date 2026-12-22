@@ -246,6 +246,8 @@ export const TeamPaths = {
     `.omc/state/team/${teamName}/recovery/attempts`,
   recoveryAttempt: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/attempts/${recoveryId}.json`,
+  recoveryRefusalSettlement: (teamName: string, recoveryId: string) =>
+    `.omc/state/team/${teamName}/recovery/refusal-settlement/${recoveryId}.json`,
   recoveryActivation: (teamName: string, recoveryId: string, paneAttemptId: string) =>
     `.omc/state/team/${teamName}/recovery/activation/${recoveryId}/${paneAttemptId}`,
   recoveryReady: (teamName: string, recoveryId: string, paneAttemptId: string) =>
@@ -319,10 +321,17 @@ export function canonicalTeamOmcRoot(cwd: string): string {
 export function canonicalTeamStatePath(cwd: string, relativePath: string): string {
   if (isAbsolute(relativePath)) {
     const target = resolve(relativePath);
-    const rawAnchor = resolve(getOmcRoot(canonicalTeamCwd(cwd)));
-    const suffix = relative(rawAnchor, target);
-    if (suffix !== '..' && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix)) {
-      return join(canonicalTeamOmcRoot(cwd), suffix);
+    // Paths built from the raw cwd (which may be a symlink to the canonical one)
+    // must map to the same canonical root as paths built from the canonical cwd.
+    const anchors = [
+      resolve(getOmcRoot(canonicalTeamCwd(cwd))),
+      resolve(getOmcRoot(resolve(cwd))),
+    ];
+    for (const anchor of anchors) {
+      const suffix = relative(anchor, target);
+      if (suffix !== '..' && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix)) {
+        return join(canonicalTeamOmcRoot(cwd), suffix);
+      }
     }
     return target;
   }

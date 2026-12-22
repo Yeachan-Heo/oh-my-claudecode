@@ -142,7 +142,7 @@ const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 
 /** Names of files that hold secrets by convention. They are refused wherever they sit in the folder. */
-const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/;
+const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/i;
 
 /** Folders of version history, tool state and keys. They are refused wherever they sit in the folder. */
 const REFUSED_FOLDER = new Set(['.git', '.omc', '.ssh']);
@@ -171,7 +171,7 @@ export function collectArtifactFiles(root: string): ArtifactFile[] {
       const full = join(dir, entry.name);
       if (entry.isSymbolicLink()) throw new Error(`${path} is a symbolic link; symbolic links are not published.`);
       if (entry.isDirectory()) {
-        if (REFUSED_FOLDER.has(entry.name)) throw new Error(`${path} is a ${entry.name} folder and is not published.`);
+        if (REFUSED_FOLDER.has(entry.name.toLowerCase())) throw new Error(`${path} is a ${entry.name} folder and is not published.`);
         walk(full, path);
         continue;
       }

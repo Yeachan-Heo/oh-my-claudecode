@@ -68,6 +68,7 @@ describe('post-tool-use-failure.mjs', () => {
   function makeRepoLocalTempDir() {
     mkdirSync(TEST_TMP_ROOT, { recursive: true });
     const cwd = mkdtempSync(join(TEST_TMP_ROOT, 'case-'));
+    execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
     tempDirs.push(cwd);
     return cwd;
   }

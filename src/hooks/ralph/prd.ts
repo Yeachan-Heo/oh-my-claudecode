@@ -799,7 +799,7 @@ export function getPrdStatus(prd: PRD): PRDStatus {
     total: stories.length,
     completed: fullyCompleted.length,
     pending: pending.length,
-    allComplete: pending.length === 0,
+    allComplete: stories.length > 0 && pending.length === 0,
     nextStory: sortedPending[0] || null,
     incompleteIds: pending.map(s => s.id)
   };
@@ -950,7 +950,7 @@ function applyCriterionAmendment(
     reason,
     evidence,
     authority,
-    timestamp: input.timestamp ?? new Date().toISOString()
+    timestamp: input.timestamp?.trim() ? input.timestamp : new Date().toISOString()
   };
 
   const result = mutatePrd(directory, sessionId, prd => {
@@ -958,11 +958,20 @@ function applyCriterionAmendment(
     if (!story) return { ok: false, error: 'story-not-found' } as CriterionAmendmentResult;
     const originalIndex = story.acceptanceCriteria.indexOf(original);
     if (originalIndex < 0) return { ok: false, error: 'original-not-active' } as CriterionAmendmentResult;
+    // Removing one copy would leave the other active; name the duplicate instead of the generic invariant error.
+    if (story.acceptanceCriteria.indexOf(original, originalIndex + 1) >= 0) {
+      return { ok: false, error: 'original-duplicated' } as CriterionAmendmentResult;
+    }
     const nextCriteria = [...story.acceptanceCriteria];
     nextCriteria.splice(originalIndex, 1);
     if (kind === 'replaced' && replacement !== undefined) nextCriteria.splice(originalIndex, 0, replacement);
+    const nextAmendments = [...(story.criterionAmendments ?? []), amendment];
+    // readPrd fails closed on a ledger that breaks these invariants; refuse the write instead.
+    if (normalizeCriterionAmendments(nextAmendments, nextCriteria) === null) {
+      return { ok: false, error: 'criterion-invariant-violated' } as CriterionAmendmentResult;
+    }
     story.acceptanceCriteria = nextCriteria;
-    story.criterionAmendments = [...(story.criterionAmendments ?? []), amendment];
+    story.criterionAmendments = nextAmendments;
     story.passes = false;
     story.architectVerified = false;
     story.completionCriteriaRevision = undefined;

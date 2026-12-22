@@ -1,0 +1,188 @@
+{
+  "about": "Built-in formatters for the post-edit formatter hook. Source: opencode (MIT), services/site/src/docs/content/br/formatters.mdx (table) and packages/core/src/formatter/builtins.ts (commands and detection). A formatter runs only when every entry of requires holds; command[0] is replaced by the resolved executable when requires resolves one. $FILE is the absolute path of the edited file.",
+  "formatters": [
+    {
+      "name": "gofmt",
+      "extensions": [".go"],
+      "command": ["gofmt", "-w", "$FILE"],
+      "requires": [{ "executable": "gofmt" }]
+    },
+    {
+      "name": "mix",
+      "extensions": [".ex", ".exs", ".eex", ".heex", ".leex", ".neex", ".sface"],
+      "command": ["mix", "format", "$FILE"],
+      "requires": [{ "executable": "mix" }]
+    },
+    {
+      "name": "oxfmt",
+      "extensions": [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"],
+      "command": ["oxfmt", "$FILE"],
+      "requires": [{ "package": "oxfmt", "bin": "oxfmt" }]
+    },
+    {
+      "name": "prettier",
+      "extensions": [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".html", ".htm", ".css", ".scss", ".sass", ".less", ".vue", ".svelte", ".json", ".jsonc", ".yaml", ".yml", ".toml", ".xml", ".md", ".mdx", ".graphql", ".gql"],
+      "command": ["prettier", "--write", "$FILE"],
+      "requires": [{ "package": "prettier", "bin": "prettier" }]
+    },
+    {
+      "name": "biome",
+      "extensions": [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".html", ".htm", ".css", ".scss", ".sass", ".less", ".vue", ".svelte", ".json", ".jsonc", ".yaml", ".yml", ".toml", ".xml", ".md", ".mdx", ".graphql", ".gql"],
+      "command": ["biome", "format", "--write", "$FILE"],
+      "requires": [
+        { "file": ["biome.json", "biome.jsonc"] },
+        { "package": "@biomejs/biome", "bin": "biome" }
+      ]
+    },
+    {
+      "name": "zig",
+      "extensions": [".zig", ".zon"],
+      "command": ["zig", "fmt", "$FILE"],
+      "requires": [{ "executable": "zig" }]
+    },
+    {
+      "name": "clang-format",
+      "extensions": [".c", ".cc", ".cpp", ".cxx", ".c++", ".h", ".hh", ".hpp", ".hxx", ".h++", ".ino", ".C", ".H"],
+      "command": ["clang-format", "-i", "$FILE"],
+      "requires": [{ "file": [".clang-format"] }, { "executable": "clang-format" }]
+    },
+    {
+      "name": "ktlint",
+      "extensions": [".kt", ".kts"],
+      "command": ["ktlint", "-F", "$FILE"],
+      "requires": [{ "executable": "ktlint" }, { "file": [".editorconfig"] }]
+    },
+    {
+      "name": "ruff",
+      "extensions": [".py", ".pyi"],
+      "command": ["ruff", "format", "$FILE"],
+      "requires": [
+        { "executable": "ruff" },
+        {
+          "anyOf": [
+            [{ "file": ["ruff.toml", ".ruff.toml"] }],
+            [{ "fileText": { "files": ["pyproject.toml"], "text": "[tool.ruff]" } }],
+            [{ "fileText": { "files": ["requirements.txt", "pyproject.toml", "Pipfile"], "text": "ruff" } }]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "air",
+      "extensions": [".R"],
+      "command": ["air", "format", "$FILE"],
+      "requires": [
+        { "executable": "air" },
+        { "probe": ["--help"], "firstLineIncludes": ["R language", "formatter"] }
+      ]
+    },
+    {
+      "name": "uv",
+      "extensions": [".py", ".pyi"],
+      "command": ["uv", "format", "--", "$FILE"],
+      "requires": [
+        { "executable": "uv" },
+        { "probe": ["format", "--help"] },
+        {
+          "anyOf": [
+            [{ "file": ["ruff.toml", ".ruff.toml"] }],
+            [{ "fileText": { "files": ["pyproject.toml"], "text": "[tool.ruff]" } }],
+            [{ "fileText": { "files": ["requirements.txt", "pyproject.toml", "Pipfile"], "text": "ruff" } }]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "rubocop",
+      "extensions": [".rb", ".rake", ".gemspec", ".ru"],
+      "command": ["rubocop", "--autocorrect", "$FILE"],
+      "requires": [{ "executable": "rubocop" }, { "file": [".rubocop.yml"] }]
+    },
+    {
+      "name": "standardrb",
+      "extensions": [".rb", ".rake", ".gemspec", ".ru"],
+      "command": ["standardrb", "--fix", "$FILE"],
+      "requires": [
+        { "executable": "standardrb" },
+        {
+          "anyOf": [
+            [{ "file": [".standard.yml"] }],
+            [{ "fileText": { "files": ["Gemfile"], "text": "standard" } }]
+          ]
+        }
+      ]
+    },
+    {
+      "name": "htmlbeautifier",
+      "extensions": [".erb"],
+      "command": ["htmlbeautifier", "$FILE"],
+      "requires": [{ "executable": "htmlbeautifier" }]
+    },
+    {
+      "name": "dart",
+      "extensions": [".dart"],
+      "command": ["dart", "format", "$FILE"],
+      "requires": [{ "executable": "dart" }]
+    },
+    {
+      "name": "ocamlformat",
+      "extensions": [".ml", ".mli"],
+      "command": ["ocamlformat", "-i", "$FILE"],
+      "requires": [{ "file": [".ocamlformat"] }, { "executable": "ocamlformat" }]
+    },
+    {
+      "name": "terraform",
+      "extensions": [".tf", ".tfvars"],
+      "command": ["terraform", "fmt", "$FILE"],
+      "requires": [{ "executable": "terraform" }]
+    },
+    {
+      "name": "gleam",
+      "extensions": [".gleam"],
+      "command": ["gleam", "format", "$FILE"],
+      "requires": [{ "executable": "gleam" }]
+    },
+    {
+      "name": "shfmt",
+      "extensions": [".sh", ".bash"],
+      "command": ["shfmt", "-w", "$FILE"],
+      "requires": [{ "executable": "shfmt" }, { "file": [".editorconfig"] }]
+    },
+    {
+      "name": "nixfmt",
+      "extensions": [".nix"],
+      "command": ["nixfmt", "$FILE"],
+      "requires": [{ "executable": "nixfmt" }]
+    },
+    {
+      "name": "rustfmt",
+      "extensions": [".rs"],
+      "command": ["rustfmt", "--config", "skip_children=true", "$RUSTFMT_EDITION_ARGS", "$FILE"],
+      "requires": [{ "executable": "rustfmt" }]
+    },
+    {
+      "name": "pint",
+      "extensions": [".php"],
+      "command": ["./vendor/bin/pint", "$FILE"],
+      "requires": [{ "fileText": { "files": ["composer.json"], "text": "laravel/pint" } }]
+    },
+    {
+      "name": "ormolu",
+      "extensions": [".hs"],
+      "command": ["ormolu", "-i", "$FILE"],
+      "requires": [{ "executable": "ormolu" }]
+    },
+    {
+      "name": "cljfmt",
+      "extensions": [".clj", ".cljs", ".cljc", ".edn"],
+      "command": ["cljfmt", "fix", "--quiet", "$FILE"],
+      "requires": [{ "executable": "cljfmt" }]
+    },
+    {
+      "name": "dfmt",
+      "extensions": [".d"],
+      "command": ["dfmt", "-i", "$FILE"],
+      "requires": [{ "executable": "dfmt" }]
+    }
+  ]
+}

@@ -1,10 +1,13 @@
 /**
  * Completion gate for OMC subagents on SubagentStop (opt-in: OMC_SUBAGENT_STOP_GATE=1).
  *
- * A stop is held back, with a reason the agent can act on, while the agent's final report is
+ * A stop is held back, with a reason the agent can act on, while the agent still owns a running background job
+ * (OMC_BG_JOBS_GATE=1), or declared a structured result it has not submitted (OMC_AGENT_YIELD=1). Those two apply to
+ * every tracked agent type. For an OMC role only, the stop is also held back while the agent's final report is
  * empty or misses the section its role contract requires. Each agent is held back at most
  * STOP_GATE_MAX_REMINDERS times; after that the stop completes whatever the report says.
  */
+import type { OwnedJob } from "./owned-jobs.js";
 /**
  * Reminders per agent before the stop is let through. The host's own limit on repeated SubagentStop
  * continuations has not been measured; if a host run shows it stops earlier, set this to that count
@@ -47,9 +50,12 @@ export declare function reviewVerdictOf(role: string, report: string): string | 
 /**
  * Decide whether a SubagentStop may complete the agent.
  *
- * Criteria in order: an abnormal termination passes; a host agent passes; the reminder limit passes;
- * (a) an empty or short report reminds; (b) a role with a contract whose report lacks its section
- * reminds (SUCCESS and FAILED: reports exempt); (c) open tasks remind.
+ * Criteria in order, for every tracked agent type: an abnormal termination passes; the reminder limit passes;
+ * (a) background jobs the agent still owns remind (OMC_BG_JOBS_GATE=1, see owned-jobs.ts); (b) a declared
+ * structured result that agent_yield has not submitted reminds (yieldPending, set by the caller from the record).
+ * Then, for an OMC role only (a host agent type passes from here on): (c) an empty or short report reminds;
+ * (d) a role with a contract whose report lacks its section reminds (SUCCESS and FAILED: reports exempt);
+ * (e) open tasks remind.
  */
 export declare function evaluateStopGate(input: {
     report: string;
@@ -57,4 +63,6 @@ export declare function evaluateStopGate(input: {
     attempts: number;
     abnormal: boolean;
     openTasks: readonly string[];
+    ownedJobs?: readonly OwnedJob[];
+    yieldPending?: boolean;
 }): StopGateVerdict;

@@ -212,6 +212,17 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__lsp_rename', { file: 'a.ts', line: 1, character: 0, newName: 'b', apply: true }, SCIENTIST))).toBe('allow');
   });
 
+  it('deny: refuses oc_path set unless dryRun is true, for the read-only profile only', () => {
+    const set = { action: 'set', address: 'oc://a.json/x', value: '1' };
+    expect(verdictOf(callTool('mcp__t__oc_path', set, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__plugin_oh-my-claudecode_t__oc_path', { ...set, dryRun: false }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__oc_path', { ...set, dryRun: true }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__oc_path', { action: 'resolve', address: 'oc://a.json/x' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__oc_path', { action: 'find', address: 'oc://a.json/*' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__oc_path', { action: 'validate', address: 'oc://a.json' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('mcp__t__oc_path', set, SCIENTIST))).toBe('allow');
+  });
+
   it('deny: python_repl stays allowed (the bridge refuses open() without the strict sandbox)', () => {
     expect(verdictOf(callTool('mcp__t__python_repl', { code: "open('x.txt','w').write('1')" }, EXPLORE))).toBe('allow');
     expect(verdictOf(callTool('mcp__t__python_repl', { code: '1+1' }, SCIENTIST))).toBe('allow');
