@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, sign } from 'node:crypto';
@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IngressRequest } from '../../../ingress/http.js';
 import { untrustedEnvelopeAround } from '../../../../scripts/lib/context-text-sanitize.mjs';
 import { CallManager, CallStore, MockProvider, type CallProvider, type ConsultInput } from '../core.js';
-import { reportDeliveryText } from '../runtime.js';
+import { readCallsConfig } from '../config.js';
+import { createVoiceRuntime, reportDeliveryText } from '../runtime.js';
 import { handlePlivoWebhook, plivoSignature } from '../plivo.js';
 import { handleTelnyxWebhook } from '../telnyx.js';
 import { gatherTwiml, handleTwilioWebhook, twilioSignature } from '../twilio.js';
@@ -86,6 +87,29 @@ describe('a repeated webhook with the same speech', () => {
     expect(transcript.filter((line) => line.who === 'agent' && line.text === 'Witam')).toHaveLength(1);
   });
 
+  it('twilio: a repeated webhook that waits while the first one takes the turn starts no second turn', async () => {
+    const gate = gatedConsult();
+    const manager = managerWith(new MockProvider('twilio'), gate.consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    manager.setState(call.callId, 'answered');
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 1000 };
+    const params = { SpeechResult: 'Dzień dobry' };
+    const first = twilioRequest(call.callId, params);
+    const second = twilioRequest(call.callId, params);
+    // The repeat comes once the first webhook is waiting for the turn: both wait on the same turn.
+    const firstReply = handleTwilioWebhook(deps, first.request, params);
+    await settle();
+    const secondReply = handleTwilioWebhook(deps, second.request, params);
+    await settle();
+    gate.release('Witam');
+    const [a, b] = await Promise.all([firstReply, secondReply]);
+    expect(gate.consult).toHaveBeenCalledTimes(1);
+    expect([a.body, b.body].filter((body) => body?.includes('<Say language="pl-PL">Witam</Say>'))).toHaveLength(1);
+    const transcript = manager.get(call.callId).transcript;
+    expect(transcript.filter((line) => line.who === 'callee')).toHaveLength(1);
+    expect(transcript.filter((line) => line.who === 'agent')).toHaveLength(1);
+  });
+
   it('plivo: two parallel answer webhooks give one opening turn and one spoken line', async () => {
     const gate = gatedConsult();
     const manager = managerWith(new MockProvider('plivo'), gate.consult);
@@ -107,6 +131,32 @@ describe('a repeated webhook with the same speech', () => {
     expect(gate.consult).toHaveBeenCalledTimes(1);
     expect([a.body, b.body].filter((body) => body?.includes('<Speak language="pl-PL">Witam</Speak>'))).toHaveLength(1);
     expect(manager.get(call.callId).transcript.filter((line) => line.who === 'agent')).toHaveLength(1);
+  });
+});
+
+describe('voice settings through the runtime', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('a pl-PL calls file reaches the Twilio Say with its language and the Polly voice', async () => {
+    const file = join(dir, 'calls.json');
+    writeFileSync(file, JSON.stringify({ provider: 'twilio', publicBaseUrl: PUBLIC, accountId: 'AC1', from: TO, language: 'pl-PL' }));
+    const bodies: string[] = [];
+    vi.stubGlobal('fetch', async (_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      return new Response(JSON.stringify({ sid: 'CA1' }), { status: 200 });
+    });
+    const runtime = createVoiceRuntime({
+      config: readCallsConfig(file),
+      env: { OMC_TWILIO_AUTH_TOKEN: TWILIO_TOKEN },
+      stateDir: join(dir, 'state'),
+      consult: async () => 'Dzień dobry.',
+    });
+    const record = await runtime.manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    await runtime.manager.speak(record.callId, 'Dzień dobry');
+    expect(bodies).toHaveLength(2);
+    expect(new URLSearchParams(bodies[1]).get('Twiml')).toContain('<Say language="pl-PL" voice="Polly.Ewa">Dzień dobry</Say>');
   });
 });
 

@@ -193,6 +193,32 @@ describe('realtime voice bridge', () => {
     expect(rig.manager.get(record.callId).state).toBe('initiated');
   });
 
+  it('a consult that throws gives the session an error output, and the call goes on', async () => {
+    rig = await startRig(root, async () => {
+      throw new Error('model unavailable');
+    });
+    const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'safe-read-only' });
+    await rig.start(record);
+    // The session socket exists once the model has received session.start; only then can the test send from the model side.
+    await waitUntil(() => rig?.modelMessages.some((event) => event.type === 'session.start') ?? false);
+    await waitUntil(() => rig?.manager.get(record.callId).state === 'answered');
+    rig.modelSend({
+      type: 'response.event',
+      event_id: 'e2',
+      delegation_id: 'd2',
+      event: {
+        type: 'response.output_item.done',
+        item: { type: 'function_call', name: 'agent_consult', call_id: 'call_2', arguments: '{"question":"Ile?"}' },
+      },
+    });
+    // The session gets the error as the tool output and is asked to answer: the second response.create comes after that.
+    await waitUntil(() => (rig?.modelMessages.filter((event) => event.type === 'response.create').length ?? 0) >= 2);
+    const result = rig.modelMessages.find((event) => event.type === 'response.item.create') as { item: { call_id: string; output: string } };
+    expect(result.item.call_id).toBe('call_2');
+    expect(JSON.parse(result.item.output)).toEqual({ error: 'model unavailable' });
+    expect(rig.manager.get(record.callId).state).toBe('answered');
+  });
+
   it('refuses agent_consult when the call policy is none', async () => {
     rig = await startRig(root, async () => 'nie powinno się pojawić');
     const record = await rig.manager.initiate({ to: '+48500000000', task: 'umów wizytę', mode: 'realtime', policy: 'none' });

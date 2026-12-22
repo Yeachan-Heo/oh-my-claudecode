@@ -41,6 +41,44 @@ describe('Telnyx call control', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('a repeated answered event after the opening line is spoken starts no second turn', async () => {
+    const pair = generateKeyPairSync('ed25519');
+    const publicKey = (pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer).subarray(12).toString('base64');
+    const provider = new MockProvider('telnyx');
+    let consults = 0;
+    const manager = new CallManager({
+      provider,
+      store: new CallStore(join(root, 'calls.jsonl')),
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: async () => {
+        consults += 1;
+        return 'Witam';
+      },
+      now: () => NOW,
+      newId: () => 'call-1',
+    });
+    await manager.initiate({ to: '+48500000000', task: 'umów wizytę' });
+    const deps = { manager, provider, publicKey, language: 'pl-PL', now: () => NOW };
+    const answered = JSON.stringify({ data: { event_type: 'call.answered', payload: { call_control_id: 'mock-call-1' } } });
+    const timestamp = String(NOW_SECONDS);
+    const headers = {
+      'telnyx-timestamp': timestamp,
+      'telnyx-signature-ed25519': sign(null, Buffer.from(`${timestamp}|${answered}`), pair.privateKey).toString('base64'),
+    };
+    const request = { target: '/voice/telnyx?callId=call-1', headers };
+
+    expect((await handleTelnyxWebhook(deps, request, answered)).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(provider.calls.get('mock-call-1')?.said).toEqual(['Witam']);
+
+    // Telnyx sends the same event again after the line was spoken: the call is answered, so no turn starts.
+    expect((await handleTelnyxWebhook(deps, request, answered)).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(consults).toBe(1);
+    expect(provider.calls.get('mock-call-1')?.said).toEqual(['Witam']);
+  });
+
   it('speaks the opening line when the call is answered, and marks it completed on hangup', async () => {
     const pair = generateKeyPairSync('ed25519');
     const publicKey = (pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer).subarray(12).toString('base64');

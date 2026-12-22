@@ -58,7 +58,7 @@ describe("notification secrets helper", () => {
     for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  it("gives the voice tool the configured timeout, and does not remember a hook timeout", async () => {
+  it("gives the voice tool the configured timeout, and runs again with a larger budget than the hook timeout", async () => {
     const { configDir, counter } = sandbox(
       'setTimeout(() => process.stdout.write("OMC_TWILIO_AUTH_TOKEN=slow\\n"), 1500);',
       { helperTimeoutSeconds: 5 },
