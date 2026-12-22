@@ -142,6 +142,19 @@ describe('trackTempFile', () => {
 });
 
 describe('sweepTempCleanup', () => {
+  it('keeps the row of a file in another temp folder, and deletes nothing', () => {
+    const file = makeFile('test_other_root.py');
+    const real = realpathSync(file);
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+
+    // The cleaner's temp folder does not hold the file, as with a TMPDIR set for the session only.
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA', tmpRoot: join(tmpdir(), 'omc-other-temp-root') });
+
+    expect(result.deleted).toEqual([]);
+    expect(existsSync(file)).toBe(true);
+    expect(entriesOf('sA').map((entry) => entry.path)).toContain(real);
+  });
+
   it('deletes the test files of the ending session and logs the decision', () => {
     const file = makeFile('test_a.py');
     const real = realpathSync(file);

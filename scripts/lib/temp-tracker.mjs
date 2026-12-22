@@ -230,6 +230,15 @@ function appendLog(stateDir, now, action, path, reason) {
   }
 }
 
+// The reason of a row kept for a file in another temp folder: a cleaner whose TMPDIR differs does not classify that file.
+const OTHER_TEMP_ROOT = 'other temp root';
+
+// True when path lies inside dir. Both are resolved paths.
+function isInside(dir, path) {
+  const rel = relative(dir, path);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
 // Returns null when the entry may be deleted, or the reason it must only be dropped from tracking. The state file is read back
 // without an integrity check, so the file must still be one the tracker would track now: the scope rule runs again here.
 function dropReason(entry, tmpRoot) {
@@ -243,7 +252,9 @@ function dropReason(entry, tmpRoot) {
   if (stat.ino !== entry.inode) return 'inode changed';
   if (realpathOr(entry.path) !== entry.path) return 'path moved';
   const hit = classifyTempFile(entry.path, { tmpRoot });
-  if (!hit || hit.path !== entry.path || hit.category !== entry.category) return 'out of scope';
+  if (!hit || hit.path !== entry.path || hit.category !== entry.category) {
+    return isInside(realpathOr(tmpRoot), entry.path) ? 'out of scope' : OTHER_TEMP_ROOT;
+  }
   return null;
 }
 
@@ -287,6 +298,10 @@ export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), 
           keep.push(entry);
           continue;
         }
+      }
+      if (reason === OTHER_TEMP_ROOT) {
+        keep.push(entry);
+        continue;
       }
       appendLog(stateDir, now, 'DROPPED', entry.path, reason);
       changed = true;
