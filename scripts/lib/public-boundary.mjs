@@ -37,6 +37,8 @@ const GH_ACTIONS = new Set(['create', 'edit', 'comment', 'review', 'close', 'mer
 const GH_TEXT_FLAGS = new Set(['--body', '-b', '--title', '-t', '--notes', '-n']);
 const GH_FILE_FLAGS = new Set(['--body-file', '-F', '--notes-file']);
 const GH_CLOSE_TEXT_FLAGS = new Set(['--comment', '-c']);
+// The flags that name the project of `gh issue create` and `gh pr create`: their value is text, and `-p` is not a switch there.
+const GH_PROJECT_FLAGS = new Set(['--project', '-p']);
 const GH_GIST_TEXT_FLAGS = new Set(['--desc', '-d']);
 // The flags of `gh gist` whose value is a name, not a file to read: the file name, and the file that `gh gist edit` removes.
 const GH_GIST_NAME_FLAGS = new Set(['--filename', '-f', '--remove']);
@@ -44,12 +46,13 @@ const GH_GIST_NAME_FLAGS = new Set(['--filename', '-f', '--remove']);
 const GH_GIST_FILE_FLAGS = new Set(['--add', '-a']);
 // Short flags that are switches in the write commands of gh: a short cluster goes past them, and any other letter that is
 // no value flag ends it. A letter that is a value flag of the command is read as one first (see ghValueFlags).
-const GH_SWITCH_FLAGS = new Set(['-c', '-d', '-e', '-f', '-p', '-w']);
+const GH_SWITCH_FLAGS = new Set(['-c', '-d', '-e', '-f', '-w']);
 // The short switches of one write command that GH_SWITCH_FLAGS does not hold: `pr review -ab` is approve and then the body,
-// and `pr merge -sdb` is squash, then delete-branch and the body.
+// `pr merge -sdb` is squash, then delete-branch and the body, and `gist create -p` is --public.
 const GH_COMMAND_SWITCH_FLAGS = new Map([
   ['pr review', new Set(['-a', '-r'])],
   ['pr merge', new Set(['-m', '-r', '-s'])],
+  ['gist create', new Set(['-p'])],
 ]);
 // Wrappers that run the command after them, and the options of a wrapper that take a value.
 const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'sudo']);
@@ -70,7 +73,7 @@ const EXPANSION_PARTS = new Set(['param', 'cmdsub', 'procsub', 'arith', 'backtic
 // cannot know yet.
 const COMMIT_MAKERS = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'am', 'reset', 'checkout', 'switch', 'pull', 'revert']);
 // Git subcommands that change the branch HEAD names: a bare push after one of them has no known upstream. A rebase changes
-// the branch only with a named argument (`rebase main`), so it is read in shellSends.
+// the branch only with a branch argument (see rebaseNamesBranch), so it is read in shellSends.
 const BRANCH_MAKERS = new Set(['checkout', 'switch']);
 // GitHub MCP tools whose name starts with one of these verbs only read; every other GitHub MCP tool is checked.
 const MCP_GITHUB_TOOL = /^mcp__.*github.*__(.+)$/i;
@@ -440,6 +443,7 @@ function ghValueFlags(group, action) {
   for (const flag of GH_TEXT_FLAGS) kinds.set(flag, 'text');
   for (const flag of GH_FILE_FLAGS) kinds.set(flag, 'file');
   if (action === 'close' || action === 'reopen') for (const flag of GH_CLOSE_TEXT_FLAGS) kinds.set(flag, 'text');
+  if (action === 'create' && (group === 'issue' || group === 'pr')) for (const flag of GH_PROJECT_FLAGS) kinds.set(flag, 'text');
   if (group === 'gist') {
     for (const flag of GH_GIST_TEXT_FLAGS) kinds.set(flag, 'text');
     for (const flag of GH_GIST_NAME_FLAGS) kinds.set(flag, 'name');
@@ -588,7 +592,7 @@ function remoteMatches(url, patterns) {
 
 // The texts of a push: the added lines of each commit that the remote does not have, and the commit messages. The commits
 // are `HEAD` without the remote-tracking refs of the remote the push names. A push to a remote that publicRemotes does
-// not name, or a push without an upstream, has no text here. When the range cannot be read, the result is one
+// not name has no text here. A push without an upstream has none either, unless a commit or a branch change comes before it in the same command, which refuses it. When the range cannot be read, the result is one
 // `unreadable` entry, and the push is refused.
 function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
   const { index, dir } = gitInvocation(argv, cwd);
@@ -599,7 +603,8 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
   // its upstream stay, so the upstream decides as for any push.
   if (afterBranch && named === undefined) return [{ refused: BRANCH_BEFORE_PUSH_DENIAL }];
   const remote = pushRemote(named, dir);
-  if (remote === null) return [];
+  // Without a remote the publicRemotes match cannot be checked, so a commit or a branch change before this push refuses it.
+  if (remote === null) return afterChange ? [{ refused: COMMIT_BEFORE_PUSH_DENIAL }] : [];
   if (remote.includes(UNKNOWN_WORD)) return [{ unreadable: true }];
   // A push goes to every push URL of the remote; the remote's fetch URL is not the one that receives the push.
   const pushUrls = git(dir, ['remote', 'get-url', '--push', '--all', remote]);
@@ -615,6 +620,23 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch) {
   for (const [file, lines] of addedLinesByFile(diff)) texts.push({ where: `pushed diff of ${file}`, lines });
   texts.push({ where: 'pushed commit message', lines: numbered(messages) });
   return texts;
+}
+
+// The options of `git rebase` that take a value: the value is not an argument of the rebase.
+const REBASE_VALUE_OPTIONS = new Set(['--onto', '-X', '--strategy-option', '-s', '--strategy', '-x', '--exec']);
+
+// Whether a `git rebase` names a branch, which changes the branch HEAD names: `rebase <upstream> <branch>`, or `rebase --root
+// <branch>`. `rebase <upstream>` alone only rebases the current branch.
+function rebaseNamesBranch(argv, at) {
+  let positional = 0;
+  let root = false;
+  for (let i = at + 1; i < argv.length; i += 1) {
+    const word = argv[i];
+    if (word === '--root') root = true;
+    if (REBASE_VALUE_OPTIONS.has(word)) i += 1;
+    else if (!word.startsWith('-')) positional += 1;
+  }
+  return positional >= (root ? 1 : 2);
 }
 
 // The simple commands of a shell line that send text out, each with the directory it runs in (null when that is not
@@ -638,7 +660,7 @@ function shellSends(command, cwd, powershell, heredocs) {
     if (commandName(argv[0]) === 'git') {
       const { subcommand, index: at } = gitInvocation(argv, dir);
       if (COMMIT_MAKERS.has(subcommand)) changed = true;
-      if (BRANCH_MAKERS.has(subcommand) || (subcommand === 'rebase' && argv.slice(at + 1).some((word) => !word.startsWith('-')))) {
+      if (BRANCH_MAKERS.has(subcommand) || (subcommand === 'rebase' && rebaseNamesBranch(argv, at))) {
         branched = true;
       }
     }
