@@ -39,6 +39,24 @@ describe("renderProgressEvent", () => {
     expect(renderProgressEvent(event)).toBe("[node] build attempt #3 started");
   });
 
+  it("shows a node whose when could not be read or was false", () => {
+    expect(
+      renderProgressEvent({ type: "activation_started", node_id: "b", attempt_no: 1, when: "unavailable" }),
+    ).toBe("[node] b attempt #1 started (when unavailable)");
+    expect(
+      renderProgressEvent({ type: "activation_started", node_id: "b", attempt_no: 1, skipped: true }),
+    ).toBe("[node] b attempt #1 started (skipped by when)");
+    expect(
+      renderProgressEvent({
+        type: "activation_started",
+        node_id: "b",
+        attempt_no: 1,
+        when: "unavailable",
+        skipped: true,
+      }),
+    ).toBe("[node] b attempt #1 started (when unavailable, skipped by when)");
+  });
+
   it("renders every node_result outcome tag", () => {
     const cases: ReadonlyArray<[RuntimeProgressEvent, string]> = [
       [{ type: "node_result", node_id: "a", outcome: "succeeded" }, "[ok] a"],

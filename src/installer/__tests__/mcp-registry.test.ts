@@ -1624,4 +1624,197 @@ describe('unified MCP registry sync', () => {
     });
   });
 
+  it('does not let a marker inside a server argument end the managed Codex block early', () => {
+    const registry = {
+      alpha: { command: 'node', args: ['# END OMC MANAGED MCP REGISTRY'] },
+      beta: { command: 'node', args: ['b.js'] },
+    };
+
+    const first = syncCodexConfigToml('', registry);
+    const second = syncCodexConfigToml(first.content, registry);
+
+    expect(second.content).toBe(first.content);
+    expect(second.changed).toBe(false);
+  });
+
+  it('keeps user Codex settings when a comment mentions a managed marker before them', () => {
+    const existing = [
+      '# note: the marker # BEGIN OMC MANAGED MCP REGISTRY is documented in the README',
+      '[profiles.work]',
+      'model = "o3"',
+      '',
+      '# BEGIN OMC MANAGED MCP REGISTRY',
+      '[mcp_servers.gitnexus]',
+      'command = "gitnexus"',
+      '# END OMC MANAGED MCP REGISTRY',
+      '',
+    ].join('\n');
+
+    const synced = syncCodexConfigToml(existing, {});
+
+    expect(synced.content).toContain('[profiles.work]');
+    expect(synced.content).toContain('model = "o3"');
+  });
+
+  it('does not rewrite a malformed .claude.json from an empty config', () => {
+    const malformed = '{"numStartups":42,"projects":{},}';
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    }, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), malformed);
+
+    syncUnifiedMcpRegistryTargets({});
+
+    expect(readFileSync(getClaudeMcpConfigPath(), 'utf-8')).toBe(malformed);
+  });
+
+  it('does not delete managed servers when the registry file becomes malformed JSON', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    }, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ numStartups: 42, projects: {} }, null, 2));
+    syncUnifiedMcpRegistryTargets({});
+    const codexBefore = readFileSync(getCodexConfigPath(), 'utf-8');
+    const stateBefore = readFileSync(join(omcDir, 'state', 'mcp-registry-state.json'), 'utf-8');
+
+    const malformedRegistry = '{"gitnexus": {"command": "gitnexus",},}';
+    writeFileSync(getUnifiedMcpRegistryPath(), malformedRegistry);
+    syncUnifiedMcpRegistryTargets({});
+
+    const claudeConfig = JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'));
+    expect(claudeConfig.mcpServers.gitnexus).toBeDefined();
+    expect(claudeConfig.numStartups).toBe(42);
+    expect(readFileSync(getUnifiedMcpRegistryPath(), 'utf-8')).toBe(malformedRegistry);
+    expect(readFileSync(getCodexConfigPath(), 'utf-8')).toBe(codexBefore);
+    expect(readFileSync(join(omcDir, 'state', 'mcp-registry-state.json'), 'utf-8')).toBe(stateBefore);
+  });
+
+  it('keeps legacy settings mcpServers when .claude.json is malformed', () => {
+    const malformed = '{"numStartups":42,"projects":{},}';
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    }, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), malformed);
+
+    const { settings, result } = syncUnifiedMcpRegistryTargets({
+      theme: 'dark',
+      mcpServers: { foo: { command: 'foo' } },
+    });
+
+    expect(settings.mcpServers).toEqual({ foo: { command: 'foo' } });
+    expect(result.claudeChanged).toBe(false);
+    expect(result.unreadablePaths).toEqual([getClaudeMcpConfigPath()]);
+    expect(readFileSync(getClaudeMcpConfigPath(), 'utf-8')).toBe(malformed);
+  });
+
+  it('keeps legacy settings mcpServers when the registry is malformed JSON', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), '{"gitnexus": {"command": "gitnexus",},}');
+
+    const { settings, result } = syncUnifiedMcpRegistryTargets({
+      theme: 'dark',
+      mcpServers: { foo: { command: 'foo' } },
+    });
+
+    expect(settings.mcpServers).toEqual({ foo: { command: 'foo' } });
+    expect(result.claudeChanged).toBe(false);
+    expect(result.codexChanged).toBe(false);
+    expect(result.unreadablePaths).toEqual([getUnifiedMcpRegistryPath()]);
+    expect(existsSync(getClaudeMcpConfigPath())).toBe(false);
+  });
+
+  it('still syncs Codex config when only .claude.json is malformed', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    }, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), '{"numStartups":42,"projects":{},}');
+
+    const { result } = syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(result.codexChanged).toBe(true);
+    expect(readFileSync(getCodexConfigPath(), 'utf-8')).toContain('[mcp_servers.gitnexus]');
+    expect(result.unreadablePaths).toEqual([getClaudeMcpConfigPath()]);
+  });
+
+  it('inspects the legacy ~/.omc registry the same way sync loads it', () => {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    delete process.env.OMC_HOME;
+    process.env.HOME = testRoot;
+    process.env.XDG_CONFIG_HOME = join(testRoot, '.config');
+    process.env.XDG_STATE_HOME = join(testRoot, '.state');
+
+    const legacyRegistryDir = join(testRoot, '.omc');
+    mkdirSync(legacyRegistryDir, { recursive: true });
+    writeFileSync(join(legacyRegistryDir, 'mcp-registry.json'), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    }, null, 2));
+
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+    const status = inspectUnifiedMcpRegistrySync();
+
+    expect(status.registryExists).toBe(true);
+    expect(status.serverNames).toEqual(['gitnexus']);
+  });
+
+  it('reads Codex [mcp_servers.<name>.env] subtables when inspecting', () => {
+    const registry = {
+      github: { command: 'npx', args: ['-y', 'pkg'], env: { TOKEN: 'abc' } },
+    };
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify(registry, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: registry }, null, 2));
+    writeFileSync(getCodexConfigPath(), [
+      '[mcp_servers.github]',
+      'command = "npx"',
+      'args = ["-y", "pkg"]',
+      '',
+      '[mcp_servers.github.env]',
+      'TOKEN = "abc"',
+      '',
+    ].join('\n'));
+
+    const status = inspectUnifiedMcpRegistrySync();
+
+    expect(status.codexMissing).toEqual([]);
+    expect(status.codexMismatched).toEqual([]);
+  });
+
+  it('keeps Codex headers written before their server table', () => {
+    const registry = {
+      api: { url: 'https://example.com', headers: { Authorization: 'Bearer x' } },
+    };
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify(registry, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: registry }, null, 2));
+    writeFileSync(getCodexConfigPath(), [
+      '[mcp_servers.api.headers]',
+      'Authorization = "Bearer x"',
+      '',
+      '[mcp_servers.api]',
+      'url = "https://example.com"',
+      '',
+    ].join('\n'));
+
+    const status = inspectUnifiedMcpRegistrySync();
+
+    expect(status.codexMissing).toEqual([]);
+    expect(status.codexMismatched).toEqual([]);
+  });
+
+  it('reads single-quoted Codex env values and inline comments after scalar values', () => {
+    const registry = {
+      srv: { command: 'node', env: { A: 'foo="bar"', B: 'secret' }, timeout: 15 },
+    };
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify(registry, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: registry }, null, 2));
+    writeFileSync(getCodexConfigPath(), [
+      '[mcp_servers.srv]',
+      'command = "node"',
+      "env = { A = 'foo=\"bar\"', B = 'secret' }",
+      'startup_timeout_sec = 15 # seconds',
+      '',
+    ].join('\n'));
+
+    const status = inspectUnifiedMcpRegistrySync();
+
+    expect(status.codexMissing).toEqual([]);
+    expect(status.codexMismatched).toEqual([]);
+  });
 });

@@ -26,6 +26,18 @@ export const LSP_DAEMON_IDLE_MS = 30 * 60 * 1000;
 /** Delay before an automatic stop whose teardown failed is retried. */
 export const LSP_DAEMON_STOP_RETRY_MS = 1_000;
 
+/** In-process shutdowns by socket path, so a replacement start waits for the cleanup instead of racing it for the lock. */
+const pendingShutdowns = new Map<string, Set<Promise<void>>>();
+
+async function waitForPendingShutdowns(socketPath: string): Promise<void> {
+  const key = path.resolve(socketPath);
+  for (;;) {
+    const pending = pendingShutdowns.get(key);
+    if (!pending || pending.size === 0) return;
+    await Promise.allSettled([...pending]);
+  }
+}
+
 export interface LspDaemonTool {
   name: string;
   /** Runs one call. context is the output settings of that call, not of the daemon process. */
@@ -336,6 +348,7 @@ function encodeCallReply(id: string, outcome: { result: unknown } | { error: str
 }
 
 export async function startLspDaemonServer(options: LspDaemonServerOptions): Promise<LspDaemonServer> {
+  await waitForPendingShutdowns(options.socketPath);
   const tools = new Map(options.tools.map((tool): [string, LspDaemonTool] => [tool.name, tool]));
   const sockets = new Set<net.Socket>();
   const leases = new Set<net.Socket>();
@@ -576,7 +589,20 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   const close = (): Promise<void> => {
     if (!closePromise) {
       stopped = true;
-      closePromise = teardown().catch((error: unknown) => {
+      const key = path.resolve(options.socketPath);
+      const attempt = teardown();
+      let pending = pendingShutdowns.get(key);
+      if (!pending) {
+        pending = new Set();
+        pendingShutdowns.set(key, pending);
+      }
+      pending.add(attempt);
+      const remove = (): void => {
+        pending!.delete(attempt);
+        if (pending!.size === 0) pendingShutdowns.delete(key);
+      };
+      attempt.then(remove, remove);
+      closePromise = attempt.catch((error: unknown) => {
         // A stop that could not clean up, such as a directory-lock timeout, stays retryable instead of failing forever, and
         // every failed close keeps the automatic retry, including one that a caller started while a retry was pending.
         closePromise = undefined;

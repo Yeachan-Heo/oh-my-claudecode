@@ -151,15 +151,20 @@ function releaseLock(dir, body) {
   if (raw === body) rmSync(file, { force: true });
 }
 
-// Runs fn while holding the task lock. The lock is released on every path. options.beforeTakeover is a test seam.
-async function withLock(dir, fn, options = {}) {
-  if (!existsSync(join(dir, RECORD))) readRecord(dir);
+// Runs fn while holding the lock file of dir, which need not be a task directory yet. The lock is released on every path.
+async function withDirLock(dir, fn, options = {}) {
   const body = takeLock(dir, options);
   try {
     return await fn();
   } finally {
     releaseLock(dir, body);
   }
+}
+
+// Runs fn while holding the task lock. The lock is released on every path. options.beforeTakeover is a test seam.
+async function withLock(dir, fn, options = {}) {
+  if (!existsSync(join(dir, RECORD))) readRecord(dir);
+  return withDirLock(dir, fn, options);
 }
 
 module.exports = {
@@ -170,6 +175,7 @@ module.exports = {
   readRecord,
   rmTask: (dir) => rmSync(dir, { recursive: true, force: true }),
   taskDir,
+  withDirLock,
   withLock,
   writeRecord,
 };
