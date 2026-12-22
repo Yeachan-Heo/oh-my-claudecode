@@ -69,8 +69,14 @@ const DEFAULT_CLONE = ['settings.json', 'CLAUDE.md', 'CLAUDE-omc.md', 'commands'
 // Alias names that would hide the commands `omc launch` itself runs.
 const RESERVED_ALIAS_NAMES = new Set(['omc', 'claude', 'node', 'git']);
 
-// settings keys (env names, in particular) matching this pattern hold secrets; export removes them.
-const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$/i;
+// Settings keys (env names, in particular) that hold secrets; export removes them. A name ends in one of
+// these words, or has TOKEN, SECRET or PASSWORD as a whole part (AWS_BEARER_TOKEN_BEDROCK). MAX_OUTPUT_TOKENS does not match.
+const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$|(?:^|[_-])(?:TOKEN|SECRET|PASSWORD|PASSWD)(?:[_-]|$)/i;
+
+// Temp files of OMC's atomic writes are `.<file>.tmp.<uuid>` (src/lib/atomic-write.ts, scripts/lib/atomic-write.mjs).
+// `..credentials.json.tmp.<uuid>` and `.settings.json.tmp.<uuid>` hold the same secrets as their originals, and the
+// prefixes checked in isNeverCopied do not match them because of the leading dot.
+const ATOMIC_TEMP_PATTERN = /^\..+\.tmp\.[0-9a-f-]{36}$/i;
 
 export interface ProfileCommandDeps {
   /** Runs `omc setup` with CLAUDE_CONFIG_DIR set to the new profile; returns the exit code. */
@@ -88,9 +94,19 @@ export function isProfileName(name: string): boolean {
 }
 
 // Claude Code writes `.claude.json.backup*`, `.claude.json.corrupted.*` and `.claude.json.tmp*`
-// beside `.claude.json`; they hold the same account state, so the prefix covers them too.
+// beside `.claude.json`; they hold the same account state, so the prefix covers them too. The same goes
+// for the copies and temp files of settings (`settings.json.bak`, `settings.json.tmp.*`) and of
+// credentials (`.credentials.json.tmp.*`): they hold the settings and tokens of the original.
 function isNeverCopied(name: string): boolean {
-  return NEVER_COPIED.has(name) || name.startsWith('.claude.json') || name.startsWith('.omc-launch');
+  return (
+    NEVER_COPIED.has(name) ||
+    ATOMIC_TEMP_PATTERN.test(name) ||
+    name.startsWith('.claude.json') ||
+    name.startsWith('.omc-launch') ||
+    name.startsWith('.credentials.json') ||
+    name.startsWith('settings.json.') ||
+    name.startsWith('settings.local.json.')
+  );
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
@@ -137,10 +153,19 @@ export function resolveLaunchProfileDir(explicitName: string | undefined): strin
   const root = profilesRoot();
   if (explicitName !== undefined) return requireExisting(root, explicitName);
   if (process.env.CLAUDE_CONFIG_DIR?.trim()) return undefined;
-  const active = activeProfileName(root);
-  if (!active) return undefined;
-  const dir = profileDirOf(root, active);
-  return existsSync(dir) ? dir : undefined;
+  const file = join(root, ACTIVE_FILE);
+  if (!existsSync(file)) return undefined;
+  // A sticky file that names no existing profile is an error. Falling back to the default directory would
+  // start Claude Code on another account and memory than the one the user chose.
+  const active = readFileSync(file, 'utf8').trim();
+  const dir = isProfileName(active) ? join(root, active) : undefined;
+  if (dir === undefined || !existsSync(dir)) {
+    throw new ProfileError(
+      `Sticky profile "${active}" (${file}) does not exist. Choose one with: omc profile use <name>, or remove ${file} to use the default Claude config directory.`,
+      1,
+    );
+  }
+  return dir;
 }
 
 /**
@@ -192,21 +217,28 @@ function aliasBinDir(): string {
 
 /** True when a file named `name` is on PATH, ignoring the alias path itself. */
 function onPath(name: string, ignored: string): boolean {
+  // On Windows cmd finds a command by any PATHEXT extension, so each one is a candidate as well.
+  const suffixes =
+    process.platform === 'win32'
+      ? ['', ...(process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').toLowerCase().split(';').filter(Boolean)]
+      : [''];
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, name);
-    if (candidate === ignored) continue;
-    try {
-      if (statSync(candidate).isFile()) return true;
-    } catch {
-      // Not on this PATH entry, or a dangling link.
+    for (const suffix of suffixes) {
+      const candidate = join(dir, name + suffix);
+      if (candidate === ignored) continue;
+      try {
+        if (statSync(candidate).isFile()) return true;
+      } catch {
+        // Not on this PATH entry, or a dangling link.
+      }
     }
   }
   return false;
 }
 
 function assertAliasName(name: string): void {
-  if (RESERVED_ALIAS_NAMES.has(name) || onPath(name, join(aliasBinDir(), name))) {
+  if (RESERVED_ALIAS_NAMES.has(name) || onPath(name, join(aliasBinDir(), aliasFileName(name)))) {
     throw new ProfileError(
       `Alias "${name}" would shadow an existing command; pick another profile name or omit --alias.`,
       1,
@@ -214,19 +246,28 @@ function assertAliasName(name: string): void {
   }
 }
 
+/** Windows runs an alias through cmd, so it is a .cmd file; elsewhere it is an executable shell script. */
+function aliasFileName(name: string): string {
+  return process.platform === 'win32' ? `${name}.cmd` : name;
+}
+
 function writeAlias(name: string): void {
   const binDir = aliasBinDir();
   mkdirSync(binDir, { recursive: true });
-  const script = join(binDir, name);
+  const script = join(binDir, aliasFileName(name));
+  const windows = process.platform === 'win32';
+  const body = windows
+    ? `@echo off\r\nomc launch --profile ${name} %*\r\n`
+    : `#!/bin/sh\nexec omc launch --profile ${name} "$@"\n`;
   // 'wx' fails on any existing entry, including a dangling symlink, so nothing is written through it.
   try {
-    writeFileSync(script, `#!/bin/sh\nexec omc launch --profile ${name} "$@"\n`, { mode: 0o755, flag: 'wx' });
+    writeFileSync(script, body, { mode: 0o755, flag: 'wx' });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     console.log(chalk.yellow(`Alias ${script} already exists; left unchanged.`));
     return;
   }
-  chmodSync(script, 0o755);
+  if (!windows) chmodSync(script, 0o755);
   console.log(chalk.gray(`Alias written: ${script}`));
 }
 
@@ -297,10 +338,24 @@ function redactSettings(file: string): void {
   const env = settings.env;
   if (isJsonObject(env)) {
     for (const key of Object.keys(env)) {
-      if (SECRET_KEY_PATTERN.test(key)) delete env[key];
+      if (SECRET_KEY_PATTERN.test(key) || hasCredentials(key, env[key])) delete env[key];
     }
   }
   writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+}
+
+/**
+ * True for an env value that carries credentials: a URL with a password, or a value of a *_PROXY key that contains `@`.
+ * `user:pass@proxy:8080` has no scheme for URL to parse, and `http://user:pa#ss@proxy:8080` makes URL throw.
+ */
+function hasCredentials(key: string, value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  if (/_PROXY$/i.test(key) && value.includes('@')) return true;
+  try {
+    return new URL(value).password !== '';
+  } catch {
+    return false;
+  }
 }
 
 function readSettingsObject(file: string): Record<string, unknown> | null {
@@ -312,6 +367,11 @@ function readSettingsObject(file: string): Record<string, unknown> | null {
   }
 }
 
+/** Windows: the System32 tar. A tar from Git for Windows reads a drive letter such as `C:` as a remote host. */
+function tarBinary(): string {
+  return process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+}
+
 function exportProfile(root: string, name: string, file: string): void {
   const source = requireExisting(root, name);
   withTempDir(root, 'export', (tmp) => {
@@ -319,7 +379,7 @@ function exportProfile(root: string, name: string, file: string): void {
     for (const settings of ['settings.json', 'settings.local.json']) {
       redactSettings(join(tmp, name, settings));
     }
-    execFileSync('tar', ['-czf', resolve(file), '-C', tmp, name]);
+    execFileSync(tarBinary(), ['-czf', resolve(file), '-C', tmp, name]);
   });
   console.log(chalk.green(`Exported "${name}" without credentials or secret settings to ${resolve(file)}`));
 }
@@ -349,16 +409,33 @@ function checkArchiveEntry(entry: string): void {
   }
 }
 
+// Archive listings are read whole. A listing over this size is refused with a message, never cut short.
+const ARCHIVE_LISTING_MAX_BYTES = 64 * 1024 * 1024;
+
+function listArchive(archive: string, flags: '-tzf' | '-tvzf'): string[] {
+  try {
+    return execFileSync(tarBinary(), [flags, archive], { encoding: 'utf8', maxBuffer: ARCHIVE_LISTING_MAX_BYTES })
+      .split('\n')
+      .filter(Boolean);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOBUFS') {
+      const mib = ARCHIVE_LISTING_MAX_BYTES / (1024 * 1024);
+      throw new ProfileError(`Archive listing is larger than ${mib} MiB; refusing to import ${archive}.`, 1);
+    }
+    throw err;
+  }
+}
+
 /** Rejects archives with absolute or parent paths, or with links and devices, before extraction. */
-function checkArchive(file: string): string {
-  const names = execFileSync('tar', ['-tzf', file], { encoding: 'utf8' }).split('\n').filter(Boolean);
+function checkArchive(archive: string): string {
+  const names = listArchive(archive, '-tzf');
   const tops = new Set<string>();
   for (const entry of names) {
     checkArchiveEntry(entry);
     tops.add(entry.split('/')[0]);
   }
   if (tops.size !== 1) throw new ProfileError('Archive must contain exactly one top-level profile directory.', 1);
-  const types = execFileSync('tar', ['-tvzf', file], { encoding: 'utf8' }).split('\n').filter(Boolean);
+  const types = listArchive(archive, '-tvzf');
   for (const line of types) {
     // A hard link is refused by its "link to" line, since its target is never checked and some tar builds do not mark it with the h type.
     if ((line[0] !== '-' && line[0] !== 'd') || line.includes(' link to ')) {
@@ -369,11 +446,12 @@ function checkArchive(file: string): string {
 }
 
 function importProfile(root: string, file: string, name: string | undefined): void {
-  const top = checkArchive(file);
+  const archive = resolve(file);
+  const top = checkArchive(archive);
   const target = profileDirOf(root, name ?? top);
   if (existsSync(target)) throw new ProfileError(`Profile "${basenameOf(target)}" already exists.`, 1);
   withTempDir(root, 'import', (tmp) => {
-    execFileSync('tar', ['-xzf', resolve(file), '-C', tmp]);
+    execFileSync(tarBinary(), ['-xzf', archive, '-C', tmp]);
     const extracted = join(tmp, top);
     for (const entry of readdirSync(extracted)) {
       if (isNeverCopied(entry)) rmSync(join(extracted, entry), { recursive: true, force: true });
@@ -452,7 +530,18 @@ function run(fn: () => void): void {
 export function profileCommand(deps: ProfileCommandDeps = {}): Command {
   const runSetup = deps.runSetup ?? defaultRunSetup;
   const command = new Command('profile');
-  command.description('Isolated Claude Code configuration profiles (CLAUDE_CONFIG_DIR)').exitOverride();
+  command
+    .description('Isolated Claude Code configuration profiles (CLAUDE_CONFIG_DIR)')
+    .addHelpText(
+      'after',
+      `
+Profiles are config directories under $XDG_CONFIG_HOME/claude-omc/profiles (default ~/.config/claude-omc/profiles).
+OMC_PROFILES_DIR sets another root.
+  omc profile use <name>            Make a profile sticky: omc launch uses it until changed
+  omc launch --profile <name>       Use a profile for one launch (-P <name> also works)
+Without a sticky profile or --profile, omc launch uses the default Claude config directory.`,
+    )
+    .exitOverride();
 
   command
     .command('create <name>')
@@ -517,8 +606,8 @@ export function profileCommand(deps: ProfileCommandDeps = {}): Command {
   command
     .command('export <name> <file>')
     .description(
-      'Export a profile to a .tgz archive without credentials, account state, projects, history, sessions, backups or notification settings. ' +
-        'Settings lose apiKeyHelper and the env values whose names end in KEY, TOKEN, SECRET, PASSWORD, PASSWD, CREDENTIAL(S), AUTH or HEADERS',
+      'Export a profile to a .tgz archive without credentials, account state, projects, history, sessions, backups, settings copies or notification settings. ' +
+        'Settings lose apiKeyHelper, the env values whose names end in KEY, CREDENTIAL(S), AUTH or HEADERS or have TOKEN, SECRET or PASSWORD as a name part, and env URLs with a password',
     )
     .action((name: string, file: string) => {
       run(() => exportProfile(profilesRoot(), name, file));
