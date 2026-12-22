@@ -334,8 +334,9 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
         servers.push({ name, scope: 'user', sha256Before: before ? sha256Entry(before) : null, sha256After: sha256Entry(item.entry as UnifiedMcpRegistryEntry) });
       }
       writeUnifiedMcpRegistry(next);
-      syncUnifiedMcpRegistryTargets({});
+      // Taken right after the write, before the sync: a sync that fails still leaves the created file recorded for rollback.
       if (!registryExisted) createdRegistrySha256 = sha256Text(readFileSync(getUnifiedMcpRegistryPath()));
+      syncUnifiedMcpRegistryTargets({});
       for (const item of userItems) written.push(toApplied(item));
     }
 
