@@ -975,9 +975,11 @@ export async function recordUserBlocker(cwd: string, options: RecordUserBlockerO
   return { plan, goal };
 }
 
-/** The plan file as the model reads it from cwd: relative to cwd, and the same text at the git root. */
-function planPathFromCwd(cwd: string, path: string): string {
-  return repoRelative(cwd, join(resolveSessionStateAnchor(cwd), path));
+const planFileAt = { brief: ultragoalBriefPath, goals: ultragoalGoalsPath, ledger: ultragoalLedgerPath };
+
+/** A plan file as the model reads it from cwd: relative to cwd, and the same file wherever the state root is (git root, OMC_STATE_DIR). */
+export function planPathFromCwd(cwd: string, planId: string | undefined, file: keyof typeof planFileAt): string {
+  return repoRelative(cwd, planFileAt[file](cwd, planId));
 }
 
 /** `cwd` is the directory the instruction is shown from; the CLI runs in it. */
@@ -994,8 +996,8 @@ function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: Ultragoal
   const finalStory = isFinalRunCompletionCandidate(plan, goal);
   return [
     'Ultragoal active-goal handoff',
-    `Plan: ${planPathFromCwd(cwd, plan.goalsPath)}`,
-    `Ledger: ${planPathFromCwd(cwd, plan.ledgerPath)}`,
+    `Plan: ${planPathFromCwd(cwd, plan.planId, 'goals')}`,
+    `Ledger: ${planPathFromCwd(cwd, plan.planId, 'ledger')}`,
     `Goal: ${goal.id} — ${goal.title}`,
     '',
     'Claude /goal integration constraints (model-facing — OMC cannot mutate Claude /goal state from a shell):',
@@ -1042,8 +1044,8 @@ function buildAggregateClaudeGoalInstruction(goal: UltragoalItem, plan: Ultragoa
   const checkpointStatus = finalStory && !statusOutputProof ? 'complete' : 'active';
   return [
     'Ultragoal aggregate-goal handoff',
-    `Plan: ${planPathFromCwd(cwd, plan.goalsPath)}`,
-    `Ledger: ${planPathFromCwd(cwd, plan.ledgerPath)}`,
+    `Plan: ${planPathFromCwd(cwd, plan.planId, 'goals')}`,
+    `Ledger: ${planPathFromCwd(cwd, plan.planId, 'ledger')}`,
     `Goal: ${goal.id} — ${goal.title}`,
     '',
     'Claude /goal integration constraints (model-facing — OMC cannot mutate Claude /goal state from a shell):',

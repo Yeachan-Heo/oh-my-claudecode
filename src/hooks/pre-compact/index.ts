@@ -268,7 +268,7 @@ async function activeUltragoalMode(
   if (!state?.active) return undefined;
   // Loaded here, not at the top of the module: the ultragoal module imports the subagent tracker, and this runs only with
   // OMC_PRECOMPACT_MODES=1.
-  const { readUltragoalPlan, resolveActivePlanId } = await import("../../ultragoal/artifacts.js");
+  const { readUltragoalPlan, resolveActivePlanId, ultragoalGoalsPath } = await import("../../ultragoal/artifacts.js");
   let plan: Awaited<ReturnType<typeof readUltragoalPlan>>;
   try {
     plan = await readUltragoalPlan(directory, await resolveActivePlanId(directory));
@@ -279,8 +279,12 @@ async function activeUltragoalMode(
   const cycle = typeof state.stopProgress?.blocks === "number" ? state.stopProgress.blocks : 0;
   // goals.json is project data: control characters become spaces, so the restore line stays one line.
   const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, " ");
-  // The artifact is the plan file as seen from the cwd (the same file a restore at the git root reads).
-  const artifact = relative(directory, join(resolveSessionStateAnchor(directory), plan.goalsPath)).split("\\").join("/");
+  // The artifact is the plan file as seen from the cwd (the same file a restore at the git root reads). From a git subdirectory
+  // it is the absolute path, so a restore from any directory reads the same file.
+  const goalsFile = ultragoalGoalsPath(directory, plan.planId);
+  const artifact = resolveSessionStateAnchor(directory) === directory
+    ? relative(directory, goalsFile).split("\\").join("/")
+    : goalsFile;
   return { cycle, story: oneLine(plan.activeGoalId), artifact: oneLine(artifact) };
 }
 
