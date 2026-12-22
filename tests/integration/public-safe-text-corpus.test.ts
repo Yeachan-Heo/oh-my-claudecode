@@ -222,6 +222,13 @@ describe('classifyPrivateText', () => {
     expect(classifyPrivateText(pem, PUBLIC_BOUNDARY_CATEGORIES).map((m) => m.category)).toContain('credential');
   });
 
+  it('reports a label followed by a value as credential_label, not credential', () => {
+    expect(ALL_CATEGORIES.has('credential_label')).toBe(true);
+    expect(classifyPrivateText('token abc123', PUBLIC_BOUNDARY_CATEGORIES).map((m) => m.category)).toEqual([
+      'credential_label',
+    ]);
+  });
+
   it('returns nothing for a category outside the requested set', () => {
     expect(classifyPrivateText('see /home/ala/proj/x', new Set(['remote_location']))).toEqual([]);
   });
