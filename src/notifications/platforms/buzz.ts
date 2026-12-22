@@ -29,6 +29,8 @@ const CLI_TIMEOUT_MS = 30_000;
 const SEEN_LIMIT = 5000;
 const THREAD_ROOT_LIMIT = 512;
 const OWN_EVENT_LIMIT = 512;
+/** Pauses between identity lookups that failed, in milliseconds; the last value repeats. */
+const IDENTITY_RETRY_MS = [2000, 5000, 10000, 30000, 60000];
 /** A send gives up after this long, as the other adapters' sends do. */
 const SEND_TIMEOUT_MS = 10_000;
 
@@ -239,19 +241,39 @@ export async function sendBuzz(payload: NotificationPayload, env: NodeJS.Process
   return { platform: "buzz", success: true, messageId: id };
 }
 
-function delay(ms: number, signal: AbortSignal): Promise<void> {
+/** Resolve after `ms`, or at once when the signal aborts. The abort listener is removed when the timer fires. */
+export function delay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve();
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      { once: true },
-    );
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+/** The pubkey this listener answers as. A failed lookup is logged and retried until it succeeds or the signal aborts. */
+async function identify(
+  settings: BuzzSettings,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  log: (message: string) => void,
+  sleep: (ms: number, signal: AbortSignal) => Promise<void>,
+): Promise<string | undefined> {
+  let retry = 0;
+  while (!signal.aborted) {
+    const users = await runBuzz(settings, ["users", "get"], env);
+    const self = parseObjects(users.stdout)[0]?.pubkey;
+    if (users.code === 0 && typeof self === "string" && self !== "") return self.toLowerCase();
+    log(`WARN: buzz identity lookup failed, retrying: ${users.code === 0 ? "no pubkey" : cliFailure(settings, users)}`);
+    await sleep(IDENTITY_RETRY_MS[Math.min(retry++, IDENTITY_RETRY_MS.length - 1)], signal);
+  }
+  return undefined;
 }
 
 export interface BuzzInboundOptions {
@@ -274,13 +296,8 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
   const { settings, onMessage, signal, log } = options;
   const env = options.env ?? process.env;
   const sleep = options.sleep ?? delay;
-  const users = await runBuzz(settings, ["users", "get"], env);
-  const self = parseObjects(users.stdout)[0]?.pubkey;
-  if (users.code !== 0 || typeof self !== "string" || self === "") {
-    log(`ERROR: buzz identity lookup failed: ${users.code === 0 ? "no pubkey" : cliFailure(settings, users)}`);
-    return;
-  }
-  const selfPubkey = self.toLowerCase();
+  const selfPubkey = await identify(settings, env, signal, log, sleep);
+  if (selfPubkey === undefined) return;
   const seen = new Set<string>();
   const cursors = new Map<string, number>();
   const directMessages = new Set<string>();

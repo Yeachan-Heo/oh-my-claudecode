@@ -1,8 +1,9 @@
+import { getEventListeners } from "node:events";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buzzSettings, nip10Parent, nip10Root, runBuzzInbound, sendBuzz } from "../../platforms/buzz.js";
+import { buzzSettings, delay, nip10Parent, nip10Root, runBuzzInbound, sendBuzz } from "../../platforms/buzz.js";
 import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
@@ -36,12 +37,15 @@ interface FakeBuzz {
  * A `buzz` executable in a temporary directory. It answers the subcommands the adapter uses from JSON files, records its
  * argv (and whether the key reached its environment) in a log, and stores stdin of `messages send` in a file.
  */
-function fakeBuzz(options: { users?: unknown; dms?: unknown; messages?: Record<string, unknown>; failGet?: boolean } = {}): FakeBuzz {
+function fakeBuzz(
+  options: { users?: unknown; dms?: unknown; messages?: Record<string, unknown>; failGet?: boolean; usersFailures?: number } = {},
+): FakeBuzz {
   const dir = mkdtempSync(join(tmpdir(), "omc-buzz-"));
   const log = join(dir, "argv.log");
   const sent = join(dir, "sent.txt");
   const users = join(dir, "users.json");
   const dms = join(dir, "dms.json");
+  const usersCount = join(dir, "users-count.txt");
   writeFileSync(users, JSON.stringify(options.users ?? [{ pubkey: SELF, display_name: "omc" }]));
   writeFileSync(dms, JSON.stringify(options.dms ?? []));
   for (const [channel, events] of Object.entries(options.messages ?? {})) {
@@ -51,7 +55,10 @@ function fakeBuzz(options: { users?: unknown; dms?: unknown; messages?: Record<s
 echo "$*" >> '${log}'
 if [ -n "$BUZZ_PRIVATE_KEY" ]; then echo key-in-environment >> '${log}'; fi
 case "$1 $2" in
-  "users get") cat '${users}' ;;
+  "users get")
+    n=$(cat '${usersCount}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '${usersCount}'
+    if [ $n -le ${options.usersFailures ?? 0} ]; then exit 1; fi
+    cat '${users}' ;;
   "dms list") cat '${dms}' ;;
   "messages get")
     ${options.failGet ? "exit 1" : `f='${dir}'/get-"$4".json; if [ -f "$f" ]; then cat "$f"; else echo '[]'; fi`} ;;
@@ -280,6 +287,27 @@ describe("buzz inbound", () => {
     await runSweeps(env(fake), 1, onMessage, (line) => logs.push(line));
     expect(messages).toHaveLength(0);
     expect(logs.some((line) => line.startsWith("WARN: buzz messages get failed"))).toBe(true);
+  });
+});
+
+describe("buzz listener resilience", () => {
+  it("keeps trying the identity lookup until the relay answers", async () => {
+    const fake = fakeBuzz({
+      usersFailures: 2,
+      messages: { [HOME_CHANNEL]: [chatEvent("ev-late", ALICE, addressedToSelf, "after the outage")] },
+    });
+    const logs: string[] = [];
+    const { messages, onMessage } = collect();
+    // Three pauses: one after each failed lookup, then one after the first sweep, which ends the run.
+    await runSweeps(env(fake), 3, onMessage, (line) => logs.push(line));
+    expect(logs.filter((line) => line.startsWith("WARN: buzz identity lookup failed"))).toHaveLength(2);
+    expect(messages).toEqual([expect.objectContaining({ messageId: "ev-late" })]);
+  });
+
+  it("removes the abort listener once a wait is over", async () => {
+    const controller = new AbortController();
+    for (let i = 0; i < 5; i += 1) await delay(1, controller.signal);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
   });
 });
 
