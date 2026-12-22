@@ -7,6 +7,9 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
+import { ocPathTool } from './oc-path-tools.js';
+import { ipLookupTool } from './geoip-tools.js';
+import { sshTools } from './ssh-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
 import { codegraphTool } from './codegraph-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
@@ -18,7 +21,6 @@ import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { sqliteTools } from './sqlite-tools.js';
 import { telegramTools } from './telegram-tools.js';
-import { sshTools } from './ssh-tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
@@ -38,6 +40,12 @@ export type OptInEnv = Record<string, string | undefined>;
  */
 export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
   return [
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.PATH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([ocPathTool] as unknown as ToolDef[], TOOL_CATEGORIES.PATH)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.GEOIP, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([ipLookupTool as unknown as ToolDef], TOOL_CATEGORIES.GEOIP)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
       : []),
@@ -49,6 +57,9 @@ export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[]
       : []),
     ...(groupOn(TOOL_CATEGORIES.MERMAID, env)
       ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CODEGRAPH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([codegraphTool], TOOL_CATEGORIES.CODEGRAPH)

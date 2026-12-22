@@ -289,6 +289,8 @@ describe.each([
       ['Proxy-Authorization:   token   xyz', 'Proxy-Authorization:   token   ***'],
       ['authorization:\tbearerXYZ', 'authorization:\tbearer***'],
       ['authorization: basic', 'authorization: ***'],
+      ['Authorization: Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrStUvWx', 'Authorization: ***'],
+      ['Authorization: abc123 more words', 'Authorization: *** words'],
       ['Authorization: "quoted"', 'Authorization: "quoted"'],
       ['mysql -uroot -pS3cret db', 'mysql -uroot -p*** db'],
       ['mysql -p"quoted" -pSecond', 'mysql -p"quoted" -p***'],

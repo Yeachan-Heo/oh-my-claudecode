@@ -90,6 +90,8 @@ const BUDGET_BYTES: Record<string, number> = {
   ssh: 1900,
   'ssh-files': 3500,
   image: 2600,
+  path: 3000,
+  geoip: 600,
   acp: 900,
   binary: 2500,
   'memory-directives': 700,
@@ -156,6 +158,18 @@ describe('default registry', () => {
     const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
     expect(names).not.toContain('project_memory_remove_directive');
   });
+
+  it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('project_memory_remove_directive');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives' });
+    const removal = enabled.find((tool) => tool.name === 'project_memory_remove_directive');
+    expect(removal?.category).toBe('memory-directives');
+  });
+
+  it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
+    expect(names).not.toContain('project_memory_remove_directive');
+  });
 });
 
 describe('OMC_ENABLE_TOOLS budget', () => {
@@ -188,10 +202,15 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
-  it('sends instructions exactly when the registry with every gate on has an opt-in tool, within 1000 bytes', () => {
-    const tools = buildAllTools(ALL_GATES);
-    const hasOptInTool = tools.some(
-      (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+  it('keeps the server instructions within 1000 bytes with every group enabled', () => {
+    const instructions = optInInstructions(buildAllTools(ALL_GATES));
+    expect(instructions).toBeDefined();
+    expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
+  });
+
+  it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
+    expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, path, geoip, acp, binary, memory-directives, artifact',
     );
     const instructions = optInInstructions(tools);
     expect(instructions === undefined).toBe(!hasOptInTool);
@@ -249,6 +268,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('returns undefined when the tool list holds no opt-in group', () => {
     expect(optInInstructions([tool('lsp_hover', 'lsp')])).toBeUndefined();
+    expect(optInInstructions([])).toBeUndefined();
   });
 
   it('throws a TypeError on the old environment argument, naming the new signature', () => {

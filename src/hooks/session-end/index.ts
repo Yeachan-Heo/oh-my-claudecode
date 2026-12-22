@@ -22,6 +22,7 @@ import {
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 
