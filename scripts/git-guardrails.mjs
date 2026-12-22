@@ -1138,10 +1138,11 @@ const DELIVERY_WRAPPERS = new Set([...RESERVED_BEFORE_COMMAND, 'command', 'built
 function topLevelSegments(command, cwd) {
   const parsed = tokenizeBash(command);
   if (parsed.errors.some((e) => e.kind === 'too-deep' || e.kind === 'ambiguous') || hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return null;
-  // The items of this level: { type: 'command', words, piped }, and { type: 'open' } and { type: 'close' } around a subshell.
+  // The items of this level: { type: 'command', words, piped, unknownCommand }, and { type: 'open' } and { type: 'close' } around a subshell.
   const items = [];
   let words = null;
   let matchWords = null;
+  let wordTokens = null;
   let target = false;
   let pipeBefore = false;
   // Ends the command being read at an operator (or at the end of the text). A command after a pipe, or before one, is piped. A newline after a pipe
@@ -1149,9 +1150,10 @@ function topLevelSegments(command, cwd) {
   const endCommand = (op) => {
     const pipe = PIPE_OPERATORS.has(op);
     if (words) {
-      items.push({ type: 'command', words, matchWords, piped: pipeBefore || pipe, closedByParen: op === ')' });
+      items.push({ type: 'command', words, matchWords, piped: pipeBefore || pipe, unknownCommand: commandWordIsSubstituted(wordTokens, words) });
       words = null;
       matchWords = null;
+      wordTokens = null;
       pipeBefore = pipe;
     } else if (op !== '(' && !(op === '\n' && pipeBefore)) {
       pipeBefore = pipe;
@@ -1165,7 +1167,8 @@ function topLevelSegments(command, cwd) {
       const descriptor = next?.type === 'redir' && next.start === token.end && isDescriptorName(token);
       if (!target && !descriptor) {
         (words ??= []).push(decodedWordValue(token, command));
-        (matchWords ??= []).push(decodedWordValue(withoutSubstitutions(token), command));
+        (matchWords ??= []).push(decodedWordValue(withoutSubstitutions(token, command), command));
+        (wordTokens ??= []).push(token);
       }
       target = false;
     } else if (token.type === 'redir') {
@@ -1183,16 +1186,18 @@ function topLevelSegments(command, cwd) {
   const segments = [];
   const saved = [];
   let location = { dir: cwd, uncertain: false };
-  // The compound commands (brace groups, conditionals, case, loops) open at this point. A cd inside one may not run, or runs in a subshell of a pipeline.
-  let compound = 0;
+  // The compound commands (brace groups, conditionals, case, loops) open at this point, innermost last (updateCompounds). A cd inside one may not run,
+  // or runs in a subshell of a pipeline.
+  const compound = [];
   for (const item of items) {
     if (item.type === 'open') saved.push(location);
     else if (item.type === 'close') {
       if (saved.length > 0) location = saved.pop();
     } else {
       segments.push({ words: item.words, matchWords: item.matchWords, before: location });
-      location = moveDeliveryLocation(location, item.words, item.piped || compound > 0);
-      compound = nextCompoundDepth(compound, item.words, item.closedByParen);
+      // A command whose command word holds a substitution runs what it expands to: the directory after it is not read.
+      location = item.unknownCommand ? { dir: location.dir, uncertain: true } : moveDeliveryLocation(location, item.words, item.piped || compound.length > 0);
+      updateCompounds(compound, item.words);
     }
   }
   return segments;
@@ -1203,13 +1208,17 @@ function topLevelSegments(command, cwd) {
 // leave the directory unknown. A directory word that is only an argument (git commit -m cd) is not a move.
 function moveDeliveryLocation(location, tokens, piped) {
   if (tokens.some((word) => GIT_LOCATION_ENV.test(word))) return { dir: location.dir, uncertain: true };
+  // The prefix assignments (A=1 cd sub) run before the command and leave it as it is: they are skipped, and a wrapper after them is read as one.
   let at = 0;
+  while (at < tokens.length && isAssignment(tokens[at])) at += 1;
+  const prefixed = at;
   while (at < tokens.length && DELIVERY_WRAPPERS.has(tokens[at])) at += 1;
+  const wrapped = at > prefixed;
   const word = tokens[at];
   if (!DIRECTORY_WORDS.has(word)) {
-    return at > 0 && tokens.some((w) => DIRECTORY_WORDS.has(w)) ? { dir: location.dir, uncertain: true } : location;
+    return wrapped && tokens.some((w) => DIRECTORY_WORDS.has(w)) ? { dir: location.dir, uncertain: true } : location;
   }
-  if (word === 'popd' || piped || at > 0 || tokens.slice(at + 1).some((w) => DIRECTORY_WORDS.has(w))) return { dir: location.dir, uncertain: true };
+  if (word === 'popd' || piped || wrapped || tokens.slice(at + 1).some((w) => DIRECTORY_WORDS.has(w))) return { dir: location.dir, uncertain: true };
   const dir = tokens[at + 1] === undefined ? null : literalDirectory(tokens[at + 1], location.dir);
   if (dir === null) return { dir: location.dir, uncertain: true };
   return { dir, uncertain: location.uncertain };
@@ -1223,11 +1232,46 @@ function sameWords(segment, b) {
   return segment.matchWords.length === right.length && segment.matchWords.every((word, i) => word === right[i]);
 }
 
-// The substitutions and arithmetic expansions that shellCommands drops from a word (quoted ones included), which the splitter keeps only as the rest of the word.
+// The substitutions and arithmetic expansions that shellCommands drops from a word (quoted ones included, and the ones inside a ${...} expansion), which
+// the splitter keeps only as the rest of the word.
 const SUBSTITUTION_KINDS = new Set(['cmdsub', 'backtick', 'arith']);
-function withoutSubstitutions(word) {
-  const keep = (parts) => parts.filter((part) => !SUBSTITUTION_KINDS.has(part.kind)).map((part) => (part.kind === 'double' ? { ...part, parts: keep(part.parts) } : part));
+// The source ranges [start, end) of the substitutions in parts, at any depth of double quotes and of ${...} expansions.
+function substitutionRanges(parts, out = []) {
+  for (const part of parts) {
+    if (SUBSTITUTION_KINDS.has(part.kind)) out.push([part.start, part.end]);
+    else if (part.kind === 'double' || part.kind === 'param') substitutionRanges(part.parts ?? [], out);
+  }
+  return out;
+}
+// The text of source from start to end with the ranges cut out.
+function cutText(source, start, end, ranges) {
+  let out = '';
+  let at = start;
+  for (const [from, to] of ranges) {
+    out += source.slice(at, from);
+    at = to;
+  }
+  return out + source.slice(at, end);
+}
+// The word as the splitter reads it: its substitutions dropped, and a ${...} that holds one kept as its text with the substitution cut out.
+function withoutSubstitutions(word, source) {
+  const keep = (parts) =>
+    parts.flatMap((part) => {
+      if (SUBSTITUTION_KINDS.has(part.kind)) return [];
+      if (part.kind === 'double') return [{ ...part, parts: keep(part.parts) }];
+      if (part.kind === 'param' && part.parts) {
+        const ranges = substitutionRanges(part.parts);
+        if (ranges.length > 0) return [{ kind: 'lit', text: cutText(source, part.start, part.end, ranges), start: part.start, end: part.end }];
+      }
+      return [part];
+    });
   return { ...word, parts: keep(word.parts) };
+}
+// True when the command word of a command (its first word that is not an assignment) holds a substitution: bash runs what it expands to, so the
+// directory after the command is not read (topLevelSegments).
+function commandWordIsSubstituted(tokens, words) {
+  const at = words.findIndex((word) => !isAssignment(word));
+  return at !== -1 && substitutionRanges(tokens[at].parts).length > 0;
 }
 
 // The substitutions that are word parts themselves: in the word, or inside its double quotes, and not inside another substitution or expansion.
@@ -1241,18 +1285,27 @@ function directSubstitutions(parts, out = []) {
 
 // The compound commands that open with their first word and close with their own: a brace group, a conditional, a case and the loops. The words that
 // continue a compound command (then, do, else, ! and time) stand before its head word.
-const COMPOUND_OPENERS = new Set(['{', 'if', 'case', 'while', 'until', 'for', 'select']);
-const COMPOUND_CLOSERS = new Set(['}', 'fi', 'esac', 'done']);
+const COMPOUND_CLOSER_OF = new Map([
+  ['{', '}'],
+  ['if', 'fi'],
+  ['case', 'esac'],
+  ['while', 'done'],
+  ['until', 'done'],
+  ['for', 'done'],
+  ['select', 'done'],
+]);
 const COMPOUND_CONTINUATIONS = new Set(['!', 'then', 'do', 'else', 'elif', 'time']);
 
-// The number of open compound commands after a command with these words.
-function nextCompoundDepth(depth, words, endsAtParen) {
+// Updates the stack of open compound commands (their opening words, innermost last) after a command with these words. A command that opens one is
+// pushed. The closer of the innermost open one pops it, also when it ends at a ) (`(for ...; done)` closes the loop before the subshell's )). Inside a
+// case only esac closes it: `done) ...` there is a pattern, not a closer. A command that is not popped leaves the directory uncertain, so a wrong
+// open is refused, never read as certain.
+function updateCompounds(open, words) {
   let at = 0;
   while (at < words.length && COMPOUND_CONTINUATIONS.has(words[at])) at += 1;
-  if (COMPOUND_OPENERS.has(words[at])) return depth + 1;
-  // A word that ends at a ) is a case pattern (case x in done) ...) or a subshell's last word, not the closer of a compound command: it does not close one.
-  if (COMPOUND_CLOSERS.has(words[at]) && !endsAtParen) return Math.max(0, depth - 1);
-  return depth;
+  const word = words[at];
+  if (COMPOUND_CLOSER_OF.has(word)) open.push(word);
+  else if (open.length > 0 && word === COMPOUND_CLOSER_OF.get(open[open.length - 1])) open.pop();
 }
 
 // A command under a wrapper that changes the directory before it runs (env -C DIR, env --chdir=DIR): the directory of its push or merge is not read.
@@ -1261,6 +1314,24 @@ function chdirWrapped(tokens) {
   return command !== null && tokens.slice(0, command.index).some((word) => /^-[^-]*C/.test(word) || word.startsWith('--chdir'));
 }
 
+// The $( and backtick forms of a substitution, in a word of the command line or in the text of a word.
+const SUBSTITUTED_TEXT = /\$\(|`/;
+// The push or merge that a command runs through a substitution in its command word, its git subcommand or its gh pr action. bash runs what the
+// substitution expands to, and the splitter reads the substitution as nothing (topLevelSegments), so the first reading finds no push there. This
+// reading counts a push when the words name one: a push word after a command word that holds a substitution, or a git subcommand that holds one and a
+// push word among its words. `git $(echo) status` names no push and passes, and so does `git "$(echo fetch)" origin main`.
+function substitutedStage(words) {
+  const at = skipPrefix(words, 0);
+  if (at >= words.length) return null;
+  if (SUBSTITUTED_TEXT.test(words[at])) return words.slice(at + 1).some((word) => /\bpush\b/.test(word)) ? 'push' : null;
+  const invocation = gitInvocation(words);
+  if (invocation && !invocation.label && SUBSTITUTED_TEXT.test(invocation.subcommand)) {
+    return [invocation.subcommand, ...invocation.args].some((word) => /\bpush\b/.test(word)) ? 'push' : null;
+  }
+  const action = ghPrAction(words);
+  if (action !== null && SUBSTITUTED_TEXT.test(action) && words.some((word) => /\bmerge\b/.test(word))) return 'merge';
+  return null;
+}
 // The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD). It follows shell texts the same way. A text
 // the parser cannot read gives none here; commandLabels reports it as an unknown label.
 export function parsedDeliveryStages(command, seen = new Set(), out = []) {
@@ -1272,6 +1343,10 @@ export function parsedDeliveryStages(command, seen = new Set(), out = []) {
     if (destructiveLabel(words) === LABELS.push) out.push('push');
     else if (isGhPrMerge(words)) out.push('merge');
     else if (movesHead(words)) out.push('head');
+    else {
+      const stage = substitutedStage(words);
+      if (stage !== null) out.push(stage);
+    }
     const nestedCommand = shellCommand(words);
     if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) parsedDeliveryStages(nestedCommand, seen, out);
   }
