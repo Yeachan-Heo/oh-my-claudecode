@@ -53,8 +53,9 @@ function loadProviderLib(): ProviderLib {
 
 const TUNER_MODEL = 'haiku';
 
-// The limit texts of a subscription login. failure-class.cjs counts only billing errors as quota, so these are checked here.
-const SUBSCRIPTION_LIMIT = /hit your limit|usage limit|limit reached|rate_limit_error/i;
+// The limit texts of a subscription login: the session, the weekly and the older wordings. failure-class.cjs counts only
+// billing errors as quota, so these are checked here.
+const SUBSCRIPTION_LIMIT = /hit your (?:session |weekly )?limit|(?:session|weekly) limit|reached your [^\n]{1,40}limit|usage limit|limit reached|rate_limit_error/i;
 
 export type TunerRefusal = 'off' | 'paused' | 'limit' | 'busy' | 'failed' | 'quota';
 export type TunerCall = { ok: true; text: string } | { ok: false; reason: TunerRefusal };
