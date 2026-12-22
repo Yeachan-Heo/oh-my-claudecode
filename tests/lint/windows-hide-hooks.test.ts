@@ -327,7 +327,9 @@ const OWNED_NESTED_GIT_FILES = [
   'scripts/code-simplifier.mjs',
   'templates/hooks/code-simplifier.mjs',
 ];
-const OWNED_NESTED_GIT_CALL_COUNT = 9;
+// Git child-process calls in the owned files only. The patchWriterRoot lookup in scripts/lib/patch-targets.mjs is reached from
+// the write guard but lives outside this list; tier 1 covers it.
+const OWNED_NESTED_GIT_CALL_COUNT = 8;
 
 // Tier 2 (ownership): the owned #3493 sites must use the shared BOUNDED_GIT_TIMEOUT_MS
 // constant specifically — not merely "some positive timeout" (tier 1). This resolves the
