@@ -165,17 +165,19 @@ class EventStreamDecoder {
   }
 }
 
-// The HTTP-style failure of an exception or error frame: { status, message }. Unknown shapes are 502.
+// The HTTP-style failure of an exception or error frame: { status, message, permanent }. Unknown types and shapes are 502 and permanent.
 function exceptionOf(frame) {
   const payload = parsePayload(frame.payload);
   const code = frame.headers[':exception-type'] ?? frame.headers[':error-code'] ?? (payload && (payload.__type || payload.code)) ?? 'KIRO_EVENTSTREAM_ERROR';
   const detail = (payload && typeof payload.message === 'string' && payload.message) || frame.headers[':error-message'];
   const reason = payload && payload.reason;
-  const message = `${code}${detail ? `: ${detail}` : ''}`;
+  const message = `${code}${detail ? `: ${detail}` : ''}${typeof reason === 'string' && reason ? ` (${reason})` : ''}`;
   // The context-window rejection is final whatever the frame type: the client must shorten its request, not retry it.
   if (message.includes(INPUT_TOO_LONG)) return { status: 400, message };
-  const status = EXCEPTION_STATUS[String(code).toLowerCase()] ?? (reason === 'INSUFFICIENT_MODEL_CAPACITY' ? 429 : 502);
-  return { status, message };
+  const known = EXCEPTION_STATUS[String(code).toLowerCase()] ?? (reason === 'INSUFFICIENT_MODEL_CAPACITY' ? 429 : null);
+  // A type the proxy does not know is permanent: the same request would fail the same way, so it is answered once, not retried.
+  if (known === null) return { status: 502, message, permanent: true };
+  return { status: known, message };
 }
 
 function parsePayload(bytes) {
@@ -283,11 +285,11 @@ function imagesOf(content) {
   return out;
 }
 
-// The text of a tool result's content blocks: text as it is, an image as a placeholder (Kiro takes no images inside results).
+// The text of a tool result's content blocks: text as it is, an image as a placeholder; the image itself goes to the user turn (toolResultImagesOf).
 function resultTextOf(content) {
   if (!Array.isArray(content)) return '';
   return content
-    .map((b) => (isObject(b) && b.type === 'image' ? '[image omitted]' : textOf([b])))
+    .map((b) => (isObject(b) && b.type === 'image' ? '[image]' : textOf([b])))
     .filter((text) => text.length > 0)
     .join('\n');
 }
@@ -307,6 +309,14 @@ function toolResultsOf(content, ids) {
     });
 }
 
+// Images inside tool results. Kiro takes no images in a result, so they travel in the user turn that carries the result.
+function toolResultImagesOf(content) {
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter((b) => isObject(b) && b.type === 'tool_result' && Array.isArray(b.content))
+    .flatMap((b) => imagesOf(b.content));
+}
+
 function toolUsesOf(content, ids) {
   if (!Array.isArray(content)) return [];
   return content
@@ -323,7 +333,7 @@ function toTurns(messages, ids) {
     const turn = {
       role,
       text: textOf(message.content),
-      images: role === 'user' ? imagesOf(message.content) : [],
+      images: role === 'user' ? [...imagesOf(message.content), ...toolResultImagesOf(message.content)] : [],
       toolResults: role === 'user' ? toolResultsOf(message.content, ids) : [],
       toolUses: role === 'assistant' ? toolUsesOf(message.content, ids) : [],
     };
@@ -417,7 +427,6 @@ function serviceHeaders(operation, token, attempt = { attempt: 1, maxAttempts: 1
     'amz-sdk-request': `attempt=${attempt.attempt}; max=${attempt.maxAttempts}`,
     'amz-sdk-invocation-id': randomUUID(),
     accept: '*/*',
-    'accept-encoding': 'gzip',
   };
 }
 

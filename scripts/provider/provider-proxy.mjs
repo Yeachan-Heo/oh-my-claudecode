@@ -1589,7 +1589,8 @@ function startServer(opts, auth, clientToken, onReady) {
           // A Kiro answer can carry its failure in its first frame, behind a 200: that failure is answered with its own status.
           const kiroCheck = route && route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real, opts.responseHeaderTimeoutMs) : null;
           const failure = kiroCheck ? kiroCheck.failure : null;
-          if (failure && !retryableStatus(failure.status)) {
+          // A permanent failure (an unknown Kiro exception type) is answered once: the retry loop has no bound by default.
+          if (failure && (failure.permanent === true || !retryableStatus(failure.status))) {
             status = failure.status;
             sendTranslatedError(res, kiroFailureResponse(real, failure), kiroWire.exceptionBody(failure), secretsOf());
             return;
