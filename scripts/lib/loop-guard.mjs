@@ -138,7 +138,7 @@ function updateState(path, promptId, change) {
   return locked.acquired ? locked.value : null;
 }
 
-const warnNote = (tool, count) => `loop guard: the same ${tool} call ${count} times in a row. Change your approach.`;
+const warnNote = (tool, count, hint) => withHint(`loop guard: the same ${tool} call ${count} times in a row. Change your approach.`, hint);
 const readNote = (count) => `loop guard: ${count} read-only calls in a row. Act on what you have, or change the plan.`;
 
 function spiralNote(file, count, verdict) {
@@ -147,7 +147,7 @@ function spiralNote(file, count, verdict) {
   return `loop guard: ${count} edits to ${file} in this prompt without a check run. Run the tests or the linter before editing again.`;
 }
 
-// The report_stuck pointer (empty unless OMC_REPORT_STUCK=1) ends the refusal reason.
+// The report_stuck pointer (empty unless OMC_REPORT_STUCK=1) ends the refusal reason and the warn note.
 const withHint = (text, hint) => (hint ? `${text} ${hint}` : text);
 
 function countDeny(tool, count, hint) {
@@ -208,7 +208,7 @@ export async function evaluateLoopGuard(data, directory, env = process.env) {
       state.lastSig = sig;
       state.count = 1;
     }
-    if (state.count === config.warnAt) result.notes.push(warnNote(tool, state.count));
+    if (state.count === config.warnAt) result.notes.push(warnNote(tool, state.count, hint));
 
     if (isReadCall(tool)) {
       state.readStreak += 1;
