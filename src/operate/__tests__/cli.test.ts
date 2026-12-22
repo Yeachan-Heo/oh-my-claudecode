@@ -9,6 +9,7 @@ import { capturePaneContent, isPaneAlive, paneLiveness, providerRunningInPane, s
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { createOperateState, listOperateStates, readOperateState, saveOperateState, type OperateState } from '../state.js';
 import { ASSISTANT_TEXT_LINE, TEST_TMUX_SOCKET, makeRepo, writeMarker, writeTranscript } from './helpers.js';
+import { callerTmuxSocket } from '../session-link.js';
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>()),
@@ -241,6 +242,42 @@ describe('omc operate start and status', () => {
       expect(lines.join('\n')).toContain('--max-iterations must be a positive whole number');
     }
     expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
+  });
+
+  it('a restart of a pane whose marker is gone takes the session of the last run that drove that pane', async () => {
+    const socket = callerTmuxSocket();
+    const previous = createOperateState(
+      {
+        goal: 'Finish the first goal',
+        paneId: '%7',
+        panePid: '4242',
+        tmuxSocket: socket,
+        sessionId: 'sess-old',
+        transcriptPath: null,
+        maxIterations: 10,
+        maxRepairsPerClass: 3,
+        maxRepairs: 8,
+        noFinalize: true,
+        restart: false,
+      },
+      'b2c3d4e5',
+    );
+    previous.status = 'pane_dead';
+    saveOperateState(omcRoot, previous);
+    vi.mocked(spawn).mockImplementation(() => fakeChild(4325) as unknown as ChildProcess);
+    const code = await operateStart({
+      cwd: repo,
+      goal: 'Restart with the new goal',
+      pane: '%7',
+      maxIterations: 10,
+      noFinalize: true,
+      restart: true,
+      detach: true,
+      out: () => undefined,
+    });
+    expect(code).toBe(0);
+    const saved = listOperateStates(omcRoot).find((state) => state.goal === 'Restart with the new goal');
+    expect(saved).toMatchObject({ paneId: '%7', sessionId: 'sess-old', tmuxSocket: socket });
   });
 
   it('a pane without a start marker saves a blocked run with no pane and no session, and exits 1', async () => {
