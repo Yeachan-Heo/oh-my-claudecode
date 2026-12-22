@@ -243,6 +243,30 @@ describe('recoverPage API-first pivot', () => {
     expect(result.tried.at(-1)).toEqual({ route: 'api-pivot', outcome: 'ok' });
   });
 
+  it('gives the pivot its own time budget when the archive routes have used the first one', async () => {
+    let clock = 0;
+    const web = fakeWeb((url) => (url === API_URL ? { body: JSON.stringify({ text: 'x'.repeat(4096) }) } : null));
+    const fetch = async (url, init) => {
+      if (!String(url).startsWith('https://ex.com/')) clock += 100_000;
+      return web.fetch(url, init);
+    };
+
+    const result = await recoverPage(ARTICLE_URL, { fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => clock, pivot: true });
+
+    expect(web.urls()).toContain(API_URL);
+    expect(result).toMatchObject({ ok: true, route: 'api-pivot', source: API_URL });
+  });
+
+  it('lists no pivot candidate as next after a pivot run that found nothing', async () => {
+    const web = fakeWeb((url) => (ladderMisses(url) ? null : { body: page(6144, 'Just a moment...') }));
+
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { OMC_PAGE_RECOVERY: '1' }, now: () => 0, pivot: true });
+
+    expect(result).toMatchObject({ ok: false, code: 3 });
+    expect(result.tried.some((entry) => entry.route === 'api-pivot')).toBe(true);
+    expect(result.next.pivot).toEqual([]);
+  });
+
   it('tries at most six candidates, never GraphQL, and reports a stub for each', async () => {
     const web = fakeWeb((url) => (ladderMisses(url) ? null : { body: page(6144, 'Just a moment...') }));
 
@@ -350,6 +374,23 @@ describe('recover-page main with --pivot', () => {
       expect(stderr.mock.calls.map((call) => String(call[0])).join('')).toContain('--pivot needs OMC_PAGE_RECOVERY=1');
       expect(web.urls().some((url) => url.startsWith('https://ex.com/'))).toBe(false);
     } finally {
+      stderr.mockRestore();
+    }
+  });
+});
+
+describe('recover-page main with --pivot and OMC_PAGE_RECOVERY=1', () => {
+  it('sends the pivot request to the API address and exits 0 with the API answer', async () => {
+    const web = fakeWeb((url) => (url === 'https://ex.com/api/a' ? { body: JSON.stringify({ text: 'x'.repeat(4096) }) } : null));
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const code = await main([ARTICLE_URL, '--pivot'], { env: { OMC_PAGE_RECOVERY: '1' }, fetch: web.fetch });
+      expect(code).toBe(0);
+      expect(web.urls()).toContain('https://ex.com/api/a');
+      expect(stderr.mock.calls.map((call) => String(call[0])).join('')).not.toContain('--pivot needs OMC_PAGE_RECOVERY=1');
+    } finally {
+      stdout.mockRestore();
       stderr.mockRestore();
     }
   });

@@ -26,7 +26,7 @@ Do not use this for one file or function (answer inline), one API endpoint, a st
 
 ## Output Location
 
-- Default: `.omc/code-wiki/<repo-name>/`. This is local and outside git, like `.omc/wiki/`.
+- Default: `.omc/code-wiki/<repo-name>/`. OMC adds only `wiki/` to `.omc/.gitignore`, so before writing, add `code-wiki/` to `.omc/.gitignore` if it is not there yet.
 - Write into the repo (for example `--out docs/wiki`) only when the user asks for it explicitly.
 
 ## Procedure
@@ -82,7 +82,7 @@ Run the verifier. It needs no network and no install:
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/code-wiki" "${OMC_PLUGIN_ROOT:-}/skills/code-wiki"; do [ -f "$H/scripts/verify-wiki.mjs" ] && break; H=; done; [ -n "$H" ] && node "$H/scripts/verify-wiki.mjs" "<output-dir>" --root "<repo-dir>"
 ```
 
-It prints `{ok, problems}` as JSON and exits 1 when a problem is found. It checks: each Mermaid block has a known diagram type, balanced brackets, a closed fence and at most 50 nodes; backticked paths and `path:line` citations in `modules/*.md` exist in the repo; README module links point to existing pages; `.codewiki-state.json` names the repo's `HEAD`.
+It prints `{ok, problems}` as JSON and exits 1 when a problem is found. It checks: every fenced block is closed (a block still open at the end of the file is reported, and a shorter fence does not close a longer one); each Mermaid block has a known diagram type and a closed fence; brackets are balanced only in flowchart, graph and stateDiagram blocks; the 50-node limit applies only to flowchart and graph blocks; in `modules/*.md`, `path:line` citations must exist in the repo, and a backticked path is checked only when its first segment is an existing directory or it is a Key Files claim with a source or doc extension (a backticked path under an unknown directory is not checked); README module links must point to existing pages, with an optional `./` and `#fragment`; `.codewiki-state.json` names the repo's `HEAD`. Code inside closed fences is not checked. A passing result does not prove that every diagram parses or that every backticked path exists, so verify those against the source.
 
 Fix each problem by re-reading the source and correcting the page. Do not delete a claim to make the check pass. If the `render_mermaid` tool is available (the `mermaid` group in `OMC_ENABLE_TOOLS`), render each diagram with it to confirm it parses.
 

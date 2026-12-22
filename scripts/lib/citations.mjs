@@ -7,8 +7,9 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 // `path:line` or `path:from-to`. A file extension is required so prose such as `e.g.:3` does not match. A path may start
-// with `.` (`.github/workflows/ci.yml`), `./` or `../`; the last two resolve outside the repository and are reported.
-const CITATION = /(?<![\w./-])(\/?(?:\.{1,2}\/)?\.?[A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
+// with `.` (`.github/workflows/ci.yml`), `./`, or any number of `../` segments; a `../` can climb out of the repository,
+// and such a citation is reported as missing. Segments may hold route syntax: `[id]`, `(group)`, `@scope` and `+page`.
+const CITATION = /(?<![\w./-])(\/?(?:\.{1,2}\/)*\.?[A-Za-z0-9_](?:[\w.@+-]|\/|\[[\w.-]+\]|\([\w.-]+\))*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
 
 export function isFile(path) {
   return existsSync(path) && statSync(path).isFile();

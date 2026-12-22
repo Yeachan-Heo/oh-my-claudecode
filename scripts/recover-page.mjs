@@ -257,7 +257,13 @@ export async function recoverPage(url, { fetch = globalThis.fetch, env = process
     if (hit) break;
   }
   const candidates = pivotCandidates(url, ctx.lastBody ? decoder.decode(ctx.lastBody) : '');
-  if (!hit && pivot && env.OMC_PAGE_RECOVERY === '1') hit = await tryPivot(candidates, ctx);
+  let pivotRan = false;
+  if (!hit && pivot && env.OMC_PAGE_RECOVERY === '1') {
+    // The pivot gets a time budget of its own: the archive routes may have spent the first one.
+    ctx.deadline = now() + BUDGET_MS;
+    pivotRan = true;
+    hit = await tryPivot(candidates, ctx);
+  }
   if (hit) return { ok: true, code: 0, ...hit, url, tried, next: [] };
   return {
     ok: false,
@@ -269,7 +275,7 @@ export async function recoverPage(url, { fetch = globalThis.fetch, env = process
     text: '',
     url,
     tried,
-    next: { pivot: candidates, browser: BROWSER_TIER },
+    next: { pivot: pivotRan ? [] : candidates, browser: BROWSER_TIER },
   };
 }
 
@@ -367,10 +373,9 @@ export async function main(argv, { env = process.env, fetch = globalThis.fetch }
     process.stderr.write(provenanceNote(result));
   } else {
     const trail = result.tried.map((step) => `${step.route}:${step.outcome}`).join(', ') || 'no route tried';
-    process.stderr.write(
-      `No archive copy found (${trail}). Next: ${result.next.pivot.length} pivot candidates ` +
-        `(--pivot with OMC_PAGE_RECOVERY=1), then ${result.next.browser}.\n`,
-    );
+    const pivotHint =
+      result.next.pivot.length > 0 ? `${result.next.pivot.length} pivot candidates (--pivot with OMC_PAGE_RECOVERY=1), then ` : '';
+    process.stderr.write(`No archive copy found (${trail}). Next: ${pivotHint}${result.next.browser}.\n`);
   }
   return result.code;
 }

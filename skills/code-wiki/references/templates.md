@@ -70,6 +70,8 @@ flowchart TD
 
 ## modules/<name>.md
 
+Key Files paths in backticks are repository-root-relative, for example `src/auth/login.ts`, not relative to the module.
+
 ````markdown
 # Module: `<module>`
 
@@ -80,8 +82,6 @@ flowchart TD
 - <bullet>
 
 ## Key Files
-
-Backticked paths are repository-root-relative, for example `src/auth/login.ts`, not relative to the module.
 
 - [`<repo/relative/path/to/file>`](<link>) - <what it does>
 

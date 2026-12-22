@@ -191,7 +191,7 @@ describe('code-wiki verify-wiki.mjs', () => {
 
   it('does not check citations or Mermaid inside a fenced code block of a module page', () => {
     writeWiki({
-      auth: '# Module: auth\n\n```ts\nconst path = "src/auth/missing.ts";\n// see src/auth/auth.ts:999\n```\n',
+      auth: '# Module: auth\n\n```ts\nconst path = "src/auth/missing.ts";\n// see src/auth/auth.ts:999\n```\n\n````md\nExample: `src/auth/missing.ts` and `src/auth/auth.ts:999`\n```mermaid\nnotadiagram\n```\n````\n',
     });
     const { status, report } = run();
     expect(status).toBe(0);
@@ -234,6 +234,58 @@ describe('code-wiki verify-wiki.mjs', () => {
     const { status, report } = run();
     expect(status).toBe(1);
     expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 3, kind: 'mermaid_unterminated' }]);
+  });
+
+  it('does not let a three-backtick line close a four-backtick block', () => {
+    writeWiki({ auth: '# Module: auth\n\n````md\n```\nSee `src/auth/brak.ts:999`\n````\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('reports an open plain block and still checks the citations after it', () => {
+    writeWiki({ auth: '# Module: auth\n\n```ts\nconst x = 1;\n\nSee `src/auth/brak.ts:999`.\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([
+      { file: 'modules/auth.md', line: 3, kind: 'fence_unterminated' },
+      { file: 'modules/auth.md', line: 6, kind: 'path_missing' },
+    ]);
+  });
+
+  it('checks a README link with ./ or a #fragment against the module pages', () => {
+    writeWiki({ readme: '# Demo\n\n- [Auth](./modules/auth.md#login)\n- [Billing](./modules/billing.md#api)\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: 'README.md', line: 4, kind: 'module_missing' }]);
+  });
+
+  it('accepts route segments such as [id], (group), @scope and +page in a citation', () => {
+    writeFile(join(repo, 'app', '[id]', 'page.tsx'), 'export {};\n');
+    writeFile(join(repo, 'app', '(group)', 'layout.tsx'), 'export {};\n');
+    writeFile(join(repo, 'packages', '@scope', 'a.ts'), 'export {};\n');
+    writeFile(join(repo, 'routes', '+page.svelte'), '<h1>x</h1>\n');
+    writeWiki({
+      auth: '# Module: auth\n\nRoutes: app/[id]/page.tsx:1, app/(group)/layout.tsx:1, packages/@scope/a.ts:1 and routes/+page.svelte:1.\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('reports a route-segment citation whose line is past the end of the file', () => {
+    writeFile(join(repo, 'app', '[id]', 'page.tsx'), 'export {};\n');
+    writeWiki({ auth: '# Module: auth\n\nSee app/[id]/page.tsx:99.\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 3, kind: 'line_out_of_range' }]);
+  });
+
+  it('reports a citation that climbs out of the repository with ../../', () => {
+    writeWiki({ auth: '# Module: auth\n\nSee ../../secret.ts:1.\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 3, kind: 'path_missing' }]);
   });
 
   it('exits 2 without a wiki directory argument', () => {

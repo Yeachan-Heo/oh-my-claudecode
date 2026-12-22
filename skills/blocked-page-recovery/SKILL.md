@@ -28,9 +28,9 @@ Run steps 1 to 3 in one shot:
 node "${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs" "<url>" --json
 ```
 
-The script tries each route in order, rejects bad bodies (see "Fake successes"), and prints the first genuine copy with its provenance. Exit code 0 means recovered, 3 means no route worked. The JSON `tried` list holds one `{route, outcome}` entry per attempt (`ok`, `none`, `rate_limited`, `stub`, `too_small`, `not_json`, `error`), and `{route: "budget", outcome: "exhausted"}` when the time budget stops the run. On failure `next.pivot` lists the same-host addresses for step 4 and `next.browser` names the browser layer.
+The script tries each route in order, rejects bad bodies (see "Fake successes"), and prints the first genuine copy with its provenance. Exit code 0 means recovered, 3 means no route worked. The JSON `tried` list holds one `{route, outcome}` entry per attempt (`ok`, `none`, `rate_limited`, `stub`, `too_small`, `not_json`, `error`), and `{route: "budget", outcome: "exhausted"}` when the time budget stops the run. On failure `next.pivot` lists the same-host addresses for step 4 until a pivot has run; after a pivot run it is empty. `next.browser` always names the browser layer.
 
-Step 4 is a second call, and only after the user agrees to requests to the blocked site (see Privacy). The user sets `OMC_PAGE_RECOVERY=1` in their own environment; never add it to a command yourself. Without the variable `--pivot` sends nothing:
+Step 4 is a second call, and only after the user agrees to requests to the blocked site (see Privacy). The user sets `OMC_PAGE_RECOVERY=1` in their own environment; never add it to a command yourself. Without the variable, `--pivot` sends no request to the blocked site (the archive routes of step 1 still run):
 
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs" "<url>" --json --pivot

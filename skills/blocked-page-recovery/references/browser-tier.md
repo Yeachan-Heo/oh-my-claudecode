@@ -12,10 +12,10 @@ Some sites expose their content through a reader that a general fetch does not u
 
 ## Layer 2: a browser
 
-Use the browser skill (`/oh-my-claudecode:browser`). It offers two modes:
+Ask the user to run the browser skill (`/oh-my-claudecode:browser`); the model cannot invoke it itself. It offers two modes:
 
 - A managed profile (`mode: "managed"`, the default): Chrome starts with its own data directory. Use it for pages that do not need a login.
-- An attached browser (`mode: "attach"` with `cdpUrl`): connect to a Chrome that the user already runs and is signed in to. Attach only. Never copy the user's profile directory, its cookies or its saved passwords.
+- An attached browser (`mode: "attach"` with `cdpUrl`): only with the user's explicit consent for each attach, and only to a Chrome that the user started with a separate data directory, not the profile they are signed in to. Never copy the user's profile directory, its cookies or its saved passwords.
 
 A `cdpUrl` can carry a token. Keep it out of committed files and out of your replies.
 
