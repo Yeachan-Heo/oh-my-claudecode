@@ -110,12 +110,12 @@ describe('omc memory utility (CLI registration)', () => {
     expect((await runUtility(root)).lines).toHaveLength(2);
   });
 
-  it('reads the state of the directory it starts in, not the state of the project root', async () => {
+  it('reads the utility data of the git root from a subdirectory, where the hooks write it', async () => {
     const sub = join(root, 'paczka', 'modul');
     mkdirSync(sub, { recursive: true });
-    appendObservation(sub, harmfulOwnerRow('wiki:deploy', 'o1'));
+    appendObservation(root, harmfulOwnerRow('wiki:deploy', 'o1'));
 
     expect((await runUtility(sub)).lines).toEqual([DEPLOY_LINE]);
-    expect((await runUtility(root)).lines).toEqual([NO_DATA]);
+    expect((await runUtility(root)).lines).toEqual([DEPLOY_LINE]);
   });
 });
