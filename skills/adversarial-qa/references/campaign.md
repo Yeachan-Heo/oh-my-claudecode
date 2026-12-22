@@ -22,7 +22,7 @@ Each fix runs in its own git worktree on its own branch (`git worktree add`), so
 2. Fix the invariant in its owner. Compare callers, callees, and sibling implementations. Remove the obsolete branch; do not add a parallel path, a shim, or a literal that only fits this scenario.
 3. Add a regression check that fails before the fix and passes after it.
 4. Review the change with the `/oh-my-claudecode:omc-review` skill. The reviewer checks the owner boundary and the sibling implementations, not only the diff size.
-5. Open the pull request (`gh pr create`) with a body drafted by the `/oh-my-claudecode:pr` skill, with the matrix row and the artifacts as evidence.
+5. Before `git push` and `gh pr create`, get explicit user consent for that change. Review the artifacts (command output, logs, traces) for secrets, local paths, and private data, and redact them before they go into the pull request. Then push and open the pull request (`gh pr create`) with a body drafted by the `/oh-my-claudecode:pr` skill, with the matrix row and the redacted artifacts as evidence.
 
 ## Landing
 

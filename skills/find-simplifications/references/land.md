@@ -11,7 +11,7 @@ Stop and say why if any of these fails:
 - A maintainer approved this id. The approval must be on the ledger as `approved` or given in this session; in the second case, append `<id> — <territory> — approved — <date>` to the ledger before opening the PR. No approval, no PR. The ledger is `$root/.omc/audit/ledger.md`, where `$root` is the main checkout (`dirname "$(git rev-parse --path-format=absolute --git-common-dir)"`), not the worktree you run from.
 - The id is not `declined`.
 - The candidate is landable. Report-only surface never gets a PR.
-- `git fetch origin` succeeds. Then cut `simplify/<id>` from `origin/dev`. Do not cut from a stale ref.
+- `git fetch origin` succeeds. Then cut `simplify/<id>` from `origin/dev` in a separate worktree, so the checkout the user works in is never switched or changed: `git worktree add -b simplify/<id> "$root/.omc/audit/land-<id>" origin/dev`. Do not cut from a stale ref. If you work in the main checkout instead, first require `git status --porcelain` to print nothing, and stop otherwise.
 - No other `simplify/*` PR is open.
 
 ## 1. Re-verify
@@ -27,7 +27,7 @@ A deletion is incomplete until nothing is left that existed only for the removed
 - its rows in `docs/` when the surface was documented;
 - the doc comment attached to the deleted symbol, in the same commit. This is the only comment deletion allowed.
 
-Nothing else. No neighbouring cleanup, no rename, no reformat. For a whole-declaration deletion the diff must have zero added lines. For an export-only removal, the diff must touch only the `export` keyword on that line.
+Nothing else. No neighbouring cleanup, no rename, no reformat. Stage with `git add -- <paths>`, naming each path the deletion changed, never `-A` or `.`; check `git diff --cached --name-only` against that list before the commit. For a whole-declaration deletion the diff must have zero added lines. For an export-only removal, the diff must touch only the `export` keyword on that line.
 
 ## 3. Verify
 
@@ -52,4 +52,4 @@ Open the PR against `dev`, the development branch; `main` is the release branch.
 
 ## 6. After
 
-Append `<id> — <territory> — landed — <date>` to the ledger. Then stop. Do not start the next candidate: the review round on this one shows whether the sweep should keep running.
+Append `<id> — <territory> — landed — <date>` to the ledger, then remove the worktree with `git -C "$root" worktree remove "$root/.omc/audit/land-<id>"`. Then stop. Do not start the next candidate: the review round on this one shows whether the sweep should keep running.

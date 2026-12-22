@@ -22,10 +22,11 @@ An optional argument narrows the audit to a directory or area. With no argument,
 2. Size. Find source files over 500 lines with `find`.
 3. Hot zones. A file that is both large and high-churn is where debt costs the most. Audit those first.
 4. Baseline. Record `git rev-parse HEAD`, the file count, and the line count per area. The report cites this baseline.
+5. Previous report. If `TECH_DEBT_AUDIT.md` exists, read it before writing. Carry its "Looks Bad But Is Fine" entries into the new report and re-check each one; drop an entry that no longer holds.
 
 ## Phase 1: nine dimensions
 
-Work through the nine dimensions in `references/dimensions.md`, in order. For each one, search with `search`, `ast_grep_search`, `lsp_find_references`, and `lsp_diagnostics_directory`, then read the code around every hit. A pattern hit is a lead, not a finding.
+Work through the nine dimensions in `references/dimensions.md`, in order. For each one, search with `Grep`, `ast_grep_search`, `lsp_find_references`, and `lsp_diagnostics_directory`, then read the code around every hit. A pattern hit is a lead, not a finding.
 
 Evidence rule: every finding carries `file:line:col` and the quoted line. A finding without that citation is dropped, however plausible it looks.
 
