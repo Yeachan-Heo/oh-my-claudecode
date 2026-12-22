@@ -1,8 +1,9 @@
 /* global Buffer, process, setTimeout, URL */
 /**
  * Facts saved before a compaction (OMC_MEMORY_FLUSH). The hooks module asks a fork of the session for at most 8 facts once per
- * compaction cycle, near the host's threshold, and writes the answer; SessionStart after the compaction adds it as one block.
- * Off unless the switch is set to active or shadow, and nothing is requested without the compaction point.
+ * compaction cycle, near the lower of the host's threshold and the own one, and writes the answer; SessionStart after the compaction
+ * adds it as one block and removes the file once the context carries it. Off unless the switch is set to active or shadow, and nothing
+ * is requested without the compaction point.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -13,8 +14,8 @@ import { fileURLToPath } from 'node:url';
 
 import { memoryFlushForTests, register } from '../../hooks/jev-compaction.mjs';
 import { memoryFlushBlock, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, MEMORY_FLUSH_HEADER } from '../../scripts/lib/omc-compaction-extras.mjs';
-import { memoryFlushRestoreBlock } from '../../scripts/lib/memory-flush-restore.mjs';
-import { ACTIVE_ENV, STATE, fakeDollar, withRows } from './jev-compaction-tail-harness.mjs';
+import { readMemoryFlushRestore } from '../../scripts/lib/memory-flush-restore.mjs';
+import { ACTIVE_ENV, STATE, fakeDollar, hostUsage, withRows } from './jev-compaction-tail-harness.mjs';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const SESSION_START = join(__dirname, '..', '..', 'scripts', 'session-start.mjs');
@@ -83,21 +84,23 @@ describe('memoryFlushText and memoryFlushBlock', () => {
   });
 });
 
-describe('memoryFlushRestoreBlock', () => {
+describe('readMemoryFlushRestore', () => {
   let home;
+  let file;
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), 'omc-memory-flush-'));
     mkdirSync(join(home, '.omc', 'state', 'jev', 'memory-flush'), { recursive: true });
-    writeFileSync(join(home, '.omc', 'state', 'jev', 'memory-flush', `${SESSION}.md`), '- decision: use the fork\n');
+    file = join(home, '.omc', 'state', 'jev', 'memory-flush', `${SESSION}.md`);
+    writeFileSync(file, '- decision: use the fork\n');
   });
 
   afterEach(() => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it('reads the file of the session under the jev state directory when the switch is active', () => {
-    expect(memoryFlushRestoreBlock({ OMC_MEMORY_FLUSH: 'active' }, home, SESSION)).toBe(`${MEMORY_FLUSH_HEADER}\n- decision: use the fork`);
+  it('reads the block of the session from the jev state directory when the switch is active', () => {
+    expect(readMemoryFlushRestore({ OMC_MEMORY_FLUSH: 'active' }, home, SESSION)?.full).toBe(`${MEMORY_FLUSH_HEADER}\n- decision: use the fork`);
   });
 
   it('reads from OMC_JEV_LOG_DIR when it is set', () => {
@@ -105,24 +108,25 @@ describe('memoryFlushRestoreBlock', () => {
     mkdirSync(join(logDir, 'memory-flush'));
     writeFileSync(join(logDir, 'memory-flush', `${SESSION}.md`), '- open question: the name');
     try {
-      expect(memoryFlushRestoreBlock({ OMC_MEMORY_FLUSH: 'active', OMC_JEV_LOG_DIR: logDir }, home, SESSION)).toBe(`${MEMORY_FLUSH_HEADER}\n- open question: the name`);
+      expect(readMemoryFlushRestore({ OMC_MEMORY_FLUSH: 'active', OMC_JEV_LOG_DIR: logDir }, home, SESSION)?.full).toBe(`${MEMORY_FLUSH_HEADER}\n- open question: the name`);
     } finally {
       rmSync(logDir, { recursive: true, force: true });
     }
   });
 
-  it('removes the file once it is read, so a later compaction does not get the same facts again', () => {
-    const file = join(home, '.omc', 'state', 'jev', 'memory-flush', `${SESSION}.md`);
-    expect(memoryFlushRestoreBlock({ OMC_MEMORY_FLUSH: 'active' }, home, SESSION)).toBe(`${MEMORY_FLUSH_HEADER}\n- decision: use the fork`);
-    expect([existsSync(file), memoryFlushRestoreBlock({ OMC_MEMORY_FLUSH: 'active' }, home, SESSION)]).toEqual([false, null]);
+  it('leaves the file in place until its block is confirmed, and removes it on commit', () => {
+    const claim = readMemoryFlushRestore({ OMC_MEMORY_FLUSH: 'active' }, home, SESSION);
+    expect([existsSync(file), claim.short]).toEqual([true, null]);
+    claim.commit();
+    expect([existsSync(file), readMemoryFlushRestore({ OMC_MEMORY_FLUSH: 'active' }, home, SESSION)]).toEqual([false, null]);
   });
 
   it('returns null with the switch off or in shadow, without a file, or without a session id', () => {
     expect([
-      memoryFlushRestoreBlock({}, home, SESSION),
-      memoryFlushRestoreBlock({ OMC_MEMORY_FLUSH: 'shadow' }, home, SESSION),
-      memoryFlushRestoreBlock({ OMC_MEMORY_FLUSH: 'active' }, home, 'other'),
-      memoryFlushRestoreBlock({ OMC_MEMORY_FLUSH: 'active' }, home, ''),
+      readMemoryFlushRestore({}, home, SESSION),
+      readMemoryFlushRestore({ OMC_MEMORY_FLUSH: 'shadow' }, home, SESSION),
+      readMemoryFlushRestore({ OMC_MEMORY_FLUSH: 'active' }, home, 'other'),
+      readMemoryFlushRestore({ OMC_MEMORY_FLUSH: 'active' }, home, ''),
     ]).toEqual([null, null, null, null]);
   });
 });
@@ -131,13 +135,14 @@ describe('SessionStart after a compaction with OMC_MEMORY_FLUSH=active', () => {
   let root;
   let project;
   let home;
+  const factFile = () => join(home, '.omc', 'state', 'jev', 'memory-flush', `${SESSION}.md`);
 
-  // The hook's output, run with a fresh HOME and the switch in the environment; the block inside it, or '' when there is none.
-  function sessionStart(source, env = {}) {
+  // The hook's output, run with a fresh HOME and the switch in the environment, in `cwd`; the block inside it, or '' when there is none.
+  function sessionStart(source, env = {}, cwd = project) {
     const base = { ...process.env, HOME: home, USERPROFILE: home };
-    for (const key of ['OMC_MEMORY_FLUSH', 'OMC_JEV_LOG_DIR', 'OMC_STATE_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_JEV']) delete base[key];
+    for (const key of ['OMC_MEMORY_FLUSH', 'OMC_JEV_LOG_DIR', 'OMC_STATE_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_JEV', 'OMC_SESSION_START_CONTEXT_BUDGET']) delete base[key];
     const stdout = execFileSync(process.execPath, [SESSION_START], {
-      input: JSON.stringify({ session_id: SESSION, source, cwd: project }),
+      input: JSON.stringify({ session_id: SESSION, source, cwd }),
       encoding: 'utf-8',
       env: { ...base, ...env },
       timeout: 15000,
@@ -158,19 +163,30 @@ describe('SessionStart after a compaction with OMC_MEMORY_FLUSH=active', () => {
     mkdirSync(home, { recursive: true });
     execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
     mkdirSync(join(home, '.omc', 'state', 'jev', 'memory-flush'), { recursive: true });
-    writeFileSync(join(home, '.omc', 'state', 'jev', 'memory-flush', `${SESSION}.md`), '- decision: keep the module');
+    writeFileSync(factFile(), '- decision: keep the module');
   });
 
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it('adds the saved facts as one block after a compaction', () => {
+  it('adds the saved facts as one block after a compaction, and removes the file once they are in the context', () => {
     expect(sessionStart('compact', { OMC_MEMORY_FLUSH: 'active' })).toBe(`${MEMORY_FLUSH_HEADER}\n- decision: keep the module`);
+    expect(existsSync(factFile())).toBe(false);
+  });
+
+  it('adds the saved facts in a session outside a repository too, and removes the file', () => {
+    expect(sessionStart('compact', { OMC_MEMORY_FLUSH: 'active' }, home)).toBe(`${MEMORY_FLUSH_HEADER}\n- decision: keep the module`);
+    expect(existsSync(factFile())).toBe(false);
+  });
+
+  it('keeps the file when the context budget has no room for the block', () => {
+    expect([sessionStart('compact', { OMC_MEMORY_FLUSH: 'active', OMC_SESSION_START_CONTEXT_BUDGET: '20' }), existsSync(factFile())]).toEqual(['', true]);
   });
 
   it('adds nothing after a startup, or with the switch off', () => {
     expect([sessionStart('startup', { OMC_MEMORY_FLUSH: 'active' }), sessionStart('compact')]).toEqual(['', '']);
+    expect(existsSync(factFile())).toBe(true);
   });
 });
 
@@ -294,5 +310,61 @@ describe('the own threshold saves the facts before a compaction (OMC_MEMORY_FLUS
     await turn(handlers, fake);
     await memoryFlushForTests.settled();
     expect([fake.calls.fork, fake.files.has(FILE)]).toMatchObject([[{ prompt: expect.stringMatching(/At most 8 points/) }], true]);
+  });
+
+  it('asks below the host threshold when the own threshold is lower, and not below the own one less 4 000 tokens', async () => {
+    const env = { ...ON, OMC_JEV_COMPACT_AT_PERCENT: '60' };
+    const low = fakeDollar({ env, messages: withRows([]), usage: hostUsage(115000) });
+    const near = fakeDollar({ env, messages: withRows([]), usage: hostUsage(118000) });
+    await turn(hooksWith(), low);
+    await memoryFlushForTests.settled();
+    await turn(hooksWith(), near);
+    await memoryFlushForTests.settled();
+    expect([low.calls.fork.length, near.calls.fork.length, near.calls.compact, near.files.has(FILE)]).toEqual([0, 1, 0, true]);
+  });
+
+  it('waits for the facts before its own compaction when one turn passes both thresholds', async () => {
+    let answer;
+    const fake = fakeDollar({
+      env: { ...ON, OMC_JEV_COMPACT_AT_PERCENT: '60' },
+      messages: withRows([], 40, { chars: 5000 }),
+      usage: hostUsage(125000),
+      fork: () => new Promise((resolve) => { answer = resolve; }),
+    });
+    const handlers = hooksWith();
+    await turn(handlers, fake);
+    for (let i = 0; i < 100 && fake.calls.fork.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect([fake.calls.fork.length, fake.calls.compact]).toEqual([1, 0]);
+    answer({ isAnswered: true, text: '- decision: keep the module' });
+    await memoryFlushForTests.settled();
+    expect([fake.files.has(FILE), flushRecords(fake)]).toMatchObject([true, [{ result: 'saved' }]]);
+    await turn(handlers, fake);
+    expect(fake.calls.compact).toBe(1);
+  });
+
+  it('a compaction of a subagent and the precompute do not ask a second time in the cycle', async () => {
+    const messages = withRows([]);
+    const fake = fakeDollar({ env: ON, messages, usage: usageAt(96500) });
+    const handlers = hooksWith();
+    await turn(handlers, fake);
+    await memoryFlushForTests.settled();
+    await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'manual', messages, agentId: 'sub-1' }), async () => ({ messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }] }));
+    await turn(handlers, fake);
+    await memoryFlushForTests.settled();
+    await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'precompute', messages }), async () => ({}));
+    await turn(handlers, fake);
+    await memoryFlushForTests.settled();
+    expect(fake.calls.fork).toHaveLength(1);
+  });
+
+  it('a new session starts a new cycle and asks again', async () => {
+    const fake = fakeDollar({ env: ON, messages: withRows([]), usage: usageAt(96500) });
+    const handlers = hooksWith();
+    await turn(handlers, fake);
+    await memoryFlushForTests.settled();
+    await handlers['session.start'](fake.$, Object.freeze({ source: 'startup', session_id: SESSION }), async () => ({}));
+    await turn(handlers, fake);
+    await memoryFlushForTests.settled();
+    expect(fake.calls.fork).toHaveLength(2);
   });
 });
