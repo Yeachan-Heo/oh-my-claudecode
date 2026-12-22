@@ -5,13 +5,14 @@
  * Profiles come from `browser.profiles` in two files: the user config (claude-omc/config.jsonc under the user config
  * directory), which is trusted, and the project file `.claude/omc.jsonc`, which a cloned repository controls and which may
  * only add managed profiles. This module starts no process; findFreePort only probes a listening socket and
- * resolveExecutable only checks files.
+ * resolveNpx only looks up files.
  */
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, posix, win32 } from 'node:path';
 import { stripJsoncComments } from './agent-model-config.mjs';
+import { findOnPath } from './browser-detect.mjs';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
