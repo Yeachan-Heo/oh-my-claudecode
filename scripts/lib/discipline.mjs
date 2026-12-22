@@ -19,9 +19,11 @@ const VERIFY_TOOLS = new Set(['vitest', 'jest', 'tsc', 'eslint', 'ruff', 'mypy',
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 // Flags that make a runner print or list instead of checking: `eslint --version` verifies nothing.
 const NO_CHECK_FLAGS = new Set(['--version', '--help', '-h', '--listTests', '--list', '--collect-only', '--watch']);
-// `-v` and `-V` print the version for these runners only. Elsewhere they are verbose flags of a check: `pytest -v`, `go test -v`.
-const VERSION_FLAGS = new Set(['-v', '-V']);
-const VERSION_RUNNERS = new Set(['eslint', 'tsc', 'jest', 'vitest']);
+// A version flag given alone prints the version and checks nothing. The flags are per runner: `pytest -v` runs the suite.
+const VERSION_FLAGS = new Map([
+  ['eslint', ['-v', '-V']], ['tsc', ['-v', '-V']], ['jest', ['-v', '-V']], ['vitest', ['-v', '-V']],
+  ['ruff', ['-V']], ['mypy', ['-V']], ['pytest', ['-V']], ['rspec', ['-v']],
+]);
 // A package manager runs a script by name: `npm run lint`, `pnpm lint`, `yarn test:unit`. Only these named checks count.
 const CHECK_SCRIPT = /^(test(:[\w.-]+)?|lint|typecheck)$/;
 // Edits of these files are not counted: docs and the state of the workflow are not what a check verifies.
@@ -69,6 +71,15 @@ export function writeDisciplineConfig(enabled, home = homedir(), now = new Date(
   return file;
 }
 
+// The tool a command runs and its arguments: `npx tsc -V`, `pnpm exec tsc -v` and `pnpm tsc -v` all run tsc.
+function runnerOf(words) {
+  const [first, second, third] = words;
+  if (first === 'npx' || first === 'bunx') return { tool: second, args: words.slice(2) };
+  if (PACKAGE_MANAGERS.has(first) && second === 'exec') return { tool: third, args: words.slice(3) };
+  if (first !== 'npm' && PACKAGE_MANAGERS.has(first) && VERIFY_TOOLS.has(second)) return { tool: second, args: words.slice(2) };
+  return { tool: first, args: words.slice(1) };
+}
+
 /** True for a single verification command: a test, lint or typecheck runner, with no shell operator (its exit code is the check's). */
 export function isVerifyCommand(command) {
   if (typeof command !== 'string' || command.trim() === '') return false;
@@ -79,13 +90,15 @@ export function isVerifyCommand(command) {
   if (words.some((word) => NO_CHECK_FLAGS.has(word))) return false;
   const [first, second, third] = words;
   if (first === undefined) return false;
-  const runner = first === 'npx' || first === 'bunx' ? second : first;
-  if (VERSION_RUNNERS.has(runner) && words.length === (runner === first ? 2 : 3) && VERSION_FLAGS.has(words[words.length - 1])) return false;
+  const { tool, args } = runnerOf(words);
+  if (args.length === 1 && VERSION_FLAGS.get(tool)?.includes(args[0])) return false;
   if ((first === 'npx' || first === 'bunx') && VERIFY_TOOLS.has(second)) return true;
   if (VERIFY_TOOLS.has(first)) return true;
   if (PACKAGE_MANAGERS.has(first)) {
     if (second === 'run' || second === 'run-script') return CHECK_SCRIPT.test(third ?? '');
     if (second === 'exec') return VERIFY_TOOLS.has(third);
+    // pnpm, yarn and bun also run a tool by name: `pnpm vitest run`, `yarn eslint .`.
+    if (first !== 'npm' && VERIFY_TOOLS.has(second)) return true;
     // npm has one shortcut, `npm test`; pnpm, yarn and bun also run a script named by their first argument.
     return first === 'npm' ? second === 'test' : CHECK_SCRIPT.test(second ?? '');
   }

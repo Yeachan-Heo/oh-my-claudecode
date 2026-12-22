@@ -129,7 +129,13 @@ describe('isVerifyCommand', () => {
     'yarn typecheck',
     'bun run test',
     'pytest -v',
+    'pytest -v tests/',
     'go test -v ./...',
+    'pnpm vitest run',
+    'pnpm tsc --noEmit',
+    'yarn jest',
+    'yarn eslint .',
+    'bun vitest run',
   ])('counts %s as a verification', (command) => {
     expect(isVerifyCommand(command)).toBe(true);
   });
@@ -148,6 +154,11 @@ describe('isVerifyCommand', () => {
     'npx vitest --watch',
     'eslint -v',
     'npx tsc -V',
+    'ruff -V',
+    'mypy -V',
+    'pytest -V',
+    'rspec -v',
+    'pnpm exec tsc -v',
     'npm -v',
     'npm run build',
     'pnpm run dev',
