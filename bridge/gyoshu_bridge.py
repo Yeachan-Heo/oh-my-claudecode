@@ -599,50 +599,90 @@ _state = ExecutionState()
 
 INTERRUPT_WAIT_S = 2.0
 
+# POSIX interrupts arrive as this signal, which the bridge sends to its own executor thread.
+# Nothing else signals the bridge with it: the bridge's other handlers use SIGALRM (timeout)
+# and SIGINT/SIGTERM (shutdown), and tool.ts and bridge-manager.ts send only SIGINT, SIGTERM
+# and SIGKILL.
+_USE_SIGNAL_INTERRUPT = hasattr(signal, "pthread_kill") and hasattr(signal, "SIGUSR1")
+_INTERRUPT_SIGNAL = signal.SIGUSR1 if _USE_SIGNAL_INTERRUPT else None
+
 
 class _InterruptGate:
     """Stops the code running on the executor thread.
 
     The executor thread arms the gate just before exec() and disarms it right after.
-    interrupt() raises KeyboardInterrupt on the executor thread only while the gate is
-    armed, so an interrupt that arrives when nothing runs cannot reach the next execute.
+    Each arm() starts a new execution number, and an interrupt names the execution it is
+    for. A signal or exception that arrives after that execution ended matches no running
+    execution, so it cannot reach the next one.
+
+    POSIX: interrupt() sends _INTERRUPT_SIGNAL to the executor thread, and on_signal()
+    raises KeyboardInterrupt there. A blocking call (sleep, socket read, waiting for a child
+    process) returns EINTR, and CPython runs the handler before the call resumes, so the
+    exception leaves the call. on_signal() never takes self._lock: the executor thread may
+    hold it when the signal arrives.
+
+    Windows: there are no per-thread signals, so interrupt() queues KeyboardInterrupt with
+    PyThreadState_SetAsyncExc. It takes effect at the next bytecode, not inside a blocking call.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._running = False
+        self._seq = 0  # number of the latest execution
+        self._target: Optional[int] = None  # execution the pending interrupt is for
         self._executor_id: Optional[int] = None
         self._done = threading.Event()
         self._done.set()
 
     def arm(self) -> None:
         with self._lock:
+            self._seq += 1
             self._executor_id = threading.get_ident()
             self._done = threading.Event()
+            self._running = True
 
     def disarm(self) -> None:
+        # Clear _running first: from here on on_signal() raises nothing.
+        self._running = False
         with self._lock:
-            # Cancel a KeyboardInterrupt that was queued but not raised yet.
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                ctypes.c_ulong(threading.get_ident()), None
-            )
+            self._target = None
+            if not _USE_SIGNAL_INTERRUPT:
+                # Cancel a KeyboardInterrupt that was queued but not raised yet.
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(threading.get_ident()), None
+                )
             self._executor_id = None
             self._done.set()
+
+    def on_signal(self) -> None:
+        """Signal handler, runs on the executor thread. Must not take self._lock."""
+        if self._running and self._target == self._seq:
+            self._target = None
+            raise KeyboardInterrupt
 
     def interrupt(self) -> str:
         """Return idle when nothing runs, interrupted when the code stopped in time,
         still_running when it did not stop within INTERRUPT_WAIT_S.
         """
         with self._lock:
-            if self._executor_id is None:
+            if not self._running:
                 return "idle"
             done = self._done
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                ctypes.c_ulong(self._executor_id), ctypes.py_object(KeyboardInterrupt)
-            )
+            if _USE_SIGNAL_INTERRUPT:
+                self._target = self._seq
+                signal.pthread_kill(self._executor_id, _INTERRUPT_SIGNAL)
+            else:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(self._executor_id), ctypes.py_object(KeyboardInterrupt)
+                )
         return "interrupted" if done.wait(INTERRUPT_WAIT_S) else "still_running"
 
 
 _interrupt_gate = _InterruptGate()
+
+
+def _on_interrupt_signal(signum, frame) -> None:
+    _interrupt_gate.on_signal()
 
 
 # =============================================================================
@@ -724,8 +764,6 @@ def execute_code(
         result["traceback"] = "Execution timed out"
 
     except KeyboardInterrupt:
-        # An interrupt may have landed inside the finally above; disarm again to be sure.
-        _interrupt_gate.disarm()
         result["exception"] = "Execution interrupted"
         result["exception_type"] = "KeyboardInterrupt"
         result["traceback"] = "Interrupted by user"
@@ -749,6 +787,10 @@ def execute_code(
             signal.alarm(0)
             if old_handler is not None:
                 signal.signal(signal.SIGALRM, old_handler)
+
+        # Runs on every path. An interrupt or SIGALRM that landed inside the inner finally
+        # may have left the gate open; disarm() closes it.
+        _interrupt_gate.disarm()
 
         result["stdout"] = stdout_capture.getvalue()
         result["stderr"] = stderr_capture.getvalue()
@@ -1114,6 +1156,8 @@ def run_socket_server(socket_path: str) -> None:
 
     signal.signal(signal.SIGTERM, shutdown_handler)
     signal.signal(signal.SIGINT, shutdown_handler)
+    if _USE_SIGNAL_INTERRUPT:
+        signal.signal(_INTERRUPT_SIGNAL, _on_interrupt_signal)
 
     if expected_parent_pid is not None:
 

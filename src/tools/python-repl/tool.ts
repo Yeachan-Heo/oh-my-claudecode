@@ -285,7 +285,9 @@ function formatInterruptResult(
   }
   lines.push('');
 
-  lines.push('=== Execution Interrupted ===');
+  if (result.status === 'interrupted' || result.status === 'force_killed') {
+    lines.push('=== Execution Interrupted ===');
+  }
 
   return lines.join('\n');
 }

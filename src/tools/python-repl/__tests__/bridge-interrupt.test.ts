@@ -10,13 +10,26 @@ interface ExecuteResponse {
   success: boolean;
   stdout: string;
   error?: { type: string; message: string };
+  timing: { duration_ms: number };
 }
 
 interface InterruptResponse {
   status: string;
 }
 
-const bridgePath = new URL('../../../../bridge/gyoshu_bridge.py', import.meta.url).pathname;
+const bridgeDir = new URL('../../../../bridge/', import.meta.url).pathname;
+
+// Runs the real bridge: socket server, reader threads, signal handling and the executor loop.
+// User code cannot import modules (validate_user_code_ast), so this harness adds the time and
+// subprocess modules to the bridge namespace, which gives user code blocking calls to interrupt.
+const bridgeScript = [
+  'import subprocess, sys, time',
+  'sys.path.insert(0, sys.argv[1])',
+  'import gyoshu_bridge as bridge',
+  'bridge._state.namespace.update(time=time, subprocess=subprocess)',
+  'sys.argv = [sys.argv[0], sys.argv[2]]',
+  'bridge.main()',
+].join('\n');
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -40,10 +53,21 @@ describe.skipIf(process.platform === 'win32')('python bridge interrupt (real bri
     }
   }
 
+  /** Runs code, interrupts it, and checks that it stopped with KeyboardInterrupt in seconds. */
+  async function interruptAndExpectStop(code: string): Promise<void> {
+    const running = execute(code);
+    expect((await interruptRunningCode()).status).toBe('interrupted');
+
+    const stopped = await running;
+    expect(stopped.success).toBe(false);
+    expect(stopped.error?.type).toBe('KeyboardInterrupt');
+    expect(stopped.timing.duration_ms).toBeLessThan(10_000);
+  }
+
   beforeAll(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-int-'));
     socketPath = path.join(tmpDir, 'bridge.sock');
-    bridge = spawn('python3', [bridgePath, socketPath], { stdio: 'ignore' });
+    bridge = spawn('python3', ['-c', bridgeScript, bridgeDir, socketPath], { stdio: 'ignore' });
 
     const deadline = Date.now() + 15000;
     for (;;) {
@@ -66,19 +90,43 @@ describe.skipIf(process.platform === 'win32')('python bridge interrupt (real bri
     const pid = bridge.pid;
     expect((await execute('kept = 41')).success).toBe(true);
 
-    const running = execute('while True:\n    pass');
-    const interrupt = await interruptRunningCode();
-    expect(interrupt.status).toBe('interrupted');
-
-    const stopped = await running;
-    expect(stopped.success).toBe(false);
-    expect(stopped.error?.type).toBe('KeyboardInterrupt');
+    await interruptAndExpectStop('while True:\n    pass');
 
     expect(bridge.pid).toBe(pid);
     expect(bridge.exitCode).toBeNull();
     expect(bridge.signalCode).toBeNull();
 
     const after = await execute('print(kept + 1)');
+    expect(after.success).toBe(true);
+    expect(after.stdout.trim()).toBe('42');
+  }, 30000);
+
+  it('stops time.sleep within seconds, keeps session variables and the same bridge process', async () => {
+    const pid = bridge.pid;
+    expect((await execute('slept = 41')).success).toBe(true);
+
+    await interruptAndExpectStop('time.sleep(30)');
+
+    expect(bridge.pid).toBe(pid);
+    expect(bridge.exitCode).toBeNull();
+    expect(bridge.signalCode).toBeNull();
+
+    const after = await execute('print(slept + 1)');
+    expect(after.success).toBe(true);
+    expect(after.stdout.trim()).toBe('42');
+  }, 30000);
+
+  it('stops subprocess.run waiting for a child process, keeps session variables and the same bridge process', async () => {
+    const pid = bridge.pid;
+    expect((await execute('waited = 41')).success).toBe(true);
+
+    await interruptAndExpectStop("subprocess.run(['sleep', '30'])");
+
+    expect(bridge.pid).toBe(pid);
+    expect(bridge.exitCode).toBeNull();
+    expect(bridge.signalCode).toBeNull();
+
+    const after = await execute('print(waited + 1)');
     expect(after.success).toBe(true);
     expect(after.stdout.trim()).toBe('42');
   }, 30000);
