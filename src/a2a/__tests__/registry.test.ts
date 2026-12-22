@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { loadA2aRegistry, projectAgentsFile, resolveSecret, userAgentsFile } from '../registry.js';
@@ -34,6 +35,12 @@ describe('a2a registry files', () => {
     expect(userAgentsFile(userDir)).toBe(join(userDir, 'a2a-agents.json'));
   });
 
+  it('reads the project file at the worktree root when the run starts in a subdirectory', () => {
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    mkdirSync(join(cwd, 'src'), { recursive: true });
+    expect(projectAgentsFile(join(cwd, 'src'))).toBe(join(realpathSync(root), '.omc', 'a2a-agents.json'));
+  });
+
   it('loads entries from both files and tags each with its source', () => {
     writeJson(projectAgentsFile(cwd), [{ name: 'proj-agent', agent_card_url: 'https://a.example/card.json' }]);
     writeJson(userAgentsFile(userDir), [{ name: 'user-agent', agent_card_url: 'https://b.example/card.json' }]);
@@ -48,8 +55,9 @@ describe('a2a registry files', () => {
   it('reports an invalid JSON file as a diagnostic and loads no entries from it', () => {
     mkdirSync(join(cwd, '.omc'), { recursive: true });
     writeFileSync(projectAgentsFile(cwd), '{ not json', 'utf8');
+    writeJson(userAgentsFile(userDir), [{ name: 'keep', agent_card_url: 'https://a.example/c.json' }]);
     const registry = load();
-    expect(registry.agents).toEqual([]);
+    expect(registry.agents.map((a) => a.name)).toEqual(['keep']);
     expect(registry.diagnostics.join('\n')).toContain('a2a-agents.json');
   });
 
@@ -83,9 +91,10 @@ describe('a2a registry files', () => {
     writeJson(userAgentsFile(userDir), [
       { name: 'ping', agent_card_url: 'https://a.example/c.json' },
       { name: 'ping', agent_card_url: 'https://b.example/c.json' },
+      { name: 'keep', agent_card_url: 'https://c.example/c.json' },
     ]);
     const registry = load();
-    expect(registry.agents).toEqual([]);
+    expect(registry.agents.map((a) => a.name)).toEqual(['keep']);
     expect(registry.diagnostics.join('\n')).toContain(`defined 2 times in ${userAgentsFile(userDir)}`);
   });
 
@@ -170,6 +179,19 @@ describe('a2a registry secret values', () => {
   it('turns $$ and !! into literal prefixes', async () => {
     expect(await resolveSecret('$$FOO', 'project', {})).toBe('$FOO');
     expect(await resolveSecret('!!bang', 'user', {})).toBe('!bang');
+  });
+
+  it('refuses a !command in the project file at resolveSecret, the second barrier', async () => {
+    await expect(resolveSecret('!echo x', 'project', {})).rejects.toThrow('project file');
+  });
+
+  it('does not put the text or output of a failed !command into its error', async () => {
+    const error = await resolveSecret('!exit 3 # sk-tajne', 'user', {}).then(
+      () => undefined,
+      (caught: Error) => caught,
+    );
+    expect(error?.message).toContain('exit 3');
+    expect(error?.message).not.toContain('sk-tajne');
   });
 
   it('keeps a plain literal as it is', async () => {
