@@ -1141,7 +1141,7 @@ function topLevelSegments(command, cwd) {
   // The items of this level: { type: 'command', words, piped }, and { type: 'open' } and { type: 'close' } around a subshell.
   const items = [];
   let words = null;
-  let opaque = null;
+  let matchWords = null;
   let target = false;
   let pipeBefore = false;
   // Ends the command being read at an operator (or at the end of the text). A command after a pipe, or before one, is piped. A newline after a pipe
@@ -1149,9 +1149,9 @@ function topLevelSegments(command, cwd) {
   const endCommand = (op) => {
     const pipe = PIPE_OPERATORS.has(op);
     if (words) {
-      items.push({ type: 'command', words, opaque, piped: pipeBefore || pipe });
+      items.push({ type: 'command', words, matchWords, piped: pipeBefore || pipe, closedByParen: op === ')' });
       words = null;
-      opaque = null;
+      matchWords = null;
       pipeBefore = pipe;
     } else if (op !== '(' && !(op === '\n' && pipeBefore)) {
       pipeBefore = pipe;
@@ -1165,7 +1165,7 @@ function topLevelSegments(command, cwd) {
       const descriptor = next?.type === 'redir' && next.start === token.end && isDescriptorName(token);
       if (!target && !descriptor) {
         (words ??= []).push(decodedWordValue(token, command));
-        (opaque ??= []).push(hasSubstitution(token));
+        (matchWords ??= []).push(decodedWordValue(withoutSubstitutions(token), command));
       }
       target = false;
     } else if (token.type === 'redir') {
@@ -1190,9 +1190,9 @@ function topLevelSegments(command, cwd) {
     else if (item.type === 'close') {
       if (saved.length > 0) location = saved.pop();
     } else {
-      segments.push({ words: item.words, opaque: item.opaque, before: location });
+      segments.push({ words: item.words, matchWords: item.matchWords, before: location });
       location = moveDeliveryLocation(location, item.words, item.piped || compound > 0);
-      compound = nextCompoundDepth(compound, item.words);
+      compound = nextCompoundDepth(compound, item.words, item.closedByParen);
     }
   }
   return segments;
@@ -1216,20 +1216,27 @@ function moveDeliveryLocation(location, tokens, piped) {
 }
 
 // The words of a segment of topLevelSegments and the words of a simple command of shellCommands, the splitter's words without their redirections (2>&1
-// is a word there, not in the parser). A word with a substitution is its source text in the segment and the text without the substitution in the splitter,
-// so the two differ there: such a word matches any word, and the order of the segments (the cursor in deliveryTargets) still places the command.
+// is a word there, not in the parser). The segment's words drop the substitutions the way the splitter does, so a word matches only when the rest of it is equal;
+// the order of the segments (the cursor in deliveryTargets) places the command among equal ones.
 function sameWords(segment, b) {
   const right = withoutRedirections(b);
-  return segment.words.length === right.length && segment.words.every((word, i) => segment.opaque[i] || word === right[i]);
+  return segment.matchWords.length === right.length && segment.matchWords.every((word, i) => word === right[i]);
 }
 
-// True when a word holds a substitution or an arithmetic expansion, which shellCommands reads as a word of its own without the text.
-function hasSubstitution(word) {
-  let found = false;
-  walkParts(word.parts, (part) => {
-    if (part.kind === 'cmdsub' || part.kind === 'backtick' || part.kind === 'arith') found = true;
-  });
-  return found;
+// The substitutions and arithmetic expansions that shellCommands drops from a word (quoted ones included), which the splitter keeps only as the rest of the word.
+const SUBSTITUTION_KINDS = new Set(['cmdsub', 'backtick', 'arith']);
+function withoutSubstitutions(word) {
+  const keep = (parts) => parts.filter((part) => !SUBSTITUTION_KINDS.has(part.kind)).map((part) => (part.kind === 'double' ? { ...part, parts: keep(part.parts) } : part));
+  return { ...word, parts: keep(word.parts) };
+}
+
+// The substitutions that are word parts themselves: in the word, or inside its double quotes, and not inside another substitution or expansion.
+function directSubstitutions(parts, out = []) {
+  for (const part of parts) {
+    if (part.kind === 'cmdsub') out.push(part);
+    else if (part.kind === 'double') directSubstitutions(part.parts, out);
+  }
+  return out;
 }
 
 // The compound commands that open with their first word and close with their own: a brace group, a conditional, a case and the loops. The words that
@@ -1239,11 +1246,12 @@ const COMPOUND_CLOSERS = new Set(['}', 'fi', 'esac', 'done']);
 const COMPOUND_CONTINUATIONS = new Set(['!', 'then', 'do', 'else', 'elif', 'time']);
 
 // The number of open compound commands after a command with these words.
-function nextCompoundDepth(depth, words) {
+function nextCompoundDepth(depth, words, endsAtParen) {
   let at = 0;
   while (at < words.length && COMPOUND_CONTINUATIONS.has(words[at])) at += 1;
   if (COMPOUND_OPENERS.has(words[at])) return depth + 1;
-  if (COMPOUND_CLOSERS.has(words[at])) return Math.max(0, depth - 1);
+  // A word that ends at a ) is a case pattern (case x in done) ...) or a subshell's last word, not the closer of a compound command: it does not close one.
+  if (COMPOUND_CLOSERS.has(words[at]) && !endsAtParen) return Math.max(0, depth - 1);
   return depth;
 }
 
@@ -1270,43 +1278,43 @@ export function parsedDeliveryStages(command, seen = new Set(), out = []) {
   return out;
 }
 
-// The bodies of here-documents that are data, as [start, end) ranges of the text: the body of a cat that no pipe or subshell joins, and whose output a
-// commit message or a pull request text reads (a substitution of git commit, gh pr or gh issue, as an argument). A body that a shell or any other command
-// may run stays a command, and so does a body in a backtick text or in a substitution of any other command.
+// The bodies of here-documents that are data, as [start, end) ranges of the text: the body of a `cat <<delimiter` that is the whole of a substitution,
+// when that substitution is a word part of a git commit, gh pr or gh issue on the command line (see catDataRange). Any other body is read as a command,
+// including the body of a cat with a pipe, a redirection or another command, and the body of a substitution of any other command or of a backtick text.
 function dataHeredocRanges(command) {
   const parsed = tokenizeBash(command);
-  if (parsed.errors.length > 0 || hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return [];
+  if (parsed.heredocs.length === 0 || parsed.errors.length > 0 || hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return [];
   const ranges = [];
   const isTextCommand = (words) => {
     const [first, second] = words.map((word) => decodedWordValue(word, command));
     return (first === 'git' && second === 'commit') || (first === 'gh' && (second === 'pr' || second === 'issue'));
   };
-  // mode: 'top' for the command line, 'text' for a substitution that is an argument of a text command, 'none' for any other substitution.
-  const visit = (tokens, mode) => {
-    for (const simple of simpleCommands(tokens)) {
-      const name = simple.words[0] === undefined ? '' : decodedWordValue(simple.words[0], command);
-      const joined = PIPE_OR_GROUP_OPERATORS.has(simple.before) || PIPE_OR_GROUP_OPERATORS.has(simple.after);
-      if (mode !== 'none' && !joined && name === 'cat') {
-        for (const redir of simple.redirs) {
-          if (redir.value !== '<<' && redir.value !== '<<-') continue;
-          const doc = parsed.heredocs.find((h) => h.redirStart === redir.start);
-          if (doc && doc.terminated && (doc.quoted || !/[$`]/.test(doc.body))) ranges.push([doc.start, doc.end]);
-        }
-      }
-      const argumentMode = mode === 'top' && isTextCommand(simple.words) ? 'text' : 'none';
-      for (const word of simple.words) {
-        walkParts(word.parts, (part) => {
-          if (part.kind === 'cmdsub') visit(part.tokens, argumentMode);
-        });
+  for (const simple of simpleCommands(parsed.tokens)) {
+    if (!isTextCommand(simple.words)) continue;
+    for (const word of simple.words) {
+      for (const substitution of directSubstitutions(word.parts)) {
+        const range = catDataRange(substitution.tokens, parsed.heredocs, command);
+        if (range !== null) ranges.push(range);
       }
     }
-  };
-  visit(parsed.tokens, 'top');
+  }
   return ranges;
 }
 
-// Operators that join a command to a pipeline or a subshell: a cat next to one of them is not data.
-const PIPE_OR_GROUP_OPERATORS = new Set(['|', '|&', '(', ')']);
+// The range of the body of a here-document that is the whole text of a substitution: `cat <<delimiter` or `cat <<-delimiter` with nothing else but
+// line breaks (no other command, pipe, redirection or operator). An unquoted body with a dollar or a back quote is not data. Null for any other text.
+function catDataRange(tokens, heredocs, command) {
+  if (tokens.some((token) => token.type === 'op' && token.value !== '\n')) return null;
+  const commands = simpleCommands(tokens);
+  if (commands.length !== 1) return null;
+  const [cat] = commands;
+  if (cat.words.length !== 1 || decodedWordValue(cat.words[0], command) !== 'cat' || cat.redirs.length !== 1) return null;
+  const redir = cat.redirs[0];
+  if (redir.value !== '<<' && redir.value !== '<<-') return null;
+  const doc = heredocs.find((h) => h.redirStart === redir.start);
+  if (!doc || !doc.terminated || (!doc.quoted && /[$`]/.test(doc.body))) return null;
+  return [doc.start, doc.end];
+}
 
 // The simple commands of a token list, each with its words, its redirections and the operators before and after it (null at the ends).
 function simpleCommands(tokens) {

@@ -18,7 +18,7 @@ function refuse(reason) {
 }
 
 // A call that moves HEAD before a push or merge in the same call (the subcommands are read by the shell parser in git-guardrails, so a commit
-// message or a heredoc that names push is not one): the check reads the revision the call starts on, so the revision pushed may not be the one
+// message that names push is not one, and the body of a heredoc that another command reads is one): the check reads the revision the call starts on, so the revision pushed may not be the one
 // checked. Such a call is refused; the push goes in its own call.
 function headMovesBeforeDelivery(command, guard) {
   const stages = guard.parsedDeliveryStages(command);

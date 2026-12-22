@@ -257,10 +257,46 @@ describe('deliveryTargets', () => {
     expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true }]);
   });
 
-  it('does not read the body of a cat that prints a commit message as a command', () => {
-    expect(deliveryTargets("cat <<'EOF' > notes.md\ngit push origin main\nEOF", '/here')).toEqual([]);
+  it('does not read the body of a cat that is a git commit or gh argument as a command', () => {
     expect(deliveryTargets('git commit -m "$(cat <<\'EOF\'\ngit push origin main\nEOF\n)"', '/here')).toEqual([]);
-    expect(deliveryTargets("cat <<'EOF' > notes.md\ngit push origin main\nEOF\ngit push origin main", '/here')).toEqual([
+    expect(deliveryTargets('gh pr create -b "$(cat <<EOF\ngit push origin main\nEOF\n)"', '/here')).toEqual([]);
+    expect(deliveryTargets('git commit -m "$(cat <<-\'EOF\'\n\tgit push origin main\n\tEOF\n)" && git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+    ]);
+  });
+
+  it('keeps the body of a cat that writes a file as a command, so its push is uncertain', () => {
+    expect(deliveryTargets("cat <<'EOF' > notes.md\ngit push origin main\nEOF", '/here').some((target) => target.targetUncertain)).toBe(true);
+    expect(deliveryTargets("cat <<'EOF' > notes.md\ngit push origin main\nEOF\ngit push origin main", '/here').some((target) => target.targetUncertain)).toBe(true);
+  });
+
+  it('matches a word with a substitution by the rest of the word, as the splitter reads it', () => {
+    expect(deliveryTargets('git "$(echo fetch)" origin main; cd /other && git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/other', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('A=$(date) push origin main; cd /other && git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/other', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('echo "$(git push origin main)"; cd /other; git "$(echo x)" origin main', '/here').some((target) => target.targetUncertain)).toBe(true);
+    expect(deliveryTargets('gh pr "$(echo view)" 7; cd /other && gh pr merge 7', '/here')).toEqual([
+      { stage: 'merge', dir: '/other', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('git push origin "$(git rev-parse HEAD)"; cd /other && git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+      { stage: 'push', dir: '/other', targetUncertain: false },
+    ]);
+  });
+
+  it('does not close a compound command at a case pattern named like a closer', () => {
+    expect(deliveryTargets('case $s in a) :;; done) cd /other;; esac; git push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: true },
+    ]);
+  });
+
+  it('reads a push after 25 nested substitutions', () => {
+    let text = 'echo x';
+    for (let i = 0; i < 25; i += 1) text = `echo $(${text})`;
+    expect(deliveryTargets(`${text}; git push origin main`, '/here')).toEqual([
       { stage: 'push', dir: '/here', targetUncertain: false },
     ]);
   });
@@ -271,6 +307,14 @@ describe('deliveryTargets', () => {
     ['a subshell cat piped to a shell', "(cat <<'EOF'\ngit push origin main\nEOF\n) | sh"],
     ['a shell text of a commit substitution', 'bash -c "$(cat <<\'EOF\'\ngit push origin main\nEOF\n)"'],
     ['an unquoted body with a substitution', 'cat <<EOF > x\n$(git push origin main)\nEOF'],
+    ['a cat in a group piped to a shell', "{\ncat <<'EOF'\ngit push origin main\nEOF\n} | sh"],
+    ['a cat in a function piped to a shell', "f() {\ncat <<'EOF'\ngit push origin main\nEOF\n}; f | sh"],
+    ['a cat that writes to a process substitution', "cat <<'EOF' > >(sh)\ngit push origin main\nEOF"],
+    ['a shell text of a commit substitution', 'git commit -m "$(bash -c "$(cat <<\'EOF\'\ngit push origin main\nEOF\n)")"'],
+    ['a group of a commit substitution', 'git commit -m "$({\ncat <<\'EOF\'\ngit push origin main\nEOF\n} | sh)"'],
+    ['a redirected cat of a commit substitution', 'git commit -m "$(cat <<\'EOF\' > s.sh\ngit push origin main\nEOF\n)"'],
+    ['a cat followed by an operator in a commit substitution', 'git commit -m "$(cat <<\'EOF\' && true\ngit push origin main\nEOF\n)"'],
+    ['a cat of an eval substitution', 'eval "$(cat <<\'EOF\'\ngit push origin main\nEOF\n)"'],
   ])('keeps the body of %s as a command, so its push is uncertain', (_name, command) => {
     expect(deliveryTargets(command, '/here').some((target) => target.targetUncertain)).toBe(true);
   });
