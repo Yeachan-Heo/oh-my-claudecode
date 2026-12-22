@@ -858,15 +858,15 @@
       "class": "public"
     },
     {
+      "name": "OMC_RTK_CHECK",
+      "class": "public"
+    },
+    {
       "name": "OMC_RULES_FOLLOW_SYMLINKS",
       "class": "public"
     },
     {
       "name": "OMC_RULES_NATIVE_DEDUPE",
-      "class": "public"
-    },
-    {
-      "name": "OMC_RTK_CHECK",
       "class": "public"
     },
     {
@@ -983,10 +983,6 @@
     },
     {
       "name": "OMC_TASK_LIST_STOP",
-      "class": "public"
-    },
-    {
-      "name": "OMC_TODO_STOP_REASON_FIELDS",
       "class": "public"
     },
     {
@@ -1142,16 +1138,16 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
-      "class": "internal"
-    },
-    {
       "name": "OMC_TERM_CONTEXT_WINDOW",
       "class": "public"
     },
     {
       "name": "OMC_TERM_SESSION",
       "class": "public"
+    },
+    {
+      "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
+      "class": "internal"
     },
     {
       "name": "OMC_TEST_BOOT_ID",
@@ -1242,6 +1238,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TODO_STOP_REASON_FIELDS",
+      "class": "public"
+    },
+    {
       "name": "OMC_TRUSTED_CLI_DIRS",
       "class": "public"
     },
@@ -1322,11 +1322,11 @@
       "class": "internal"
     },
     {
-      "name": "OMC_WIKI_GRAPH",
+      "name": "OMC_WHATS_NEW_NOTICE",
       "class": "public"
     },
     {
-      "name": "OMC_WHATS_NEW_NOTICE",
+      "name": "OMC_WIKI_GRAPH",
       "class": "public"
     },
     {
