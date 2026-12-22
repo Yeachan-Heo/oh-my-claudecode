@@ -20,7 +20,7 @@ describe('runClaude', () => {
       input: 'x'.repeat(1 << 20),
       timeoutMs: 10_000,
     });
-    expect(result).toEqual({ code: 0, stdout: '' });
+    expect(result).toEqual({ code: 0, stdout: '', stderr: '' });
   });
 
   it('kills claude and rejects once the time limit passes', async () => {
