@@ -21,6 +21,7 @@ vi.mock("../config.js", () => ({
   getTmuxTailLines: () => 15,
   isEventAllowedByVerbosity: () => mockEventAllowed(),
   isCompactionEventSwitchedOn: () => false,
+  getEnabledPlatforms: () => ["webhook"],
   shouldIncludeTmuxTail: () => false,
 }));
 
