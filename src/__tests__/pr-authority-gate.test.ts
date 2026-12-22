@@ -420,6 +420,37 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash('gh pr create --head feature --body "$(printf x)"', widenRepo))).toBe('deny');
   });
 
+  it('refuses a here-document that a shell or . runs after ;, |, ( or on an indented line, on a branch that widens the settings', () => {
+    for (const command of [
+      "true;bash <<'EOF'\ngh pr create --fill\nEOF",
+      "cat <<'EOF'|bash\ngh pr create --fill\nEOF",
+      "(bash <<'EOF'\ngh pr create --fill\nEOF",
+      "  . /dev/stdin <<'EOF'\ngh pr create --fill\nEOF",
+    ]) {
+      expect(decisionOf(callBash(command, widenRepo)), command).toBe('deny');
+      expect(decisionOf(callBash(command, tidyRepo)), command).toBe('allow');
+    }
+  });
+
+  it('reads the --head and --base of a gh pr create in a substitution or in backticks, and refuses a branch that widens the settings', () => {
+    for (const command of [
+      'url="$(gh pr create --head feature --fill)"',
+      'url=`gh pr create --head feature --fill`',
+      'echo "$(gh pr create --base main --head feature)"',
+    ]) {
+      const result = callBash(command, headRepo);
+      expect(decisionOf(result), command).toBe('deny');
+      expect(reasonOf(result), command).toContain('.claude/settings.json');
+      expect(decisionOf(callBash(command, tidyRepo)), command).toBe('allow');
+    }
+  });
+
+  it('allows a substitution, or a here-document whose body no command runs, on a branch that does not widen the settings', () => {
+    expect(decisionOf(callBash('echo "$(printf x)" && gh pr create --base main --fill', tidyRepo))).toBe('allow');
+    expect(decisionOf(callBash("cat <<'EOF'|wc -l\ngh pr create --fill\nEOF", widenRepo))).toBe('allow');
+    expect(decisionOf(callBash("true; cat <<'EOF'|wc -l\ngh pr create --fill\nEOF", widenRepo))).toBe('allow');
+  });
+
   it('compares a literal --base in a repository without origin/HEAD, and refuses an unreadable create that names none', () => {
     expect(decisionOf(callBash('gh pr create --base main --fill', noOriginRepo))).toBe('allow');
     expect(decisionOf(callBash('gh pr create --base main --body "$(printf x)"', noOriginRepo))).toBe('allow');

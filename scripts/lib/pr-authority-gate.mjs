@@ -57,7 +57,7 @@ const HEREDOC_IN_QUOTES = /"\$\(cat <<(['"])(\w+)\1\n(?:(?!\2\n)[^\n]*\n)*?\2\n\
 const HEREDOC_QUOTED = /<<-?(['"])(\w+)\1([^\n]*)\n(?:(?!\t*\2(?:\n|$))[^\n]*\n)*?\t*\2(\n|$)/g;
 // A here-document whose line runs text: an eval, source, shell, interpreter, xargs or ssh name as any word of the line, a . as a command
 // word, a command substitution, a process substitution, or a backtick. Its body is kept, so the command is read with it.
-const EXEC_COMMAND = /(?:^|[\s/])(?:eval|source|bash|sh|zsh|dash|ksh|xargs|python3?|perl|ruby|node|ssh)(?=[\s;&|)`]|$)|(?:^|[;&|(`]\s*|\b(?:then|do|else)\s+)(?:(?:[A-Za-z_]\w*=\S*|env|command|nohup|sudo|time)\s+)*\.(?=[\s;&|)`]|$)/;
+const EXEC_COMMAND = /(?:^|[\s/;&|(`])(?:eval|source|bash|sh|zsh|dash|ksh|xargs|python3?|perl|ruby|node|ssh)(?=[\s;&|)`]|$)|(?:^\s*|[;&|(`]\s*|\b(?:then|do|else)\s+)(?:(?:[A-Za-z_]\w*=\S*|env|command|nohup|sudo|time)\s+)*\.(?=[\s;&|)`]|$)/;
 const EXEC_SUBSTITUTION = /\$\(|`|<\(/;
 
 // Whether the line of a here-document runs its body. Quoted text is removed before the command word is looked for, so a name in quotes is text.
@@ -438,15 +438,26 @@ function checkCurrentBranch(cwd) {
   if (widened) refuse(widenedReason(widened.file));
 }
 
+// Whether an index lies inside a backtick command substitution: an odd number of unescaped backticks come before it.
+function insideBackticks(command, index) {
+  return (command.slice(0, index).match(/(?<!\\)`/g) ?? []).length % 2 === 1;
+}
+
 // The words of an unreadable command from its gh pr create up to the next operator, read by the tokenizer: a quoted title or body is one
-// word, and its quotes are removed. An expansion stays as written, so it is no literal branch. A text the tokenizer cannot read gives no
-// words, and the default base and the current branch are compared.
+// word, and its quotes are removed. An expansion stays as written, so it is no literal branch. Inside backticks the text ends at the closing
+// backtick. An error that starts after the first operator lies in text past the end of the command (the ')' or quote that closes a
+// substitution), so it does not hide the words before it. Any other error gives no words: the default base and the current branch are compared.
 function unreadableWords(command, index) {
-  const text = command.slice(index);
-  const parsed = tokenizeBash(text);
-  if (parsed.errors.length > 0) return [];
+  let text = command.slice(index);
+  if (insideBackticks(command, index)) {
+    const close = text.indexOf('`');
+    if (close >= 0) text = text.slice(0, close);
+  }
+  const { tokens, errors } = tokenizeBash(text);
+  const stop = tokens.find((token) => token.type === 'op')?.start ?? text.length;
+  if (errors.some((error) => error.start < stop)) return [];
   const words = [];
-  for (const token of parsed.tokens) {
+  for (const token of tokens) {
     if (token.type === 'op') break;
     if (token.type === 'word') words.push(decodedWordValue(token, text) ?? '');
   }
