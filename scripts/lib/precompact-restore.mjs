@@ -541,7 +541,7 @@ function formatRestoreContext(checkpoint, path, writers) {
     lines.push(`Plan file: ${identifier(boulder.active_plan, MAX_RESTORE_PATH_CHARS)}`);
   }
   if (checkpoint.wisdom_exported) lines.push('', 'Plan wisdom was exported before compaction (see .omc/state/checkpoints/wisdom-*.md).');
-  // The current-work block (last user request, last action, recent files) written by a PreCompact or Jev checkpoint under OMC_JEV_CHECKPOINT=active.
+  // The current-work block (last user request, last action, recent files) written by a PreCompact checkpoint under OMC_JEV_CHECKPOINT=active.
   const work = checkpoint.current_work;
   if (work && typeof work === 'object' && !Array.isArray(work) && (work.last_user_message || work.last_tool_call || Array.isArray(work.recent_files))) {
     // Host text from a transcript is data: cleaned with the writers when they are given, and cut to its length in any case.
