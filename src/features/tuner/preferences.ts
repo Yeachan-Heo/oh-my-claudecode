@@ -20,6 +20,9 @@ const MAX_STATEMENTS = 30;
 const MAX_CORRECTION_CHARS = 300;
 // A quote shorter than this is too little to show that the user said the correction.
 const MIN_EVIDENCE_CHARS = 12;
+// A message in a prompt is cut after this many characters. The evidence is still checked against the whole message.
+const MAX_PROMPT_MESSAGE_CHARS = 2000;
+const promptText = (text: string): string => (text.length > MAX_PROMPT_MESSAGE_CHARS ? `${text.slice(0, MAX_PROMPT_MESSAGE_CHARS)}\n[cut]` : text);
 export const REVIEW_PAGE = 10;
 
 export interface PreferenceTuneReport {
@@ -42,7 +45,7 @@ function userStatementsAfter(files: TranscriptFile[], sinceMs: number): Transcri
 const normalizedText = (text: string): string => text.trim().toLowerCase().replace(/[.!?;:]+$/, '').trim();
 
 function preferencePrompt(directive: string, rejected: string[], statements: TranscriptMessage[]): string {
-  const messages = statements.map((message) => `<message at="${new Date(message.ts).toISOString()}">\n${message.text}\n</message>`).join('\n');
+  const messages = statements.map((message) => `<message at="${new Date(message.ts).toISOString()}">\n${promptText(message.text)}\n</message>`).join('\n');
   const rejectedBlock = rejected.length > 0
     ? `The user rejected these corrections before; do not propose them again:\n${rejected.map((text) => `- ${text}`).join('\n')}\n\n`
     : '';

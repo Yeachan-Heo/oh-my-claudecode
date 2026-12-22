@@ -169,6 +169,19 @@ describe('preference tuner', () => {
     expect(readCalls(box)).toHaveLength(1);
   });
 
+  it('cuts a long later message in the prompt, and still checks the evidence against the whole message', async () => {
+    setTunerMode(box.project, 'on');
+    await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
+    const long = `we use spaces now ${'x'.repeat(6000)}`;
+    writeTranscript(box, 'sess-later', [{ role: 'user', text: long, ts: new Date(NOW - HOUR).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect(readCalls(box)[0].prompt.length).toBeLessThan(4000);
+    expect((await directives())[0].provisional?.text).toBe('Use spaces');
+  });
+
   it('does nothing while the tuner is off, with no model call', async () => {
     await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
     writeTranscript(box, 'sess-later', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR).toISOString() }]);
