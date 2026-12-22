@@ -187,9 +187,26 @@ export class WindowCollector {
   }
 }
 
-/** Handed-over windows waiting for the model. A full queue refuses the newest window; an old one is skipped. */
+/** How a window is handed over: a live window keeps the queue's limits, a history read (replay) keeps none. */
+export interface Delivery {
+  replay: boolean;
+  /** Called with the window once it is written. Not called when the write failed. */
+  onStored?: (window: ChatWindow) => void;
+}
+
+export const LIVE_DELIVERY: Delivery = { replay: false };
+
+export interface QueuedWindow {
+  window: ChatWindow;
+  queuedAt: number;
+  delivery: Delivery;
+  /** Writes tried before this one. */
+  attempts: number;
+}
+
+/** Handed-over windows waiting for the model. A full queue refuses the newest live window; an old live window is skipped. */
 export class WindowQueue {
-  private readonly items: Array<{ window: ChatWindow; queuedAt: number }> = [];
+  private readonly items: QueuedWindow[] = [];
 
   constructor(
     private readonly limit: number,
@@ -201,24 +218,29 @@ export class WindowQueue {
     return this.items.length;
   }
 
-  push(window: ChatWindow, now: number): boolean {
-    if (this.items.length >= this.limit) {
+  push(window: ChatWindow, now: number, delivery: Delivery = LIVE_DELIVERY): boolean {
+    if (!delivery.replay && this.items.length >= this.limit) {
       this.log('skipped a window: the queue is full');
       return false;
     }
-    this.items.push({ window, queuedAt: now });
+    this.items.push({ window, queuedAt: now, delivery, attempts: 0 });
     return true;
   }
 
-  take(now: number): ChatWindow | undefined {
+  /** Puts back a window whose write failed. It goes to the end and is never refused for the limit. */
+  retry(entry: QueuedWindow, now: number): void {
+    this.items.push({ ...entry, queuedAt: now, attempts: entry.attempts + 1 });
+  }
+
+  take(now: number): QueuedWindow | undefined {
     for (;;) {
       const item = this.items.shift();
       if (!item) return undefined;
-      if (now - item.queuedAt > this.maxWaitMs) {
+      if (!item.delivery.replay && now - item.queuedAt > this.maxWaitMs) {
         this.log('skipped a window that waited too long for the model');
         continue;
       }
-      return item.window;
+      return item;
     }
   }
 }

@@ -12,6 +12,8 @@ export const CONVERSATION_GAP_MS = 4 * 60 * 60_000;
 export const QUEUE_LIMIT = 20;
 /** A window that waited this long for the model is skipped. */
 export const QUEUE_MAX_WAIT_MS = 10 * 60_000;
+/** A window whose write fails is tried this many times in all, then it is dropped with the reason logged. */
+export const MAX_WRITE_ATTEMPTS = 3;
 /** How often the observer checks the open windows against the clock. */
 export const TICK_MS = 5_000;
 
