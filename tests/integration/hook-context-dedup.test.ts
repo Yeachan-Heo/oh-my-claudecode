@@ -146,6 +146,20 @@ describe('keyword-detector context dedup', () => {
   });
 });
 
+describe('keyword-detector mode message dedup', () => {
+  // A mode keyword (tdd, deepsearch, analyze, code-review, security-review) writes a fixed message through the path that skips
+  // the parts the transcript holds; the skip must cover that message too.
+  it('suppresses a mode message the transcript already holds', () => {
+    const input = { ...wikiInput(), prompt: 'tdd' };
+    const { out: first } = runHook(KEYWORD_SCRIPT, input);
+    const message = first.hookSpecificOutput?.additionalContext;
+    if (!message) throw new Error('keyword detector did not emit the tdd message');
+    const transcript = writeTranscript('mode.jsonl', attachment(message));
+    const { out } = runHook(KEYWORD_SCRIPT, { ...input, transcript_path: transcript }, { OMC_CONTEXT_DEDUP: '1' });
+    expect(out).toEqual(SUPPRESSED);
+  });
+});
+
 describe('skill-injector context dedup', () => {
   // One project for the whole describe: the descriptor carries the skill file's absolute path.
   const cwd = tempDir('dedup-skill-');
