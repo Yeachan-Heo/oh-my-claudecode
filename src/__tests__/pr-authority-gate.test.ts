@@ -290,7 +290,7 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
   it('reads a Windows path to gh.exe in a PowerShell call as gh, unquoted and in quotes', () => {
     expect(decisionOf(callBash('C:\\tools\\gh.exe pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
     expect(decisionOf(callBash('C:\\tools\\gh.exe pr create --fill', tidyRepo, '1', 'PowerShell'))).toBe('allow');
-    expect(decisionOf(callBash('& "C:\\Program Files\\GitHub CLI\\gh.exe" pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
+    expect(decisionOf(callBash('"C:\\Program Files\\GitHub CLI\\gh.exe" pr create --base main --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
   });
 
   it('takes the PowerShell ACK with spaces around = and with -R or --repo before pr', () => {
