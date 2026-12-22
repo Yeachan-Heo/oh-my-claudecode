@@ -1225,7 +1225,7 @@ Example preset for Z.ai: `OMC_PANEL_QUOTA_WAIT_CODES=1308`, `OMC_PANEL_QUOTA_END
 
 The Jev service reference (configuration, judgment points, shadow and active modes, logs, and examples) is in [JEV.md](JEV.md). The tool-loop warning and delivery guard checks below are hook behavior and stay here.
 
-### Tool-loop warning, StopFailure record, breaker low scope, delivery guard checks, account probe
+### Tool-loop warning, StopFailure record, breaker openings log, delivery guard checks, account probe
 
 Five opt-in additions around the Jev hooks; each is off unless its variable is set, and each leaves the existing behavior unchanged while off. The three agent-pool hooks registered in `hooks/hooks.json` (`SubagentStart`, `SubagentStop`, `PostToolUseFailure`) are registered unconditionally: with their variable unset each still starts one node process for every matching event, reads the event, does nothing (no file is read or written for the pool) and exits at once; each prints only the generic hook output `{"continue":true,"suppressOutput":true}`. These events are rare, so the cost while the switches are off is that process start; the behavior does not change. `tool-loop-warning.mjs` is not registered by default (see below).
 
