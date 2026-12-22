@@ -1,5 +1,5 @@
 /**
- * Secret masking for text the Jev compaction point sends or keeps: private keys, URL credentials,
+ * Secret masking for text the Jev points send or keep: private keys, URL credentials,
  * Authorization and Cookie headers, bearer tokens, password flags, common token prefixes,
  * `*KEY=`-style assignments and long mixed letter-digit strings.
  *
@@ -16,8 +16,7 @@
  * up to its closing quote, and decoded, before it is classified.
  * scripts/lib/shell-checks.mjs keeps a copy of these rules.
  *
- * No imports and no Node APIs: the Claude Code hooks module hooks/jev-compaction.mjs imports this
- * file too, and a hooks module may import only plain files of its plugin.
+ * No imports and no Node APIs.
  */
 export function maskSecrets(text, { keepGitHashes = false } = {}) {
   // The private key blocks run first (a pair value holding a key block is masked as a block). Every other rule then reads that same
