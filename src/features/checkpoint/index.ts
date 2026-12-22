@@ -150,6 +150,21 @@ function git(args: readonly string[], options: GitOptions = {}): string {
   return gitBytes(args, options).toString("utf8").trim();
 }
 
+/**
+ * The environment for every git call that takes a path or a pathspec. Each inherited pathspec
+ * variable changes how git reads those names: GIT_LITERAL_PATHSPECS turns the `:(exclude)` magic into plain text,
+ * GIT_ICASE_PATHSPECS matches case variants that no magic overrides, and GIT_GLOB_PATHSPECS and GIT_NOGLOB_PATHSPECS
+ * make `check-ignore` refuse the path. All four are dropped; the names are passed as they are.
+ */
+function pathspecFreeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const scoped = { ...env };
+  delete scoped.GIT_LITERAL_PATHSPECS;
+  delete scoped.GIT_GLOB_PATHSPECS;
+  delete scoped.GIT_NOGLOB_PATHSPECS;
+  delete scoped.GIT_ICASE_PATHSPECS;
+  return scoped;
+}
+
 /** Whether the repository uses a sparse checkout, whose cone refuses a staged path outside it. */
 function isSparseCheckout(toplevel: string): boolean {
   try {
@@ -219,7 +234,7 @@ function nulRecords(output: Buffer): Buffer[] {
 /** Whether the ignore rules already cover `path`, so staging skips it without an exclude pathspec. */
 function isIgnored(toplevel: string, path: string): boolean {
   try {
-    git(["check-ignore", "--quiet", "--", path], { cwd: toplevel });
+    git(["check-ignore", "--quiet", "--", path], { cwd: toplevel, env: pathspecFreeEnv(process.env) });
     return true;
   } catch {
     return false;
@@ -304,17 +319,20 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
     // the excludes the ignore rules do not already cover need it, and only those can be visited and trip the staging.
     const exclusions = (exclude ?? [])
       .filter((path) => !isIgnored(toplevel, path))
-      .map((path) => `:(exclude)${path}`);
+      .map((path) => `:(exclude,literal)${path}`);
     gitBytesGroupKilled(["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...(exclusions.length > 0 ? [".", ...exclusions] : [])], {
       cwd: toplevel,
-      env: tmpIndexEnv,
+      env: pathspecFreeEnv(tmpIndexEnv),
     });
     if (sparse) restoreSkippedEntries(toplevel, tmpIndexEnv);
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
     // by name.
     if (exclude && exclude.length > 0) {
-      const excluded = gitBytes(["ls-files", "-z", "--", ...exclude], { cwd: toplevel, env: tmpIndexEnv });
+      const excluded = gitBytes(["ls-files", "-z", "--", ...exclude.map((path) => `:(literal)${path}`)], {
+        cwd: toplevel,
+        env: pathspecFreeEnv(tmpIndexEnv),
+      });
       if (excluded.length > 0) {
         gitBytes(["update-index", "--force-remove", "-z", "--stdin"], { cwd: toplevel, env: tmpIndexEnv, input: excluded });
       }
@@ -429,6 +447,11 @@ export function rollbackToCheckpoint(cwd: string, checkpointId: string, force = 
   // Rollback runs git outside its own process group (see GitOptions.detached), so Ctrl+C reaches it. A timeout here stops
   // git only, not the clean or smudge filters it started, which can outlive it. Killing the whole group would detach git
   // from Ctrl+C again, so that cost is accepted.
-  git(["restore", "--source", full, "--staged", "--worktree", ":/"], { cwd: toplevel, detached: false });
+  // `:/` is a pathspec: GIT_LITERAL_PATHSPECS would read it as a literal file name and the restore would match nothing.
+  git(["restore", "--source", full, "--staged", "--worktree", ":/"], {
+    cwd: toplevel,
+    env: pathspecFreeEnv(process.env),
+    detached: false,
+  });
   git(["clean", "-fd"], { cwd: toplevel, detached: false });
 }
