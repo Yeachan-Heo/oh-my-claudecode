@@ -261,6 +261,13 @@ describe('hub read API', () => {
     expect((await send(port, 'GET', `/?secret=${SECRET.slice(0, -1)}`)).status).toBe(401);
   });
 
+  it('marks the cookie Secure when the public address is https', async () => {
+    const { port } = await start({}, { secret: SECRET, publicUrl: 'https://t.example' });
+    const redirect = await send(port, 'GET', `/?secret=${encodeURIComponent(SECRET)}`, { host: 't.example' });
+    expect(redirect.status).toBe(302);
+    expect(String(redirect.headers['set-cookie']?.[0] ?? '')).toContain('; Secure');
+  });
+
   it('streams watch_events as server-sent events', async () => {
     const { port, backend } = await start({}, { secret: SECRET });
     const { contentType, body } = await new Promise<{ contentType: string; body: string }>((resolve, reject) => {
@@ -338,6 +345,32 @@ describe('hub read API', () => {
       request.end();
     });
     expect(text.startsWith(': ok\n\n')).toBe(true);
+  });
+
+  it('stops reading the log once the client goes away, and asks with Last-Event-ID and the poll timeout', async () => {
+    const { port, backend } = await start({}, { secret: SECRET });
+    await new Promise<void>((resolve, reject) => {
+      const request = httpRequest({ host: '127.0.0.1', port, method: 'GET', path: '/api/sessions/s1/events', headers: { ...auth, 'last-event-id': '3' } }, (response) => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
+          body += chunk;
+          if (body.includes(': keep-alive')) {
+            request.destroy();
+            resolve();
+          }
+        });
+      });
+      request.on('error', reject);
+      request.end();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const polled = backend.count('watch_events');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(backend.count('watch_events')).toBe(polled);
+    const watches = backend.calls.filter((call) => call.name === 'watch_events').map((call) => call.args);
+    expect(watches[0]).toEqual({ session: 's1', after_seq: 3, timeout_ms: 0 });
+    expect(watches[1]).toEqual({ session: 's1', after_seq: 3, timeout_ms: 25000 });
   });
 
   it('answers an unknown session with its status before any stream starts', async () => {
@@ -586,8 +619,7 @@ describe('hub page', () => {
       EventSource: class {
         close() {}
       },
-      setInterval: () => 0,
-      clearInterval: () => {},
+      setTimeout: () => 0,
       console,
     });
     for (let tick = 0; tick < 5; tick++) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -618,11 +650,10 @@ describe('hub page', () => {
       EventSource: class {
         close() {}
       },
-      setInterval: (refresh: () => void) => {
+      setTimeout: (refresh: () => void) => {
         tick = refresh;
         return 0;
       },
-      clearInterval: () => {},
       console,
     });
     const settle = async () => {
@@ -660,11 +691,10 @@ describe('hub page', () => {
       EventSource: class {
         close() {}
       },
-      setInterval: (refresh: () => void) => {
+      setTimeout: (refresh: () => void) => {
         tick = refresh;
         return 0;
       },
-      clearInterval: () => {},
       console,
     });
     const settle = async () => {
@@ -687,6 +717,7 @@ interface MountedPage {
   sources: Array<{ onmessage?: (message: { data: string }) => void }>;
   tick: () => void;
   settle: () => Promise<void>;
+  timers: { armed: number };
 }
 
 /** Loads the page script into the fake DOM; `reply` answers every fetch the page makes. */
@@ -696,6 +727,7 @@ async function mountPage(reply: (request: PageRequest) => PageReply | Promise<Pa
   const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(page.body)?.[1] ?? '';
   const dom = fakeDocument(page.body);
   const sources: MountedPage['sources'] = [];
+  const timers = { armed: 0 };
   let tick: () => void = () => {};
   const fetchStub = async (url: string, init?: { method?: string; body?: string }) => {
     const out = await reply({ url, method: init?.method ?? 'GET', body: init?.body === undefined ? undefined : JSON.parse(init.body) });
@@ -712,18 +744,18 @@ async function mountPage(reply: (request: PageRequest) => PageReply | Promise<Pa
       }
       close() {}
     },
-    setInterval: (refresh: () => void) => {
+    setTimeout: (refresh: () => void) => {
       tick = refresh;
+      timers.armed += 1;
       return 0;
     },
-    clearInterval: () => {},
     console,
   });
   const settle = async () => {
     for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setTimeout(resolve, 5));
   };
   await settle();
-  return { dom, sources, tick: () => tick(), settle };
+  return { dom, sources, timers, tick: () => tick(), settle };
 }
 
 /** The listings the page reads on each refresh, answered from the given sessions; undefined for any other request. */
@@ -849,5 +881,33 @@ describe('hub page actions', () => {
     ]);
     sources[0].onmessage?.({ data: JSON.stringify({ type: 'turn_completed', last_assistant_message: 'done here' }) });
     expect(dom.byId.get('tail')?.textContent).toBe('done here');
+  });
+
+  it('shows a permission request as text, markup included', async () => {
+    const { dom, settle } = await mountPage((request) => {
+      if (request.url.startsWith('/api/permissions')) {
+        return { data: { requests: [{ request_id: 'p1', session: NAME, tool_name: NAME, tool_input: { command: NAME } }], errors: [] } };
+      }
+      return listings(request) ?? { data: {} };
+    });
+    await settle();
+    expect(dom.created.some((element) => element.textContent === `Session ${NAME} asks to use ${NAME}`)).toBe(true);
+    expect(dom.byId.get('statusline')?.textContent).toMatch(/^Updated /);
+    expect(dom.created.some((element) => element.tagName === 'IMG')).toBe(false);
+  });
+
+  it('arms the next refresh only after the previous one settles', async () => {
+    let open: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const { timers, settle } = await mountPage(async (request) => {
+      await gate;
+      return listings(request) ?? { data: {} };
+    });
+    expect(timers.armed).toBe(0);
+    open();
+    await settle();
+    expect(timers.armed).toBe(1);
   });
 });

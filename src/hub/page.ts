@@ -67,6 +67,7 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
   var chosen = {};
   var lastQuestions = '';
   var startAttempt = null;
+  var lastPermissions = '';
 
   function $(id) { return document.getElementById(id); }
   function el(tag, text, className) {
@@ -175,6 +176,10 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
   }
 
   function renderPermissions(data) {
+    // As for questions: a refresh with the same requests leaves the cards alone, so a long tool_input keeps its scroll and the buttons keep their place.
+    var content = JSON.stringify(data.requests || []);
+    if (content === lastPermissions) return;
+    lastPermissions = content;
     var box = $('permissions');
     box.textContent = '';
     if (!(data.requests || []).length) box.appendChild(el('p', 'No open permission requests.'));
@@ -241,8 +246,11 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
     locked($('stop'), function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/stop', {}); });
   });
 
-  refresh();
-  setInterval(refresh, 3000);
+  // The next refresh is armed once this one settles, so a slow host call never queues another behind it.
+  function loop() {
+    refresh().then(function () { setTimeout(loop, 3000); });
+  }
+  loop();
 })();
 </script>
 </body>
