@@ -145,7 +145,7 @@ export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir })
     state.snapshots = [...snapshots, key];
     writeState(path, state);
 
-    const checkpoint = await import(CHECKPOINT_MODULE.href);
+    const checkpoint = await import(CHECKPOINT_MODULE);
     const label = `auto t${state.turn} ${agent}: ${state.prompt}`;
     checkpoint.createCheckpoint(cwd, label, { shadowFallback: true, skipIfUnchanged: firstOfTurn, timeoutMs: SNAPSHOT_TIMEOUT_MS });
     checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });

@@ -42,6 +42,15 @@ import {
   readContainedFileNoFollow,
   readFileNoFollow,
 } from '../graph/runtime/safe-fs.js';
+import {
+  addGraphTarget,
+  assertGraphTargetsEnabled,
+  graphTargetRegistryPath,
+  listGraphTargets,
+  prepareGraphTarget,
+  removeGraphTarget,
+} from '../graph/runtime/targets.js';
+import type { ResolvedGraphTarget } from '../graph/runtime/targets.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -106,6 +115,16 @@ function questionMessage(request: HumanAskRequest, record: PendingApprovalRecord
   ].join('\n');
 }
 
+/** Runs one `graph target` operation once the OMC_GRAPH_TARGETS switch is on. */
+function targetAction(operation: () => void): void {
+  try {
+    assertGraphTargetsEnabled(process.env);
+    operation();
+  } catch (error) {
+    fail(errorMessage(error), 1);
+  }
+}
+
 async function loadSealedDescriptor(
   descriptorPath: string,
   runsRoot: string,
@@ -120,7 +139,8 @@ async function loadSealedDescriptor(
 
   let fresh: SealedGraphDescriptor;
   try {
-    fresh = sealGraphDescriptor(parsedUser);
+    // The when switch is checked below, for new runs only, so a resume works in a shell where it is unset.
+    fresh = sealGraphDescriptor(parsedUser, { checkWhenSwitch: false });
   } catch (error) {
     fail(`invalid graph descriptor "${descriptorPath}": ${errorMessage(error)}`, 1);
     return null;
@@ -138,6 +158,12 @@ async function loadSealedDescriptor(
     return null;
   }
   if (!existsSync(storedPath)) {
+    try {
+      sealGraphDescriptor(parsedUser);
+    } catch (error) {
+      fail(`invalid graph descriptor "${descriptorPath}": ${errorMessage(error)}`, 1);
+      return null;
+    }
     return fresh;
   }
 
@@ -177,6 +203,7 @@ async function runAction(
     approvalTimeoutPolicy: string;
     checkpoint: boolean;
     suspendWhenBlocked: boolean;
+    target?: string;
   } = { approvalMode: 'stdin', approvalTimeoutPolicy: 'deny', checkpoint: false, suspendWhenBlocked: false },
 ): Promise<void> {
   try {
@@ -190,6 +217,22 @@ async function runAction(
   }
   const sealed = await loadSealedDescriptor(descriptorPath, runsRoot);
   if (sealed === null) return;
+
+  // A named target runs command nodes on the committed revision; without one the run is local.
+  let resolvedTarget: ResolvedGraphTarget | undefined;
+  try {
+    resolvedTarget = prepareGraphTarget({
+      env: process.env,
+      ...(approvalOptions.target === undefined ? {} : { targetName: approvalOptions.target }),
+      runsRoot,
+      runId: sealed.run_id,
+      repoDir: process.cwd(),
+      registryPath: graphTargetRegistryPath(process.cwd()),
+    });
+  } catch (error) {
+    fail(errorMessage(error), 1);
+    return;
+  }
 
   // Optional pre-run safety net: snapshot the working tree so a denied or
   // failed run can be rolled back. Best-effort — a checkpoint failure must
@@ -277,7 +320,10 @@ async function runAction(
   const signal = installGraphSignalCleanup();
   const options: RunOptions = {
     runsRoot,
-    executors: [new CommandNodeExecutor(), new AgentNodeExecutor()],
+    executors: [
+      new CommandNodeExecutor(resolvedTarget),
+      new AgentNodeExecutor(undefined, resolvedTarget?.workspace),
+    ],
     prompter,
     askPrompter,
     suspendWhenBlocked: approvalOptions.suspendWhenBlocked,
@@ -341,6 +387,10 @@ export function graphCommand(): Command {
       'Exit 22 when nothing runs and only human-ask questions wait; rerun with the same run id to resume',
       false,
     )
+    .option(
+      '--target <name>',
+      'Run command nodes on a named graph target at the committed revision, as a git archive (requires OMC_GRAPH_TARGETS=1)',
+    )
     .addHelpText(
       'after',
       `
@@ -368,6 +418,7 @@ Exit codes:
           approvalTimeoutPolicy: string;
           checkpoint: boolean;
           suspendWhenBlocked: boolean;
+          target?: string;
         },
       ) => {
         if (!['stdin', 'remote'].includes(options.approvalMode)) {
@@ -602,6 +653,55 @@ Exit codes:
           process.stderr,
         );
       },
+    );
+
+  const target = command
+    .command('target')
+    .description('Manage named graph execution targets (requires OMC_GRAPH_TARGETS=1)');
+
+  target
+    .command('add <name>')
+    .description('Add a named target that runs command nodes in a container or a Kubernetes pod')
+    .requiredOption('--kind <kind>', 'docker, podman or kubernetes')
+    .requiredOption('--image <image>', 'container image with the tools the command nodes need')
+    .option('--namespace <name>', 'Kubernetes namespace (kubernetes only)')
+    .option('--context <name>', 'kubectl context (kubernetes only)')
+    .action(
+      (
+        name: string,
+        options: { kind: string; image: string; namespace?: string; context?: string },
+      ) =>
+        targetAction(() => {
+          addGraphTarget(graphTargetRegistryPath(process.cwd()), name, options);
+          console.log(`Added graph target ${chalk.bold(name)}.`);
+        }),
+    );
+
+  target
+    .command('list')
+    .description('List registered graph targets')
+    .action(() =>
+      targetAction(() => {
+        const targets = listGraphTargets(graphTargetRegistryPath(process.cwd()));
+        const names = Object.keys(targets);
+        if (names.length === 0) {
+          console.log('No graph targets registered.');
+          return;
+        }
+        for (const name of names) {
+          console.log(`${chalk.bold(name)}  ${JSON.stringify(targets[name])}`);
+        }
+      }),
+    );
+
+  target
+    .command('remove <name>')
+    .description('Remove a named graph target')
+    .action((name: string) =>
+      targetAction(() => {
+        removeGraphTarget(graphTargetRegistryPath(process.cwd()), name);
+        console.log(`Removed graph target ${chalk.bold(name)}.`);
+      }),
     );
 
   return command;

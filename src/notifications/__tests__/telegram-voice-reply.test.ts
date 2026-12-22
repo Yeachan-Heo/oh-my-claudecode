@@ -73,7 +73,7 @@ let emptyDir: string;
 let oldPath: string | undefined;
 let consoleError: ReturnType<typeof vi.spyOn>;
 
-const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_CMD", "OMC_VOICE_TTS_WAV_CMD", "FAKE_FFMPEG_LOG", "FAKE_TTS_LOG", "CLAUDE_CONFIG_DIR"];
+const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_TELEGRAM", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_CMD", "OMC_VOICE_TTS_WAV_CMD", "FAKE_FFMPEG_LOG", "FAKE_TTS_LOG", "CLAUDE_CONFIG_DIR"];
 const oldEnv: Record<string, string | undefined> = {};
 
 /** A tiny executable run by the same Node binary: no shell, no PATH lookup of node. */
@@ -142,6 +142,9 @@ beforeEach(() => {
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   process.env.OMC_NOTIFY_VERBOSITY = "session";
+  // Telegram is dispatched only when its OMC_* switch is set for the session (getEnabledPlatforms). Without it no text
+  // message is sent, and the voice note that replies to it is never attempted.
+  process.env.OMC_TELEGRAM = "1";
   process.env.OMC_VOICE_TELEGRAM_REPLY = "1";
   process.env.OMC_NOTIFY_LAST_REPLY = "1";
   process.env.OMC_VOICE_TTS_WAV_CMD = `${join(binDir, "tts")} {text_path} {audio_path} {voice}`;
