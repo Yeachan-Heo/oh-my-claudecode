@@ -30,10 +30,27 @@ export GIT_TERMINAL_PROMPT=0
 cat > "${TMPDIR_TEST}/bin/gh" << 'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$GH_LOG"
+# The --json fields gh 2.46.0 accepts on pr view. An unknown field fails the call, as it does there.
+KNOWN_FIELDS=" additions assignees author autoMergeRequest baseRefName body changedFiles closed closedAt comments commits createdAt deletions files headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title updatedAt url "
+check_json() {
+  json=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--json" ]; then json="$arg"; fi
+    prev="$arg"
+  done
+  for field in $(echo "$json" | tr ',' ' '); do
+    case "$KNOWN_FIELDS" in
+      *" $field "*) ;;
+      *) echo "Unknown JSON field: \"$field\"" >&2; return 1 ;;
+    esac
+  done
+}
 case "$1" in
   pr)
     case "$2" in
       view)
+        check_json "$@" || exit 1
         cat "$GH_STUB_DIR/pr.json" ;;
       diff) cat "$GH_STUB_DIR/diff.txt" ;;
       *) exit 2 ;;
@@ -41,6 +58,7 @@ case "$1" in
   api)
     case "$*" in
       *compare/*) cat "$GH_STUB_DIR/diff.txt" ;;
+      *pulls/*) cat "$GH_STUB_DIR/pulls.json" ;;
       *) echo "${GH_PERMISSION:-read}" ;;
     esac ;;
   *) exit 2 ;;
@@ -63,7 +81,10 @@ chmod +x "${TMPDIR_TEST}/bin/node"
 export PATH="${TMPDIR_TEST}/bin:${PATH}"
 
 cat > "${TMPDIR_TEST}/pr.json" << 'JSON'
-{"number":7,"title":"Add a hook","body":"","headRefName":"feat/hook","baseRefName":"main","url":"https://github.com/o/r/pull/7","files":[{"path":".claude/settings.json"}],"headRefOid":"abc123","baseRefOid":"def456","isCrossRepository":true,"author":{"login":"alice"}}
+{"number":7,"title":"Add a hook","body":"","headRefName":"feat/hook","baseRefName":"main","url":"https://github.com/o/r/pull/7","files":[{"path":".claude/settings.json"}],"headRefOid":"abc123","changedFiles":1,"isCrossRepository":true,"author":{"login":"alice"}}
+JSON
+cat > "${TMPDIR_TEST}/pulls.json" << 'JSON'
+{"base":{"sha":"def456"},"head":{"sha":"abc123"}}
 JSON
 cat > "${TMPDIR_TEST}/diff.txt" << 'DIFF'
 diff --git a/.claude/settings.json b/.claude/settings.json
@@ -89,6 +110,12 @@ if [[ ! -e "${HOME}/Workspace/r" && -z "$(ls -A "${HOME}/.psm/worktrees" 2>/dev/
     pass "creates no clone and no worktree"
 else
     fail "creates no clone and no worktree" "clone or worktree found under HOME"
+fi
+
+if grep -q "Accept: application/vnd.github.v3.diff" "$GH_LOG" && grep -q "repos/o/r/pulls/7" "$GH_LOG"; then
+    pass "reads the base and head SHAs from the REST pull request, then the diff with the diff media type"
+else
+    fail "reads the base and head SHAs from the REST pull request, then the diff with the diff media type" "$(cat "$GH_LOG")"
 fi
 
 # 2. The precheck cannot run (its script exits 2): the review stops with exit 1 before any clone. psm's own PR fetch still works here.
@@ -118,7 +145,10 @@ git -C "${HOME}/Workspace/r" -c user.name=test -c user.email=test@example.invali
 git -C "${HOME}/Workspace/r" update-ref refs/pull/7/head HEAD
 git -C "${HOME}/Workspace/r" remote add origin "${HOME}/Workspace/r"
 cat > "${MOVED_DIR}/pr.json" << 'JSON'
-{"number":7,"title":"Tidy docs","body":"","headRefName":"feat/docs","baseRefName":"main","url":"https://github.com/o/r/pull/7","files":[{"path":"docs/a.md"}],"baseRefOid":"def456","headRefOid":"0000000000000000000000000000000000000000","isCrossRepository":true,"author":{"login":"alice"}}
+{"number":7,"title":"Tidy docs","body":"","headRefName":"feat/docs","baseRefName":"main","url":"https://github.com/o/r/pull/7","files":[{"path":"docs/a.md"}],"headRefOid":"0000000000000000000000000000000000000000","changedFiles":1,"isCrossRepository":true,"author":{"login":"alice"}}
+JSON
+cat > "${MOVED_DIR}/pulls.json" << 'JSON'
+{"base":{"sha":"def456"},"head":{"sha":"0000000000000000000000000000000000000000"}}
 JSON
 cat > "${MOVED_DIR}/diff.txt" << 'DIFF'
 diff --git a/docs/a.md b/docs/a.md

@@ -13,16 +13,35 @@ vi.unmock('node:child_process');
 
 const GH_STUB = `#!/bin/sh
 echo "$*" >> "$STUB_DIR/gh.log"
+# The --json fields gh 2.46.0 accepts on pr view. An unknown field fails the call, as it does there.
+KNOWN_FIELDS=" additions assignees author autoMergeRequest baseRefName body changedFiles closed closedAt comments commits createdAt deletions files headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title updatedAt url "
+check_json() {
+  json=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--json" ]; then json="$arg"; fi
+    prev="$arg"
+  done
+  for field in $(echo "$json" | tr ',' ' '); do
+    case "$KNOWN_FIELDS" in
+      *" $field "*) ;;
+      *) echo "Unknown JSON field: \\"$field\\"" >&2; return 1 ;;
+    esac
+  done
+}
 case "$1" in
   pr)
     case "$2" in
-      view) cat "$STUB_DIR/pr.json" ;;
+      view)
+        check_json "$@" || exit 1
+        cat "$STUB_DIR/pr.json" ;;
       diff) cat "$STUB_DIR/diff.txt" ;;
       *) echo "unexpected gh pr $2" >&2; exit 2 ;;
     esac ;;
   api)
     case "$*" in
       *compare/*) cat "$STUB_DIR/diff.txt" ;;
+      *pulls/*) cat "$STUB_DIR/pulls.json" ;;
       *) echo read ;;
     esac ;;
   *) echo "unexpected gh $1" >&2; exit 2 ;;
@@ -49,14 +68,16 @@ beforeAll(() => {
   writeFileSync(join(stubDir, 'bin', 'gh'), GH_STUB);
   chmodSync(join(stubDir, 'bin', 'gh'), 0o755);
   writeFileSync(join(stubDir, 'pr.json'), JSON.stringify({
+    number: 7,
     headRefOid: 'abc123',
-    baseRefOid: 'def456',
+    changedFiles: 1,
     title: 'Add a workflow',
     body: '',
     isCrossRepository: false,
     author: { login: 'alice' },
     url: 'https://github.com/owner/repo/pull/7',
   }));
+  writeFileSync(join(stubDir, 'pulls.json'), JSON.stringify({ base: { sha: 'def456' }, head: { sha: 'abc123' } }));
   writeFileSync(join(stubDir, 'diff.txt'), WORKFLOW_DIFF);
   previousPath = process.env.PATH;
   previousStubDir = process.env.STUB_DIR;

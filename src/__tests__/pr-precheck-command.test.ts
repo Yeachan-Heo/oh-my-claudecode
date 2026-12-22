@@ -15,11 +15,28 @@ import { prPrecheckCommand } from '../cli/commands/pr-precheck.js';
 
 const GH_STUB = `#!/bin/sh
 echo "$*" >> "$STUB_DIR/gh.log"
+# The --json fields gh 2.46.0 accepts on pr view. An unknown field fails the call, as it does there.
+KNOWN_FIELDS=" additions assignees author autoMergeRequest baseRefName body changedFiles closed closedAt comments commits createdAt deletions files headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title updatedAt url "
+check_json() {
+  json=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--json" ]; then json="$arg"; fi
+    prev="$arg"
+  done
+  for field in $(echo "$json" | tr ',' ' '); do
+    case "$KNOWN_FIELDS" in
+      *" $field "*) ;;
+      *) echo "Unknown JSON field: \\"$field\\"" >&2; return 1 ;;
+    esac
+  done
+}
 case "$1" in
   pr)
     case "$2" in
       view)
         if [ -n "$STUB_PR_FAIL" ]; then echo "GraphQL: not found" >&2; exit 1; fi
+        check_json "$@" || exit 1
         cat "$STUB_DIR/pr.json" ;;
       diff) cat "$STUB_DIR/diff.txt" ;;
       *) echo "unexpected gh pr $2" >&2; exit 2 ;;
@@ -27,6 +44,7 @@ case "$1" in
   api)
     case "$*" in
       *compare/*) cat "$STUB_DIR/diff.txt" ;;
+      *pulls/*) cat "$STUB_DIR/pulls.json" ;;
       *)
         if [ -n "$STUB_API_FAIL" ]; then echo "HTTP 403" >&2; exit 1; fi
         echo "$STUB_PERMISSION" ;;
@@ -80,14 +98,16 @@ beforeEach(() => {
   delete process.env.STUB_PR_FAIL;
   rmSync(join(stubDir, 'gh.log'), { force: true });
   writeFileSync(join(stubDir, 'pr.json'), JSON.stringify({
+    number: 7,
     headRefOid: 'abc123',
-    baseRefOid: 'def456',
+    changedFiles: 1,
     title: 'Tidy docs',
     body: '',
     isCrossRepository: true,
     author: { login: 'alice' },
     url: 'https://github.com/owner/repo/pull/7',
   }));
+  writeFileSync(join(stubDir, 'pulls.json'), JSON.stringify({ base: { sha: 'def456' }, head: { sha: 'abc123' } }));
   writeFileSync(join(stubDir, 'diff.txt'), WORKFLOW_DIFF);
 });
 
@@ -177,7 +197,9 @@ describe.skipIf(process.platform === 'win32')('omc pr-precheck', () => {
     process.env.STUB_PERMISSION = 'read';
     const lines = captureOutput();
     expect(await prPrecheckCommand({ pr: '7', repo: 'owner/repo', json: true })).toBe(3);
+    expect(readGhLog()).toContain('repos/owner/repo/pulls/7');
     expect(readGhLog()).toContain('repos/owner/repo/compare/def456...abc123');
+    expect(readGhLog()).toContain('Accept: application/vnd.github.v3.diff');
     expect(readGhLog()).not.toContain('pr diff');
     expect(JSON.parse(lines.join('\n')).head_sha).toBe('abc123');
   });
@@ -189,6 +211,34 @@ describe.skipIf(process.platform === 'win32')('omc pr-precheck', () => {
     const lines = captureOutput();
     expect(await prPrecheckCommand({ pr: '7', repo: 'owner/repo', json: true })).toBe(3);
     expect(JSON.parse(lines.join('\n')).reason_codes).toEqual(['input:diff_unavailable']);
+  });
+
+  it('treats a diff of 300 files as unavailable when changedFiles says 301, never allow_triage, exit 3', async () => {
+    process.env.STUB_PERMISSION = 'read';
+    const oneFile = (i: number) => `diff --git a/docs/${i}.md b/docs/${i}.md\n--- a/docs/${i}.md\n+++ b/docs/${i}.md\n@@ -0,0 +1 @@\n+Plain prose.\n`;
+    writeFileSync(join(stubDir, 'diff.txt'), Array.from({ length: 300 }, (_, i) => oneFile(i)).join(''));
+    writeFileSync(join(stubDir, 'pr.json'), JSON.stringify({
+      number: 7,
+      headRefOid: 'abc123',
+      changedFiles: 301,
+      title: 'Tidy docs',
+      body: '',
+      isCrossRepository: true,
+      author: { login: 'alice' },
+      url: 'https://github.com/owner/repo/pull/7',
+    }));
+    const lines = captureOutput();
+    expect(await prPrecheckCommand({ pr: '7', repo: 'owner/repo', json: true })).toBe(3);
+    expect(JSON.parse(lines.join('\n')).reason_codes).toEqual(['input:diff_unavailable']);
+  });
+
+  it('reads no diff when the head moved after the view, with input:diff_unavailable, exit 3', async () => {
+    process.env.STUB_PERMISSION = 'read';
+    writeFileSync(join(stubDir, 'pulls.json'), JSON.stringify({ base: { sha: 'def456' }, head: { sha: 'ffff99' } }));
+    const lines = captureOutput();
+    expect(await prPrecheckCommand({ pr: '7', repo: 'owner/repo', json: true })).toBe(3);
+    expect(JSON.parse(lines.join('\n')).reason_codes).toEqual(['input:diff_unavailable']);
+    expect(readGhLog()).not.toContain('compare/');
   });
 
   it('reads the pull request of owner/repo#number with the number and --repo, as gh needs them', async () => {

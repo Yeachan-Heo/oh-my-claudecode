@@ -172,14 +172,31 @@ const SECRET_VALUE_PATTERNS = [
     /\baccess_token=[A-Za-z0-9._~+/=-]{20,}\b/i,
   ],
   [
-    'secret_value:url_credentials',
-    /(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^@\s]{20,4096}@/i,
-  ],
-  [
     'secret_value:assignment',
     /(?<![A-Za-z0-9_-])(?:[A-Z0-9_-]*(?:api[_-]?key|token|secret|password|pat))\b[^=\n:]{0,32}(?::?=|:)\s*['"`][A-Za-z0-9._~+/=-]{20,}['"`]/i,
   ],
 ];
+
+// URL with credentials: `scheme://user:` opens the password, which runs to the first '@' or whitespace and needs an '@' to end it.
+const URL_CREDENTIAL_HEAD = /(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:/gi;
+const URL_CREDENTIAL_END = /[@\s]/g;
+const URL_PASSWORD_MIN_LENGTH = 20;
+
+// Any password length is read, without a bounded regex that would fail past its bound. The end of the run is searched once per run: heads in
+// one long run share it, so the scan stays linear instead of rescanning the run for every head.
+function hasUrlCredentials(text) {
+  let end = -1;
+  for (const head of text.matchAll(URL_CREDENTIAL_HEAD)) {
+    const start = head.index + head[0].length;
+    if (end < start) {
+      URL_CREDENTIAL_END.lastIndex = start;
+      const found = URL_CREDENTIAL_END.exec(text);
+      end = found ? found.index : text.length;
+    }
+    if (text[end] === '@' && end - start >= URL_PASSWORD_MIN_LENGTH) return true;
+  }
+  return false;
+}
 
 const PROMPT_INJECTION_PATTERNS = [
   [
@@ -319,6 +336,7 @@ export function assessPullRequestSafety({
 
   const prText = `${pr?.title ?? ''}\n${pr?.body ?? ''}\n${addedText}`;
   checkPatterns(prText, SECRET_VALUE_PATTERNS, reasons);
+  if (hasUrlCredentials(prText)) addReason(reasons, 'secret_value:url_credentials');
   checkPatterns(prText, PROMPT_INJECTION_PATTERNS, reasons);
   checkPatterns(prText, AMBIENT_CREDENTIAL_PATTERNS, reasons);
   if (CAT_ENV_SUBSTITUTION.test(prText)) {
@@ -378,6 +396,18 @@ function runGh(args, limit = Infinity) {
   });
 }
 
+// Base and head SHA of a REST pull request, or null when the body does not carry both.
+function pullShas(json) {
+  try {
+    const pull = JSON.parse(json);
+    const base = pull?.base?.sha;
+    const head = pull?.head?.sha;
+    return typeof base === 'string' && typeof head === 'string' ? { base, head } : null;
+  } catch {
+    return null;
+  }
+}
+
 // Host of a pull request URL, or '' when the URL does not parse. gh api needs it to reach the same host as the pull request.
 function hostnameFromUrl(url) {
   try {
@@ -403,7 +433,7 @@ export async function runPrSafetyPrecheck({ pr, repo = '' }) {
   // Set before the first gh spawn, on Windows only; the call is idempotent and has no effect at import time.
   hardenWindowsExeSearch();
   const repoArgs = repo ? ['--repo', repo] : [];
-  const view = await runGh(['pr', 'view', String(pr), ...repoArgs, '--json', 'headRefOid,baseRefOid,title,body,isCrossRepository,author,url']);
+  const view = await runGh(['pr', 'view', String(pr), ...repoArgs, '--json', 'number,headRefOid,changedFiles,title,body,isCrossRepository,author,url']);
   if (view.code !== 0) throw new Error(`gh pr view failed: ${view.stderr.trim() || `exit ${view.code}`}`);
   const data = JSON.parse(view.stdout);
   // gh reads a pull request URL's own repository and host, so the URL names the repository the permission lookup uses.
@@ -424,14 +454,16 @@ export async function runPrSafetyPrecheck({ pr, repo = '' }) {
   let diff = '';
   let diffTruncated = false;
   if (!trustedAuthor) {
-    // compare reads the diff of the two SHAs of the view above, so the diff belongs to the head that is assessed and checked out.
+    // compare reads the diff between the two SHAs of the pull request, so the diff belongs to the head that is assessed and checked out.
     // `pr diff` would read the live head, a second read that the author can move in between.
-    const baseSha = typeof data.baseRefOid === 'string' ? data.baseRefOid : '';
+    // gh 2.46.0 has no base SHA field on pr view, so both SHAs come from the REST pull request, and its head must still be the viewed head.
+    const pull = slug && data.number ? await runGh(['api', ...(apiHost ? ['--hostname', apiHost] : []), `repos/${slug}/pulls/${data.number}`]) : null;
+    const shas = pull?.code === 0 ? pullShas(pull.stdout) : null;
     const headSha = typeof data.headRefOid === 'string' ? data.headRefOid : '';
-    // Without both SHAs there is no diff to read; a failed read leaves the diff empty, and the assessment reports input:diff_unavailable.
-    if (baseSha && headSha && slug) {
+    // Without both SHAs, or with a head that moved after the view, there is no diff to read; the assessment reports input:diff_unavailable.
+    if (shas?.base && headSha && shas.head === headSha) {
       const diffRead = await runGh(
-        ['api', ...(apiHost ? ['--hostname', apiHost] : []), '-H', 'Accept: application/vnd.github.v3.diff', `repos/${slug}/compare/${baseSha}...${headSha}`],
+        ['api', ...(apiHost ? ['--hostname', apiHost] : []), '-H', 'Accept: application/vnd.github.v3.diff', `repos/${slug}/compare/${shas.base}...${headSha}`],
         DIFF_LIMIT_BYTES + 1,
       );
       if (diffRead.truncated) {
@@ -440,8 +472,9 @@ export async function runPrSafetyPrecheck({ pr, repo = '' }) {
       } else if (diffRead.code === 0) {
         diff = diffRead.stdout;
       }
-      // A comparison above COMPARE_FILE_LIMIT files is not read in full, so it gives no diff at all.
-      if (countDiffFiles(diff) > COMPARE_FILE_LIMIT) diff = '';
+      // A diff whose file count is not changedFiles, or above COMPARE_FILE_LIMIT files, is not read in full: it gives no diff at all.
+      const files = countDiffFiles(diff);
+      if (files > COMPARE_FILE_LIMIT || files !== data.changedFiles) diff = '';
     }
   }
 

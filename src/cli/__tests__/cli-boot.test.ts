@@ -69,6 +69,7 @@ describe('CLI runtime boot', () => {
   });
 
   it('omc --version does not run the PR precheck', () => {
+    // This test needs a fresh bridge/cli.cjs, built from the current source (the CI build step does this before the tests).
     // The precheck library is bundled into this file; importing it must not start its command-line run.
     const run = spawnSync('node', [CLI_ENTRY, '--version'], {
       timeout: 10_000,

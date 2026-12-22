@@ -199,6 +199,19 @@ describe('assessPullRequestSafety', () => {
     expect(result.reason_codes).toEqual([]);
   });
 
+  it('flags url credentials whose password is longer than 4096 characters, and not one under 20', () => {
+    const flagged = assessPullRequestSafety({
+      pr: PR,
+      diff: diffAdding('docs/a.md', [`https://admin:${'A'.repeat(5000)}@db.example.com`]),
+    });
+    expect(flagged.reason_codes).toContain('secret_value:url_credentials');
+    const short = assessPullRequestSafety({
+      pr: PR,
+      diff: diffAdding('docs/a.md', [`https://admin:${'A'.repeat(19)}@db.example.com`]),
+    });
+    expect(short.reason_codes).not.toContain('secret_value:url_credentials');
+  });
+
   it('flags url credentials after a dot, plus, minus or digit', () => {
     for (const prefix of ['.', '-', '+', '1.', '...']) {
       const result = assessPullRequestSafety({
