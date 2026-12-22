@@ -13,8 +13,8 @@ metadata:
 # Owner Goals
 
 Two modes over the prompts the owner typed: `goals` builds a map of focus areas, asks and rules with verbatim quotes; `requests`
-groups sessions into overall requests and records their progress. `goals` drops the prompts an agent wrote; `requests` does not
-filter agent-started sessions, so mark them `ignore`.
+groups sessions into overall requests and records their progress. Both drop the prompts an agent wrote first; mark a session whose
+prompts are not a human goal `ignore`.
 
 ## Privacy
 
@@ -51,7 +51,7 @@ Quotes stay verbatim, in the language they were typed.
    node "$S/export-owner-prompts.mjs" --out .omc/owner-goals/prompts --days 31 --since "YYYY-MM-DD HH:MM"
    ```
 
-   `--start YYYY-MM-DD --end YYYY-MM-DD` reads a past period instead. The export reports how many prompts it kept and how many it
+   `--start YYYY-MM-DD --end YYYY-MM-DD` reads a past period instead, both days included. The export reports how many prompts it kept and how many it
    excluded as agent-written; read `excluded-agent-written-prompts.md` only when a kept prompt looks agent-written.
 
 2. Map the prompts. Give a subagent `references/map-prompt.md` with the prompts file (`.omc/owner-goals/prompts/owner-prompts.md`, or
@@ -87,15 +87,14 @@ Quotes stay verbatim, in the language they were typed.
 Overall requests join one goal's conversations inside one project root (the git common root, so worktrees of one repo share
 requests). Decisions are recorded once per session in `.omc/owner-goals/requests.json`.
 
-1. Get one batch. It returns up to 20 undecided sessions of one root, earliest first, and `remaining` for the rest. Run it again after
-   applying a batch until `sessions` is empty:
+1. Get one batch. It returns up to 20 undecided sessions of one root, earliest first, `remaining` for the rest, and the `requests` of that root
+   (`id`, `title`, `titled`, `state`). Run it again after applying a batch until `sessions` is empty:
 
    ```bash
    for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs")"
    node "$S/request-ledger.mjs" grouping-input --days 14
    ```
-2. Decide each session. A decision names its sessions; `continue` adds them to an existing `requestId` of the same root (only with
-   an id you hold), `new` starts a request (title optional, 5 to 7 words later), `ignore` marks a session that is not a human goal.
+2. Decide each session. A decision names its sessions; `continue` adds them to a request of the same root by an `id` from `requests`, `new` starts a request (title optional, 5 to 7 words later), `ignore` marks a session that is not a human goal.
    Mixing roots in one decision, or joining a request of another root, is refused. When unsure, use `new`:
 
    ```bash
@@ -105,10 +104,10 @@ requests). Decisions are recorded once per session in `.omc/owner-goals/requests
    JSON
    ```
 
-   `apply` takes only the default 14-day window: run `grouping-input` without `--days` until it does.
+   `apply` takes no `--days`: it decides the sessions that any `grouping-input --days N` batch lists.
 
 3. Evidence for one request: `show <requestId>` prints its sessions, the git log of its root, and the verification ledger and decision
-   trail files under `.omc/state/`:
+   trail files of each worktree of the root (`.omc/<project>/state/`):
 
    ```bash
    for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/owner-goals" "${OMC_PLUGIN_ROOT:-}/skills/owner-goals"; do [ -f "$H/scripts/save-goals.mjs" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && H="$N/oh-my-claude-sisyphus/skills/owner-goals"; }; [ -n "$H" ] && [ -f "$H/scripts/save-goals.mjs" ] || { echo 'owner-goals scripts not found' >&2; exit 1; }; S="$H/scripts"; cd "$(node "$S/save-goals.mjs")"
