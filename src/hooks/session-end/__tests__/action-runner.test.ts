@@ -12,7 +12,8 @@ const processUtils = vi.hoisted(() => ({
 }));
 const manifest = vi.hoisted(() => ({ markSessionEndActionRunner: vi.fn(() => ({})) }));
 
-vi.mock('child_process', () => childProcess);
+// Partial mock: the notification chain (notifications/tmux.ts -> team/*) calls promisify(execFile) at import time, so the real exports stay.
+vi.mock('child_process', async () => ({ ...(await vi.importActual<typeof import('child_process')>('child_process')), ...childProcess }));
 
 // notify() sends Telegram through https.request (dispatcher.ts); every request is recorded with its host and body.
 const httpsWrites = vi.hoisted(() => [] as Array<{ host: string; body: string }>);
