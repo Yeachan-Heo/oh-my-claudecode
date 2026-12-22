@@ -418,6 +418,62 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 
+  it('reads the verb behind a wrapper option that takes its own value, and keeps a flag that takes none', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of [
+      'sudo -u root rm -rf "$OTHER/state"',
+      'sudo -g wheel rm -rf "$OTHER/state"',
+      'env -u HOME rm -rf "$OTHER/state"',
+      'env -C build rm -rf "$OTHER/state"',
+      'timeout -s KILL 5 rm -rf "$OTHER/state"',
+      'timeout -k 5 60 rm -rf "$OTHER/state"',
+      'sudo -s rm -rf "$OTHER/state"',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('a value the guard cannot read');
+    }
+  });
+
+  it('does not take a PowerShell redirection to $null for a write', () => {
+    writeRules([RELEASE_RULE]);
+    const read = runHook({ tool_name: 'PowerShell', tool_input: { command: 'Set-Location $x; Get-Content .omc\\a.json 2>$null' } });
+    expect(read.status, read.detail).toBe(0);
+    expect(read.denied).toBe(false);
+    const write = runHook({ tool_name: 'PowerShell', tool_input: { command: 'Set-Location $x; Set-Content .omc\\a.json "{}" 2>$null' } });
+    expect(write.status, write.detail).toBe(0);
+    expect(write.denied).toBe(true);
+    expect(write.reason).toContain('a value the guard cannot read');
+  });
+
+  it('lets a commit message or a grep pattern that names .omc pass beside a descriptor or /dev/null redirection', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of [
+      'git commit -m "docs: describe .omc/ -> layout"',
+      'grep -rn "in .omc/ dir" src 2>/dev/null',
+      'grep -rn "in .omc/ dir" src 2>&1',
+      'cat .omc/state/effects/release/abc.json 2>&1',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+  });
+
+  it('refuses a redirection that writes a journal record, whatever the text around it', () => {
+    writeRules([RELEASE_RULE]);
+    for (const command of [
+      'echo "{}" > .omc/state/effects/release/forged.json',
+      'echo "{}" >> .omc/state/effects/release/forged.json',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('journal');
+    }
+  });
+
   it('does not count a redirection to a descriptor or to /dev/null as a write', () => {
     writeRules([RELEASE_RULE]);
     for (const command of [

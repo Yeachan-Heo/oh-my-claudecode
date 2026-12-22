@@ -66,6 +66,12 @@ const PREFIX_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'unti
 const OPTION_PREFIXES = new Set(['command', 'builtin', 'time']);
 /** The commands that run another command: the options and numbers after them (`nice -n 5`, `timeout 60`) stand before it. */
 const WRAPPER_PREFIXES = new Set(['sudo', 'env', 'nohup', 'nice', 'timeout']);
+/** The options of each wrapper that take their value in the next word (`sudo -u root`, `env -C dir`, `timeout -s KILL 5`). */
+const WRAPPER_VALUE_OPTIONS = new Map([
+  ['sudo', new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-U', '-T'])],
+  ['env', new Set(['-u', '-C'])],
+  ['timeout', new Set(['-s', '-k'])],
+]);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const SHELL_WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'eval']);
 /** Text that names an `.omc` directory or the effect journal directory. */
@@ -108,15 +114,15 @@ function commandName(word) {
  */
 function commandAt(words, targets) {
   let k = 0;
-  let wrapped = false;
+  let wrapper;
   while (k < words.length) {
     const word = words[k];
-    if (wrapped && (word.startsWith('-') || /^\d/.test(word))) {
-      k += 1;
+    if (wrapper !== undefined && (word.startsWith('-') || /^\d/.test(word))) {
+      k += WRAPPER_VALUE_OPTIONS.get(wrapper)?.has(word) ? 2 : 1;
       continue;
     }
     if (WRAPPER_PREFIXES.has(commandName(word))) {
-      wrapped = true;
+      wrapper = commandName(word);
       k += 1;
       continue;
     }
@@ -151,7 +157,9 @@ function simpleCommands(src, tokens, powershell) {
       if (HEREDOC_OPERATORS.has(token.value)) continue;
       const target = tokens[i + 1];
       if (target?.type === 'word') {
-        targets.push({ op: token.value, value: wordOf(target, src, powershell) });
+        const value = wordOf(target, src, powershell);
+        // PowerShell's $null is its null sink, as /dev/null is in bash.
+        targets.push({ op: token.value, value: powershell && value === '$null' ? '/dev/null' : value });
         i += 1;
       }
     } else if (token.type === 'op') {
@@ -377,9 +385,10 @@ function reachesState(omc, path) {
  * @param {boolean} enabled whether effect state exists in the root; the directory and its ancestors are refused only then
  * @param {boolean} always whether the root is the hook's own: its journal is refused whether or not effect state exists
  * @param {string[] | undefined} shellPaths the absolute paths a shell command names; undefined for a file tool
+ * @param {object[] | undefined} shellCommands the simple commands of a shell command; undefined for a file tool
  * @returns {string | undefined}
  */
-function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, always, shellPaths) {
+function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, always, shellPaths, shellCommands) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const targets = mutationTargets(toolName, input, baseDir);
   if (targets.length > 0) {
@@ -395,7 +404,9 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, a
     return undefined;
   }
   if (shellPaths !== undefined) {
-    if (mentionsJournal(shellPaths, effectsDir, enabled, always) && WRITE_OR_REMOVE.test(input.command)) {
+    // A redirection writes only where the parser reads one (`>`, `>>`, `>|`), not `2>&1` or `2>/dev/null`; the text test takes no `>`.
+    const writes = shellCommands.some((c) => isRemoval(c) || isWrite(c)) || WRITE_OR_REMOVE.test(input.command.replace(/>/g, ' '));
+    if (mentionsJournal(shellPaths, effectsDir, enabled, always) && writes) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
     }
   }
@@ -478,6 +489,7 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
       hasEffectState(root),
       root === resolve(omcRoot),
       shellPaths,
+      commands,
     );
     if (journalWrite) return { reason: journalWrite };
   }
