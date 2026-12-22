@@ -359,6 +359,10 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
 
     it("keeps the state of a start below the repo root out of the dirty check, but not a stray untracked file", () => {
       const fx = fixture();
+      mkdirSync(join(fx.repo, "sub"));
+      writeFileSync(join(fx.repo, "sub", "inner.txt"), "inner\n");
+      git(fx.repo, ["add", "sub/inner.txt"]);
+      git(fx.repo, ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "sub"]);
       // The registry of a start below the root is the one at the repo root, where `target add` writes it.
       const registry = join(fx.repo, ".omc", "graph-targets.json");
       mkdirSync(join(fx.repo, ".omc"));
