@@ -243,6 +243,26 @@ async function stopDisposableProvider(child: ReturnType<typeof spawn>): Promise<
 }
 
 describe('worker launch acknowledgement', () => {
+  it.each([true, false])('gives the Windows supervisor the authority digest preimage, attestation switch %s', async (switchOn) => {
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', switchOn ? '1' : '');
+    try {
+      const launchAttempt = await attempt();
+      const spec = buildWorkerLaunchBootstrapSpec(
+        launchAttempt,
+        ['codex'],
+        cwd,
+        { platform: 'win32', ...(switchOn ? { binaryAttestation: attestBinary(process.execPath) } : {}) },
+      );
+      expect(spec.binary_attestation_required === true).toBe(switchOn);
+      const invocation = buildWindowsSupervisorInvocation(spec, { SystemRoot: 'C:\\Windows' });
+      const payload = JSON.parse(invocation.stdinPayload) as { canonical_json: string; authority_digest: string };
+      expect(payload.authority_digest).toBe(spec.authority_digest);
+      expect(createHash('sha256').update(payload.canonical_json, 'utf8').digest('hex')).toBe(spec.authority_digest);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('refuses a missing or invalid immutable instance id without generating a fallback', async () => {
     cwd = await createFixture('worker-launch-instance-id-');
     await expect(prepareWorkerLaunchAttempt({
