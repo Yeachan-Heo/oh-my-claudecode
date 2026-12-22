@@ -6,9 +6,10 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { assertRepo, ghApiJson, runGh } from './gh.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { ensureWatchState, loadWatchState, registerRound, releaseWatch, type WatchState } from './watch.js';
 
 export const EXECUTION_MODES = ['container', 'vm', 'host'] as const;
@@ -77,14 +78,17 @@ export function watchStateDir(omcRoot: string): string {
   return join(omcRoot, 'state', 'verify-pr-watch');
 }
 
-/** Consent records of host and vm rounds. They live in the OMC state directory, outside every round the PR code writes to. */
-export function consentDir(omcRoot: string): string {
-  return join(omcRoot, 'state', 'verify-pr-consent');
+/**
+ * Consent records of host and vm rounds. They live in the user's global OMC state directory, never in a repository, so no file
+ * a PR can write (including its own `.omc`) can place one. Lookup does not depend on the working directory.
+ */
+export function consentDir(): string {
+  return getGlobalOmcStatePath('verify-pr-consent');
 }
 
-/** The record of one round, named by the hash of its absolute directory. */
-export function consentPath(omcRoot: string, roundDir: string): string {
-  return join(consentDir(omcRoot), `${createHash('sha256').update(resolve(roundDir)).digest('hex')}.json`);
+/** The record of one round, named by the hash of the real path of its directory: a symlink or a /proc/self/cwd alias names the same record. */
+export function consentPath(roundDir: string): string {
+  return join(consentDir(), `${createHash('sha256').update(realpathSync(roundDir)).digest('hex')}.json`);
 }
 
 /** What prepare approved for a host or vm round: the round, its head, its mode and the approval it rests on. */
@@ -98,14 +102,14 @@ export interface RoundConsent {
   approval: Approval;
 }
 
-export function writeConsent(omcRoot: string, consent: RoundConsent): void {
-  mkdirSync(consentDir(omcRoot), { recursive: true });
-  writeFileSync(consentPath(omcRoot, consent.roundDir), `${JSON.stringify(consent, null, 2)}\n`);
+export function writeConsent(consent: RoundConsent): void {
+  mkdirSync(consentDir(), { recursive: true });
+  writeFileSync(consentPath(consent.roundDir), `${JSON.stringify(consent, null, 2)}\n`);
 }
 
 /** The consent record of a round, or undefined when prepare wrote none (container rounds have none). */
-export function readConsent(omcRoot: string, roundDir: string): RoundConsent | undefined {
-  const path = consentPath(omcRoot, roundDir);
+export function readConsent(roundDir: string): RoundConsent | undefined {
+  const path = consentPath(roundDir);
   if (!existsSync(path)) return undefined;
   return JSON.parse(readFileSync(path, 'utf8')) as RoundConsent;
 }
@@ -259,7 +263,7 @@ export function prepareRound(options: PrepareOptions): PrepareResult {
     writeFileSync(options.contextOut, contextText);
     if (options.execution !== 'container') {
       writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify(approval));
-      writeConsent(options.omcRoot, { schema: 1, roundDir: resolve(roundDir), pr: options.pr, round, headSha: pr.headRefOid, mode: options.execution, approval });
+      writeConsent({ schema: 1, roundDir: realpathSync(roundDir), pr: options.pr, round, headSha: pr.headRefOid, mode: options.execution, approval });
     }
     return { roundDir, context, digest: createHash('sha256').update(contextText).digest('hex') };
   } catch (error) {

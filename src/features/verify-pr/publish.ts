@@ -46,8 +46,13 @@ function readContext(path: string): PrepareContext {
   return JSON.parse(readFileSync(path, 'utf8')) as PrepareContext;
 }
 
-function isLogName(name: string): boolean {
-  return name.startsWith(`logs${sep}`);
+/**
+ * Secret-like names split in two: those outside logs/ refuse a publish, those in logs/ are only reported, since logs are not posted.
+ * `scan` and `publish` both use this split.
+ */
+export function secretFindings(names: readonly string[]): { refusing: string[]; warnings: string[] } {
+  const isLog = (name: string): boolean => name.startsWith(`logs${sep}`);
+  return { refusing: names.filter((name) => !isLog(name)), warnings: names.filter(isLog) };
 }
 
 function errorMessage(error: unknown): string {
@@ -75,11 +80,11 @@ export async function publishRound(options: PublishOptions): Promise<PublishResu
 
   // A secret in text that is posted stops the post. Logs are not posted, so a secret in one is only reported.
   const secretFiles = scanArtifacts(options.roundDir, readContext(options.contextPath));
-  const postedSecretFiles = secretFiles.filter((name) => !isLogName(name));
-  if (postedSecretFiles.length > 0) {
-    return { code: 1, lines: [...postedSecretFiles.map((name) => `secret-like text in ${name}`), 'publish: refused'] };
+  const findings = secretFindings(secretFiles);
+  if (findings.refusing.length > 0) {
+    return { code: 1, lines: [...findings.refusing.map((name) => `secret-like text in ${name}`), 'publish: refused'] };
   }
-  const logWarnings = secretFiles.filter(isLogName).map((name) => `warning: secret-like text in ${name}; logs are not posted`);
+  const logWarnings = findings.warnings.map((name) => `warning: secret-like text in ${name}; logs are not posted`);
 
   const checked = checkRound(options.roundDir, { contextPath: options.contextPath, contextSha256: options.digest });
   if (checked.code !== 0) return { code: 1, lines: [...checked.lines, 'publish: refused'] };

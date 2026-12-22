@@ -72,9 +72,8 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     expect(context.executionApproval.mode).toBe('container');
 
     startContainer({ context, runtime: 'docker', uid: 1000, gid: 1000 });
-    const omcRoot = join(root, 'omc');
-    const head = await execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
-    const base = await execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    const head = await execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
+    const base = await execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
     expect(head.exitCode).toBe(1);
     expect(base.exitCode).toBe(0);
 

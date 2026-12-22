@@ -11,12 +11,16 @@ let root: string;
 let binDir: string;
 let origin: GitOrigin;
 let restorePath: () => void;
+let savedOmcHome: string | undefined;
 
 const ISSUE_URL = 'https://api.github.com/repos/octo/repo/issues/7';
 const APPROVAL = 'https://github.com/octo/repo/pull/7#issuecomment-99';
 
 beforeEach(() => {
   root = mkdtempSync(join(homedir(), 'verify-prepare-'));
+  // Consent lives in the global OMC state directory, so the test points it under its own root.
+  savedOmcHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = join(root, 'omc-home');
   binDir = join(root, 'bin');
   installFakeTools(binDir, join(root, 'container-home'));
   origin = makeOrigin(root);
@@ -31,6 +35,8 @@ beforeEach(() => {
 
 afterEach(() => {
   restorePath();
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
   rmSync(root, { recursive: true, force: true });
 });
 

@@ -11,8 +11,8 @@
  */
 import { randomBytes } from 'node:crypto';
 import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
-import { basename, join, relative, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import { basename, join, relative } from 'node:path';
 import { buildContainerRunArgv, type ContainerRuntime } from '../../team/container-launch.js';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { sha256Hex } from './check.js';
@@ -29,6 +29,8 @@ const HOST_ENV = ['PATH', 'HOME', 'LANG'];
 const GIT_ID = /(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])/g;
 /** Host-side limit on the detached `run` call; it stops a hung docker client, the container itself keeps running. */
 const START_TIMEOUT_MS = 120_000;
+/** How long the output pipes of a host command may stay open after its process has exited: a process that left the group can hold them. */
+const EXIT_GRACE_MS = 1_000;
 /** Host-written files: the scan covers what the PR code produced, not the host's own records. */
 const HOST_FILES = new Set(['boundary.json', 'boundary-gate.json', 'comments-before.json', 'context.json']);
 /** Machine-validated counts: the checker parses them and their keys (such as `pass`) read as credentials to the masker. */
@@ -98,21 +100,21 @@ function readGate(roundDir: string): ContainerGate {
 }
 
 /**
- * The consent of a host or vm round, or undefined for a container round. The consent is the record prepare wrote in the OMC
- * state directory, and the round's boundary.json must equal the approval in it. The PR code writes inside the round, so a
+ * The consent of a host or vm round, or undefined for a container round. The consent is the record prepare wrote in the user's
+ * OMC state directory, outside every repository, and the round's boundary.json must equal the approval in it. The PR code writes inside the round, so a
  * boundary.json that names host or vm without a record is refused, and so is a record for another round, or one whose mode or
  * head disagrees with its approval.
  */
-function consentOf(roundDir: string, omcRoot: string): RoundConsent | undefined {
+function consentOf(roundDir: string): RoundConsent | undefined {
   const boundaryPath = join(roundDir, 'boundary.json');
   const boundary: unknown = existsSync(boundaryPath) ? JSON.parse(readFileSync(boundaryPath, 'utf8')) : undefined;
-  const consent = readConsent(omcRoot, roundDir);
+  const consent = readConsent(roundDir);
   if (consent === undefined) {
     const mode = (boundary as { mode?: unknown } | undefined)?.mode;
     if (mode === 'host' || mode === 'vm') throw new Error(`${mode} round has no consent from prepare; its commands do not run`);
     return undefined;
   }
-  if (consent.roundDir !== resolve(roundDir)) throw new Error(`consent record names another round: ${consent.roundDir}`);
+  if (consent.roundDir !== realpathSync(roundDir)) throw new Error(`consent record names another round: ${consent.roundDir}`);
   if ((consent.mode !== 'host' && consent.mode !== 'vm') || consent.approval.mode !== consent.mode || consent.approval.head !== consent.headSha) {
     throw new Error('consent record does not agree on mode and head; its commands do not run');
   }
@@ -265,17 +267,24 @@ async function execOnHost(options: { roundDir: string; timeoutSec: number; argv:
     };
     child.stdout.on('data', collect(stdout));
     child.stderr.on('data', collect(stderr));
-    const timer = setTimeout(() => {
-      timedOut = true;
+    // Omc's own signals stop the command too: its group is killed, and the call settles with a runtime error.
+    const signals: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+    const onSignal = (signal: NodeJS.Signals): void => {
+      runtimeError ??= `interrupted by ${signal}`;
       killGroup();
-    }, options.timeoutSec * 1000);
-    // Whatever the command left running in its group is stopped when the command exits, so its output pipes close.
-    child.on('exit', () => killGroup());
-    child.on('error', (error) => {
-      runtimeError = error.message;
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
+    };
+    let settled = false;
+    let limit: NodeJS.Timeout | undefined;
+    let grace: NodeJS.Timeout | undefined;
+    const settle = (code: number | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(limit);
+      clearTimeout(grace);
+      for (const signal of signals) process.off(signal, onSignal);
+      // A process that left the group can keep the output pipes open; the output read so far is the output.
+      child.stdout.destroy();
+      child.stderr.destroy();
       resolveOutcome({
         exitCode: timedOut ? 124 : runtimeError !== undefined ? 125 : (code ?? 1),
         timedOut,
@@ -283,7 +292,21 @@ async function execOnHost(options: { roundDir: string; timeoutSec: number; argv:
         stdout: Buffer.concat(stdout).toString('utf8'),
         stderr: Buffer.concat(stderr).toString('utf8'),
       });
+    };
+    for (const signal of signals) process.on(signal, onSignal);
+    limit = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, options.timeoutSec * 1000);
+    // The command has exited, so its group is stopped; its pipes get a short grace to drain before the call settles.
+    child.on('exit', (code) => {
+      killGroup();
+      grace = setTimeout(() => settle(code), EXIT_GRACE_MS);
     });
+    child.on('error', (error) => {
+      runtimeError = error.message;
+    });
+    child.on('close', (code) => settle(code));
   });
   return writeExecLog(options.roundDir, [], options.argv, options.timeoutSec, outcome);
 }
@@ -292,14 +315,14 @@ async function execOnHost(options: { roundDir: string; timeoutSec: number; argv:
  * Runs one command for the round, with its numbered exec log: in the started container for a container round, on this
  * machine in the PR clone for a host or vm round.
  */
-export async function execInRound(options: { roundDir: string; timeoutSec: number; argv: readonly string[]; omcRoot: string }): Promise<ExecResult> {
+export async function execInRound(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): Promise<ExecResult> {
   if (options.argv.length === 0) throw new Error('exec needs a command');
-  return consentOf(options.roundDir, options.omcRoot) ? execOnHost(options) : execInGate(options);
+  return consentOf(options.roundDir) ? execOnHost(options) : execInGate(options);
 }
 
 /** Removes the round's container by name; a container that is already gone is not an error. A host or vm round has none. */
-export function stopRound(roundDir: string, omcRoot: string): void {
-  if (consentOf(roundDir, omcRoot)) return;
+export function stopRound(roundDir: string): void {
+  if (consentOf(roundDir)) return;
   const gate = readGate(roundDir);
   runtimeCall(gate.runtime, ['rm', '-f', gate.name]);
 }

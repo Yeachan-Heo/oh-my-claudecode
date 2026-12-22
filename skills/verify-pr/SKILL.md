@@ -34,10 +34,10 @@ Every subcommand refuses unless `OMC_ENABLE_VERIFY_PR=1` is set.
    The counts are your own record: the checker checks them against each other and against the report, not against the exec logs.
 4. Write `report.md`, `verdict.txt`, `assertions.json`, `boundary.json` (for container rounds the gate writes it), and
    `mutations.json` when the report claims per-commit coverage. Method and the A/B rules: `references/method.md`.
-5. `omc verify-pr scan <round>` must exit 0. Then `omc verify-pr check <round> --context <context.json> --context-sha256 <digest>`.
+5. `omc verify-pr scan <round> --context <context.json>` must exit 0. Secret-like text in `logs/` is printed as a warning and does not fail the scan. Then `omc verify-pr check <round> --context <context.json> --context-sha256 <digest>`.
    A refused check is a finding about the round, not a reason to edit the artifacts.
 6. Publish only with `--publish`: `omc verify-pr publish <round> --context <context.json> --digest <digest>`.
-   Publish refuses when the round's artifacts hold secret-like text, when the round directory is not the one the context names,
+   Publish refuses when a posted artifact (anything outside `logs/`) holds secret-like text, when the round directory is not the one the context names,
    when the PR is no longer open or its head moved, and when a comment appeared after the round's snapshot.
    With `--no-publish`, stop after the check and report the round directory.
    A round prepared with `--watch` is marked in the watch gate after it: `omc verify-pr watch-gate <n> --repo <owner/repo> --complete <head-sha>`

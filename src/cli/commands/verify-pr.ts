@@ -11,7 +11,7 @@ import { getBuiltinSkill } from '../../features/builtin-skills/skills.js';
 import { checkRound, sha256Hex } from '../../features/verify-pr/check.js';
 import { prepareRound, watchStateDir, type ExecutionMode, EXECUTION_MODES, type PrepareContext } from '../../features/verify-pr/prepare.js';
 import { startContainer, execInRound, scanArtifacts, stopRound } from '../../features/verify-pr/container.js';
-import { publishRound } from '../../features/verify-pr/publish.js';
+import { publishRound, secretFindings } from '../../features/verify-pr/publish.js';
 import { completeHead, releaseWatch, restartWatch, registerRound, runWatchGate } from '../../features/verify-pr/watch.js';
 import { defaultLedgerPath } from '../../features/verification-ledger/ledger.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
@@ -113,7 +113,7 @@ export function verifyPrCommand(program: Command): Command {
     .description('Run one command of the PR in the round: in its container, or on this machine for a vm or host round; its output goes to a log in the round')
     .option('--timeout <seconds>', 'time limit for the command', '600')
     .action(guarded(async (dir: string, command: string[], options: { timeout: string }) => {
-      const result = await execInRound({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command, omcRoot: getOmcRoot() });
+      const result = await execInRound({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command });
       console.log(`log: logs/${result.logFile} exit ${result.exitCode}`);
       return result.exitCode;
     }));
@@ -122,7 +122,7 @@ export function verifyPrCommand(program: Command): Command {
     .command('stop <dir>')
     .description('Remove the round container; a vm or host round has none')
     .action(guarded((dir: string) => {
-      stopRound(dir, getOmcRoot());
+      stopRound(dir);
       return 0;
     }));
 
@@ -131,9 +131,10 @@ export function verifyPrCommand(program: Command): Command {
     .description('Report artifacts that contain secret-shaped text; git ids named by the context are not secrets')
     .requiredOption('--context <file>', 'context.json written by prepare')
     .action(guarded((dir: string, options: { context: string }) => {
-      const flagged = scanArtifacts(dir, readContext(options.context));
-      for (const name of flagged) console.log(`secret-like text in ${name}`);
-      return flagged.length === 0 ? 0 : 1;
+      const findings = secretFindings(scanArtifacts(dir, readContext(options.context)));
+      for (const name of findings.refusing) console.log(`secret-like text in ${name}`);
+      for (const name of findings.warnings) console.log(`warning: secret-like text in ${name}; logs are not posted`);
+      return findings.refusing.length === 0 ? 0 : 1;
     }));
 
   group

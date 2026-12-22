@@ -26,6 +26,7 @@ let binDir: string;
 let restorePath: () => void;
 let savedSwitch: string | undefined;
 let savedStateDir: string | undefined;
+let savedOmcHome: string | undefined;
 let stateDir: string;
 let logs: string[];
 let errors: string[];
@@ -38,6 +39,9 @@ beforeEach(() => {
   savedSwitch = process.env[VERIFY_PR_ENABLE_VARIABLE];
   savedStateDir = process.env.OMC_STATE_DIR;
   process.env.OMC_STATE_DIR = join(root, 'state-root');
+  // Consent lives in the global OMC state directory, so the test points it under its own root.
+  savedOmcHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = join(root, 'omc-home');
   process.env[VERIFY_PR_ENABLE_VARIABLE] = '1';
   stateDir = watchStateDir(getOmcRoot());
   logs = [];
@@ -59,6 +63,8 @@ afterEach(() => {
   else process.env[VERIFY_PR_ENABLE_VARIABLE] = savedSwitch;
   if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
   else process.env.OMC_STATE_DIR = savedStateDir;
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
   vi.restoreAllMocks();
   rmSync(root, { recursive: true, force: true });
 });
@@ -85,7 +91,7 @@ describe('omc verify-pr switch', () => {
     ['start', ['start', '--context', context]],
     ['exec', ['exec', dir, '--', 'node', '-e', 'process.exit(0)']],
     ['stop', ['stop', dir]],
-    ['scan', ['scan', dir]],
+    ['scan', ['scan', dir, '--context', context]],
     ['publish', ['publish', dir, '--context', context, '--digest', 'a'.repeat(64)]],
     ['watch-gate', ['watch-gate', '7', '--repo', 'octo/repo', '--once']],
   ];
@@ -159,16 +165,51 @@ describe('omc verify-pr watch-gate flags', () => {
   });
 });
 
+/** Points prepare's clone of octo/repo at the local origin, with HOME under the test root. Returns the function that restores HOME. */
+function redirectClone(origin: { url: string }): () => void {
+  const home = join(root, 'home');
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, '.gitconfig'), `[url "${origin.url}"]\n\tinsteadOf = https://github.com/octo/repo.git\n`);
+  const savedHome = process.env.HOME;
+  process.env.HOME = home;
+  return () => {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+  };
+}
+
+describe('omc verify-pr host round through the command tree (fake gh)', () => {
+  it('prepares a host round with --trust-pr-head, runs its command, scans and stops it, with no docker call', async () => {
+    const origin = makeOrigin(root);
+    const restoreHome = redirectClone(origin);
+    try {
+      setGhRules(binDir, [
+        { match: 'pr view', stdout: prViewJson(origin) },
+        { match: 'api user', stdout: 'alice\n' },
+        { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
+        { match: 'issues/7/comments', stdout: '11\n' },
+      ]);
+      const contextPath = join(root, 'context.json');
+      expect(await run(['prepare', '7', '--repo', 'octo/repo', '--execution', 'host', '--trust-pr-head', '--context-out', contextPath])).toBe(0);
+      const roundDir = logs.find((line) => line.startsWith('round: '))?.slice('round: '.length) ?? '';
+      expect(roundDir).not.toBe('');
+      expect(await run(['exec', roundDir, '--', 'node', '-e', 'process.exit(0)'])).toBe(0);
+      expect(logs).toContain('log: logs/exec-1.log exit 0');
+      expect(await run(['scan', roundDir, '--context', contextPath])).toBe(0);
+      expect(await run(['stop', roundDir])).toBe(0);
+      expect(readDockerCalls(binDir)).toEqual([]);
+    } finally {
+      restoreHome();
+    }
+  });
+});
+
 describe('omc verify-pr round through the command tree (container, fake docker and gh)', () => {
   it('prepares, starts, runs the commands, checks, publishes and records the ledger row', async () => {
     const origin = makeOrigin(root);
     // prepare clones https://github.com/octo/repo.git; a git URL rewrite in the fake HOME points that URL at the local origin,
     // and HOME moves the repository cache under the test root too.
-    const home = join(root, 'home');
-    mkdirSync(home, { recursive: true });
-    writeFileSync(join(home, '.gitconfig'), `[url "${origin.url}"]\n\tinsteadOf = https://github.com/octo/repo.git\n`);
-    const savedHome = process.env.HOME;
-    process.env.HOME = home;
+    const restoreHome = redirectClone(origin);
     try {
       setGhRules(binDir, [
         { match: 'pr view', stdout: prViewJson(origin) },
@@ -198,15 +239,16 @@ describe('omc verify-pr round through the command tree (container, fake docker a
         `PR 7 round 1 verification — **Verdict: merge-ready** — 1/1 scripted assertions passed, 0 failed. Verified head: \`${origin.headSha}\`\n`,
       );
       writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify({ pass: 1, fail: 0, total: 1 }));
+      expect(await run(['scan', roundDir, '--context', contextPath])).toBe(0);
       expect(await run(['check', roundDir, '--context', contextPath, '--context-sha256', digest])).toBe(0);
       expect(logs.join('\n')).toContain('check: ok');
 
       expect(await run(['publish', roundDir, '--context', contextPath, '--digest', digest, '--ledger', ledgerPath])).toBe(0);
       expect(logs.join('\n')).toContain('published: merge-ready');
       expect(await readLedger(ledgerPath)).toMatchObject([{ kind: 'verify-pr', ref: '7', verdict: 'unit-test-verified', sha: origin.headSha }]);
+      expect(await run(['stop', roundDir])).toBe(0);
     } finally {
-      if (savedHome === undefined) delete process.env.HOME;
-      else process.env.HOME = savedHome;
+      restoreHome();
     }
   });
 });
