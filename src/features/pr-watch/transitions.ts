@@ -104,7 +104,10 @@ export function transitionPr(number: number, memory: PrWatchMemory, facts: PrFac
     events.push({ kind: 'head_change', key: `head_change:${head}`, summary: `${ref} head_change: ${short(memory.lastHead)} -> ${short(head)}` });
   }
 
-  const conflicting = facts.mergeable.toUpperCase() === 'CONFLICTING' || facts.mergeStateStatus.toUpperCase() === 'DIRTY';
+  // UNKNOWN is GitHub still computing mergeability (common right after a push): it says nothing, so the memory stays.
+  const mergeable = facts.mergeable.toUpperCase();
+  const unknown = mergeable === '' || mergeable === 'UNKNOWN';
+  const conflicting = facts.mergeStateStatus.toUpperCase() === 'DIRTY' || mergeable === 'CONFLICTING' || (unknown && memory.conflicting === true);
   if (conflicting && !memory.conflicting) {
     events.push({
       kind: 'merge_conflict',
