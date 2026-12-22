@@ -277,7 +277,11 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # better-sqlite3 12.10+ ships no Node 20 prebuild, so `npm ci` compiles it with node-gyp. On Windows that
+          # source build spent 12.5 of this job's 15 minutes and the run was cancelled mid-install; the restore suites
+          # only need the binding present, not built from source. Node 20 source-build coverage stays in Test
+          # (Windows path suite) and Native fusion (Node 20, windows-2022).
+          node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies

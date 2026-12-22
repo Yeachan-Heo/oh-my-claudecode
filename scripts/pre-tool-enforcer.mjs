@@ -1629,7 +1629,8 @@ function generateSlopWarning(data, toolName) {
     .join('\n');
   let warned = shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText);
   let appliedAction = null;
-  const applyAnswer = isSlopWarningApplyEnabled();
+  // The heuristic inspects only SLOP_RISK_TOOL_NAMES, so only their calls wait for and take the active answer.
+  const applyAnswer = isSlopWarningApplyEnabled() && SLOP_RISK_TOOL_NAMES.has(toolName);
   const jevResult = recordSlopWarningShadow(toolName, toolInput, warned, data.permission_mode, applyAnswer);
   if (applyAnswer) {
     // Only an active answer decides; shadow, degraded and missing answers keep the heuristic.
@@ -3749,6 +3750,16 @@ async function main() {
         : typeof data.sessionId === 'string'
           ? data.sessionId
           : '';
+
+    // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): an Edit, MultiEdit or Write of a tracked temp file is marked for the PostToolUse of this call.
+    if (process.env.OMC_TEMP_CLEANUP && sessionId) {
+      try {
+        const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
+        if (temp.tempCleanupMode() !== 'off') {
+          temp.markTempRewrite({ stateDir, sessionId, toolName, toolInput: data.toolInput ?? data.tool_input, toolUseId: data.tool_use_id });
+        }
+      } catch { /* never breaks the hook */ }
+    }
 
     // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
     // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
