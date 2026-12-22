@@ -126,24 +126,6 @@
       },
       "model": "jev-latest"
     },
-    "ts/learner-extraction": {
-      "state": {
-        "assistant_message": "Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.",
-        "user_message": null,
-        "source": "learner-detection"
-      },
-      "questions": {
-        "extractable_moment": {
-          "type": "noul",
-          "instructions": "Does this assistant message contain an extractable memory-worthy moment?",
-          "criteria": {
-            "true": "Contains a reusable pattern, decision, or correction worth persisting",
-            "false": "Routine work with nothing worth extracting"
-          }
-        }
-      },
-      "model": "jev-latest"
-    },
     "ts/slop-warning": {
       "state": {
         "tool_name": "Write",
@@ -293,23 +275,6 @@
           "type": "noul",
           "instructions": "Is the task complete — is there no substantive work left for this mode?",
           "criteria": {}
-        }
-      },
-      "model": "jev-latest"
-    },
-    "script/learner-extraction": {
-      "state": {
-        "assistant_message": "Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.",
-        "user_message": null
-      },
-      "questions": {
-        "extractable_moment": {
-          "type": "noul",
-          "instructions": "Does this assistant message contain an extractable memory-worthy moment?",
-          "criteria": {
-            "true": "Contains a reusable pattern, decision, or correction worth persisting",
-            "false": "Routine work with nothing worth extracting"
-          }
         }
       },
       "model": "jev-latest"

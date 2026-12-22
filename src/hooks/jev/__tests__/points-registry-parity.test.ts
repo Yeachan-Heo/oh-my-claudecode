@@ -220,11 +220,10 @@ describe('TypeScript runtime parity', () => {
       'context-pruning',
       'ralph-verdict',
       'task-size',
-      'learner-extraction',
       'slop-warning',
       'simplifier-trigger',
     ];
-    expect(points).toHaveLength(10);
+    expect(points).toHaveLength(9);
     let compared = 0;
     for (const point of points) {
       const sets = tsQuestionSets(point);
@@ -285,7 +284,6 @@ describe('script-side parity (the scripts bind these constants to the registry)'
   ]);
   const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', [
     'LOOP_CONTINUATION_NOUL_QUESTIONS',
-    'LEARNER_EXTRACTION_QUESTIONS',
   ]);
   const postToolVerifier = extractDeclarations('scripts/post-tool-verifier.mjs', ['CONTEXT_PRUNING_QUESTIONS']);
   const codeSimplifier = extractDeclarations('scripts/code-simplifier.mjs', ['SIMPLIFIER_TRIGGER_QUESTIONS']);
@@ -296,7 +294,6 @@ describe('script-side parity (the scripts bind these constants to the registry)'
     expect(scriptVariant('task-size').questionSets[0]).toEqual(keywordDetector.TASK_SIZE_QUESTIONS);
     expect(scriptVariant('loop-continuation').questionSets).toHaveLength(1);
     expect(scriptVariant('loop-continuation').questionSets[0]).toEqual(persistentMode.LOOP_CONTINUATION_NOUL_QUESTIONS);
-    expect(scriptVariant('learner-extraction').questionSets[0]).toEqual(persistentMode.LEARNER_EXTRACTION_QUESTIONS);
     expect(scriptVariant('slop-warning').questionSets[0]).toEqual(
       extractDeclarations('scripts/pre-tool-enforcer.mjs', ['SLOP_WARNING_QUESTIONS']).SLOP_WARNING_QUESTIONS,
     );

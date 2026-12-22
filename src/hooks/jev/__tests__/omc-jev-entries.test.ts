@@ -22,14 +22,14 @@ function stateOf(point: string, omcJev: string, extra: Record<string, string> = 
 
 describe('OMC_JEV=off: the master switch is the exact value by default, and ignores case with OMC_JEV_SESSION_STRICT=1', () => {
   it.each(['OFF', 'Off'])('released: OMC_JEV=%s is no master switch, so the profile point stays in shadow', (value) => {
-    expect(parseJevCore({ TYPESAFE_API_KEY: 'test-key', OMC_JEV: value, OMC_JEV_PROFILE: 'evidenced' } as NodeJS.ProcessEnv).masterOff).toBe(false);
-    expect(stateOf('learner-extraction', value, { OMC_JEV_PROFILE: 'evidenced' })).toBe('shadow');
+    expect(parseJevCore({ TYPESAFE_API_KEY: 'test-key', OMC_JEV: value, OMC_JEV_PROFILE: 'all-shadow' } as NodeJS.ProcessEnv).masterOff).toBe(false);
+    expect(stateOf('task-size', value, { OMC_JEV_PROFILE: 'all-shadow' })).toBe('shadow');
   });
 
   it.each(['OFF', 'Off'])('strict: OMC_JEV=%s is the master switch and withdraws the profile points', (value) => {
-    const extra = { OMC_JEV_PROFILE: 'evidenced', ...STRICT };
+    const extra = { OMC_JEV_PROFILE: 'all-shadow', ...STRICT };
     expect(parseJevCore({ TYPESAFE_API_KEY: 'test-key', OMC_JEV: value, ...extra } as NodeJS.ProcessEnv).masterOff).toBe(true);
-    expect(stateOf('learner-extraction', value, extra)).toBe('off');
+    expect(stateOf('task-size', value, extra)).toBe('off');
   });
 });
 
@@ -74,7 +74,11 @@ describe('a later OMC_JEV entry of a name replaces the activation an earlier one
 });
 
 describe('OMC_JEV=compaction:active: the removed compaction point is an unknown name, so no point of the registry turns on', () => {
-  it.each(['task-size', 'model-routing', 'skill-trigger', 'learner-extraction', 'loop-continuation'])('keeps %s off', (point) => {
+  it.each(['task-size', 'model-routing', 'skill-trigger', 'loop-continuation'])('keeps %s off', (point) => {
     expect(stateOf(point, 'compaction:active')).toBe('off');
+  });
+
+  it('the removed learner-extraction is an unknown name too: task-size stays off', () => {
+    expect(stateOf('task-size', 'learner-extraction:active')).toBe('off');
   });
 });

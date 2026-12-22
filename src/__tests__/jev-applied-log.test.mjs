@@ -196,7 +196,7 @@ describe('OMC_JEV_PROFILE and the Jev log directory of the applied lines', () =>
 
   const fallbackHasLine = (context) => existsSync(join(context.root, 'fallback', 'applied.jsonl'));
 
-  it.each(['evidenced', 'all-shadow'])('the known profile %s with the key opens the state directory of the log', (profile) => {
+  it.each(['all-shadow'])('the known profile %s with the key opens the state directory of the log', (profile) => {
     const context = makeContext();
     writeApplied(context, profileEnv(context, { OMC_JEV_PROFILE: profile }));
     expect(stateAppliedFiles(context)).toHaveLength(1);
@@ -205,14 +205,14 @@ describe('OMC_JEV_PROFILE and the Jev log directory of the applied lines', () =>
 
   it('a literal loopback endpoint with no key and a known profile opens the state directory of the log', () => {
     const context = makeContext();
-    writeApplied(context, profileEnv(context, { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_PROFILE: 'evidenced' }));
+    writeApplied(context, profileEnv(context, { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_PROFILE: 'all-shadow' }));
     expect(stateAppliedFiles(context)).toHaveLength(1);
     expect(fallbackHasLine(context)).toBe(false);
   }, 30_000);
 
   it.each([
     ['an unknown profile with an empty OMC_JEV', { OMC_JEV_PROFILE: 'minimal' }],
-    ['a known profile without the key', { OMC_JEV_PROFILE: 'evidenced', TYPESAFE_API_KEY: undefined }],
+    ['a known profile without the key', { OMC_JEV_PROFILE: 'all-shadow', TYPESAFE_API_KEY: undefined }],
     ['an empty OMC_JEV and no profile', {}],
     ['OMC_JEV=off with a known profile', { OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'off' }],
     ['an empty OMC_JEV and no profile, with a literal loopback endpoint and no key', { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK }],
@@ -1107,44 +1107,6 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(modes).toEqual(['ralph']);
   }, 60_000);
 
-  describe('learner-extraction hint', () => {
-    const MESSAGE = 'The issue was caused by a race condition. I fixed it by adding proper locking.';
-    const stop = (context, sessionId, overrides = {}) => runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: sessionId, last_assistant_message: MESSAGE }, 'learner-extraction', { OMC_JEV_LEARNER_HINT: '1', ...overrides });
-
-    it('writes one row when the hint reaches the Stop output, and none for the second Stop of the session', async () => {
-      stubAnswers = { extractable_moment: { type: 'noul', noul: 0.9 } };
-      const context = makeContext();
-      const first = await stop(context, 'learner-session');
-      expect(String(first.systemMessage)).toContain('/oh-my-claudecode:remember');
-      expect(readLog(context, 'applied.jsonl')).toHaveLength(1);
-      expect(readLog(context, 'applied.jsonl')[0]).toMatchObject({ point: 'learner-extraction', applied: { action: { from: 'none', to: 'hint', noul: 0.9 } } });
-      const again = await stop(context, 'learner-session');
-      expect(again.systemMessage).toBeUndefined();
-      expect(readLog(context, 'applied.jsonl')).toHaveLength(1);
-    }, 60_000);
-
-    it('writes no row when a blocking mode keeps the Stop from being released', async () => {
-      stubAnswers = { extractable_moment: { type: 'noul', noul: 0.9 } };
-      const context = makeContext();
-      ralphState(context, 'learner-session');
-      const output = await stop(context, 'learner-session');
-      expect(output.decision).toBe('block');
-      expect(output.systemMessage).toBeUndefined();
-      expect(readLog(context, 'applied.jsonl')).toEqual([]);
-    }, 60_000);
-
-    it.each([
-      ['below the threshold', 0.5, {}],
-      ['the hint disabled', 0.9, { OMC_JEV_LEARNER_HINT: undefined }],
-      ['shadow mode', 0.9, { OMC_JEV: 'learner-extraction' }],
-    ])('writes no row with %s', async (_label, noul, overrides) => {
-      stubAnswers = { extractable_moment: { type: 'noul', noul } };
-      const context = makeContext();
-      const output = await stop(context, 'learner-session', overrides);
-      expect(output.systemMessage).toBeUndefined();
-      expect(readLog(context, 'applied.jsonl')).toEqual([]);
-    }, 60_000);
-  });
 
   it('loop-continuation: the mode Jev\'s "task complete" ended', async () => {
     stubAnswers = { task_complete: { type: 'noul', noul: 0.9 } };

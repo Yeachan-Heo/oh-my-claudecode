@@ -102,11 +102,11 @@ afterEach(() => {
 
 describe('the profile in the status', () => {
   it('shows a known profile, its points in shadow, and the profile in the JSON', () => {
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_PROFILE: 'evidenced' }), NOW);
-    expect(status.profile).toEqual({ name: 'evidenced', known: true });
-    expect(status.points.find((point) => point.name === 'learner-extraction')).toMatchObject({ state: 'shadow' });
-    expect(renderJevStatus(status)).toMatch(/^Profile: evidenced$/m);
-    expect(JSON.parse(shownJson(status, KEY)).profile).toEqual({ name: 'evidenced', known: true });
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV_PROFILE: 'all-shadow' }), NOW);
+    expect(status.profile).toEqual({ name: 'all-shadow', known: true });
+    expect(status.points.find((point) => point.name === 'task-size')).toMatchObject({ state: 'shadow' });
+    expect(renderJevStatus(status)).toMatch(/^Profile: all-shadow$/m);
+    expect(JSON.parse(shownJson(status, KEY)).profile).toEqual({ name: 'all-shadow', known: true });
   });
 
   it('marks an unknown profile as ignored, and opts in no point', () => {

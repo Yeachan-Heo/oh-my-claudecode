@@ -165,14 +165,6 @@ const CASES = [
     ids: { session_id: 'session-ptv', tool_use_id: 'toolu_ptv' },
   },
   {
-    hook: 'persistent-mode.mjs',
-    point: 'learner-extraction',
-    env: { OMC_JEV_LEARNER_HINT: '1' },
-    input: (cwd) => ({ cwd, session_id: 'session-pm', last_assistant_message: 'The issue was a race condition. I fixed it with a lock.' }),
-    ids: { session_id: 'session-pm' },
-    mode: 'shadow',
-  },
-  {
     hook: 'code-simplifier.mjs',
     point: 'simplifier-trigger',
     env: { OMC_JEV_SIMPLIFIER_APPLY: '1' },

@@ -88,10 +88,8 @@ export function pointExcerptChars(point, env = process.env) {
  * loop-continuation judges whether the task is complete from the last
  * assistant message, which persistent-mode.mjs already bounds to 2000
  * characters (boundLastAssistantMessage); a 200-character cut keeps only its
- * opening. task-size, skill-trigger and intent judge the user's prompt and
- * learner-extraction the assistant message; a 200-character cut keeps only
- * the opening of either. learner-extraction uses the same 2000 characters as
- * loop-continuation. Read from the judgment-point registry (lib/jev-points.mjs).
+ * opening. task-size, skill-trigger and intent judge the user's prompt; a
+ * 200-character cut keeps only its opening. Read from the judgment-point registry (lib/jev-points.mjs).
  */
 const POINT_DEFAULT_EXCERPT_CHARS = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 

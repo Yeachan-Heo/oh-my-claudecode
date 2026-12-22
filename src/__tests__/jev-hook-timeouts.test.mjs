@@ -30,7 +30,7 @@ const JEV_HOOKS = [
     event: 'Stop',
     // loop-continuation is asked once per mode that can block; when ralph lets
     // the Stop through, the autopilot handler asks it a second time.
-    points: ['learner-extraction', 'loop-continuation', 'loop-continuation'],
+    points: ['loop-continuation', 'loop-continuation'],
     extraMs: BRIDGE_DELEGATION_MS,
   },
   { script: 'code-simplifier.mjs', event: 'Stop', points: ['simplifier-trigger'], extraMs: 0 },

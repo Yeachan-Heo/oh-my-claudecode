@@ -69,9 +69,6 @@ const TASK_SIZE_QUESTIONS: JevQuestions = tsQuestionSet('task-size');
  * and never gate behavior.
  */
 
-/** Point "learner-extraction" (ticket 12): Noul over one assistant message. */
-const LEARNER_EXTRACTION_QUESTIONS: JevQuestions = tsQuestionSet('learner-extraction');
-
 /** Point "slop-warning" (ticket 12): Noul over one tool input. */
 const SLOP_WARNING_QUESTIONS: JevQuestions = tsQuestionSet('slop-warning');
 
@@ -117,11 +114,6 @@ export const JUDGMENT_POINTS: Readonly<Record<JudgmentPointName, JudgmentPointDe
   'context-pruning': defineJudgmentPoint({ name: 'context-pruning', questions: STALENESS_QUESTIONS, blocking: false }),
   'ralph-verdict': defineJudgmentPoint({ name: 'ralph-verdict', questions: VERDICT_QUESTIONS, blocking: true }),
   'task-size': defineJudgmentPoint({ name: 'task-size', questions: TASK_SIZE_QUESTIONS, blocking: false }),
-  'learner-extraction': defineJudgmentPoint({
-    name: 'learner-extraction',
-    questions: LEARNER_EXTRACTION_QUESTIONS,
-    blocking: false,
-  }),
   'slop-warning': defineJudgmentPoint({ name: 'slop-warning', questions: SLOP_WARNING_QUESTIONS, blocking: false }),
   'simplifier-trigger': defineJudgmentPoint({
     name: 'simplifier-trigger',

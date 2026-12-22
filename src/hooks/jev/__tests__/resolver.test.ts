@@ -17,7 +17,6 @@ const ENV_KEYS = [
   'OMC_JEV_EXCERPT_CHARS_TASK_SIZE',
   'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER',
   'OMC_JEV_EXCERPT_CHARS_INTENT',
-  'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION',
   'OMC_JEV_LOG_DIR',
   'OMC_JEV_ENDPOINT',
   // The opt-in shared breaker and limit read the machine's real state when these are set in the shell that runs the tests.
@@ -89,7 +88,7 @@ describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect((await judge()).mode).toBe('off');
     expect((await judge()).mode).toBe('off');
-    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']]);
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (all-shadow): ignored']]);
   });
 
   it.each([
@@ -99,7 +98,7 @@ describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
     process.env.OMC_JEV_PROFILE = profile;
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     await judge();
-    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']]);
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (all-shadow): ignored']]);
     expect(spy.mock.calls.map((call) => String(call[0])).join('\n')).not.toContain('test-key');
   });
 
@@ -116,7 +115,7 @@ describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
   });
 
   it('prints nothing for a known profile', async () => {
-    process.env.OMC_JEV_PROFILE = 'evidenced';
+    process.env.OMC_JEV_PROFILE = 'all-shadow';
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     await judge();
     expect(warningsOf(spy)).toEqual([]);
@@ -369,7 +368,6 @@ describe('resolveJudgment', () => {
   it.each([
     ['task-size', 4000, 'OMC_JEV_EXCERPT_CHARS_TASK_SIZE'],
     ['skill-trigger', 1000, 'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER'],
-    ['learner-extraction', 2000, 'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION'],
   ])('bounds %s state to %i characters by default, whatever OMC_JEV_EXCERPT_CHARS is, and %s changes it', async (point, limit, variable) => {
     process.env.TYPESAFE_API_KEY = 'test-key';
     process.env.OMC_JEV = point;

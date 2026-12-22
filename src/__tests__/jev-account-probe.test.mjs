@@ -36,7 +36,7 @@ const opening = (f, ts, extra = {}) => writeJson(join(f.state, 'openings', `${ts
 const breaker = (f, state, scope = 'abcdef0123456789') => writeJson(join(f.state, scope, 'breaker.json'), state);
 const success = (t) => ({ ts: iso(t), point: 'model-routing', mode: 'active', jev: { type: 'noul', noul: 0.2 }, durationMs: 200 });
 const skipped = (t) => ({ ts: iso(t), point: 'model-routing', mode: 'breaker', reason: 'http-402', durationMs: 0 });
-const error402 = (t) => ({ ts: iso(t), point: 'learner-extraction', mode: 'degraded', jev: null, error: { status: 402, kind: 'http-402', retry_s: 600 }, durationMs: 250 });
+const error402 = (t) => ({ ts: iso(t), point: 'task-size', mode: 'degraded', jev: null, error: { status: 402, kind: 'http-402', retry_s: 600 }, durationMs: 250 });
 const probeRows = (f) => (existsSync(f.probeLog) ? readFileSync(f.probeLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 
 function run(f, extra = [], env = {}) {

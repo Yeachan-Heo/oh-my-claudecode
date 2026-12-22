@@ -155,7 +155,7 @@ const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', [
   'SKILL_TRIGGER_QUESTIONS',
   'TASK_SIZE_QUESTIONS',
 ]);
-const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', ['LOOP_CONTINUATION_NOUL_QUESTIONS', 'LEARNER_EXTRACTION_QUESTIONS']);
+const persistentMode = extractDeclarations('scripts/persistent-mode.mjs', ['LOOP_CONTINUATION_NOUL_QUESTIONS']);
 const preToolEnforcer = extractDeclarations('scripts/pre-tool-enforcer.mjs', [
   'SLOP_WARNING_QUESTIONS',
   'MODEL_ROUTING_QUESTIONS_BASE',
@@ -218,11 +218,6 @@ const states: Record<string, unknown> = {
   },
   'ts/ralph-verdict': { verdict: false, prd_criteria: 'All golden tests pass in CI.', claim: 'Done; the suite is green.', critic_mode: null },
   'ts/task-size': { prompt: PROMPT, source: 'user-prompt-submit' },
-  'ts/learner-extraction': {
-    assistant_message: 'Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.',
-    user_message: null,
-    source: 'learner-detection',
-  },
   'ts/slop-warning': {
     tool_name: 'Write',
     tool_input: { file_path: 'src/a.ts', content: 'return null; // fallback for now' },
@@ -232,10 +227,6 @@ const states: Record<string, unknown> = {
   'script/skill-trigger': { prompt: PROMPT, source: 'user-prompt-submit' },
   'script/task-size': { prompt: PROMPT, source: 'user-prompt-submit' },
   'script/loop-continuation': loopStateScript,
-  'script/learner-extraction': {
-    assistant_message: 'Learned: the flaky test fails when the clock is mocked; pin the timer before assertions.',
-    user_message: null,
-  },
   'script/context-pruning': {
     action: 'keep',
     context_percent: 21,
@@ -377,7 +368,6 @@ describe('golden request bodies: TypeScript paths', () => {
     await captureTs('ts/model-routing', 'model-routing');
     await captureTs('ts/context-pruning', 'context-pruning');
     await captureTs('ts/ralph-verdict', 'ralph-verdict');
-    await captureTs('ts/learner-extraction', 'learner-extraction');
     await captureTs('ts/slop-warning', 'slop-warning');
     await captureTs('ts/simplifier-trigger', 'simplifier-trigger');
     await captureTs('ts/loop-continuation#noul', 'loop-continuation', { questionSet: 0 });
@@ -394,12 +384,6 @@ describe('golden request bodies: script paths (static questions)', () => {
       'loop-continuation',
       states['script/loop-continuation'],
       persistentMode.LOOP_CONTINUATION_NOUL_QUESTIONS as QuestionSet,
-    );
-    await captureScript(
-      'script/learner-extraction',
-      'learner-extraction',
-      states['script/learner-extraction'],
-      persistentMode.LEARNER_EXTRACTION_QUESTIONS as QuestionSet,
     );
     await captureScript(
       'script/context-pruning',

@@ -1,6 +1,6 @@
 /**
  * Opt-in actions on the advisory Jev points (issue #4928): slop-warning,
- * learner-extraction, simplifier-trigger and the loop-continuation release.
+ * simplifier-trigger and the loop-continuation release.
  * Real hook script subprocesses against a local stub of the Jev endpoint.
  * Every variable is off by default; each block also checks that the hook
  * behaves as before without it.
@@ -426,120 +426,27 @@ describe("jev advisory points: opt-in actions", () => {
     }, 45000);
   });
 
-  describe("learner-extraction (OMC_JEV_LEARNER_HINT)", () => {
-    const MESSAGE =
-      "The issue was caused by a race condition. I fixed it by adding proper locking.";
-
-    function stopInput(sessionId: string) {
-      return { cwd, sessionId, directory: cwd, last_assistant_message: MESSAGE };
-    }
-
-    async function stop(sessionId: string, extra: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
-      const result = await runScript("persistent-mode.mjs", stopInput(sessionId), { ...env, ...extra }, cwd);
-      expect(result.exitCode, result.stderr).toBe(0);
-      return JSON.parse(result.stdout) as Record<string, unknown>;
-    }
-
-    it("without the variable the Stop output is the plain release", async () => {
-      noul.extractable_moment = 0.95;
-      shadowRuns += 1;
-      const output = await stop("sess-learner-off", { OMC_JEV: "learner-extraction:active" });
-      expect(output).toEqual({ continue: true, suppressOutput: true });
-      await waitFor(() => expect(requests).toHaveLength(1));
-      expect(findFiles(cwd, "jev-learner-hint.json")).toEqual([]);
-    }, 20000);
-
-    it("without the variable the Stop returns before a held answer comes back", async () => {
-      noul.extractable_moment = 0.95;
-      holdQuestion = "extractable_moment";
-      shadowRuns += 1;
-      const started = Date.now();
-      const output = await stop("sess-learner-held", { OMC_JEV: "learner-extraction:active" });
-      expect(Date.now() - started).toBeLessThan(1500);
-      expect(output).toEqual({ continue: true, suppressOutput: true });
-      await waitFor(() => expect(requests).toHaveLength(1));
-    }, 20000);
-
-    it("with the variable an active answer of 0.8 or more adds the hint once per session", async () => {
-      const hint = { OMC_JEV: "learner-extraction:active", OMC_JEV_LEARNER_HINT: "1" };
-      noul.extractable_moment = 0.8;
-      const first = await stop("sess-learner-a", hint);
-      expect(first).toMatchObject({ continue: true, suppressOutput: true });
-      expect(String(first.systemMessage)).toContain("/oh-my-claudecode:remember");
-      expect(findFiles(cwd, "jev-learner-hint.json")).toHaveLength(1);
-
-      const again = await stop("sess-learner-a", hint);
-      expect(again).toEqual({ continue: true, suppressOutput: true });
-
-      const other = await stop("sess-learner-b", hint);
-      expect(String(other.systemMessage)).toContain("/oh-my-claudecode:remember");
-      expect(findFiles(cwd, "jev-learner-hint.json")).toHaveLength(2);
-    }, 40000);
-
-    it("an answer below 0.8, shadow mode and a degraded call add nothing", async () => {
-      noul.extractable_moment = 0.79;
-      const below = await stop("sess-learner-low", {
-        OMC_JEV: "learner-extraction:active",
-        OMC_JEV_LEARNER_HINT: "1",
-      });
-      expect(below).toEqual({ continue: true, suppressOutput: true });
-      expect(requests.map((r) => r.questions[0])).toEqual(["extractable_moment"]);
-
+  describe("all:active sends no learner request (the point is removed)", () => {
+    it("a Stop with an extractable message sends no extractable_moment request and writes no hint", async () => {
       noul.extractable_moment = 0.99;
-      shadowRuns += 1;
-      const shadow = await stop("sess-learner-shadow", {
-        OMC_JEV: "learner-extraction",
-        OMC_JEV_LEARNER_HINT: "1",
-      });
-      expect(shadow).toEqual({ continue: true, suppressOutput: true });
-
-      const degraded = await stop("sess-learner-down", {
-        OMC_JEV: "learner-extraction:active",
-        OMC_JEV_LEARNER_HINT: "1",
-        OMC_JEV_ENDPOINT: "http://127.0.0.1:9",
-      });
-      expect(degraded).toEqual({ continue: true, suppressOutput: true });
-      expect(findFiles(cwd, "jev-learner-hint.json")).toEqual([]);
-    }, 40000);
-
-    it("a blocked Stop carries no hint and does not use up the session's hint", async () => {
-      const sessionId = "sess-learner-block";
-      const now = new Date().toISOString();
-      const ralphPath = sessionStateFile(cwd, String(env.OMC_STATE_DIR), sessionId, "ralph-state.json");
-      makeOmcPrivate(cwd);
-      mkdirSync(dirname(ralphPath), { recursive: true });
-      writeFileSync(
-        ralphPath,
-        JSON.stringify({
-          active: true,
-          mode: "ralph",
-          iteration: 1,
-          max_iterations: 5,
-          session_id: sessionId,
-          project_path: cwd,
-          started_at: now,
-          last_checked_at: now,
-          updated_at: now,
-        }),
+      const result = await runScript(
+        "persistent-mode.mjs",
+        {
+          cwd,
+          sessionId: "sess-learner-all",
+          directory: cwd,
+          last_assistant_message: "The issue was caused by a race condition. I fixed it by adding proper locking.",
+        },
+        { ...env, OMC_JEV: "all:active", OMC_JEV_LEARNER_HINT: "1" },
+        cwd,
       );
-      noul.extractable_moment = 0.95;
-      const output = await stop(sessionId, {
-        OMC_JEV: "learner-extraction:active",
-        OMC_JEV_LEARNER_HINT: "1",
-      });
-      expect(output.decision).toBe("block");
-      expect(output).not.toHaveProperty("systemMessage");
-      expect(requests.map((r) => r.questions[0])).toContain("extractable_moment");
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+      // A request of the Stop goes out asynchronously; the wait lets a late learner request show up before the check.
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      expect(requests.map((r) => r.questions[0])).not.toContain("extractable_moment");
       expect(findFiles(cwd, "jev-learner-hint.json")).toEqual([]);
-
-      // Once the mode is gone, the next Stop of the same session shows the hint.
-      rmSync(ralphPath, { force: true });
-      const later = await stop(sessionId, {
-        OMC_JEV: "learner-extraction:active",
-        OMC_JEV_LEARNER_HINT: "1",
-      });
-      expect(String(later.systemMessage)).toContain("/oh-my-claudecode:remember");
-    }, 40000);
+    }, 20000);
   });
 
   describe("simplifier-trigger (OMC_JEV_SIMPLIFIER_APPLY)", () => {

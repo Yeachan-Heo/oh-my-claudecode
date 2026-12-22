@@ -8,7 +8,7 @@
  * - OMC_JEV=<point[,point...]>: explicit per-point opt-in; only these points
  *   (and the points of OMC_JEV_PROFILE) run. Unset = no points enabled unless OMC_JEV_PROFILE is set — a key alone sends nothing anywhere
  *   (zero egress by default, per the owner's data-egress review of #4058)
- * - OMC_JEV_PROFILE=evidenced|all-shadow: opts a set of points in, in shadow
+ * - OMC_JEV_PROFILE=all-shadow: opts a set of points in, in shadow
  *   (profilePoints in scripts/lib/jev-points.mjs). The OMC_JEV entries decide the
  *   points they name, so they come after it. An unknown name adds no points.
  *   A key or a literal loopback endpoint is still required. No profile enables active.
@@ -26,7 +26,7 @@
  *   model-routing defaults to 12000 and loop-continuation to 2000; both ignore
  *   OMC_JEV_EXCERPT_CHARS; set the point's own variable to change them.
  *   Points with their own default (POINT_DEFAULT_EXCERPT_CHARS: model-routing,
- *   task-size, skill-trigger, intent, learner-extraction, loop-continuation)
+ *   task-size, skill-trigger, intent, loop-continuation)
  *   ignore OMC_JEV_EXCERPT_CHARS; set the point's own variable to change them.
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
@@ -235,17 +235,15 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (mes
  * (scripts/persistent-mode.mjs) sends the last assistant message, which it
  * already bounds to 2000 characters, and a 200-character cut keeps only its
  * opening. Here the state carries the continuation message only.
- * task-size, skill-trigger and intent judge the user's prompt and
- * learner-extraction the assistant message; a 200-character cut keeps only
- * the opening of either. learner-extraction uses the same 2000 characters as
- * loop-continuation. The values are the registry's (scripts/lib/jev-points.mjs), which
+ * task-size, skill-trigger and intent judge the user's prompt; a 200-character
+ * cut keeps only its opening. The values are the registry's (scripts/lib/jev-points.mjs), which
  * scripts/jev-resolve.mjs reads as well.
  */
 export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
 /**
  * Excerpt limit for one point: its own variable, else the point's default
- * (POINT_DEFAULT_EXCERPT_CHARS: model-routing, task-size, skill-trigger, intent, learner-extraction, loop-continuation), else OMC_JEV_EXCERPT_CHARS.
+ * (POINT_DEFAULT_EXCERPT_CHARS: model-routing, task-size, skill-trigger, intent, loop-continuation), else OMC_JEV_EXCERPT_CHARS.
  * The global variable does not apply to a point with its own default.
  */
 export function excerptCharsFor(point: string, config: JevConfig): number {

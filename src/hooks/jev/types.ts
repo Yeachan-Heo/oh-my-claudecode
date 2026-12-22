@@ -14,7 +14,6 @@ export type JudgmentPointName =
   | 'context-pruning'
   | 'task-size'
   | 'ralph-verdict'
-  | 'learner-extraction'
   | 'slop-warning'
   | 'simplifier-trigger';
 
