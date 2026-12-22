@@ -499,8 +499,14 @@ describe('omc references command (add, rm, sync)', () => {
     expect(projectFile()).toEqual({ docs: { path: '../d', description: 'project docs' } });
     expect(process.exitCode).toBeUndefined();
 
-    await cli(['add', 'api', 'packages/api', '--cwd', project]);
+    // With --user the folder would otherwise be saved as a repository: the existing folder must be refused first.
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await cli(['add', 'api', 'packages/api', '--user', '--cwd', project]);
+    const message = errors.mock.calls.at(-1)?.[0];
+    errors.mockRestore();
     expect(process.exitCode).toBe(1);
+    expect(message).toContain('ambiguous');
+    expect(existsSync(join(root, 'claude', '.omc', 'references.json'))).toBe(false);
     expect(projectFile()).not.toHaveProperty('api');
   });
 
