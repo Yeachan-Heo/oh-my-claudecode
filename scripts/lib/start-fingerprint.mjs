@@ -106,13 +106,15 @@ export function orderStableFirst(texts, isStable) {
   return [...texts.filter((text) => isStable(text)), ...texts.filter((text) => !isStable(text))];
 }
 
-// The sections of the last runs as a report: for each marker, the runs that carry it, how many of them changed against the run
-// before (a run without it, or with another hash, is a change), and the byte count and position of its latest appearance.
+// The sections of the last runs as a report: for each marker, the runs that carry it, how many of them changed against the earlier
+// run of the same source (a run without it, or with another hash, is a change), and the byte count and position of its latest appearance.
 // A section is variable when it changed in the window. A variable section that stands before a stable one is a warning.
 export function sectionReport(runs) {
   const entries = new Map();
-  let previous = null;
+  // Each source is compared with its own earlier run: startup, compact and resume carry different sections.
+  const previousBySource = new Map();
   for (const run of runs) {
+    const previous = previousBySource.get(run.source) ?? null;
     // A marker that repeats in one run gets a row for each occurrence: the second one is shown as "marker #2".
     const current = new Map();
     const occurrences = new Map();
@@ -135,7 +137,7 @@ export function sectionReport(runs) {
         if (!current.has(key)) entries.get(key).changed += 1;
       }
     }
-    previous = current;
+    previousBySource.set(run.source, current);
   }
   const sections = [...entries.values()]
     .map((entry) => ({ ...entry, windowRuns: runs.length, variable: entry.changed > 0 }))

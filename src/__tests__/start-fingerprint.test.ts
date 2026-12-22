@@ -228,6 +228,20 @@ describe('start-context fingerprint: recording', () => {
     expect(sections.find((section) => section.marker === '[KEPT]')?.variable).toBe(false);
   });
 
+  it('compares a run with the earlier run of its own source, so a section that only one source carries is not a change', () => {
+    const dir = join(root, 'mixed-source-state');
+    recordStartFingerprint(dir, { sessionId: 'm-0', source: 'startup', sections: ['[TREE]\na', '[KEPT]\nb'] });
+    recordStartFingerprint(dir, { sessionId: 'm-1', source: 'compact', sections: ['[KEPT]\nb'] });
+    recordStartFingerprint(dir, { sessionId: 'm-2', source: 'startup', sections: ['[TREE]\na', '[KEPT]\nb'] });
+    recordStartFingerprint(dir, { sessionId: 'm-3', source: 'compact', sections: ['[KEPT]\nb'] });
+    recordStartFingerprint(dir, { sessionId: 'm-4', source: 'startup', sections: ['[TREE]\na', '[KEPT]\nb'] });
+    const { sections } = sectionReport(readStartFingerprintRuns(startFingerprintPath(dir)));
+    const tree = sections.find((section) => section.marker === '[TREE]');
+    expect(tree?.present).toBe(3);
+    expect(tree?.changed).toBe(0);
+    expect(tree?.variable).toBe(false);
+  });
+
   it('keeps the markers of two session-restore blocks when a block with another tag comes before them later', () => {
     const pending = '<session-restore>\n\n[PENDING TASKS DETECTED]\n\nbody p\n\n</session-restore>';
     const plan = '<session-restore kind="plan">\n\nPlan file: /p.md\n</session-restore>';
@@ -322,15 +336,20 @@ describe('OMC_START_STABLE_FIRST: order only', () => {
     expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
   }, 60_000);
 
-  it('keeps the same sections under a budget that cuts the stable tree block, which has the lower priority, with and without the switch', () => {
-    // The notepad (variable, higher priority) takes most of the budget; the tree (stable, lower priority) is what it cuts.
-    // Stable-first must not move the tree ahead of the notepad before the budget selects, so the two sets stay equal.
+  it('keeps the same sections under a budget that cuts the workspace tree block, which comes after the notepad, with and without the switch', () => {
+    // The notepad (variable) comes before the tree (stable) in the context. The history is seeded without a budget, so the tree
+    // is stable there. The budget is one character below the full context: the tree block is what it cuts, with or without the
+    // switch. Stable-first must not move the tree ahead of the notepad before the budget selects, so the two sets stay equal.
+    // The budgeted runs record no fingerprint, so the history the predicate reads stays as it was seeded.
     writeFileSync(join(project, 'visible-entry.ts'), 'export {};\n');
-    const budget = { OMC_SESSION_START_CONTEXT_BUDGET: '700', OMC_WORKSPACE_TREE: '1' };
-    seedAlternatingHistory(budget, [`long-one ${'a'.repeat(600)}`, `long-two ${'b'.repeat(600)}`]);
-    const off = contextOf(runStart(budget));
-    const on = contextOf(runStart({ ...budget, OMC_START_STABLE_FIRST: '1' }));
-    expect(off).toContain('long-one');
+    const tree = { OMC_WORKSPACE_TREE: '1' };
+    seedAlternatingHistory(tree, [`long-one ${'a'.repeat(600)}`, `long-two ${'b'.repeat(600)}`]);
+    const full = contextOf(runHook({ ...tree, OMC_START_FINGERPRINT: '0', OMC_SESSION_START_CONTEXT_BUDGET: '100000' }));
+    expect(full).toContain('<workspace-tree>');
+    const budget = { ...tree, OMC_START_FINGERPRINT: '0', OMC_SESSION_START_CONTEXT_BUDGET: String(full.length - 1) };
+    const off = contextOf(runHook(budget));
+    const on = contextOf(runHook({ ...budget, OMC_START_STABLE_FIRST: '1' }));
+    expect(off.length).toBeLessThan(full.length);
     expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
   }, 60_000);
 
