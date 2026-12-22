@@ -4,6 +4,7 @@
  * shape are quarantined with a digest and a redacted line, never dropped silently.
  */
 import { boundEvidence, ConversationBuilder, isRecord } from './builder.js';
+import { redactJsonEvidence } from './redact.js';
 import type { ParsedImport } from './types.js';
 
 function textFromContent(content: unknown): string {
@@ -18,21 +19,22 @@ function textFromContent(content: unknown): string {
   return parts.join('\n');
 }
 
-function summarizeArguments(args: unknown): string {
+function summarizeArguments(args: unknown, redact: (text: string) => string): string {
   if (typeof args !== 'string' || args.length === 0) return '';
   const trimmed = args.trim();
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (isRecord(parsed)) {
       const { command, cmd, path, file_path: filePath, input, query } = parsed;
-      if (Array.isArray(command) && command.every((part) => typeof part === 'string')) return command.join(' ');
-      if (typeof command === 'string') return command;
-      for (const value of [cmd, path, filePath, input, query]) if (typeof value === 'string') return value;
+      if (Array.isArray(command) && command.every((part) => typeof part === 'string')) return redact(command.join(' '));
+      if (typeof command === 'string') return redact(command);
+      for (const value of [cmd, path, filePath, input, query]) if (typeof value === 'string') return redact(value);
     }
+    return redactJsonEvidence(parsed, redact);
   } catch {
     // Not JSON: the bounded raw form is the evidence.
   }
-  return trimmed;
+  return redact(trimmed);
 }
 
 /** Codex framing that a user-role response item carries ahead of the first turn: context the provider adds, not conversation. */
@@ -68,22 +70,75 @@ function readRolloutLines(text: string): RolloutLine[] {
   return rows;
 }
 
-/**
- * The roles that the file carries as event messages: `user_message` gives user, `agent_message` gives assistant. Some Codex
- * versions write each message twice, as a response item and as an event_msg mirror, so a role with event messages is read
- * from them only. A role with no event messages is read from its response items.
- */
-function eventMirroredRoles(rows: RolloutLine[]): Set<string> {
-  const roles = new Set<string>();
-  for (const { record } of rows) {
-    if (record?.type !== 'event_msg' || !isRecord(record.payload)) continue;
-    if (record.payload.type === 'user_message') roles.add('user');
-    if (record.payload.type === 'agent_message') roles.add('assistant');
-  }
-  return roles;
+type MessageRole = 'user' | 'assistant';
+
+interface RolloutMessage {
+  role: MessageRole;
+  text: string;
 }
 
-/** Parse a Codex rollout JSONL transcript. See `eventMirroredRoles` for which record family gives each role's messages. */
+/** A response item's conversation message, or undefined for a non-message item, another role, or a user preamble. */
+function responseMessage(record: Record<string, unknown>): RolloutMessage | undefined {
+  const payload = record.payload;
+  if (!isRecord(payload) || payload.type !== 'message') return undefined;
+  const role = payload.role;
+  if (role !== 'user' && role !== 'assistant') return undefined;
+  const text = textFromContent(payload.content);
+  if (role === 'user' && isCodexPreamble(text)) return undefined;
+  return { role, text };
+}
+
+/** The conversation message of a `user_message` or `agent_message` event, or undefined for another event type. */
+function eventMessage(payload: Record<string, unknown>): RolloutMessage | undefined {
+  if (payload.type !== 'user_message' && payload.type !== 'agent_message') return undefined;
+  return {
+    role: payload.type === 'user_message' ? 'user' : 'assistant',
+    text: typeof payload.message === 'string' ? payload.message : '',
+  };
+}
+
+function messageKey(message: RolloutMessage): string {
+  return `${message.role}\u0000${message.text.trim()}`;
+}
+
+/**
+ * Some Codex versions write each message twice, as a response item and as an event_msg mirror; a file can also mix
+ * mirrored turns with turns recorded in only one family. Pair the i-th response item and the i-th event message that
+ * share a role and trimmed text, and mark the later line of each pair as a duplicate. Keeping the earlier copy leaves
+ * unmirrored turns from either family in place and keeps repeated identical turns in their original order.
+ */
+function duplicateMessageLines(rows: RolloutLine[]): Set<number> {
+  const responseLines = new Map<string, number[]>();
+  const eventLines = new Map<string, number[]>();
+  const add = (lines: Map<string, number[]>, message: RolloutMessage, lineNumber: number): void => {
+    const key = messageKey(message);
+    const list = lines.get(key);
+    if (list) list.push(lineNumber);
+    else lines.set(key, [lineNumber]);
+  };
+  for (const { number: lineNumber, record } of rows) {
+    if (!record) continue;
+    if (record.type === 'response_item') {
+      const message = responseMessage(record);
+      if (message) add(responseLines, message, lineNumber);
+    } else if (record.type === 'event_msg' && isRecord(record.payload)) {
+      const message = eventMessage(record.payload);
+      if (message) add(eventLines, message, lineNumber);
+    }
+  }
+  const duplicates = new Set<number>();
+  for (const [key, responses] of responseLines) {
+    const events = eventLines.get(key);
+    if (!events) continue;
+    const paired = Math.min(responses.length, events.length);
+    for (let i = 0; i < paired; i++) {
+      duplicates.add(Math.max(responses[i]!, events[i]!));
+    }
+  }
+  return duplicates;
+}
+
+/** Parse a Codex rollout JSONL transcript. See `duplicateMessageLines` for how response items and event_msg mirrors are joined. */
 export function parseCodexRollout(text: string): ParsedImport {
   const builder = new ConversationBuilder();
   let sourceSessionId: string | undefined;
@@ -91,7 +146,7 @@ export function parseCodexRollout(text: string): ParsedImport {
   let cwd: string | undefined;
 
   const rows = readRolloutLines(text);
-  const mirroredRoles = eventMirroredRoles(rows);
+  const duplicates = duplicateMessageLines(rows);
 
   for (const { number: recordNumber, line, record } of rows) {
     if (!record) {
@@ -122,14 +177,10 @@ export function parseCodexRollout(text: string): ParsedImport {
         builder.mapped++;
         switch (payload.type) {
           case 'message': {
-            // Developer and system prompts are provider framing, not conversation. A role that has event messages in the
-            // file is read from them, so its response item messages are not read again.
-            const role = payload.role;
-            if ((role === 'user' || role === 'assistant') && !mirroredRoles.has(role)) {
-              const messageText = textFromContent(payload.content);
-              const preamble = role === 'user' && isCodexPreamble(messageText);
-              if (!preamble) builder.pushMessage(role, messageText);
-            }
+            // Developer and system prompts are provider framing, not conversation. A mirrored message is emitted once,
+            // and a response item with no event_msg counterpart still contributes its turn.
+            const message = responseMessage(record);
+            if (message && !duplicates.has(recordNumber)) builder.pushMessage(message.role, message.text);
             break;
           }
           case 'reasoning':
@@ -138,19 +189,21 @@ export function parseCodexRollout(text: string): ParsedImport {
           case 'function_call':
           case 'custom_tool_call': {
             const name = builder.redact(typeof payload.name === 'string' ? payload.name : 'tool');
-            const argsText = payload.type === 'function_call' ? summarizeArguments(payload.arguments) : String(payload.input ?? '');
-            const summary = boundEvidence(builder.redact(argsText));
+            const argsText = payload.type === 'function_call'
+              ? summarizeArguments(payload.arguments, (text) => builder.redact(text))
+              : builder.redact(String(payload.input ?? ''));
+            const summary = boundEvidence(argsText);
             builder.addEvidence(summary ? `$ ${name} ${summary}` : `$ ${name}`);
             break;
           }
           case 'function_call_output':
           case 'custom_tool_call_output': {
             const output = isRecord(payload.output)
-              ? JSON.stringify(payload.output)
+              ? redactJsonEvidence(payload.output, (text) => builder.redact(text))
               : typeof payload.output === 'string'
-                ? payload.output
+                ? builder.redact(payload.output)
                 : '';
-            const summary = boundEvidence(builder.redact(output));
+            const summary = boundEvidence(output);
             if (summary) builder.addEvidence(`→ ${summary}`);
             break;
           }
@@ -182,13 +235,12 @@ export function parseCodexRollout(text: string): ParsedImport {
         }
         switch (payload.type) {
           case 'user_message':
+          case 'agent_message': {
             builder.mapped++;
-            builder.pushMessage('user', typeof payload.message === 'string' ? payload.message : '');
+            const message = eventMessage(payload);
+            if (message && !duplicates.has(recordNumber)) builder.pushMessage(message.role, message.text);
             break;
-          case 'agent_message':
-            builder.mapped++;
-            builder.pushMessage('assistant', typeof payload.message === 'string' ? payload.message : '');
-            break;
+          }
           case 'agent_reasoning':
           case 'agent_reasoning_delta':
           case 'agent_reasoning_raw_content':

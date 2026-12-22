@@ -80,6 +80,12 @@ describe('Task System Support', () => {
       expect(result).toBe(path.join(mockHomedir, '.claude', 'tasks', 'my-team-tasks'));
     });
 
+    it('should trim surrounding whitespace from the override before validating it', () => {
+      process.env.CLAUDE_CODE_TASK_LIST_ID = ' my-team-tasks ';
+      const result = getTaskDirectory('session-123');
+      expect(result).toBe(path.join(mockHomedir, '.claude', 'tasks', 'my-team-tasks'));
+    });
+
     it('should fall back to the session id directory when the override is absent', () => {
       delete process.env.CLAUDE_CODE_TASK_LIST_ID;
       const result = getTaskDirectory('session-123');
@@ -771,6 +777,17 @@ describe('Task System Support', () => {
 
       const result = checkLegacyTodos('session123');
       expect(result.count).toBe(1);
+    });
+
+    it('should not read todo files for a session id that fails validation', () => {
+      vi.mocked(fs.existsSync).mockReturnValue(true);
+      vi.mocked(fs.readFileSync).mockReturnValue(
+        JSON.stringify([{ content: 'Todo', status: 'pending' }])
+      );
+
+      const result = checkLegacyTodos('../../outside');
+      expect(result.count).toBe(0);
+      expect(vi.mocked(fs.readFileSync)).not.toHaveBeenCalled();
     });
 
     it('should read from project .omc directory', () => {
