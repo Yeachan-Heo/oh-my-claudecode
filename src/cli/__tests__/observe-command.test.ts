@@ -4,13 +4,93 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { observeCommand, observerEnabled } from '../commands/observe.js';
-import { runSlackAdd, slackNotice } from '../../features/chat-observer/sources/slack-add.js';
+import { readSlackProgress, runSlackAdd, slackNotice } from '../../features/chat-observer/sources/slack-add.js';
+import { extractNotes } from '../../features/chat-observer/extract.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 vi.mock('../../features/chat-observer/sources/slack-add.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../features/chat-observer/sources/slack-add.js')>()),
   runSlackAdd: vi.fn(async () => 0),
 }));
+
+vi.mock('../../features/chat-observer/extract.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../features/chat-observer/extract.js')>()),
+  extractNotes: vi.fn(async () => null),
+}));
+
+// A failed write waits before its next try; the test does not wait for the real delay.
+vi.mock('../../features/chat-observer/constants.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../features/chat-observer/constants.js')>()),
+  RETRY_BASE_MS: 1,
+}));
+
+describe('omc observe run outcomes', () => {
+  let root: string;
+  let errors: string[];
+  let errorSpy: { mockRestore(): void };
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'observe-run-'));
+    errors = [];
+    errorSpy = vi.spyOn(console, 'error').mockImplementation((message: unknown) => {
+      errors.push(String(message));
+    });
+    vi.stubEnv('OMC_STATE_DIR', root);
+    vi.stubEnv('OMC_OBSERVER', '1');
+    process.exitCode = undefined;
+  });
+
+  afterEach(() => {
+    errorSpy.mockRestore();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    rmSync(root, { recursive: true, force: true });
+    process.exitCode = undefined;
+  });
+
+  it('exits 1 when a replayed window was not written because the model call failed', async () => {
+    vi.mocked(extractNotes).mockRejectedValue(new Error('the model call exited with code 1'));
+    const file = join(root, 'chat.jsonl');
+    writeFileSync(file, `${JSON.stringify({ id: 'm1', chatId: 'chat-a', chatName: 'Weekend crew', author: '+15551230001', ts: '2026-12-18T10:00:00Z', text: 'Lunch on Saturday?', kind: 'message', direct: false })}\n`);
+    await observeCommand().parseAsync(['--replay', file, '--root', root], { from: 'user' });
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('not written');
+  });
+
+  it('stores the Slack progress of a window the wiki wrote, and reads nothing before that', async () => {
+    vi.mocked(extractNotes).mockResolvedValue(null);
+    vi.stubEnv('OMC_OBSERVER_SLACK_TOKEN', 'xoxb-test');
+    const addedAt = '2026-12-20T00:00:00.000Z';
+    const file = join(getOmcRoot(root), 'observer', 'slack.json');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({
+      sources: [{
+        name: 'Eng',
+        channels: [{ id: 'C1', name: 'general' }],
+        backfillDays: 30,
+        addedAt,
+        membersNotified: true,
+        noticeSha256: createHash('sha256').update(slackNotice({ name: 'Eng', backfillDays: 30 })).digest('hex'),
+      }],
+    }));
+    const json = (body: unknown, scopes?: string): Response => new Response(JSON.stringify(body), {
+      headers: { 'content-type': 'application/json', ...(scopes ? { 'x-oauth-scopes': scopes } : {}) },
+    });
+    vi.stubGlobal('fetch', vi.fn(async (rawUrl: string) => {
+      const method = new URL(rawUrl).pathname.replace('/api/', '');
+      if (method === 'auth.test') return json({ ok: true, user: 'omc-bot' }, 'channels:history,channels:read');
+      if (method === 'conversations.info') return json({ ok: true, channel: { id: 'C1', name: 'general', is_member: true } });
+      if (method === 'conversations.history') {
+        // Stops the run once the history is read, as Ctrl+C would.
+        process.emit('SIGINT');
+        return json({ ok: true, messages: [{ ts: '1797588000.000100', user: 'U1', text: 'We decided on Friday' }] });
+      }
+      throw new Error(`unexpected Slack method ${method}`);
+    }));
+    await observeCommand().parseAsync(['--source', 'slack', '--slack-source', 'Eng', '--root', root], { from: 'user' });
+    expect(readSlackProgress(join(getOmcRoot(root), 'observer', 'slack-progress.json'), 'Eng', addedAt)).toEqual({ C1: { top: 1797588000000, threads: {} } });
+  });
+});
 
 describe('omc observe switch', () => {
   it('is off by default', () => {
