@@ -273,8 +273,9 @@ export function headlessTurnRunner(options: HeadlessTurnOptions): TurnRunner {
       // The persona has no tools: it answers from the prompt and the channel memory, never from the files of the host.
       allowedTools: [],
       appendSystemPrompt: input.context === "" ? undefined : neutralizeMentions(input.context),
-      // Attachments are off, so an @ reaches the run as text and not as a file (see neutralizeMentions).
-      env: { ...options.providerEnv, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" },
+      // Attachments and the automatic memory are off: an @ reaches the run as text and not as a file (see
+      // neutralizeMentions), and the run keeps no memory of the owner.
+      env: { ...options.providerEnv, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" },
     });
     if (!result.ok) throw new Error(result.error);
     return result.stdout;

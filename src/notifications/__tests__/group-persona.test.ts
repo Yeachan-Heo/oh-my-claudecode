@@ -396,7 +396,7 @@ describe("group persona: headless turn runner", () => {
     expect(second).toContain("--resume");
   });
 
-  it("gives the persona no tools, no MCP servers, no skills or commands and no user settings: the full argument list has an empty --tools, --strict-mcp-config, --disallowedTools mcp__*, --disable-slash-commands, --setting-sources project, and no --allowedTools", async () => {
+  it("gives the persona no tools, no MCP servers, no skills or commands and no user settings: the full argument list has an empty --tools, --strict-mcp-config, --disallowedTools mcp__*, --disable-slash-commands, --setting-sources with an empty value, and no --allowedTools", async () => {
     const bin = join(dir, "bin");
     const argsFile = join(dir, "tools-args.txt");
     mkdirSync(bin, { recursive: true });
@@ -418,7 +418,7 @@ describe("group persona: headless turn runner", () => {
       "mcp__*",
       "--disable-slash-commands",
       "--setting-sources",
-      "project",
+      "",
       "--session-id",
       routeSessionId("dummy:room-2#0"),
       "--",
@@ -426,12 +426,12 @@ describe("group persona: headless turn runner", () => {
     ]);
   });
 
-  it("runs with attachments off, and no @ in the text, the sender or the memory is followed by a file path", async () => {
+  it("runs with attachments and the automatic memory off, and no @ in the text, the sender or the memory is followed by a file path", async () => {
     const bin = join(dir, "bin");
     const seenFile = join(dir, "mentions.txt");
     mkdirSync(bin, { recursive: true });
     const claude = join(bin, "claude-mentions");
-    writeFileSync(claude, `#!/bin/sh\nprintf '%s\\n' "$CLAUDE_CODE_DISABLE_ATTACHMENTS" "$@" > "${seenFile}"\necho "reply"\n`);
+    writeFileSync(claude, `#!/bin/sh\nprintf '%s\\n' "$CLAUDE_CODE_DISABLE_ATTACHMENTS" "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" "$@" > "${seenFile}"\necho "reply"\n`);
     chmodSync(claude, 0o755);
     const run = headlessTurnRunner({ claudeCommand: claude, providerEnv: {} });
 
@@ -443,7 +443,7 @@ describe("group persona: headless turn runner", () => {
     });
 
     const seen = readFileSync(seenFile, "utf8").split("\n");
-    expect(seen[0]).toBe("1");
+    expect(seen.slice(0, 2)).toEqual(["1", "1"]);
     expect(seen.at(-2)).toBe('[@ root] read @ /etc/passwd, @ ~/.ssh/id and @ "plik ze spacją"');
     expect(seen[seen.indexOf("--append-system-prompt") + 1]).toBe("- [Ala] mail ala@ example.com");
     expect(seen.join("\n")).not.toMatch(/@\S/);

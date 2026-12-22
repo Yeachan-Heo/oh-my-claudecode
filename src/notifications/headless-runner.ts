@@ -96,7 +96,8 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
   // An empty list means no tools: `--tools ""` disables the built-in tools, which `--allowedTools` cannot express. The
   // flag does not reach MCP tools: `--strict-mcp-config` starts no server from the settings, and `--disallowedTools`
   // refuses the MCP tools of any server that is still loaded. `--disable-slash-commands` keeps a prompt that starts with
-  // `/` from running a skill or a command, and `--setting-sources project` loads no user settings into the run.
+  // `/` from running a skill or a command, and `--setting-sources ""` loads no settings file of the user, the project or
+  // the local level, so no hook and no instruction file of those levels reaches the run.
   const toolArgs =
     tools.length === 0
       ? [
@@ -107,7 +108,7 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
           "mcp__*",
           "--disable-slash-commands",
           "--setting-sources",
-          "project",
+          "",
         ]
       : ["--allowedTools", tools.join(",")];
   const systemArgs = options.appendSystemPrompt ? ["--append-system-prompt", options.appendSystemPrompt] : [];
