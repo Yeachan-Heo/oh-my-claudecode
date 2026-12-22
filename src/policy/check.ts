@@ -182,7 +182,9 @@ function hookCommands(evidence: PolicyEvidence): { command: string; source: Sett
 
 function hookRules(ctx: CheckContext, section: NonNullable<PolicyDocument['hooks']>): PolicyFinding[] {
   const findings: PolicyFinding[] = [];
-  const commands = hookCommands(ctx.evidence);
+  // disableAllHooks switches every hook off, so no required hook runs. The highest source that sets it decides.
+  const disabledAll = settingValues(ctx.evidence, ['disableAllHooks'])[0]?.value === true;
+  const commands = disabledAll ? [] : hookCommands(ctx.evidence);
   for (const required of section.requireCommands ?? []) {
     // The name must stand as a whole word in the command: "pre-tool-enforcer" does not match "pre-tool-enforcer-old".
     const escaped = required.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -224,8 +226,9 @@ function envRules(ctx: CheckContext, section: NonNullable<PolicyDocument['env']>
         ));
       }
       if (section.denyPlaintextSecrets === true && typeof value === 'string') {
-        // The scan sees the name and the value together, so a key such as API_KEY= is read as a credential label.
-        const hits = classifyPrivateText(`${name}=${value}`, new Set([CATEGORY_CREDENTIAL]));
+        // The name and the value are scanned together. The underscores become hyphens: the scanner reads a label only
+        // at a word boundary, and an underscore is a word character, so OPENAI_API_KEY would hide API_KEY.
+        const hits = classifyPrivateText(`${name.replace(/_/g, '-')}=${value}`, new Set([CATEGORY_CREDENTIAL]));
         if (hits.length > 0) {
           findings.push(finding(
             'policy/env-plaintext-secret',
@@ -242,20 +245,25 @@ function envRules(ctx: CheckContext, section: NonNullable<PolicyDocument['env']>
 
 function pluginRules(ctx: CheckContext, section: NonNullable<PolicyDocument['plugins']>): PolicyFinding[] {
   const findings: PolicyFinding[] = [];
+  // The closest source that names a plugin decides it, so a false in the project file overrides a true in the user file.
+  const effective = new Map<string, { enabled: unknown; source: SettingsSource }>();
   for (const { value, source } of settingValues(ctx.evidence, ['enabledPlugins'])) {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) continue;
     for (const [plugin, enabled] of Object.entries(value as JsonObject)) {
-      if (enabled !== true) continue;
-      const denied = (section.deny ?? []).includes(plugin);
-      const notAllowed = section.allow !== undefined && section.allow.length > 0 && !section.allow.includes(plugin);
-      if (denied || notAllowed) {
-        findings.push(finding(
-          'policy/plugins-denied',
-          ocPathOf(source, ['enabledPlugins', plugin]),
-          denied ? `plugin "${plugin}" is denied by the policy` : `plugin "${plugin}" is not in the policy allow-list`,
-          `Disable "${plugin}" in enabledPlugins of ${source.file}`,
-        ));
-      }
+      if (!effective.has(plugin)) effective.set(plugin, { enabled, source });
+    }
+  }
+  for (const [plugin, { enabled, source }] of effective) {
+    if (enabled !== true) continue;
+    const denied = (section.deny ?? []).includes(plugin);
+    const notAllowed = section.allow !== undefined && section.allow.length > 0 && !section.allow.includes(plugin);
+    if (denied || notAllowed) {
+      findings.push(finding(
+        'policy/plugins-denied',
+        ocPathOf(source, ['enabledPlugins', plugin]),
+        denied ? `plugin "${plugin}" is denied by the policy` : `plugin "${plugin}" is not in the policy allow-list`,
+        `Disable "${plugin}" in enabledPlugins of ${source.file}`,
+      ));
     }
   }
   return findings;
