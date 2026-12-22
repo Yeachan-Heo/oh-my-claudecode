@@ -211,10 +211,16 @@ function cookieKey(host, name, path) {
   return JSON.stringify([host, name, path]);
 }
 
+// A cookie whose expiry is in the past is gone for the browser. A session cookie (-1) does not expire here.
+function isExpired(expires) {
+  return expires !== -1 && expires * 1000 <= Date.now();
+}
+
 // Keeps the unpartitioned cookies and the partitioned ones whose top-level site is the domain or a parent of it, so the
-// first-party session of the domain stays. A partitioned copy is dropped when an unpartitioned cookie has the same key.
+// first-party session of the domain stays. A partitioned copy is dropped when a live unpartitioned cookie has the same key:
+// an expired one does not hide a fresh copy.
 function keepFirstParty(entries, domain) {
-  const plain = new Set(entries.filter((entry) => !entry.partitioned).map((entry) => entry.key));
+  const plain = new Set(entries.filter((entry) => !entry.partitioned && !entry.expired).map((entry) => entry.key));
   return entries.filter((entry) => !entry.partitioned || (entry.site !== null && inDomain(domain, entry.site) && !plain.has(entry.key)));
 }
 
@@ -227,7 +233,7 @@ function readFirefox(profileDir, domain, fs) {
     const rows = db.prepare('SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite, originAttributes FROM moz_cookies').all();
     const entries = rows.filter((row) => inDomain(row.host, domain)).flatMap((row) => {
       const origin = firefoxOrigin(row.originAttributes);
-      return origin ? [{ ...origin, key: cookieKey(row.host, row.name, row.path), row }] : [];
+      return origin ? [{ ...origin, key: cookieKey(row.host, row.name, row.path), expired: isExpired(row.expiry > 0 ? Math.floor(row.expiry / scale) : -1), row }] : [];
     });
     return keepFirstParty(entries, domain).map(({ row }) => ({
       name: row.name,
@@ -349,6 +355,7 @@ function readChromium(profileDir, domain, { fs, crypto, run, platform }) {
       partitioned: Boolean(row.top_frame_site_key),
       site: chromiumSite(row.top_frame_site_key),
       key: cookieKey(row.host_key, row.name, row.path),
+      expired: isExpired(chromiumExpires(row.expires_utc)),
       row,
     }));
     return keepFirstParty(entries, domain).map(({ row }) => ({
@@ -428,8 +435,8 @@ export function exportCookies(options) {
   fs.chmodSync(dir, 0o700);
   // Written beside the file and renamed over it: a link at the file's path is replaced, never written through.
   const temp = join(dir, `.${name}.${randomUUID()}.tmp`);
-  fs.writeFileSync(temp, `${JSON.stringify({ cookies, origins: [] }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
   try {
+    fs.writeFileSync(temp, `${JSON.stringify({ cookies, origins: [] }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
     fs.chmodSync(temp, 0o600);
     fs.renameSync(temp, file);
   } catch (error) {

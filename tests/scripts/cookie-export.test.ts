@@ -557,6 +557,33 @@ describe('cookie export from a dedicated browser profile', () => {
     expect(values).toEqual(['kept']);
   });
 
+  it('an expired unpartitioned cookie does not hide a fresh partitioned copy of the same key', () => {
+    const profile = join(root, 'profiles', 'cr-expired-plain');
+    makeChromiumProfile(profile, [
+      { host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('old'), V10_KEY), expiresUtc: 10_000_000 },
+      { host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('fresh'), V10_KEY), topFrameSite: 'https://ex.com' },
+    ]);
+    const values = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux' }).map((cookie) => cookie.value).sort();
+    expect(values).toEqual(['fresh', 'old']);
+  });
+
+  it('removes the temporary file when writing the export fails, and leaves no export behind', () => {
+    const profile = join(root, 'profiles', 'ff-write-fail');
+    makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    const failEnv = { HOME: join(root, 'home-write-fail'), OMC_COOKIE_EXPORT: '1' };
+    const dir = join(failEnv.HOME, '.local', 'state', 'omc', 'cookies');
+    const fs = {
+      ...nodeFs,
+      writeFileSync: (path: string, data: string, options: { mode: number; flag: string }) => {
+        nodeFs.writeFileSync(path, data.slice(0, 10), options);
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      },
+    };
+    expect(() => exportCookies({ browser: 'firefox', profileDir: profile, domain: 'ex.com', env: failEnv, fs })).toThrow('no space left on device');
+    expect(readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+    expect(existsSync(join(dir, 'ex.com.json'))).toBe(false);
+  });
+
   it('reads a Chromium database without the top_frame_site_key column, where every cookie is unpartitioned', () => {
     const profile = join(root, 'profiles', 'cr-no-partition-column');
     mkdirSync(profile, { recursive: true });
