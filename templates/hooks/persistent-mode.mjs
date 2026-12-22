@@ -32,6 +32,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const SAFE_CONTINUE = { continue: true, suppressOutput: true };
+// checkAutoresearch returns this for a terminal mission only under OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1: the lower-priority
+// checks (team, OMC Teams) run first, and the release is the fallback. A distinct object, so it is never mistaken for SAFE_CONTINUE.
+const AUTORESEARCH_INACTIVE = { continue: true, suppressOutput: true };
 const DEFAULT_SAFETY_TIMEOUT_MS = 8500;
 const SAFE_EXIT_FLUSH_TIMEOUT_MS = 100;
 /** Keep bridge delegation inside the Stop hook's 10s budget. */
@@ -495,6 +498,8 @@ function readPendingWakeupStates(stateDir, sessionId) {
 function hasPendingScheduledWakeup(stateDir, sessionId) {
   const now = Date.now();
   return readPendingWakeupStates(stateDir, sessionId).some((state) => {
+    // A deactivated or non-pending wakeup is not owned async work, whatever its due time says.
+    if (state.active === false || state.pending === false) return false;
     const status = typeof state.status === "string" ? state.status.toLowerCase() : "";
     if (["completed", "complete", "cancelled", "canceled", "failed", "expired"].includes(status)) {
       return false;
@@ -896,8 +901,8 @@ async function checkAutoresearch(directory, sessionId, data) {
   // Match the cancellation, user-abort and rate-limit bypasses in
   // checkPersistentModes before continuing or expiring the mission.
   const prompt = typeof data.prompt === "string" ? data.prompt.trim() : "";
-  const reasons = [data.stop_reason ?? data.stopReason, data.end_turn_reason ?? data.endTurnReason]
-    .filter(reason => typeof reason === "string").map(reason => reason.toLowerCase());
+  const reasons = stopReasonValues(data, false);
+  const cancelReasons = stopReasonValues(data, true);
   const pausePatterns = [
     "user_cancel", "user_interrupt", "ctrl_c", "manual_stop",
     "rate_limit", "ratelimit", "too_many_requests", "429",
@@ -908,13 +913,17 @@ async function checkAutoresearch(directory, sessionId, data) {
   if (
     /^\/(?:oh-my-claudecode:)?cancel(?:\s+--force(?:\s+--all)?|\s+--all(?:\s+--force)?)?$/i.test(prompt) ||
     /^(?:cancelomc|stopomc)$/i.test(prompt) ||
-    reasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
+    cancelReasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
     reasons.some(reason => pausePatterns.some(pattern => reason.includes(pattern))) ||
     (/skill/i.test(data.tool_name ?? data.toolName) && typeof skill === "string" && /:cancel$/i.test(skill))
   ) return SAFE_CONTINUE;
 
   const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
-  if (["completed", "failed", "stopped", "cancelled"].includes(phase)) return SAFE_CONTINUE;
+  // complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1, as in src/hooks/persistent-mode.
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === "1";
+  if (["completed", "failed", "stopped", "cancelled"].includes(phase) || (inactiveFallthrough && ["complete", "canceled"].includes(phase))) {
+    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
+  }
 
   let deadline = parseTimestamp(state.deadline_at);
   const started = parseTimestamp(state.started_at);
@@ -941,7 +950,7 @@ async function checkAutoresearch(directory, sessionId, data) {
     });
     if (!locked.acquired) reportLockFailure("Autoresearch stop");
     else if (locked.value === false) console.error("[OMC] Failed to persist stopped Autoresearch state.");
-    return SAFE_CONTINUE;
+    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
   }
 
   const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";
@@ -1013,8 +1022,6 @@ function getActiveSubagentCount(trackingPath) {
  * See: https://github.com/Yeachan-Heo/oh-my-claudecode/issues/213
  */
 function isContextLimitStop(data) {
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-
   const contextPatterns = [
     "context_limit",
     "context_window",
@@ -1027,20 +1034,66 @@ function isContextLimitStop(data) {
     "input_too_long",
   ];
 
-  if (contextPatterns.some((p) => reason.includes(p))) {
-    return true;
-  }
+  const reasons = stopReasonFieldsStrict()
+    ? stopReasonValues(data, true)
+    : [
+      legacyStopReason(data.stop_reason, data.stopReason),
+      legacyStopReason(data.end_turn_reason, data.endTurnReason),
+    ].filter((value) => value !== "");
+  return reasons.some((reason) => contextPatterns.some((p) => reason.includes(p)));
+}
 
-  const endTurnReason = (
-    data.end_turn_reason ||
-    data.endTurnReason ||
-    ""
-  ).toLowerCase();
-  if (endTurnReason && contextPatterns.some((p) => endTurnReason.includes(p))) {
-    return true;
-  }
+/**
+ * OMC_TODO_STOP_REASON_FIELDS=1 switches the stop-reason matching to the normalised fields of src/hooks/todo-continuation:
+ * hyphens and spaces become underscores. Unset, the matching is the one of dev: lowercased, and the fields that dev reads for
+ * each check. Same helpers as scripts/lib/stop-reasons.mjs.
+ */
+function stopReasonFieldsStrict() {
+  return process.env.OMC_TODO_STOP_REASON_FIELDS === "1";
+}
 
-  return false;
+function normalizeStopReason(value) {
+  return value.toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+/**
+ * The populated stop-reason fields as text: a non-empty string, or a number read as text. Any other value counts as unset, so an
+ * empty field does not hide a populated one and a numeric status does not throw.
+ */
+function populatedStopReasonFields(...values) {
+  return values
+    .map((value) => (typeof value === "number" ? String(value) : value))
+    .filter((value) => typeof value === "string" && value.trim().length > 0);
+}
+
+/**
+ * Default matching of one pair of fields: the first populated one, lowercased, or "" when neither is populated. For
+ * `{ stop_reason: 401, stopReason: "cancel" }` this is "401", so the stopReason behind a populated stop_reason is not read.
+ */
+function legacyStopReason(...values) {
+  const populated = populatedStopReasonFields(...values);
+  return populated.length > 0 ? populated[0].toLowerCase() : "";
+}
+
+/**
+ * The stop-reason values that the matching checks read. Unset: the first populated field of the stop_reason/stopReason pair and
+ * of the end_turn_reason/endTurnReason pair, lowercased. Strict: every field, normalised, and the generic reason field when
+ * includeGenericReason is set.
+ */
+function stopReasonValues(data, includeGenericReason = false) {
+  if (!stopReasonFieldsStrict()) {
+    return [
+      legacyStopReason(data.stop_reason, data.stopReason),
+      legacyStopReason(data.end_turn_reason, data.endTurnReason),
+    ].filter((value) => value !== "");
+  }
+  return populatedStopReasonFields(
+    data.stop_reason,
+    data.stopReason,
+    data.end_turn_reason,
+    data.endTurnReason,
+    ...(includeGenericReason ? [data.reason] : []),
+  ).map(normalizeStopReason);
 }
 
 /**
@@ -1049,7 +1102,6 @@ function isContextLimitStop(data) {
 function isUserAbort(data) {
   if (data.user_requested || data.userRequested) return true;
 
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
   // Exact-match patterns: short generic words that cause false positives with .includes()
   const exactPatterns = ["aborted", "abort", "cancel", "interrupt"];
   // Substring patterns: compound words safe for .includes() matching
@@ -1059,11 +1111,14 @@ function isUserAbort(data) {
     "ctrl_c",
     "manual_stop",
   ];
-
-  return (
+  const matchesAbort = (reason) =>
     exactPatterns.some((p) => reason === p) ||
-    substringPatterns.some((p) => reason.includes(p))
-  );
+    substringPatterns.some((p) => reason.includes(p));
+
+  if (stopReasonFieldsStrict()) {
+    return stopReasonValues(data, true).some(matchesAbort);
+  }
+  return matchesAbort(legacyStopReason(data.stop_reason, data.stopReason));
 }
 
 const AUTHENTICATION_ERROR_PATTERNS = [
@@ -1086,15 +1141,8 @@ const AUTHENTICATION_ERROR_PATTERNS = [
 ];
 
 function isAuthenticationError(data) {
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-  const endTurnReason = (
-    data.end_turn_reason ||
-    data.endTurnReason ||
-    ""
-  ).toLowerCase();
-
-  return AUTHENTICATION_ERROR_PATTERNS.some(
-    (pattern) => reason.includes(pattern) || endTurnReason.includes(pattern),
+  return stopReasonValues(data, false).some((value) =>
+    AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern)),
   );
 }
 
@@ -1764,7 +1812,7 @@ async function main() {
 
     // Priority 2.5: Autoresearch (stateful single-mission runtime)
     const autoresearch = await checkAutoresearch(directory, stateSessionId, data);
-    if (autoresearch) {
+    if (autoresearch && autoresearch !== AUTORESEARCH_INACTIVE) {
       console.log(JSON.stringify(autoresearch));
       return;
     }

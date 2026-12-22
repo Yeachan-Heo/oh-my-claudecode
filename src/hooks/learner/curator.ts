@@ -20,6 +20,7 @@ import {
   unlinkSync,
 } from 'fs';
 import { createHash } from 'crypto';
+import { uptime } from 'os';
 import { basename, dirname, join } from 'path';
 
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -71,6 +72,7 @@ export function skillCuratorPaths(): {
   usageFile: string;
   ledgerFile: string;
   stateFile: string;
+  sessionsFile: string;
   archiveDir: string;
   backupsDir: string;
 } {
@@ -80,6 +82,7 @@ export function skillCuratorPaths(): {
     usageFile: join(root, 'usage.json'),
     ledgerFile: join(root, 'ledger.jsonl'),
     stateFile: join(root, 'state.json'),
+    sessionsFile: join(root, 'sessions.json'),
     archiveDir: join(root, 'archive'),
     backupsDir: join(root, 'backups'),
   };
@@ -555,6 +558,63 @@ export interface CuratorSchedule {
   trackingStartedAt: number | null;
 }
 
+export interface CuratorSessions {
+  /** Open sessions keyed by session id, mapped to their start epoch ms. A session leaves on SessionEnd. */
+  active: Record<string, number>;
+  /** Session ends that arrived before their SessionStart child registered them; consumed on start. */
+  ended: Record<string, number>;
+  /** Boot identity of the host that wrote the active map; sessions from an earlier boot cannot still be alive. */
+  bootId?: string;
+  /** Host boot time estimate (epoch ms), used when the platform exposes no stable boot id. */
+  bootTimeMs?: number;
+}
+
+function readSessionTimes(value: unknown): Record<string, number> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]));
+  return Object.fromEntries(entries);
+}
+
+const BOOT_TIME_TOLERANCE_MS = 10_000;
+
+/** Boot identity of the running host. `/proc` gives an exact id on Linux; os.uptime() approximates it elsewhere. */
+function currentBoot(): { bootId?: string; bootTimeMs: number } {
+  let bootId: string | undefined;
+  try {
+    const id = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    if (id) bootId = id;
+  } catch {
+    // Not Linux, or the kernel does not expose a boot id.
+  }
+  return { bootId, bootTimeMs: Date.now() - Math.round(uptime() * 1000) };
+}
+
+/** True/false when the stored boot can be compared; null when the file predates boot metadata. */
+function sameBoot(
+  sessions: Partial<CuratorSessions>,
+  boot: { bootId?: string; bootTimeMs: number },
+): boolean | null {
+  if (sessions.bootId && boot.bootId) return sessions.bootId === boot.bootId;
+  if (typeof sessions.bootTimeMs === 'number') {
+    return Math.abs(sessions.bootTimeMs - boot.bootTimeMs) <= BOOT_TIME_TOLERANCE_MS;
+  }
+  return null;
+}
+
+function hasSession(sessions: Record<string, number>, sessionId: string): boolean {
+  return Object.prototype.hasOwnProperty.call(sessions, sessionId);
+}
+
+function withSession(sessions: Record<string, number>, sessionId: string, at: number): Record<string, number> {
+  return Object.fromEntries([...Object.entries(sessions).filter(([id]) => id !== sessionId), [sessionId, at]]);
+}
+
+function withoutSession(sessions: Record<string, number>, sessionId: string): Record<string, number> {
+  if (!hasSession(sessions, sessionId)) return sessions;
+  return Object.fromEntries(Object.entries(sessions).filter(([id]) => id !== sessionId));
+}
+
 export function readSchedule(): CuratorSchedule {
   try {
     const parsed = JSON.parse(readFileSync(skillCuratorPaths().stateFile, 'utf8')) as Partial<CuratorSchedule>;
@@ -587,6 +647,53 @@ export function noteActivityWhileDisabled(now: number): void {
 
 /** A session start with the switch on older than this ends the observation run: the usage since then is not observed. */
 export const OBSERVATION_GAP_MS = CURATION_INTERVAL_MS;
+
+function pruneEndedSessions(sessions: Record<string, number>, now: number): Record<string, number> {
+  return Object.fromEntries(Object.entries(sessions).filter(([, endedAt]) => now - endedAt <= OBSERVATION_GAP_MS));
+}
+
+export function readCuratorSessions(): CuratorSessions {
+  try {
+    const parsed = JSON.parse(readFileSync(skillCuratorPaths().sessionsFile, 'utf8')) as Partial<CuratorSessions>;
+    const boot = currentBoot();
+    const active = readSessionTimes(parsed.active);
+    const ended = readSessionTimes(parsed.ended);
+    const bootStatus = sameBoot(parsed, boot);
+    if (bootStatus === false) {
+      // The host rebooted after these sessions started: none of them can still be live.
+      return { active: {}, ended, bootId: boot.bootId, bootTimeMs: boot.bootTimeMs };
+    }
+    if (bootStatus === null) {
+      // A sessions file from before boot metadata: keep only starts after this boot began.
+      const live = Object.fromEntries(
+        Object.entries(active).filter(([, startedAt]) => startedAt >= boot.bootTimeMs - BOOT_TIME_TOLERANCE_MS),
+      );
+      return { active: live, ended, bootId: boot.bootId, bootTimeMs: boot.bootTimeMs };
+    }
+    return {
+      active,
+      ended,
+      bootId: parsed.bootId ?? boot.bootId,
+      bootTimeMs: typeof parsed.bootTimeMs === 'number' ? parsed.bootTimeMs : boot.bootTimeMs,
+    };
+  } catch {
+    return { active: {}, ended: {} };
+  }
+}
+
+function writeCuratorSessions(sessions: CuratorSessions): void {
+  const { sessionsFile } = skillCuratorPaths();
+  mkdirSync(dirname(sessionsFile), { recursive: true });
+  const boot = currentBoot();
+  const bootStatus = sameBoot(sessions, boot);
+  atomicWriteJsonSync(sessionsFile, {
+    active: sessions.active,
+    ended: sessions.ended,
+    ...(bootStatus === true
+      ? { bootId: sessions.bootId ?? boot.bootId, bootTimeMs: sessions.bootTimeMs ?? boot.bootTimeMs }
+      : { bootId: boot.bootId, bootTimeMs: boot.bootTimeMs }),
+  });
+}
 
 /**
  * True when no session start with the switch on was recorded within OBSERVATION_GAP_MS. Usage is recorded only while the
@@ -630,13 +737,78 @@ export function writeSchedule(schedule: CuratorSchedule): void {
 }
 
 /**
+ * Registers a live session with its own lock, so a busy curation pass can never drop a session registration. A
+ * SessionEnd seen before this registration keeps the session out of the active set.
+ */
+export function registerSkillCuratorSession(sessionId: string | null | undefined, now: number): void {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+  if (!isSkillCuratorEnabled()) return;
+  try {
+    const { sessionsFile } = skillCuratorPaths();
+    withFileLockSync(
+      lockPathFor(sessionsFile),
+      () => {
+        const sessions = readCuratorSessions();
+        const endedAt = hasSession(sessions.ended, sessionId) ? sessions.ended[sessionId] : undefined;
+        // A tombstone at or after this start event belongs to this same occurrence: SessionEnd won the race.
+        // An older tombstone is from a finished session; resuming the id starts a genuinely live session.
+        if (endedAt !== undefined && endedAt >= now) {
+          writeCuratorSessions({
+            ...sessions,
+            active: withoutSession(sessions.active, sessionId),
+            ended: pruneEndedSessions(withoutSession(sessions.ended, sessionId), now),
+          });
+          return;
+        }
+        writeCuratorSessions({
+          ...sessions,
+          active: withSession(sessions.active, sessionId, now),
+          ended: pruneEndedSessions(withoutSession(sessions.ended, sessionId), now),
+        });
+      },
+      { timeoutMs: 5000 },
+    );
+  } catch {
+    // Session registration is best-effort; a session hook must never fail.
+  }
+}
+
+/** Retires a session on SessionEnd, or records the end if its registration has not arrived yet. */
+export function recordSkillCuratorSessionEnd(sessionId: string | null | undefined, now: number): void {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+  try {
+    const { sessionsFile } = skillCuratorPaths();
+    if (!isSkillCuratorEnabled() && !existsSync(sessionsFile)) return;
+    withFileLockSync(
+      lockPathFor(sessionsFile),
+      () => {
+        const sessions = readCuratorSessions();
+        const wasActive = hasSession(sessions.active, sessionId);
+        const active = wasActive ? withoutSession(sessions.active, sessionId) : sessions.active;
+        const ended = wasActive ? sessions.ended : withSession(sessions.ended, sessionId, now);
+        writeCuratorSessions({ ...sessions, active, ended: pruneEndedSessions(ended, now) });
+      },
+      { timeoutMs: 5000 },
+    );
+  } catch {
+    // SessionEnd is best-effort and must never fail the session.
+  }
+}
+
+/**
  * Decides whether a background pass runs now. The first observation (no lastRunAt) only records the baseline and
- * answers false. Later: at least 7 days since the last pass, and the previous session started at least 2 hours
- * before now, so a pass never starts in the middle of a session that is still active.
+ * answers false. Later: at least 7 days since the last pass, the previous session started at least 2 hours before
+ * now, and no session other than the caller's is still active. SessionEnd removes a session from activeSessions, so
+ * a session left open past SESSION_IDLE_MS still blocks the pass.
  */
 export function shouldRun(
-  schedule: { lastRunAt: number | null; previousSessionStartAt?: number | null },
+  schedule: {
+    lastRunAt: number | null;
+    previousSessionStartAt?: number | null;
+    activeSessions?: Record<string, number>;
+  },
   now: number,
+  currentSessionId?: string,
 ): boolean {
   if (schedule.lastRunAt === null) {
     writeSchedule({ ...readSchedule(), lastRunAt: now });
@@ -644,7 +816,9 @@ export function shouldRun(
   }
   if (now - schedule.lastRunAt < CURATION_INTERVAL_MS) return false;
   const previous = schedule.previousSessionStartAt;
-  return typeof previous === 'number' && now - previous >= SESSION_IDLE_MS;
+  if (typeof previous !== 'number' || now - previous < SESSION_IDLE_MS) return false;
+  const active = schedule.activeSessions ?? {};
+  return Object.keys(active).every((sessionId) => sessionId === currentSessionId);
 }
 
 /** Records that a curation pass ran now. */
