@@ -24,36 +24,36 @@ function stateOf(point: string, omcJev: string, extra: Record<string, string> = 
 describe('OMC_JEV=off: the master switch is the exact value by default, and ignores case with OMC_JEV_SESSION_STRICT=1', () => {
   it.each(['OFF', 'Off'])('released: OMC_JEV=%s is no master switch, so the profile point stays in shadow', (value) => {
     expect(parseJevCore({ TYPESAFE_API_KEY: 'test-key', OMC_JEV: value, OMC_JEV_PROFILE: 'all-shadow' } as NodeJS.ProcessEnv).masterOff).toBe(false);
-    expect(stateOf('task-size', value, { OMC_JEV_PROFILE: 'all-shadow' })).toBe('shadow');
+    expect(stateOf('model-routing', value, { OMC_JEV_PROFILE: 'all-shadow' })).toBe('shadow');
   });
 
   it.each(['OFF', 'Off'])('strict: OMC_JEV=%s is the master switch and withdraws the profile points', (value) => {
     const extra = { OMC_JEV_PROFILE: 'all-shadow', ...STRICT };
     expect(parseJevCore({ TYPESAFE_API_KEY: 'test-key', OMC_JEV: value, ...extra } as NodeJS.ProcessEnv).masterOff).toBe(true);
-    expect(stateOf('task-size', value, extra)).toBe('off');
+    expect(stateOf('model-routing', value, extra)).toBe('off');
   });
 });
 
 describe('an OMC_JEV entry takes only the modifiers active, shadow and off with OMC_JEV_SESSION_STRICT=1', () => {
-  it.each(['task-size:disabled', 'task-size:false', 'task-size:on'])('released: %s is a plain entry, so the point is in shadow', (value) => {
-    expect(stateOf('task-size', value)).toBe('shadow');
+  it.each(['model-routing:disabled', 'model-routing:false', 'model-routing:on'])('released: %s is a plain entry, so the point is in shadow', (value) => {
+    expect(stateOf('model-routing', value)).toBe('shadow');
   });
 
-  it.each(['task-size:disabled', 'task-size:false', 'task-size:on'])('strict: %s is ignored, so the point stays off', (value) => {
-    expect(stateOf('task-size', value, STRICT)).toBe('off');
+  it.each(['model-routing:disabled', 'model-routing:false', 'model-routing:on'])('strict: %s is ignored, so the point stays off', (value) => {
+    expect(stateOf('model-routing', value, STRICT)).toBe('off');
   });
 
   it('released: all:false opts the points in, as shadow', () => {
-    expect(stateOf('task-size', 'all:false')).toBe('shadow');
+    expect(stateOf('model-routing', 'all:false')).toBe('shadow');
   });
 
   it('strict: all:false is ignored, so the wildcard does not opt the points in', () => {
-    expect(stateOf('task-size', 'all:false', STRICT)).toBe('off');
+    expect(stateOf('model-routing', 'all:false', STRICT)).toBe('off');
   });
 
   it.each(READINGS)('the active and shadow modifiers ignore case in both readings (%j)', (extra) => {
-    expect(stateOf('task-size', 'task-size:Active', extra)).toBe('active');
-    expect(stateOf('task-size', 'task-size:SHADOW', extra)).toBe('shadow');
+    expect(stateOf('model-routing', 'model-routing:Active', extra)).toBe('active');
+    expect(stateOf('model-routing', 'model-routing:SHADOW', extra)).toBe('shadow');
   });
 });
 
@@ -61,21 +61,21 @@ describe('a later OMC_JEV entry of a name replaces the activation an earlier one
   it.each([
     ['all:active,all:shadow', 'active', 'shadow'],
     ['all:active,all', 'active', 'shadow'],
-    ['task-size:active,task-size', 'active', 'shadow'],
-    ['task-size:active,task-size:shadow,task-size', 'active', 'shadow'],
-  ])('OMC_JEV=%s: task-size is %s as released and %s with OMC_JEV_SESSION_STRICT=1', (omcJev, released, strict) => {
-    expect(stateOf('task-size', omcJev)).toBe(released);
-    expect(stateOf('task-size', omcJev, STRICT)).toBe(strict);
+    ['model-routing:active,model-routing', 'active', 'shadow'],
+    ['model-routing:active,model-routing:shadow,model-routing', 'active', 'shadow'],
+  ])('OMC_JEV=%s: model-routing is %s as released and %s with OMC_JEV_SESSION_STRICT=1', (omcJev, released, strict) => {
+    expect(stateOf('model-routing', omcJev)).toBe(released);
+    expect(stateOf('model-routing', omcJev, STRICT)).toBe(strict);
   });
 
   it.each(READINGS)('an active entry that comes last still activates in both readings (%j)', (extra) => {
-    expect(stateOf('task-size', 'all:shadow,all:active', extra)).toBe('active');
-    expect(stateOf('task-size', 'task-size:shadow,task-size:active', extra)).toBe('active');
+    expect(stateOf('model-routing', 'all:shadow,all:active', extra)).toBe('active');
+    expect(stateOf('model-routing', 'model-routing:shadow,model-routing:active', extra)).toBe('active');
   });
 });
 
 describe('OMC_JEV=compaction:active: the removed compaction point is an unknown name, so no point of the registry turns on', () => {
-  it.each(['task-size', 'model-routing', 'skill-trigger', 'loop-continuation'])('keeps %s off', (point) => {
+  it.each(['model-routing', 'session-routing', 'delegation'])('keeps %s off', (point) => {
     expect(stateOf(point, 'compaction:active')).toBe('off');
   });
 
