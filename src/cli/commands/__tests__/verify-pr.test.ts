@@ -202,6 +202,38 @@ describe('omc verify-pr host round through the command tree (fake gh)', () => {
       restoreHome();
     }
   });
+
+  it('scan passes secret-like text in logs/ with a warning, and refuses the same text outside logs/', async () => {
+    const origin = makeOrigin(root);
+    const restoreHome = redirectClone(origin);
+    try {
+      setGhRules(binDir, [
+        { match: 'pr view', stdout: prViewJson(origin) },
+        { match: 'api user', stdout: 'alice\n' },
+        { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
+        { match: 'issues/7/comments', stdout: '11\n' },
+      ]);
+      const contextPath = join(root, 'context.json');
+      expect(await run(['prepare', '7', '--repo', 'octo/repo', '--execution', 'host', '--trust-pr-head', '--context-out', contextPath])).toBe(0);
+      const roundDir = logs.find((line) => line.startsWith('round: '))?.slice('round: '.length) ?? '';
+      expect(roundDir).not.toBe('');
+      // The command's output is written to logs/, where a secret-like token is only a warning.
+      expect(await run(['exec', roundDir, '--', 'node', '-e', "process.stdout.write('token sk-ant-abcdef1234567890XYZ leaked')"])).toBe(0);
+      logs = [];
+      expect(await run(['scan', roundDir, '--context', contextPath])).toBe(0);
+      expect(logs).toEqual([`warning: secret-like text in ${join('logs', 'exec-1.log')}; logs are not posted`]);
+
+      writeFileSync(join(roundDir, 'report.md'), 'token sk-ant-abcdef1234567890XYZ leaked\n');
+      logs = [];
+      expect(await run(['scan', roundDir, '--context', contextPath])).toBe(1);
+      expect(logs).toEqual([
+        'secret-like text in report.md',
+        `warning: secret-like text in ${join('logs', 'exec-1.log')}; logs are not posted`,
+      ]);
+    } finally {
+      restoreHome();
+    }
+  });
 });
 
 describe('omc verify-pr round through the command tree (container, fake docker and gh)', () => {
