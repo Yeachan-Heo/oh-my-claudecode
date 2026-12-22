@@ -3,9 +3,9 @@
 /**
  * PostToolUse warning about repeated successful tool calls and call cycles.
  *
- * Opt-in (OMC_JEV_LOOP_WARNING=1, or OMC_LOOP_GUARD=warn|stop; off by default). The plugin's hooks do not register this file:
- * post-tool-verifier.mjs calls processCall for the same calls. Registering this file as a second PostToolUse hook counts each
- * call twice. When enabled, a PostToolUse
+ * Opt-in (OMC_JEV_LOOP_WARNING=1, or OMC_LOOP_GUARD=warn|stop; off by default). The file is not a hook and has no entry point:
+ * post-tool-verifier.mjs calls processCall once for each PostToolUse call. A PostToolUse command that runs this file does
+ * nothing, so a registration left over from older docs adds no second count. When enabled, a PostToolUse
  * call whose (tool name, tool input) signature and normalized response repeat
  * in a row warns the agent that it may be in a loop; a cycle of 2-6 call
  * signatures repeating in short succession warns too. The hook is advisory
@@ -486,16 +486,3 @@ export async function main(argv, stdin, env = process.env) {
   return 0;
 }
 
-/* istanbul ignore next */
-if (process.argv[1] && /tool-loop-warning\.mjs$/.test(process.argv[1])) {
-  let stdin = '';
-  try {
-    stdin = readFileSync(0, 'utf8');
-  } catch {
-    // closed stdin: an empty input, the JSON error path
-  }
-  main(process.argv.slice(2), stdin).then(
-    (code) => process.exit(code),
-    () => process.exit(0), // fail-open
-  );
-}

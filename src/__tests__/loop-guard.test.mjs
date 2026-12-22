@@ -251,4 +251,27 @@ describe('loop guard in PostToolUse (OMC_LOOP_GUARD=warn)', () => {
     expect(contextOf(outs[1])).not.toContain('[loop warning]');
     expect(contextOf(outs[2])).toContain('[loop warning]');
   }, LONG);
+
+  it('a PostToolUse command running tool-loop-warning.mjs next to the verifier adds no second count', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'warn' };
+    const registered = join(ROOT, 'scripts', 'tool-loop-warning.mjs');
+    const post = (index) => {
+      const input = {
+        hook_event_name: 'PostToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'ls' },
+        tool_response: 'same-listing',
+        tool_use_id: `tu-${index}`,
+        session_id: 's1',
+        cwd: dirs.cwd,
+      };
+      // both run for one call, as Claude Code runs every matching PostToolUse hook
+      expect(runHook(registered, dirs, env, input).stdout.trim()).toBe('');
+      return runHook(POST_TOOL, dirs, env, input).out;
+    };
+    const outs = [1, 2, 3].map(post);
+    expect(contextOf(outs[1])).not.toContain('[loop warning]');
+    expect(contextOf(outs[2]).split('[loop warning]')).toHaveLength(2);
+  }, LONG);
 });
