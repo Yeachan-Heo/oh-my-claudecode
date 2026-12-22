@@ -571,6 +571,7 @@ describe('tool policy hook: review fixes', () => {
     expect(decisionOf(callTool('Bash', { command: 'bash -euo pipefail <<< "sudo ls"' }))).toBe('deny');
     expect(decisionOf(callTool('Bash', { command: "bash -es skrypt.sh <<'EOF'\nsudo ls\nEOF" }))).toBe('deny');
     expect(decisionOf(callTool('Bash', { command: "bash /dev/stdin <<'EOF'\nsudo ls\nEOF" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash /proc/self/fd/0 <<'EOF'\nsudo ls\nEOF" }))).toBe('deny');
     expect(decisionOf(callTool('Bash', { command: "bash $OPTS <<'EOF'\nsudo ls\nEOF" }))).toBe('deny');
     // The here-document of cat is its data; bash -euo pipefail runs the script named after the option value.
     expect(decisionOf(callTool('Bash', { command: "cat <<'EOF'\nsudo ls\nEOF\nbash -euo pipefail skrypt.sh" }))).toBe('allow');
