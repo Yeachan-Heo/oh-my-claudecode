@@ -15,7 +15,8 @@ import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../config/models.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
-import { resolveDefaultWorkerModel } from '../team/model-contract.js';
+import { isLiteralSafeBatchPath } from '../team/cli-detection.js';
+import { resolveCliBinaryPath, resolveDefaultWorkerModel } from '../team/model-contract.js';
 import { getRuntimePackageVersion } from './version.js';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -68,10 +69,11 @@ export function codexDiscoveryTimeoutMs(): number {
 /** Asks the codex app-server for its models and the account state. Resolves on every outcome; never rejects. */
 export async function discoverCodexModels(options: CodexDiscoveryOptions = {}): Promise<CodexModelDiscovery> {
   const timeoutMs = options.timeoutMs ?? codexDiscoveryTimeoutMs();
-  const child: AppServer = spawn(options.binary ?? 'codex', ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] });
-  const client = new AppServerClient(child);
+  let child: AppServer | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    child = spawnAppServer(options.binary ?? defaultCodexBinary());
+    const client = new AppServerClient(child);
     await spawned(child);
     const limit = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new TimeoutError()), timeoutMs);
@@ -81,7 +83,7 @@ export async function discoverCodexModels(options: CodexDiscoveryOptions = {}): 
     return failed(error, timeoutMs);
   } finally {
     clearTimeout(timer);
-    await stop(child);
+    if (child) await stop(child);
   }
 }
 
@@ -94,6 +96,27 @@ export function codexDefaultModel(defaults?: ExternalModelsDefaults): string {
 export function codexModelListed(discovery: CodexModelDiscovery, model: string): boolean | null {
   if (discovery.reason !== undefined) return null;
   return discovery.models.some((entry) => entry.id === model);
+}
+
+/** The codex binary when the caller names none. On Windows a bare name does not reach codex.cmd, the npm shim, so the PATH lookup picks it. */
+function defaultCodexBinary(): string {
+  return process.platform === 'win32' ? resolveCliBinaryPath('codex') : 'codex';
+}
+
+/**
+ * Starts `<binary> app-server`. On Windows a .cmd or .bat shim runs through COMSPEC, as model-contract and cli-detection run it,
+ * because Node cannot spawn a batch file without a shell. Throws synchronously when the spawn is refused.
+ */
+function spawnAppServer(binary: string): AppServer {
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
+    if (!isLiteralSafeBatchPath(binary)) throw new Error('codex shim path is not literal-safe');
+    return spawn(process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', `""${binary}" app-server"`], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    });
+  }
+  return spawn(binary, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] });
 }
 
 function spawned(child: AppServer): Promise<void> {
@@ -163,14 +186,39 @@ function failed(error: unknown, timeoutMs: number): CodexModelDiscovery {
 function stop(child: AppServer): Promise<void> {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
-    const force = setTimeout(() => child.kill('SIGKILL'), STOP_GRACE_MS);
+    const force = setTimeout(() => terminate(child, 'SIGKILL'), STOP_GRACE_MS);
     child.once('exit', () => {
       clearTimeout(force);
       resolve();
     });
     child.stdin.end();
-    child.kill('SIGTERM');
+    terminate(child, 'SIGTERM');
   });
+}
+
+/** Signals the app-server. On Windows it signals the whole tree (taskkill /T), since a killed cmd.exe leaves its node child running. */
+function terminate(child: AppServer, signal: NodeJS.Signals): void {
+  const fallback = (): void => {
+    try {
+      child.kill(signal);
+    } catch {
+      // already exited
+    }
+  };
+  if (process.platform !== 'win32' || child.pid === undefined) {
+    fallback();
+    return;
+  }
+  try {
+    const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    killer.on('error', fallback);
+    killer.on('exit', (code) => {
+      if (code !== 0) fallback();
+    });
+    killer.unref();
+  } catch {
+    fallback();
+  }
 }
 
 class AppServerClient {

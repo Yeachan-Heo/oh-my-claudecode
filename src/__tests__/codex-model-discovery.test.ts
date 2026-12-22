@@ -1,7 +1,7 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { codexModelListed, discoverCodexModels } from '../lib/codex-model-discovery.js';
 
 // Fake `codex app-server`: one JSON object per line on stdin and stdout. It refuses every method before `initialize`.
@@ -151,5 +151,81 @@ describe.skipIf(isWindows)('codex model discovery', () => {
     process.env.PATH = empty;
     const missing = await discoverCodexModels();
     expect(codexModelListed(missing, 'gpt-5.3-codex')).toBeNull();
+  });
+
+  it('starts a .cmd shim through COMSPEC on Windows, and stops its whole tree with taskkill', async () => {
+    const cmdArgs = join(dir, 'cmd-args.txt');
+    const taskkillArgs = join(dir, 'taskkill-args.txt');
+    const taskkillBin = join(dir, 'taskkill-bin');
+    const fakeCmd = join(dir, 'fake-cmd');
+    mkdirSync(taskkillBin);
+    // Stands in for cmd.exe: records its arguments, then runs the stub the way the shim would.
+    writeFileSync(fakeCmd, `#!/bin/sh\nprintf '%s\\n' "$@" > "${cmdArgs}"\nexec "${join(bin, 'codex')}"\n`, { mode: 0o755 });
+    // Stands in for taskkill: records its arguments, then kills the pid it is given.
+    writeFileSync(join(taskkillBin, 'taskkill'), `#!/bin/sh\nprintf '%s\\n' "$@" >> "${taskkillArgs}"\nkill -KILL "$2"\n`, { mode: 0o755 });
+    process.env.PATH = `${taskkillBin}${delimiter}${process.env.PATH ?? ''}`;
+    process.env.COMSPEC = fakeCmd;
+    process.env.STUB_MODE = 'list';
+
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    let result: Awaited<ReturnType<typeof discoverCodexModels>>;
+    try {
+      result = await discoverCodexModels({ binary: 'C:\\omc\\codex.cmd' });
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+
+    expect(result).toEqual({ models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }], entitlement: 'unverified' });
+    expect(readFileSync(cmdArgs, 'utf8').split('\n')).toEqual(['/d', '/s', '/c', '""C:\\omc\\codex.cmd" app-server"', '']);
+    expect(readFileSync(taskkillArgs, 'utf8')).toMatch(/\/T\n\/F\n/);
+  });
+
+  it('resolves with reason error, and never rejects, when spawn throws synchronously', async () => {
+    // A NUL byte in the file name makes spawn throw before it starts a process.
+    const result = await discoverCodexModels({ binary: 'codex\0bad' });
+
+    expect(result).toMatchObject({ models: [], entitlement: 'unverified', reason: 'error' });
+  });
+
+  it('reaches the codex list through the CLI: models discover always, config --validate only with OMC_CODEX_DISCOVERY=1', async () => {
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    process.env.STUB_MODE = 'list';
+    const logs: string[] = [];
+    const printed = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    });
+    try {
+      const { buildProgram } = await import('../cli/index.js');
+      const run = (...args: string[]) => buildProgram().parseAsync(['node', 'omc', ...args], { from: 'node' });
+
+      await run('models', 'discover', 'codex', '--json');
+      expect(JSON.parse(logs[logs.length - 1])).toMatchObject({
+        provider: 'codex',
+        entitlement: 'unverified',
+        models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }],
+      });
+      expect(process.exitCode).toBe(0);
+
+      rmSync(log, { force: true });
+      logs.length = 0;
+      await run('config', '--validate');
+      expect(existsSync(log)).toBe(false);
+      expect(logs.join('\n')).not.toContain('codex model');
+
+      process.env.OMC_CODEX_DISCOVERY = '1';
+      logs.length = 0;
+      await run('config', '--validate');
+      expect(readFileSync(log, 'utf8')).toContain('method model/list');
+      expect(logs.join('\n')).not.toContain('codex model');
+
+      process.env.STUB_MODE = 'unauthorized';
+      logs.length = 0;
+      await run('config', '--validate');
+      expect(logs.join('\n')).toContain('codex model list unavailable (unauthorized)');
+    } finally {
+      printed.mockRestore();
+      process.exitCode = undefined;
+    }
   });
 });
