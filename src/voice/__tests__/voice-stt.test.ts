@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { createServer, type Server } from "http";
 import type { AddressInfo } from "net";
 import { tmpdir } from "os";
@@ -54,6 +54,34 @@ describe("transcribe", () => {
     const env = { ...process.env, OMC_VOICE_STT_CMD: fakeRecognizer("sleep 5") };
 
     await expect(transcribe(audio, { env, timeoutMs: 300 })).rejects.toThrow(/time limit/);
+  });
+
+  it("stops a recognizer that prints past the output limit", async () => {
+    const env = { ...process.env, OMC_VOICE_STT_CMD: fakeRecognizer("while true; do echo spam; done") };
+
+    await expect(transcribe(audio, { env })).rejects.toThrow(/printed more than/);
+  });
+
+  it("stops the whole process tree of a recognizer past the time limit", async () => {
+    const marker = join(dir, "late");
+    const env = { ...process.env, OMC_VOICE_STT_CMD: fakeRecognizer(`(sleep 1; touch "${marker}") &\nsleep 30`) };
+
+    await expect(transcribe(audio, { env, timeoutMs: 300 })).rejects.toThrow(/time limit/);
+    // The grandchild would create the marker after one second if it were still running.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("fails on an endpoint response past the size limit", async () => {
+    server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ text: "x".repeat(2 * 1024 * 1024) }));
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    const env = { ...process.env, OMC_VOICE_STT_URL: `http://127.0.0.1:${port}/v1/audio/transcriptions` };
+
+    await expect(transcribe(audio, { env })).rejects.toThrow(/answered more than/);
   });
 
   it("posts the audio to an OpenAI-compatible endpoint with the key as bearer token", async () => {
