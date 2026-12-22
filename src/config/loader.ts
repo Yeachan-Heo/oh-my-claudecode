@@ -803,11 +803,11 @@ function roleRecordOf(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * A role's `account` is the CLI home of the provider the user set it for. When the project file moves that role to another provider
+ * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, or the environment) moves that role to another provider
  * and sets no account of its own, the inherited account would name a home variable the new provider does not have. It is dropped from
- * the user layer here, so the project layer alone decides the role. A user layer without such a role is returned unchanged.
+ * the layer it is given, so the later layer alone decides the role. A layer without such a role is returned unchanged.
  */
-function dropAccountsOfChangedProviders(userConfig: PluginConfig, projectConfig: PluginConfig | null): PluginConfig {
+function dropAccountsOfChangedProviders(userConfig: PluginConfig, projectConfig: Partial<PluginConfig> | null): PluginConfig {
   const userRouting = roleRecordOf((userConfig.team as Record<string, unknown> | undefined)?.roleRouting);
   const projectRouting = roleRecordOf((projectConfig?.team as Record<string, unknown> | undefined)?.roleRouting);
   if (!userRouting || !projectRouting) return userConfig;
@@ -975,7 +975,7 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // Merge environment variables (highest precedence); environment has no workflow
   // profile inputs and therefore cannot define or replace profiles.
   const envConfig = loadEnvConfig();
-  config = deepMerge(config, envConfig);
+  config = deepMerge(dropAccountsOfChangedProviders(config, envConfig), envConfig);
 
   // Auto-enable forceInherit for non-standard providers (issues #1201, #1025)
   // Only auto-enable if user hasn't explicitly set it via config or env var.

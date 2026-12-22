@@ -32,10 +32,10 @@ const { spawn, spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
-const { dirname, join } = require('node:path');
+const { dirname, join, resolve } = require('node:path');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
 const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv } = require('./lib/env.cjs');
-const { subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
+const { isInlineJson, settingsArgValues, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -537,6 +537,37 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       const refusal = subscriptionSettingsRefusal({ configDir, projectDir: gitCwd, settingsArgs: finalArgs });
       if (refusal) refuse(refusal, RESULT.ABORTED_BAD_CONFIG, 2);
     }
+    // The guard hook of this worker, in a copy of its settings (the account marker sits in the hook command only). The caller's own --settings
+    // stays in the copy: claude keeps the last --settings, so the copy replaces every one of the arguments and carries their last value.
+    const callerValues = settingsArgValues(finalArgs);
+    let callerSettings = {};
+    if (callerValues.length > 0) {
+      const value = callerValues[callerValues.length - 1];
+      try {
+        callerSettings = isInlineJson(value) ? JSON.parse(value) : JSON.parse(readFileSync(resolve(gitCwd, value), 'utf8'));
+      } catch (e) {
+        refuse(`the --settings of the arguments cannot be read for the account guard (${(e && e.code) || 'invalid JSON'})`, RESULT.ABORTED_BAD_CONFIG, 2);
+      }
+    }
+    const copyDir = statePath(profile, env, 'worker-settings');
+    const copyFile = join(copyDir, `worker-account-${Date.now()}-${randomUUID().slice(0, 8)}.json`);
+    const copyInTree = settingsLib.unignoredInWorkTree([copyFile], gitCwd);
+    if (copyInTree) refuse(`the state directory ${copyDir} lies inside the work tree ${copyInTree} and git does not ignore it there, so the settings copy could be committed; keep the state directory outside the work tree or ignored by git`, RESULT.ABORTED_BAD_CONFIG, 2);
+    mkdirSync(copyDir, { recursive: true, mode: 0o700 });
+    settingsLib.sweepCopies(copyDir);
+    settingsLib.writeSettingsCopy(copyFile, settingsLib.accountWorkerSettings(callerSettings, join(__dirname, 'provider-bash-guard.cjs'), accountsStateDir));
+    const withoutSettings = (args) => {
+      const end = args.indexOf('--');
+      const head = end < 0 ? args : args.slice(0, end);
+      const kept = [];
+      for (let i = 0; i < head.length; i += 1) {
+        if (head[i] === '--settings') { i += 1; continue; }
+        if (head[i].startsWith('--settings=')) continue;
+        kept.push(head[i]);
+      }
+      return end < 0 ? kept : [...kept, ...args.slice(end)];
+    };
+    finalArgs = withSettings(withoutSettings(finalArgs), copyFile);
     const taken = takeAccount();
     if (!taken.ok) refuse(taken.message, taken.result, 3);
     poolEnv.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';

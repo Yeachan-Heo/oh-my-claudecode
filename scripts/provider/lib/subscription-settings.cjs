@@ -80,4 +80,4 @@ function subscriptionSettingsRefusal({ configDir, projectDir, settingsArgs }) {
   return null;
 }
 
-module.exports = { subscriptionSettingsRefusal, isInlineJson };
+module.exports = { subscriptionSettingsRefusal, settingsArgValues, isInlineJson };

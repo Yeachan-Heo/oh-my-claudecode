@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
-import { dirname, join, resolve } from 'path';
+import { dirname, join, normalize, resolve } from 'path';
 import { isDeepStrictEqual } from 'util';
 
 import { getClaudeConfigDir } from '../utils/config-dir.js';
@@ -78,7 +78,8 @@ function getUnifiedMcpRegistryStatePathCandidates(): string[] {
  * `omc launch` unsets CLAUDE_CONFIG_DIR for this dir.
  */
 export function isDefaultClaudeConfigDirPath(configDir: string): boolean {
-  return configDir === join(homedir(), '.claude');
+  // A trailing separator names the same directory (getClaudeConfigDir strips it too).
+  return normalize(configDir).replace(/[\\/]+$/, '') === join(homedir(), '.claude');
 }
 
 /**

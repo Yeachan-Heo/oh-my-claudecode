@@ -104,6 +104,20 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
   };
   const keyFile = (value) => fakeKeyFile(join(tmp.dir, `keys-${++counter}`), value);
 
+  it('keeps the own --settings of the caller in the account guard copy and passes one --settings', () => {
+    const f = fixture([account('a', { file: keyFile('FAKE-KEY-A-0123456789') })]);
+    const lead = { ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state, ANTHROPIC_CUSTOM_HEADERS: 'x-omc-accounts-token: client-token-0123' };
+    const own = { permissions: { deny: ['Bash(rm -rf /)'] } };
+    const r = f.run(lead, ['--model', 'opus', '--settings', JSON.stringify(own)]);
+    expect(r.status, r.stderr).toBe(0);
+    const seen = f.seen();
+    expect(seen.argv.filter((arg) => arg === '--settings')).toHaveLength(1);
+    const copy = JSON.parse(readFileSync(seen.argv[seen.argv.indexOf('--settings') + 1], 'utf8'));
+    expect(copy.permissions).toEqual(own.permissions);
+    expect(copy.hooks.PreToolUse).toHaveLength(1);
+    expect(copy.hooks.PreToolUse[0].hooks[0].command).toContain('OMC_ACCOUNT_POOL=anthropic');
+  });
+
   it('takes the lease of the account with the fewest leases, passes the lead gateway keys, gives no provider restrictions, and releases the lease at the end', () => {
     const f = fixture([account('a', { file: keyFile('FAKE-KEY-A-0123456789') }), account('b', { file: keyFile('FAKE-KEY-B-0123456789') })]);
     // Another worker holds account a.
@@ -114,7 +128,17 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
     expect(r.called).toBe(true);
     const seen = f.seen();
     // No provider role: no provider settings, no provider marker, no shim directory in PATH.
-    expect(seen.argv).not.toContain('--settings');
+    // The one --settings is the copy of the account guard: its hook carries the account marker and the accounts directory, and no address or token.
+    expect(seen.argv.filter((arg) => arg === '--settings')).toHaveLength(1);
+    const guardCopy = readFileSync(seen.argv[seen.argv.indexOf('--settings') + 1], 'utf8');
+    const copy = JSON.parse(guardCopy);
+    expect(copy.env).toBeUndefined();
+    expect(copy.apiKeyHelper).toBeUndefined();
+    expect(copy.hooks.PreToolUse).toHaveLength(1);
+    expect(copy.hooks.PreToolUse[0].hooks[0].command).toContain('OMC_ACCOUNT_POOL=anthropic');
+    expect(copy.hooks.PreToolUse[0].hooks[0].command).toContain('OMC_ACCOUNTS_STATE_DIR=');
+    expect(guardCopy).not.toContain(lead.ANTHROPIC_BASE_URL);
+    expect(guardCopy).not.toContain('client-token-0123');
     expect(seen.env.OMC_PROVIDER).toBeNull();
     expect(seen.path.startsWith(join(f.dir, 'cfg', 'state', 'shims-worker'))).toBe(false);
     // The gateway keys of the lead arrive unchanged; the child holds no account token and the scrub switch is on.

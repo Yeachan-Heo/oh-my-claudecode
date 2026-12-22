@@ -552,6 +552,17 @@ describe("team.roleRouting (Option E)", () => {
     process.chdir(tempDir);
   };
 
+  it("drops the account of a role that OMC_TEAM_ROLE_OVERRIDES moves to another provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-env-moved-"));
+    try {
+      writeAccountLayers(tempDir, { provider: "codex" });
+      process.env.OMC_TEAM_ROLE_OVERRIDES = JSON.stringify({ critic: { provider: "gemini" } });
+      expect(loadConfig().team?.roleRouting?.critic).toEqual({ provider: "gemini" });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("drops the user's account of a role that the project moves to another provider", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-moved-"));
     try {
