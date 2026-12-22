@@ -9,7 +9,7 @@ Load this file when a PR needs screenshots or logs as evidence. The upload is do
 - Evidence files stay in an untracked directory of the project or in the OMC state directory. The script refuses any other location, a file under a dot directory of the project unless it lies in the OMC state directory (the default one is `<project>/.omc`), and a symlink whose target leaves those places. A link must keep the extension of its name. The OMC state directory must not hold the project or the home directory. Never commit screenshots, logs with secrets, cookies or tokens.
 - Attach files through the GitHub web upload only. Do not use GitHub Releases or any external file host.
 - The upload needs a logged-in github.com browser session. A token from `gh` is not enough: GitHub's attachment endpoints accept the web session cookie.
-- Text files (`.txt`, `.log`, `.md`, `.json`) are masked for secrets before they leave the machine. The text is read as UTF-8, or as UTF-16 with a byte order mark. Text with NUL bytes and no byte order mark, or text that is not valid UTF-8, is refused, so nothing unmasked leaves the machine. A file larger than 25 MiB is refused.
+- Text files (`.txt`, `.log`, `.md`, `.json`) are masked for secrets before they leave the machine. The text is read as UTF-8, or as UTF-16 with a byte order mark. Text with NUL bytes and no byte order mark, text with NUL characters after decoding (UTF-32 with a byte order mark is one), or text that is not valid UTF-8, is refused, so nothing unmasked leaves the machine. A UTF-16 file with ASCII appended to it is refused when that ASCII holds a secret the mask recognizes; other appended ASCII is not recovered, so keep a log in one encoding. A file larger than 25 MiB is refused.
 - Images cannot be scanned. Open each image with the Read tool first, check it, then pass `--reviewed`. Without it the script refuses. The content must start with the signature of its extension (PNG, JPEG, GIF or WEBP).
 - When the web session is missing, keep the local evidence paths in the PR body, name the blocker there and in the report, and stop. Do not work around it.
 
@@ -46,6 +46,8 @@ Stdout has one line per uploaded file: the attachment URL `https://github.com/us
 
 ## After a failure
 
-The files are sent one at a time, and each one's line is written to stdout when it is done. After exit code 1, the files with a line on stdout are uploaded: do not send them again. The file that failed may already have reached the storage without an asset URL, so repeat the command with the files after the last printed line, starting with the failed one. Do not repeat the whole list.
+The files are sent one at a time, and each one's line is written to stdout when it is done. After exit code 1, the files with a line on stdout are uploaded: do not send them again. The file that failed may already have reached the storage without an asset URL, so repeat the command with the files after the last printed line, starting with the failed one. Do not repeat the whole list. The exception is the URL-form failure below.
+
+If stderr says `the asset finish gave no user-attachments URL`, the finish request succeeded and GitHub answered with an address of another form, which is not verified. Do not repeat the command: the failed file and the files after it are not sent again, because each repeat stores another asset with the same unusable answer. Keep the local paths in the PR body, name the blocker and the href shape from the stderr line (origin and path, without the query) in the report, and stop.
 
 Cookies, CSRF tokens and form fields are never printed. When a command fails, report the exit code and the one-line reason, not the output of a request.

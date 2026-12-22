@@ -7,7 +7,7 @@
  *   OMC_PR_EVIDENCE_UPLOAD=1 OMC_GH_WEB_COOKIE_FILE=<cookie file> node scripts/pr-evidence-upload.mjs <pr-url> <file>... [--reviewed]
  *
  * Exit codes: 0 uploaded; 1 failed (usage, network, unexpected answer, no web session, a file outside the project and the OMC
- * state directory, a file under a dot directory of the project, a file that is not a regular file or is too large, an image whose content does not match its extension, text that is neither UTF-8 nor UTF-16 with a byte order mark); 2 the switch is off; 3 an image was not marked --reviewed; 4 the
+ * state directory, a file under a dot directory of the project, a file that is not a regular file or is too large, an image whose content does not match its extension, text that is neither UTF-8 nor UTF-16 with a byte order mark, or holds NUL characters after decoding); 2 the switch is off; 3 an image was not marked --reviewed; 4 the
  * cookie file is readable by others than its owner.
  *
  * A file must lie inside the project (the working directory) or the OMC state directory. Its real path is checked, so a symlink
@@ -134,14 +134,21 @@ function readEvidence(path, real, reviewed) {
   return { name, type: IMAGE_TYPES.get(extension), bytes: raw };
 }
 
-// The text of a file: UTF-8, or UTF-16 with a byte order mark (Windows PowerShell's `>` writes UTF-16LE). Other text with NUL bytes, and
-// text that is not valid UTF-8, is refused, so the masking reads every character of what it sends.
+// The text of a file: UTF-8, or UTF-16 with a byte order mark (Windows PowerShell's `>` writes UTF-16LE). Text with NUL bytes and no
+// byte order mark is refused. UTF-32 with a byte order mark starts like UTF-16LE and decodes to text with NUL characters between the
+// letters, so decoded text with a NUL character is refused too. Text that is not valid UTF-8 is refused. The masking reads every
+// character of what it sends. ASCII bytes appended to a UTF-16 file decode to other characters, so the bytes are checked too: a secret
+// the mask recognizes in them refuses the file.
 function decodeText(raw, name) {
   if (startsWith(raw, UTF16LE_BOM) || startsWith(raw, UTF16BE_BOM)) {
     const body = Buffer.from(raw.subarray(2));
     if (body.length % 2 !== 0) throw fail(EXIT.failed, `${name}: the UTF-16 text has an odd number of bytes`);
     if (startsWith(raw, UTF16BE_BOM)) body.swap16();
-    return body.toString('utf16le');
+    const text = body.toString('utf16le');
+    if (text.includes('\0')) throw fail(EXIT.failed, `${name}: the text has NUL characters after decoding (UTF-32 is not supported)`);
+    const bytes = raw.toString('latin1');
+    if (maskSecrets(bytes) !== bytes) throw fail(EXIT.failed, `${name}: the text mixes UTF-16 with ASCII that holds a secret`);
+    return text;
   }
   if (raw.includes(0)) throw fail(EXIT.failed, `${name}: the text has NUL bytes and no UTF-16 byte order mark`);
   try {
@@ -193,11 +200,12 @@ function assertStateRoot(stateRoot, project) {
   }
 }
 
-// The reason of a failure for stderr. Only our own messages carry text; any other error reports its name or the code of its cause,
-// since a fetch error can quote a header value, such as the cookie.
+// The reason of a failure for stderr. Only our own messages carry text; any other error reports the system code (of the error or of its
+// cause) or else its name, since a fetch error can quote a header value, such as the cookie.
 function reason(error) {
   if (error instanceof UploadFailure) return error.message;
-  return `unexpected ${error?.cause?.code ?? error?.name ?? 'error'}`;
+  const code = [error?.cause?.code, error?.code].find((value) => typeof value === 'string' && /^[A-Z][A-Z0-9_]*$/.test(value));
+  return `unexpected ${code ?? error?.name ?? 'error'}`;
 }
 
 // The cookie file holds one line: the cookie pairs, or a copied `Cookie:` header line with its name. Any permission broader than 0600 is
@@ -321,6 +329,17 @@ async function sendBytes(base, policy, file) {
   if (!response.ok) throw fail(EXIT.failed, `the upload answered ${response.status}`);
 }
 
+// The shape of an href that is not an asset URL, for the report: its origin and path, never its query or fragment.
+function hrefShape(href) {
+  if (typeof href !== 'string') return 'no href';
+  try {
+    const url = new URL(href);
+    return `${url.origin}${url.pathname}`.slice(0, 200);
+  } catch {
+    return 'not a URL';
+  }
+}
+
 async function finishAsset(base, jar, context, policy) {
   const response = await github(base, jar, `/upload/assets/${encodeURIComponent(policy.asset.id)}`, {
     method: 'PUT',
@@ -335,7 +354,9 @@ async function finishAsset(base, jar, context, policy) {
   } catch {
     throw fail(EXIT.failed, 'the asset finish answer is not JSON');
   }
-  if (typeof href !== 'string' || !ASSET_URL.test(href)) throw fail(EXIT.failed, 'the asset finish gave no user-attachments URL');
+  if (typeof href !== 'string' || !ASSET_URL.test(href)) {
+    throw fail(EXIT.failed, `the asset finish gave no user-attachments URL (href: ${hrefShape(href)})`);
+  }
   return href;
 }
 

@@ -47,6 +47,9 @@ let aliasPath: string;
 let fakeImagePath: string;
 let cookieInProjectPath: string;
 let nulCookiePath: string;
+let cookieLinkPath: string;
+let utf32Path: string;
+let mixedPath: string;
 let stateDotPath: string;
 let page: string;
 let pageRedirect = false;
@@ -66,6 +69,8 @@ let pageStatus: number;
 // The policy request (1-based, counted per test) that answers 500, or null.
 let failOnPolicy: number | null;
 let policyCalls: number;
+// The href the asset finish answers with.
+let finishHref: string;
 
 function json(res: ServerResponse, status: number, value: unknown, headers: Record<string, string> = {}): void {
   res.writeHead(status, { 'content-type': 'application/json', ...headers });
@@ -134,7 +139,7 @@ function serve(req: IncomingMessage, res: ServerResponse): void {
         json(res, 422, {}, rotated);
         return;
       }
-      json(res, 200, { href: ASSET_URL }, rotated);
+      json(res, 200, { href: finishHref }, rotated);
       return;
     }
     res.writeHead(404).end();
@@ -219,6 +224,21 @@ beforeAll(async () => {
   mkdirSync(join(state, '.keys'));
   stateDotPath = join(state, '.keys', 'k.txt');
   writeFileSync(stateDotPath, 'STATE-DOT-FILE');
+  cookieLinkPath = join(project, 'session-link.txt');
+  symlinkSync(cookieInProjectPath, cookieLinkPath);
+  utf32Path = join(project, 'log32.txt');
+  const utf32 = [...text].flatMap((ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return [code & 0xff, (code >> 8) & 0xff, (code >> 16) & 0xff, (code >>> 24) & 0xff];
+  });
+  writeFileSync(utf32Path, Buffer.concat([Buffer.from([0xff, 0xfe, 0x00, 0x00]), Buffer.from(utf32)]));
+  mixedPath = join(project, 'mixed16.txt');
+  const appended = Buffer.from(`build token ${TOKEN}\n`, 'latin1');
+  writeFileSync(mixedPath, Buffer.concat([
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from('plain line\n', 'utf16le'),
+    appended.length % 2 ? Buffer.concat([appended, Buffer.from(' ')]) : appended,
+  ]));
 });
 
 afterAll(async () => {
@@ -237,6 +257,7 @@ beforeEach(() => {
   pageStatus = 200;
   failOnPolicy = null;
   policyCalls = 0;
+  finishHref = ASSET_URL;
 });
 
 describe('pr evidence upload', () => {
@@ -445,6 +466,24 @@ describe('pr evidence upload', () => {
     expect(uploaded).not.toContain('a=b');
   });
 
+  it('refuses UTF-32LE text with a byte order mark (exit 1) before any request, so its token is not sent', async () => {
+    const result = await run([`${base}/o/r/pull/1`, utf32Path]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('NUL characters after decoding');
+    expect(result.stderr).not.toContain(TOKEN);
+    expect(result.stdout).toBe('');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses UTF-16 text with ASCII appended that holds a secret (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, mixedPath]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('mixes UTF-16 with ASCII that holds a secret');
+    expect(result.stderr).not.toContain(TOKEN);
+    expect(result.stdout).toBe('');
+    expect(seen).toHaveLength(0);
+  });
+
   it('refuses text with NUL bytes and no byte order mark (exit 1) before any request', async () => {
     const result = await run([`${base}/o/r/pull/1`, nulPath]);
     expect(result.code).toBe(1);
@@ -481,6 +520,14 @@ describe('pr evidence upload', () => {
     expect(result.stderr).toContain('not an image');
     expect(result.stderr).not.toContain(TOKEN);
     expect(seen.some((s) => s.path === '/s3')).toBe(false);
+  });
+
+  it('refuses a link to the cookie file under another name (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, cookieLinkPath], { OMC_GH_WEB_COOKIE_FILE: cookieInProjectPath });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('cookie file cannot be uploaded');
+    expect(result.stderr).not.toContain('SESSION-SECRET-VALUE');
+    expect(seen).toHaveLength(0);
   });
 
   it('refuses the cookie file as evidence, even inside the project (exit 1) before any request', async () => {
@@ -528,6 +575,16 @@ describe('pr evidence upload', () => {
     expect(result.code).toBe(1);
     expect(result.stdout).toBe(`${ASSET_URL}\ta.png\t12\timage/png\n`);
     expect(result.stderr).toContain('upload policy answered 500');
+    expect(seen.filter((s) => s.path === '/s3')).toHaveLength(1);
+  });
+
+  it('stops when the asset finish gives no user-attachments URL: the file and the files after it are not sent (exit 1)', async () => {
+    finishHref = 'https://github.com/user-attachments/files/1/log.txt?token=QUERY-SECRET';
+    const result = await run([`${base}/o/r/pull/1`, imagePath, logPath, '--reviewed']);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('gave no user-attachments URL (href: https://github.com/user-attachments/files/1/log.txt)');
+    expect(result.stderr).not.toContain('QUERY-SECRET');
     expect(seen.filter((s) => s.path === '/s3')).toHaveLength(1);
   });
 
