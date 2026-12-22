@@ -5,14 +5,15 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from '../../cli/commands/operate.js';
 import { tmuxExec } from '../../cli/tmux-utils.js';
-import { capturePaneContent, isPaneAlive, providerRunningInPane, sendResumeSequence, sendToPaneOutcome } from '../../features/rate-limit-wait/tmux-detector.js';
+import { capturePaneContent, isPaneAlive, paneLiveness, providerRunningInPane, sendResumeSequence, sendToPaneOutcome } from '../../features/rate-limit-wait/tmux-detector.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { createOperateState, listOperateStates, readOperateState, saveOperateState, type OperateState } from '../state.js';
-import { ASSISTANT_TEXT_LINE, makeRepo, writeMarker, writeTranscript } from './helpers.js';
+import { ASSISTANT_TEXT_LINE, TEST_TMUX_SOCKET, makeRepo, writeMarker, writeTranscript } from './helpers.js';
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>()),
   isPaneAlive: vi.fn(() => true),
+  paneLiveness: vi.fn(() => 'dead'),
   capturePaneContent: vi.fn(() => 'Claude Code\n❯ \n'),
   sendToPaneOutcome: vi.fn(() => 'delivered'),
   sendResumeSequence: vi.fn(() => true),
@@ -41,7 +42,7 @@ function runState(id: string, sessionId: string, overrides: Partial<OperateState
       goal: 'Ship the parser fix',
       paneId: '%7',
       panePid: '4242',
-      tmuxSocket: null,
+      tmuxSocket: TEST_TMUX_SOCKET,
       sessionId,
       transcriptPath: null,
       maxIterations: 10,
@@ -68,6 +69,9 @@ beforeEach(() => {
   repo = makeRepo('cli');
   omcRoot = getOmcRoot(repo);
   vi.mocked(isPaneAlive).mockReset().mockReturnValue(true);
+  vi.mocked(paneLiveness).mockReset().mockReturnValue('dead');
+  // Panes are read on the caller's tmux server: the markers of these tests name the test server.
+  process.env.TMUX = `${TEST_TMUX_SOCKET},4242,0`;
   vi.mocked(capturePaneContent).mockReset().mockReturnValue('Claude Code\n❯ \n');
   vi.mocked(sendToPaneOutcome).mockReset().mockReturnValue('delivered');
   vi.mocked(sendResumeSequence).mockReset().mockReturnValue(true);
@@ -122,7 +126,7 @@ describe('omc operate resume', () => {
         goal: 'Ship the parser fix',
         paneId: '%7',
         panePid: '4242',
-        tmuxSocket: null,
+        tmuxSocket: TEST_TMUX_SOCKET,
         sessionId: 'sess-resume',
         transcriptPath: null,
         maxIterations: 10,
@@ -341,7 +345,7 @@ describe('omc operate start and status', () => {
         goal: 'Ship the parser fix',
         paneId: '%7',
         panePid: '4242',
-        tmuxSocket: null,
+        tmuxSocket: TEST_TMUX_SOCKET,
         sessionId: 'sess-status',
         transcriptPath: null,
         maxIterations: 10,
@@ -392,7 +396,7 @@ describe('omc operate stop', () => {
         goal: 'Ship the parser fix',
         paneId: '%7',
         panePid: '4242',
-        tmuxSocket: null,
+        tmuxSocket: TEST_TMUX_SOCKET,
         sessionId: 'sess-stop',
         transcriptPath: null,
         maxIterations: 10,

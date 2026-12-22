@@ -49,6 +49,10 @@ export interface OperateState {
   lastClass: PaneClass | null;
   lastSend: PaneSendOutcome | null;
   resumedBy: 'daemon' | 'operate' | null;
+  /** When the last resume sequence was delivered (ms since epoch), or null when none is pending. Cleared when the limit screen is gone and by `resume`. */
+  resumeSentAt: number | null;
+  /** The program that holds the pane's terminal when the loop started (see paneProviderIdentity), or null when it could not be told. */
+  paneIdentity: string | null;
   noFinalize: boolean;
   restart: boolean;
   /** Pid of the process that drives the run now, or null when no loop runs it. Read with the boot id to tell it is live. */
@@ -103,6 +107,8 @@ export function createOperateState(init: NewOperateState, id: string = newOperat
     lastClass: null,
     lastSend: null,
     resumedBy: null,
+    resumeSentAt: null,
+    paneIdentity: null,
     noFinalize: init.noFinalize,
     restart: init.restart,
     loopPid: null,
@@ -167,6 +173,8 @@ export function isOperateStopRequested(omcRoot: string, id: string): boolean {
 export function resumeOperateState(omcRoot: string, state: OperateState): void {
   rmSync(stopRequestFile(omcRoot, state.id), { force: true });
   state.iteration = 0;
+  // A resume is an operator's decision to send the sequence again, even when it was delivered before.
+  state.resumeSentAt = null;
   writeOperateState(omcRoot, state);
 }
 

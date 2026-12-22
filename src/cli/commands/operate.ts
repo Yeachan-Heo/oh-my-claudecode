@@ -5,7 +5,7 @@ import { readProjectFinalizeSection } from "../../../scripts/lib/finalize-config
 import { analyzePaneContent, capturePaneContent, isPaneAlive } from "../../features/rate-limit-wait/tmux-detector.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 import { runOperate, type FinalizeConfig } from "../../operate/loop.js";
-import { findSessionForPane, sessionMarkerForPane, startClaudeSession } from "../../operate/session-link.js";
+import { callerTmuxSocket, findSessionForPane, sessionMarkerForPane, startClaudeSession } from "../../operate/session-link.js";
 import {
   createOperateState,
   listOperateStates,
@@ -43,8 +43,9 @@ export interface OperateObserveOptions {
  * Exit code 0 when the pane is linked to a session, 1 when it is blocked.
  */
 export function operateObserve({ cwd, pane, json = false, out = console.log }: OperateObserveOptions): number {
-  const marker = sessionMarkerForPane(getOmcRoot(cwd), pane);
-  const socket = marker?.tmuxSocket ?? undefined;
+  // A pane id names a pane only on its tmux server: the pane is read on the server of the caller.
+  const socket = callerTmuxSocket();
+  const marker = sessionMarkerForPane(getOmcRoot(cwd), pane, socket);
   const content = capturePaneContent(pane, 40, socket);
   const observed = {
     pane,
@@ -139,7 +140,7 @@ export async function operateStart(options: OperateStartOptions): Promise<number
     restart: options.restart,
   };
   const linked = options.pane !== undefined
-    ? findSessionForPane(omcRoot, options.pane)
+    ? findSessionForPane(omcRoot, options.pane, callerTmuxSocket())
     : await startClaudeSession({ cwd: options.cwd, omcRoot });
 
   if (!linked.ok) {
