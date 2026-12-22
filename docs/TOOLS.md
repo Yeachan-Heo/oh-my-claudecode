@@ -128,6 +128,7 @@ state_migrate_non_git(session_id="abc123", workingDirectory="/path/to/project")
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_STATE_DIR` | (unset) | Centralized state directory. When set, state persists even if the worktree is deleted. |
+| `OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS` | (unset) | Set to `1` to make `state_migrate_non_git` refuse a migration root reached through a symlink between the home directory and the root, for example a `$HOME/.omc` that links to another disk. Unset, only a symlinked root itself is refused, as before. |
 
 When `OMC_STATE_DIR` is set, state is stored at `$OMC_STATE_DIR/{project-id}/`.
 

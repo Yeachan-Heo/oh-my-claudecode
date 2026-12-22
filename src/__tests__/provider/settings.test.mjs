@@ -335,6 +335,7 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     const parsed = JSON.parse(settings.guardEnv(profile));
     expect(parsed.blockedCommands).toContain('provider-worker');
     expect(parsed.blockedCommands).toContain('provider-slot-hold');
+    expect(parsed.blockedCommands).toContain('provider-local-service');
     expect(parsed.allowedCommands).toEqual(['provider-advisor']);
   });
 
