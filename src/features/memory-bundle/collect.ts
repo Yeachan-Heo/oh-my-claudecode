@@ -24,7 +24,7 @@ import {
 } from '../../../scripts/lib/observation-store.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
-import { type BundleElement, elementsOf, KIND_DIR, refreshBundleIndex, renderConcept, sha256 } from './bundle.js';
+import { type BundleElement, elementsOf, isConceptPath, KIND_DIR, refreshBundleIndex, renderConcept, sha256 } from './bundle.js';
 
 // Loaded through provider-lib: a relative require from this file names the wrong folder in bridge/cli.cjs, where import.meta.url points.
 const { maskSpecific } = providerLib('redact.cjs') as {
@@ -136,6 +136,15 @@ function lstatOrNull(path: string) {
   }
 }
 
+/** Whether a path is a regular file once its links are followed: false for a folder, a broken or looping link, or one that cannot be read. */
+function isRegularFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The file a skill location names under the project root. Throws when a path component on the way is a symbolic link, so a write
  * cannot leave the skill folder.
@@ -177,7 +186,8 @@ function skillIdOf(location: string): string {
 
 /**
  * The skill files the learner finds under the project root: `.md` files at any depth of the skill folders, read as the learner reads them.
- * A symbolic link named like a skill, or to a folder, is not followed; it is added to `skipped`, with the other entries the bundle cannot carry.
+ * A symbolic link named like a skill, or whose target is not a regular file (a folder, a broken or looping link), is not followed; it is added to
+ * `skipped`, with the other entries the bundle cannot carry.
  */
 function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: string; path: string; location: string }> {
   const found: Array<{ id: string; path: string; location: string }> = [];
@@ -195,7 +205,7 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
       for (const entry of entries) {
         const path = join(dir, entry.name);
         if (entry.isSymbolicLink()) {
-          if (entry.name.endsWith('.md') || statSync(path, { throwIfNoEntry: false })?.isDirectory() === true) skipped.push(`${path}: symbolic link`);
+          if (entry.name.endsWith('.md') || !isRegularFile(path)) skipped.push(`${path}: symbolic link`);
         } else if (entry.isDirectory()) {
           walk(path, depth + 1);
         } else if (entry.isFile() && entry.name.endsWith('.md')) {
@@ -293,26 +303,54 @@ export async function collectElements(projectRoot: string, options: CollectOptio
 }
 
 /**
- * The skills of an earlier bundle that sit under a skill folder left out now: a skill folder or a folder inside one that is a symbolic link.
- * They stay in the bundle as they were, so the write does not delete them from the folder; the import of the bundle still leaves them out
- * with a warning.
+ * The skills of an earlier bundle that sit under a symbolic link now, on the way from the project root to the skill file. They stay in the
+ * bundle as they were, so the write does not delete them from the folder; the import of the bundle still leaves them out with a warning.
+ * While a link's target exists, a skill whose file is gone from it leaves the bundle; a broken or looping link keeps all of them. The earlier
+ * bundle is read only while a skill folder holds a link, and a concept that cannot be read is skipped with a warning naming its path.
  */
-function carriedSkillsOf(projectRoot: string, previous: Map<string, string> | undefined): BundleElement[] {
-  if (previous === undefined) return [];
-  return elementsOf(previous).filter((element) => element.kind === 'skill' && isLeftOutLocation(projectRoot, String(element.meta.location)));
+function carriedSkillsOf(projectRoot: string, previous: Map<string, string> | undefined, skipped: string[]): BundleElement[] {
+  if (previous === undefined || !hasSkillLink(projectRoot)) return [];
+  const carried: BundleElement[] = [];
+  for (const [path, text] of previous) {
+    if (!isConceptPath(path) || !path.startsWith(`${KIND_DIR.skill}/`)) continue;
+    let elements: BundleElement[];
+    try {
+      elements = elementsOf(new Map([[path, text]]));
+    } catch (error) {
+      skipped.push(`${path}: unreadable skill in the earlier bundle: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    for (const element of elements) {
+      const location = element.meta.location;
+      if (element.kind !== 'skill' || typeof location !== 'string') continue;
+      const links = linksOnWayOf(projectRoot, location);
+      if (links.length > 0 && (existsSync(join(projectRoot, location)) || links.some((link) => !existsSync(link)))) carried.push(element);
+    }
+  }
+  return carried;
 }
 
-/** Whether a skill location runs through a symbolic link now: its skill folder, or a folder between that and the file. */
-function isLeftOutLocation(projectRoot: string, location: string): boolean {
+/** The symbolic links on the way from the project root to a skill location: the skill folder, then the folders between it and the file. */
+function linksOnWayOf(projectRoot: string, location: string): string[] {
   const root = SKILL_ROOTS.find((candidate) => location.startsWith(`${candidate}/`));
-  if (root === undefined) return false;
+  if (root === undefined) return [];
+  const links: string[] = [];
   let current = join(projectRoot, root);
-  if (lstatOrNull(current)?.isSymbolicLink()) return true;
+  if (lstatOrNull(current)?.isSymbolicLink()) links.push(current);
   for (const folder of location.slice(root.length + 1).split('/').slice(0, -1)) {
     current = join(current, folder);
-    if (lstatOrNull(current)?.isSymbolicLink()) return true;
+    if (lstatOrNull(current)?.isSymbolicLink()) links.push(current);
   }
-  return false;
+  return links;
+}
+
+/** Whether a symbolic link stands in a skill folder now: a skill folder itself, or a link at any depth the learner searches. */
+function hasSkillLink(projectRoot: string): boolean {
+  const linkBelow = (dir: string, depth: number): boolean => {
+    if (depth > SKILL_DEPTH || !existsSync(dir)) return false;
+    return readdirSync(dir, { withFileTypes: true }).some((entry) => entry.isSymbolicLink() || (entry.isDirectory() && linkBelow(join(dir, entry.name), depth + 1)));
+  };
+  return SKILL_ROOTS.some((rel) => lstatOrNull(join(projectRoot, rel))?.isSymbolicLink() === true || linkBelow(join(projectRoot, rel), 0));
 }
 
 /**
@@ -329,8 +367,9 @@ export async function buildMemoryBundle(options: {
 }): Promise<Map<string, string>> {
   const at = (options.now ?? new Date()).toISOString();
   const files = new Map<string, string>();
-  const collected = await collectElements(options.projectRoot, { skipped: options.skipped });
-  const elements = [...collected, ...carriedSkillsOf(options.projectRoot, options.previous)];
+  const skipped = options.skipped ?? [];
+  const collected = await collectElements(options.projectRoot, { skipped });
+  const elements = [...collected, ...carriedSkillsOf(options.projectRoot, options.previous, skipped)];
   for (const element of elements) {
     const dir = KIND_DIR[element.kind];
     let id = element.id;

@@ -539,6 +539,7 @@ describe('omc memory sync', () => {
   it.skipIf(process.platform === 'win32')('keeps the skills a device pushed from a skill folder that is now a symbolic link, and warns about the folder', async () => {
     const a = tempDir('omc-sync-push-link-a-');
     const outside = tempDir('omc-sync-push-link-outside-');
+    writeText(join(outside, 'lint.md'), 'lint v1\n');
     writeText(join(a, '.agents', 'skills', 'lint.md'), 'lint v1\n');
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
     // The shared folder holds .git (made by the fixture) next to the device folders; the device folder is the one not named from a dot.
@@ -554,5 +555,26 @@ describe('omc memory sync', () => {
     expect(readFileSync(pushed, 'utf8')).toBe(before);
     expect(errored.join('\n')).toContain('push: skipped, not carried into the bundle');
     expect(errored.join('\n')).toContain('symbolic link');
+  });
+
+  it.skipIf(process.platform === 'win32')('pushes past an unreadable skill in the device folder, and reads that folder only while a skill folder holds a link', async () => {
+    const a = tempDir('omc-sync-unreadable-a-');
+    const outside = tempDir('omc-sync-unreadable-outside-');
+    writeText(join(a, '.omc', 'skills', 'deploy.md'), '# deploy\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    // The shared folder holds .git (made by the fixture) next to the device folders; the device folder is the one not named from a dot.
+    const [deviceId] = readdirSync(shared).filter((name) => !name.startsWith('.'));
+    const stale = join(shared, deviceId, 'skills', 'omc--skills--stale.md');
+
+    writeText(stale, 'not a bundle file\n');
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(errored.join('\n')).not.toContain('stale');
+
+    writeText(stale, 'not a bundle file\n');
+    mkdirSync(join(a, '.agents'), { recursive: true });
+    symlinkSync(outside, join(a, '.agents', 'skills'));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(errored.join('\n')).toContain('push: skipped, not carried into the bundle: skills/omc--skills--stale.md: unreadable skill');
+    expect(readFileSync(join(shared, deviceId, 'skills', 'omc--skills--deploy.md'), 'utf8')).toContain('# deploy\n');
   });
 });

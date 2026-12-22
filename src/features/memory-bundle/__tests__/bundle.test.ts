@@ -429,6 +429,7 @@ describe('omc memory export, lint and import', () => {
     const bundle = join(target, 'B');
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
     const outside = tempDir('omc-bundle-reexport-link-');
+    writeText(join(outside, 'lint.md'), '# lint\n');
     rmSync(join(src, '.agents', 'skills'), { recursive: true });
     symlinkSync(outside, join(src, '.agents', 'skills'));
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
@@ -442,11 +443,60 @@ describe('omc memory export, lint and import', () => {
     const bundle = join(target, 'B');
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
     const outside = tempDir('omc-bundle-nested-link-');
+    writeText(join(outside, 'lint.md'), '# lint\n');
     rmSync(join(src, '.agents', 'skills', 'deploy'), { recursive: true });
     symlinkSync(outside, join(src, '.agents', 'skills', 'deploy'));
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
     expect(errored.join('\n')).toContain('deploy: symbolic link');
     expect(readBundleDir(bundle).get('skills/agents--skills--deploy--lint.md')?.endsWith('\n---\n# lint\n')).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('drops a skill whose file is gone from the folder a link points to, and keeps every skill of a broken link', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.agents', 'skills', 'lint.md'), '# lint\n');
+    writeText(join(src, '.agents', 'skills', 'test.md'), '# test\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const outside = tempDir('omc-bundle-target-');
+    writeText(join(outside, 'lint.md'), '# lint\n');
+    rmSync(join(src, '.agents', 'skills'), { recursive: true });
+    symlinkSync(outside, join(src, '.agents', 'skills'));
+    const linked = () => [...readBundleDir(bundle).keys()].filter((path) => path.startsWith('skills/agents--'));
+
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(linked()).toEqual(['skills/agents--skills--lint.md']);
+
+    rmSync(outside, { recursive: true });
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(linked()).toEqual(['skills/agents--skills--lint.md']);
+  });
+
+  it.skipIf(process.platform === 'win32')('exports past an unreadable skill of the earlier bundle, with or without a linked skill folder, and names its path', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    writeText(join(bundle, 'skills', 'omc--skills--stale.md'), 'not a bundle file\n');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(errored.join('\n')).not.toContain('stale');
+    expect(readBundleDir(bundle).has('skills/omc--skills--review.md')).toBe(true);
+
+    mkdirSync(join(src, '.agents'), { recursive: true });
+    symlinkSync(tempDir('omc-bundle-stale-link-'), join(src, '.agents', 'skills'));
+    writeText(join(bundle, 'skills', 'omc--skills--stale.md'), 'not a bundle file\n');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(errored.join('\n')).toContain('skills/omc--skills--stale.md: unreadable skill in the earlier bundle');
+    expect(readBundleDir(bundle).has('skills/omc--skills--review.md')).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('reports a symbolic link in a skill folder that loops or has no target, and exports the rest', async () => {
+    await fixtureProject(src);
+    symlinkSync('loop', join(src, '.omc', 'skills', 'loop'));
+    symlinkSync(join(src, 'missing'), join(src, '.omc', 'skills', 'gone'));
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(errored.join('\n')).toContain('loop: symbolic link');
+    expect(errored.join('\n')).toContain('gone: symbolic link');
+    expect(readBundleDir(bundle).has('skills/omc--skills--review.md')).toBe(true);
   });
 
   it('reads the skills of the project root when OMC_STATE_DIR moves the state', async () => {
