@@ -36,6 +36,20 @@ export function mtimeOf(filePath: string): number {
   }
 }
 
+// Blocks the host writes into user records. They are not words the user typed. A block runs to its closing tag, or to the end
+// of the text when it is cut short.
+const HOST_BLOCK = /<(task-notification|teammate-message|agent-message|system-reminder|local-command-stdout|bash-stdout)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/g;
+
+// What the user typed in a user record: host blocks and interrupt notices are cut out, the arguments of a command stay.
+function stripHostText(text: string): string {
+  return text
+    .replace(HOST_BLOCK, '')
+    .replace(/\[Request interrupted by user[^\]\n]*\]/g, '')
+    .replace(/\[SYSTEM NOTIFICATION[\s\S]*$/, '')
+    .replace(/<\/?command-args>/g, '')
+    .trim();
+}
+
 // The text messages of a transcript: user and assistant text blocks. Tool results, sidechain, meta and compact-summary records and records without text are left out.
 export function readMessages({ sessionId, filePath }: TranscriptFile): TranscriptMessage[] {
   let content: string;
@@ -62,7 +76,8 @@ export function readMessages({ sessionId, filePath }: TranscriptFile): Transcrip
       : Array.isArray(blocks)
         ? blocks.flatMap((block: { type?: unknown; text?: unknown }) => (block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []))
         : [];
-    const text = parts.join('\n').trim();
+    const joined = parts.join('\n');
+    const text = (record.type === 'user' ? stripHostText(joined) : joined).trim();
     if (!text) continue;
     const ts = typeof record.timestamp === 'string' ? Date.parse(record.timestamp) : NaN;
     messages.push({ sessionId, role: record.type === 'user' ? 'user' : 'assistant', text, ts });

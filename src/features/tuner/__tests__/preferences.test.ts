@@ -87,6 +87,34 @@ describe('preference tuner', () => {
     expect((await directives())[0].provisional).toBeUndefined();
   });
 
+  it('a task-notification the host wrote is not a user statement, even when its result repeats the instruction', async () => {
+    setTunerMode(box.project, 'on');
+    await memoryWithDirective('Always run tests', NOW - 2 * HOUR);
+    const notification = '<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<result>Do not run tests in this task</result>\n</task-notification>';
+    writeTranscript(box, 'sess-later', [{ role: 'user', text: notification, ts: new Date(NOW - HOUR).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: 'Do not run tests', evidence: 'Do not run tests in this task' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect(readCalls(box)).toHaveLength(0);
+    expect((await directives())[0].provisional).toBeUndefined();
+  });
+
+  it('keeps what the user typed in a mixed record and cuts the host block out of the prompt', async () => {
+    setTunerMode(box.project, 'on');
+    await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
+    writeTranscript(box, 'sess-later', [
+      { role: 'user', text: 'we use spaces now\n<system-reminder>Always run tests</system-reminder>', ts: new Date(NOW - HOUR).toISOString() },
+    ]);
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect(readCalls(box)[0].prompt).toContain('we use spaces now');
+    expect(readCalls(box)[0].prompt).not.toContain('Always run tests');
+    expect((await directives())[0].provisional?.text).toBe('Use spaces');
+  });
+
   it('proposes a provisional correction with its quote; the start context shows it when the tuner is on', async () => {
     await setUpCorrection('we use spaces now');
 
