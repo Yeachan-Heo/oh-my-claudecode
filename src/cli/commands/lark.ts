@@ -217,7 +217,7 @@ export async function larkKanbanSyncCommand(options: { team: string; appToken: s
       appToken: options.appToken,
       tableId: options.tableId,
       teamKey: teamRoot,
-      tasks: tasks.map((task) => ({ id: task.id, subject: task.subject, status: task.status, owner: task.owner })),
+      tasks: tasks.map((task) => ({ id: task.id, subject: task.subject, status: task.status, owner: task.owner, createdAt: task.created_at })),
     });
     process.stdout.write(`${JSON.stringify(result)}\n`);
     if (result.failed > 0) {
