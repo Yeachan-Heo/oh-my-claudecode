@@ -4,7 +4,13 @@
  * view is fetched, so a stored view costs no token.
  */
 
-import { normalizeGhHost, resolveAuth, tokenVariableForHost, type ResolvedAuth, type ViewCredential } from '../lib/github-view-auth.js';
+import {
+  normalizeGhHost,
+  resolveAuth,
+  tokenVariableForHost,
+  type ResolvedAuth,
+  type ViewCredential,
+} from '../lib/github-view-auth.js';
 import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../notifications/secrets-helper.js';
 import { mintInstallationToken } from './app-token.js';
 import { identityEnv, identityProcessEnv, loadGithubProfile, type GithubProfile } from './profile.js';

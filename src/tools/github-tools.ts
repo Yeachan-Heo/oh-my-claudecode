@@ -268,7 +268,9 @@ async function githubView(args: unknown, context?: GithubToolContext): Promise<T
   try {
     repo = parsed.data.repo ? normalizeRepo(parsed.data.repo) : await defaultRepo(cwd);
   } catch (error) {
-    return fail(`github_view: the repository of this directory is not known; pass repo as owner/name. ${message(error)}`);
+    return fail(
+      `github_view: the repository of this directory is not known; pass repo as owner/name. ${message(error)}`,
+    );
   }
   try {
     const identity = readIdentity(repo, cwd);
