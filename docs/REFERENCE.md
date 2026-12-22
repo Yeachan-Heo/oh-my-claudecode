@@ -1363,6 +1363,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `skillify`                | Extract a reusable skill from the current session                              | `/oh-my-claudecode:skillify`                |
 | `standup`                 | Cross-branch standup: branches talk in one shared room until they agree on a consolidation plan | `/oh-my-claudecode:standup` |
 | `statechart`              | Check a TLA+ model as a Mermaid statechart; shortest path to each broken rule  | `/oh-my-claudecode:statechart`              |
+| `streamdeck-cmux`         | Manual Stream Deck operator skill for interactive cmux sessions; answers through omc deck only | `/oh-my-claudecode:streamdeck-cmux` |
 | `team`                    | Coordinated multi-agent workflow                                               | `/oh-my-claudecode:team`                    |
 | `teach`                   | Explain a subsystem by composing how and why, with a landing check             | `/oh-my-claudecode:teach`                   |
 | `technical-writing`       | Layered prose standard for docs, RFCs, PR descriptions, commit messages        | `/oh-my-claudecode:technical-writing`       |
@@ -1533,7 +1534,8 @@ OMC registers hook scripts across Claude Code lifecycle events. For detailed doc
 | **UserPromptSubmit**   | `keyword-detector.mjs`, `skill-injector.mjs`                                                                      | 30s outer fuse per command; 8s, 12s trusted Worker limits |
 | **SessionStart**       | `session-start.mjs`, `setup-init.mjs` (init), `setup-maintenance.mjs` (maintenance) | 5s, 30s, 60s |
 | **PreToolUse**         | `pre-tool-enforcer.mjs`                                                                                           | 60s trusted Worker |
-| **PermissionRequest**  | `permission-handler.mjs` (Bash only)                                                                              | 5s trusted Worker |
+| **PermissionRequest**  | `permission-handler.mjs` (Bash only), `session-events.mjs deck` (every tool, while `deck.enabled` is on)                                                                              | 5s trusted Worker |
+| **Notification**       | `session-events.mjs deck` (matcher `idle_prompt`, while `deck.enabled` is on) | 5s |
 | **PostToolUse**        | `post-tool-verifier.mjs`, `project-memory-posttool.mjs` (Read, Write, Edit, Glob, Grep, Bash), `post-tool-rules-injector.mjs` | 10s, 3s, 3s trusted Workers |
 | **PostToolUseFailure** | `post-tool-use-failure.mjs`                                                                                       | 3s               |
 | **SubagentStart**      | `subagent-tracker.mjs start`                                                                                      | 3s               |
