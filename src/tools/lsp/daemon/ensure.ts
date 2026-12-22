@@ -163,16 +163,15 @@ async function tryAttach(
 }
 
 /**
- * Removes the files of a daemon that is gone. A live pid that does not answer on its socket is left alone:
- * starting a second daemon next to it would split the language servers again.
+ * Refuses the start while the recorded pid is alive: a second daemon next to it would split the language servers again.
+ * The files of a daemon that is gone stay in place. The new daemon takes them over, and the pid file is the only record of
+ * a staging socket that a crashed daemon left behind.
  */
-async function removeStaleDaemon(paths: LspDaemonPaths, pipe: boolean): Promise<void> {
+async function refuseLiveDaemon(paths: LspDaemonPaths): Promise<void> {
   const record = readPidRecord(paths.pidPath);
   if (record && (await isProcessAlive(record.pid, record.startTime))) {
     throw new LspDaemonUnavailableError(`LSP daemon pid ${record.pid} is alive but its socket does not answer`);
   }
-  if (!pipe) fs.rmSync(paths.socketPath, { force: true });
-  fs.rmSync(paths.pidPath, { force: true });
 }
 
 function spawnDetachedDaemon(entryPath: string, endpoint: string, pidPath: string): void {
@@ -244,7 +243,7 @@ async function attachOrStart(options: EnsureOptions): Promise<LspDaemonConnectio
     // Another client may have started the daemon while this one waited for the lock.
     const raced = await attachRunning();
     if (raced) return raced;
-    await removeStaleDaemon(paths, pipe);
+    await refuseLiveDaemon(paths);
     ensurePrivateDir(paths.dir);
     const endpoint = nextPipeName ? nextPipeName() : paths.socketPath;
     (options.spawnDaemon ?? ((started: string) => spawnDetachedDaemon(options.entryPath, started, paths.pidPath)))(endpoint);

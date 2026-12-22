@@ -33,11 +33,13 @@ export type {
   TemplateVariable,
 } from "./hook-config-types.js";
 
+export type { TelegramDocumentInput } from "./dispatcher.js";
 export {
   dispatchNotifications,
   sendDiscord,
   sendDiscordBot,
   sendTelegram,
+  sendTelegramDocument,
   sendSlack,
   sendSlackBot,
   sendWebhook,
@@ -94,6 +96,19 @@ export type {
 export { redactTokens } from "./redact.js";
 export { reescalateStale } from "./escalation.js";
 
+import { getClaudeConfigDir } from "../utils/config-dir.js";
+
+/**
+ * Session-start notice for switches that wait for a decision. The dependency-free helper under scripts/lib is loaded
+ * only when OMC_WHATS_NEW_NOTICE=1, so importing notifications never touches zod or the whats-new feature graph and
+ * enabling the switch works in plugin installs without node_modules.
+ */
+export async function whatsNewNotice(): Promise<string> {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== "1") return "";
+  const { whatsNewNotice: readNotice } = await import("../../scripts/lib/whats-new-notice.mjs");
+  return readNotice(getClaudeConfigDir(), process.env);
+}
+
 import type {
   NotificationEvent,
   NotificationPlatform,
@@ -103,6 +118,7 @@ import type {
 import {
   getNotificationConfig,
   isEventEnabled,
+  getEnabledPlatforms,
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
@@ -275,10 +291,17 @@ export async function notify(
       }
     }
 
-    // Dispatch to all enabled platforms
-    const result = data.platforms === undefined
-      ? await dispatchNotifications(config, event, payload, platformMessages)
-      : await dispatchNotifications(config, event, payload, platformMessages, data.platforms);
+    // Dispatch to the enabled platforms whose OMC_* switch is set for this session,
+    // narrowed to data.platforms when the caller names them (an empty list sends nothing)
+    const enabledPlatforms = getEnabledPlatforms(config, event);
+    const activePlatforms = new Set(
+      data.platforms === undefined
+        ? enabledPlatforms
+        : enabledPlatforms.filter((platform) => data.platforms!.includes(platform)),
+    );
+    const result = await dispatchNotifications(
+      config, event, payload, platformMessages, activePlatforms,
+    );
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
     // a pane: a chat reply to it would otherwise be typed into that shell.

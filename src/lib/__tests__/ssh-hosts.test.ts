@@ -4,10 +4,17 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { join } from 'path';
-import { loadSshHosts, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
+import {
+  loadSshHosts,
+  onSshHostsChanged,
+  projectSshHostsPath,
+  sshTargetArgs,
+  validateSshHostEntry,
+  watchSshHostFiles,
+} from '../ssh-hosts.js';
 
 const fsTestHooks = vi.hoisted(() => ({
   readSync: null as null | ((fd: number, length: number) => 'default' | Error | number),
@@ -355,6 +362,25 @@ describe('loadSshHosts', () => {
   });
 });
 
+describe('projectSshHostsPath', () => {
+  it('rejects project scope when it resolves to the user registry file', () => {
+    const previousHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(repo, '.omc');
+    try {
+      expect(() => projectSshHostsPath()).toThrow('resolves to the user registry');
+    } finally {
+      process.env.OMC_HOME = previousHome;
+    }
+  });
+
+  it('rejects a project .omc symlink to the user registry directory', () => {
+    const home = process.env.OMC_HOME as string;
+    mkdirSync(home, { recursive: true });
+    symlinkSync(home, join(repo, '.omc'), process.platform === 'win32' ? 'junction' : 'dir');
+    expect(() => projectSshHostsPath()).toThrow('resolves to the user registry');
+  });
+});
+
 describe('sshTargetArgs', () => {
   it('puts the fixed connection options first and "--" directly before a bare host', () => {
     expect(sshTargetArgs({ name: 'prod', host: 'example.com' })).toEqual([...FIXED_OPTIONS, '--', 'example.com']);
@@ -370,6 +396,10 @@ describe('sshTargetArgs', () => {
       '--',
       'deploy@example.com',
     ]);
+  });
+
+  it('keeps brackets that are not a valid IPv6 literal', () => {
+    expect(sshTargetArgs({ name: 'odd', host: '[-fhosts]' })).toEqual([...FIXED_OPTIONS, '--', '[-fhosts]']);
   });
 
   it('removes brackets from bracketed IPv6 hosts in bare and user-qualified targets', () => {
@@ -400,4 +430,34 @@ describe('sshTargetArgs', () => {
       expect(sshTargetArgs(check.entry).slice(-2)).toEqual(['--', target]);
     }
   });
+});
+
+describe('watchSshHostFiles', () => {
+  it('notifies when a registry file is replaced with the same size and mtime', async () => {
+    const userPath = join(process.env.OMC_HOME as string, 'ssh-hosts.json');
+    writeUserHosts([{ name: 'prod', host: 'old.example.com' }]);
+    const before = statSync(userPath);
+    const replacement = JSON.stringify([{ name: 'prod', host: 'new.example.com' }]);
+    expect(Buffer.byteLength(replacement)).toBe(before.size);
+    let notifications = 0;
+    const unsubscribe = onSshHostsChanged(() => {
+      notifications++;
+    });
+    const stop = watchSshHostFiles();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 2300));
+      const temp = join(process.env.OMC_HOME as string, 'ssh-hosts.next');
+      writeFileSync(temp, replacement);
+      utimesSync(temp, before.atime, before.mtime);
+      renameSync(temp, userPath);
+      const deadline = Date.now() + 5000;
+      while (notifications === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(notifications).toBeGreaterThan(0);
+    } finally {
+      stop();
+      unsubscribe();
+    }
+  }, 12000);
 });

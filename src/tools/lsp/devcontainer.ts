@@ -1,6 +1,6 @@
 import { execFile } from 'child_process';
 import { existsSync, readFileSync, readdirSync } from 'fs';
-import { resolve, join, relative, sep, dirname, parse, basename } from 'path';
+import { resolve, join, relative, sep, dirname, parse, basename, isAbsolute } from 'path';
 import { posix } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { parseJsonc } from '../../utils/jsonc.js';
@@ -92,6 +92,11 @@ export async function resolveDevContainerContext(workspaceRoot: string): Promise
   return bestMatch?.context ?? null;
 }
 
+// path.relative() can return an absolute path, for example across two drives on Windows.
+export function isOutsideWorkspace(relativePath: string): boolean {
+  return relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath);
+}
+
 export function hostPathToContainerPath(filePath: string, context: DevContainerContext | null | undefined): string {
   if (!context) {
     return resolve(filePath);
@@ -102,7 +107,7 @@ export function hostPathToContainerPath(filePath: string, context: DevContainerC
   if (relativePath === '') {
     return context.containerWorkspaceRoot;
   }
-  if (relativePath.startsWith('..') || relativePath.includes(`..${sep}`)) {
+  if (isOutsideWorkspace(relativePath)) {
     return resolvedPath;
   }
 
@@ -120,7 +125,7 @@ export function containerPathToHostPath(filePath: string, context: DevContainerC
   if (relativePath === '') {
     return context.hostWorkspaceRoot;
   }
-  if (relativePath.startsWith('..') || relativePath.includes('../')) {
+  if (relativePath === '..' || relativePath.startsWith('../')) {
     return normalizedContainerPath;
   }
 
@@ -184,13 +189,20 @@ function resolveDevContainerConfigPathAt(dir: string): string | undefined {
     return undefined;
   }
 
-  const nestedConfigPaths = readdirSync(devcontainerDir, { withFileTypes: true })
-    .filter(entry => entry.isDirectory())
-    .map(entry => join(devcontainerDir, entry.name, 'devcontainer.json'))
-    .filter(existsSync)
-    .sort((left, right) => left.localeCompare(right));
+  try {
+    const nestedConfigPaths = readdirSync(devcontainerDir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => join(devcontainerDir, entry.name, 'devcontainer.json'))
+      .filter(existsSync)
+      .sort((left, right) => left.localeCompare(right));
 
-  return nestedConfigPaths[0];
+    return nestedConfigPaths[0];
+  } catch (error) {
+    // A regular file named .devcontainer is not a config directory. Other read
+    // errors must surface, or discovery would silently pick a parent's config.
+    if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return undefined;
+    throw error;
+  }
 }
 
 function deriveHostDevContainerRoot(configFilePath: string): string {
@@ -323,7 +335,7 @@ function deriveContainerWorkspaceRoot(
     }
 
     const relativePath = relative(source, hostWorkspaceRoot);
-    if (relativePath === '' || relativePath.startsWith('..') || relativePath.includes(`..${sep}`)) {
+    if (relativePath === '' || isOutsideWorkspace(relativePath)) {
       continue;
     }
 
@@ -401,9 +413,10 @@ function containerPathToFileUri(filePath: string): string {
 // container path for having no drive letter.
 function containerFileUriToPath(uri: string): string | null {
   try {
-    const { pathname } = new URL(uri);
-    // A decoded %2F would read as a path separator and name a different file.
-    return /%2f/i.test(pathname) ? null : normalizeContainerPath(decodeURIComponent(pathname));
+    const { hostname, pathname } = new URL(uri);
+    // A decoded %2F or %5C would read as a path separator and name a different file.
+    // A host other than localhost names a file on another machine.
+    return hostname !== '' || /%(2f|5c)/i.test(pathname) ? null : normalizeContainerPath(decodeURIComponent(pathname));
   } catch {
     return null;
   }

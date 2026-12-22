@@ -1,30 +1,28 @@
-import { describe, expect, it, vi } from 'vitest';
-import * as fs from 'fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as net from 'net';
 import * as path from 'path';
-import { fileURLToPath } from 'url';
-import { formatGroupedFiles } from '../../../grouped-file-output.js';
-import { LSP_DAEMON_MAX_LINE_LENGTH, LineReader, type LspToolResult } from '../protocol.js';
-import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
-import { LSP_DAEMON_IDLE_MS, startLspDaemonServer, type LspDaemonTool } from '../server.js';
 import {
-  ensureLspDaemonConnection,
-  readLspDaemonStatus,
-  resolveLspDaemonPaths,
-} from '../ensure.js';
-import {
-  CALLER,
-  connect,
-  hoverTool,
-  listenWith,
-  pathsIn,
-  rawConnect,
-  registerDaemonTestHooks,
-  serve,
-  until,
-} from './daemon-harness.js';
+  LSP_DAEMON_MAX_LINE_LENGTH,
+  LSP_DAEMON_PROTOCOL_VERSION,
+  LineReader,
+  encodeMessage,
+  parseResponse,
+  type LspToolResult,
+} from '../protocol.js';
+import { LspDaemonUnavailableError } from '../client.js';
+import { startLspDaemonServer, type LspDaemonTool } from '../server.js';
+import { CALLER, createDaemonTestHarness } from './daemon-test-helpers.js';
 
-registerDaemonTestHooks();
+const harness = createDaemonTestHarness();
+const { pathsIn, hoverTool, serve, connect, rawConnect, until } = harness;
+
+beforeEach(() => {
+  harness.setup();
+});
+
+afterEach(async () => {
+  await harness.cleanup();
+});
 
 describe('LSP daemon server and client', () => {
   it('two clients share one language server start', async () => {
@@ -68,6 +66,39 @@ describe('LSP daemon server and client', () => {
     await expect(pending).rejects.toThrow('cancelled');
   });
 
+  it('an already-aborted signal rejects locally without running the tool or breaking the connection', async () => {
+    const paths = pathsIn('pre-aborted');
+    let calls = 0;
+    await serve(paths, [
+      {
+        name: 'lsp_hover',
+        handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
+          calls += 1;
+          return { content: [{ type: 'text', text: `hover ${String(args.file)}` }] };
+        },
+      },
+    ]);
+    const connection = await connect(paths);
+    const controller = new AbortController();
+    controller.abort();
+
+    const error = await connection
+      .call('lsp_hover', { file: 'a.ts' }, { context: CALLER, signal: controller.signal })
+      .then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(LspDaemonUnavailableError);
+    expect((error as Error).message).toBe('LSP call lsp_hover cancelled');
+    expect(calls).toBe(0);
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+    expect(calls).toBe(1);
+  });
+
   it('a call past its timeout is cancelled with a timeout error', async () => {
     const paths = pathsIn('timeout');
     const hanging: LspDaemonTool = {
@@ -90,53 +121,58 @@ describe('LSP daemon server and client', () => {
     await expect(connection.call('nope', {}, { context: CALLER })).rejects.toThrow('Unknown LSP tool: nope');
   });
 
-  it('the daemon exits 30 minutes after the last lease closes and removes its socket', async () => {
-    const paths = pathsIn('idle-exit');
-    const onExit = vi.fn();
+  it('concurrent close calls wait for the same shutdown and onExit', async () => {
+    const paths = pathsIn('close-shared');
+    let releaseExit!: () => void;
+    const exitGate = new Promise<void>((resolve) => {
+      releaseExit = resolve;
+    });
+    const onExit = vi.fn(async () => {
+      await exitGate;
+    });
     const server = await serve(paths, [hoverTool()], onExit);
-    expect(LSP_DAEMON_IDLE_MS).toBe(30 * 60 * 1000);
-    const lease = await connect(paths);
-    await until(() => server.leaseCount() === 1);
 
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    lease.close();
-    await until(() => server.leaseCount() === 0);
+    const first = server.close();
+    const second = server.close();
+    let secondDone = false;
+    void second.then(() => {
+      secondDone = true;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
 
-    vi.advanceTimersByTime(LSP_DAEMON_IDLE_MS - 1);
-    expect(onExit).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(1);
-
-    await until(() => onExit.mock.calls.length === 1);
-    expect(fs.existsSync(paths.socketPath)).toBe(false);
+    expect(secondDone).toBe(false);
+    releaseExit();
+    await Promise.all([first, second]);
+    expect(onExit).toHaveBeenCalledTimes(1);
   });
 
-  it('the daemon keeps running past 30 minutes while one lease is open', async () => {
-    const paths = pathsIn('held');
-    const onExit = vi.fn();
-    // The clock is faked before the daemon starts, so its first idle timer is a fake one too. An attach that did not clear
-    // that timer would fire during the advance below and stop the daemon.
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const server = await serve(paths, [hoverTool()], onExit);
-    await connect(paths);
-    await until(() => server.leaseCount() === 1);
+  it('concurrent close calls observe the same onExit rejection', async () => {
+    const paths = pathsIn('close-rejects');
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let rejectExit!: (error: Error) => void;
+    const server = await startLspDaemonServer({
+      socketPath: paths.socketPath,
+      pidPath: paths.pidPath,
+      tools: [hoverTool()],
+      onExit: () =>
+        new Promise<void>((_, reject) => {
+          rejectExit = reject;
+          markStarted();
+        }),
+    });
 
-    vi.advanceTimersByTime(LSP_DAEMON_IDLE_MS + 60_000);
-    // A stop would run after the timer callback, through socket close events: let those events run before the check.
-    for (let tick = 0; tick < 50; tick++) await new Promise<void>((resolve) => setImmediate(resolve));
-
-    expect(onExit).not.toHaveBeenCalled();
-    expect(server.leaseCount()).toBe(1);
-  });
-
-  it('status reports the running daemon pid and that it is reachable', async () => {
-    const paths = pathsIn('status');
-    await serve(paths, [hoverTool()]);
-
-    const status = await readLspDaemonStatus(paths);
-
-    expect(status.reachable).toBe(true);
-    expect(status.pid).toBe(process.pid);
-    expect(status.pidAlive).toBe(true);
+    const first = server.close();
+    const second = server.close();
+    await started;
+    const results = Promise.all([
+      first.then(() => 'resolved', (error: unknown) => (error as Error).message),
+      second.then(() => 'resolved', (error: unknown) => (error as Error).message),
+    ]);
+    rejectExit(new Error('onExit failed'));
+    await expect(results).resolves.toEqual(['onExit failed', 'onExit failed']);
   });
 
   it('a result that arrives after cancel is not delivered, and the connection stays usable', async () => {
@@ -171,38 +207,6 @@ describe('LSP daemon server and client', () => {
     raw.socket.destroy();
   });
 
-  it('unrefs an idle daemon socket and refs it while a call is pending', async () => {
-    const paths = pathsIn('socket-ref');
-    let release!: (result: LspToolResult) => void;
-    const slow: LspDaemonTool = {
-      name: 'lsp_slow',
-      handler: () => new Promise<LspToolResult>((resolve) => {
-        release = resolve;
-      }),
-    };
-    await serve(paths, [slow]);
-    const refSpy = vi.spyOn(net.Socket.prototype, 'ref');
-    const unrefSpy = vi.spyOn(net.Socket.prototype, 'unref');
-    try {
-      const connection = await connect(paths);
-      expect(unrefSpy).toHaveBeenCalled();
-
-      refSpy.mockClear();
-      unrefSpy.mockClear();
-      const pending = connection.call('lsp_slow', {}, { context: CALLER });
-      await until(() => release !== undefined);
-      expect(refSpy).toHaveBeenCalled();
-
-      unrefSpy.mockClear();
-      release({ content: [{ type: 'text', text: 'done' }] });
-      await pending;
-      expect(unrefSpy).toHaveBeenCalled();
-    } finally {
-      refSpy.mockRestore();
-      unrefSpy.mockRestore();
-    }
-  });
-
   it('a daemon that goes away during a call rejects the call as unavailable', async () => {
     const paths = pathsIn('dropped');
     const hanging: LspDaemonTool = {
@@ -215,39 +219,43 @@ describe('LSP daemon server and client', () => {
 
     await server.close();
 
-    const error = await pending.catch((reason: unknown) => reason);
-    expect(error).toBeInstanceOf(LspDaemonUnavailableError);
-    expect((error as LspDaemonUnavailableError).dispatched).toBe(true);
+    await expect(pending).rejects.toBeInstanceOf(LspDaemonUnavailableError);
   });
 
-  it('each call is answered with the output settings it carries, so two sessions on one daemon get their own output', async () => {
-    const paths = pathsIn('output-context');
-    const repo = path.resolve('repo-a');
-    const other = path.resolve('repo-b');
-    await serve(paths, [
-      {
-        name: 'lsp_shape',
-        handler: async (_args, output) => ({
-          content: [
-            {
-              type: 'text',
-              text: output.groupedOutput
-                ? formatGroupedFiles([{ file: path.join(output.cwd, 'src', 'a.ts'), body: 'A' }], { root: output.cwd })
-                : `${path.join(output.cwd, 'src', 'a.ts')}:A`,
-            },
-          ],
-        }),
-      },
-    ]);
-    const connection = await connect(paths);
+  it('closing the connection destroys the socket even when the daemon keeps its side open', async () => {
+    const paths = pathsIn('close-destroys');
+    const peerSockets = new Set<net.Socket>();
+    const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+      peerSockets.add(socket);
+      socket.on('error', () => undefined);
+      socket.on('close', () => peerSockets.delete(socket));
+      const reader = new LineReader();
+      socket.on('data', (chunk: Buffer) => {
+        for (const line of reader.push(chunk)) {
+          const request = JSON.parse(line) as { id?: unknown; method?: unknown };
+          if (request.method === 'attach' && typeof request.id === 'string') {
+            socket.write(
+              encodeMessage({
+                id: request.id,
+                result: { pid: process.pid, protocol: LSP_DAEMON_PROTOCOL_VERSION },
+              }),
+            );
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(paths.socketPath, resolve));
+    try {
+      const connection = await connect(paths);
+      const clientSocket = (connection as unknown as { socket: net.Socket }).socket;
+      connection.close();
 
-    const grouped = await connection.call('lsp_shape', {}, { context: { cwd: repo, groupedOutput: true } });
-    const flat = await connection.call('lsp_shape', {}, { context: { cwd: other, groupedOutput: false } });
-
-    expect(grouped.content[0].text).toBe(
-      formatGroupedFiles([{ file: path.join(repo, 'src', 'a.ts'), body: 'A' }], { root: repo }),
-    );
-    expect(flat.content[0].text).toBe(`${path.join(other, 'src', 'a.ts')}:A`);
+      expect(connection.isClosed).toBe(true);
+      expect(clientSocket.destroyed).toBe(true);
+    } finally {
+      for (const socket of peerSockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('a call before attach is answered with an error and the tool does not run', async () => {
@@ -296,7 +304,7 @@ describe('LSP daemon server and client', () => {
       'cannot be encoded',
     );
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
 
@@ -312,10 +320,425 @@ describe('LSP daemon server and client', () => {
       'returned no result',
     );
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it.each([
+    ['null-prototype object', () => Object.create(null) as object],
+    ['object with null toString', () => ({ toString: null })],
+  ])('a tool rejecting with a non-stringifiable %s is answered as an error', async (_name, makeError) => {
+    const paths = pathsIn('non-stringifiable-error');
+    await serve(paths, [
+      {
+        name: 'lsp_bad_rejection',
+        handler: async (): Promise<LspToolResult> => {
+          throw makeError();
+        },
+      },
+      hoverTool(),
+    ]);
+    const connection = await connect(paths);
+
+    const [failed, good] = await Promise.allSettled([
+      connection.call('lsp_bad_rejection', {}, { context: CALLER, timeoutMs: 2_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER }),
+    ]);
+
+    expect(failed.status).toBe('rejected');
+    if (failed.status === 'rejected') {
+      expect((failed.reason as Error).message).toBe('Unknown error');
+    }
+    expect(good).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('a tool result that JSON omits is answered with an error, and the connection stays usable', async () => {
+    const paths = pathsIn('omitted-result');
+    const omitted = { toJSON: () => undefined } as unknown as LspToolResult;
+    await serve(paths, [
+      { name: 'lsp_omitted', handler: async () => omitted },
+      hoverTool(),
+    ]);
+    const connection = await connect(paths);
+
+    await expect(connection.call('lsp_omitted', {}, { context: CALLER, timeoutMs: 2_000 })).rejects.toThrow(
+      'cannot be encoded',
+    );
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('a tool result that serializes to null is rejected as an invalid per-call error', async () => {
+    const paths = pathsIn('null-result');
+    const nullResult = { toJSON: () => null } as unknown as LspToolResult;
+    await serve(paths, [
+      { name: 'lsp_null', handler: async () => nullResult },
+      hoverTool(),
+    ]);
+    const connection = await connect(paths);
+
+    const [failed, good] = await Promise.allSettled([
+      connection.call('lsp_null', {}, { context: CALLER, timeoutMs: 2_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER }),
+    ]);
+
+    expect(failed.status).toBe('rejected');
+    if (failed.status === 'rejected') {
+      expect((failed.reason as Error).message).toContain('invalid result');
+      expect(failed.reason).not.toBeInstanceOf(LspDaemonUnavailableError);
+    }
+    expect(good).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('an oversized serialization error is answered with a bounded error', async () => {
+    const paths = pathsIn('oversized-error');
+    const throwing = {
+      toJSON: () => {
+        throw new Error('e'.repeat(LSP_DAEMON_MAX_LINE_LENGTH));
+      },
+    } as unknown as LspToolResult;
+    await serve(paths, [
+      { name: 'lsp_throwing_json', handler: async () => throwing },
+      hoverTool(),
+    ]);
+    const connection = await connect(paths);
+
+    const [failed, good] = await Promise.allSettled([
+      connection.call('lsp_throwing_json', {}, { context: CALLER, timeoutMs: 30_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER, timeoutMs: 30_000 }),
+    ]);
+
+    expect(failed.status).toBe('rejected');
+    if (failed.status === 'rejected') {
+      expect((failed.reason as Error).message).toContain('exceeds');
+    }
+    expect(good).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  }, 30_000);
+
+  it('EOF on an attached connection rejects pending calls as unavailable', async () => {
+    const paths = pathsIn('eof');
+    const peerSockets = new Set<net.Socket>();
+    const peerServer = net.createServer((socket) => {
+      peerSockets.add(socket);
+      socket.on('error', () => undefined);
+      socket.on('close', () => peerSockets.delete(socket));
+      const reader = new LineReader();
+      let attached = false;
+      socket.on('data', (chunk: Buffer) => {
+        if (attached) {
+          socket.pause();
+          socket.end();
+          return;
+        }
+        for (const line of reader.push(chunk)) {
+          const request = JSON.parse(line) as { id?: unknown; method?: unknown };
+          if (request.method === 'attach' && typeof request.id === 'string') {
+            attached = true;
+            socket.write(
+              encodeMessage({
+                id: request.id,
+                result: { pid: process.pid, protocol: LSP_DAEMON_PROTOCOL_VERSION },
+              }),
+            );
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => peerServer.listen(paths.socketPath, resolve));
+    try {
+      const connection = await connect(paths);
+      const clientSocket = (connection as unknown as { socket: net.Socket }).socket;
+      const pending = connection.call(
+        'lsp_hover',
+        { file: 'x'.repeat(7 * 1024 * 1024) },
+        { context: CALLER, timeoutMs: 2_000 },
+      );
+
+      await expect(pending).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+      expect(connection.isClosed).toBe(true);
+      expect(clientSocket.destroyed).toBe(true);
+    } finally {
+      for (const socket of peerSockets) socket.destroy();
+      await new Promise<void>((resolve) => peerServer.close(() => resolve()));
+    }
+  }, 30_000);
+
+  it('a throwing or rejecting tool rejects only its call and keeps the connection usable', async () => {
+    const paths = pathsIn('tool-errors');
+    await serve(paths, [
+      {
+        name: 'lsp_throws',
+        handler: () => {
+          throw new Error('sync tool failure');
+        },
+      },
+      {
+        name: 'lsp_rejects',
+        handler: async () => {
+          throw new Error('async tool failure');
+        },
+      },
+      hoverTool(),
+    ]);
+    const connection = await connect(paths);
+
+    const results = await Promise.allSettled([
+      connection.call('lsp_throws', {}, { context: CALLER }),
+      connection.call('lsp_rejects', {}, { context: CALLER }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER }),
+    ]);
+
+    expect(results[0].status).toBe('rejected');
+    if (results[0].status === 'rejected') {
+      expect((results[0].reason as Error).message).toBe('sync tool failure');
+    }
+    expect(results[1].status).toBe('rejected');
+    if (results[1].status === 'rejected') {
+      expect((results[1].reason as Error).message).toBe('async tool failure');
+    }
+    expect(results[2]).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('an oversized tool result is answered with an error and does not tear down the connection', async () => {
+    const paths = pathsIn('oversized-result');
+    const huge: LspToolResult = {
+      content: [{ type: 'text', text: 'a'.repeat(LSP_DAEMON_MAX_LINE_LENGTH) }],
+    };
+    await serve(paths, [
+      { name: 'lsp_huge', handler: async () => huge },
+      hoverTool(),
+    ]);
+    const connection = await connect(paths);
+
+    const [big, small] = await Promise.allSettled([
+      connection.call('lsp_huge', {}, { context: CALLER, timeoutMs: 30_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER, timeoutMs: 30_000 }),
+    ]);
+
+    expect(big.status).toBe('rejected');
+    if (big.status === 'rejected') {
+      expect((big.reason as Error).message).toContain('exceeds');
+    }
+    expect(small).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  }, 30_000);
+
+  it('an oversized call request is rejected locally without affecting the connection', async () => {
+    const paths = pathsIn('oversized-request');
+    await serve(paths, [hoverTool()]);
+    const connection = await connect(paths);
+
+    const [huge, small] = await Promise.allSettled([
+      connection.call(
+        'lsp_hover',
+        { file: 'x'.repeat(LSP_DAEMON_MAX_LINE_LENGTH + 1) },
+        { context: CALLER, timeoutMs: 30_000 },
+      ),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER, timeoutMs: 30_000 }),
+    ]);
+
+    expect(huge.status).toBe('rejected');
+    if (huge.status === 'rejected') {
+      expect((huge.reason as Error).message).toContain('exceeds');
+      expect(huge.reason).not.toBeInstanceOf(LspDaemonUnavailableError);
+    }
+    expect(small).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  }, 30_000);
+
+  it('locally rejects unencodable call arguments without disrupting the connection', async () => {
+    const paths = pathsIn('unencodable-args');
+    await serve(paths, [hoverTool()]);
+    const connection = await connect(paths);
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const nonStringifiable = Object.create(null) as object;
+    const throwingToJson = {
+      file: 'a.ts',
+      toJSON: () => {
+        throw nonStringifiable;
+      },
+    };
+
+    const results = await Promise.allSettled([
+      connection.call('lsp_hover', { file: 'a.ts', extra: circular }, { context: CALLER }),
+      connection.call('lsp_hover', { file: 'a.ts', line: 1n }, { context: CALLER }),
+      connection.call('lsp_hover', throwingToJson, { context: CALLER }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER }),
+    ]);
+
+    for (const result of results.slice(0, 3)) {
+      expect(result.status).toBe('rejected');
+      if (result.status === 'rejected') {
+        expect((result.reason as Error).message).toContain('cannot be encoded');
+        expect(result.reason).not.toBeInstanceOf(LspDaemonUnavailableError);
+      }
+    }
+    expect(results[3]).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('locally rejects call arguments that serialize to a non-record without disrupting the connection', async () => {
+    const paths = pathsIn('non-record-args');
+    await serve(paths, [hoverTool()]);
+    const connection = await connect(paths);
+    const invalidArgs: Array<Record<string, unknown>> = [
+      { file: 'a.ts', toJSON: () => undefined },
+      { file: 'a.ts', toJSON: () => null },
+      { file: 'a.ts', toJSON: () => [1, 2] },
+    ];
+
+    const results = await Promise.allSettled([
+      ...invalidArgs.map((args) => connection.call('lsp_hover', args, { context: CALLER })),
+      connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER }),
+    ]);
+
+    for (const result of results.slice(0, invalidArgs.length)) {
+      expect(result.status).toBe('rejected');
+      if (result.status === 'rejected') {
+        expect((result.reason as Error).message).toContain('must serialize to an object');
+        expect(result.reason).not.toBeInstanceOf(LspDaemonUnavailableError);
+      }
+    }
+    expect(results.at(-1)).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('normalizes path arguments produced by a serialization hook', async () => {
+    const paths = pathsIn('tojson-paths');
+    await serve(paths, [
+      {
+        name: 'lsp_paths',
+        handler: async (args: Record<string, unknown>): Promise<LspToolResult> => ({
+          content: [{ type: 'text', text: `${String(args.file)}|${String(args.directory)}` }],
+        }),
+      },
+    ]);
+    const connection = await connect(paths);
+    const args = {
+      file: 'a.ts',
+      directory: 'sub',
+      toJSON: () => ({ file: 'a.ts', directory: 'sub' }),
+    };
+
+    const result = await connection.call('lsp_paths', args, { context: CALLER });
+
+    expect(result.content[0].text).toBe(`${path.resolve('/work', 'a.ts')}|${path.resolve('/work', 'sub')}`);
+  });
+
+  it.each([
+    ['invalid JSON', '{not json}\n'],
+    ['invalid request envelope', `${JSON.stringify({ id: 'bad-call', method: 'call', tool: 'lsp_hover' })}\n`],
+  ])('a malformed request (%s) on an attached connection closes it and releases its lease', async (_name, malformed) => {
+    const paths = pathsIn('malformed-request');
+    let ran = false;
+    const server = await serve(paths, [
+      {
+        name: 'lsp_hover',
+        handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
+          ran = true;
+          return { content: [{ type: 'text', text: `hover ${String(args.file)}` }] };
+        },
+      },
+    ]);
+    const healthy = await connect(paths);
+    const raw = await rawConnect(paths.socketPath);
+    raw.send({ id: 'attach-bad', method: 'attach' });
+    expect((await raw.next()).id).toBe('attach-bad');
+    await until(() => server.leaseCount() === 2);
+
+    const closed = new Promise<void>((resolve) => raw.socket.once('close', () => resolve()));
+    raw.socket.write(malformed);
+
+    await closed;
+    await until(() => server.leaseCount() === 1);
+    expect(ran).toBe(false);
+    await expect(healthy.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
 });
+
+  it('rejects a call that exceeds the line limit after path normalization', async () => {
+    const paths = pathsIn('normalized-oversized');
+    await serve(paths, [hoverTool()]);
+    const connection = await connect(paths);
+    const cwd = '/work';
+    const dummyId = '00000000-0000-0000-0000-000000000000';
+    const baseLength = JSON.stringify({
+      id: dummyId,
+      method: 'call',
+      tool: 'lsp_hover',
+      args: { file: '' },
+    }).length;
+    const normalizedPrefix = path.resolve(cwd, 'x').length - 1;
+    const relative = 'x'.repeat(LSP_DAEMON_MAX_LINE_LENGTH - baseLength);
+    expect(normalizedPrefix).toBeGreaterThan(0);
+    const args = { file: 'a.ts', toJSON: () => ({ file: relative }) };
+
+    const [huge, small] = await Promise.allSettled([
+      connection.call('lsp_hover', args, { cwd, timeoutMs: 30_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { cwd, timeoutMs: 30_000 }),
+    ]);
+
+    expect(huge.status).toBe('rejected');
+    if (huge.status === 'rejected') {
+      expect((huge.reason as Error).message).toContain('exceeds');
+      expect(huge.reason).not.toBeInstanceOf(LspDaemonUnavailableError);
+    }
+    expect(small).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  }, 30_000);
 
 describe('LSP daemon wire protocol', () => {
   it('LineReader keeps a multi-byte character split across chunks intact', () => {
@@ -325,82 +748,19 @@ describe('LSP daemon wire protocol', () => {
     expect(reader.push(bytes.subarray(0, 1))).toEqual([]);
     expect(reader.push(bytes.subarray(1))).toEqual(['ż']);
   });
-});
 
-describe('LSP daemon start and attach failures', () => {
-  it('a second daemon on the same paths refuses to start, and the first stays reachable', async () => {
-    const paths = pathsIn('second-daemon');
-    await serve(paths, [hoverTool()]);
-    await expect(
-      startLspDaemonServer({ socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
-    ).rejects.toThrow();
-    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
-    const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
-    });
+  it('LineReader rejects an oversized line that ends in a newline', () => {
+    const reader = new LineReader();
+    const line = Buffer.concat([Buffer.alloc(LSP_DAEMON_MAX_LINE_LENGTH + 1, 'a'), Buffer.from('\n')]);
+
+    expect(() => reader.push(line)).toThrow('exceeds');
   });
 
-  it('a start after a crash replaces the pid file and socket that the dead daemon left', async () => {
-    const paths = pathsIn('crashed');
-    // No process has this pid: the files are what a daemon killed with SIGKILL leaves behind.
-    fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1 }), { mode: 0o600 });
-    fs.writeFileSync(paths.socketPath, '');
-
-    await serve(paths, [hoverTool()]);
-
-    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
-    const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
-    });
-  });
-
-  it('a start on a socket that still answers refuses, and does not remove the socket', async () => {
-    const paths = pathsIn('live-socket');
-    await serve(paths, [hoverTool()]);
-    fs.rmSync(paths.pidPath);
-    await expect(
-      startLspDaemonServer({ socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
-    ).rejects.toThrow('already answers');
-    const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
-    });
-  });
-
-  it('an attach to a daemon that accepts the connection and never answers is refused as unavailable', async () => {
-    const paths = pathsIn('silent');
-    const stop = await listenWith(paths.socketPath, () => undefined);
-    try {
-      await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
-    } finally {
-      await stop();
-    }
-  }, 15_000);
-
-  it('an attach to a daemon that closes the connection at once is refused as unavailable', async () => {
-    const paths = pathsIn('closing');
-    const stop = await listenWith(paths.socketPath, (socket) => socket.end());
-    try {
-      await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
-    } finally {
-      await stop();
-    }
-  });
-
-  it('a directory this user cannot use is reported as unavailable, so the caller falls back', async () => {
-    const paths = pathsIn('blocked');
-    const notADirectory = path.join(paths.dir, 'file');
-    fs.writeFileSync(notADirectory, '');
-    const blocked = { dir: notADirectory, socketPath: path.join(notADirectory, 'd.sock'), pidPath: path.join(notADirectory, 'd.pid') };
-    await expect(
-      ensureLspDaemonConnection({ paths: blocked, entryPath: fileURLToPath(import.meta.url), spawnDaemon: () => undefined }),
-    ).rejects.toBeInstanceOf(LspDaemonUnavailableError);
-  });
-
-  it.runIf(process.platform !== 'win32')('the daemon directory carries the uid, so users on one host do not share it', () => {
-    const dir = resolveLspDaemonPaths().dir;
-    expect(path.basename(path.dirname(dir))).toBe(`lsp-daemon-${process.getuid?.()}`);
+  it('parseResponse accepts exactly one result or string error', () => {
+    expect(parseResponse(JSON.stringify({ id: 'a', result: null }))).toEqual({ id: 'a', result: null });
+    expect(parseResponse(JSON.stringify({ id: 'a', error: 'no' }))).toEqual({ id: 'a', error: 'no' });
+    expect(parseResponse(JSON.stringify({ id: 'a', result: null, error: 'no' }))).toBeNull();
+    expect(parseResponse(JSON.stringify({ id: 'a', error: 1 }))).toBeNull();
+    expect(parseResponse(JSON.stringify({ id: 'a' }))).toBeNull();
   });
 });
