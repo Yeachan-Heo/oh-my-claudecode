@@ -22,6 +22,8 @@ class ProfileError extends Error {
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const URL_RULE = 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])';
+// The address that receives a key: https, or plain http only for a loopback host (the key must not travel in clear text to a remote host).
+const isKeyEndpoint = (url) => url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.includes(url.hostname));
 // Headers and body fields that the gateway sets itself: a profile's extra values may not replace them.
 const GATEWAY_HEADERS = Object.freeze(['authorization', 'x-api-key', 'host', 'content-length']);
 const GATEWAY_BODY_FIELDS = Object.freeze(['model', 'messages', 'stream']);
@@ -159,6 +161,12 @@ const rule = {
     let parsed;
     try { parsed = new URL(v); } catch { fail(p, 'a URL string'); }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') fail(p, URL_RULE);
+    return v;
+  },
+  // An endpoint that receives the key (batch.baseUrl): https, or plain http only for a loopback host.
+  keyUrl: (v, p) => {
+    rule.url(v, p);
+    if (!isKeyEndpoint(new URL(v))) fail(p, URL_RULE);
     return v;
   },
   // An absolute path: a relative command would depend on the working directory of the launcher.
@@ -431,9 +439,9 @@ const SCHEMA = {
     sharedDir: rule.nullableStr,
     fallbackProfile: rule.nullableStr,
   },
-  // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
+  // Batch engine (provider-batch): the endpoint (it receives the key: https, or loopback http), the wire name (absent: the default wire) and the name of the environment variable that holds its key.
   batch: {
-    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    baseUrl: (v, p) => (v === null ? null : rule.keyUrl(v, p)),
     wireApi: rule.nullableStr,
     apiKeyEnv: rule.nullableStr,
   },
@@ -714,7 +722,7 @@ function checkEndpoint(profile, chosen) {
     }
     return;
   }
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) fail(`profiles.${chosen}.baseUrl`, URL_RULE);
+  if (!isKeyEndpoint(url)) fail(`profiles.${chosen}.baseUrl`, URL_RULE);
 }
 
 // The account pool rotates keys: with accountPool.enabled every account needs a key source, so apiKey none is refused there.
