@@ -30,6 +30,21 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+describe('loadContentRule state key', () => {
+  it('gives a rule with another when block another content hash', () => {
+    const hashOf = (): string => {
+      const file = collectContentRuleFiles(cwd).find((candidate) => candidate.relativePath === '.omc/rules/a.md');
+      const loaded = file ? loadContentRule(file) : null;
+      if (!loaded || !('rule' in loaded)) throw new Error('rule not loaded');
+      return loaded.rule.contentHash;
+    };
+    write(join(cwd, '.omc', 'rules', 'a.md'), '---\nwhen: { path: "src/**" }\n---\nSame body');
+    const before = hashOf();
+    write(join(cwd, '.omc', 'rules', 'a.md'), '---\nwhen: { path: "lib/**" }\n---\nSame body');
+    expect(hashOf()).not.toBe(before);
+  });
+});
+
 describe('collectContentRuleFiles', () => {
   it('finds project .omc/rules files and user ~/.omc/rules files', () => {
     write(join(cwd, '.omc', 'rules', 'x.md'), '---\ncondition: rm\n---\nbody');

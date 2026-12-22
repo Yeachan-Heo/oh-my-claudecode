@@ -345,7 +345,7 @@ export function loadContentRule(
   const content = body.trim();
   // The state key of the rule: its file and everything that decides when it applies, not the body alone (two rule files can
   // share a body with different conditions, and a disabled condition must not disable the other rule).
-  const stateKey = [
+  const stateKey: unknown[] = [
     file.path,
     metadata.condition,
     metadata.conditionFlags ?? 'i',
@@ -356,6 +356,10 @@ export function loadContentRule(
     metadata.globs ?? null,
     content,
   ];
+  // The when block and the classifier decide when the rule applies, so a change of either is a new rule. Each is added only when
+  // set: the key of a rule without them stays the same.
+  if (metadata.when !== undefined) stateKey.push(metadata.when);
+  if (metadata.classifier !== undefined) stateKey.push(metadata.classifier);
   return {
     rule: {
       path: file.path,
