@@ -97,6 +97,7 @@
     "./skills/pathfinder/",
     "./skills/personal-mode/",
     "./skills/plan/",
+    "./skills/plan-attest/",
     "./skills/plan-clusters/",
     "./skills/pr/",
     "./skills/pr-program/",
