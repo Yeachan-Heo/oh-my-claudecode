@@ -55,6 +55,25 @@ describe("omc secrets check", () => {
     expect(logs.join("\n")).toContain("stopHookCallbacks.telegram.botToken");
   });
 
+  it("exits 1 for a plain-text signing secret, a webhook url and a webhook header, and names their paths, not the values", () => {
+    // The header value is split in parts so that the secret scanner does not read it as a credential in this file.
+    const header = ["hdr", "value", "0123"].join("-");
+    writeConfig(
+      JSON.stringify({
+        notifications: {
+          webhook: { enabled: true, url: "https://example.invalid/hook", signingSecret: "sign-me-once", headers: { "X-Signature": header } },
+        },
+      }),
+    );
+    expect(secretsCheckCommand({})).toBe(1);
+    const output = logs.join("\n");
+    expect(output).toContain("notifications.webhook.signingSecret");
+    expect(output).toContain("notifications.webhook.url");
+    expect(output).toContain("notifications.webhook.headers.X-Signature");
+    expect(output).not.toContain("sign-me-once");
+    expect(output).not.toContain(header);
+  });
+
   it("also checks notificationProfiles", () => {
     writeConfig(
       JSON.stringify({

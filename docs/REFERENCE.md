@@ -150,6 +150,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_GROK_DEFAULT_MODEL`         | _(provider default)_ | Default model for Grok Build CLI workers                                                                                                                                                                                                                                |
 | `OMC_LSP_TIMEOUT_MS`       | `15000`              | LSP timeout in positive whole milliseconds (maximum `2147483647`; invalid or out-of-range values use the default). Increase for large repos or slow language servers                                                                                                                                                                                            |
 | `OMC_MIGRATE_LEGACY_STATE` | _(unset)_            | Set to `1` to enable one-shot legacy→session-scoped state migration on next read. See [Legacy state migration](#legacy-state-migration-omc_migrate_legacy_state) below.                                                                                                      |
+| `OMC_SECRETS_HELPER` | _(unset)_ | Set to `1` to let OMC run the helper in `secrets.command` of `.omc-config.json` (see [Secrets helper](#secrets-helper-omc_secrets_helper)). Off by default. |
+| `OMC_POLICY_SESSION_CHECK` | _(unset)_ | Set to `1` to show the `omc policy` drift notice at SessionStart, as a message for the user and never as model context (see [omc policy](#omc-policy)). Off by default. |
 | `OMC_MISSION_BOARD_SERVE` | _(unset)_ | Set to `1` to allow `omc mission-board --serve`, which serves the live mission board over HTTP (`/`, `/snapshot`, `/events`; GET and HEAD only). Binds `127.0.0.1` by default; any other `--host` needs `--token`, and a request must send it as `Authorization: Bearer` or as the `token` query parameter. Unset, the command refuses to serve. |
 | `OMC_DESKTOP` | _(unset)_ | Set to `1` to register `desktop_observe` and `desktop_act` (Linux X11 through AT-SPI; needs python3-gi, gir1.2-atspi-2.0 and xdotool for `click` and `key`). `desktop_act` clicks, types and sends keys on the desktop. Unset, the tools are not registered. See [TOOLS.md](TOOLS.md#desktop). |
 | `OMC_SUBAGENT_QUESTIONS` | _(unset)_ | Set to `1` to let a subagent ask its parent a question: the first line of its report `NEED: question \| option \| option` makes the parent ask the user and resume the agent with SendMessage. Unset, the hook output is unchanged. |
@@ -916,6 +918,35 @@ Records the file's current text as its attested version in the project's plan at
 - With `--checkbox-only`, the file must already have an attested version and differ from it only in checkbox state (`- [ ]` and `- [x]`). Otherwise the command refuses, prints one line and exits with code 1.
 
 The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)).
+
+## CLI Commands: policy and secrets
+
+### omc policy
+
+The policy is `.omc/policy.jsonc` in the working directory. `omc policy` reads the settings files, `.mcp.json`, the `.claude.json` file of the config dir and the OMC security switches, and reports every rule the policy names.
+
+- `omc policy check [--json]`: exit 0 with no findings, 1 with findings, 2 on error.
+- `omc policy fix [--apply]`: a dry run by default. Automatic repairs go to `.claude/settings.local.json` only with `--apply`; findings without an automatic repair are listed as manual. A violation that has only automatic repairs prints no "no findings" line.
+- `omc policy accept`: stores the attestation of a clean state in `.omc/policy-accepted.json`; it refuses a state with findings.
+- `omc policy watch [--once] [--interval-ms <ms>]`: checks again and reports a change from the accepted state.
+- `omc policy compare`: checks that a policy file is at least as strict as the base policy.
+
+Rules that read settings:
+
+- `hooks.requireCommands` and `hooks.denyCommands` read only the `hooks` of the settings files (managed, local, project and user). Hooks that an enabled plugin brings in from its own `hooks/hooks.json` are not read, so a required hook a plugin provides is reported as missing. The finding text says so.
+- `disableAllHooks`: the highest source that sets it decides. `true` leaves every required hook missing.
+- `enabledPlugins`: the closest source that names a plugin decides it. A `false` in the project file overrides a `true` in the user file.
+- `env.denyPlaintextSecrets`: a name and value are scanned together, so `OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `DB_PASSWORD` are read as credentials even without a provider prefix on the value. Findings name the variable, never its value.
+
+### omc secrets check
+
+`omc secrets check [--json] [--helper]` reads `.omc-config.json` in the config dir and reports the JSON path, never the value, of every plain-text secret: `botToken`, `webhookUrl`, `appToken`, `appSecret` and `signingSecret` under `notifications`, `notificationProfiles` and `stopHookCallbacks`, and the `url` and each `headers` value of a `webhook` block. Exit 0 when clean, 1 when plain text is found, 2 on error. With `--helper` the helper runs once, and any status other than `ok` is an error.
+
+### Secrets helper (`OMC_SECRETS_HELPER`)
+
+With `OMC_SECRETS_HELPER=1` and `secrets` in `.omc-config.json`, OMC runs `secrets.command` (an argv array) and reads its `NAME=value` lines. Only the names OMC uses for notifications, the Feishu app secret and `OMC_FACTORY_HMAC_SECRET` are taken; other names are ignored. Values already in the environment are kept unless `overrideExisting` is `true`. `helperTimeoutSeconds` sets the run limit (default 3 s).
+
+A run that starts from a hook has a budget of 1 s; the run is stopped at that limit. Long-lived processes (the reply listener daemon, the standalone MCP server and `omc factory`) ask for no budget, so only the configured timeout applies. The first call in a process sets its budget.
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 

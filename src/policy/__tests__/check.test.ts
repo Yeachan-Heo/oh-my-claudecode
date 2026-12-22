@@ -166,6 +166,18 @@ describe('policy check, hooks, environment, plugins and OMC security', () => {
     expect(ids(run({ hooks: { denyCommands: ['curl'] } }))).toEqual(['policy/hooks-denied-command']);
   });
 
+  it('reports every required hook as missing while the highest source sets disableAllHooks', () => {
+    write(join(cwd, '.claude', 'settings.json'), {
+      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/opt/pre-tool-enforcer/run.mjs' }] }] },
+      disableAllHooks: true,
+    });
+    const findings = run({ hooks: { requireCommands: ['pre-tool-enforcer'] } });
+    expect(ids(findings)).toEqual(['policy/hooks-required-missing']);
+    expect(findings[0].message).toContain('settings files');
+    write(join(cwd, '.claude', 'settings.local.json'), { disableAllHooks: false });
+    expect(run({ hooks: { requireCommands: ['pre-tool-enforcer'] } })).toEqual([]);
+  });
+
   it('reports a denied environment variable and a plaintext secret, and not a plain value', () => {
     write(join(cwd, '.claude', 'settings.json'), {
       env: { NPM_TOKEN: 'x', ANTHROPIC_API_KEY: 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz', DEBUG_LEVEL: 'debug' },
@@ -176,11 +188,32 @@ describe('policy check, hooks, environment, plugins and OMC security', () => {
     expect(JSON.stringify(secrets)).not.toContain('sk-ant');
   });
 
+  it('reports a credential name whose value has no provider prefix, and not a plain value', () => {
+    // The value is split in parts so that the secret scanner does not read it as a credential in this file.
+    const token = ['ab12', 'cd34', 'ef56', 'gh78', 'ij90'].join('');
+    write(join(cwd, '.claude', 'settings.json'), {
+      env: { ANTHROPIC_AUTH_TOKEN: token, OPENAI_API_KEY: token, DB_PASSWORD: 'correct-horse', DEBUG_LEVEL: 'debug' },
+    });
+    const secrets = run({ env: { denyPlaintextSecrets: true } });
+    expect(secrets.map((finding) => finding.ocPath)).toEqual([
+      'settings.project:env.ANTHROPIC_AUTH_TOKEN',
+      'settings.project:env.DB_PASSWORD',
+      'settings.project:env.OPENAI_API_KEY',
+    ]);
+    expect(JSON.stringify(secrets)).not.toContain(token);
+  });
+
   it('reports an enabled plugin that the policy denies or does not allow', () => {
     write(join(cwd, '.claude', 'settings.json'), { enabledPlugins: { 'risky@market': true, 'omc@market': true } });
     expect(ids(run({ plugins: { deny: ['risky@market'] } }))).toEqual(['policy/plugins-denied']);
     expect(ids(run({ plugins: { allow: ['omc@market'] } }))).toEqual(['policy/plugins-denied']);
     expect(run({ plugins: { allow: ['omc@market', 'risky@market'] } })).toEqual([]);
+  });
+
+  it('gives no finding for a plugin that the project file turns off and the user file turns on', () => {
+    write(join(configDir, 'settings.json'), { enabledPlugins: { 'risky@market': true } });
+    write(join(cwd, '.claude', 'settings.json'), { enabledPlugins: { 'risky@market': false } });
+    expect(run({ plugins: { deny: ['risky@market'] } })).toEqual([]);
   });
 
   it('reports an OMC security switch the policy requires and the configuration leaves off', () => {
