@@ -78,6 +78,14 @@ describe('omc public-check, tracked files (default)', () => {
     expect(run()).toBe(0);
   });
 
+  it('scans a long tracked file in time linear in its lines', () => {
+    write('long.md', 'clean line\n'.repeat(200_000));
+    git(['add', 'long.md']);
+    const started = Date.now();
+    expect(run()).toBe(0);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+
   it('exits 0 for a clean tracked repository', () => {
     write('readme.md', 'see https://example.com/home/docs\n');
     git(['add', 'readme.md']);

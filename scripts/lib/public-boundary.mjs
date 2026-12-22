@@ -160,7 +160,10 @@ export function scanLines(lines, settings) {
   const groups = new Map();
   for (const line of lines) {
     const key = line.hunk ?? 0;
-    groups.set(key, [...(groups.get(key) ?? []), line]);
+    const group = groups.get(key);
+    // Appended in place: copying the group per line is quadratic in the size of one file.
+    if (group === undefined) groups.set(key, [line]);
+    else group.push(line);
   }
   return [...groups.values()].flatMap((group) => scanGroup(group, settings));
 }
