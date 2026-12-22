@@ -1972,6 +1972,35 @@ describe('PR fleet recovery of interrupted effects', () => {
     expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
   });
 
+  it('does not release a PR whose rearm failed after the sweep listed it, and finishes the rearm later', () => {
+    let at = T0;
+    const fake = fakeGh(() => at);
+    stop(fake.runner, 12, T0);
+    const listing = withListing(fake);
+    let raced = false;
+    const racing: GhRunner = (rawArgs) => {
+      const args = withoutHostname(rawArgs);
+      // Another process rearms the PR after this sweep read its candidates, and the needs-human removal fails.
+      if (!raced && args[0] === 'api' && args[1] === 'graphql') {
+        raced = true;
+        at = T0 + 60_000;
+        interruptedRearm(fake, at, isRemoveNeeds);
+      }
+      return listing(rawArgs);
+    };
+
+    const outcomes = sweepFleetPrs(ctxAt(racing, T0 + 4 * DAY), PR_REPO);
+    expect(raced).toBe(true);
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 12, action: 'skipped' })]);
+    expect(registry()).toMatchObject({ rearmPending: true, needsHumanAt: iso(T0) });
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
+    expect((fake.comments.get(12) ?? []).some((c) => c.body.includes(AUTO_RELEASE_MARKER))).toBe(false);
+
+    expect(sweepFleetPrs(ctxAt(withListing(fake), T0 + 4 * DAY), PR_REPO)).toEqual([]);
+    expect(registry()).toMatchObject({ rearmPending: false, needsHumanAt: null });
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+  });
+
   it('finishes an escalation that failed before its label, without releasing the PR in that sweep', () => {
     let at = T0;
     const fake = fakeGh(() => at);

@@ -787,6 +787,10 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   if (!entry || entry.needsHumanAt === null) {
     return { pr, action: 'skipped', reason: 'the escalation was cleared since the list; left alone' };
   }
+  // A rearm whose label removal failed keeps its intent on disk and the old stop time; only its own finish may act on it.
+  if (entry.rearmPending === true) {
+    return { pr, action: 'skipped', reason: 'a rearm is pending; left alone until it finishes' };
+  }
   if (Date.parse(entry.needsHumanAt) >= cutoff) {
     return { pr, action: 'skipped', reason: 'no longer stopped longer than the limit; left alone' };
   }
