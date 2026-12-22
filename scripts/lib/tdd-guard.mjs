@@ -11,7 +11,8 @@
 // State: one file per session, tdd-guard.json under the state root (resolveSessionStatePathsForHook). Every write takes the
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { bashWriteTargets, anyPathJudge } from './bash-write-targets.mjs';
@@ -21,6 +22,19 @@ import { tokenizeBash, wordValue } from './shell-parse.mjs';
 export const TDD_STATE_NAME = 'tdd-guard';
 export const TDD_STATE_FILE = 'tdd-guard.json';
 export const TDD_FIELDS = ['skillAt', 'lastTestEditAt', 'lastRedAt', 'lastGreenAt'];
+
+// Background test commands started with run_in_background are kept until a TaskOutput result or a read of their output file
+// reports completion. The map lives beside the stamps in tdd-guard.json and is bounded so a long session cannot grow it without limit.
+const BACKGROUND_TESTS_FIELD = 'backgroundTests';
+const BACKGROUND_TESTS_MAX = 20;
+const BACKGROUND_TASK_ID_PATTERN = /(?:background.*?\b(?:id|ID)\b|bash_id|task_id)[:=]\s*([a-zA-Z0-9_-]+)/i;
+const TASK_OUTPUT_TASK_ID_PATTERN = /<task[-_]id>\s*([^<\s]+)\s*<\/task[-_]id>/i;
+const TASK_OUTPUT_STATUS_PATTERN = /<status>\s*([^<\s]+)\s*<\/status>/i;
+const TASK_OUTPUT_NON_TERMINAL = new Set(['running', 'pending', 'in_progress', 'in-progress', 'queued', 'starting', 'created']);
+const BACKGROUND_OUTPUT_PATH_PATTERNS = [
+  /Output is being written to:\s*(?:"([^"]+)"|'([^']+)'|([^\s"'<>]+))/i,
+  /(?:output[-_ ]?file|output path)\s*[:=]\s*(?:"([^"]+)"|'([^']+)'|(\S+))/i,
+];
 
 const MODES = new Map([
   ['1', { strict: false, needsSkill: true }],
@@ -65,14 +79,29 @@ export function isTddSkill(skillName) {
   return String(skillName ?? '').trim().toLowerCase().replace(/^oh-my-claudecode:/, '') === 'tdd';
 }
 
-/** Path of a write relative to the project directory `cwd`, '/' separated; null when there is no path or it lies outside `cwd`. */
+/** The root TDD paths are classified against: the nearest ancestor of the hook cwd that holds a .git entry (a directory or
+ * a worktree file), else the cwd itself. A payload cwd in a repository subdirectory still sees its siblings inside the root. */
+export function tddProjectRoot(cwd) {
+  const start = resolve(cwd);
+  let dir = start;
+  for (let i = 0; i < 64; i += 1) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return start;
+}
+
+/** Path of a write relative to the project root, '/' separated; null when there is no path or it lies outside the root. */
 export function relativeWritePath(data, cwd) {
+  const root = tddProjectRoot(cwd);
   for (const input of [data?.tool_input, data?.toolInput]) {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
     for (const field of WRITE_PATH_FIELDS) {
       const value = input[field];
       if (typeof value !== 'string' || value.trim() === '') continue;
-      const rel = relative(cwd, resolve(cwd, value));
+      const rel = relative(root, resolve(cwd, value));
       if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
       return rel.split(sep).join('/');
     }
@@ -81,15 +110,16 @@ export function relativeWritePath(data, cwd) {
 }
 
 /**
- * The paths (relative to cwd, '/' separated) that a Bash command writes inside cwd, in command order. The targets the scanner cannot
- * read to its end are not listed: they pass, as the guard reads nothing it cannot read.
+ * The paths (relative to the project root, '/' separated) that a Bash command writes inside it, in command order; a relative target is
+ * resolved against cwd. The targets the scanner cannot read to its end are not listed: they pass, as the guard reads nothing it cannot read.
  */
 export function bashWriteRels(command, cwd) {
   if (typeof command !== 'string' || command.trim() === '' || typeof cwd !== 'string') return [];
+  const root = tddProjectRoot(cwd);
   const rels = [];
   for (const target of bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge })) {
     if (target.unread) continue;
-    const rel = relative(cwd, target.path);
+    const rel = relative(root, target.path);
     if (rel === '' || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) continue;
     rels.push(rel.split(sep).join('/'));
   }
@@ -278,25 +308,43 @@ const TEST_SUBCOMMANDS = new Map([
   ['make', 'test'], ['gradle', 'test'], ['./gradlew', 'test'],
 ]);
 
+function isCompileOnlyTestInvocation(words) {
+  if (words.some((word) => word === '--no-run' || word.startsWith('--no-run='))) return true;
+  if (words[0] === 'go' && words[1] === 'test') {
+    const args = words.slice(2);
+    if (args.includes('-c')) return true;
+    // `go test -list <regexp>` and `-list=<regexp>` run nothing; `go help testflag` says no test is run.
+    if (args.some((word) => word === '-list' || word.startsWith('-list='))) return true;
+  }
+  if (words.includes('pytest') && words.some((word) => word === '--collect-only' || word === '--co')) return true;
+  if (words.some((word) => word === '--listTests' || word === '--list-tests' || word === '--listTests=true' || word === '--list-tests=true')) return true;
+  // A help-only invocation prints usage and runs nothing (`node --test --help`, `go test -h`, `pytest --help`).
+  if (words.some((word) => word === '--help' || word === '-h')) return true;
+  return false;
+}
+
 /**
  * True for a single test command: the runners of the test list (npm test, npm run test, pnpm exec vitest, npx vitest, go test,
  * cargo test, bun test, uv run pytest, make test, pytest ...). A leading `cd <dir> &&` is allowed, since the exit code is then the
  * test's. Any other shell operator (a pipe, ||, ;, &, a subshell, a further &&) makes it not one: its exit code is not the test's.
  */
 export function isTestCommand(command) {
-  if (typeof command !== 'string' || command.trim() === '') return false;
-  const { tokens, errors } = tokenizeBash(command);
+  if (typeof command !== 'string') return false;
+  const source = command.trim();
+  if (source === '') return false;
+  const { tokens, errors } = tokenizeBash(source);
   if (errors.length > 0) return false;
   const cdPrefix = tokens.length >= 3
-    && tokens[0].type === 'word' && wordValue(tokens[0], command) === 'cd'
+    && tokens[0].type === 'word' && wordValue(tokens[0], source) === 'cd'
     && tokens[1].type === 'word'
     && tokens[2].type === 'op' && tokens[2].value === '&&';
   const body = cdPrefix ? tokens.slice(3) : tokens;
-  if (body.some((token) => token.type === 'op')) return false;
-  const words = body.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
+  if (body.some((token) => token.type === 'op' || token.type === 'redir')) return false;
+  const words = body.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
   const [first, second, third] = words;
   if (first === undefined) return false;
+  if (isCompileOnlyTestInvocation(words)) return false;
   if (TEST_RUNNERS.has(first)) return true;
   if ((first === 'npx' || first === 'bunx') && TEST_RUNNERS.has(second)) return true;
   if (PACKAGE_MANAGERS.has(first)) {
@@ -321,6 +369,716 @@ export function tddFieldsOfBash(command, { failed }) {
   return failed ? ['lastRedAt'] : ['lastGreenAt'];
 }
 
+function taskIdValue(value) {
+  if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+function taskIdFromObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  for (const key of ['task_id', 'taskId', 'bash_id', 'bashId', 'id']) {
+    const id = taskIdValue(value[key]);
+    if (id) return id;
+  }
+  return null;
+}
+
+function parseObject(text) {
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The output file announced by a Bash background launch, or null when the output names none. */
+export function tddBackgroundOutputPathOfLaunch(output) {
+  const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
+  for (const pattern of BACKGROUND_OUTPUT_PATH_PATTERNS) {
+    const match = text.match(pattern);
+    if (!match) continue;
+    const value = (match[1] ?? match[2] ?? match[3] ?? '').trim().replace(/[.,;:)\]}]+$/, '');
+    if (value) return value;
+  }
+  return null;
+}
+
+/** The background task id announced by a Bash launch, or null when the output names none. */
+export function tddBackgroundTaskIdOfLaunch(output) {
+  const text = typeof output === 'string' ? output : '';
+  const match = text.match(BACKGROUND_TASK_ID_PATTERN);
+  if (match) return match[1];
+  const object = output && typeof output === 'object' ? output : parseObject(text);
+  if (!object) return null;
+  return taskIdFromObject(object) ?? taskIdFromObject(object.task);
+}
+
+/** The task id of a TaskOutput call: the tool input first, otherwise the task id tag of the result. */
+export function tddTaskOutputTaskId(input, output = '') {
+  const fromInput = taskIdFromObject(input);
+  if (fromInput) return fromInput;
+  const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
+  const match = text.match(TASK_OUTPUT_TASK_ID_PATTERN);
+  if (match) return match[1];
+  const object = output && typeof output === 'object' ? output : parseObject(text);
+  if (!object) return null;
+  return taskIdFromObject(object.task) ?? taskIdFromObject(object);
+}
+
+/** The lower-case status of a TaskOutput result, or null when it names none. */
+export function tddTaskOutputStatus(output) {
+  const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
+  const match = text.match(TASK_OUTPUT_STATUS_PATTERN);
+  if (match) return match[1].toLowerCase();
+  const object = output && typeof output === 'object' ? output : parseObject(text);
+  if (!object) return null;
+  const status = taskIdValue(object.status) ?? taskIdValue(object.state) ?? taskIdValue(object.task?.status);
+  return status ? status.toLowerCase() : null;
+}
+
+/** False while a TaskOutput poll reports a task that is still running. */
+export function tddTaskOutputTerminal(status) {
+  return !(status && TASK_OUTPUT_NON_TERMINAL.has(status));
+}
+
+/** True when a TaskOutput result reports a failed test command. */
+export function tddTaskOutputFailed(output, status) {
+  if (status && /^(?:fail(?:ed|ure)?|error|cancelled|canceled|timeout|timed_out|killed|aborted)$/.test(status)) return true;
+  const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
+  if (/^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(text)) return true;
+  const object = output && typeof output === 'object' ? output : parseObject(text);
+  if (!object) return false;
+  if (object.is_error === true || object.isError === true) return true;
+  const code = object.exit_code ?? object.exitCode ?? object.code;
+  if (typeof code === 'number' && code !== 0) return true;
+  const nestedStatus = taskIdValue(object.status) ?? taskIdValue(object.task?.status);
+  return Boolean(nestedStatus && /^(?:fail(?:ed|ure)?|error)$/i.test(nestedStatus));
+}
+
+const GO_TEST_VALUE_FLAGS = new Set([
+  '-run', '-bench', '-benchtime', '-count', '-cpu', '-list', '-parallel', '-timeout', '-tags', '-vet', '-exec', '-o',
+  '-coverprofile', '-covermode', '-coverpkg', '-outputdir', '-shuffle', '-skip', '-trace', '-cpuprofile', '-memprofile',
+  '-memprofilerate', '-blockprofile', '-blockprofilerate', '-mutexprofile', '-mutexprofilefraction', '-fuzz', '-fuzztime',
+  '-fuzzminimizetime', '-gocoverdir', '-buildmode', '-compiler', '-gcflags', '-ldflags', '-asmflags', '-gccgoflags',
+  '-installsuffix', '-mod', '-modfile', '-overlay', '-p', '-pkgdir', '-toolexec', '-C',
+]);
+
+function goTestTargets(command) {
+  if (typeof command !== 'string' || !/\bgo\s+test\b/.test(command)) return null;
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length > 0) return null;
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const goIndex = words.indexOf('go');
+  if (goIndex < 0 || words[goIndex + 1] !== 'test') return null;
+  const args = words.slice(goIndex + 2);
+  const targets = [];
+  let afterSeparator = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i];
+    if (afterSeparator) { targets.push(word); continue; }
+    if (word === '--') { afterSeparator = true; continue; }
+    if (word === '-args') break;
+    if (!word.startsWith('-')) { targets.push(word); continue; }
+    if (word.includes('=')) continue;
+    if (GO_TEST_VALUE_FLAGS.has(word) && i + 1 < args.length) i += 1;
+  }
+  return targets;
+}
+
+// Custom build tags of the invocation (`-tags`, `--tags`): `go help buildconstraint` counts them among the satisfied
+// tags, so a file guarded by `//go:build integration` belongs to the package set of `go test -tags=integration ./...`.
+function goInvocationTags(command) {
+  if (typeof command !== 'string') return [];
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length > 0) return [];
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const goIndex = words.indexOf('go');
+  if (goIndex < 0 || words[goIndex + 1] !== 'test') return [];
+  const args = words.slice(goIndex + 2);
+  const tags = new Set();
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i];
+    if (word === '--' || word === '-args') break;
+    let value = null;
+    if (word === '-tags' || word === '--tags') {
+      if (i + 1 < args.length) { i += 1; value = args[i]; }
+    } else if (word.startsWith('-tags=')) value = word.slice('-tags='.length);
+    else if (word.startsWith('--tags=')) value = word.slice('--tags='.length);
+    if (value === null) continue;
+    for (const tag of value.split(/[,\s]+/)) if (tag) tags.add(tag);
+  }
+  return [...tags];
+}
+
+function isGoMultiPackageTestCommand(command) {
+  const targets = goTestTargets(command);
+  if (targets === null) return false;
+  return targets.some((target) => target.includes('...')) || targets.length > 1;
+}
+
+const GOOS_VALUES = new Set(['aix', 'android', 'darwin', 'dragonfly', 'freebsd', 'hurd', 'illumos', 'ios', 'js', 'linux', 'netbsd', 'openbsd', 'plan9', 'solaris', 'wasip1', 'windows']);
+const GOARCH_VALUES = new Set(['386', 'amd64', 'arm', 'arm64', 'loong64', 'mips', 'mips64', 'mips64le', 'mipsle', 'ppc64', 'ppc64le', 'riscv64', 's390x', 'wasm']);
+const GO_UNIX_OS = new Set(['aix', 'android', 'darwin', 'dragonfly', 'freebsd', 'hurd', 'illumos', 'ios', 'linux', 'netbsd', 'openbsd', 'solaris']);
+
+function currentNodeGoTarget() {
+  const platformToGoos = { linux: 'linux', darwin: 'darwin', win32: 'windows', freebsd: 'freebsd', openbsd: 'openbsd', sunos: 'solaris', aix: 'aix' };
+  const archToGoarch = { x64: 'amd64', arm64: 'arm64', ia32: '386', arm: 'arm', ppc64: 'ppc64', s390x: 's390x', riscv64: 'riscv64', loong64: 'loong64' };
+  return {
+    goos: process.env.GOOS || platformToGoos[process.platform] || process.platform,
+    goarch: process.env.GOARCH || archToGoarch[process.arch] || process.arch,
+  };
+}
+
+// The toolchain release minor: `go help buildconstraint` satisfies `go1.1` through the current version, and the same
+// toolchain runs the test command being judged. Probed once per hook process; null when it cannot be read.
+let goToolchainMinor;
+function goToolchainMinorOf() {
+  if (goToolchainMinor !== undefined) return goToolchainMinor;
+  goToolchainMinor = null;
+  try {
+    const version = execFileSync('go', ['env', 'GOVERSION'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const match = /^go1\.(\d+)/.exec(String(version).trim());
+    if (match) goToolchainMinor = Number(match[1]);
+  } catch { /* no toolchain: the module directive below is the fallback */ }
+  return goToolchainMinor;
+}
+
+// The `go` directive of the nearest go.mod is a sound lower bound for the toolchain (the go command refuses to build a module
+// whose language version is newer than its toolchain).
+function goDirectiveMinor(directory) {
+  let dir = resolve(directory);
+  for (let i = 0; i < 64; i += 1) {
+    let text;
+    try { text = readFileSync(join(dir, 'go.mod'), 'utf8'); } catch {
+      const parent = dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+      continue;
+    }
+    const match = /^\s*go\s+1\.(\d+)/m.exec(text);
+    return match ? Number(match[1]) : null;
+  }
+  return null;
+}
+
+function goToolchainTags(directory) {
+  const minor = goToolchainMinorOf() ?? goDirectiveMinor(directory);
+  if (!Number.isSafeInteger(minor) || minor < 1) return [];
+  const tags = [];
+  for (let n = 1; n <= minor; n += 1) tags.push(`go1.${n}`);
+  return tags;
+}
+
+function evalGoBuildExpression(expression, tags) {
+  const source = expression.trim();
+  let index = 0;
+  const skip = () => { while (index < source.length && /\s/.test(source[index])) index += 1; };
+  const parseOr = () => {
+    let value = parseAnd();
+    skip();
+    while (source.slice(index, index + 2) === '||') {
+      index += 2;
+      const right = parseAnd();
+      value = value || right;
+      skip();
+    }
+    return value;
+  };
+  const parseAnd = () => {
+    let value = parseUnary();
+    skip();
+    while (source.slice(index, index + 2) === '&&') {
+      index += 2;
+      const right = parseUnary();
+      value = value && right;
+      skip();
+    }
+    return value;
+  };
+  const parseUnary = () => {
+    skip();
+    if (source[index] === '!') { index += 1; return !parseUnary(); }
+    if (source[index] === '(') {
+      index += 1;
+      const value = parseOr();
+      skip();
+      if (source[index] === ')') index += 1;
+      return value;
+    }
+    const start = index;
+    while (index < source.length && /[A-Za-z0-9_.]/.test(source[index])) index += 1;
+    return tags.has(source.slice(start, index));
+  };
+  try { return parseOr(); } catch { return true; }
+}
+
+function evalLegacyBuildLine(line, tags) {
+  return line.trim().split(/\s+/).some((option) => option.split(',').every((term) => {
+    const negated = term.startsWith('!');
+    const name = negated ? term.slice(1) : term;
+    const present = tags.has(name);
+    return negated ? !present : present;
+  }));
+}
+
+function goFileBuildable(fullPath, name, goos, goarch, customTags = []) {
+  if (name.startsWith('_') || name.startsWith('.') || !name.endsWith('.go')) return false;
+  let base = name.slice(0, -3);
+  if (base.endsWith('_test')) base = base.slice(0, -5);
+  const parts = base.split('_');
+  if (parts.length >= 2) {
+    const last = parts[parts.length - 1];
+    if (GOARCH_VALUES.has(last)) {
+      if (last !== goarch) return false;
+      if (parts.length >= 3 && GOOS_VALUES.has(parts[parts.length - 2]) && parts[parts.length - 2] !== goos) return false;
+    } else if (GOOS_VALUES.has(last)) {
+      if (last !== goos) return false;
+    }
+  }
+  let header;
+  try { header = readFileSync(fullPath, 'utf8').slice(0, 4096); } catch { return true; }
+  const tags = new Set([goos, goarch, ...customTags]);
+  if (GO_UNIX_OS.has(goos)) tags.add('unix');
+  const goBuild = header.match(/^\s*\/\/go:build\s+(.+)$/m);
+  if (goBuild) return evalGoBuildExpression(goBuild[1], tags);
+  const legacyLines = header.match(/^\s*\/\/\s*\+build\s+(.+)$/gm);
+  if (legacyLines && legacyLines.length > 0) {
+    for (const legacy of legacyLines) {
+      const line = legacy.replace(/^\s*\/\/\s*\+build\s+/, '').trim();
+      if (!evalLegacyBuildLine(line, tags)) return false;
+    }
+  }
+  return true;
+}
+
+function goPackageDirsUnder(directory, customTags = []) {
+  const dirs = new Set();
+  const { goos, goarch } = currentNodeGoTarget();
+  const tags = [...goToolchainTags(directory), ...customTags];
+  const walk = (current) => {
+    let entries;
+    try { entries = readdirSync(current, { withFileTypes: true }); } catch { return; }
+    let hasGo = false;
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (entry.name === 'vendor' || entry.name === 'testdata' || entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
+        if (existsSync(join(current, entry.name, 'go.mod'))) continue;
+        walk(join(current, entry.name));
+      } else if (entry.isFile() && goFileBuildable(join(current, entry.name), entry.name, goos, goarch, tags)) {
+        hasGo = true;
+      }
+    }
+    if (hasGo) dirs.add(resolve(current));
+  };
+  walk(resolve(directory));
+  return dirs;
+}
+
+function expectedGoPackageCount(command, cwd) {
+  const targets = goTestTargets(command);
+  if (targets === null) return 0;
+  if (targets.length === 0) return 1;
+  const effectiveCwd = effectiveTestCwd(command, cwd);
+  const customTags = goInvocationTags(command);
+  const dirs = new Set();
+  const wildcardTargets = targets.filter((target) => target.includes('...'));
+  const explicitTargets = targets.filter((target) => !target.includes('...'));
+  for (const target of wildcardTargets) {
+    const base = target === '...' || target === './...' ? effectiveCwd : resolve(effectiveCwd, target.replace(/\/?\.\.\.$/, ''));
+    const found = goPackageDirsUnder(base, customTags);
+    for (const dir of found) dirs.add(dir);
+    if (found.size === 0) dirs.add(`wildcard:${target}:${base}`);
+  }
+  for (const target of explicitTargets) {
+    dirs.add(target.startsWith('.') || isAbsolute(target) ? resolve(effectiveCwd, target) : `target:${target}`);
+  }
+  if (wildcardTargets.length > 0 && explicitTargets.length === 0 && dirs.size === 1 && [...dirs][0].startsWith('wildcard:')) return 0;
+  return dirs.size;
+}
+
+function effectiveTestCwd(command, cwd) {
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length === 0 && tokens.length >= 3
+    && tokens[0].type === 'word' && wordValue(tokens[0], source) === 'cd'
+    && tokens[1].type === 'word'
+    && tokens[2].type === 'op' && tokens[2].value === '&&') {
+    return resolve(cwd, String(wordValue(tokens[1], source) ?? ''));
+  }
+  return cwd;
+}
+
+function cargoTestRoot(command, cwd) {
+  if (typeof command !== 'string') return null;
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length > 0) return null;
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const cargoIndex = words.indexOf('cargo');
+  if (cargoIndex < 0 || words[cargoIndex + 1] !== 'test') return null;
+  let dir = effectiveTestCwd(source, cwd);
+  for (let i = 0; i < 12; i += 1) {
+    if (existsSync(join(dir, 'Cargo.toml'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return effectiveTestCwd(source, cwd);
+}
+
+function cargoTargetSelection(command) {
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length > 0) return null;
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const cargoIndex = words.indexOf('cargo');
+  if (cargoIndex < 0 || words[cargoIndex + 1] !== 'test') return null;
+  const args = words.slice(cargoIndex + 2);
+  const selection = { any: false, allTargets: false, workspace: false, lib: false, doc: false, bins: false, bin: [], tests: false, test: [], examples: false, example: [] };
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i];
+    const equals = word.startsWith('--') && word.includes('=') ? word.slice(word.indexOf('=') + 1) : null;
+    const flag = equals !== null ? word.slice(0, word.indexOf('=')) : word;
+    const takeValue = () => {
+      if (equals !== null) return equals;
+      if (i + 1 < args.length) { i += 1; return args[i]; }
+      return '';
+    };
+    if (flag === '--lib') { selection.any = true; selection.lib = true; }
+    else if (flag === '--doc') { selection.any = true; selection.doc = true; }
+    else if (flag === '--bins') { selection.any = true; selection.bins = true; }
+    else if (flag === '--bin') { selection.any = true; selection.bin.push(takeValue()); }
+    else if (flag === '--tests') { selection.any = true; selection.tests = true; }
+    else if (flag === '--test') { selection.any = true; selection.test.push(takeValue()); }
+    else if (flag === '--examples') { selection.any = true; selection.examples = true; }
+    else if (flag === '--example') { selection.any = true; selection.example.push(takeValue()); }
+    else if (flag === '--all-targets') { selection.any = true; selection.allTargets = true; }
+    else if (flag === '--workspace' || flag === '--all') { selection.workspace = true; }
+  }
+  return selection;
+}
+
+// Targets declared in Cargo.toml: one entry per `[lib]`, `[[bin]]`, `[[test]]`, `[[example]]` and `[[bench]]` section,
+// with the optional `path` or `name` key.
+function cargoManifestTargets(root) {
+  const targets = { lib: [], bin: [], test: [], example: [], bench: [] };
+  let text;
+  try { text = readFileSync(join(root, 'Cargo.toml'), 'utf8'); } catch { return targets; }
+  let current = null;
+  for (const line of text.split(/\r?\n/)) {
+    const header = /^\s*\[\[?\s*(lib|bin|test|example|bench)\s*\]\]?\s*$/.exec(line);
+    if (header) { current = { path: null, name: null }; targets[header[1]].push(current); continue; }
+    if (/^\s*\[/.test(line)) { current = null; continue; }
+    if (!current) continue;
+    const path = /^\s*path\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(line);
+    if (path) { current.path = path[1] ?? path[2]; continue; }
+    const name = /^\s*name\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(line);
+    if (name) current.name = name[1] ?? name[2];
+  }
+  return targets;
+}
+
+// Cargo targets of one kind: the auto-discovered locations plus the sections declared in Cargo.toml. A declared path that
+// repeats an auto-discovered file counts once.
+function cargoTargetKeys(root, manifest, kind, autoDir, acceptFile) {
+  const keys = new Set();
+  if (autoDir) {
+    let entries = [];
+    try { entries = readdirSync(join(root, autoDir), { withFileTypes: true }); } catch { /* no auto-discovered targets */ }
+    for (const entry of entries) {
+      if (entry.isFile() && acceptFile(entry.name)) keys.add(`path:${resolve(root, autoDir, entry.name)}`);
+      else if (entry.isDirectory() && existsSync(join(root, autoDir, entry.name, 'main.rs'))) {
+        keys.add(`path:${resolve(root, autoDir, entry.name, 'main.rs')}`);
+      }
+    }
+  }
+  for (const target of manifest[kind]) {
+    if (target.path) keys.add(`path:${resolve(root, target.path)}`);
+    else if (target.name) keys.add(`name:${target.name}`);
+    else keys.add(`section:${keys.size}`);
+  }
+  return keys;
+}
+
+function expectedCargoPackageSummaryCount(root, selection) {
+  const manifest = cargoManifestTargets(root);
+  const hasLib = manifest.lib.length > 0 || existsSync(join(root, 'src', 'lib.rs'));
+  const binKeys = cargoTargetKeys(root, manifest, 'bin', 'src/bin', (name) => name.endsWith('.rs'));
+  if (existsSync(join(root, 'src', 'main.rs'))) binKeys.add(`path:${resolve(root, 'src', 'main.rs')}`);
+  const totalBins = binKeys.size;
+  const testCount = cargoTargetKeys(root, manifest, 'test', 'tests', (name) => name.endsWith('.rs')).size;
+  const exampleCount = cargoTargetKeys(root, manifest, 'example', 'examples', (name) => name.endsWith('.rs')).size;
+  const benchCount = cargoTargetKeys(root, manifest, 'bench', 'benches', (name) => name.endsWith('.rs')).size;
+  if (!selection.any) {
+    let all = hasLib ? 2 : 0; // library unit tests + doctest summary
+    all += totalBins + testCount;
+    return all;
+  }
+  if (selection.allTargets) {
+    // `cargo test --all-targets` includes lib, bins, examples, tests and benches, but excludes doctests.
+    let all = hasLib ? 1 : 0;
+    all += totalBins + testCount + exampleCount + benchCount;
+    if (selection.doc && hasLib) all += 1;
+    return all;
+  }
+  let count = 0;
+  if (selection.lib && hasLib) count += 1;
+  if (selection.doc && hasLib) count += 1;
+  if (selection.bins) count += totalBins;
+  count += selection.bin.length;
+  if (selection.tests) {
+    // `cargo test --tests` selects every target with `test = true`: the library and binary unit tests as well as the
+    // integration test targets, but no doctests, examples or benches (`cargo test --help`).
+    if (!selection.lib) count += hasLib ? 1 : 0;
+    if (!selection.bins) count += totalBins;
+    count += testCount;
+  }
+  count += selection.test.length;
+  if (selection.examples) count += exampleCount;
+  count += selection.example.length;
+  return count;
+}
+
+function cargoWorkspaceManifest(root) {
+  let dir = root;
+  for (let i = 0; i < 12; i += 1) {
+    const manifest = join(dir, 'Cargo.toml');
+    try {
+      const text = readFileSync(manifest, 'utf8');
+      if (/^\s*\[workspace\]\s*$/m.test(text)) return { root: dir, text };
+    } catch { /* keep walking */ }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function expandCargoMemberPattern(root, pattern) {
+  const results = new Set();
+  const segments = pattern.split('/').filter(Boolean);
+  const walk = (base, index) => {
+    if (index >= segments.length) {
+      if (existsSync(join(base, 'Cargo.toml'))) results.add(resolve(base));
+      return;
+    }
+    const segment = segments[index];
+    if (!/[?*]/.test(segment)) {
+      const next = join(base, segment);
+      if (existsSync(next)) walk(next, index + 1);
+      return;
+    }
+    let entries;
+    try { entries = readdirSync(base, { withFileTypes: true }); } catch { return; }
+    const source = segment.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    const re = new RegExp(`^${source}$`);
+    for (const entry of entries) {
+      if (entry.isDirectory() && re.test(entry.name)) walk(join(base, entry.name), index + 1);
+    }
+  };
+  walk(root, 0);
+  return [...results];
+}
+
+function cargoWorkspacePackageRoots(root) {
+  const workspace = cargoWorkspaceManifest(root);
+  if (!workspace) return null;
+  const section = workspace.text.match(/\[workspace\]([\s\S]*?)(?:\n\[[^\]]+\]|$)/)?.[1] ?? '';
+  const membersMatch = section.match(/\bmembers\s*=\s*\[([\s\S]*?)\]/);
+  if (!membersMatch) return [];
+  const patterns = [...membersMatch[1].matchAll(/"([^"]+)"|'([^']+)'/g)].map((match) => match[1] ?? match[2]);
+  const roots = new Set();
+  for (const pattern of patterns) {
+    for (const dir of expandCargoMemberPattern(workspace.root, pattern)) roots.add(dir);
+  }
+  if (/^\s*\[package\]/m.test(workspace.text)) roots.add(workspace.root);
+  return [...roots];
+}
+
+function expectedCargoSummaryCount(command, cwd) {
+  const root = cargoTestRoot(command, cwd);
+  if (!root) return 0;
+  const selection = cargoTargetSelection(command);
+  if (!selection) return 0;
+  let packageRoots = [root];
+  if (selection.workspace) {
+    const members = cargoWorkspacePackageRoots(root);
+    if (members && members.length > 0) packageRoots = members;
+  } else {
+    try {
+      const rootManifest = readFileSync(join(root, 'Cargo.toml'), 'utf8');
+      if (!/^\s*\[package\]/m.test(rootManifest)) {
+        const members = cargoWorkspacePackageRoots(root);
+        if (members && members.length > 0) packageRoots = members;
+      }
+    } catch { /* keep root */ }
+  }
+  return packageRoots.reduce((sum, packageRoot) => sum + expectedCargoPackageSummaryCount(packageRoot, selection), 0);
+}
+
+/** Stores a background test command under its task id for a later TaskOutput or output-file read. */
+export function recordTddBackgroundTest(path, taskId, command, outputPath = null) {
+  if (!taskId || !isTestCommand(command)) return false;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const locked = withStateFileLockSync(path, () => {
+      const state = readTddState(path);
+      const current = state[BACKGROUND_TESTS_FIELD];
+      const tests = current && typeof current === 'object' && !Array.isArray(current) ? { ...current } : {};
+      // The test-edit stamp, foreground-run revision and launch order: a foreground edit/run after launch makes
+      // the background result stale, while another background completion does not invalidate a newer pending run.
+      const sequence = backgroundSequenceOf(state) + 1;
+      state.backgroundSequence = sequence;
+      tests[taskId] = {
+        command,
+        testRevision: isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null,
+        foregroundRevision: foregroundRevisionOf(state),
+        sequence,
+        outputPath: typeof outputPath === 'string' && outputPath.trim() ? outputPath.trim() : null,
+      };
+      const keys = Object.keys(tests);
+      for (const stale of keys.slice(0, Math.max(0, keys.length - BACKGROUND_TESTS_MAX))) delete tests[stale];
+      state[BACKGROUND_TESTS_FIELD] = tests;
+      atomicWriteFileSync(path, JSON.stringify(state, null, 2));
+    });
+    return locked.acquired === true;
+  } catch {
+    return false;
+  }
+}
+
+function foregroundRevisionOf(state) {
+  return Number.isSafeInteger(state.foregroundRevision) && state.foregroundRevision >= 0 ? state.foregroundRevision : 0;
+}
+
+function backgroundSequenceOf(state) {
+  return Number.isSafeInteger(state.backgroundSequence) && state.backgroundSequence >= 0 ? state.backgroundSequence : 0;
+}
+
+function completedBackgroundSequenceOf(state) {
+  return Number.isSafeInteger(state.completedBackgroundSequence) && state.completedBackgroundSequence >= 0 ? state.completedBackgroundSequence : 0;
+}
+
+const FOREGROUND_REVISION_FIELDS = new Set(['lastTestEditAt', 'lastRedAt', 'lastGreenAt']);
+
+function backgroundEntry(entry) {
+  if (typeof entry === 'string') return { command: entry, testRevision: null, foregroundRevision: -1, sequence: null, outputPath: null };
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.command !== 'string') return null;
+  return {
+    command: entry.command,
+    testRevision: isStamp(entry.testRevision) ? entry.testRevision : null,
+    foregroundRevision: Number.isSafeInteger(entry.foregroundRevision) ? entry.foregroundRevision : -1,
+    sequence: Number.isSafeInteger(entry.sequence) && entry.sequence > 0 ? entry.sequence : null,
+    outputPath: typeof entry.outputPath === 'string' && entry.outputPath.trim() ? entry.outputPath.trim() : null,
+  };
+}
+
+function backgroundEntryIsFresh(entry, state) {
+  const currentTestRevision = isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null;
+  if (entry.testRevision !== currentTestRevision || entry.foregroundRevision !== foregroundRevisionOf(state)) return false;
+  // A completion is superseded once a later background run has completed; retrieval order must not win.
+  return entry.sequence === null || entry.sequence > completedBackgroundSequenceOf(state);
+}
+
+function markBackgroundCompleted(state, entry) {
+  if (entry.sequence !== null) state.completedBackgroundSequence = Math.max(completedBackgroundSequenceOf(state), entry.sequence);
+}
+
+function stampTddFields(state, fields) {
+  const floor = Math.max(0, ...TDD_FIELDS.map((key) => (isStamp(state[key]) ? state[key] : 0)));
+  const stamp = Math.max(Date.now(), floor + 1);
+  for (const key of fields) state[key] = stamp;
+}
+
+/** Applies a terminal TaskOutput result for a mapped background test in one locked transaction. */
+export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
+  if (!taskId) return [];
+  try {
+    let applied = [];
+    const locked = withStateFileLockSync(path, () => {
+      const state = readTddState(path);
+      const tests = state[BACKGROUND_TESTS_FIELD];
+      if (!tests || typeof tests !== 'object' || Array.isArray(tests) || !(taskId in tests)) return;
+      const entry = backgroundEntry(tests[taskId]);
+      if (!entry) return;
+      const fresh = backgroundEntryIsFresh(entry, state);
+      const fields = fresh ? tddFieldsOfBash(entry.command, { failed }) : [];
+      if (fresh) markBackgroundCompleted(state, entry);
+      const rest = { ...tests };
+      delete rest[taskId];
+      if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];
+      else state[BACKGROUND_TESTS_FIELD] = rest;
+      if (fields.length > 0) stampTddFields(state, fields);
+      atomicWriteFileSync(path, JSON.stringify(state, null, 2));
+      applied = fields;
+    });
+    return locked.acquired && applied ? applied : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Applies a Read of a tracked background output file in one locked transaction. */
+export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = process.cwd(), goPackageSuccess = false, goPackageCount = 0, cargoResultSuccess = false, cargoResultCount = 0, completedTasks = null }) {
+  if (!filePath) return [];
+  try {
+    let applied = [];
+    const locked = withStateFileLockSync(path, () => {
+      const state = readTddState(path);
+      const tests = state[BACKGROUND_TESTS_FIELD];
+      if (!tests || typeof tests !== 'object' || Array.isArray(tests)) return;
+      const absoluteRead = resolve(cwd, filePath);
+      const readBase = basename(filePath);
+      let matchedId = null;
+      let matchedEntry = null;
+      for (const [taskId, raw] of Object.entries(tests)) {
+        const entry = backgroundEntry(raw);
+        if (!entry) continue;
+        const byPath = entry.outputPath !== null && resolve(cwd, entry.outputPath) === absoluteRead;
+        const byName = readBase === `${taskId}.output` || readBase === `${taskId}.out`;
+        if (!byPath && !byName) continue;
+        matchedId = taskId;
+        matchedEntry = entry;
+        break;
+      }
+      if (!matchedId || !matchedEntry) return;
+      const fresh = backgroundEntryIsFresh(matchedEntry, state);
+      // A multi-package `go test ./...` prints one `ok` per package before the invocation ends; keep the mapping
+      // until a completed task notification or every expected package summary establishes invocation completion.
+      if (fresh && goPackageSuccess && !failed && isGoMultiPackageTestCommand(matchedEntry.command)) {
+        const notified = completedTasks instanceof Set && completedTasks.has(matchedId);
+        const expected = expectedGoPackageCount(matchedEntry.command, cwd);
+        const got = Number.isSafeInteger(goPackageCount) && goPackageCount > 0 ? goPackageCount : 0;
+        if (!notified && got < (expected > 0 ? expected : 2)) return;
+      }
+      if (fresh && cargoResultSuccess && !failed) {
+        const notified = completedTasks instanceof Set && completedTasks.has(matchedId);
+        if (!notified) {
+          const expected = expectedCargoSummaryCount(matchedEntry.command, cwd);
+          const got = Number.isSafeInteger(cargoResultCount) && cargoResultCount > 0 ? cargoResultCount : 0;
+          if (got < (expected > 0 ? expected : 2)) return;
+        }
+      }
+      const fields = fresh ? tddFieldsOfBash(matchedEntry.command, { failed }) : [];
+      if (fresh) markBackgroundCompleted(state, matchedEntry);
+      const rest = { ...tests };
+      delete rest[matchedId];
+      if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];
+      else state[BACKGROUND_TESTS_FIELD] = rest;
+      if (fields.length > 0) stampTddFields(state, fields);
+      atomicWriteFileSync(path, JSON.stringify(state, null, 2));
+      applied = fields;
+    });
+    return locked.acquired && applied ? applied : [];
+  } catch {
+    return [];
+  }
+}
+
 /** The parsed state file; a missing, unreadable or malformed file is an empty state. */
 export function readTddState(path) {
   try {
@@ -338,9 +1096,10 @@ export function recordTddFields(path, fields) {
     mkdirSync(dirname(path), { recursive: true });
     const locked = withStateFileLockSync(path, () => {
       const state = readTddState(path);
-      const floor = Math.max(0, ...TDD_FIELDS.map((key) => (isStamp(state[key]) ? state[key] : 0)));
-      const stamp = Math.max(Date.now(), floor + 1);
-      for (const key of fields) state[key] = stamp;
+      stampTddFields(state, fields);
+      if (fields.some((key) => FOREGROUND_REVISION_FIELDS.has(key))) {
+        state.foregroundRevision = foregroundRevisionOf(state) + 1;
+      }
       atomicWriteFileSync(path, JSON.stringify(state, null, 2));
     });
     return locked.acquired === true;

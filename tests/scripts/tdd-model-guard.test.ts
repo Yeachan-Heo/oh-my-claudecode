@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
@@ -29,6 +29,7 @@ let input = '';
 process.stdin.on('data', (chunk) => { input += chunk; });
 process.stdin.on('end', () => {
   if (process.env.STUB_MARK) appendFileSync(process.env.STUB_MARK, 'called\\n');
+  if (process.env.STUB_PROMPT) appendFileSync(process.env.STUB_PROMPT, input);
   if (process.env.STUB_MODE === 'fail') process.exit(1);
   const answer = process.env.STUB_ANSWER || 'DENY: the test covers two behaviours';
   process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: answer }) + '\\n');
@@ -56,11 +57,11 @@ interface HookRun {
 }
 
 /**
- * One pre-tool-enforcer hook run. A crash or a stdout that is not one JSON object throws, so no test passes on a hook that did not run
+ * One run of a hook script. A crash or a stdout that is not one JSON object throws, so no test passes on a hook that did not run
  * (a crashed hook would otherwise read as an allow).
  */
-function runHook(payload: Record<string, unknown>, env: Record<string, string>): HookRun {
-  const run = spawnSync(process.execPath, [RUN_CJS, join('scripts', 'pre-tool-enforcer.mjs')], {
+function runHookOn(script: string, payload: Record<string, unknown>, env: Record<string, string>): HookRun {
+  const run = spawnSync(process.execPath, [RUN_CJS, join('scripts', script)], {
     cwd: REPO,
     encoding: 'utf8',
     input: JSON.stringify({ session_id: SID, cwd: ws, ...payload }),
@@ -68,7 +69,7 @@ function runHook(payload: Record<string, unknown>, env: Record<string, string>):
     timeout: CHILD_TIMEOUT_MS,
   });
   const detail = run.error?.message ?? run.stderr;
-  if (run.error) throw new Error(`pre-tool-enforcer did not run: ${detail}`);
+  if (run.error) throw new Error(`${script} did not run: ${detail}`);
   let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } | null = null;
   try {
     output = JSON.parse(run.stdout.trim());
@@ -76,11 +77,14 @@ function runHook(payload: Record<string, unknown>, env: Record<string, string>):
     output = null;
   }
   if (output === null || typeof output !== 'object') {
-    throw new Error(`pre-tool-enforcer printed no decision: stdout ${JSON.stringify(run.stdout)}; stderr ${run.stderr}`);
+    throw new Error(`${script} printed no decision: stdout ${JSON.stringify(run.stdout)}; stderr ${run.stderr}`);
   }
   const specific = output.hookSpecificOutput;
   return { denied: specific?.permissionDecision === 'deny', reason: specific?.permissionDecisionReason ?? '', detail };
 }
+
+const runHook = (payload: Record<string, unknown>, env: Record<string, string>): HookRun =>
+  runHookOn('pre-tool-enforcer.mjs', payload, env);
 
 const MODEL_ON = { OMC_TDD_GUARD_MODEL: '1' };
 const SKILL_TDD = { tool_name: 'Skill', tool_input: { skill: 'tdd' } };
@@ -149,6 +153,28 @@ describe('TDD model check through the production hook entry (command variant, OM
     expect(modelCalls(), 'the model is not asked').toBe(0);
   });
 
+  it('describes the test state as not red when a green run is newer than the red run', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    runHookOn('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'npx vitest run' },
+      tool_response: 'Error: Exit code 1\n FAIL  src/a.test.ts',
+    }, MODEL_ON);
+    runHookOn('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'npx vitest run' },
+      tool_response: 'Test Files 1 passed (1)\n Tests 6 passed (6)',
+    }, MODEL_ON);
+    const promptFile = join(dir, 'prompt.txt');
+    const run = runHook(EDIT_SOURCE, { ...MODEL_ON, STUB_ANSWER: 'ALLOW', STUB_PROMPT: promptFile });
+    expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
+    const prompt = readFileSync(promptFile, 'utf8');
+    expect(prompt).toContain('Test state: no red test run after the last test edit');
+    expect(prompt).not.toContain('Test state: the last test run was red after the last test edit');
+  });
+
   it('without the tdd skill the model is not asked', () => {
     const run = runHook(EDIT_SOURCE, MODEL_ON);
     expect(run.denied, `no skill, no refusal: ${run.detail}`).toBe(false);
@@ -171,6 +197,58 @@ describe('claude launcher (scripts/provider/lib/claude-child.cjs)', () => {
     chmodSync(hang, 0o755);
     const result = await runClaudeChild({ binary: hang, prompt: '', timeoutMs: 300, env: { PATH: process.env.PATH ?? '' }, cwd: dir });
     expect(result.timedOut, 'the limit was hit').toBe(true);
+  });
+
+  it('skips generated provider shims on PATH and removes inherited team worker identity', async () => {
+    const { runClaudeChild } = require('../../scripts/provider/lib/claude-child.cjs');
+    const shimDir = join(dir, 'shims');
+    const realDir = join(dir, 'real-bin');
+    mkdirSync(shimDir, { recursive: true });
+    mkdirSync(realDir, { recursive: true });
+    const shimMark = join(dir, 'shim-called.txt');
+    const shim = join(shimDir, 'claude');
+    writeFileSync(shim, `#!/bin/sh\n# Generated provider shim "claude". Do not edit; rewritten on every start.\necho called > ${JSON.stringify(shimMark)}\nexit 9\n`);
+    chmodSync(shim, 0o755);
+    const real = join(realDir, 'claude');
+    writeFileSync(real, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ worker: process.env.OMC_TEAM_WORKER ?? null, role: process.env.OMC_TEAM_ROLE ?? null, cwd: process.env.OMC_TEAM_WORKER_CWD ?? null, path: process.env.PATH ?? null }));\n`);
+    chmodSync(real, 0o755);
+    const result = await runClaudeChild({
+      prompt: '',
+      timeoutMs: 5000,
+      env: {
+        PATH: `${shimDir}${delimiter}${realDir}`,
+        OMC_TEAM_WORKER: 'team/worker',
+        OMC_TEAM_ROLE: 'executor',
+        OMC_TEAM_WORKER_CWD: ws,
+      },
+    });
+    expect(result.error).toBeNull();
+    expect(result.code, result.stderr).toBe(0);
+    expect(existsSync(shimMark), 'the generated shim is skipped').toBe(false);
+    expect(JSON.parse(result.stdout)).toEqual({ worker: null, role: null, cwd: null, path: realDir });
+  });
+
+  it('skips non-executable and directory claude candidates on PATH', async () => {
+    const { runClaudeChild } = require('../../scripts/provider/lib/claude-child.cjs');
+    const nonExecDir = join(dir, 'nonexec-bin');
+    const directoryDir = join(dir, 'dir-bin');
+    const realDir = join(dir, 'real-bin');
+    mkdirSync(nonExecDir, { recursive: true });
+    mkdirSync(join(directoryDir, 'claude'), { recursive: true });
+    mkdirSync(realDir, { recursive: true });
+    writeFileSync(join(nonExecDir, 'claude'), '#!/bin/sh\nexit 9\n');
+    chmodSync(join(nonExecDir, 'claude'), 0o644);
+    const real = join(realDir, 'claude');
+    writeFileSync(real, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ ok: true }));\n`);
+    chmodSync(real, 0o755);
+    const result = await runClaudeChild({
+      prompt: '',
+      timeoutMs: 5000,
+      env: { PATH: `${nonExecDir}${delimiter}${directoryDir}${delimiter}${realDir}` },
+    });
+    expect(result.error).toBeNull();
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ ok: true });
   });
 
   it('gives the child no ANTHROPIC_* variables and DISABLE_OMC=1', async () => {

@@ -117,6 +117,24 @@ describe('omc memory directives', () => {
     expect(second).toBe(1);
     expect(logs.join('\n')).toContain('directive not found');
   });
+
+  it('reports a failed save and exits 1 instead of reporting removal', async () => {
+    const { logs, logger } = captureLogger();
+    const listed = JSON.parse((await captureList(project)).logs[0]);
+    const target = listed[0].id as string;
+    const storage = await import('../../../hooks/project-memory/storage.js');
+    const saveSpy = vi.spyOn(storage, 'saveProjectMemory').mockRejectedValueOnce(new Error('disk full'));
+    try {
+      const code = await memoryDirectivesRemoveCommand(target, { workingDirectory: project }, logger);
+      expect(code).toBe(1);
+      expect(saveSpy).toHaveBeenCalledWith(expect.any(String), expect.anything(), { throwOnError: true });
+      expect(logs.join('\n')).toContain('Error removing directive: disk full');
+      expect(logs.join('\n')).not.toContain(`Removed directive ${target}`);
+      expect((await loadProjectMemory(project))!.userDirectives).toHaveLength(2);
+    } finally {
+      saveSpy.mockRestore();
+    }
+  });
 });
 
 async function captureList(workingDirectory: string) {

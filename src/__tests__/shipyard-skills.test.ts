@@ -884,6 +884,15 @@ describe('shipyard skills — behavior & packaging contract', () => {
     }
   });
 
+  it('docs/REFERENCE.md skills table lists every manual-only skill', () => {
+    const ref = readFileSync(join(ROOT, 'docs', 'REFERENCE.md'), 'utf-8');
+    const manual = readdirSync(join(ROOT, 'skills'))
+      .filter((d) => d !== 'AGENTS.md' && d !== 'README.md')
+      .filter((d) => /^disable-model-invocation:\s*true/m.test(readFileSync(join(ROOT, 'skills', d, 'SKILL.md'), 'utf-8')));
+    expect(manual).toContain('connectors');
+    expect(manual.filter((name) => !ref.includes(`| \`${name}\``))).toEqual([]);
+  });
+
   it('drydock migrates a legacy CONTEXT.md glossary before language resolution and rewrites CLAUDE.md references', () => {
     const migration = DRYDOCK.indexOf('Legacy glossary migration (');
     const resolution = DRYDOCK.indexOf('Resolution order:');
