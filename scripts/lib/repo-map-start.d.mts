@@ -29,6 +29,6 @@ export function refreshRepoMapInBackground(
     stateRoot: string;
     env?: NodeJS.ProcessEnv;
     spawnFn?: (...args: never[]) => unknown;
-    globalRoot?: () => string;
+    globalRoot?: () => string | null;
   },
 ): boolean;
