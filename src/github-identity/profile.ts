@@ -8,7 +8,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
-import { secretsEnvironment } from '../notifications/secrets-helper.js';
+import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../notifications/secrets-helper.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 
 const CONFIG_FILE = '.omc-config.json';
@@ -91,7 +91,7 @@ export function identityEnv(
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   if (profile.kind !== 'pat') return { GH_CONFIG_DIR: dir };
-  const token = secretsEnvironment()[BOT_TOKEN_NAME];
+  const token = secretsEnvironment(NO_HOOK_BUDGET_MS)[BOT_TOKEN_NAME];
   if (!token) {
     throw new Error(`githubIdentity: ${BOT_TOKEN_NAME} is not set, so the pat profile "${profile.profileId}" has no token`);
   }

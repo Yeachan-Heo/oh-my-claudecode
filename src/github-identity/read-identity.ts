@@ -5,7 +5,7 @@
  */
 
 import { resolveAuth, tokenVariableForHost, type ResolvedAuth, type ViewCredential } from '../lib/github-view-auth.js';
-import { secretsEnvironment } from '../notifications/secrets-helper.js';
+import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../notifications/secrets-helper.js';
 import { mintInstallationToken } from './app-token.js';
 import { identityEnv, identityProcessEnv, loadGithubProfile } from './profile.js';
 
@@ -46,7 +46,7 @@ export function readIdentity(repo: string, cwd: string = process.cwd()): ReadIde
     // The base URL is part of the key: the same installation id on two hosts is two different views.
     auth: async () => ({ key: `app:${profile.appId}:${profile.installationId}${profile.apiBaseUrl ? `:${profile.apiBaseUrl}` : ''}` }),
     env: async () => {
-      const privateKey = secretsEnvironment().OMC_GITHUB_APP_PRIVATE_KEY;
+      const privateKey = secretsEnvironment(NO_HOOK_BUDGET_MS).OMC_GITHUB_APP_PRIVATE_KEY;
       if (!privateKey) {
         throw new Error(`githubIdentity: OMC_GITHUB_APP_PRIVATE_KEY is not set, so the app profile "${profile.profileId}" cannot read`);
       }

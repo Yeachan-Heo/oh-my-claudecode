@@ -17,7 +17,7 @@ import {
   loadGithubProfile,
   type GithubProfile,
 } from '../github-identity/profile.js';
-import { secretsEnvironment } from '../notifications/secrets-helper.js';
+import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../notifications/secrets-helper.js';
 import { parseRemoteFromCwd } from '../providers/index.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
@@ -214,7 +214,7 @@ async function githubIdentityStatus(_args: unknown, context?: GithubToolContext)
     if (profile.gitAuthor) lines.push(`git author: ${profile.gitAuthor.name} <${profile.gitAuthor.email}>`);
     lines.push(`gh config directory: ${ghConfigDirFor(profile)}`);
     if (profile.kind === 'pat') {
-      lines.push(`bot token: ${secretsEnvironment().OMC_GITHUB_BOT_TOKEN ? 'set' : 'not set'}`);
+      lines.push(`bot token: ${secretsEnvironment(NO_HOOK_BUDGET_MS).OMC_GITHUB_BOT_TOKEN ? 'set' : 'not set'}`);
     }
     if (profile.kind === 'app-installation') {
       lines.push(
