@@ -23,7 +23,8 @@ import {
   type SessionMail,
   type TriggerConfig,
 } from '../../mail/trigger.js';
-import { cursorFile, planPoll, readCursor, startCursor, writeCursor } from '../../mail/cursor.js';
+import { cursorFile, leaseFile, planPoll, raiseCursor, readCursor, startCursor, writeCursor } from '../../mail/cursor.js';
+import { acquireLease, type LeaseOwner, processLeaseOwner, refreshLease, releaseLease } from '../channel-lease.js';
 import { type ChannelEvent, type ChannelSourceContext, registerChannelSource } from '../channel-sources.js';
 import {
   authenticationResult,
@@ -134,6 +135,8 @@ export interface MailboxPoll {
   log: (line: string) => void;
   /** The mail trigger, on when OMC_MAIL_TRIGGER=1 and trigger.json exists. It takes the whole mailbox while it is on. */
   trigger?: MailTrigger;
+  /** The lease holder of this poll. Sessions use their own process; tests inject another owner. */
+  lease?: LeaseOwner;
 }
 
 interface EmailState {
@@ -147,6 +150,24 @@ interface EmailState {
  * given up; a failed list leaves it where it was, so the next poll retries.
  */
 export async function pollMailbox(poll: MailboxPoll): Promise<void> {
+  assertSafeAccount(poll.config.address);
+  const owner = poll.lease ?? processLeaseOwner;
+  const lease = leaseFile(poll.stateDir, poll.config.address);
+  // Without the account lease this session does not list the mailbox and does not touch the cursor.
+  if (!takeLease(lease, owner)) return;
+  try {
+    await pollLeased(poll, lease, owner);
+  } finally {
+    releaseLease(lease, owner);
+  }
+}
+
+/** Takes the lease, or refreshes it when `owner` already holds it. A stale lease of a dead holder is replaced. */
+function takeLease(path: string, owner: LeaseOwner): boolean {
+  return refreshLease(path, owner) || acquireLease(path, owner);
+}
+
+async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner): Promise<void> {
   const envelopes = parseEnvelopeList(
     await poll.run(['envelope', 'list', '--output', 'json', '--page-size', String(ENVELOPE_PAGE_SIZE)]),
   );
@@ -155,7 +176,6 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
     await runTriggerPoll(poll.trigger, envelopes, poll.run);
     return;
   }
-  assertSafeAccount(poll.config.address);
   const file = cursorFile(poll.stateDir, poll.config.address);
   const own = readCursor(file);
   const stored = startCursor(own, () => legacyLastId(poll.omcRoot));
@@ -166,6 +186,10 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
   if (own?.lastUid !== plan.base.lastUid) writeCursor(file, plan.base);
   const fresh = envelopes.filter((envelope) => plan.fresh.includes(envelope.id)).sort((a, b) => a.id - b.id);
   for (const envelope of fresh) {
+    if (!takeLease(lease, owner)) {
+      poll.log('mail lease lost: the next poll goes on from the cursor');
+      return;
+    }
     try {
       await handleEnvelope(envelope, poll);
       readFailures.delete(envelope.id);
@@ -182,7 +206,7 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
         poll.log(`email ${envelope.id} given up after ${failures} failed reads: ${errorMessage(error)}`);
       }
     }
-    writeCursor(file, { lastUid: envelope.id });
+    raiseCursor(file, envelope.id);
   }
 }
 

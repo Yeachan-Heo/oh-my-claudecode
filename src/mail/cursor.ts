@@ -5,7 +5,9 @@
  *   anything, so an old mailbox is never replayed. An empty list changes nothing.
  * - `handled/<account>.json` holds the keys of the mail already handled, shared by the poll and the push route: the
  *   Message-ID (`mid:<id>`), or the push key for a push without one. Newest last, at most SEEN_LIMIT keys.
- * Both files are written through a staged file, mode 0600.
+ * - `<account>.lease` is the poll lease of the account (channel-lease.ts). Only its holder lists the mailbox and moves
+ *   the cursor, so two sessions on one account never hand over the same mail.
+ * The files are written through a staged file, mode 0600.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -47,6 +49,10 @@ export function handledFile(stateDir: string, account: string): string {
   return join(stateDir, 'handled', `${account}.json`);
 }
 
+export function leaseFile(stateDir: string, account: string): string {
+  return join(stateDir, `${account}.lease`);
+}
+
 export function readCursor(file: string): MailCursor | undefined {
   let text: string;
   try {
@@ -64,6 +70,11 @@ export function readCursor(file: string): MailCursor | undefined {
 
 export function writeCursor(file: string, cursor: MailCursor): void {
   writeJsonFile(file, cursor);
+}
+
+/** Moves the cursor up to `lastUid`, never down: a write inside one numbering cannot move it back. */
+export function raiseCursor(file: string, lastUid: number): void {
+  if ((readCursor(file)?.lastUid ?? -1) < lastUid) writeCursor(file, { lastUid });
 }
 
 /**
@@ -96,7 +107,8 @@ export function markSeen(seen: readonly string[], key: string): string[] {
 /** Writes a JSON file with mode 0600 through a staged file, so a crash never leaves half a file. */
 export function writeJsonFile(file: string, value: unknown): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const staged = `${file}.tmp`;
+  // The staged name carries the pid: sessions on one account write the same file, and a shared name would collide.
+  const staged = `${file}.${process.pid}.tmp`;
   writeFileSync(staged, `${JSON.stringify(value)}\n`, { mode: 0o600 });
   renameSync(staged, file);
 }

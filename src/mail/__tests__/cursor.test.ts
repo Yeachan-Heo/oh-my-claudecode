@@ -1,13 +1,42 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { EmailEnvelope } from '../../mcp/sources/email-message.js';
-import { markSeen, planPoll, readCursor, readHandled, SEEN_LIMIT, writeCursor, writeJsonFile } from '../cursor.js';
+import { markSeen, planPoll, raiseCursor, readCursor, readHandled, SEEN_LIMIT, writeCursor, writeJsonFile } from '../cursor.js';
 
 function envelope(id: number): EmailEnvelope {
   return { id, from: undefined, subject: '', hasAttachment: false };
 }
+
+describe('cursor writes within one numbering', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-cursor-raise-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('raiseCursor moves the cursor up and never down', () => {
+    const file = join(dir, 'account.json');
+    raiseCursor(file, 5);
+    expect(readCursor(file)).toEqual({ lastUid: 5 });
+    raiseCursor(file, 3);
+    expect(readCursor(file)).toEqual({ lastUid: 5 });
+    raiseCursor(file, 8);
+    expect(readCursor(file)).toEqual({ lastUid: 8 });
+  });
+
+  it('stages a write under a name of its own, so another writer staging the same file does not block it', () => {
+    const file = join(dir, 'account.json');
+    mkdirSync(`${file}.tmp`);
+    writeCursor(file, { lastUid: 4 });
+    expect(readCursor(file)).toEqual({ lastUid: 4 });
+  });
+});
 
 describe('planPoll', () => {
   it('sets the cursor to the current end on the first poll and delivers nothing', () => {

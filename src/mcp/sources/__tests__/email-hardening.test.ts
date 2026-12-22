@@ -2,10 +2,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { LeaseOwner } from '../../channel-lease.js';
 import type { ChannelEvent } from '../../channel-sources.js';
-import { cursorFile } from '../../../mail/cursor.js';
+import { cursorFile, leaseFile } from '../../../mail/cursor.js';
 import { replyMessage } from '../email-message.js';
-import { type EmailConfig, emailSourceEnabled, type HimalayaRunner, pollMailbox } from '../email.js';
+import { type EmailConfig, emailSourceEnabled, type HimalayaRunner, type MailboxPoll, pollMailbox } from '../email.js';
 
 const AGENT = 'agent@example.org';
 const SENDER = 'sender@example.org';
@@ -111,6 +112,67 @@ describe('the cursor is one per account', () => {
     await poll(config({ trustFrom: true }), mailboxRunner(3, mail('')), emitted);
     expect(emitted).toHaveLength(1);
     expect(cursor()).toBe(3);
+  });
+});
+
+describe('one poll per account', () => {
+  const owner = (pid: number, isAlive: (pid: number) => boolean = () => true): LeaseOwner => ({
+    pid,
+    now: () => Date.now(),
+    isAlive,
+  });
+
+  /** The poll of one session: its own lease owner, and an emit that the test controls. */
+  const sessionPoll = (lease: LeaseOwner, run: HimalayaRunner, emit: MailboxPoll['emit']): Promise<void> =>
+    pollMailbox({ config: config({ trustFrom: true }), omcRoot, stateDir: stateDir(), run, emit, log: () => undefined, lease });
+
+  it('two sessions on one account hand a mail over once: the second one waits for the lease', async () => {
+    setCursor(1);
+    const emitted: ChannelEvent[] = [];
+    let emitStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      emitStarted = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const run = vi.fn(async (args: readonly string[]) => {
+      if (args[0] === 'envelope') return JSON.stringify([{ id: 2, from: SENDER, subject: 'hi', has_attachment: false }]);
+      return mail('');
+    });
+    const holding: MailboxPoll['emit'] = async (event) => {
+      emitted.push(event);
+      emitStarted();
+      await gate;
+      return true;
+    };
+    const second: MailboxPoll['emit'] = async (event) => {
+      emitted.push(event);
+      return true;
+    };
+    const first = sessionPoll(owner(1001), run, holding);
+    await started;
+    await sessionPoll(owner(1002), run, second);
+    release();
+    await first;
+    expect(emitted).toHaveLength(1);
+    expect(cursor()).toBe(2);
+    expect(run.mock.calls.filter((call) => call[0][0] === 'envelope')).toHaveLength(1);
+  });
+
+  it('a lease of a session that is gone does not block the poll', async () => {
+    setCursor(1);
+    mkdirSync(stateDir(), { recursive: true });
+    writeFileSync(leaseFile(stateDir(), AGENT), JSON.stringify({ pid: 999, refreshedAt: Date.now() }));
+    const emitted: ChannelEvent[] = [];
+    const run = mailboxRunner(2, mail(''));
+    await sessionPoll(owner(1002, () => false), run, async (event) => {
+      emitted.push(event);
+      return true;
+    });
+    expect(emitted).toHaveLength(1);
+    expect(cursor()).toBe(2);
   });
 });
 
