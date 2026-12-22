@@ -8575,7 +8575,6 @@ export async function startTeamV2(
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
             ...(assignment.permissionRole ? { role: assignment.permissionRole } : {}),
-            workerName,
             ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
             ...(outputFile ? { output_file: outputFile } : {}),
             stateRoot: teamStateRoot(leaderCwd, sanitized),

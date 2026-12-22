@@ -1884,7 +1884,40 @@ describe('runtime v2 startup inbox dispatch', () => {
       const launchConfig = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as { launchArgs?: string[] } | undefined;
       expect(launchConfig?.launchArgs).toEqual(expect.arrayContaining(['--permission-mode', 'dontAsk']));
       expect(launchConfig?.launchArgs).not.toContain('--dangerously-skip-permissions');
-      expect(launchConfig?.launchArgs?.some(arg => arg.startsWith('Edit('))).toBe(false);
+      // The read profile lets the worker write its protocol files in its own directory only: one Edit rule, on that directory.
+      const edits = launchConfig?.launchArgs?.filter(arg => arg.startsWith('Edit(')) ?? [];
+      expect(edits).toHaveLength(1);
+      expect(edits[0]?.startsWith('Edit(//')).toBe(true);
+      expect(edits[0]?.endsWith('/workers/worker-1/**)')).toBe(true);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it('gives no read profile to a role that only the task text names', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-text-role-');
+    await useActualModelContractLaunchBuilder();
+    const previous = {
+      OMC_TEAM_WORKER_PERMISSIONS: process.env.OMC_TEAM_WORKER_PERMISSIONS,
+      CLAUDE_PLUGIN_ROOT: process.env.CLAUDE_PLUGIN_ROOT,
+    };
+    Object.assign(process.env, { OMC_TEAM_WORKER_PERMISSIONS: 'guarded', CLAUDE_PLUGIN_ROOT: '' });
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        // The text names the architect, but the task has no role field, so the permission profile is the guarded one.
+        tasks: [{ subject: 'Review the design', description: 'Read only review by the architect.' }],
+        cwd,
+      });
+      const launchConfig = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as { launchArgs?: string[] } | undefined;
+      expect(launchConfig?.launchArgs).not.toContain('dontAsk');
+      expect(launchConfig?.launchArgs).toContain('acceptEdits');
     } finally {
       for (const [key, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[key];

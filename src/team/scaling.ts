@@ -1354,7 +1354,6 @@ export async function scaleUpOwned(
               resolvedBinaryPath: launchBinary,
               // Only a role that all owned tasks name explicitly selects the permission profile.
               ...(hasExplicitOwnedRole && canonical ? { role: canonical } : {}),
-              workerName,
               ...(workerCliHome ? { cliHome: workerCliHome } : {}),
               stateRoot: teamStateRoot,
               ...(workerModel ? { model: workerModel } : {}),

@@ -940,6 +940,39 @@ function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
   }
 }
 
+/**
+ * Under a guarded or probe worker permission switch the project file cannot choose a worker's provider. A provider
+ * without a profile keeps the bypass, so `team.roleRouting`, `team.ops.defaultAgentType` and the `roleRouting` of a
+ * project model profile are read from the user config only: the project copies are dropped with a warning.
+ */
+function ignoreProjectWorkerProviders(projectConfig: PluginConfig): void {
+  const permissions = process.env.OMC_TEAM_WORKER_PERMISSIONS?.trim().toLowerCase();
+  if (permissions !== "guarded" && permissions !== "probe") return;
+  const record = projectConfig as Record<string, unknown>;
+  const team = record.team;
+  if (team && typeof team === "object") {
+    const teamRecord = team as Record<string, unknown>;
+    if (teamRecord.roleRouting !== undefined) {
+      console.warn(`[OMC] project team.roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+      delete teamRecord.roleRouting;
+    }
+    const ops = teamRecord.ops as Record<string, unknown> | undefined;
+    if (ops && typeof ops === "object" && ops.defaultAgentType !== undefined) {
+      console.warn(`[OMC] project team.ops.defaultAgentType ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+      delete ops.defaultAgentType;
+    }
+  }
+  const profiles = record.modelProfiles as Record<string, Record<string, unknown> | undefined> | undefined;
+  if (profiles && typeof profiles === "object") {
+    for (const profile of Object.values(profiles)) {
+      if (profile && typeof profile === "object" && profile.roleRouting !== undefined) {
+        console.warn(`[OMC] project modelProfiles roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+        delete profile.roleRouting;
+      }
+    }
+  }
+}
+
 export function loadConfig(workingDirectory?: string): PluginConfig {
   const paths = getConfigPaths(workingDirectory);
 
@@ -958,6 +991,7 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   if (projectConfig) {
     validateAutopilotWorkflows(projectConfig, "project");
     rejectProjectTeamAccounts(projectConfig);
+    ignoreProjectWorkerProviders(projectConfig);
     config = deepMerge(config, projectConfig);
   }
 
