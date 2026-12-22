@@ -336,12 +336,15 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
   return commitments;
 }
 
+// Like the escalation store, the ledger lock waits for a holder instead of failing the command at once.
+const LEDGER_LOCK_OPTIONS = { timeoutMs: 5_000 };
+
 /**
  * One read-modify-write of the ledger under its lock file, so two commands (or a scan and a reject) never write over
  * each other's change.
  */
 function withLedgerLock<T>(path: string, change: () => T): T {
-  return withFileLockSync(lockPathFor(path), change);
+  return withFileLockSync(lockPathFor(path), change, LEDGER_LOCK_OPTIONS);
 }
 
 /** A manual proposal must name a message the inbox holds from the owner: the model cannot vouch for a sender. */

@@ -6,8 +6,74 @@ import { fileURLToPath } from "node:url";
 import { commitmentsCommand, type CommitmentsDeps } from "../commitments.js";
 import type { FollowThroughPolicy } from "../../../features/commitments/store.js";
 import { captureMessage, openInbox, type Inbox } from "../../../features/commitments/inbox.js";
+import { sendToChatRef } from "../../../features/commitments/reply.js";
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from "../../../lib/file-lock.js";
+import {
+  sendDiscordBot,
+  sendFeishu,
+  sendSlackBot,
+  sendTelegram,
+} from "../../../notifications/dispatcher.js";
+
+// sendToChatRef sends through the notification dispatcher, so the transports are replaced per platform.
+vi.mock("../../../notifications/dispatcher.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../notifications/dispatcher.js")>()),
+  sendTelegram: vi.fn(async () => ({ success: true })),
+  sendDiscordBot: vi.fn(async () => ({ success: true })),
+  sendSlackBot: vi.fn(async () => ({ success: true })),
+  sendFeishu: vi.fn(async () => ({ success: true })),
+}));
+
+vi.mock("../../../notifications/config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../notifications/config.js")>()),
+  getNotificationConfig: () => ({}),
+  getReplyListenerPlatformConfig: () => ({
+    telegramBotToken: "123:token",
+    discordBotToken: "discord-token",
+    slackBotToken: "xoxb-token",
+    feishuAppId: "cli_test",
+    feishuAppSecret: "secret_test",
+    feishuDomain: "feishu",
+  }),
+}));
 
 const NOW = new Date("2026-12-19T10:00:00Z");
+
+describe("sendToChatRef", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("sends through the transport of each platform that has a bot token", async () => {
+    expect(await sendToChatRef("tg:123", "a <b>")).toBe(true);
+    expect(sendTelegram).toHaveBeenLastCalledWith(
+      expect.objectContaining({ botToken: "123:token", chatId: "123", parseMode: "HTML" }),
+      expect.objectContaining({ message: "a &lt;b&gt;" }),
+    );
+    expect(await sendToChatRef("dc:555", "wyślę")).toBe(true);
+    expect(sendDiscordBot).toHaveBeenLastCalledWith(
+      expect.objectContaining({ botToken: "discord-token", channelId: "555" }),
+      expect.objectContaining({ message: "wyślę" }),
+    );
+    expect(await sendToChatRef("sl:C1", "wyślę")).toBe(true);
+    expect(sendSlackBot).toHaveBeenLastCalledWith(
+      expect.objectContaining({ botToken: "xoxb-token", channelId: "C1" }),
+      expect.objectContaining({ message: "wyślę" }),
+    );
+    expect(await sendToChatRef("lk:oc_1", "wyślę")).toBe(true);
+    expect(sendFeishu).toHaveBeenLastCalledWith(
+      expect.objectContaining({ appId: "cli_test", chatId: "oc_1" }),
+      expect.objectContaining({ message: "wyślę" }),
+    );
+  });
+
+  it("returns false when the platform refuses the message or the channel is unknown", async () => {
+    vi.mocked(sendTelegram).mockResolvedValueOnce({ success: false });
+    expect(await sendToChatRef("tg:123", "x")).toBe(false);
+    expect(await sendToChatRef("zz:1", "x")).toBe(false);
+    expect(sendDiscordBot).not.toHaveBeenCalled();
+  });
+});
 
 describe("omc commitments", () => {
   let dir: string;
@@ -90,6 +156,24 @@ describe("omc commitments", () => {
     expect(await run(args)).toBe(0);
     const entries = JSON.parse(readFileSync(path, "utf8")).commitments;
     expect(entries).toHaveLength(1);
+  });
+
+  it("waits for a held ledger lock and records the proposal once the lock is released", async () => {
+    receive("42", "42", "wyśleć raport");
+    const held = acquireFileLockSync(lockPathFor(path));
+    expect(held).not.toBeNull();
+    // The wait sleeps through Atomics.wait; the holder lets go during the first sleep.
+    const wait = vi.spyOn(Atomics, "wait").mockImplementation(() => {
+      releaseFileLockSync(held!);
+      return "timed-out";
+    });
+    try {
+      expect(await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport"])).toBe(0);
+      expect(wait).toHaveBeenCalled();
+    } finally {
+      wait.mockRestore();
+    }
+    expect(JSON.parse(readFileSync(path, "utf8")).commitments).toHaveLength(1);
   });
 
   it("refuses an owner other than the configured one with exit 2", async () => {
