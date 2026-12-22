@@ -217,6 +217,45 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     expect(readFileSync(join(out, 'keep.txt'), 'utf8')).toBe('kept');
   });
 
+  it('masks and redacts the source label as it does the other run files', async () => {
+    const { out } = installTools('ready\n', 'hi\n');
+
+    expect(
+      await captureTerminalCommand({
+        run: 'echo hi',
+        dwellMs: 0,
+        browser: false,
+        redact: ['acme'],
+        sourceLabel: 'acme-deploy',
+        out,
+      }),
+    ).toBe(0);
+
+    expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ source_label: '***-deploy' });
+  });
+
+  it('reads the whole scrollback for {WaitFor:text}, not only the visible screen', async () => {
+    const { out, log } = installTools('READY> \n', '');
+
+    expect(await captureTerminalCommand({ run: 'sh', input: ['{WaitFor:READY}'], dwellMs: 0, browser: false, out })).toBe(0);
+
+    expect(tmuxCalls(log).some((call) => subcommandOf(call) === 'capture-pane' && call.includes(' -J -S - '))).toBe(true);
+  });
+
+  it('keeps the rest of the pane stream in terminal-raw.ansi and masks only the redacted text', async () => {
+    const { out } = installTools('ready\n', 'ready\ntoken=abc123secret99\nthe end\n');
+
+    expect(
+      await captureTerminalCommand({ run: 'echo', dwellMs: 0, browser: false, redact: ['abc123secret99'], out }),
+    ).toBe(0);
+
+    const raw = readFileSync(join(out, RAW_FILE), 'utf8');
+    expect(raw).toContain('ready');
+    expect(raw).toContain('the end');
+    expect(raw).toContain('***');
+    expect(raw).not.toContain('abc123secret99');
+  });
+
   it('keeps the command out of metadata.json and writes the source label', async () => {
     const { out } = installTools('ready\n', 'hi\n');
 

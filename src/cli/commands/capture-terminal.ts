@@ -318,7 +318,7 @@ async function sendInput(tmux: TmuxRun, input: string, waitForTimeoutMs: number)
 
 async function waitForText(tmux: TmuxRun, text: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!tmux(['capture-pane', '-p', '-t', RUN_TARGET]).includes(text)) {
+  while (!tmux(['capture-pane', '-p', '-J', '-S', '-', '-t', RUN_TARGET]).includes(text)) {
     if (Date.now() >= deadline) throw new Error(`text "${text}" did not appear in the pane within ${timeoutMs} ms`);
     await sleep(WAIT_POLL_MS);
   }
@@ -601,7 +601,7 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
       capture = result.capture;
       extra.server_killed = result.serverKilled;
       extra.raw_truncated = result.rawTruncated;
-      if (options.sourceLabel !== undefined) extra.source_label = options.sourceLabel;
+      if (options.sourceLabel !== undefined) extra.source_label = sanitize ? sanitize(options.sourceLabel) : options.sourceLabel;
     } else if (fromFile !== undefined) {
       if (pane !== undefined) return usageError('--pane and --from-file cannot be used together');
       capture = readFixture(fromFile, options.cols ?? DEFAULT_FIXTURE_COLS, options.rows ?? DEFAULT_FIXTURE_ROWS);
