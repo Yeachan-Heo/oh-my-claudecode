@@ -50,3 +50,20 @@ export function resolveSessionId(input: ResolveSessionIdInput): string | undefin
   // hook
   return payload ?? env;
 }
+
+// The session variables Claude Code sets in a Bash command, in the order src/hud/stdin.ts reads them. The three names carry
+// the same value; CLAUDE_CODE_SESSION_ID is the one the host sets in Bash commands.
+const HOST_BASH_SESSION_ENV_VARS = ['CLAUDE_SESSION_ID', 'CLAUDECODE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID'] as const;
+const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+
+/**
+ * The session of the Claude Code host that runs this CLI command, for a command without OMC_SESSION_ID. A value that fails
+ * the session id pattern is skipped. Only the ultragoal plan record uses it: resolveSessionId keeps its CLI precedence.
+ */
+export function resolveHostBashSessionId(): string | undefined {
+  for (const name of HOST_BASH_SESSION_ENV_VARS) {
+    const value = process.env[name]?.trim();
+    if (value && SESSION_ID_PATTERN.test(value)) return value;
+  }
+  return undefined;
+}
