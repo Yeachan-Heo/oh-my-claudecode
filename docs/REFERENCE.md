@@ -1672,7 +1672,7 @@ Methods: `ansi` (strips colour codes), `dedup` (collapses repeated lines), `grep
 
 Stage methods ported from rtk (Apache-2.0): `replace` (`[{"pattern", "replacement"}]`), `match_output` (`[{"pattern", "message"}]`; the first match replaces the whole result), `strip_lines_matching` and `keep_lines_matching` (lists of regexes), `truncate_lines_at` (characters per line), `tail_lines`, `max_lines` (each names the lines it cuts by one `[… N lines elided …]` line), `on_empty` (a message for an empty result). A chain lists the rtk stages in the rtk order: `ansi`, `replace`, `match_output`, the line filter, `truncate_lines_at`, `tail_lines`, `max_lines`, `on_empty`. A regex of a rule with a nested quantifier (such as `(a+)+`) is refused. A rule may carry `tests` (`[{"name", "input", "expected"}]`) for `omc compress rules test`.
 
-Seventeen command rules ported from rtk run as command filters: `gcc`, `shellcheck`, `pre-commit`, `uv-sync`, `poetry-install`, `turbo`, `nx`, `biome`, `oxlint`, `ty`, `basedpyright`, `yamllint`, `markdownlint`, `hadolint`, `df`, `du`, `ps` (`scripts/lib/command-filters/rules/`). Each file names its rtk source.
+Fifteen command rules ported from rtk run as command filters: `gcc`, `pre-commit`, `uv-sync`, `poetry-install`, `nx`, `biome`, `oxlint`, `ty`, `basedpyright`, `yamllint`, `markdownlint`, `hadolint`, `df`, `du`, `ps` (`scripts/lib/command-filters/rules/`). Each file names its rtk source.
 
 Commands:
 

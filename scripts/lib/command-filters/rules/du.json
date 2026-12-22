@@ -12,7 +12,7 @@
       "truncate_lines_at": 120
     },
     {
-      "max_lines": 40
+      "cap": {"head": 30, "tail": 10}
     }
   ],
   "tests": [

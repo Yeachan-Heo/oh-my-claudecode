@@ -31,7 +31,7 @@ interface RtkRuleFile {
 }
 
 const EXPECTED_IDS = [
-  'gcc', 'shellcheck', 'pre-commit', 'uv-sync', 'poetry-install', 'turbo', 'nx', 'biome', 'oxlint', 'ty',
+  'gcc', 'pre-commit', 'uv-sync', 'poetry-install', 'nx', 'biome', 'oxlint', 'ty',
   'basedpyright', 'yamllint', 'markdownlint', 'hadolint', 'df', 'du', 'ps',
 ];
 
@@ -39,7 +39,7 @@ const ruleFiles = readdirSync(RULES).filter((name) => name.endsWith('.json')).so
 const rules: RtkRuleFile[] = ruleFiles.map((name) => JSON.parse(readFileSync(new URL(name, RULES), 'utf8')));
 
 describe('rtk rule files', () => {
-  it('ship the 17 ported rules, one file per id', () => {
+  it('ship the 15 ported rules, one file per id', () => {
     expect(rules.map((rule) => rule.id).sort()).toEqual([...EXPECTED_IDS].sort());
     for (const rule of rules) expect(ruleFiles).toContain(`${rule.id}.json`);
   });
@@ -202,8 +202,6 @@ describe('rtk rules: command matches and the cut of the lines', () => {
     ['pnpm exec biome check src', 'biome'],
     ['npx oxlint src', 'oxlint'],
     ['pnpm oxlint src', 'oxlint'],
-    ['pnpm turbo run build', 'turbo'],
-    ['npx turbo run build', 'turbo'],
     ['uvx ty check', 'ty'],
     ['uv run ty check', 'ty'],
     ['uvx basedpyright src', 'basedpyright'],
@@ -227,8 +225,8 @@ describe('rtk rules: command matches and the cut of the lines', () => {
     expect(filterFor('markdownlint docs')?.apply('\ndocs/a.md:1:1 MD013 Line length\n\n')).toBe('docs/a.md:1:1 MD013 Line length');
   });
 
-  it('ps cuts each process line at 120 characters', () => {
-    expect(filterFor('ps aux')?.apply('USER PID\n' + 'x'.repeat(200))).toBe('USER PID\n' + 'x'.repeat(120));
+  it('ps cuts each process line to 120 characters, the last one an ellipsis', () => {
+    expect(filterFor('ps aux')?.apply('USER PID\n' + 'x'.repeat(200))).toBe('USER PID\n' + 'x'.repeat(119) + '…');
   });
 });
 
