@@ -64,9 +64,9 @@ if (profile.localService && argv.includes('--bg') && profile.localService.idleSt
 // Nothing records a probe result; the owner sets the variable to allow a translated main session. Background tasks and workers keep the
 // translation. The variable is removed from the session by the variable allow-list.
 // The fallback profile of the account pool takes over the session when the main one runs out (provider-proxy.mjs toFallback).
-// Only the main profile decides whether the start needs the gateway. A broken fallback stops the start while the gateway runs (it can switch to
-// the fallback); without a gateway it is reported and the session starts without it. A translated fallback is reported too, and it counts for
-// the translated-main rule only where the running gateway can switch to it.
+// Only the main profile decides whether the start needs the gateway. A broken fallback is reported with the fix that clears it, and the session
+// starts without it, with or without a running gateway. A translated fallback is reported too, and it counts for the translated-main rule only
+// where the running gateway can switch to it.
 let fallbackProfile = null;
 if (profile.accountPool?.fallbackProfile) {
   const fallbackName = profile.accountPool.fallbackProfile;
@@ -75,8 +75,8 @@ if (profile.accountPool?.fallbackProfile) {
   } catch (e) {
     if (!(e instanceof ProfileError)) throw e;
     const text = `fallback profile "${fallbackName}" (fallback of "${profile.name}") is unusable: ${e.message}`;
-    if (endpoint.viaProxy) fail(2, `${text}; start aborted`);
-    console.error(`provider-launch: ${mask(`${text}; the session starts without it`)}`);
+    const fix = `fix profile "${fallbackName}" or remove accountPool.fallbackProfile${endpoint.viaProxy ? ', then stop and start the gateway' : ''}`;
+    console.error(`provider-launch: ${mask(`${text}; the session starts without it; ${fix}.`)}`);
   }
 }
 if (fallbackProfile && !endpoint.viaProxy && translatesModels(fallbackProfile)) console.error(`provider-launch: fallback profile "${fallbackProfile.name}" (fallback of "${profile.name}") translates its models (wireApi): it is used only through the account gateway, which is not running; the session starts without it`);

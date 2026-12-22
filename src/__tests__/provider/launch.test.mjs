@@ -652,13 +652,14 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.stderr).toContain('the session starts without it');
   });
 
-  it('a broken fallback profile through a running gateway stops the start: exit 2, starter not called', async () => {
+  it('a broken fallback profile through a running gateway: a warning names it and the fix, the start goes on (exit 0, starter called)', async () => {
     const f = fixture();
     brokenFallback(f);
     const r = await withGateway(f, () => f.run(bg(f, 'p')));
-    expect(r.status).toBe(2);
-    expect(r.called).toBe(false);
-    expect(r.stderr).toContain('is unusable');
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
+    expect(r.stderr).toContain('then stop and start the gateway');
   });
 
   it('a --bg start whose starter exits non-zero leaves no key copy: the session did not start', async () => {

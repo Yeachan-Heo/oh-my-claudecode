@@ -203,7 +203,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(r.stderr).toContain('the worker starts without it');
   });
 
-  it('(1i) a broken fallback profile through a running gateway stops the worker start: exit 2, claude not called, a row with the refusal', async () => {
+  it('(1i) a broken fallback profile through a running gateway: a warning names it and the fix, the worker starts through the gateway (exit 0, claude called, no aborted row)', async () => {
     const f = fixture();
     brokenFallback(f);
     const stub = stubProxyProcess(join(f.dir, 'stub'));
@@ -215,10 +215,12 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       writeFileSync(join(proxy, 'proxy.target'), 'https://api.anthropic.com\n');
       writeFileSync(join(proxy, 'client-token'), 'client-token-0123456789\n', { mode: 0o600 });
       const r = f.run({ ...TEAM });
-      expect(r.status).toBe(2);
-      expect(r.called).toBe(false);
-      expect(r.stderr).toContain('is unusable');
-      expect(f.rows().at(-1)?.result).toBe('aborted-bad-config');
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+      expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
+      expect(r.stderr).toContain('the worker starts without it');
+      expect(r.stderr).toContain('then stop and start the gateway');
+      expect(f.rows().some((row) => row.result === 'aborted-bad-config')).toBe(false);
     } finally {
       await stub.stop();
     }
