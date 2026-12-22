@@ -77,10 +77,10 @@ describe('startAiCommentWatch with a tmux sink', () => {
   it('masks an AWS secret key in column 0 before the lines reach the prompt', async () => {
     // The key is put together from parts, so no key-shaped literal sits in this file.
     const secret = ['wJalrXUtnFEMI/K7MDENG/', 'bPxRfiCYEXAMPLEKEY'].join('');
-    writeFileSync(join(repo, 'settings.py'), `import os\nAWS_SECRET_ACCESS_KEY = "${secret}"\nregion = "eu"\n# AI! read the region from the environment\n`);
     const prompts: string[] = [];
     const watch = watchPrompts(prompts);
     try {
+      writeFileSync(join(repo, 'settings.py'), `import os\nAWS_SECRET_ACCESS_KEY = "${secret}"\nregion = "eu"\n# AI! read the region from the environment\n`);
       await waitFor(() => prompts.length === 1);
       expect(prompts[0]).not.toContain('bPxRfiCYEXAMPLEKEY');
       expect(prompts[0]).toContain('│[REDACTED]');
@@ -95,10 +95,10 @@ describe('startAiCommentWatch with a tmux sink', () => {
     const end = ['-----END ', 'PRIVATE KEY', '-----'].join('');
     const body = (part: string, count: number) => Array.from({ length: count }, (_, i) => `MIIEvgIBADANBgkqhkiG9w0BAQ${part}${i}`);
     // BEGIN is line 1, the comment is line 20 and END is line 40.
-    writeFileSync(join(repo, 'key.yaml'), [begin, ...body('a', 18), '# AI! handle CRLF', ...body('b', 19), end, 'after = 1'].join('\n') + '\n');
     const prompts: string[] = [];
     const watch = watchPrompts(prompts);
     try {
+      writeFileSync(join(repo, 'key.yaml'), [begin, ...body('a', 18), '# AI! handle CRLF', ...body('b', 19), end, 'after = 1'].join('\n') + '\n');
       await waitFor(() => prompts.length === 1);
       expect(prompts[0]).not.toContain('MIIEvgIBADANBgkqhkiG9w0BAQ');
       expect(prompts[0].split('\n')).toContain('█AI! handle CRLF');
@@ -110,10 +110,10 @@ describe('startAiCommentWatch with a tmux sink', () => {
   it('masks a long line before it is cut, so a token that the cut would split is not sent', async () => {
     // The line is longer than the clip: only its first and last 200 characters reach the prompt, and the token runs across both cuts.
     const token = 'Tk9a7Lp2qR4sWx8vZb3nMc6yHd1fGj5k'.repeat(25);
-    writeFileSync(join(repo, 'client.ts'), `const auth = "Bearer ${token}"; // AI! take the token from the environment\n`);
     const prompts: string[] = [];
     const watch = watchPrompts(prompts);
     try {
+      writeFileSync(join(repo, 'client.ts'), `const auth = "Bearer ${token}"; // AI! take the token from the environment\n`);
       await waitFor(() => prompts.length === 1);
       expect(prompts[0]).not.toContain('Tk9a7Lp2');
       expect(prompts[0]).toContain('[REDACTED]');
@@ -126,10 +126,10 @@ describe('startAiCommentWatch with a tmux sink', () => {
   it('does not show a note from inside a masked key block, and keeps the request outside it', async () => {
     const begin = ['-----BEGIN ', 'RSA PRIVATE KEY', '-----'].join('');
     const end = ['-----END ', 'RSA PRIVATE KEY', '-----'].join('');
-    writeFileSync(join(repo, 'key.yaml'), `${begin}\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn\n//AI+ rotate the signing key after the release\nMIIEowIBAAKCAQEAabcdef12\n${end}\n# AI! read the key path from the environment\nafter = 1\n`);
     const prompts: string[] = [];
     const watch = watchPrompts(prompts);
     try {
+      writeFileSync(join(repo, 'key.yaml'), `${begin}\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn\n//AI+ rotate the signing key after the release\nMIIEowIBAAKCAQEAabcdef12\n${end}\n# AI! read the key path from the environment\nafter = 1\n`);
       await waitFor(() => prompts.length === 1);
       expect(prompts[0]).not.toContain('MIIEpAIB');
       expect(prompts[0]).not.toContain('rotate the signing key');
@@ -143,10 +143,10 @@ describe('startAiCommentWatch with a tmux sink', () => {
   it('masks a private key that spans lines, and keeps the line of an AI comment inside it', async () => {
     const begin = ['-----BEGIN ', 'RSA PRIVATE KEY', '-----'].join('');
     const end = ['-----END ', 'RSA PRIVATE KEY', '-----'].join('');
-    writeFileSync(join(repo, 'key.yaml'), `${begin}\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn\n# AI! keep this key out of the prompt\nMIIEowIBAAKCAQEAabcdef12\n${end}\nafter = 1\n`);
     const prompts: string[] = [];
     const watch = watchPrompts(prompts);
     try {
+      writeFileSync(join(repo, 'key.yaml'), `${begin}\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn\n# AI! keep this key out of the prompt\nMIIEowIBAAKCAQEAabcdef12\n${end}\nafter = 1\n`);
       await waitFor(() => prompts.length === 1);
       expect(prompts[0]).not.toContain('MIIEpAIB');
       expect(prompts[0]).not.toContain('MIIEowIB');
@@ -165,11 +165,11 @@ describe('startAiCommentWatch with a tmux sink', () => {
     for (let i = 1; i <= 20; i++) {
       lines.push(`# AI! item ${i} ${'x'.repeat(60)}`, ...Array.from({ length: 6 }, () => `value_${'v'.repeat(70)}`));
     }
-    writeFileSync(join(repo, 'many.py'), `${lines.join('\n')}\n`);
     const prompts: string[] = [];
     const watch = watchPrompts(prompts);
     const marked = () => prompts.flatMap((prompt) => prompt.split('\n').filter((line) => line.startsWith('█# AI! item ')));
     try {
+      writeFileSync(join(repo, 'many.py'), `${lines.join('\n')}\n`);
       await waitFor(() => marked().length >= 20);
       await sleep(300);
       expect(prompts.length).toBeGreaterThan(1);
