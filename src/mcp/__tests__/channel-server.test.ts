@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { registerMessageChannelTool } from '../channel-message-tool.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -350,4 +351,35 @@ describe('omc-channel server', () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(1900);
     expect(readdirSync(inbox).some((name) => name.includes('.claim'))).toBe(true);
   }, 10_000);
+});
+
+describe('message_channel on the channel server', () => {
+  async function connectWith(env: NodeJS.ProcessEnv) {
+    const server = createChannelServer();
+    registerMessageChannelTool(server, env);
+    const client = new Client({ name: 'channel-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    return client;
+  }
+
+  it('is listed only when OMC_CHANNEL_MESSAGE_TOOL is 1', async () => {
+    const on = await connectWith({ OMC_CHANNEL_MESSAGE_TOOL: '1' });
+    expect((await on.listTools()).tools.map((tool) => tool.name)).toContain('message_channel');
+
+    const off = await connectWith({ OMC_CHANNEL_MESSAGE_TOOL: '0' });
+    expect((await off.listTools()).tools.map((tool) => tool.name)).not.toContain('message_channel');
+  });
+
+  it('reaches the action from a client call when the switch is on', async () => {
+    const client = await connectWith({ OMC_CHANNEL_MESSAGE_TOOL: '1' });
+
+    const result = await client.callTool({
+      name: 'message_channel',
+      arguments: { action: 'send', channel: 'telegram', target: '123', message: 'hi' },
+    });
+
+    expect(JSON.stringify(result)).toContain('telegram is not configured');
+  });
 });

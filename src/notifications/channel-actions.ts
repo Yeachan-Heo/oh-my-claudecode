@@ -189,7 +189,7 @@ async function telegramAction(request: ChannelActionRequest, http: HttpClient, c
       const name = request.filename ?? file.name;
       const result = await sendTelegramDocument(
         { enabled: true, botToken: chat.token, chatId: chat.chat },
-        { filePath: file.filePath, fileName: name, caption: request.message },
+        { filePath: file.filePath, fileName: name, caption: request.message, replyTo: request.replyTo },
       );
       if (!result.success) throw new Error(`telegram upload failed: ${result.error ?? 'unknown error'}`);
       return `uploaded ${name}`;
@@ -354,6 +354,8 @@ async function slackAction(request: ChannelActionRequest, http: HttpClient, chat
       await slackApi(http, chat.token, 'files.completeUploadExternal', {
         files: [{ id: ticket.file_id, title: request.title ?? name }],
         channel_id: chat.chat,
+        ...(request.message ? { initial_comment: slackEscape(requireText(request.message, TEXT_LIMIT['slack-bot'])) } : {}),
+        ...(request.replyTo !== undefined ? { thread_ts: request.replyTo } : {}),
       });
       return `uploaded ${name}`;
     }

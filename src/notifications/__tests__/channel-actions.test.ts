@@ -300,6 +300,31 @@ describe("runChannelAction: upload-file", () => {
     expect(jsonBody(2)).toEqual({ files: [{ id: "F1", title: "Notes" }], channel_id: "S1" });
   });
 
+  it("keeps the caption as the initial comment and the reply as the thread of a Slack file upload", async () => {
+    await act({
+      action: "upload-file",
+      channel: "slack-bot",
+      target: "S1",
+      media: join(dir, "notes.txt"),
+      message: "see notes",
+      replyTo: "1700000000.000100",
+    });
+
+    expect(jsonBody(2)).toEqual({
+      files: [{ id: "F1", title: "notes.txt" }],
+      channel_id: "S1",
+      initial_comment: "see notes",
+      thread_ts: "1700000000.000100",
+    });
+  });
+
+  it("sends a Telegram file upload as a reply to the message named by replyTo", async () => {
+    await act({ action: "upload-file", channel: "telegram", target: "123", media: join(dir, "notes.txt"), replyTo: "42" });
+
+    const upload = https.requests[https.requests.length - 1];
+    expect(upload.body.toString("utf8")).toContain('name="reply_to_message_id"\r\n\r\n42\r\n');
+  });
+
   it("refuses a key file such as .env without a network call", async () => {
     await expect(
       act({ action: "upload-file", channel: "discord-bot", target: "C1", media: join(dir, ".env") }),

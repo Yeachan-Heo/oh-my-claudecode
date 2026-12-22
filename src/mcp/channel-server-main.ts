@@ -2,9 +2,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
-import { messageChannelTool } from './channel-message-tool.js';
-import { defaultChannelHttp } from '../notifications/channel-transports.js';
-import { getNotificationConfig } from '../notifications/config.js';
+import { registerMessageChannelTool } from './channel-message-tool.js';
 import { parseAllowedSenders } from './channel-gate.js';
 import {
   type ChannelRuntime,
@@ -13,7 +11,7 @@ import {
   startChannelSources,
 } from './channel-runtime.js';
 import { registerChannelSource } from './channel-sources.js';
-import { createChannelServer, pollChannelInbox, registerChannelTool, runChannelServer } from './channel-server.js';
+import { createChannelServer, pollChannelInbox, runChannelServer } from './channel-server.js';
 
 hardenWindowsExeSearch();
 
@@ -30,9 +28,7 @@ async function main(): Promise<void> {
   }
 
   const server = createChannelServer(sourceInstructions(plan));
-  if (process.env.OMC_CHANNEL_MESSAGE_TOOL === '1') {
-    registerChannelTool(server, messageChannelTool({ config: () => getNotificationConfig(), http: defaultChannelHttp }));
-  }
+  registerMessageChannelTool(server, process.env);
   let runtime: ChannelRuntime | undefined;
   await runChannelServer({
     server,
