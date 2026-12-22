@@ -7,10 +7,13 @@
 import { Command } from 'commander';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { claudeCore } from '../../a2a/core.js';
-import { startA2aServer } from '../../a2a/server.js';
+import { decideHeldTask, startA2aServer } from '../../a2a/server.js';
+import { TaskStore, tasksFileOf } from '../../a2a/tasks.js';
 import {
   A2A_PEERS_SWITCH_MESSAGE,
+  A2A_SWITCH_MESSAGE,
   a2aPeersSwitchOn,
+  a2aSwitchOn,
   addPeerCommand,
   discoverAgent,
   identityCommand,
@@ -127,6 +130,57 @@ Examples:
     .action(async () => {
       process.exitCode = await listPeersCommand(commandContext());
     });
+
+  const tasks = cmd
+    .command('tasks')
+    .description('Tasks from remote peers; a message the guard held waits here for the owner (needs OMC_A2A=1)');
+
+  tasks
+    .command('list')
+    .description('List tasks with their state; the text of a held message is printed under its task')
+    .action(() => {
+      const ctx = commandContext();
+      if (!a2aSwitchOn(ctx.env)) {
+        ctx.err(A2A_SWITCH_MESSAGE);
+        process.exitCode = 1;
+        return;
+      }
+      for (const task of new TaskStore(tasksFileOf(getGlobalOmcStatePath('a2a'))).list()) {
+        ctx.out(`${task.taskId} ${task.state} ${task.peer} ${task.updatedAt}`);
+        if (task.message !== undefined) ctx.out(task.message.split('\n').map((line) => `  ${line}`).join('\n'));
+      }
+    });
+
+  for (const decision of ['approve', 'reject'] as const) {
+    tasks
+      .command(`${decision} <taskId>`)
+      .description(
+        decision === 'approve'
+          ? 'Run a held message now; its reply goes through the guard before it is kept'
+          : 'Cancel a held message; the peer sees the task as canceled',
+      )
+      .action(async (taskId: string) => {
+        const ctx = commandContext();
+        if (!a2aSwitchOn(ctx.env)) {
+          ctx.err(A2A_SWITCH_MESSAGE);
+          process.exitCode = 1;
+          return;
+        }
+        try {
+          const task = await decideHeldTask({
+            stateDir: getGlobalOmcStatePath('a2a'),
+            core: claudeCore(ctx.env),
+            env: ctx.env,
+            taskId,
+            approve: decision === 'approve',
+          });
+          ctx.out(`task ${task.taskId} is ${task.state}`);
+        } catch (error) {
+          ctx.err(`${decision} failed: ${error instanceof Error ? error.message : String(error)}`);
+          process.exitCode = 1;
+        }
+      });
+  }
 
   cmd
     .command('serve')

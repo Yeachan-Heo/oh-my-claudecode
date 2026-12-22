@@ -1,14 +1,16 @@
 /**
- * Task contract of the A2A server. One task per messageId: a repeated message returns the task it made, without a second
- * run. A contextId belongs to the peer that created it, and another peer that sends it is refused. Local states map to the
- * A2A task states through toA2ATaskState, which refuses a state it does not know.
+ * Task contract of the A2A server. One task per messageId: a repeated message returns the task it made, without a second run. A
+ * contextId belongs to the peer that created it, and another peer that sends it is refused. Local states map to the A2A task
+ * states through toA2ATaskState, which refuses a state it does not know.
  *
- * The store is one JSON file (tasks.json, mode 0600) in the A2A state dir.
+ * `held` keeps the message text in the task until the owner approves it (the run starts) or rejects it (the task is cancelled).
+ * `note` says why a task failed. The store is one JSON file (tasks.json, mode 0600) in the A2A state dir. Every call reads the file
+ * again, so the server and the owner's `omc a2a tasks` see each other's changes.
  */
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 
 export type LocalTaskState = 'queued' | 'running' | 'input-required' | 'done' | 'cancelled' | 'failed' | 'held';
@@ -16,8 +18,8 @@ export type LocalTaskState = 'queued' | 'running' | 'input-required' | 'done' | 
 export type A2aTaskState = 'submitted' | 'working' | 'input-required' | 'completed' | 'canceled' | 'failed';
 
 /**
- * The A2A state of a local state. `held` is a message the guard kept back for the owner, so it is input-required: a
- * person decides on it. Any other value is an error, not a guess.
+ * The A2A state of a local state. `held` is a message the guard kept back for the owner, so it is input-required: a person
+ * decides on it. Any other value is an error, not a guess.
  */
 export function toA2ATaskState(state: string): A2aTaskState {
   switch (state) {
@@ -39,6 +41,10 @@ export function toA2ATaskState(state: string): A2aTaskState {
   }
 }
 
+export function tasksFileOf(stateDir: string): string {
+  return join(stateDir, 'tasks.json');
+}
+
 export interface TaskRecord {
   taskId: string;
   contextId: string;
@@ -46,17 +52,37 @@ export interface TaskRecord {
   peer: string;
   state: LocalTaskState;
   reply?: string;
+  /** The text of a held message, kept until the owner decides on it. */
+  message?: string;
+  /** Why the task failed or was refused, when it did. */
+  note?: string;
   updatedAt: string;
+}
+
+export interface TaskPatch {
+  state: LocalTaskState;
+  reply?: string;
+  message?: string;
+  note?: string;
 }
 
 export class ContextOwnershipError extends Error {}
 export class MessageOwnershipError extends Error {}
 
 export class TaskStore {
-  private readonly tasks: TaskRecord[];
+  constructor(private readonly file: string) {}
 
-  constructor(private readonly file: string) {
-    this.tasks = existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')).tasks as TaskRecord[]) : [];
+  private load(): TaskRecord[] {
+    return existsSync(this.file) ? (JSON.parse(readFileSync(this.file, 'utf8')).tasks as TaskRecord[]) : [];
+  }
+
+  private save(tasks: TaskRecord[]): void {
+    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(this.file, `${JSON.stringify({ tasks }, null, 2)}\n`);
+  }
+
+  list(): TaskRecord[] {
+    return this.load();
   }
 
   /**
@@ -64,13 +90,14 @@ export class TaskStore {
    * that another peer created.
    */
   open(input: { peer: string; messageId: string; contextId?: string }): { task: TaskRecord; created: boolean } {
-    const same = this.tasks.find((task) => task.messageId === input.messageId);
+    const tasks = this.load();
+    const same = tasks.find((task) => task.messageId === input.messageId);
     if (same) {
       if (same.peer !== input.peer) throw new MessageOwnershipError('that messageId belongs to another peer');
       return { task: same, created: false };
     }
     if (input.contextId !== undefined) {
-      const owner = this.tasks.find((task) => task.contextId === input.contextId);
+      const owner = tasks.find((task) => task.contextId === input.contextId);
       if (owner && owner.peer !== input.peer) throw new ContextOwnershipError('that contextId belongs to another peer');
     }
     const task: TaskRecord = {
@@ -81,27 +108,49 @@ export class TaskStore {
       state: 'queued',
       updatedAt: new Date().toISOString(),
     };
-    this.tasks.push(task);
-    this.save();
+    tasks.push(task);
+    this.save(tasks);
     return { task, created: true };
   }
 
   get(taskId: string): TaskRecord | undefined {
-    return this.tasks.find((task) => task.taskId === taskId);
+    return this.load().find((task) => task.taskId === taskId);
   }
 
-  update(taskId: string, patch: { state: LocalTaskState; reply?: string }): TaskRecord {
-    const task = this.get(taskId);
+  /** Whether an earlier turn of this task's context already ran, so its claude session exists. */
+  answeredBefore(task: TaskRecord): boolean {
+    return this.load().some(
+      (other) =>
+        other.taskId !== task.taskId &&
+        other.contextId === task.contextId &&
+        (other.state === 'done' || other.state === 'input-required'),
+    );
+  }
+
+  /** Marks the tasks that a stopped server left queued or running as failed: their run ended with the process. */
+  failInterrupted(): void {
+    const tasks = this.load();
+    let changed = false;
+    for (const task of tasks) {
+      if (task.state !== 'queued' && task.state !== 'running') continue;
+      task.state = 'failed';
+      task.note = 'the server stopped before this task finished';
+      task.updatedAt = new Date().toISOString();
+      changed = true;
+    }
+    if (changed) this.save(tasks);
+  }
+
+  update(taskId: string, patch: TaskPatch): TaskRecord {
+    const tasks = this.load();
+    const task = tasks.find((entry) => entry.taskId === taskId);
     if (!task) throw new Error(`no task ${taskId}`);
     task.state = patch.state;
     task.reply = patch.reply;
+    task.message = patch.message;
+    task.note = patch.note;
     task.updatedAt = new Date().toISOString();
-    this.save();
+    this.save(tasks);
     return task;
-  }
-
-  private save(): void {
-    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(this.file, `${JSON.stringify({ tasks: this.tasks }, null, 2)}\n`);
   }
 }

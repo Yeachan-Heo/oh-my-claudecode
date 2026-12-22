@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { open, readChannel, seal } from './channel.js';
 import { checkMessage, guardEnabled } from './guard.js';
 import { rpcMethods } from './rpc.js';
-import { A2A_PATH, signRequest } from './request-sig.js';
+import { A2A_PATH, signedHeaders } from './request-sig.js';
 import { cardOf, readIdentity, readTrust } from './trust.js';
 
 const REQUEST_TIMEOUT_MS = 120_000;
@@ -59,8 +59,7 @@ export async function sendKnock(options: {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'x-a2a-peer': identity.name,
-      'x-a2a-sig': signRequest(identity.privateKey, A2A_PATH, body),
+      ...signedHeaders(identity, A2A_PATH, body, ''),
     },
     body,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -99,8 +98,7 @@ export async function sendA2aMessage(options: A2aSendOptions): Promise<A2aSendRe
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'x-a2a-peer': identity.name,
-      'x-a2a-sig': signRequest(identity.privateKey, A2A_PATH, body),
+      ...signedHeaders(identity, A2A_PATH, body, peer.publicKey),
     },
     body,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),

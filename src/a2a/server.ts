@@ -1,28 +1,34 @@
 /**
  * `omc a2a serve`: the A2A server. It answers the JSON-RPC methods SendMessage, GetTask and CancelTask (and the pre-1.0 names
- * message/send, tasks/get and tasks/cancel) at A2A_PATH. A caller is a peer accepted in trust.json and signs each request
- * with its identity key (request-sig.ts). The core that answers a message is passed in: the CLI passes `claude -p`.
+ * message/send, tasks/get and tasks/cancel) at A2A_PATH. A caller is a peer accepted in trust.json; it signs each request with its
+ * identity key, addressed to this instance (request-sig.ts), and this instance signs each reply with its own key.
+ *
+ * SendMessage accepts a message at once: it answers with the task in state working, and the run goes on in the background. The
+ * caller reads the outcome with GetTask. A finished task carries its reply; a task the guard held, or that needs an owner
+ * decision, carries no reply.
  *
  * With OMC_A2A_GUARD=1 the protected channel is on: the message and the reply travel as sealed envelopes (channel.ts), and the
- * guard (guard.ts) checks each message in both directions. An incoming message the guard does not pass is held for the owner
- * (input-required, no run); a reply the guard does not pass is withheld.
+ * guard (guard.ts) checks each message in both directions. An incoming message the guard does not pass is held for the owner:
+ * its text stays in the task until `omc a2a tasks approve` or `reject` decides on it. A reply the guard does not pass fails the
+ * task, and the reply is never returned.
  *
  * The server binds to loopback only. Switch: OMC_A2A=1.
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { join } from 'node:path';
 import { A2A_SWITCH_MESSAGE, a2aSwitchOn } from './commands.js';
 import { open as openEnvelope, readChannel, seal, type Envelope } from './channel.js';
 import { checkMessage, guardEnabled } from './guard.js';
-import { A2A_PATH, verifyRequest } from './request-sig.js';
-import { ContextOwnershipError, MessageOwnershipError, TaskStore, toA2ATaskState, type TaskRecord } from './tasks.js';
-import { parseCard, readTrust, writeTrust, type PeerCard, type TrustedPeer } from './trust.js';
+import { A2A_PATH, REPLY_SIGNATURE_HEADER, signReply, verifyRequest, type RequestSignature } from './request-sig.js';
+import { ContextOwnershipError, MessageOwnershipError, TaskStore, tasksFileOf, toA2ATaskState, type TaskRecord } from './tasks.js';
+import { parseCard, readIdentity, readTrust, writeTrust, type Identity, type PeerCard, type TrustedPeer } from './trust.js';
 
 export interface A2aCoreInput {
   text: string;
   contextId: string;
   peer: string;
+  /** True when an earlier turn of this context already ran, so the core resumes the claude session of the context. */
+  resume: boolean;
 }
 
 /** Answers one message. `inputRequired` means the core needs an owner decision before it goes on. */
@@ -49,6 +55,7 @@ export interface A2aHttpReply {
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+const NO_IDENTITY = 'no identity in this state dir: run omc a2a id first';
 
 const ERR_PARSE = -32700;
 const ERR_METHOD = -32601;
@@ -77,19 +84,28 @@ function findAcceptedPeer(stateDir: string, name: string | undefined): TrustedPe
   return readTrust(stateDir).peers.find((peer) => peer.name === name && peer.status === 'accepted');
 }
 
-/** Refuses a request unless the named peer is accepted and the signature checks with its key. */
-function authenticate(stateDir: string, request: A2aRequest): TrustedPeer | undefined {
-  const peer = findAcceptedPeer(stateDir, request.headers['x-a2a-peer']);
+function signatureOf(request: A2aRequest): RequestSignature | undefined {
   const signature = request.headers['x-a2a-sig'];
+  const recipient = request.headers['x-a2a-to'];
+  const time = request.headers['x-a2a-time'];
+  if (signature === undefined || recipient === undefined || time === undefined) return undefined;
+  return { signature, recipient, time };
+}
+
+/** Refuses a request unless the named peer is accepted and the signature checks, addressed to this instance, inside the window. */
+function authenticate(stateDir: string, ownKey: string, request: A2aRequest): TrustedPeer | undefined {
+  const peer = findAcceptedPeer(stateDir, request.headers['x-a2a-peer']);
+  const signature = signatureOf(request);
   if (!peer || !signature) return undefined;
-  return verifyRequest(peer.publicKey, request.path, request.body, signature) ? peer : undefined;
+  return verifyRequest(peer.publicKey, request.path, request.body, signature, ownKey) ? peer : undefined;
 }
 
 /**
- * A card that asks to become a peer: the caller signs the request with the key in the card, and the card is kept as a
- * pending peer until `peers accept`. A known peer gets its current status back and nothing changes.
+ * A card that asks to become a peer: the caller signs the knock with the key in the card, and the card is kept as a pending peer
+ * until `peers accept`. A card that uses this instance's name or key is refused; a name held by another key is refused; a known
+ * key gets its current status back and nothing changes.
  */
-function knock(stateDir: string, request: A2aRequest, id: unknown, params: unknown): A2aHttpReply {
+function knock(stateDir: string, identity: Identity, request: A2aRequest, id: unknown, params: unknown): A2aHttpReply {
   let card: PeerCard;
   try {
     card = parseCard((params as { card?: unknown } | undefined)?.card);
@@ -97,25 +113,104 @@ function knock(stateDir: string, request: A2aRequest, id: unknown, params: unkno
     return rpcError(id, ERR_PARAMS, error instanceof Error ? error.message : String(error));
   }
   if (request.headers['x-a2a-peer'] !== card.name) return rpcError(id, ERR_PARAMS, 'the header names another peer than the card');
-  const signature = request.headers['x-a2a-sig'];
-  if (!signature || !verifyRequest(card.publicKey, request.path, request.body, signature)) {
+  const signature = signatureOf(request);
+  if (!signature || !verifyRequest(card.publicKey, request.path, request.body, signature, '')) {
     return { status: 403, body: { error: 'peer-not-accepted' } };
   }
+  if (card.name === identity.name || card.publicKey === identity.publicKey) {
+    return rpcError(id, ERR_PARAMS, 'that card is this instance');
+  }
   const store = readTrust(stateDir);
-  const known = store.peers.find((peer) => peer.name === card.name || peer.publicKey === card.publicKey);
-  if (known) return rpcResult(id, { status: known.status });
+  const sameName = store.peers.find((peer) => peer.name === card.name);
+  if (sameName && sameName.publicKey !== card.publicKey) {
+    return rpcError(id, ERR_PARAMS, `the name ${card.name} belongs to another instance`);
+  }
+  const sameKey = store.peers.find((peer) => peer.publicKey === card.publicKey);
+  if (sameKey) return rpcResult(id, { status: sameKey.status });
   writeTrust(stateDir, { peers: [...store.peers, { ...card, status: 'pending' }] });
   return rpcResult(id, { status: 'pending' });
 }
 
+/**
+ * Runs the core on one text and stores its answer. A reply is stored only when the outgoing guard passes it; a failed run or a
+ * withheld reply ends the task as failed, with the reason in its note.
+ */
+async function answerTask(input: {
+  tasks: TaskStore;
+  core: A2aCore;
+  env: NodeJS.ProcessEnv;
+  taskId: string;
+  peer: string;
+  text: string;
+}): Promise<void> {
+  const { tasks, taskId } = input;
+  const task = tasks.get(taskId);
+  if (!task) throw new Error(`no task ${taskId}`);
+  tasks.update(taskId, { state: 'running' });
+  let answer: { text: string; inputRequired?: boolean };
+  try {
+    answer = await input.core({
+      text: input.text,
+      contextId: task.contextId,
+      peer: input.peer,
+      resume: tasks.answeredBefore(task),
+    });
+  } catch {
+    tasks.update(taskId, { state: 'failed', note: 'the core failed to answer this message' });
+    return;
+  }
+  if (guardEnabled(input.env)) {
+    const outgoing = await checkMessage(answer.text, input.env);
+    if (!outgoing.ok) {
+      tasks.update(taskId, { state: 'failed', note: `blocked-by-guard: the reply was withheld (${outgoing.reason})` });
+      return;
+    }
+  }
+  tasks.update(
+    taskId,
+    answer.inputRequired ? { state: 'input-required', reply: answer.text } : { state: 'done', reply: answer.text },
+  );
+}
+
+/**
+ * The owner's decision on a held message: approve runs the core on the kept text, reject cancels the task. The task is read from
+ * the store, so the server and the owner's command act on the same file.
+ */
+export async function decideHeldTask(options: {
+  stateDir: string;
+  core: A2aCore;
+  env: NodeJS.ProcessEnv;
+  taskId: string;
+  approve: boolean;
+}): Promise<TaskRecord> {
+  const tasks = new TaskStore(tasksFileOf(options.stateDir));
+  const held = tasks.get(options.taskId);
+  if (!held || held.state !== 'held' || held.message === undefined) throw new Error(`no held task ${options.taskId}`);
+  if (!options.approve) return tasks.update(held.taskId, { state: 'cancelled' });
+  await answerTask({
+    tasks,
+    core: options.core,
+    env: options.env,
+    taskId: held.taskId,
+    peer: held.peer,
+    text: held.message,
+  });
+  const done = tasks.get(held.taskId);
+  if (!done) throw new Error(`no task ${held.taskId}`);
+  return done;
+}
+
 /** The handler of one request: pure, so the tests and the HTTP server share it. */
 export function createA2aHandler(options: A2aServerOptions): (request: A2aRequest) => Promise<A2aHttpReply> {
-  const tasks = new TaskStore(join(options.stateDir, 'tasks.json'));
+  const identity = readIdentity(options.stateDir);
+  if (!identity) throw new Error(NO_IDENTITY);
+  const tasks = new TaskStore(tasksFileOf(options.stateDir));
   const guard = guardEnabled(options.env);
   const ownChannel = guard ? readChannel(options.stateDir) : undefined;
   if (guard && !ownChannel) {
     throw new Error('the protected channel has no keys: run omc a2a id with OMC_A2A_GUARD=1 first');
   }
+  tasks.failInterrupted();
 
   /** The A2A task object of a stored task for one peer; with the guard on, the reply is sealed to that peer's channel key. */
   function taskView(task: TaskRecord, peer: TrustedPeer): Record<string, unknown> {
@@ -124,35 +219,56 @@ export function createA2aHandler(options: A2aServerOptions): (request: A2aReques
       if (!guard) reply.reply = task.reply;
       else if (peer.channelKey) reply.sealed = seal(task.reply, peer.channelKey);
     }
-    return { id: task.taskId, contextId: task.contextId, status: { state: toA2ATaskState(task.state) }, ...reply };
+    const failure = task.state === 'failed' && task.note ? { error: task.note } : {};
+    return { id: task.taskId, contextId: task.contextId, status: { state: toA2ATaskState(task.state) }, ...reply, ...failure };
   }
 
-  /** The text of a new message: the plain text parts, or the opened envelope with the guard on. */
+  /** The text of a new message: its plain text parts, or with the guard on the sealed body opened with this instance's key. */
   function messageText(params: Record<string, unknown>): string | { error: string } {
     if (!guard) return textOf(params.message);
-    if (!params.sealed || typeof params.sealed !== 'object') return { error: 'a protected message needs a sealed body' };
+    const channelKey = ownChannel?.privateKey;
+    if (!channelKey) return { error: 'the protected channel has no keys' };
+    if (!params.sealed || typeof params.sealed !== 'object') {
+      return { error: 'the message needs a sealed body while the protected channel is on' };
+    }
     try {
-      return openEnvelope(params.sealed as Envelope, ownChannel!.privateKey);
+      return openEnvelope(params.sealed as Envelope, channelKey);
     } catch {
-      return { error: 'the sealed body does not open with this key' };
+      return { error: 'the sealed body does not open with this instance key' };
     }
   }
 
-  async function sendMessage(peer: TrustedPeer, id: unknown, params: Record<string, unknown>): Promise<A2aHttpReply> {
-    const message = params.message as { messageId?: unknown; contextId?: unknown } | undefined;
-    if (typeof message?.messageId !== 'string' || message.messageId.length === 0) {
-      return rpcError(id, ERR_PARAMS, 'message.messageId is required');
+  /** The run of one accepted message: the guard on the incoming text, then the core. A failure ends the task as failed. */
+  function runInBackground(peer: TrustedPeer, taskId: string, text: string): void {
+    const run = async (): Promise<void> => {
+      if (guard) {
+        const incoming = await checkMessage(text, options.env);
+        if (!incoming.ok) {
+          tasks.update(taskId, { state: 'held', message: text });
+          return;
+        }
+      }
+      await answerTask({ tasks, core: options.core, env: options.env, taskId, peer: peer.name, text });
+    };
+    run().catch(() => {
+      tasks.update(taskId, { state: 'failed', note: 'the server could not finish this task' });
+    });
+  }
+
+  function sendMessage(peer: TrustedPeer, id: unknown, params: Record<string, unknown>): A2aHttpReply {
+    const message = (params.message ?? {}) as { messageId?: unknown; contextId?: unknown };
+    if (typeof message.messageId !== 'string' || message.messageId === '') {
+      return rpcError(id, ERR_PARAMS, 'SendMessage needs a messageId');
     }
     if (message.contextId !== undefined && typeof message.contextId !== 'string') {
-      return rpcError(id, ERR_PARAMS, 'message.contextId must be a string');
+      return rpcError(id, ERR_PARAMS, 'contextId must be a string');
     }
-    if (guard && !peer.channelKey) return rpcError(id, ERR_PARAMS, 'the peer has no channel key');
     let opened: { task: TaskRecord; created: boolean };
     try {
       opened = tasks.open({
         peer: peer.name,
         messageId: message.messageId,
-        ...(message.contextId !== undefined ? { contextId: message.contextId } : {}),
+        ...(typeof message.contextId === 'string' ? { contextId: message.contextId } : {}),
       });
     } catch (error) {
       if (error instanceof ContextOwnershipError || error instanceof MessageOwnershipError) {
@@ -164,33 +280,12 @@ export function createA2aHandler(options: A2aServerOptions): (request: A2aReques
 
     const text = messageText(params);
     if (typeof text !== 'string') {
-      tasks.update(opened.task.taskId, { state: 'failed' });
+      tasks.update(opened.task.taskId, { state: 'failed', note: text.error });
       return rpcError(id, ERR_PARAMS, text.error);
     }
-    if (guard) {
-      const incoming = await checkMessage(text, options.env);
-      if (!incoming.ok) return rpcResult(id, taskView(tasks.update(opened.task.taskId, { state: 'held' }), peer));
-    }
-
-    tasks.update(opened.task.taskId, { state: 'running' });
-    let answer: { text: string; inputRequired?: boolean };
-    try {
-      answer = await options.core({ text, contextId: opened.task.contextId, peer: peer.name });
-    } catch {
-      tasks.update(opened.task.taskId, { state: 'failed' });
-      return rpcError(id, ERR_INTERNAL, 'the core failed to answer this message');
-    }
-    if (guard) {
-      const outgoing = await checkMessage(answer.text, options.env);
-      if (!outgoing.ok) {
-        tasks.update(opened.task.taskId, { state: 'failed' });
-        return rpcError(id, ERR_TASK, `blocked-by-guard: the reply was withheld (${outgoing.reason})`);
-      }
-    }
-    const task = tasks.update(opened.task.taskId, answer.inputRequired
-      ? { state: 'input-required', reply: answer.text }
-      : { state: 'done', reply: answer.text });
-    return rpcResult(id, taskView(task, peer));
+    const running = tasks.update(opened.task.taskId, { state: 'running' });
+    runInBackground(peer, opened.task.taskId, text);
+    return rpcResult(id, taskView(running, peer));
   }
 
   function getTask(peer: TrustedPeer, id: unknown, params: Record<string, unknown>): A2aHttpReply {
@@ -216,9 +311,9 @@ export function createA2aHandler(options: A2aServerOptions): (request: A2aReques
     }
     const id = rpc.id;
     const params = (rpc.params && typeof rpc.params === 'object' ? rpc.params : {}) as Record<string, unknown>;
-    if (rpc.method === 'omc/knock') return knock(options.stateDir, request, id, params);
+    if (rpc.method === 'omc/knock') return knock(options.stateDir, identity, request, id, params);
 
-    const peer = authenticate(options.stateDir, request);
+    const peer = authenticate(options.stateDir, identity.publicKey, request);
     if (!peer) return { status: 403, body: { error: 'peer-not-accepted' } };
     switch (rpc.method) {
       case 'SendMessage':
@@ -258,9 +353,13 @@ function readBody(request: IncomingMessage): Promise<string | undefined> {
   });
 }
 
-function send(response: ServerResponse, reply: A2aHttpReply): void {
-  response.writeHead(reply.status, { 'content-type': 'application/json' });
-  response.end(JSON.stringify(reply.body));
+/** Sends a reply; with a request signature, the reply carries this instance's signature over it. */
+function send(response: ServerResponse, reply: A2aHttpReply, privateKey: string, requestSignature: string | undefined): void {
+  const text = JSON.stringify(reply.body);
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (requestSignature !== undefined) headers[REPLY_SIGNATURE_HEADER] = signReply(privateKey, requestSignature, text);
+  response.writeHead(reply.status, headers);
+  response.end(text);
 }
 
 /** Starts the server on loopback and returns its URL. Refuses while OMC_A2A is not 1, and for any other host. */
@@ -268,12 +367,16 @@ export async function startA2aServer(options: A2aServerOptions): Promise<{ url: 
   if (!a2aSwitchOn(options.env)) throw new Error(A2A_SWITCH_MESSAGE);
   const host = options.host ?? '127.0.0.1';
   if (!isLoopback(host)) throw new Error('the A2A server binds to loopback only in this release');
+  const identity = readIdentity(options.stateDir);
+  if (!identity) throw new Error(NO_IDENTITY);
   const handle = createA2aHandler(options);
   const server = createServer(async (incoming, outgoing) => {
+    const header = incoming.headers['x-a2a-sig'];
+    const requestSignature = typeof header === 'string' ? header : undefined;
     try {
       const body = await readBody(incoming);
       if (body === undefined) {
-        send(outgoing, { status: 413, body: { error: 'body-too-large' } });
+        send(outgoing, { status: 413, body: { error: 'body-too-large' } }, identity.privateKey, requestSignature);
         return;
       }
       const reply = await handle({
@@ -281,9 +384,9 @@ export async function startA2aServer(options: A2aServerOptions): Promise<{ url: 
         headers: incoming.headers as Record<string, string | undefined>,
         body,
       });
-      send(outgoing, reply);
+      send(outgoing, reply, identity.privateKey, requestSignature);
     } catch {
-      send(outgoing, { status: 500, body: { error: 'internal' } });
+      send(outgoing, { status: 500, body: { error: 'internal' } }, identity.privateKey, requestSignature);
     }
   });
   await new Promise<void>((resolve, reject) => {
