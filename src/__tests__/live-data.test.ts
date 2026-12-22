@@ -101,6 +101,24 @@ describe('resolveLiveData - basic', () => {
     expect(mockedExecSync).not.toHaveBeenCalled();
   });
 
+  it('keeps !lines inside a longer fence when a shorter fence line appears', () => {
+    mockedExecFileSync.mockReturnValue('ran\n');
+    const input = '````markdown\n```bash\n!echo skip-me\n```\n````\n!echo run-me';
+    const result = resolveLiveData(input);
+    expect(result).toContain('!echo skip-me');
+    expect(result).toContain('<live-data command="echo run-me">ran\n</live-data>');
+    expect(mockedExecFileSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps !lines inside a tilde fence when a backtick fence line appears', () => {
+    mockedExecFileSync.mockReturnValue('ran\n');
+    const input = '~~~\n```\n!echo skip-me\n```\n~~~\n!echo run-me';
+    const result = resolveLiveData(input);
+    expect(result).toContain('!echo skip-me');
+    expect(result).toContain('<live-data command="echo run-me">ran\n</live-data>');
+    expect(mockedExecFileSync).toHaveBeenCalledTimes(1);
+  });
+
   it('skips multiple !lines after an unclosed fence', () => {
     mockedExecSync.mockReturnValue('ran\n');
     const input = 'before\n```bash\n!echo one\n!echo two';
@@ -296,6 +314,44 @@ describe('resolveLiveData - security', () => {
     expect(result).toContain('error="true"');
     expect(result).toContain('denied by pattern');
     expect(mockedExecSync).not.toHaveBeenCalled();
+  });
+
+  it('blocks denied patterns when quotes split the denied words', () => {
+    setupPolicy({ allowed_commands: ['git'], denied_patterns: ['push\\s+--force'] });
+    const result = resolveLiveData('!git p""ush --f""orce');
+    expect(result).toContain('error="true"');
+    expect(result).toContain('denied by pattern');
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
+  });
+
+  it('blocks denied patterns when quotes split a denied host name', () => {
+    setupPolicy({ allowed_commands: ['curl'], denied_patterns: ['.*sudo.*'] });
+    const result = resolveLiveData("!curl https://su''do.example.com");
+    expect(result).toContain('error="true"');
+    expect(result).toContain('denied by pattern');
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
+  });
+
+  it('blocks a denied command invoked by absolute path', () => {
+    setupPolicy({ denied_commands: ['rm'], allowed_patterns: ['.*'] });
+    const result = resolveLiveData('!/usr/bin/rm -rf /tmp/test');
+    expect(result).toContain('error="true"');
+    expect(result).toContain("command &#39;/usr/bin/rm&#39; is denied");
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['upper-case name', '!RM -rf /tmp/test', 'RM'],
+    ['Windows extension', '!rm.exe -rf /tmp/test', 'rm.exe'],
+    ['upper-case Windows extension', '!RM.CMD -rf /tmp/test', 'RM.CMD'],
+    ['absolute path with extension', '!/usr/bin/rm.bat -rf /tmp/test', '/usr/bin/rm.bat'],
+    ['Windows path with backslashes', '!C:\\bin\\rm.exe -rf C:\\tmp', 'C:\\bin\\rm.exe'],
+  ])('blocks a denied command written as %s', (_label, line, executable) => {
+    setupPolicy({ denied_commands: ['rm'], allowed_patterns: ['.*'] });
+    const result = resolveLiveData(line);
+    expect(result).toContain('error="true"');
+    expect(result).toContain(`command &#39;${executable}&#39; is denied`);
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
   });
 
   it('enforces allowlist when defined', () => {
@@ -591,6 +647,32 @@ describe('resolveLiveData - multi-line scripts', () => {
     expect(result).toContain('error="true"');
     expect(result).toContain('blocked');
     expect(mockedExecSync).not.toHaveBeenCalled();
+  });
+
+  it('blocks a script whose interpreter is denied by pattern before it runs', () => {
+    mockedExistsSync.mockImplementation((p: fs.PathLike) => String(p).includes('live-data-policy.json'));
+    mockedReadFileSync.mockImplementation((p: fs.PathOrFileDescriptor) => {
+      if (String(p).includes('live-data-policy.json')) return JSON.stringify({ denied_patterns: ['python'] });
+      throw new Error('not found');
+    });
+    resetSecurityPolicy();
+    const result = resolveLiveData('!begin-script python\nprint("hi")\n!end-script');
+    expect(result).toContain('error="true"');
+    expect(result).toContain('denied by pattern: python');
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
+  });
+
+  it('blocks a script whose interpreter is a denied Windows path with an extension', () => {
+    mockedExistsSync.mockImplementation((p: fs.PathLike) => String(p).includes('live-data-policy.json'));
+    mockedReadFileSync.mockImplementation((p: fs.PathOrFileDescriptor) => {
+      if (String(p).includes('live-data-policy.json')) return JSON.stringify({ denied_commands: ['python'] });
+      throw new Error('not found');
+    });
+    resetSecurityPolicy();
+    const result = resolveLiveData('!begin-script C:\\Python\\python.exe\nprint("hi")\n!end-script');
+    expect(result).toContain('error="true"');
+    expect(result).toContain('is denied');
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
   });
 
   it.each([

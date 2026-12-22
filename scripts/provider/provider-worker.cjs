@@ -34,7 +34,7 @@ const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
-const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway, translatesModels } = require('./lib/profile.cjs');
 const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
@@ -234,7 +234,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // Resume of the caller: judged on the option prefix before `--` like every caller option; the
   // suffix behind `--` is the positional task text and its words are never flags.
   const callerEnd = argv.indexOf('--');
-  const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a));
+  const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a) || a.startsWith('--resume=') || a.startsWith('--session-id='));
   let sessionId = resume ? null : randomUUID();
   // One basis for every event row of this start (the refusals before the spawn and the start row):
   // the identity fields are fixed here, before the first refusal can happen.
@@ -278,9 +278,30 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   let endpoint; let token;
   if (onProvider) {
     try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
-    // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
-    if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) {
-      const reason = 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted';
+    // A subscription account is never written into a settings copy, and a translated model is answered only through the gateway:
+    // without a running gateway the start ends before any key is read.
+    const gateway = subscriptionNeedsGateway(profile);
+    // The account pool's fallback profile takes over the worker when the main one runs out (provider-proxy.mjs toFallback). Only the main
+    // profile decides whether the start needs the gateway. A broken fallback is reported on stderr with its role and the fix that clears it. Without a
+    // running gateway the worker starts without it; with one, the gateway may still use the copy it read at its start, and the warning says so. A translated fallback is reported the same way.
+    let fallback = null;
+    if (profile.accountPool?.fallbackProfile) {
+      const fallbackName = profile.accountPool.fallbackProfile;
+      try { fallback = loadProfile(env, { name: fallbackName, file: profile.file }).profile; } catch (e) {
+        if (!(e instanceof ProfileError)) throw e;
+        const text = `fallback profile "${fallbackName}" (fallback of "${profile.name}") is unusable: ${e.message}`;
+        const fix = `fix profile "${fallbackName}" or remove accountPool.fallbackProfile`;
+        const note = endpoint.viaProxy
+          ? `the worker goes on, but the running gateway may still use the copy of "${fallbackName}" it read at its start; ${fix}, then stop and start the gateway`
+          : `the worker starts without it; ${fix}`;
+        console.error(`provider-worker: ${mask(`${text}; ${note}.`)}`);
+      }
+    }
+    if (fallback && !endpoint.viaProxy && translatesModels(fallback)) console.error(`provider-worker: fallback profile "${fallback.name}" (fallback of "${profile.name}") translates its models (wireApi): it is used only through the account gateway, which is not running; the worker starts without it`);
+    if (!endpoint.viaProxy && (gateway || translatesModels(profile))) {
+      const reason = gateway
+        ? 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted'
+        : 'the profile translates its models (wireApi): it starts only through the account gateway, which is not running; worker start aborted';
       record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason });
       fail(3, reason);
     }
@@ -773,7 +794,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // After the child ends the signal handlers are removed (default action): classifying a failure (the quota read up to 15 s, the transcript, the .git digest) no longer swallows SIGTERM/SIGINT/SIGHUP.
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(signal);
   // Failure class of a provider worker after `claude` ends: a final row with the field `class` (next to the `result` of the start row). Observations: the error field of the session transcript
-  // (the last line with an API error: prefix "API Error:", provider codes, authentication_failed, billing_error) and a quota read after the failure (`provider-quota --json`; an element of the breaker).
+  // (the last record with isApiErrorMessage true, or with an error field authentication_failed or billing_error; its text carries the prefix "API Error:", provider codes, authentication_failed, billing_error) and a quota read after the failure (`provider-quota --json`; an element of the breaker).
   // The output of the commands of the worker is not read (stdio inherit), so it cannot change the class (the text "429" of a test run by the worker gives no throttle). No transcript or no quota read: classification without them.
   if (onProvider && !result.error && (result.status ?? (result.signal ? 1 : 0)) !== 0) {
     const exitCode = result.status ?? (result.signal ? 1 : 0);
@@ -783,7 +804,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
         const transcript = join(configDir, 'projects', project, `${sessionId}.jsonl`);
         if (!existsSync(transcript)) continue;
         const lines = readFileSync(transcript, 'utf8').trim().split('\n').slice(-500);
-        for (let i = lines.length - 1; i >= 0; i--) if (/API Error|isApiErrorMessage|authentication_failed|billing_error/i.test(lines[i])) { text = lines[i]; break; }
+        for (let i = lines.length - 1; i >= 0; i--) {
+          let row = null;
+          try { row = JSON.parse(lines[i]); } catch { /* a truncated or non-JSON line is no API error record */ }
+          // A record with an error code in its error field counts too, as the old line match did (the flag is set on the real records).
+          if (row?.isApiErrorMessage === true || ['authentication_failed', 'billing_error'].includes(row?.error)) { text = lines[i]; break; }
+        }
         break;
       }
     } catch { /* no transcript: classification without it */ }

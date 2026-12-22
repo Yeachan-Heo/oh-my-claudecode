@@ -15,7 +15,7 @@
 const { spawnSync } = require('node:child_process');
 const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } = require('node:fs');
 const { tmpdir } = require('node:os');
-const { join } = require('node:path');
+const { join, resolve } = require('node:path');
 const { ProfileError, loadProfile, stateDirOf } = require('./lib/profile.cjs');
 const { usesTranslation } = require('./lib/wire.cjs');
 
@@ -25,7 +25,8 @@ const MARKER = `PROBE-LINE-${Math.random().toString(16).slice(2, 10)}`;
 const PROMPT = 'Read the file README.md and reply with its first line';
 
 function main(env) {
-  const file = env.OMC_PROVIDER_PROFILES_FILE;
+  // Resolved here: the launcher and the proxy run in the project and the sandbox, so a relative path would not reach the file from there.
+  const file = env.OMC_PROVIDER_PROFILES_FILE ? resolve(env.OMC_PROVIDER_PROFILES_FILE) : '';
   const name = env.OMC_PROVIDER_PROFILE;
   if (!file || !name) {
     process.stderr.write('probe: set OMC_PROVIDER_PROFILES_FILE and OMC_PROVIDER_PROFILE (a profile with a translated wireApi)\n');
@@ -59,8 +60,24 @@ function main(env) {
   }
   const proxyLog = join(stateDirOf(profile, sandbox), 'proxy', 'proxy.log');
   const result = { ran: 'fail', marker: MARKER, opening: false, closing: false, requests: 0 };
+  // The proxy is a detached daemon that holds the provider key: a signal stops it and removes the sandbox as well. Node runs a signal handler
+  // between synchronous calls, so a signal that arrives during the session is handled when the session has ended.
+  let proxyUp = false;
+  const stopProxy = () => {
+    if (!proxyUp) return;
+    proxyUp = false;
+    spawnSync(process.execPath, [PROXY, 'stop', '--profile', name], { env: sandbox, encoding: 'utf8', timeout: 60000 });
+  };
+  const onSignal = (signal) => {
+    stopProxy();
+    rmSync(root, { recursive: true, force: true });
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
 
   const started = spawnSync(process.execPath, [PROXY, 'start', '--profile', name, '--port', '0'], { env: sandbox, encoding: 'utf8', timeout: 60000 });
+  proxyUp = started.status === 0;
   if (started.status !== 0) {
     result.error = `proxy start exit ${started.status}`;
     process.stdout.write(`${JSON.stringify(result)}\n`);
@@ -78,7 +95,7 @@ function main(env) {
     }
     result.closing = result.requests >= 2;
   } finally {
-    spawnSync(process.execPath, [PROXY, 'stop', '--profile', name], { env: sandbox, encoding: 'utf8', timeout: 60000 });
+    stopProxy();
   }
   result.ran = result.opening && result.closing ? 'pass' : 'fail';
   process.stdout.write(`${JSON.stringify(result)}\n`);

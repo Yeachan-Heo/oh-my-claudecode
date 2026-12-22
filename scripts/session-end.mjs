@@ -35,6 +35,8 @@ export async function runSessionEndHook() {
   } catch {
     console.log(JSON.stringify(fallback));
   }
+  // The Herdr report comes last: it is advisory, and a slow Herdr socket or a contended seq lock must not delay the seal.
+  if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionEnd', frame.value), () => {});
 }
 
 if (!isMainThread || (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))) void runSessionEndHook();

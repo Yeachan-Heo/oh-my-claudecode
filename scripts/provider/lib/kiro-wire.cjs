@@ -428,8 +428,8 @@ const isDone = (state) => state.done === true;
 // Translates Kiro's event stream into Anthropic events. Text and tool calls stream as they arrive; metadata gives usage.
 // Exception frames end the answer with an error event (after output) or are read by peekException (before output).
 class KiroStream extends wire.AnthropicEvents {
-  constructor(model, ids) {
-    super(model);
+  constructor(model, ids, mask) {
+    super(model, mask);
     this.ids = ids;
     this.binary = true;
     this.decoder = new EventStreamDecoder();
@@ -445,7 +445,7 @@ class KiroStream extends wire.AnthropicEvents {
     try {
       frames = this.decoder.push(chunk);
     } catch (error) {
-      this.fail(error.message);
+      this.abort(error.message);
       this.done = true;
       return this.take();
     }
@@ -460,7 +460,7 @@ class KiroStream extends wire.AnthropicEvents {
     if (isExceptionFrame(frame)) {
       const { status, message } = exceptionOf(frame);
       this.failStatus = status;
-      this.fail(message);
+      this.abort(message);
       this.done = true;
       return;
     }
@@ -483,7 +483,7 @@ class KiroStream extends wire.AnthropicEvents {
     const id = typeof payload.toolUseId === 'string' ? payload.toolUseId : '';
     if (id === '') return;
     const clientId = this.ids.toClient(id);
-    if (!this.hasTool(id)) {
+    if (!this.toolIndex.has(id)) {
       if (typeof payload.name !== 'string' || payload.name === '') return;
       this.tool(id, clientId, payload.name);
       this.sawTool = true;
@@ -504,7 +504,7 @@ class KiroStream extends wire.AnthropicEvents {
     try {
       this.decoder.end();
     } catch (error) {
-      this.fail(error.message);
+      this.abort(error.message);
       return this.take();
     }
     this.finish(this.sawTool ? 'tool_use' : 'end_turn');
@@ -513,8 +513,8 @@ class KiroStream extends wire.AnthropicEvents {
 }
 
 // The Anthropic message of a complete Kiro answer, for a request that is not streamed.
-function aggregate(buffer, model, ids) {
-  const stream = new KiroStream(model, ids);
+function aggregate(buffer, model, ids, mask) {
+  const stream = new KiroStream(model, ids, mask);
   const text = stream.start() + stream.push(buffer) + stream.end('');
   const message = { id: null, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } };
   const blocks = new Map();

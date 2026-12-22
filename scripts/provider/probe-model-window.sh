@@ -28,6 +28,9 @@ cat > "$settings" <<'JSON'
 JSON
 
 unset OMC_PROVIDER_MODEL_CATALOG
+# The launcher hands the config dir and the state dirs to the session: none of them is taken from the owner's environment, so the sessions read
+# and write the sandbox only.
+unset CLAUDE_CONFIG_DIR OMC_PROVIDER_STATE_DIR OMC_PROVIDER_PROXY_DIR OMC_STATE_DIR
 
 for level in m-small m-big; do
   echo "== level $level"

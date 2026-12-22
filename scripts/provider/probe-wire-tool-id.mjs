@@ -130,6 +130,7 @@ try {
   else if (seen.mismatch) result = `provider request not as expected: ${seen.mismatch}`;
   else if (claude.code === null) result = 'claude did not finish within the time limit';
   else if (!seen.toolResult) result = `tool result for call_abc not seen (claude exit ${claude.code}, ${requests.length} provider requests)`;
+  else if (claude.code !== 0) result = `claude exit ${claude.code} after the tool result`;
   else result = 'ok';
 } catch (error) {
   result = error.message;

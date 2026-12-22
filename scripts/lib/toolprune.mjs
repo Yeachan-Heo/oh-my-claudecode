@@ -220,10 +220,18 @@ export function applyTools(projectDir, tools) {
     if (added.length === 0) return { ok: true, added };
     const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
     const ownTools = [...new Set([...owned.tools, ...added])];
-    // The record goes first. If the settings write then fails, the record names rules the settings lack, and restore removes only
-    // the rules that are there. The other order could leave rules in the settings that no record names.
-    writeFileAtomic(join(projectDir, STATE_RELATIVE), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
-    writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    // The record goes first, so every rule in the settings has its record. A failed settings write puts the previous record back: a record
+    // that names a rule the settings lack would make a later restore remove a rule the user wrote.
+    const recordPath = join(projectDir, STATE_RELATIVE);
+    const previousRecord = existsSync(recordPath) ? readFileSync(recordPath, 'utf8') : null;
+    writeFileAtomic(recordPath, `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
+    try {
+      writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    } catch (error) {
+      if (previousRecord === null) rmSync(recordPath, { force: true });
+      else writeFileAtomic(recordPath, previousRecord);
+      throw error;
+    }
     return { ok: true, added };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };

@@ -85,9 +85,8 @@ function limitsOf(model) {
 
 const sameLimits = (a, b) => LIMIT_FIELDS.every((field) => a[field] === b[field]);
 
-// Projects a models.dev api.json payload onto the catalog shape. A key that first-party providers give
-// different limits is left out, so an endpoint-specific number is never guessed.
-function trimModelsDevCatalog(api, fetchedAt, source = MODELS_DEV_URL) {
+// The limits of each catalog key from the first-party providers: a list per key, one entry per provider model.
+function candidatesOf(api) {
   const candidates = new Map();
   for (const provider of MODELS_DEV_PROVIDERS) {
     for (const model of Object.values(api?.[provider]?.models ?? {})) {
@@ -100,6 +99,19 @@ function trimModelsDevCatalog(api, fetchedAt, source = MODELS_DEV_URL) {
       candidates.set(key, list);
     }
   }
+  return candidates;
+}
+
+// Keys whose first-party providers give different limits. Such a key has no catalog entry, and no bundled entry either.
+function conflictingKeys(api) {
+  const candidates = candidatesOf(api);
+  return [...candidates.keys()].filter((key) => !candidates.get(key).every((limits) => sameLimits(limits, candidates.get(key)[0]))).sort();
+}
+
+// Projects a models.dev api.json payload onto the catalog shape. A key that first-party providers give
+// different limits is left out, so an endpoint-specific number is never guessed.
+function trimModelsDevCatalog(api, fetchedAt, source = MODELS_DEV_URL) {
+  const candidates = candidatesOf(api);
   const models = {};
   for (const key of [...candidates.keys()].sort()) {
     const list = candidates.get(key);
@@ -241,12 +253,42 @@ async function refreshCatalog({ stateDir, url = MODELS_DEV_URL, fetchImpl = fetc
     const count = Object.keys(projected.models).length;
     if (count === 0) throw new Error('the model registry payload has no usable models');
     // A partial or degraded payload must not drop the models it does not list: the bundled entries stay under the payload's own.
-    const merged = { ...projected, models: { ...readBundledSnapshot().models, ...projected.models } };
+    // A key that the payload's providers disagree on loses its bundled entry too, so no stale limit survives.
+    const bundled = { ...readBundledSnapshot().models };
+    for (const key of conflictingKeys(got.api)) delete bundled[key];
+    const merged = { ...projected, models: { ...bundled, ...projected.models } };
     writeCacheAtomic(file, { ...merged, etag: got.etag ?? undefined });
     return { status: 'updated', models: count };
   } catch (error) {
+    recordFailedAttempt(stateDir, now);
     return { status: 'failed', reason: error.message };
   }
+}
+
+// Where a failed refresh is stamped. The launch does not start another refresh within the interval after a failure.
+const attemptFile = (stateDir) => join(stateDir, 'catalog', 'refresh-attempt.json');
+
+// Stamps a failed refresh. A stamp that cannot be written costs only the throttle, never the refresh result.
+function recordFailedAttempt(stateDir, now) {
+  try {
+    writeCacheAtomic(attemptFile(stateDir), { failedAt: new Date(now).toISOString() });
+  } catch {
+    // The throttle is a hint only.
+  }
+}
+
+// True when a refresh failed less than REFRESH_INTERVAL_MS before now.
+function failedRecently(stateDir, now) {
+  const failed = readJson(attemptFile(stateDir));
+  return failed !== null && typeof failed.failedAt === 'string' && now - Date.parse(failed.failedAt) < REFRESH_INTERVAL_MS;
+}
+
+// The variables of the detached refresh: its own, and the proxy settings that fetch reads (fetch takes a proxy only with NODE_USE_ENV_PROXY).
+const REFRESH_ENV = Object.freeze(['PATH', 'HOME', 'NODE_EXTRA_CA_CERTS', 'NODE_USE_ENV_PROXY', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy']);
+function refreshEnvOf(env) {
+  const out = {};
+  for (const name of REFRESH_ENV) if (env[name] !== undefined) out[name] = env[name];
+  return out;
 }
 
 // ---- Provider catalog -----------------------------------------------------------------------------------------------------
@@ -472,14 +514,14 @@ async function refreshProviderCatalogLogged(stateDir, url) {
 }
 
 // Starts the refresh in a detached child process that outlives the launcher. Nothing starts unless a switch is on: the models
-// refresh (both models switches) or the provider refresh (the address and OMC_PROVIDER_CATALOG_AUTO_UPDATE=1). Returns whether a
-// child was started.
+// refresh (both models switches) or the provider refresh (the address and OMC_PROVIDER_CATALOG_AUTO_UPDATE=1). The models refresh
+// also stays off within the interval after a failed one. Returns whether a child was started.
 function startCatalogRefresh(env, stateDir) {
-  const models = refreshEnabled(env);
+  const models = refreshEnabled(env) && !failedRecently(stateDir, Date.now());
   const providers = providerRefreshEnabled(env);
   if (!models && !providers) return false;
   const tasks = [...(models ? ['models'] : []), ...(providers ? ['providers'] : [])];
-  const childEnv = { PATH: env.PATH, HOME: env.HOME, HTTPS_PROXY: env.HTTPS_PROXY, https_proxy: env.https_proxy, NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS };
+  const childEnv = refreshEnvOf(env);
   if (providers) childEnv.OMC_PROVIDER_CATALOG_URL = env.OMC_PROVIDER_CATALOG_URL;
   const child = spawn(process.execPath, [__filename, stateDir, ...tasks], { detached: true, stdio: 'ignore', env: childEnv });
   child.on('error', () => {});
@@ -522,6 +564,8 @@ module.exports = {
   providerRefreshEnabled,
   isHttpsUrl,
   startCatalogRefresh,
+  conflictingKeys,
+  refreshEnvOf,
 };
 
 // Detached refresh entry point: node model-catalog.cjs <stateDir> <models|providers>... Only startCatalogRefresh runs it.
