@@ -20,8 +20,13 @@ const DEFAULT_BASE = 'origin/HEAD';
 // A hung git (a fsmonitor, a slow mount) must not stall the hook that waits for this gate. The timeout is a read failure, so the call is denied.
 const GIT_TIMEOUT_MS = 5000;
 const SETTINGS_PATHSPEC = ':(top,glob)**/.claude/settings*.json';
-// Words that run the word after them: env, command, sudo, nohup and time, with their own options and NAME=value arguments.
-const WRAPPERS = new Set(['env', 'command', 'sudo', 'nohup', 'time']);
+// Words that run the word after them: env, command, sudo, nohup, time, exec and nice, with their own options and NAME=value arguments.
+const WRAPPERS = new Set(['env', 'command', 'sudo', 'nohup', 'time', 'exec', 'nice']);
+// The options of a wrapper that take their value in the next word: nice -n N and exec -a NAME. The value is skipped with the option.
+const WRAPPER_VALUE_OPTIONS = new Map([
+  ['nice', new Set(['-n', '--adjustment'])],
+  ['exec', new Set(['-a'])],
+]);
 const ASSIGNMENT = /^[A-Za-z_]\w*=/;
 // The duration word of timeout(1), skipped so that the command after it is read.
 const DURATION = /^\d+(\.\d+)?[smhd]?$/;
@@ -91,7 +96,9 @@ function commandIndex(words) {
   let start = 0;
   while (start < words.length) {
     const word = words[start];
-    if (WRAPPERS.has(word) || ASSIGNMENT.test(word) || word.startsWith('-')) {
+    if (start > 0 && WRAPPER_VALUE_OPTIONS.get(words[start - 1])?.has(word)) {
+      start += 2;
+    } else if (WRAPPERS.has(word) || ASSIGNMENT.test(word) || word.startsWith('-')) {
       start += 1;
     } else if (word === 'timeout') {
       start += 1;

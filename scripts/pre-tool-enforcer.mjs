@@ -3791,7 +3791,7 @@ async function main() {
 
     // Opt-in PR authority gate (OMC_PR_AUTHORITY_GATE=1): gh pr create is refused while the branch adds an allow rule or a hook to the
     // settings files. Fail-open on an error in the gate itself, as the shell checks above.
-    if (process.env.OMC_PR_AUTHORITY_GATE === '1' && toolName === 'Bash') {
+    if (process.env.OMC_PR_AUTHORITY_GATE === '1' && (toolName === 'Bash' || toolName === 'PowerShell')) {
       try {
         const { evaluatePrAuthorityGate } = await import('./lib/pr-authority-gate.mjs');
         const bashInput = data.toolInput || data.tool_input || {};

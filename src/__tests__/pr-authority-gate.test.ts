@@ -210,10 +210,10 @@ function hookEnv(gate: string | null): NodeJS.ProcessEnv {
   return env;
 }
 
-function callBash(command: string, cwd: string, gate: string | null = '1') {
+function callBash(command: string, cwd: string, gate: string | null = '1', tool: 'Bash' | 'PowerShell' = 'Bash') {
   const payload = {
     hook_event_name: 'PreToolUse',
-    tool_name: 'Bash',
+    tool_name: tool,
     tool_input: { command },
     session_id: 'ses-pr-authority',
     tool_use_id: `t-${Math.random().toString(36).slice(2, 8)}`,
@@ -320,6 +320,45 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(result)).toBe('deny');
     expect(reasonOf(result)).toContain('.claude/settings.json at HEAD is not valid JSON');
     expect(reasonOf(result)).toContain('OMC_PR_AUTHORITY_ACK=1');
+  });
+
+  it('keeps the ACK to the command it is in front of: a second gh pr create without it is still checked', () => {
+    expect(decisionOf(callBash('OMC_PR_AUTHORITY_ACK=1 gh pr create --fill && gh pr create --base main --fill', widenRepo))).toBe('deny');
+  });
+
+  it('reads gh pr create behind exec, nice, nohup and time, and skips the value of nice -n and exec -a', () => {
+    for (const command of [
+      'exec gh pr create --fill',
+      'exec -a name gh pr create --fill',
+      'nice gh pr create --fill',
+      'nice -n 5 gh pr create --fill',
+      'nice --adjustment=5 gh pr create --fill',
+      'nohup gh pr create --fill',
+      'time gh pr create --fill',
+    ]) {
+      expect(decisionOf(callBash(command, widenRepo)), command).toBe('deny');
+    }
+  });
+
+  it('refuses gh pr create in a PowerShell call as in a Bash call', () => {
+    expect(decisionOf(callBash('gh pr create --fill', widenRepo, '1', 'PowerShell'))).toBe('deny');
+    expect(decisionOf(callBash('gh pr create --fill', tidyRepo, '1', 'PowerShell'))).toBe('allow');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses when git fails to read the settings blob at HEAD with an error other than a missing file', () => {
+    // A git that fails only on cat-file: the blob cannot be read while the tree still lists the file.
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const shimDir = mkdtempSync(join(tmp, 'git-shim-'));
+    writeFileSync(join(shimDir, 'git'), `#!/bin/sh\ncase " $* " in *" cat-file "*) echo "fatal: simulated read failure" >&2; exit 128 ;; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${shimDir}:${savedPath}`;
+    try {
+      const result = callBash('gh pr create --fill', widenRepo);
+      expect(decisionOf(result)).toBe('deny');
+      expect(reasonOf(result)).toContain('The git state for gh pr create cannot be read');
+    } finally {
+      process.env.PATH = savedPath;
+    }
   });
 
   it('refuses a new settings.local.json with an allow entry', () => {
