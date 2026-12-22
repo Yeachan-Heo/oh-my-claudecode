@@ -6,12 +6,19 @@
 | 2 | allowed | asks on every call (native ask rule, also under bypassPermissions) | denied | refused | Send on behalf, one approval per message |
 | 3 | allowed | allowed without a question | denied | refused | Scheduled work under standing orders |
 
-Level 3 requires all of: at least one hard block, `audit: true`, `.omc/standing-orders.md`, and no sandbox finding in `.omc/policy.jsonc`. `omc delegate check` reports which of these are missing.
+Level 3 requires all of: at least one hard block, `audit: true`, `.omc/standing-orders.md`, the sandbox enabled, `OMC_DELEGATE=1`, and no sandbox finding in `.omc/policy.jsonc`. `omc delegate check` reports which of these are missing.
 
-## Examples
+## Scopes per level
 
-Google Workspace: give the service account only `gmail.readonly` for level 1 and `gmail.send` for levels 2 and 3, with domain-wide delegation limited to those scopes. Read tools: `mcp__<server>__search*`. Send tools: `mcp__<server>__send*`.
+Grant only these at the provider. Admin has no scope at any level.
 
-Microsoft 365: grant `Mail.Read` only with an application access policy restricted to the delegate mailbox, and send-on-behalf only where the principal grants it. Set the tool patterns to match the MCP server's names.
+Google Workspace (Gmail API):
+- Level 1: `gmail.readonly`. Drafts need `gmail.compose`, which also sends.
+- Levels 2 and 3: `gmail.readonly` and `gmail.send`. Drafts need `gmail.compose`, which also sends.
 
-The account scope is set at the provider; OMC enforces the level only inside Claude Code sessions.
+Microsoft 365 (Graph):
+- Level 1: `Mail.Read`. Drafts need `Mail.ReadWrite`, which does not send.
+- Levels 2 and 3: `Mail.Read`, `Mail.ReadWrite` for drafts, and `Mail.Send`.
+- Application permissions reach every mailbox unless an application access policy limits them to the delegate mailbox.
+
+Where a level holds `gmail.compose`, the account can send, so only the guard and the rules stop it. OMC enforces the level only inside Claude Code sessions.
