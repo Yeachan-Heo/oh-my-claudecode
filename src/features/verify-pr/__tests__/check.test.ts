@@ -31,6 +31,11 @@ function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
+/** The first line of report.md: the verdict, the counts of assertions.json and the head the round checked. */
+function reportText(verdict: string, counts: { pass: number; fail: number; total: number }, head: string): string {
+  return `PR 7 round 1 verification — **Verdict: ${verdict}** — ${counts.pass}/${counts.total} scripted assertions passed, ${counts.fail} failed. Verified head: \`${head}\`\n`;
+}
+
 /** Writes a round the way prepare, start and the reviewer would, and returns the host-held context. */
 function writeRound(options: RoundOptions = {}) {
   const mode = options.mode ?? 'host';
@@ -55,10 +60,7 @@ function writeRound(options: RoundOptions = {}) {
   const verdict = options.verdict ?? 'merge-ready';
   const counts = options.assertions ?? { pass: 1, fail: 0, total: 1 };
   writeFileSync(join(roundDir, 'verdict.txt'), `${verdict}\n`);
-  writeFileSync(
-    join(roundDir, 'report.md'),
-    `PR 7 round 1 verification — **Verdict: ${verdict}** — ${counts.pass}/${counts.total} scripted assertions passed, ${counts.fail} failed. Verified head: \`${HEAD}\`\n`,
-  );
+  writeFileSync(join(roundDir, 'report.md'), reportText(verdict, counts, HEAD));
   writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify(counts));
   if (mode === 'container') {
     writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify({ mode: 'container', detail: 'boundary-gate.json' }));
@@ -94,6 +96,8 @@ function writeCommitRound(mutations: { productionCommits: string[] }) {
   const context = JSON.parse(readFileSync(fixture.contextPath, 'utf8'));
   // prepare lists base..head before any PR code runs; the context carries that list.
   writeFileSync(fixture.contextPath, JSON.stringify({ ...context, baseSha, headSha, productionCommits: [headSha] }, null, 2));
+  // The round checked the clone's head, so its report names that commit, not the placeholder HEAD of writeRound.
+  writeFileSync(join(fixture.roundDir, 'report.md'), reportText('merge-ready', { pass: 1, fail: 0, total: 1 }, headSha));
   writeFileSync(join(fixture.roundDir, 'mutations.json'), JSON.stringify({
     coverageClaim: 'per-commit',
     productionCommits: mutations.productionCommits,
@@ -197,7 +201,9 @@ describe('verify-pr checker', () => {
 
   it('refuses per-commit coverage that omits a production commit of base..head', () => {
     const fixture = writeCommitRound({ productionCommits: [] });
-    expect(check(fixture).code).toBe(1);
+    const result = check(fixture);
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('productionCommits does not match git log --no-merges base..head');
   });
 
   it('takes the commit list from the host-held context, not from refs the PR clone can replace', () => {
@@ -205,7 +211,9 @@ describe('verify-pr checker', () => {
     writeFileSync(join(fixture.roundDir, 'mutations.json'), JSON.stringify({ coverageClaim: 'per-commit', productionCommits: [], rows: [] }));
     // A replace ref written by PR code in the clone would make `git log base..head` list nothing.
     execFileSync('git', ['-C', join(fixture.roundDir, 'clone'), 'update-ref', `refs/replace/${fixture.headSha}`, fixture.baseSha]);
-    expect(check(fixture).code).toBe(1);
+    const result = check(fixture);
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('productionCommits does not match git log --no-merges base..head');
   });
 
   it.each<[string, unknown]>([
@@ -230,7 +238,9 @@ describe('verify-pr checker', () => {
       productionCommits: [fixture.headSha, 'e'.repeat(40)],
       rows: [{ commit: fixture.headSha, mutation: 'm1', caught: true }],
     }));
-    expect(check(fixture).code).toBe(1);
+    const result = check(fixture);
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('productionCommits does not match git log --no-merges base..head');
   });
 
   it('refuses a mutation row that names a commit outside base..head', () => {
