@@ -158,6 +158,15 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(pinned.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
   });
 
+  it('(U8c) a config directory that names the default with a trailing separator sets no CLAUDE_CONFIG_DIR', () => {
+    const f = fixture({ transport: 'process' });
+    for (const named of ['~/.claude/', `${f.home}/.claude/`]) {
+      const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: named });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
+    }
+  });
+
   it('(U9) a user settings file that sets a provider switch refuses the process resume: exit 2, claude not called', () => {
     const f = fixture({ transport: 'process' });
     mkdirSync(join(f.home, '.claude'), { recursive: true });
@@ -175,6 +184,42 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt']);
     expect(r.status, r.stderr).toBe(0);
     expect(r.called).toBe(true);
+  });
+
+  it('(U8g) gateway start with neither variable: the child gets no CLAUDE_CONFIG_DIR, so Claude Code reads ~/.claude.json', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', '--settings', f.original, 'prompt'], { CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: undefined });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
+      expect(r.env.OMC_CLAUDE_CONFIG_DIR).toBe(join(f.home, '.claude'));
+    } finally {
+      try { process.kill(stub.pid); } catch { /* already ended */ }
+    }
+  });
+
+  it('(U9c) a --settings file that starts with a byte order mark is read as its JSON: an apiKeyHelper in it still refuses', () => {
+    const f = fixture();
+    writeFileSync(f.original, `\uFEFF${json({ apiKeyHelper: '/usr/bin/true', env: {} })}`);
+    const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/apiKeyHelper/);
+    expect(r.stderr).not.toMatch(/not valid JSON/);
+  });
+
+  it('(U9d) a --settings file that starts with a byte order mark is read as its JSON: the gateway start goes on', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      writeFileSync(f.original, `\uFEFF${json({ env: { SESSION_ROLE: 'lane' } })}`);
+      const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+    } finally {
+      try { process.kill(stub.pid); } catch { /* already ended */ }
+    }
   });
 
   it('(U2b) gateway start with a custom CLAUDE_CONFIG_DIR: the child gets OMC_CLAUDE_CONFIG_DIR with that directory', async () => {

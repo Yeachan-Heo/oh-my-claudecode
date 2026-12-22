@@ -80,10 +80,11 @@ if (resume.account !== null) {
 }
 
 // The settings object of a JSON text; `label` names the source in the refusal.
+// A byte order mark (Windows editors) is no part of the JSON, for the user settings file and for the --settings file alike.
 function parseSettingsObject(text, label) {
   let data;
   try {
-    data = JSON.parse(text);
+    data = JSON.parse(text.replace(/^\uFEFF/, ''));
   } catch {
     fail(2, `${label} is not valid JSON; start aborted`);
   }

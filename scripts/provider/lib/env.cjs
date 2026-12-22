@@ -4,7 +4,7 @@
 // away from processes that must use the default provider, and the allow-list that
 // builds a worker's environment from scratch.
 
-const { isAbsolute, join } = require('node:path');
+const { isAbsolute, join, normalize, parse } = require('node:path');
 const { ADVISOR_EVENTS } = require('./vocab.cjs');
 
 const CREDENTIAL_ENV = Object.freeze(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']);
@@ -259,9 +259,16 @@ function withoutVariables(env, names) {
 // OMC_CLAUDE_CONFIG_DIR names a directory: Claude Code reads <dir>/.claude.json, while the default ~/.claude reads ~/.claude/.claude.json once the variable
 // is set, which loses the user's MCP servers and project trust. So the default that no variable names is left unset, and so is the default that only
 // OMC_CLAUDE_CONFIG_DIR names.
+// `dir` normalized, without a trailing separator, so one directory compares equal however it is written (a root stays as it is).
+function withoutTrailingSeparator(dir) {
+  const normal = normalize(dir);
+  const root = parse(normal).root;
+  return normal.length > root.length && /[\\/]$/.test(normal) ? normal.slice(0, -1) : normal;
+}
+
 function claudeConfigDirEnvOf(env, home) {
   const configDir = configDirOf(env, home);
-  if ((env.CLAUDE_CONFIG_DIR ?? '').trim() === '' && configDir === join(home, '.claude')) return {};
+  if ((env.CLAUDE_CONFIG_DIR ?? '').trim() === '' && withoutTrailingSeparator(configDir) === withoutTrailingSeparator(join(home, '.claude'))) return {};
   return { CLAUDE_CONFIG_DIR: configDir };
 }
 
