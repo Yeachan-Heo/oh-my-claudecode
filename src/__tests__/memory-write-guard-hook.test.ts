@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -37,8 +37,7 @@ describe('memory-write-guard hook (native memory files)', () => {
 
   const memoryFile = (name: string) => join(home, '.claude', 'projects', 'x', 'memory', name);
 
-  function writeDeploySchedulePage() {
-    const pageDir = join(root, '.omc', 'wiki');
+  function writeDeploySchedulePage(pageDir = join(root, '.omc', 'wiki')) {
     mkdirSync(pageDir, { recursive: true });
     writeFileSync(join(pageDir, 'deploy-schedule.md'), [
       '---',
@@ -62,6 +61,8 @@ describe('memory-write-guard hook (native memory files)', () => {
 
   function run(payload: unknown, guard = '1', extraEnv: NodeJS.ProcessEnv = {}, script = SCRIPT) {
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...extraEnv };
+    // An extra variable set to undefined is removed, so a test can run the hook without it.
+    for (const [key, value] of Object.entries(extraEnv)) if (value === undefined) delete env[key];
     if (guard === '1') env.OMC_MEMORY_GUARD = '1';
     else delete env.OMC_MEMORY_GUARD;
     const stdout = execFileSync(process.execPath, [script], {
@@ -123,20 +124,23 @@ describe('memory-write-guard hook (native memory files)', () => {
   });
 
   it('suppresses the ask for a pair allowed under OMC_STATE_DIR', () => {
-    writeDeploySchedulePage();
     const stateDir = mkdtempSync(join(tmpdir(), 'memory-write-guard-allow-'));
     try {
-      const memoryDir = join(getOmcRoot(root, { OMC_STATE_DIR: stateDir }), 'memory');
+      const stateRoot = getOmcRoot(root, { OMC_STATE_DIR: stateDir });
+      writeDeploySchedulePage(join(stateRoot, 'wiki'));
+      const write = {
+        tool_name: 'Write',
+        tool_input: { file_path: memoryFile('a.md'), content: DEPLOY_PLAN },
+      };
+      // Before the pair is allowed the write asks, so the allowlist is what suppresses the ask.
+      expect(run(write, '1', { OMC_STATE_DIR: stateDir })).toMatchObject({ permissionDecision: 'ask' });
+
+      const memoryDir = join(stateRoot, 'memory');
       mkdirSync(memoryDir, { recursive: true });
       const [a, b] = [DEPLOY_PLAN, DEPLOY_SCHEDULE].map(text => createHash('sha256').update(text).digest('hex')).sort();
       writeFileSync(join(memoryDir, 'conflict-allowlist.json'), JSON.stringify([{ a, b, at: new Date().toISOString() }]));
 
-      const output = run({
-        tool_name: 'Write',
-        tool_input: { file_path: memoryFile('a.md'), content: DEPLOY_PLAN },
-      }, '1', { OMC_STATE_DIR: stateDir });
-
-      expect(output).toBeNull();
+      expect(run(write, '1', { OMC_STATE_DIR: stateDir })).toBeNull();
     } finally {
       rmSync(stateDir, { recursive: true, force: true });
     }
@@ -201,6 +205,7 @@ describe('memory-write-guard hook (native memory files)', () => {
       copyFileSync(SCRIPT, join(copy, 'scripts', 'memory-write-guard.mjs'));
       copyFileSync(join(process.cwd(), 'scripts', 'lib', 'stdin.mjs'), join(copy, 'scripts', 'lib', 'stdin.mjs'));
       copyFileSync(join(process.cwd(), 'scripts', 'lib', 'windows-search.mjs'), join(copy, 'scripts', 'lib', 'windows-search.mjs'));
+      copyFileSync(join(process.cwd(), 'scripts', 'lib', 'config-dir.mjs'), join(copy, 'scripts', 'lib', 'config-dir.mjs'));
 
       const output = run({
         tool_name: 'Write',
@@ -211,6 +216,66 @@ describe('memory-write-guard hook (native memory files)', () => {
     } finally {
       rmSync(copy, { recursive: true, force: true });
     }
+  });
+
+  it('says nothing for text identical to a wiki page, whatever the file is named', () => {
+    writeDeploySchedulePage();
+
+    const output = run({
+      tool_name: 'Write',
+      tool_input: { file_path: memoryFile('a.md'), content: DEPLOY_SCHEDULE },
+    });
+
+    expect(output).toBeNull();
+  });
+
+  it('loads the dist modules from a directory name that is not a valid bare import path', () => {
+    // In a bare import specifier '#' starts a URL fragment, so the directory name is cut short and the import fails.
+    // A file URL keeps the whole path, the same way it handles a Windows drive path. This test fails if the hook imports bare paths.
+    writeDeploySchedulePage();
+    const copy = mkdtempSync(join(tmpdir(), 'memory-write-guard-hash-'));
+    try {
+      const hashed = join(copy, 'a#b');
+      mkdirSync(join(hashed, 'scripts', 'lib'), { recursive: true });
+      copyFileSync(SCRIPT, join(hashed, 'scripts', 'memory-write-guard.mjs'));
+      for (const file of ['stdin.mjs', 'windows-search.mjs', 'config-dir.mjs']) {
+        copyFileSync(join(process.cwd(), 'scripts', 'lib', file), join(hashed, 'scripts', 'lib', file));
+      }
+      symlinkSync(join(process.cwd(), 'dist'), join(hashed, 'dist'), 'dir');
+
+      const output = run({
+        tool_name: 'Write',
+        tool_input: { file_path: memoryFile('a.md'), content: DEPLOY_PLAN },
+      }, '1', {}, join(hashed, 'scripts', 'memory-write-guard.mjs'));
+
+      expect(output).toMatchObject({ permissionDecision: 'ask' });
+    } finally {
+      rmSync(copy, { recursive: true, force: true });
+    }
+  });
+
+  it('expands ~ in CLAUDE_CONFIG_DIR as the rest of the repo does', () => {
+    const output = run({
+      tool_name: 'Write',
+      tool_input: { file_path: join(home, 'cfg', 'projects', 'x', 'memory', 'a.md'), content: 'Set api_key=abc for the deploy' },
+    }, '1', { CLAUDE_CONFIG_DIR: '~/cfg' });
+
+    expect(output).toMatchObject({ permissionDecision: 'deny' });
+  });
+
+  it('finds the native memory directory under the user home when HOME and CLAUDE_CONFIG_DIR are unset', () => {
+    // The hook takes the home directory from os.homedir(), which reads the passwd entry when HOME is unset.
+    const userHome = execFileSync(process.execPath, ['-p', 'require("os").homedir()'], {
+      env: Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'HOME' && key !== 'CLAUDE_CONFIG_DIR')),
+      encoding: 'utf-8',
+    }).trim();
+
+    const output = run({
+      tool_name: 'Write',
+      tool_input: { file_path: join(userHome, '.claude', 'projects', 'x', 'memory', 'a.md'), content: 'Set api_key=abc for the deploy' },
+    }, '1', { HOME: undefined, CLAUDE_CONFIG_DIR: undefined });
+
+    expect(output).toMatchObject({ permissionDecision: 'deny' });
   });
 
   it('says nothing for a file outside the memory directories', () => {

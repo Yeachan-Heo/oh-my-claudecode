@@ -17,8 +17,9 @@
 import { createHash } from 'crypto';
 import { readFileSync, existsSync } from 'fs';
 import { join, resolve, sep, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
+import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -69,10 +70,12 @@ function blacklistMatch(entries, text) {
 
 async function loadCore() {
   const distRoot = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
-  const config = await import(join(distRoot, 'lib', 'memory-guard', 'config.js'));
-  const verdict = await import(join(distRoot, 'lib', 'memory-guard', 'verdict.js'));
-  const wiki = await import(join(distRoot, 'hooks', 'wiki', 'storage.js'));
-  const paths = await import(join(distRoot, 'lib', 'worktree-paths.js'));
+  // Imported by file URL: a bare path such as C:\... or one containing '#' is not a valid import specifier.
+  const load = (...parts) => import(pathToFileURL(join(distRoot, ...parts)).href);
+  const config = await load('lib', 'memory-guard', 'config.js');
+  const verdict = await load('lib', 'memory-guard', 'verdict.js');
+  const wiki = await load('hooks', 'wiki', 'storage.js');
+  const paths = await load('lib', 'worktree-paths.js');
   return { config, verdict, wiki, paths };
 }
 
@@ -87,7 +90,7 @@ async function main() {
   }
   if (!payload || !MEMORY_TOOLS.has(payload.tool_name)) process.exit(0);
 
-  const configDir = process.env.CLAUDE_CONFIG_DIR || (process.env.HOME ? join(process.env.HOME, '.claude') : '');
+  const configDir = getClaudeConfigDir();
   const filePath = payload.tool_input?.file_path;
   if (!isNativeMemoryPath(filePath, configDir)) process.exit(0);
 
@@ -135,12 +138,13 @@ async function main() {
   }));
   const allowed = allowedPairHashes(omcRoot);
   for (const text of texts) {
+    // The file name is not written text, so it is not the title of the write.
     const judgement = verdict.judgeWrite(
-      { kind: 'note', title: basename(filePath), text, tags: [] },
+      { kind: 'note', title: '', text, tags: [] },
       candidates.filter(candidate => !allowed.has(pairKey(text, candidate.text))),
     );
     if (judgement.verdict === 'conflict') {
-      emit('ask', `Memory guard: this write conflicts with ${judgement.with.join(', ')}. Confirm the write or resolve the conflict with memory_conflicts.`);
+      emit('ask', `Memory guard: this write conflicts with ${judgement.with.join(', ')}. Confirm the write, or correct the wiki page it conflicts with.`);
       process.exit(0);
     }
   }
@@ -172,10 +176,6 @@ function pairKey(a, b) {
   const ha = createHash('sha256').update(a).digest('hex');
   const hb = createHash('sha256').update(b).digest('hex');
   return ha < hb ? `${ha}|${hb}` : `${hb}|${ha}`;
-}
-
-function basename(path) {
-  return String(path).split(sep).pop();
 }
 
 function emit(permissionDecision, permissionDecisionReason) {
