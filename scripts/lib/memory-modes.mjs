@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getOmcConfigDir } from './config-dir.mjs';
-import { resolveOmcStateRoot } from './state-root.mjs';
+import { projectOmcDir, resolveOmcStateRoot } from './state-root.mjs';
 
 const BUILTIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'templates', 'memory-modes');
 const LANGUAGES = 'languages';
@@ -110,7 +110,7 @@ function projectModeId(cwd, log) {
   const home = resolve(homedir());
   for (const dir of projectDirs(cwd)) {
     if (resolve(dir) === home) continue;
-    const file = join(dir, '.omc', 'memory-mode.json');
+    const file = join(projectOmcDir(dir), 'memory-mode.json');
     if (!existsSync(file)) continue;
     let parsed;
     try {

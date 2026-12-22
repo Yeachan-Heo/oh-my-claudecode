@@ -270,6 +270,17 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
 }
 
 /**
+ * The `.omc` folder of a project directory, the folder that holds the committable project files (docs/CLAUDE.md).
+ * It ignores OMC_STATE_DIR and keeps a project without git in its own directory, unlike resolveOmcStateRoot.
+ *
+ * @param {string} project - Project directory
+ * @returns {string} The `.omc` folder of the project
+ */
+export function projectOmcDir(project) {
+  return join(resolve(project), '.omc');
+}
+
+/**
  * The project-scoped skills directory `<project>/.omc/skills`, the committable exception to the state root (docs/CLAUDE.md).
  * It ignores OMC_STATE_DIR and keeps a project without git in its own directory, unlike resolveOmcStateRoot.
  *
@@ -277,7 +288,7 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
  * @returns {string} The skills directory of the project
  */
 export function projectSkillsDir(project) {
-  return join(resolve(project), '.omc', 'skills');
+  return join(projectOmcDir(project), 'skills');
 }
 
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
