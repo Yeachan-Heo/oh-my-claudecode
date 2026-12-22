@@ -2,12 +2,12 @@ import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { LOG_FILE, SCOPES, decideCatalogPolicy, evaluateToolPolicies, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
+import { LOG_FILE, SCOPES, decideCatalogPolicy, evaluateToolPolicies, isPackPolicyName, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { POLICIES, bashPipelines, maskArgv } from "../../../scripts/lib/tool-policy-catalog.mjs";
 import { searchSessionHistory } from "../../features/session-history-search/index.js";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { policyTimeoutMs, testPolicyFile, trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
+import { packPolicyState, policyTimeoutMs, testPolicyFile, trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { addPack, removePack, showPack } from "../../../scripts/lib/tool-policy-packs.mjs";
 // @ts-expect-error the state root resolver is a standalone hook-safe JavaScript module
@@ -42,6 +42,12 @@ export function toolPolicyList(ctx: ToolPolicyContext): number {
   const config = loadToolPolicyConfig(ctx.cwd, homeOf(ctx));
   for (const policy of policies) {
     out(`${config.enabled.has(policy.name) ? "on " : "off"}  ${policy.name}  (${policy.category}; ${policy.tools.join(", ")})`);
+  }
+  // The enabled pack policies, with whether their file is ready: one that is not ready denies its declared tools under enforce mode.
+  for (const name of [...config.enabled].filter(isPackPolicyName).sort()) {
+    const { state, tools } = packPolicyState(name, homeOf(ctx)) as { state: string; tools: string[] };
+    const ready = state === "ok" ? "ready" : state === "missing" ? "not in its pack manifest" : "file missing or checksum mismatch";
+    out(`on  ${name}  (pack policy; ${tools.join(", ") || "no tools"}; ${ready})`);
   }
   return 0;
 }
@@ -114,8 +120,9 @@ export async function toolPolicyPackAdd(source: string, options: PackAddOptions,
       policies: options.policies ?? [],
       categories: options.categories ?? [],
       sha256Pin: options.sha256,
-    })) as { name: string; enabled: string[] };
+    })) as { name: string; enabled: string[]; removed: string[] };
     out(`added pack ${result.name}; enabled: ${result.enabled.join(", ") || "none"}`);
+    if (result.removed.length > 0) out(`removed, the pack no longer has them: ${result.removed.join(", ")}`);
     return 0;
   } catch (error) {
     out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);

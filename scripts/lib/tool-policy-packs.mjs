@@ -10,6 +10,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { homedir, tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { gunzipSync } from 'zlib';
 import { packFilePath, packsRoot, readJsonObject, readSums, sha256 } from './tool-policy-custom.mjs';
 import { SCOPES, scopePath, setPolicyEnabled } from './tool-policy.mjs';
 
@@ -106,6 +107,10 @@ function checkMinVersion(manifest) {
 // What `add` enables: with --all every policy; with --policy or --category the named policies and those of the categories; otherwise
 // the policies the manifest marks safeUnattended.
 function selectPolicies(available, { all, policies: wanted, categories }) {
+  const known = new Set(available.map((policy) => policy.category));
+  for (const category of categories) {
+    if (!known.has(category)) throw new Error(`the pack has no category ${category}`);
+  }
   if (all) return available;
   for (const name of wanted) {
     if (!available.some((policy) => policy.name === name)) throw new Error(`the pack has no policy ${name}`);
@@ -125,21 +130,33 @@ function installPack(dir, name, home) {
   renameSync(staging, target);
 }
 
-// Removes the enabled entries of one pack from every switch file, so that a pack's policies are enabled only by its last add.
-function disablePackPolicies(name, { cwd, home }) {
+// Removes the enabled entries of one pack from every switch file where they are, except the names in keep (the policies its manifest
+// still has, which keep their scope). An empty keep removes every entry of the pack. Resolves to the names removed.
+function dropPackPolicies(name, keep, { cwd, home }) {
+  const removed = new Set();
   for (const scope of SCOPES) {
     const path = scopePath(scope, cwd, home);
     const data = readJsonObject(path);
     if (data === null || !Array.isArray(data.enabledPolicies)) continue;
-    const kept = data.enabledPolicies.filter((item) => !(typeof item === 'string' && item.startsWith(`${name}/`)));
+    const isDropped = (item) => typeof item === 'string' && item.startsWith(`${name}/`) && !keep.has(item);
+    const kept = data.enabledPolicies.filter((item) => !isDropped(item));
     if (kept.length === data.enabledPolicies.length) continue;
+    for (const item of data.enabledPolicies) if (isDropped(item)) removed.add(item);
     writeFileSync(path, `${JSON.stringify({ ...data, enabledPolicies: kept }, null, 2)}\n`);
   }
+  return [...removed];
 }
 
 // The members of an archive, checked before anything is extracted: regular files and directories only, names that are relative and
-// have no '..', and a total size within the cap. The names and the types come from two listings in the same order.
+// have no '..'. The size cap counts the unpacked tar stream, read from the gzip itself, so it holds whatever the tar listing prints.
+// The names and the types come from two listings in the same order.
 function checkArchive(archive) {
+  try {
+    gunzipSync(readFileSync(archive), { maxOutputLength: MAX_ARCHIVE_BYTES });
+  } catch (error) {
+    if (error?.code === 'ERR_BUFFER_TOO_LARGE') throw new Error(`archive ${basename(archive)} unpacks to more than ${MAX_ARCHIVE_BYTES} bytes`);
+    throw new Error(`cannot read ${basename(archive)}: ${error instanceof Error ? error.message : String(error)}`);
+  }
   const names = spawnSync('tar', ['-tzf', archive]);
   const entries = spawnSync('tar', ['-tvzf', archive]);
   if (names.status !== 0 || entries.status !== 0) throw new Error(`cannot list ${basename(archive)}: ${String(names.stderr)}`);
@@ -149,14 +166,11 @@ function checkArchive(archive) {
       throw new Error(`archive member ${name} is an absolute path or has ..; an archive may hold regular files and directories inside its root`);
     }
   }
-  let total = 0;
   String(entries.stdout).split('\n').filter(Boolean).forEach((line, index) => {
     if (line[0] !== '-' && line[0] !== 'd') {
       throw new Error(`${memberNames[index] ?? line} is a link or a special file; an archive may hold regular files and directories only`);
     }
-    total += Number(/^\S+\s+\S+\s+(\d+)\s/.exec(line)?.[1] ?? 0);
   });
-  if (total > MAX_ARCHIVE_BYTES) throw new Error(`archive ${basename(archive)} unpacks to more than ${MAX_ARCHIVE_BYTES} bytes`);
 }
 
 function unpack(archive, into) {
@@ -243,10 +257,12 @@ export async function addPack({
     checkMinVersion(manifest);
     const selected = selectPolicies(manifest.policies, { all, policies, categories });
     installPack(dir, manifest.name, home);
-    disablePackPolicies(manifest.name, { cwd, home });
+    // A re-add keeps the entries of the policies the new manifest still has, in the scope where they are; the ones it dropped are removed.
+    const current = new Set(manifest.policies.map((policy) => `${manifest.name}/${policy.name}`));
+    const removed = dropPackPolicies(manifest.name, current, { cwd, home });
     const enabled = selected.map((policy) => `${manifest.name}/${policy.name}`);
     for (const name of enabled) setPolicyEnabled({ cwd, home, scope: 'user', name, enabled: true });
-    return { name: manifest.name, enabled };
+    return { name: manifest.name, enabled, removed };
   } finally {
     cleanup();
   }
@@ -275,6 +291,6 @@ export function removePack({ name, home = homedir(), cwd = process.cwd() }) {
   const dir = join(packsRoot(home), name);
   if (!existsSync(dir)) throw new Error(`pack ${name} is not installed`);
   rmSync(dir, { recursive: true, force: true });
-  disablePackPolicies(name, { cwd, home });
+  dropPackPolicies(name, new Set(), { cwd, home });
   return { name };
 }

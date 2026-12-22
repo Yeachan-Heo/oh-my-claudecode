@@ -74,6 +74,10 @@ function userSwitch() {
   return JSON.parse(readFileSync(join(home, '.omc', 'tool-policies.json'), 'utf8'));
 }
 
+function projectSwitch() {
+  return JSON.parse(readFileSync(join(project, '.omc', 'tool-policies.json'), 'utf8'));
+}
+
 // A .tar.gz with raw entries, so a test can hold a name or a link that tar itself would not create.
 function rawTarGz(entries) {
   const blocks = [];
@@ -115,6 +119,39 @@ describe('tool policy packs: add', () => {
     expect(result.enabled).toEqual(['demo-pack/no-rm-env']);
     expect(existsSync(join(installedDir(), 'manifest.json'))).toBe(true);
     expect(userSwitch().enabledPolicies).toEqual(['demo-pack/no-rm-env']);
+  });
+
+  it('refuses an archive whose unpacked tar stream is over the cap, and installs nothing', async () => {
+    const archive = join(tmp, 'bomb.tar.gz');
+    writeFileSync(archive, gzipSync(Buffer.alloc(100 * 1024 * 1024 + 1)));
+    await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/unpacks to more than 104857600 bytes/);
+    expect(existsSync(installedDir())).toBe(false);
+  });
+
+  it('a first add keeps the entries of policies the manifest still has, in the scope where they are', async () => {
+    mkdirSync(join(project, '.omc'), { recursive: true });
+    writeFileSync(join(project, '.omc', 'tool-policies.json'), JSON.stringify({ enabledPolicies: ['demo-pack/other'] }));
+    const result = await addPack({ source, home, cwd: project, env: {} });
+    expect(result.removed).toEqual([]);
+    expect(projectSwitch().enabledPolicies).toEqual(['demo-pack/other']);
+    expect(userSwitch().enabledPolicies).toEqual(['demo-pack/no-rm-env']);
+  });
+
+  it('a re-add removes the entries of policies the new manifest dropped, and reports them', async () => {
+    await addPack({ source, home, cwd: project, env: {}, all: true });
+    mkdirSync(join(project, '.omc'), { recursive: true });
+    writeFileSync(join(project, '.omc', 'tool-policies.json'), JSON.stringify({ enabledPolicies: ['demo-pack/other'] }));
+    const v2 = writePackSource(join(tmp, 'v2'), { ...PACK, policies: [PACK.policies[0]] }, { 'no-rm-env.mjs': FILES['no-rm-env.mjs'] });
+    const result = await addPack({ source: v2, home, cwd: project, env: {} });
+    expect(result.enabled).toEqual(['demo-pack/no-rm-env']);
+    expect(result.removed).toEqual(['demo-pack/other']);
+    expect(projectSwitch().enabledPolicies).toEqual([]);
+    expect(userSwitch().enabledPolicies).toEqual(['demo-pack/no-rm-env']);
+  });
+
+  it('refuses a category the pack does not have, before installing anything', async () => {
+    await expect(addPack({ source, home, cwd: project, env: {}, categories: ['destructve'] })).rejects.toThrow(/no category destructve/);
+    expect(existsSync(installedDir())).toBe(false);
   });
 
   it('refuses a policy file that does not match SHA256SUMS and installs nothing', async () => {

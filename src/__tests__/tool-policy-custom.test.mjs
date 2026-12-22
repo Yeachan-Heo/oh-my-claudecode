@@ -96,6 +96,19 @@ const decisionPolicy = (name, decision) => `export default {
 };
 `;
 
+// A trusted policy that prints to stdout and then refuses every Bash call.
+const PRINT_DENY = `export default {
+  name: 'printer',
+  description: 'Prints, then refuses every Bash call.',
+  events: ['PreToolUse'],
+  tools: ['Bash'],
+  fn: () => {
+    console.log('printed-by-policy');
+    return { decision: 'deny', reason: 'printer refuses' };
+  },
+};
+`;
+
 const PACK_MANIFEST = {
   name: 'demo',
   version: '1.0.0',
@@ -362,6 +375,38 @@ describe('installed pack policy: a healthy policy, the manifest tools and a miss
     writeUser({ enabledPolicies: ['demo/guard'] });
     expect(await directCall('ls')).toBeNull();
     expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'demo/guard', decision: 'missing' }));
+  });
+});
+
+describe('custom tool policies: stdout and an unreadable policy directory', () => {
+  it('a policy that prints keeps its text out of stdout, and its deny still counts', async () => {
+    const write = vi.spyOn(process.stdout, 'write');
+    try {
+      trustPolicyFile({ path: writeCustom('printer.mjs', PRINT_DENY), home: homeDir });
+      writeUser({ enabledPolicies: [] });
+      expect(await directCall('ls')).toMatchObject({ decision: 'deny', policy: 'printer' });
+      // The worker's output reaches the parent asynchronously, so give it a turn before reading the spy.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(write.mock.calls.map((call) => String(call[0])).join('')).not.toContain('printed-by-policy');
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('the hook output keeps the decision of a policy that prints', () => {
+    trustPolicyFile({ path: writeCustom('printer.mjs', PRINT_DENY), home: homeDir });
+    writeUser({ enabledPolicies: [] });
+    const result = callTool('Bash', { command: 'ls' });
+    expect(result.stdout).not.toContain('printed-by-policy');
+    expect(decisionOf(result)).toBe('deny');
+  });
+
+  it('a file where the project policy directory should be does not switch off the other policies', async () => {
+    mkdirSync(join(projectDir, '.omc'), { recursive: true });
+    writeFileSync(join(projectDir, '.omc', 'tool-policies'), 'not a directory\n');
+    writeUser({ enabledPolicies: ['block-sudo'] });
+    expect(await directCall('sudo ls')).toMatchObject({ decision: 'deny', policy: 'block-sudo' });
+    expect(logRows()).toContainEqual(expect.objectContaining({ policy: join(projectDir, '.omc', 'tool-policies'), decision: 'error' }));
   });
 });
 

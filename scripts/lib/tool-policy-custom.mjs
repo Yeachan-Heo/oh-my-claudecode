@@ -73,21 +73,29 @@ export function packFilePath(dir, file) {
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) ? path : null;
 }
 
-// The policy files of the project directory, then of the user directory, each sorted by name. A broken link is not a policy.
+// The policy files of the project directory, then of the user directory, each sorted by name, as { path }. A broken link is not a policy.
+// A directory that cannot be read (a file in its place, or no read access) gives { path, error } instead, so the other directory still runs.
 export function listCustomPolicyFiles(cwd, home = homedir()) {
-  const files = [];
+  const entries = [];
   for (const dir of customDirs(cwd, home)) {
     if (!existsSync(dir)) continue;
-    for (const name of readdirSync(dir).filter((file) => file.endsWith('.mjs')).sort()) {
+    let names;
+    try {
+      names = readdirSync(dir).filter((file) => file.endsWith('.mjs')).sort();
+    } catch (error) {
+      entries.push({ path: dir, error: error instanceof Error ? error.message : String(error) });
+      continue;
+    }
+    for (const name of names) {
       const path = join(dir, name);
       try {
-        if (statSync(path).isFile()) files.push(path);
+        if (statSync(path).isFile()) entries.push({ path });
       } catch {
         // Not a policy file.
       }
     }
   }
-  return files;
+  return entries;
 }
 
 // Runs one policy source for one call under the timeout. Resolves to { status: 'skip' } when the module does not cover the call,
@@ -95,7 +103,10 @@ export function listCustomPolicyFiles(cwd, home = homedir()) {
 // as soon as the outcome is known, so a policy that never returns cannot hold the hook.
 export function runPolicySource(source, call, timeoutMs) {
   return new Promise((resolve) => {
-    const worker = new Worker(new URL('./tool-policy-worker.mjs', import.meta.url), { workerData: { ...call, source } });
+    // The worker's stdout and stderr are its own streams: a policy that prints must not write into the hook's JSON on stdout.
+    const worker = new Worker(new URL('./tool-policy-worker.mjs', import.meta.url), { workerData: { ...call, source }, stdout: true, stderr: true });
+    worker.stdout.resume();
+    worker.stderr.resume();
     let settled = false;
     let timer = null;
     const finish = (outcome) => {
@@ -125,7 +136,12 @@ export function outcomeOf(run, policy) {
 export async function evaluateCustomPolicies({ call, cwd, home = homedir(), timeoutMs }) {
   const trust = readJsonObject(trustFilePath(home)) ?? {};
   const outcomes = [];
-  for (const path of listCustomPolicyFiles(cwd, home)) {
+  for (const entry of listCustomPolicyFiles(cwd, home)) {
+    if (entry.error !== undefined) {
+      outcomes.push({ policy: entry.path, status: 'error', loaded: false, message: entry.error });
+      continue;
+    }
+    const path = entry.path;
     const file = basename(path);
     let bytes;
     let real;
@@ -153,43 +169,58 @@ const unavailableReason = (name) =>
 // The enabled policies of installed packs (`pack/policy` names) for one call. A pack policy whose file is missing, does not load,
 // or does not match the SHA256SUMS of its pack is unavailable: it denies the tools its manifest declares, and the caller applies the
 // mode. A policy that runs past the timeout, or that throws inside fn, does not deny: its outcome is logged and the call goes on.
+// The manifest entry of one enabled pack policy (`pack/policy`), with its pack directory and the tools it covers, or null when the
+// manifest has no such policy. Reads the manifest only.
+function packPolicyEntry(name, home) {
+  const [pack, local] = name.split('/');
+  const dir = join(packsRoot(home), pack);
+  const manifest = readJsonObject(join(dir, 'manifest.json'));
+  const entry = Array.isArray(manifest?.policies) ? manifest.policies.find((item) => item?.name === local) : undefined;
+  if (entry === undefined) return null;
+  return { dir, entry, tools: Array.isArray(entry.tools) ? entry.tools : [] };
+}
+
+// The bytes of a pack policy file when they match the SHA256SUMS of its pack, otherwise null.
+function verifiedPackBytes(dir, entry) {
+  const path = typeof entry.file === 'string' ? packFilePath(dir, entry.file) : null;
+  if (path === null) return null;
+  let bytes;
+  try {
+    bytes = readFileSync(path);
+  } catch {
+    return null;
+  }
+  return readSums(dir)?.get(entry.file) === sha256(bytes) ? bytes : null;
+}
+
+// The state of one enabled pack policy for `omc tool-policy list`: 'ok', 'unavailable' (file missing or checksum mismatch) or 'missing'
+// (no manifest entry), with the tools its manifest declares.
+export function packPolicyState(name, home = homedir()) {
+  const found = packPolicyEntry(name, home);
+  if (found === null) return { state: 'missing', tools: [] };
+  return { state: verifiedPackBytes(found.dir, found.entry) === null ? 'unavailable' : 'ok', tools: found.tools };
+}
+
 export async function evaluatePackPolicies({ names, call, home = homedir(), timeoutMs }) {
   const outcomes = [];
+  const unavailable = (name) => ({ policy: name, status: 'unavailable', decision: 'deny', reason: unavailableReason(name) });
   for (const name of names) {
-    const [pack, local] = name.split('/');
-    const dir = join(packsRoot(home), pack);
-    const manifest = readJsonObject(join(dir, 'manifest.json'));
-    const entry = Array.isArray(manifest?.policies) ? manifest.policies.find((item) => item?.name === local) : undefined;
+    const found = packPolicyEntry(name, home);
     // A policy with no manifest entry has no declared tools: it is logged as missing and denies nothing.
-    if (entry === undefined) {
+    if (found === null) {
       outcomes.push({ policy: name, status: 'missing' });
       continue;
     }
-    const tools = Array.isArray(entry.tools) ? entry.tools : [];
     // The manifest declares the tools the policy covers, so the file is not started for any other tool.
-    if (!tools.includes(call.toolName)) continue;
-    const unavailable = () => {
-      outcomes.push({ policy: name, status: 'unavailable', decision: 'deny', reason: unavailableReason(name) });
-    };
-    const path = typeof entry?.file === 'string' ? packFilePath(dir, entry.file) : null;
-    if (path === null) {
-      unavailable();
-      continue;
-    }
-    let bytes;
-    try {
-      bytes = readFileSync(path);
-    } catch {
-      unavailable();
-      continue;
-    }
-    if (readSums(dir)?.get(entry.file) !== sha256(bytes)) {
-      unavailable();
+    if (!found.tools.includes(call.toolName)) continue;
+    const bytes = verifiedPackBytes(found.dir, found.entry);
+    if (bytes === null) {
+      outcomes.push(unavailable(name));
       continue;
     }
     const run = await runPolicySource(bytes.toString('utf8'), call, timeoutMs);
     if (run.status === 'error' && !run.loaded) {
-      unavailable();
+      outcomes.push(unavailable(name));
       continue;
     }
     const outcome = outcomeOf(run, name);

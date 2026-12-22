@@ -3,12 +3,13 @@
  * catalog policy replayed on the Bash calls of local transcripts), plus the tool-policy-draft skill registration.
  */
 
+import { createHash } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { toolPolicyBacktest, toolPolicyShowTarget, toolPolicyTest } from '../cli/commands/tool-policy.js';
+import { toolPolicyBacktest, toolPolicyList, toolPolicyShowTarget, toolPolicyTest } from '../cli/commands/tool-policy.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -19,6 +20,15 @@ const FOO_POLICY = `export default {
   events: ['PreToolUse'],
   tools: ['Bash'],
   fn: ({ toolInput }) => (String(toolInput.command).includes('foo') ? { decision: 'deny', reason: 'foo is refused' } : undefined),
+};
+`;
+
+const SUDO_POLICY = `export default {
+  name: 'no-sudo',
+  description: 'Refuses a Bash command that starts with sudo.',
+  events: ['PreToolUse'],
+  tools: ['Bash'],
+  fn: ({ toolInput }) => (String(toolInput.command).startsWith('sudo ') ? { decision: 'deny', reason: 'sudo is refused' } : undefined),
 };
 `;
 
@@ -127,6 +137,18 @@ describe('omc tool-policy backtest', () => {
     expect(lines.join('\n')).toContain('0 hit(s) in 0 Bash call(s)');
   });
 
+  it('replays a policy file on the transcripts and counts the calls it refuses', async () => {
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    const file = join(tmp, 'no-sudo.mjs');
+    writeFileSync(file, SUDO_POLICY);
+    expect(await toolPolicyBacktest(file, { cwd: project, days: 7, out })).toBe(0);
+    const text = lines.join('\n');
+    expect(text).toContain('sudo rm /tmp/x');
+    expect(text).not.toContain('echo hi');
+    expect(text).toContain('1 hit(s) in 3 Bash call(s)');
+  });
+
   it('exits 2 at the first call that the policy file fails on, and says so', async () => {
     const lines: string[] = [];
     const out = (line: string) => lines.push(line);
@@ -148,6 +170,28 @@ describe('omc tool-policy backtest', () => {
     const out = (line: string) => lines.push(line);
     expect(await toolPolicyBacktest('no-such-policy', { cwd: project, days: 7, out })).toBe(1);
     expect(lines.join('\n')).toContain('unknown policy');
+  });
+});
+
+describe('omc tool-policy list', () => {
+  it('lists an enabled pack policy with its tools, and whether its file still matches the pack checksums', () => {
+    const dir = join(home, '.omc', 'tool-policy-packs', 'listed');
+    const files: Record<string, string> = {
+      'manifest.json': JSON.stringify({ name: 'listed', version: '1.0.0', policies: [{ name: 'guard', file: 'guard.mjs', tools: ['Bash'], category: 'remote', safeUnattended: true, description: 'Guards Bash.' }] }),
+      'guard.mjs': "export default { name: 'guard', events: ['PreToolUse'], tools: ['Bash'], fn: () => undefined };\n",
+    };
+    mkdirSync(dir, { recursive: true });
+    for (const [file, body] of Object.entries(files)) writeFileSync(join(dir, file), body);
+    writeFileSync(join(dir, 'SHA256SUMS'), Object.entries(files).map(([file, body]) => `${createHash('sha256').update(body).digest('hex')}  ${file}\n`).join(''));
+    writeFileSync(join(home, '.omc', 'tool-policies.json'), JSON.stringify({ enabledPolicies: ['listed/guard'] }));
+    const lines: string[] = [];
+    const out = (line: string) => lines.push(line);
+    expect(toolPolicyList({ cwd: project, home, out })).toBe(0);
+    expect(lines).toContain('on  listed/guard  (pack policy; Bash; ready)');
+    writeFileSync(join(dir, 'guard.mjs'), '// changed\n');
+    lines.length = 0;
+    expect(toolPolicyList({ cwd: project, home, out })).toBe(0);
+    expect(lines).toContain('on  listed/guard  (pack policy; Bash; file missing or checksum mismatch)');
   });
 });
 
