@@ -231,6 +231,7 @@
     {"id": "code_ts_non_null_dotted_chain", "template": "secret: user!.password!,", "shape": "plain_assignment_value"},
     {"id": "code_variable_trailing_bang", "template": "password: $password!,", "shape": "plain_assignment_value"},
     {"id": "code_optional_type_password", "template": "password: String?,", "shape": "plain_assignment_value"},
+    {"id": "code_yaml_negated_name_secret", "template": "secret: !secret,", "shape": "plain_assignment_value"},
     {"id": "code_sendgrid_short_segments", "template": "carry SG.abcDEF123.xyzABC456 forward", "shape": "non_credential_prose"}
   ],
   "private_looking": [
@@ -578,7 +579,8 @@
     {"id": "env_pwd_letter_run_floor", "template": "MYSQL_PWD=AbCdEfGhIjKlMnOp", "shape": "assignment_punctuation"},
     {"id": "backtick_password_is_digit_value", "template": "the password is `Summer2024!`", "shape": "quoted_value"},
     {"id": "backtick_password_is_short_value", "template": "password is `hunter2`", "shape": "quoted_value"},
-    {"id": "backtick_secret_set_to_digit_value", "template": "the secret set to `Tr0ub4dor`", "shape": "quoted_value"}
+    {"id": "backtick_secret_set_to_digit_value", "template": "the secret set to `Tr0ub4dor`", "shape": "quoted_value"},
+    {"id": "password_optional_chain_digit_tail", "template": "{PASSWORD_LOWER}=Ab1?.xyz9", "shape": "assignment_punctuation"}
   ],
   "internal_state_prose": [
     {
