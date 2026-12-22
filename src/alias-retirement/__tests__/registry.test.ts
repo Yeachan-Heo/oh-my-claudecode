@@ -122,11 +122,13 @@ describe('alias-retirement registry', () => {
     // as a real skill directory; addition, not alias retirement.
     // Raised 116 -> 117 canonical when webchat shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 117 -> 118 canonical when curate-skills shipped as a real skill
+    // Raised 117 -> 118 canonical when webchat shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 118 -> 119 canonical when connectors shipped as a real skill
+    // Raised 118 -> 119 canonical when curate-skills shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 119 -> 122 canonical when aside, ui-design-qa and import-session
+    // Raised 119 -> 120 canonical when connectors shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 120 -> 123 canonical when aside, ui-design-qa and import-session
     // shipped as real skill directories; additions, not alias retirements.
     // Raised 122 -> 123 canonical when session-audit shipped as a real skill
     // directory; an addition, not an alias retirement.
