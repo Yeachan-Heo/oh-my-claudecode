@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, join, resolve } from 'path';
 import { applyPatch, writeChange, type ApplyPatchOptions, type PatchRestorer, type PatchWriter } from '../apply.js';
@@ -45,6 +45,15 @@ function options(write?: PatchWriter): ApplyPatchOptions {
 function patch(lines: string[]): string {
   return [BEGIN, ...lines, END].join('\n');
 }
+
+describe('applyPatch on a file with a byte order mark', () => {
+  it('matches the first line and keeps the mark in front of the result', () => {
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    writeFileSync(join(root, 'bom.txt'), Buffer.concat([bom, Buffer.from('alpha\nbeta\n')]));
+    applyPatch(patch(['*** Update File: bom.txt', '@@', '-alpha', '+ALPHA']), options());
+    expect(readFileSync(join(root, 'bom.txt'))).toEqual(Buffer.concat([bom, Buffer.from('ALPHA\nbeta\n')]));
+  });
+});
 
 describe('applyPatch when a restore fails after a failed write', () => {
   it('names the stuck file and the undo id, keeps the record, and the undo puts the file back', () => {
@@ -384,11 +393,12 @@ describe('applyPatch', () => {
   it.skipIf(process.platform === 'win32')('keeps the recovery record instead of blocking when rollback finds a FIFO', () => {
     writeFileSync(join(root, 'a.txt'), 'alpha\n');
     let writes = 0;
+    let mkfifoStatus: number | null = null;
     const replaceWithFifo: PatchWriter = (path, content, mode, planned) => {
       writes++;
       if (writes === 2) {
         rmSync(join(root, 'a.txt'));
-        expect(spawnSync('mkfifo', [join(root, 'a.txt')]).status).toBe(0);
+        mkfifoStatus = spawnSync('mkfifo', [join(root, 'a.txt')]).status;
         throw new Error('disk full');
       }
       writeChange(path, content, mode, planned);
@@ -404,6 +414,8 @@ describe('applyPatch', () => {
       caught = error;
     }
     expect(Date.now() - started).toBeLessThan(1_000);
+    expect(mkfifoStatus).toBe(0);
+    expect(lstatSync(join(root, 'a.txt')).isFIFO()).toBe(true);
     expect(caught).toBeInstanceOf(PatchError);
     const message = (caught as Error).message;
     expect(message).toMatch(/Restoring a\.txt failed; undo with id /);

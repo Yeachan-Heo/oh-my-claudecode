@@ -58,20 +58,24 @@ export const textReadTool = {
       const shown = lines.slice(offset - 1, offset - 1 + limit);
       // Lines are dropped from the end until the header and the lines fit, so the header's range is the range shown and
       // the next offset is the line after it. A single line over the cap is left to capToolText.
-      const render = (count: number) => {
+      const header = (count: number) => {
         const range = count > 0 ? `${offset}-${offset + count - 1}` : '0';
-        const header =
+        return (
           `encoding=${file.encoding} eol=${file.eol} bom=${file.bom.length > 0 ? 'yes' : 'no'} ` +
-          `confidence=${file.confidence.toFixed(2)} lines=${range} of ${lines.length}`;
-        const body = shown.slice(0, count).map((line, i) => `${offset + i}\t${line}`);
-        return [header, ...body].join('\n');
+          `confidence=${file.confidence.toFixed(2)} lines=${range} of ${lines.length}`
+        );
       };
-      let count = shown.length;
-      let text = render(count);
-      while (count > 1 && Buffer.byteLength(text) > TEXT_READ_MAX_BYTES) {
-        count -= 1;
-        text = render(count);
+      const numbered = shown.map((line, i) => `${offset + i}\t${line}`);
+      // The text of the first `count` lines is the header and those lines, each joined by one line break. The bytes are
+      // summed as the lines are added, so the largest count that fits is found in one pass, and the text is built once.
+      let count = Math.min(1, shown.length);
+      let linesBytes = 0;
+      for (let next = 1; next <= shown.length; next++) {
+        linesBytes += Buffer.byteLength(numbered[next - 1]) + 1;
+        if (Buffer.byteLength(header(next)) + linesBytes > TEXT_READ_MAX_BYTES) break;
+        count = next;
       }
+      const text = [header(count), ...numbered.slice(0, count)].join('\n');
       return { content: [{ type: 'text' as const, text: capToolText(text, TEXT_READ_MAX_BYTES) }] };
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));

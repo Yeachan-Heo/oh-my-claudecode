@@ -339,6 +339,15 @@ describe('text_edit', () => {
 });
 
 describe('text_read edges', () => {
+  it('shows as many lines as fit under the cap, and no more', async () => {
+    const line = `${'x'.repeat(999)}\n`;
+    const shown = (await read({ path: fileWith(Buffer.from(line.repeat(400), 'utf8')), encoding: 'utf8' })).content[0].text;
+    const last = Number(/lines=1-(\d+) of 400/.exec(shown.split('\n')[0])?.[1]);
+    const nextLine = `${last + 1}\t${'x'.repeat(999)}`;
+    expect(Buffer.byteLength(shown)).toBeLessThanOrEqual(100_000);
+    expect(Buffer.byteLength(shown) + 1 + Buffer.byteLength(nextLine)).toBeGreaterThan(100_000);
+  });
+
   it('says so when offset is past the last line', async () => {
     const result = await read({ path: fileWith(Buffer.from('a\nb\n')), offset: 9, encoding: 'utf8' });
     expect(result.isError).toBe(true);

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
-import { resolvePatchTarget } from '../paths.js';
+import { join, win32 } from 'path';
+import { nearestAncestor, resolvePatchTarget } from '../paths.js';
 
 const sandbox = vi.hoisted(() => ({ root: '' }));
 
@@ -29,6 +29,21 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(base, { recursive: true, force: true });
+});
+
+describe('nearestAncestor', () => {
+  it('returns the nearest ancestor that holds, with Windows paths', () => {
+    expect(nearestAncestor('C:\\x\\y\\a.txt', (p) => p === 'C:\\x', win32.dirname, 'a.txt')).toBe('C:\\x');
+  });
+
+  it('ends with an error at the fixed point of dirname, for a drive or share that does not exist', () => {
+    expect(() => nearestAncestor('Z:\\x\\a.txt', () => false, win32.dirname, 'Z:\\x\\a.txt')).toThrow(
+      'Cannot resolve Z:\\x\\a.txt',
+    );
+    expect(() => nearestAncestor('\\\\nieistnieje\\udzial\\a.txt', () => false, win32.dirname, 'a.txt')).toThrow(
+      'Cannot resolve a.txt',
+    );
+  });
 });
 
 describe('resolvePatchTarget', () => {
@@ -71,6 +86,15 @@ describe('resolvePatchTarget', () => {
       exists: true,
     });
     expect(() => resolvePatchTarget(join(base, 'alias', '.git', 'config'), false)).toThrow('inside .git');
+  });
+
+  it('refuses an absolute path through a .git that is a link to a directory inside the project', () => {
+    mkdirSync(join(sandbox.root, 'proj'));
+    mkdirSync(join(sandbox.root, 'gitstore'));
+    writeFileSync(join(sandbox.root, 'gitstore', 'config'), '[core]\n');
+    symlinkSync(join(sandbox.root, 'gitstore'), join(sandbox.root, 'proj', '.git'));
+    expect(() => resolvePatchTarget(join(sandbox.root, 'proj', '.git', 'config'), true)).toThrow('inside .git');
+    expect(() => resolvePatchTarget('proj/.git/config', true)).toThrow('inside .git');
   });
 
   it('refuses .git/config, also with another letter case', () => {

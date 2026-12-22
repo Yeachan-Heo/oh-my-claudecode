@@ -10,6 +10,8 @@ import { applyHunks } from './match.js';
 import { PatchError, type PatchOperation } from './parser.js';
 import { snapshotAbsentProjectFile, snapshotParentDirectory, type PlannedFile } from './project-files.js';
 
+const BOM = '\uFEFF';
+
 /**
  * A path of the patch resolved to the file it names: `path` is where the file is read and written. `symlink` is set when
  * the path itself is a symbolic link: `path` then is the file the link points to, which a delete or a move must not touch.
@@ -80,9 +82,11 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
       }
       const state = stateOf(source, op.path);
       if (state.current === null) throw new PatchError(`Update File: ${op.path} does not exist`);
-      const { lines, keepEnd } = splitText(state.current);
+      // A byte order mark is not part of the first line: it is set aside for matching and put back in front of the result.
+      const bom = state.current.startsWith(BOM) ? BOM : '';
+      const { lines, keepEnd } = splitText(state.current.slice(bom.length));
       const crlf = dominantNewline(state.current) === '\r\n';
-      const updated = joinText(applyHunks(lines, op.hunks, op.path, crlf, keepEnd), keepEnd);
+      const updated = bom + joinText(applyHunks(lines, op.hunks, op.path, crlf, keepEnd), keepEnd);
       if (op.moveTo === undefined) {
         state.current = updated;
       } else {

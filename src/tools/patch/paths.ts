@@ -6,7 +6,7 @@
  */
 
 import { lstatSync, realpathSync, statSync, type Stats } from 'fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { resolveToolFile } from '../tool-output.js';
 import { PatchError } from './parser.js';
@@ -21,9 +21,10 @@ import type { PatchTarget } from './plan.js';
 export function resolvePatchTarget(file: string, mustExist: boolean): PatchTarget {
   const root = realpathSync(validateWorkingDirectory());
   const given = resolve(root, file);
-  // An absolute path may name the project through a link (a temp directory that is a link on macOS): its parent is
-  // resolved first, the file name is kept, so the check compares like with like.
-  const lexical = isAbsolute(file) ? join(realParentOf(given, file), basename(given)) : given;
+  // An absolute path may name the project through a link (a temp directory that is a link on macOS). The part of it that
+  // resolves to the root is replaced by the root, so the check compares like with like. Only that part is resolved: the
+  // names below the root stay as written, so a `.git` that is a link is still refused by name.
+  const lexical = isAbsolute(file) ? rootRelativePath(given, root) : given;
   checkInside(file, root, lexical);
   const lexicalStats = lstatOrNull(lexical);
   if (lexicalStats !== null) {
@@ -32,8 +33,7 @@ export function resolvePatchTarget(file: string, mustExist: boolean): PatchTarge
     return lexicalStats.isSymbolicLink() ? { path: real, exists: true, symlink: true } : { path: real, exists: true };
   }
   if (mustExist) throw new PatchError(`No such file: ${file}`);
-  let ancestor = dirname(lexical);
-  while (lstatOrNull(ancestor) === null) ancestor = dirname(ancestor);
+  const ancestor = nearestAncestor(lexical, (path) => lstatOrNull(path) !== null, dirname, file);
   const realAncestor = resolveExisting(ancestor, file);
   // The nearest existing path must be a directory: below a regular file no new file can be created.
   if (!statSync(realAncestor).isDirectory()) throw new PatchError(`Path is below a file, not a directory: ${file}`);
@@ -42,11 +42,43 @@ export function resolvePatchTarget(file: string, mustExist: boolean): PatchTarge
   return { path: real, exists: false };
 }
 
-/** The real path of the directory that holds `path`: the nearest existing directory above it, through its links. */
-function realParentOf(path: string, file: string): string {
-  let ancestor = dirname(path);
-  while (lstatOrNull(ancestor) === null) ancestor = dirname(ancestor);
-  return join(resolveExisting(ancestor, file), relative(ancestor, dirname(path)));
+/**
+ * The path with the part that resolves to the root replaced by the root: `given`, from its nearest ancestor (or itself)
+ * whose real path is the root. A path with no such ancestor is returned as it is, and checkInside refuses it.
+ */
+function rootRelativePath(given: string, root: string): string {
+  for (let ancestor = given; ; ancestor = dirname(ancestor)) {
+    if (realpathOrNull(ancestor) === root) return join(root, relative(ancestor, given));
+    if (dirname(ancestor) === ancestor) return given;
+  }
+}
+
+/**
+ * The nearest proper ancestor of `path` that `holds` accepts, found by walking `parentOf` upwards.
+ * @throws PatchError when the walk reaches a fixed point of `parentOf` first. On Windows `dirname('Z:\\')` is `Z:\\`
+ * again, so a drive or share that does not exist would never end the walk.
+ */
+export function nearestAncestor(
+  path: string,
+  holds: (candidate: string) => boolean,
+  parentOf: (candidate: string) => string,
+  file: string,
+): string {
+  let ancestor = parentOf(path);
+  while (!holds(ancestor)) {
+    const next = parentOf(ancestor);
+    if (next === ancestor) throw new PatchError(`Cannot resolve ${file}: no existing directory above it`);
+    ancestor = next;
+  }
+  return ancestor;
+}
+
+function realpathOrNull(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
 }
 
 /** The real path of an existing path inside the project. A dangling link or a link loop names the patch path it came from. */
