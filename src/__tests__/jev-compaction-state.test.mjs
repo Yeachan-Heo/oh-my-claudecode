@@ -276,6 +276,26 @@ describe('jev-compaction-state: SessionStart', () => {
     }
   });
 
+  it('after a /cut that removed groups: claims its record, adds no context and never reports module_missing', () => {
+    const { env, sid, spool, log } = setup();
+    post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+    const outs = [1, 2, 3].map(() => {
+      spoolRecord(spool, sid, { event: 'cut', result: 'cut', cut_groups: [2], messages_before: 40, messages_after: 30 });
+      return afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+    });
+    expect(outs).toEqual([{}, {}, {}]);
+    expect(logRows(log).map((r) => r.event)).toEqual(['cut', 'cut', 'cut']);
+    expect(readdirSync(spool)).toEqual([]);
+  });
+
+  it('a refused /cut compacted nothing: its record is logged but does not explain a compaction', () => {
+    const { env, sid, spool, log } = setup();
+    spoolRecord(spool, sid, { event: 'cut', result: 'skipped', cut_groups: [2] });
+    const out = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+    expect(out.systemMessage).toBeUndefined();
+    expect(logRows(log).map((r) => r.event)).toEqual(['cut', 'module_missing']);
+  });
+
   it('without a record: module_missing with the registry; one systemMessage after three within a day', () => {
     const { env, sid, log } = setup();
     post(env, sid, 'Write', { file_path: '/p/a.ts' });
@@ -1019,7 +1039,7 @@ describe('jev-compaction-state: the Jev checkpoint restored after a compaction (
     expect(out.context).toContain('- Last action: Edit (/work/app/parser.ts)');
     expect(out.context).toContain('- Recent files: /work/app/parser.ts');
     expect(jevFiles(dir)).toEqual([]);
-    expect(readdirSync(join(omcRoot, 'state', 'checkpoints'))).toEqual([`checkpoint-${created.replace(/[:.]/g, '-')}.json`]);
+    expect(readdirSync(join(omcRoot, 'state', 'checkpoints'))).toEqual([`checkpoint-${created.replace(/[:.]/g, '-')}-${sid}.json`]);
     spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
     expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
   });
@@ -1054,6 +1074,33 @@ describe('jev-compaction-state: the Jev checkpoint restored after a compaction (
     mkdirSync(omcRoot, { recursive: true });
     expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
     expect(jevFiles(dir)).toEqual([]);
+  });
+
+  it('keeps the checkpoint when the restore helper does not accept the session id (a.b): nothing is removed before a restore is claimed', () => {
+    const { dir, env: base, spool } = setup();
+    const env = { ...base, OMC_JEV_CHECKPOINT: 'active' };
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    const sid = 'a.b';
+    writeCheckpoint(dir, checkpointOf(sid, new Date().toISOString()));
+    spoolRecord(spool, 'a_b', { session_id: sid, result: 'jev', window: 1_000_000 });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
+    expect(jevFiles(dir)).toHaveLength(1);
+  });
+
+  it('keeps the checkpoints of two sessions that share a created_at, each restored for its own session', () => {
+    const { dir, env: base, spool } = setup();
+    const env = { ...base, OMC_JEV_CHECKPOINT: 'active' };
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    const created = new Date().toISOString();
+    writeCheckpoint(dir, checkpointOf('sess-a', created, { current_work: { last_user_message: 'WORK A' } }));
+    spoolRecord(spool, 'sess-a', { result: 'jev', window: 1_000_000 });
+    expect(afterSessionStart({ session_id: 'sess-a', source: 'compact' }, { omcRoot }, env).context).toContain('- Last user request: WORK A');
+    writeCheckpoint(dir, checkpointOf('sess-b', created, { current_work: { last_user_message: 'WORK B' } }));
+    spoolRecord(spool, 'sess-b', { result: 'jev', window: 1_000_000 });
+    expect(afterSessionStart({ session_id: 'sess-b', source: 'compact' }, { omcRoot }, env).context).toContain('- Last user request: WORK B');
+    expect(readdirSync(join(omcRoot, 'state', 'checkpoints'))).toHaveLength(2);
   });
 });
 
@@ -1126,5 +1173,26 @@ describe('jev-compaction-state: the task list of OMC_TASK_LIST goes to the regis
     const reg = foldRegistry(sid, undefined, env);
     expect(reg.files).toEqual(['/p/ok.ts']);
     expect(reg.error).toMatchObject({ tool: 'Write' });
+  });
+});
+
+describe('jev-compaction-state: session ids that contain --', () => {
+  it('does not take the spool record of a session whose id starts with this id and --', () => {
+    const { dir, env, spool } = setup();
+    spoolRecord(spool, 'ab--worker', { result: 'jev', window: 1_000_000 });
+    afterSessionStart({ session_id: 'ab', source: 'compact' }, {}, env);
+    expect(readdirSync(spool)).toHaveLength(1);
+    afterSessionStart({ session_id: 'ab--worker', source: 'compact' }, {}, env);
+    expect(logRows(join(dir, 'jev', 'compaction.jsonl')).filter((r) => r.session_id === 'ab--worker' && r.event === 'compact')).toHaveLength(1);
+  });
+
+  it('keeps the registry and the binding of session ab with agent cd--x apart from session ab--cd with agent x', () => {
+    const { env } = setup();
+    post(env, 'ab', 'Write', { file_path: '/from-ab-agent.txt' }, { agent_id: 'cd--x' });
+    post(env, 'ab--cd', 'Write', { file_path: '/from-other-session.txt' }, { agent_id: 'x' });
+    const registry = readFileSync(registryPath('ab', 'cd--x', env), 'utf8');
+    expect(registry).toContain('/from-ab-agent.txt');
+    expect(registry).not.toContain('/from-other-session.txt');
+    expect(bindingPath('ab', 'cd--x', env)).not.toBe(bindingPath('ab--cd', 'x', env));
   });
 });
