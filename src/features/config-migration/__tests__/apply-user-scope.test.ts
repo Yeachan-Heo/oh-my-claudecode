@@ -8,12 +8,13 @@ import { getUnifiedMcpRegistryStatePath } from '../../../installer/mcp-registry.
 import { buildMigrationPlan } from '../plan.js';
 
 // The sync can be made to throw after it has written the targets, as a sync that fails part-way does. Off unless a test sets it.
-const syncFault = vi.hoisted(() => ({ failAfterSync: false }));
+const syncFault = vi.hoisted(() => ({ failAfterSync: false, calls: 0 }));
 vi.mock('../../../installer/mcp-registry.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../installer/mcp-registry.js')>();
   return {
     ...actual,
     syncUnifiedMcpRegistryTargets: (settings: Record<string, unknown>) => {
+      syncFault.calls += 1;
       const outcome = actual.syncUnifiedMcpRegistryTargets(settings);
       if (syncFault.failAfterSync) throw new Error('sync failed after writing the targets');
       return outcome;
@@ -279,5 +280,105 @@ describe('config migration user scope', () => {
     expect(result.reverted).toEqual(['alpha']);
     expect(JSON.parse(readFileSync(claudePath, 'utf-8')).mcpServers.alpha).toEqual(raw);
     expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({ other: { command: 'other-bin' } });
+  });
+
+  it('keeps every record in the manifest when rollback cannot read config.toml, and a retry after the repair reaches the state before apply', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    const claudePath = join(testRoot, '.claude.json');
+    const codexPath = join(codexDir, 'config.toml');
+    const codexBefore = readFileSync(codexPath);
+    const claudeBefore = JSON.parse(readFileSync(claudePath, 'utf-8'));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const { id, manifestPath } = applyMigrationPlan(plan, { overwrite: false });
+    const codexApplied = readFileSync(codexPath);
+
+    rmSync(codexPath);
+    mkdirSync(codexPath);
+    expect(() => rollbackMigration(id, testRoot)).toThrow();
+    const kept = JSON.parse(readFileSync(manifestPath, 'utf-8'));
+    expect(kept.servers.map((server: { name: string }) => server.name)).toEqual(['alpha']);
+
+    rmSync(codexPath, { recursive: true, force: true });
+    writeFileSync(codexPath, codexApplied);
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.removed).toEqual(['alpha']);
+    expect(readFileSync(codexPath)).toEqual(codexBefore);
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({ other: { command: 'other-bin' } });
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8'))).toEqual(claudeBefore);
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  it('puts back the raw ~/.claude.json entry of a server outside the import, with its oauth and headersHelper', () => {
+    const claudePath = join(testRoot, '.claude.json');
+    const praca = { type: 'http', url: 'https://praca.example/mcp', oauth: { clientId: 'praca-client' }, headersHelper: '/work/headers.sh' };
+    writeFileSync(claudePath, JSON.stringify({ numStartups: 1, mcpServers: { praca } }));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const { id } = applyMigrationPlan(plan, { overwrite: false });
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8')).mcpServers).toHaveProperty('alpha');
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8'))).toEqual({ numStartups: 1, mcpServers: { praca } });
+  });
+
+  it('keeps a server the user added to the registry that apply created, and removes only the imported one', () => {
+    const claudePath = join(testRoot, '.claude.json');
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const { id } = applyMigrationPlan(plan, { overwrite: false });
+    const registry = JSON.parse(readFileSync(registryPath, 'utf-8'));
+    writeFileSync(registryPath, JSON.stringify({ ...registry, mine: { command: 'mine-bin' } }));
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.removed).toEqual(['alpha']);
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({ mine: { command: 'mine-bin' } });
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8')).mcpServers ?? {}).not.toHaveProperty('alpha');
+  });
+
+  it('retries a rollback whose registry file is already gone without a refusal, and finishes it', () => {
+    const claudePath = join(testRoot, '.claude.json');
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const { id, manifestPath } = applyMigrationPlan(plan, { overwrite: false });
+    rmSync(registryPath);
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.removed).toEqual(['alpha']);
+    expect(existsSync(registryPath)).toBe(false);
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8')).mcpServers ?? {}).not.toHaveProperty('alpha');
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  it('removes the registry file apply created when the sync failed right after writing it, without calling the sync', () => {
+    const claudePath = join(testRoot, '.claude.json');
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+
+    syncFault.failAfterSync = true;
+    let message = '';
+    try {
+      applyMigrationPlan(plan, { overwrite: false });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    syncFault.failAfterSync = false;
+    const id = /migration ([A-Za-z0-9-]+) is partly applied/.exec(message)?.[1] ?? '';
+    expect(id).not.toBe('');
+    expect(existsSync(registryPath)).toBe(true);
+
+    syncFault.calls = 0;
+    const result = rollbackMigration(id, testRoot);
+
+    expect(syncFault.calls).toBe(0);
+    expect(result.refused).toEqual([]);
+    expect(result.removed).toEqual(['alpha']);
+    expect(existsSync(registryPath)).toBe(false);
+    expect(JSON.parse(readFileSync(claudePath, 'utf-8'))).toEqual({ numStartups: 1 });
   });
 });
