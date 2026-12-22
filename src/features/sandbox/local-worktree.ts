@@ -5,12 +5,13 @@
 
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'fs';
+import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
+import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
-import { getProjectOmcDir, resolveOmcPath } from '../../lib/worktree-paths.js';
+import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   PARENT_HOLDER,
   branchHolder,
@@ -548,32 +549,43 @@ function assertRemovableBranchLocation(
 }
 
 function descendantWorktrees(root: string, parent: string): string[] {
-  const listing = git(root, ['worktree', 'list', '--porcelain']);
-  return listing
-    .split('\n')
-    .filter((line) => line.startsWith('worktree '))
-    .map((line) => line.slice('worktree '.length))
-    .filter((path) => isInsideResolved(parent, path));
+  const live: string[] = [];
+  // Records are separated by a blank line. A record git marks prunable whose directory is gone is no live worktree.
+  for (const record of git(root, ['worktree', 'list', '--porcelain']).split('\n\n')) {
+    const lines = record.split('\n');
+    const line = lines.find((entry) => entry.startsWith('worktree '));
+    if (!line) continue;
+    const path = line.slice('worktree '.length);
+    if (lines.some((entry) => entry.startsWith('prunable')) && !existsSync(path)) continue;
+    if (isInsideResolved(parent, path)) live.push(path);
+  }
+  return live;
 }
 
-/** Registries inside a branch's own state that still hold snapshots: deleting the branch would strand their refs. */
+/**
+ * The registry a branch's own provider holds its snapshots in, when it holds any: deleting the branch would strand their
+ * refs. A provider that runs inside the branch keys its registry by the branch path and writes it where resolveOmcPath
+ * places it for that root (the branch's .omc/, OMC_STATE_DIR, or a workspace marker), so that file is the one read.
+ */
 function nestedSnapshotRegistries(location: string): string[] {
-  const stateDir = join(getProjectOmcDir(location), 'state', 'sandbox');
-  if (!existsSync(stateDir)) return [];
-  // An outward symlink points at the parent's state, which deleting the branch does not touch.
-  if (!isInsideResolved(location, stateDir)) return [];
-  const held: string[] = [];
-  for (const name of readdirSync(stateDir)) {
-    if (!name.startsWith('registry-') || !name.endsWith('.json')) continue;
-    try {
-      const registry = JSON.parse(readFileSync(join(stateDir, name), 'utf8')) as { snapshots?: Record<string, unknown> };
-      if (!registry.snapshots || Object.keys(registry.snapshots).length > 0) held.push(name);
-    } catch {
-      // An unreadable registry may hold a snapshot, so treat it as occupied.
-      held.push(name);
-    }
+  if (!existsSync(location)) return [];
+  const path = registryPathFor(realpathSync(location));
+  const name = basename(path);
+  let text: string;
+  try {
+    text = readRegularFile(path);
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') return [];
+    // A registry that is not a regular file (a FIFO, a directory) or cannot be read may hold a snapshot.
+    return [name];
   }
-  return held;
+  try {
+    const registry = JSON.parse(text) as { snapshots?: Record<string, unknown> };
+    return !registry.snapshots || Object.keys(registry.snapshots).length > 0 ? [name] : [];
+  } catch {
+    // An unparsable registry may hold a snapshot, so treat it as occupied.
+    return [name];
+  }
 }
 
 export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeOptions = {}): SandboxProvider {

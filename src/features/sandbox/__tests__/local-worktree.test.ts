@@ -472,7 +472,32 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
   });
 
-  it('finds a nested registry in the branch project .omc even when OMC_STATE_DIR is set', () => {
+  it.skipIf(process.platform === 'win32' || !existsSync('/usr/bin/mkfifo'))(
+    'refuses a branch whose registry is a FIFO without waiting on it',
+    () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      const fifo = registryPathFor(realpathSync(branch.location));
+      mkdirSync(dirname(fifo), { recursive: true });
+      execFileSync('mkfifo', [fifo]);
+
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+    },
+  );
+
+  it('does not count a removed worktree that git still lists as prunable as a live descendant', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const child = join(branch.location, 'child');
+    git(repo, ['worktree', 'add', '--detach', child, 'HEAD']);
+    rmSync(child, { recursive: true, force: true });
+
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+  });
+
+  it('finds a snapshot that the branch takes under OMC_STATE_DIR', () => {
     const stateDir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-central-')));
     const previous = process.env.OMC_STATE_DIR;
     process.env.OMC_STATE_DIR = stateDir;
@@ -480,14 +505,14 @@ describe('local_worktree sandbox provider', () => {
       const provider = createLocalWorktreeProvider(repo);
       const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
       const branch = provider.fork(snapshot.snapshot_id);
-      const nestedDir = join(branch.location, '.omc', 'state', 'sandbox');
-      mkdirSync(nestedDir, { recursive: true });
-      writeFileSync(
-        join(nestedDir, 'registry-nested.json'),
-        JSON.stringify({ snapshots: { abc: { holders: ['parent'] } }, branches: {} }),
-      );
+      // A provider inside the branch keeps its registry where OMC_STATE_DIR puts it, not under the branch's .omc.
+      const inner = createLocalWorktreeProvider(branch.location);
+      const innerSnapshot = inner.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      expect(existsSync(registryPathFor(realpathSync(branch.location)))).toBe(true);
 
       expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+      expect(inner.release(innerSnapshot.snapshot_id)).toBe(true);
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
     } finally {
       if (previous === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = previous;

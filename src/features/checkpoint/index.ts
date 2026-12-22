@@ -24,7 +24,6 @@ import { join, sep } from "path";
 import { z } from "zod";
 
 const GIT_TIMEOUT_MS = 60_000;
-let stderrCounter = 0;
 /** Timeout of the synchronous checkpoint call now running. */
 let activeCheckpointTimeoutMs = GIT_TIMEOUT_MS;
 
@@ -58,15 +57,20 @@ interface GitOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   input?: Buffer;
+  /** False keeps git in the caller's process group, so Ctrl+C reaches it. Used by rollback, which must not outlive an interrupt. */
+  detached?: boolean;
 }
 
 /** Run git and return its raw stdout (paths in -z output are bytes, not UTF-8 text). */
 function gitBytes(args: readonly string[], options: GitOptions = {}): Buffer {
   const timeoutMs = activeCheckpointTimeoutMs;
+  const detached = options.detached !== false && process.platform !== "win32";
   // stderr goes to a file, not a pipe: a clean filter that outlives git would otherwise keep the pipe open and
   // block the timeout path from ever reaching the process-group kill below.
-  const stderrPath = join(tmpdir(), `omc-git-stderr-${process.pid}-${stderrCounter++}`);
-  const stderrFd = openSync(stderrPath, "w+");
+  // A private directory per call: a name in the shared temp directory could be a symlink planted by another user.
+  const stderrDir = mkdtempSync(join(tmpdir(), "omc-git-"));
+  const stderrPath = join(stderrDir, "stderr");
+  const stderrFd = openSync(stderrPath, "w");
   try {
     const spawnOptions: SpawnSyncOptionsWithBufferEncoding & { detached: boolean } = {
       cwd: options.cwd ?? process.cwd(),
@@ -76,13 +80,13 @@ function gitBytes(args: readonly string[], options: GitOptions = {}): Buffer {
       timeout: timeoutMs,
       encoding: "buffer",
       stdio: ["pipe", "pipe", stderrFd],
-      detached: process.platform !== "win32",
+      detached,
       windowsHide: true,
     };
     const result = spawnSync("git", args, spawnOptions);
     const failure = result.error as { code?: unknown; message?: unknown } | undefined;
     const timedOut = failure?.code === "ETIMEDOUT" || result.signal != null;
-    if (timedOut && process.platform !== "win32" && result.pid) {
+    if (timedOut && detached && result.pid) {
       try {
         process.kill(-result.pid, "SIGKILL");
       } catch {
@@ -90,14 +94,14 @@ function gitBytes(args: readonly string[], options: GitOptions = {}): Buffer {
       }
     }
     if (failure || result.status !== 0) {
-      const detail = readFileSync(stderrFd, "utf8").trim() || String(failure?.message ?? "");
+      const detail = readFileSync(stderrPath, "utf8").trim() || String(failure?.message ?? "");
       const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
       throw new CheckpointError(`git ${args[0]} failed: ${reason}`, 1);
     }
     return result.stdout ?? Buffer.alloc(0);
   } finally {
     closeSync(stderrFd);
-    rmSync(stderrPath, { force: true });
+    rmSync(stderrDir, { recursive: true, force: true });
   }
 }
 
@@ -108,12 +112,17 @@ function gitBytes(args: readonly string[], options: GitOptions = {}): Buffer {
 function gitBytesGroupKilled(args: readonly string[], options: GitOptions = {}): Buffer {
   if (process.platform === "win32" || !existsSync("/usr/bin/setsid")) return gitBytes(args, options);
   const timeoutMs = activeCheckpointTimeoutMs;
-  const stderrPath = join(tmpdir(), `omc-git-stderr-${process.pid}-${stderrCounter++}`);
-  const stderrFd = openSync(stderrPath, "w+");
+  // A private directory per call: a name in the shared temp directory could be a symlink planted by another user.
+  const stderrDir = mkdtempSync(join(tmpdir(), "omc-git-"));
+  const stderrPath = join(stderrDir, "stderr");
+  const stderrFd = openSync(stderrPath, "w");
   try {
+    // The watchdog is a session of its own, so killing its group also ends its `sleep`; a git that finishes first ends the
+    // watchdog the same way. A subshell's `sleep` would outlive a kill of the subshell.
     const script =
-      'setsid git "$@" & g=$!; (sleep "$OMC_GIT_TIMEOUT"; kill -KILL -"$g" 2>/dev/null) >/dev/null 2>&1 & w=$!; ' +
-      'wait "$g"; r=$?; kill "$w" 2>/dev/null; exit $r';
+      'setsid git "$@" & g=$!; ' +
+      'setsid sh -c \'sleep "$1"; kill -KILL -"$2" 2>/dev/null\' sh "$OMC_GIT_TIMEOUT" "$g" >/dev/null 2>&1 & w=$!; ' +
+      'wait "$g"; r=$?; kill -KILL -"$w" 2>/dev/null; exit $r';
     const result = spawnSync("sh", ["-c", script, "sh", ...args], {
       cwd: options.cwd ?? process.cwd(),
       env: { ...(options.env ?? process.env), OMC_GIT_TIMEOUT: String(Math.max(timeoutMs / 1000, 0.1)) },
@@ -126,14 +135,14 @@ function gitBytesGroupKilled(args: readonly string[], options: GitOptions = {}):
     const timedOut = result.status === 137;
     if (result.error || result.status !== 0) {
       const detail =
-        readFileSync(stderrFd, "utf8").trim() || String((result.error as { message?: unknown } | undefined)?.message ?? "");
+        readFileSync(stderrPath, "utf8").trim() || String((result.error as { message?: unknown } | undefined)?.message ?? "");
       const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
       throw new CheckpointError(`git ${args[0]} failed: ${reason}`, 1);
     }
     return result.stdout ?? Buffer.alloc(0);
   } finally {
     closeSync(stderrFd);
-    rmSync(stderrPath, { force: true });
+    rmSync(stderrDir, { recursive: true, force: true });
   }
 }
 
@@ -417,6 +426,6 @@ export function rollbackToCheckpoint(cwd: string, checkpointId: string, force = 
     );
   }
 
-  git(["restore", "--source", full, "--staged", "--worktree", ":/"], { cwd: toplevel });
-  git(["clean", "-fd"], { cwd: toplevel });
+  git(["restore", "--source", full, "--staged", "--worktree", ":/"], { cwd: toplevel, detached: false });
+  git(["clean", "-fd"], { cwd: toplevel, detached: false });
 }
