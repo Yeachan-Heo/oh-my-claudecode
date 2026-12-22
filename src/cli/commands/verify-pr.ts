@@ -110,7 +110,7 @@ export function verifyPrCommand(program: Command): Command {
     .description('Run one command of the PR in the round: in its container, or on this machine for a vm or host round; its output goes to a log in the round')
     .option('--timeout <seconds>', 'time limit for the command', '600')
     .action(guarded((dir: string, command: string[], options: { timeout: string }) => {
-      const result = execInRound({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command });
+      const result = execInRound({ roundDir: dir, timeoutSec: Number(options.timeout), argv: command, omcRoot: getOmcRoot() });
       console.log(`log: logs/${result.logFile} exit ${result.exitCode}`);
       return result.exitCode;
     }));
@@ -119,7 +119,7 @@ export function verifyPrCommand(program: Command): Command {
     .command('stop <dir>')
     .description('Remove the round container; a vm or host round has none')
     .action(guarded((dir: string) => {
-      stopRound(dir);
+      stopRound(dir, getOmcRoot());
       return 0;
     }));
 

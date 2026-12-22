@@ -1,29 +1,34 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { execInRound, stopRound, scanArtifacts, startContainer } from '../container.js';
-import type { PrepareContext } from '../prepare.js';
-import { installFakeTools, prependPath, readDockerCalls } from './fakes.js';
+import { consentPath, prepareRound, type PrepareContext } from '../prepare.js';
+import { installFakeTools, makeOrigin, prependPath, prViewJson, readDockerCalls, setGhRules, type GitOrigin } from './fakes.js';
 
 let root: string;
 let binDir: string;
 let containerHome: string;
 let roundDir: string;
+let omcRoot: string;
+let origin: GitOrigin;
 let restorePath: () => void;
 const SECRET_NAMES = ['ANTHROPIC_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN'];
 const savedSecrets: Record<string, string | undefined> = {};
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'verify-container-'));
+  // The round's consent lives in the OMC state directory under this root, so the root is in the home directory.
+  root = mkdtempSync(join(homedir(), 'verify-container-'));
   binDir = join(root, 'bin');
   containerHome = join(root, 'container-home');
   mkdirSync(containerHome, { recursive: true });
   installFakeTools(binDir, containerHome);
   restorePath = prependPath(binDir);
   roundDir = join(root, 'pr7-verify-20261218-000000');
+  omcRoot = join(root, 'omc');
+  origin = makeOrigin(root);
   mkdirSync(join(roundDir, 'clone'), { recursive: true });
   for (const name of SECRET_NAMES) {
     savedSecrets[name] = process.env[name];
@@ -120,7 +125,7 @@ describe('verify-pr container', () => {
 
   it('runs a command in the container, records its exit code and the nonce line in the log', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
-    const result = execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
+    const result = execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
     expect(result.exitCode).toBe(1);
     const nonce = readFileSync(join(containerHome, '.omc-verify-nonce'), 'utf8').trim();
     const log = readFileSync(join(roundDir, 'logs', result.logFile), 'utf8');
@@ -130,7 +135,7 @@ describe('verify-pr container', () => {
   it('refuses to exec when the nonce in the container was replaced', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     writeFileSync(join(containerHome, '.omc-verify-nonce'), 'f'.repeat(64));
-    expect(() => execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/nonce/);
+    expect(() => execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/nonce/);
   });
 
   it('flags an artifact that carries a secret-like token and names the file', () => {
@@ -166,7 +171,7 @@ describe('verify-pr container', () => {
 
   it('times a command out inside the container and records exit 124', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
-    const result = execInRound({ roundDir, timeoutSec: 1, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] });
+    const result = execInRound({ omcRoot, roundDir, timeoutSec: 1, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] });
     expect(result.exitCode).toBe(124);
     const log = readFileSync(join(roundDir, 'logs', result.logFile), 'utf8');
     expect(log).toContain('timed out after 1s');
@@ -176,6 +181,7 @@ describe('verify-pr container', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     const late = join(root, 'late.txt');
     const result = execInRound({
+      omcRoot,
       roundDir,
       timeoutSec: 1,
       argv: ['node', '-e', `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(late)}, 'late'), 2000)`],
@@ -201,24 +207,48 @@ describe('verify-pr container', () => {
 
   it('runs the command through docker exec in the PR clone, bounded by timeout inside the container', () => {
     const gate = startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
-    execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
     const last = readDockerCalls(binDir).at(-1);
     expect(last?.args).toEqual(['exec', '-w', join(roundDir, 'clone'), gate.name, 'timeout', '-k', '5', '30', 'node', '-e', 'process.exit(0)']);
   });
 
+  it('refuses a gate whose runtime is not docker or podman, before any docker exec', () => {
+    startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    const gate = JSON.parse(readFileSync(join(roundDir, 'boundary-gate.json'), 'utf8'));
+    writeFileSync(join(roundDir, 'boundary-gate.json'), JSON.stringify({ ...gate, runtime: 'sh' }));
+    const before = readDockerCalls(binDir).length;
+    expect(() => execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/docker or podman/);
+    expect(readDockerCalls(binDir)).toHaveLength(before);
+  });
+
   it('removes the container by its gate name on stop', () => {
     const gate = startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
-    stopRound(roundDir);
+    stopRound(roundDir, omcRoot);
     expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
   });
 });
 
 describe('verify-pr host and vm rounds', () => {
+  /** Prepares a real round with --trust-pr-head, which writes the consent record and boundary.json, and makes it the round. */
   function hostRound(mode: 'host' | 'vm'): PrepareContext {
-    const base = context();
-    const approval = { ...base.executionApproval, mode, source: 'local-trusted-head', basis: 'maintainer-local-run', by: 'alice', permission: 'write', reason: 'trusted head' };
-    writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify(approval));
-    return { ...base, executionApproval: approval as PrepareContext['executionApproval'] };
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(origin) },
+      { match: 'api user', stdout: 'alice\n' },
+      { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
+      { match: 'issues/7/comments', stdout: '11\n' },
+    ]);
+    const result = prepareRound({
+      pr: 7,
+      repo: 'octo/repo',
+      execution: mode,
+      trustPrHead: true,
+      contextOut: join(root, `context-${mode}.json`),
+      cloneUrl: origin.url,
+      omcRoot,
+      cacheRoot: join(root, 'cache'),
+    });
+    roundDir = result.roundDir;
+    return result.context;
   }
 
   it('refuses start for a host round, so the round keeps its approved mode', () => {
@@ -230,7 +260,7 @@ describe('verify-pr host and vm rounds', () => {
 
   it('runs exec on this machine in the PR clone, writes its numbered log, and makes no docker call', () => {
     hostRound('vm');
-    const result = execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(process.cwd()); process.exit(3)'] });
+    const result = execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(process.cwd()); process.exit(3)'] });
     expect(result).toEqual({ exitCode: 3, logFile: 'exec-1.log' });
     const log = readFileSync(join(roundDir, 'logs', 'exec-1.log'), 'utf8');
     expect(log.startsWith('$ node')).toBe(true);
@@ -242,27 +272,50 @@ describe('verify-pr host and vm rounds', () => {
 
   it('numbers the logs of a host round after the ones before it', () => {
     hostRound('host');
-    execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
-    const second = execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    const second = execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
     expect(second.logFile).toBe('exec-2.log');
   });
 
   it('times out a host command, records exit 124 and the timeout in its log', () => {
     hostRound('host');
-    const result = execInRound({ roundDir, timeoutSec: 1, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] });
+    const result = execInRound({ omcRoot, roundDir, timeoutSec: 1, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] });
     expect(result.exitCode).toBe(124);
     expect(readFileSync(join(roundDir, 'logs', result.logFile), 'utf8')).toContain('timed out after 1s');
   });
 
   it('does not pass the secret variables to a host command', () => {
     hostRound('host');
-    const result = execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(String(process.env.GH_TOKEN))'] });
+    const result = execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.stdout.write(String(process.env.GH_TOKEN))'] });
     expect(readFileSync(join(roundDir, 'logs', result.logFile), 'utf8')).toContain('undefined');
+  });
+
+  it('refuses to run a boundary.json that a PR planted, when prepare recorded no consent', () => {
+    writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify({ mode: 'host' }));
+    expect(() => execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/no consent from prepare/);
+    expect(existsSync(join(roundDir, 'logs'))).toBe(false);
+  });
+
+  it('refuses to run a round whose boundary.json was changed after prepare', () => {
+    hostRound('host');
+    writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify({ mode: 'vm' }));
+    expect(() => execInRound({ omcRoot, roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/does not match the approval/);
+    expect(existsSync(join(roundDir, 'logs'))).toBe(false);
+  });
+
+  it('refuses to run a round with the consent record of another round', () => {
+    hostRound('host');
+    const approved = readFileSync(join(roundDir, 'boundary.json'), 'utf8');
+    const other = join(root, 'pr7-verify-other');
+    mkdirSync(join(other, 'clone'), { recursive: true });
+    copyFileSync(consentPath(omcRoot, roundDir), consentPath(omcRoot, other));
+    writeFileSync(join(other, 'boundary.json'), approved);
+    expect(() => execInRound({ omcRoot, roundDir: other, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).toThrow(/names another round/);
   });
 
   it('stop has nothing to remove for a host round and makes no docker call', () => {
     hostRound('host');
-    stopRound(roundDir);
+    stopRound(roundDir, omcRoot);
     expect(readDockerCalls(binDir)).toEqual([]);
   });
 });

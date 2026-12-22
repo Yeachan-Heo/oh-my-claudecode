@@ -12,11 +12,11 @@
 import { randomBytes } from 'node:crypto';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
-import { basename, join, relative } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import { buildContainerRunArgv, type ContainerRuntime } from '../../team/container-launch.js';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { sha256Hex } from './check.js';
-import type { PrepareContext } from './prepare.js';
+import { readConsent, type PrepareContext, type RoundConsent } from './prepare.js';
 
 export const CONTAINER_IMAGE = 'node:22-bookworm';
 export const CONTAINER_HOME = '/tmp/home';
@@ -73,23 +73,40 @@ function runtimeCall(runtime: ContainerRuntime, args: readonly string[], input?:
   });
 }
 
+const CONTAINER_RUNTIMES: readonly string[] = ['docker', 'podman'];
+
 function readGate(roundDir: string): ContainerGate {
   const path = join(roundDir, 'boundary-gate.json');
   if (!existsSync(path)) throw new Error('container round has no boundary-gate.json; run start first');
-  return JSON.parse(readFileSync(path, 'utf8')) as ContainerGate;
+  const gate = JSON.parse(readFileSync(path, 'utf8')) as ContainerGate;
+  // The gate's runtime is the binary that exec runs, so only the runtimes start can write are accepted.
+  if (!CONTAINER_RUNTIMES.includes(gate.runtime)) throw new Error('boundary-gate.json runtime must be docker or podman');
+  return gate;
 }
 
 /**
- * A round is a container round once `start` has written its gate. A round without a gate is a host or vm round when its
- * boundary.json names one of those modes, since prepare writes that file. Anything else is treated as a container round,
- * so exec refuses it with the request to run `start`.
+ * The consent of a host or vm round, or undefined for a container round. The consent is the record prepare wrote in the OMC
+ * state directory, and the round's boundary.json must equal the approval in it. The PR code writes inside the round, so a
+ * boundary.json that names host or vm without a record is refused, and so is a record for another round, or one whose mode or
+ * head disagrees with its approval.
  */
-function isContainerRound(roundDir: string): boolean {
-  if (existsSync(join(roundDir, 'boundary-gate.json'))) return true;
-  const path = join(roundDir, 'boundary.json');
-  if (!existsSync(path)) return true;
-  const boundary = JSON.parse(readFileSync(path, 'utf8')) as { mode?: unknown };
-  return boundary.mode !== 'host' && boundary.mode !== 'vm';
+function consentOf(roundDir: string, omcRoot: string): RoundConsent | undefined {
+  const boundaryPath = join(roundDir, 'boundary.json');
+  const boundary: unknown = existsSync(boundaryPath) ? JSON.parse(readFileSync(boundaryPath, 'utf8')) : undefined;
+  const consent = readConsent(omcRoot, roundDir);
+  if (consent === undefined) {
+    const mode = (boundary as { mode?: unknown } | undefined)?.mode;
+    if (mode === 'host' || mode === 'vm') throw new Error(`${mode} round has no consent from prepare; its commands do not run`);
+    return undefined;
+  }
+  if (consent.roundDir !== resolve(roundDir)) throw new Error(`consent record names another round: ${consent.roundDir}`);
+  if ((consent.mode !== 'host' && consent.mode !== 'vm') || consent.approval.mode !== consent.mode || consent.approval.head !== consent.headSha) {
+    throw new Error('consent record does not agree on mode and head; its commands do not run');
+  }
+  if (JSON.stringify(boundary) !== JSON.stringify(consent.approval)) {
+    throw new Error('boundary.json does not match the approval prepare recorded; its commands do not run');
+  }
+  return consent;
 }
 
 /** Builds and starts the detached container, writes the nonce into it, and writes the gate and boundary files. */
@@ -217,14 +234,14 @@ function execOnHost(options: { roundDir: string; timeoutSec: number; argv: reado
  * Runs one command for the round, with its numbered exec log: in the started container for a container round, on this
  * machine in the PR clone for a host or vm round.
  */
-export function execInRound(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): ExecResult {
+export function execInRound(options: { roundDir: string; timeoutSec: number; argv: readonly string[]; omcRoot: string }): ExecResult {
   if (options.argv.length === 0) throw new Error('exec needs a command');
-  return isContainerRound(options.roundDir) ? execInGate(options) : execOnHost(options);
+  return consentOf(options.roundDir, options.omcRoot) ? execOnHost(options) : execInGate(options);
 }
 
 /** Removes the round's container by name; a container that is already gone is not an error. A host or vm round has none. */
-export function stopRound(roundDir: string): void {
-  if (!isContainerRound(roundDir)) return;
+export function stopRound(roundDir: string, omcRoot: string): void {
+  if (consentOf(roundDir, omcRoot)) return;
   const gate = readGate(roundDir);
   runtimeCall(gate.runtime, ['rm', '-f', gate.name]);
 }
