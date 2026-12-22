@@ -583,22 +583,29 @@ function settingsReadRules(file, label) {
   const permissions = permissionsOf(data, label, file);
   return ['deny', 'ask'].flatMap((list) => readRulesOf(ruleList(permissions, list, label, file).filter((rule) => rule.trim()), file));
 }
-// The managed settings file of the host: the path the host documents per system (the file applies
-// above every other level). A test or an installation passes its own path through
-// OMC_PROVIDER_MANAGED_SETTINGS_FILE, so the documented system path is never touched by a test.
+// The documented managed settings file of a platform: the path the host names per system (the file applies above every other level).
+function systemManagedSettingsFile(env = process.env, platform = process.platform) {
+  if (platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
+  if (platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
+  return '/etc/claude-code/managed-settings.json';
+}
+// The managed settings file whose Read rules are read. A test or an installation passes its own path through OMC_PROVIDER_MANAGED_SETTINGS_FILE,
+// which replaces the documented file here so that the documented path is never read by a test. The presence check (orgPolicyPaths) counts the
+// override beside the documented file instead, so an override never hides a system policy.
 function managedSettingsFile(env = process.env) {
   const override = env.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
   if (typeof override === 'string' && override.trim()) return resolve(override);
-  if (process.platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
-  if (process.platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
-  return '/etc/claude-code/managed-settings.json';
+  return systemManagedSettingsFile(env);
 }
 // The managed settings files of the host: the file of managedSettingsFile, then every *.json file of the sibling managed-settings.d directory in name order,
 // which the host merges above the base file. Hidden files (a name that starts with a dot) and names not ending in .json are ignored, as the host ignores
 // them. A missing directory holds none; any other error reading it throws, so a start that cannot see every managed file is refused like one that cannot
 // read the base file.
 function managedSettingsFiles(env = process.env) {
-  const base = managedSettingsFile(env);
+  return managedFilesOf(managedSettingsFile(env));
+}
+// A managed settings file and the managed-settings.d drop-ins beside it (see managedSettingsFiles).
+function managedFilesOf(base) {
   const dropIns = join(dirname(base), 'managed-settings.d');
   let names;
   try { names = readdirSync(dropIns); } catch (e) {
@@ -607,20 +614,26 @@ function managedSettingsFiles(env = process.env) {
   }
   return [base, ...names.filter((name) => name.endsWith('.json') && !name.startsWith('.')).sort().map((name) => join(dropIns, name))];
 }
-// The macOS managed preferences plists of the host (the MDM profile of the domain com.anthropic.claudecode): the device plist, then the plist of the
-// user, in a directory named after the user. Null when the user name cannot form that path (empty, `.`, `..`, or with a slash or a NUL): the caller
-// then cannot tell which plist applies. Other platforms have no such plist.
-function managedPreferencesPaths(platform, username) {
-  if (platform !== 'darwin') return [];
-  if (typeof username !== 'string' || username === '' || username === '.' || username === '..' || /[/\\\0]/.test(username)) return null;
-  const name = 'com.anthropic.claudecode.plist';
-  return [`/Library/Managed Preferences/${name}`, `/Library/Managed Preferences/${username}/${name}`];
+// Every path whose presence makes an organization policy source of the host exist: the documented managed settings file of the platform and the file
+// of OMC_PROVIDER_MANAGED_SETTINGS_FILE when it is set (a source beside the documented one), each with its managed-settings.d drop-ins; the server-managed
+// cache and the hybrid settings state of the config directory; on macOS the managed preferences plists of the domain com.anthropic.claudecode, the device
+// plist then the plist of the user in a directory named after the user. Null when the macOS user name cannot form that path (empty, `.`, `..`, or with a
+// slash or a NUL): the caller then cannot tell which plist applies.
+function orgPolicyPaths(configDir, env = process.env, platform = process.platform, username) {
+  let plists = [];
+  if (platform === 'darwin') {
+    if (typeof username !== 'string' || username === '' || username === '.' || username === '..' || /[/\\\0]/.test(username)) return null;
+    const name = 'com.anthropic.claudecode.plist';
+    plists = [`/Library/Managed Preferences/${name}`, `/Library/Managed Preferences/${username}/${name}`];
+  }
+  const bases = [systemManagedSettingsFile(env, platform)];
+  const override = env.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
+  if (typeof override === 'string' && override.trim()) bases.push(resolve(override));
+  return [...new Set(bases)].flatMap((base) => managedFilesOf(base)).concat(join(configDir, 'remote-settings.json'), ...hybridSettingsFiles(configDir), ...plists);
 }
-// Whether an organization policy source of the host exists: the managed settings file and every *.json file of its managed-settings.d directory, the
-// server-managed cache (remote-settings.json) and the hybrid settings state (state/hybrid-settings*.json) of the config directory, and the macOS managed
-// preferences plists. This module does not read any of them, so the presence of one, whatever it holds, makes the caller give up its judgment of the
-// Read rules. A check that fails counts as present (no permission, an unreadable directory, a name the system refuses), and so does every Windows host:
-// its registry policy is not read, and no cheap proof that it is absent exists.
+// Whether an organization policy source of the host exists (the paths of orgPolicyPaths). This module reads none of them, so the presence of one, whatever
+// it holds, makes the caller give up its judgment of the Read rules. A check that fails counts as present (no permission, an unreadable directory, a name
+// the system refuses), and so does every Windows host: its registry policy is not read, and no cheap proof that it is absent exists.
 const absentEntry = (e) => Boolean(e) && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
 function entryPresent(file) {
   try { lstatSync(file); return true; } catch (e) { return !absentEntry(e); }
@@ -631,14 +644,24 @@ function hybridSettingsFiles(configDir) {
   try { names = readdirSync(state); } catch (e) { if (absentEntry(e)) return []; throw e; }
   return names.filter((name) => name.startsWith('hybrid-settings') && name.endsWith('.json')).map((name) => join(state, name));
 }
-function orgPolicyPresent(configDir, env = process.env, platform = process.platform) {
-  if (platform === 'win32') return true;
+// The WSL rule of src/platform (isWSL): WSLENV is set, or the kernel release in /proc/version names Microsoft.
+function wslHost(env, procVersion) {
+  return env.WSLENV !== undefined || procVersion.toLowerCase().includes('microsoft');
+}
+function readProcVersion() {
+  try { return readFileSync('/proc/version', 'utf8'); } catch { return ''; }
+}
+// A WSL host is judged like a Windows host, and so is a host that names its policy folder through CLAUDE_CODE_MANAGED_SETTINGS_PATH (the folder is
+// not read here, so its presence counts). The organization policy paths are read through orgPolicyPaths.
+function orgPolicyPresent(configDir, env = process.env, platform = process.platform, procVersion = readProcVersion()) {
+  if (platform === 'win32' || wslHost(env, procVersion)) return true;
+  const policyFolder = env.CLAUDE_CODE_MANAGED_SETTINGS_PATH;
+  if (typeof policyFolder === 'string' && policyFolder.trim()) return true;
   try {
     let username;
     if (platform === 'darwin') { try { username = userInfo().username; } catch { username = undefined; } }
-    const plists = managedPreferencesPaths(platform, username);
-    if (plists === null) return true;
-    return [...managedSettingsFiles(env), join(configDir, 'remote-settings.json'), ...hybridSettingsFiles(configDir), ...plists].some(entryPresent);
+    const paths = orgPolicyPaths(configDir, env, platform, username);
+    return paths === null || paths.some(entryPresent);
   } catch {
     return true;
   }
@@ -801,7 +824,7 @@ module.exports = {
   settingsReadRules,
   managedSettingsFile,
   managedSettingsFiles,
-  managedPreferencesPaths,
+  orgPolicyPaths,
   orgPolicyPresent,
   addProjectRestrictions,
   anchorProjectRules,
