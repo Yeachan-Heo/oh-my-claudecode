@@ -32,11 +32,13 @@ const SECTIONS_BY_TYPE = {
 // Fragments a draft may hold, each replaced by a plain word before the sanitizer runs, so only the rest of the text is checked:
 // a GitHub link to an issue, pull request (with its files), release or file (blob), an OMC slash command, a built-in command of
 // Claude Code (written without a colon), the closing tags of a <details> block, a settings or memory file of Claude Code
-// (*.local.json, *.local.md), the standard Claude Code and OMC directories in the home directory (~/.claude, ~/.omc), the kernel
+// (*.local.json, *.local.md), the standard Claude Code and OMC directories and the Claude Code settings file in the home directory
+// (~/.claude, ~/.claude/, ~/.claude.json, ~/.omc), the kernel
 // release of WSL2 and the shell path that the environment report prints. A fragment starts at a token boundary, so a host or
 // a directory inside a longer path (http://host:8080, /srv/x/bin/y) is not cut out.
 const TOKEN_START = '(?<![\\w/:.@~-])';
-const BUILT_IN_COMMANDS = 'clear|compact|config|cost|doctor|help|login|logout|memory|model|permissions|plugin|review';
+const BUILT_IN_COMMANDS =
+  'agents|clear|compact|config|context|cost|doctor|help|hooks|init|login|logout|mcp|memory|model|permissions|plugin|resume|review|status';
 const ALLOWED_FRAGMENTS = [
   [/https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\/(?:issues|pull)\/\d+(?:\/files)?|\/releases\/(?:tag\/[\w.+-]+|latest)|\/blob\/[\w.+-]+\/[\w./+-]+(?:#L\d+(?:-L\d+)?)?)?(?![\w/-])/g, 'link'],
   [new RegExp(`${TOKEN_START}\\/(?:${BUILT_IN_COMMANDS})(?![\\w/-])`, 'gi'), 'command'],
@@ -44,12 +46,14 @@ const ALLOWED_FRAGMENTS = [
   [new RegExp(`${TOKEN_START}\\/(?:usr\\/)?(?:local\\/)?s?bin\\/[\\w.+-]+(?![\\w/.+-])`, 'g'), 'shell'],
   [/<\/[a-z][a-z0-9-]*>/gi, 'tag'],
   [/(?<![\w.@~-])[\w-]+\.local\.(?:json|md)(?!\.?[\w-])/gi, 'file'],
-  [/~\/\.(?:claude|omc)(?:\/[\w.-]+)?(?![\w\\/.%-])/g, 'config-dir'],
+  [/~\/\.(?:claude\.json|(?:claude|omc)(?:\/[\w.-]*)?)(?![\w\\/.%-])/g, 'config-dir'],
   [new RegExp(`${TOKEN_START}\\d+(?:\\.\\d+){3}-microsoft(?:-[\\w.]+)*(?![\\w.-])`, 'gi'), 'kernel'],
 ];
 
 // A full 40 or 64 character hex string is a secret. maskSecrets reads only a mixed letter-digit run, so a run of letters alone needs this check.
 const FULL_HEX_DIGEST = /\b(?:[0-9a-f]{40}|[0-9a-f]{64})\b/;
+// The commit of a GitHub link to a file (blob/<commit>/path) is not a secret: the link fragment allows it, and the checks read the text without it.
+const GITHUB_BLOB_COMMIT = /(github\.com\/[\w.-]+\/[\w.-]+\/blob\/)(?:[0-9a-f]{40}|[0-9a-f]{64})(?=\/[\w.])/g;
 
 function defaultRun(command, args) {
   const result = spawnSync(command, args, { encoding: 'utf-8', timeout: 5000, windowsHide: true });
@@ -143,12 +147,13 @@ function unredacted(text) {
   let masked = text;
   for (const [pattern, word] of ALLOWED_FRAGMENTS) masked = masked.replace(pattern, word);
   const clean = sanitizeCrashText(masked);
+  const checked = text.replace(GITHUB_BLOB_COMMIT, '$1commit');
   const privateMask = privatePathMask(process.env);
   return (
     clean.refused ||
     clean.text !== masked ||
-    maskSecrets(text) !== text ||
-    FULL_HEX_DIGEST.test(text) ||
+    maskSecrets(checked) !== checked ||
+    FULL_HEX_DIGEST.test(checked) ||
     (privateMask !== undefined && privateMask(text) !== text)
   );
 }

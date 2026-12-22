@@ -299,8 +299,32 @@ describe('issue-create diagnostics: --lint-draft', () => {
     const draft = FULL_DRAFT.replace('1. Run the start command.', '1. Run /clear, then /plugin and /compact.')
       .concat('Edit .claude/settings.local.json and CLAUDE.local.md.\n')
       .concat('Config: ~/.claude/settings.json and ~/.omc/state.\n')
+      .concat('Config: ~/.claude/ and ~/.claude.json\n')
       .concat('Source: https://github.com/Yeachan-Heo/oh-my-claudecode/blob/main/docs/REFERENCE.md#L10\n');
     expect(lintDraft(draft)).toEqual([]);
+  });
+
+  it('accepts a full commit only in the blob segment of a GitHub link, and rejects it elsewhere', async () => {
+    const { lintDraft } = await loadDiag();
+    const sha = '3f2a9c1d8e4b7a6051c2d3e4f5a6b7c8d9e0f1a2';
+    expect(lintDraft(`${FULL_DRAFT}Source: https://github.com/Yeachan-Heo/oh-my-claudecode/blob/${sha}/docs/REFERENCE.md#L10\n`)).toEqual([]);
+    const elsewhere = [
+      `Tag: https://github.com/Yeachan-Heo/oh-my-claudecode/releases/tag/${sha}`,
+      `File: https://github.com/Yeachan-Heo/oh-my-claudecode/blob/main/${sha}`,
+      `Source: https://git.corp.internal/blob/${sha}/app.md`,
+    ];
+    for (const line of elsewhere) {
+      expect(lintDraft(`${FULL_DRAFT}${line}\n`).some((p) => p.startsWith('unredacted: line 11: ')), line).toBe(true);
+    }
+  });
+
+  it('accepts the Claude Code commands of the list, and rejects a path that starts with one', async () => {
+    const { lintDraft } = await loadDiag();
+    const draft = FULL_DRAFT.replace('1. Run the start command.', '1. Run /mcp, /hooks, /agents, /resume, /status, /context and /init.');
+    expect(lintDraft(draft)).toEqual([]);
+    for (const line of ['Run /hooks/deploy.sh now.', 'Run /mcp-server now.']) {
+      expect(lintDraft(`${FULL_DRAFT}${line}\n`).some((p) => p.startsWith('unredacted: line 11: ')), line).toBe(true);
+    }
   });
 
   it('still rejects an address, a host, a home path and a private directory', async () => {
@@ -312,6 +336,7 @@ describe('issue-create diagnostics: --lint-draft', () => {
       'Config ~/.claude/projects/-home-anna-app/session.jsonl.',
       'Config ~/.claude\\projects\\-home-anna-acme\\s.jsonl',
       'Config ~/.claude%APPDATA%\\app.log',
+      'Config ~/.claude.json.bak',
       'Source https://git.corp.internal/blob/main/app.md',
     ];
     for (const line of lines) {
