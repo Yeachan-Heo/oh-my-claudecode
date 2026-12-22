@@ -42,7 +42,6 @@ export const TOOL_CATEGORIES = {
   DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',
-  REPORT_METRIC: 'report-metric',
   BINARY: 'binary',
   MEMORY_DIRECTIVES: 'memory-directives',
   ARTIFACT: 'artifact',

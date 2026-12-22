@@ -38,7 +38,6 @@ import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
 import { outputTools } from '../tools/output-tools.js';
 import { recallTools } from '../tools/recall-tools.js';
-import { reportMetricTool } from '../tools/report-metric-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
