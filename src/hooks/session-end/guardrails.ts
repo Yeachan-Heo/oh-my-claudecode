@@ -88,16 +88,28 @@ function usagePath(stateRoot?: string): string {
   return join(factoryStateDir(stateRoot), "chain-usage.json");
 }
 
-function stopMarkerPath(intentId: string, stateRoot?: string): string {
+/** Stop-marker path, or null for an intentId outside the charset (fail closed, no fs access). */
+function stopMarkerPath(intentId: string, stateRoot?: string): string | null {
+  if (!INTENT_ID_PATTERN.test(intentId)) return null;
   return join(factoryStateDir(stateRoot), `chain-${intentId}.stopped.json`);
 }
 
+/**
+ * Null-prototype object: an intentId of "__proto__" must become an own key,
+ * not a write to the prototype (which JSON.stringify would then drop).
+ * A corrupt file or a non-object JSON value (e.g. "null") reads as empty.
+ */
 function readUsageFile(stateRoot?: string): UsageFile {
+  const usage: UsageFile = Object.create(null);
   try {
-    return JSON.parse(readFileSync(usagePath(stateRoot), "utf-8")) as UsageFile;
+    const parsed: unknown = JSON.parse(readFileSync(usagePath(stateRoot), "utf-8"));
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      Object.assign(usage, parsed);
+    }
   } catch {
-    return {};
+    /* missing or unreadable: start from empty */
   }
+  return usage;
 }
 
 /**
@@ -165,6 +177,10 @@ export function acquireChainSlot(
     usage[intentId] = { date: dateKey, count: count + 1 };
     writeFileSync(usagePath(stateRoot), JSON.stringify(usage, null, 2));
     return { allowed: true, intentId, serialLock, dateKey, linkIndex: count + 1 };
+  } catch (err) {
+    // Any throw after the serial lock is taken must free it, or the chain stays locked for 24 h.
+    releaseFileLockSync(serialLock);
+    throw err;
   } finally {
     releaseFileLockSync(usageLock);
   }
@@ -184,7 +200,7 @@ export function readChainStopMarker(
   stateRoot?: string,
 ): StopMarker | null {
   const p = stopMarkerPath(intentId, stateRoot);
-  if (!existsSync(p)) return null;
+  if (p === null || !existsSync(p)) return null;
   try {
     return JSON.parse(readFileSync(p, "utf-8")) as StopMarker;
   } catch {
@@ -194,14 +210,18 @@ export function readChainStopMarker(
 
 /** Remove a chain's stop marker (after a human re-opens the chain). */
 export function clearChainStopMarker(intentId: string, stateRoot?: string): void {
+  const p = stopMarkerPath(intentId, stateRoot);
+  if (p === null) return;
   try {
-    unlinkSync(stopMarkerPath(intentId, stateRoot));
+    unlinkSync(p);
   } catch {
     /* already gone */
   }
 }
 
 function writeStopMarker(marker: StopMarker, stateRoot?: string): void {
+  const p = stopMarkerPath(marker.intentId, stateRoot);
+  if (p === null) throw new Error(`invalid intentId for stop marker: ${marker.intentId}`);
   mkdirSync(factoryStateDir(stateRoot), { recursive: true });
-  writeFileSync(stopMarkerPath(marker.intentId, stateRoot), JSON.stringify(marker, null, 2));
+  writeFileSync(p, JSON.stringify(marker, null, 2));
 }
