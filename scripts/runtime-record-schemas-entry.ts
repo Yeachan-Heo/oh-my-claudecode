@@ -33,7 +33,7 @@ const workerLaunchIdentityShape = {
   team_name: exactText,
   worker_name: exactText,
   pane_id: exactText,
-  provider: z.enum(['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity']),
+  provider: z.enum(['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity', 'opencode', 'blackbox', 'openhands']),
   created_at: finiteTimestamp,
 };
 const workerLaunchBinaryAttestationFailureSchema = z.object({
