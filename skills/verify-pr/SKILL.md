@@ -31,7 +31,8 @@ Every subcommand refuses unless `OMC_ENABLE_VERIFY_PR=1` is set.
    and then on the base. Assertions the harness counts go into `assertions.json`; see `references/artifact-contract.md`.
    The counts are your own record: the checker checks them against each other and against the report, not against the exec logs.
    VM rounds run one scenario script in both checkouts: `omc verify-pr exec <round> --execution vm --context <context.json>
-   --script <scenario.sh> --config <vm.json>`; see `references/vm.md`.
+   --script <scenario.sh> --config <vm.json>`; see `references/vm.md`. A VM log is the PR's own output: the scenario runs in
+   the guest with the client's rights and can send a result itself, so read the limits in `references/vm.md` before relying on it.
 4. Write `report.md`, `verdict.txt`, `assertions.json`, `boundary.json` (for container rounds the gate writes it), and
    `mutations.json` when the report claims per-commit coverage. Method and the A/B rules: `references/method.md`.
 5. `omc verify-pr scan <round>` must exit 0. Then `omc verify-pr check <round> --context <context.json> --context-sha256 <digest>`.
