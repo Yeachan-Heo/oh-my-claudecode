@@ -61,7 +61,6 @@ import {
   SlackConnectionStateTracker,
   startReplyListener,
   type ReplyListenerDaemonConfig,
-  type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
 
