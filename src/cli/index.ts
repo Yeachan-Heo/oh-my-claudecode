@@ -76,6 +76,13 @@ import { secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import {
+  backupCompareCommand,
+  backupExportCommand,
+  backupReceiptCommand,
+  backupRestoreCommand,
+  backupVerifyCommand,
+} from './commands/backup.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
@@ -1749,6 +1756,60 @@ Examples:
     process.exit(exitCode);
   });
 
+// Copy of the OMC state and configuration: export, verify, restore, compare (no switch).
+const backupCmd = program
+  .command('backup')
+  .description('Export, verify, restore and compare a copy of the OMC state and configuration');
+
+backupCmd
+  .command('export')
+  .description('Write an archive of the OMC state and configuration (secrets masked by default)')
+  .requiredOption('--out <file>', 'Archive file to create (an existing file is not overwritten)')
+  .option('--include-logs', 'Include the logs directory')
+  .option('--include-secrets', 'Keep notification tokens, webhook URLs and API keys unmasked')
+  .addHelpText('after', `
+Examples:
+  $ omc backup export --out ~/omc-backup.ndjson
+  $ omc backup export --out ~/omc-backup.ndjson --include-logs`)
+  .action(async (options) => {
+    process.exit(await backupExportCommand({
+      out: options.out,
+      includeLogs: options.includeLogs,
+      includeSecrets: options.includeSecrets,
+    }));
+  });
+
+backupCmd
+  .command('verify <file>')
+  .description('Check an archive: its chain, its seal and every record hash (exit 1 on any failure)')
+  .option('--expected-sha256 <hex>', 'Also require this archive_sha256')
+  .action(async (file, options) => {
+    process.exit(await backupVerifyCommand(file, { expectedSha256: options.expectedSha256 }));
+  });
+
+backupCmd
+  .command('restore <file>')
+  .description('Restore an archive into a new empty directory (a dry run unless --execute is given)')
+  .requiredOption('--destination <dir>', 'Directory to restore into: absent or empty, never the active state root')
+  .option('--execute', 'Write the files; without it only the plan is printed')
+  .action(async (file, options) => {
+    process.exit(await backupRestoreCommand(file, { destination: options.destination, execute: options.execute }));
+  });
+
+backupCmd
+  .command('receipt <dir>')
+  .description('Print whether a restore into a directory is verified, incomplete or absent (exit 0 only when verified)')
+  .action(async (dir) => {
+    process.exit(await backupReceiptCommand(dir));
+  });
+
+backupCmd
+  .command('compare <a> <b>')
+  .description('Compare two archives or restored directories by SHA-256 and print added, removed and changed paths as JSON')
+  .action(async (a, b) => {
+    process.exit(await backupCompareCommand(a, b));
+  });
+
 // Local decision server for the Jev judgment points: models and their files (nothing is fetched except by download).
 const jevOnnxCmd = program
   .command('jev-onnx')
@@ -2157,6 +2218,34 @@ program
   .action(async (subcommand: string | undefined, args: string[] | undefined) => {
     const { sessionCoordinatorCommand } = await import('./commands/session-coordinator.js');
     process.exitCode = await sessionCoordinatorCommand(subcommand, args ?? []);
+  });
+
+/**
+ * Browser hub for the session coordinator - serves a page for sessions, questions and permissions (docs/COORDINATOR.md)
+ */
+program
+  .command('hub [subcommand] [args...]')
+  .description('Browser hub: serve (needs OMC_HUB=1)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
+    const { hubCommand } = await import('./commands/hub.js');
+    process.exitCode = await hubCommand(subcommand, args ?? []);
+  });
+
+/**
+ * Stream Deck control of interactive cmux sessions: status | reply (see docs/STREAMDECK.md)
+ */
+program
+  .command('deck [subcommand] [args...]')
+  .description('Stream Deck control: status | reply (see docs/STREAMDECK.md)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
+    const { deckCommand } = await import('./commands/deck.js');
+    process.exitCode = await deckCommand(subcommand, args ?? []);
   });
 
 /**
