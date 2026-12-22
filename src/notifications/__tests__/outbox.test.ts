@@ -170,6 +170,35 @@ describe("notification outbox", () => {
     expect(receiver.received[0].requestId).toBe(file.replace(/\.json$/, ""));
   });
 
+  it.each([401, 403, 408, 429, 503])("queues a delivery the receiver answers with %i", async (status) => {
+    receiver.status = status;
+    await notify("session-idle", { sessionId: "s1" });
+    expect(queuedFiles()).toHaveLength(1);
+  });
+
+  it("does not queue a delivery the receiver answers with 400", async () => {
+    receiver.status = 400;
+    await notify("session-idle", { sessionId: "s1" });
+    expect(queuedFiles()).toHaveLength(0);
+  });
+
+  it("does not queue a failed delivery when the webhook sets retry: false", async () => {
+    notificationConfig.current = { enabled: true, webhook: { enabled: true, url: receiver.url, retry: false } };
+    receiver.status = 503;
+    await notify("session-idle", { sessionId: "s1" });
+    expect(queuedFiles()).toHaveLength(0);
+  });
+
+  it("does not queue a failed delivery of a webhook with custom headers, since the queue stores none", async () => {
+    notificationConfig.current = {
+      enabled: true,
+      webhook: { enabled: true, url: receiver.url, headers: { Authorization: "Bearer token-value" } },
+    };
+    receiver.status = 401;
+    await notify("session-idle", { sessionId: "s1" });
+    expect(queuedFiles()).toHaveLength(0);
+  });
+
   it("moves a delivery the receiver rejects with 400 to corrupt/", async () => {
     await notify("session-idle", { sessionId: "s1" });
     receiver.status = 400;

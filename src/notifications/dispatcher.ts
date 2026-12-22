@@ -1001,9 +1001,9 @@ export async function sendWebhook(
   }
 }
 
-/** Failures worth a later retry: 401, 403 and 5xx. Other 4xx answers would fail again. */
+/** Failures worth a later retry: 401, 403, 408, 429 and 5xx. Other 4xx answers would fail again. */
 function shouldQueueWebhookStatus(status: number): boolean {
-  return status === 401 || status === 403 || status >= 500;
+  return status === 401 || status === 403 || status === 408 || status === 429 || status >= 500;
 }
 
 function queueWebhook(
@@ -1012,6 +1012,9 @@ function queueWebhook(
   body: Record<string, unknown>,
 ): void {
   if (config.retry === false) return;
+  // Custom headers may carry credentials, so the queue never stores them (see outbox.ts). A
+  // delivery queued without them would be refused on every try and expire silently.
+  if (config.headers !== undefined && Object.keys(config.headers).length > 0) return;
   queueDelivery(requestId, {
     kind: "notify",
     url: config.url,
