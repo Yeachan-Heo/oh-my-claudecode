@@ -700,6 +700,28 @@ describe('document_read on OpenDocument files', () => {
     expect(result.text).toContain('| row-4 |');
   });
 
+  it('splits a row wider than 1024 columns that is larger than a page, so that every cell of it has an offset', async () => {
+    const wide = `<table:table-row><table:table-cell><text:p>row-3</text:p></table:table-cell><table:table-cell><text:p>${'z'.repeat(60 * 1024)}END</text:p></table:table-cell><table:table-cell table:number-columns-repeated="1100"/><table:table-cell><text:p>far</text:p></table:table-cell></table:table-row>`;
+    const content = odfContent(
+      `<office:spreadsheet><table:table table:name="T"><table:table-row><table:table-cell><text:p>name</text:p></table:table-cell></table:table-row>${wide}<table:table-row><table:table-cell><text:p>after</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>`,
+    );
+    const path = writeFile('wide-big-row.ods', buildZip([{ name: 'content.xml', data: content }]));
+    let text = '';
+    let offset = 0;
+    for (let page = 0; page < 50; page++) {
+      const result = await readTool(path, { offset });
+      expect(result.isError).toBe(false);
+      text += result.text;
+      const next = /next_offset: (\d+)/.exec(result.text);
+      if (next === null) break;
+      offset = Number(next[1]);
+    }
+    expect(text).toContain('- column 2: zzz');
+    expect(text).toContain('END');
+    expect(text).toContain('- column 1103: far');
+    expect(text).toContain('| after |');
+  });
+
   it('counts the cells of an ods sheet as its rows times its widest row', async () => {
     const wide = '<table:table-row><table:table-cell table:number-columns-repeated="7000"><text:p>x</text:p></table:table-cell></table:table-row>';
     const tall = '<table:table-row table:number-rows-repeated="150000"><table:table-cell><text:p>y</text:p></table:table-cell></table:table-row>';
