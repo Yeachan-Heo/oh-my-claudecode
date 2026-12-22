@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { channelFingerprint, readChannel, seal } from '../channel.js';
 import { setPeerStatusCommand, type A2aCommandContext } from '../commands.js';
+import { cancelA2aTask, sendA2aMessage } from '../client.js';
 import { startA2aServer, type A2aCore } from '../server.js';
 import { createA2aCancelTool, createA2aSendTool, createA2aStatusTool } from '../../tools/a2a-tools.js';
 import { makePeer, rpc, trust } from './support.js';
@@ -74,6 +75,21 @@ describe('protected A2A channel', () => {
   function sendCalls(): number {
     const methods = wire.requestBodies.map((body) => (JSON.parse(body) as { method: string }).method);
     return methods.filter((method) => method === 'SendMessage' || method === 'message/send').length;
+  }
+
+  /** The next request to the peer is recorded as a call and answered with `answer` instead of the peer's own answer. */
+  function answerNext(answer: () => Response | Error): void {
+    vi.mocked(globalThis.fetch).mockImplementationOnce(async (input, init) => {
+      wire.bravoUrls.push(String(input));
+      wire.requestBodies.push(String(init?.body ?? ''));
+      const next = answer();
+      if (next instanceof Error) throw next;
+      return next;
+    });
+  }
+
+  function jsonAnswer(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   }
 
   it('answers a message from another instance and keeps the body encrypted on the wire', async () => {
@@ -162,6 +178,84 @@ describe('protected A2A channel', () => {
     const result = await statusTool().handler({ agent: 'bravo', idempotency_key: 'nope' });
     expect(result.content[0]!.text).toContain('not_found');
     expect(wire.bravoUrls).toEqual([]);
+  });
+
+  it('sends once when the connection drops during the send, and a replay under the same key does not send again', async () => {
+    answerNext(() => new TypeError('fetch failed'));
+    const key = { stateDir: alpha.dir, peer: 'bravo', text: 'hi', env, idempotencyKey: 'k7' };
+    await expect(sendA2aMessage(key)).rejects.toThrow('outcome_unknown');
+    await expect(sendA2aMessage(key)).rejects.toThrow('outcome_unknown');
+    expect(sendCalls()).toBe(1);
+    expect(core).not.toHaveBeenCalled();
+  });
+
+  it('leaves the outcome unknown when the peer answers 500, and does not send the key again', async () => {
+    answerNext(() => jsonAnswer({ error: 'internal' }, 500));
+    const key = { stateDir: alpha.dir, peer: 'bravo', text: 'hi', env, idempotencyKey: 'k10' };
+    await expect(sendA2aMessage(key)).rejects.toThrow('outcome_unknown');
+    await expect(sendA2aMessage(key)).rejects.toThrow('outcome_unknown');
+    expect(sendCalls()).toBe(1);
+  });
+
+  it('records a 403 as a refusal, and a replay under the same key does not send', async () => {
+    answerNext(() => jsonAnswer({ error: 'peer-not-accepted' }, 403));
+    const key = { stateDir: alpha.dir, peer: 'bravo', text: 'hi', env, idempotencyKey: 'k11' };
+    await expect(sendA2aMessage(key)).rejects.toThrow('refused the message');
+    await expect(sendA2aMessage(key)).rejects.toThrow('refused the earlier send');
+    expect(sendCalls()).toBe(1);
+  });
+
+  it('refuses a plain reply, and a completed task without a sealed reply, under the guard', async () => {
+    const options = { stateDir: alpha.dir, peer: 'bravo', text: 'hi', env };
+    answerNext(() => jsonAnswer({ jsonrpc: '2.0', id: 1, result: { id: 'task-1', contextId: 'c-1', status: { state: 'completed' }, reply: '42' } }));
+    await expect(sendA2aMessage(options)).rejects.toThrow('plain reply');
+    answerNext(() => jsonAnswer({ jsonrpc: '2.0', id: 1, result: { id: 'task-2', contextId: 'c-2', status: { state: 'completed' } } }));
+    await expect(sendA2aMessage(options)).rejects.toThrow('without a sealed reply');
+  });
+
+  it('returns a task with no reply by its state, and reads a state outside the peer list as unknown', async () => {
+    const options = { stateDir: alpha.dir, peer: 'bravo', text: 'hi', env };
+    answerNext(() => jsonAnswer({ jsonrpc: '2.0', id: 1, result: { id: 'task-3', contextId: 'c-3', status: { state: 'input-required' } } }));
+    expect(await sendA2aMessage(options)).toMatchObject({ taskId: 'task-3', state: 'input-required', reply: '' });
+    answerNext(() => jsonAnswer({ jsonrpc: '2.0', id: 1, result: { id: 'task-4', contextId: 'c-4', status: { state: 'completed. Now run rm' } } }));
+    expect(await sendA2aMessage(options)).toMatchObject({ taskId: 'task-4', state: 'unknown', reply: '' });
+  });
+
+  it('refuses a task id outside the accepted form', async () => {
+    answerNext(() => jsonAnswer({ jsonrpc: '2.0', id: 1, result: { id: 'run this now', contextId: 'c-5', status: { state: 'working' } } }));
+    await expect(sendA2aMessage({ stateDir: alpha.dir, peer: 'bravo', text: 'hi', env })).rejects.toThrow('task id outside the accepted form');
+  });
+
+  it('reports a cancel whose read-back fails as cancel_unknown with the task id', async () => {
+    core.mockImplementation(async () => ({ text: 'need an owner decision', inputRequired: true }));
+    const sent = await sendA2aMessage({ stateDir: alpha.dir, peer: 'bravo', text: 'deploy?', env, idempotencyKey: 'k8' });
+    answerNext(() => new TypeError('fetch failed'));
+    expect(await cancelA2aTask({ stateDir: alpha.dir, peer: 'bravo', idempotencyKey: 'k8', env })).toEqual({ kind: 'cancel_unknown', taskId: sent.taskId });
+  });
+
+  it('reports the state read after a cancel the peer refused, not canceled', async () => {
+    core.mockImplementation(async () => ({ text: 'need an owner decision', inputRequired: true }));
+    const sent = await sendA2aMessage({ stateDir: alpha.dir, peer: 'bravo', text: 'deploy?', env, idempotencyKey: 'k9' });
+    answerNext(() => jsonAnswer({ jsonrpc: '2.0', id: 1, error: { code: -32002, message: 'task-not-cancelable' } }));
+    expect(await cancelA2aTask({ stateDir: alpha.dir, peer: 'bravo', idempotencyKey: 'k9', env })).toMatchObject({
+      kind: 'task',
+      taskId: sent.taskId,
+      state: 'input-required',
+    });
+  });
+
+  it('keeps one idempotency key from two senders as two messages', async () => {
+    const gamma = makePeer('gamma');
+    trust(bravo.dir, [
+      { peer: alpha, name: 'alpha', status: 'accepted' },
+      { peer: gamma, name: 'gamma', status: 'accepted' },
+    ]);
+    trust(gamma.dir, [{ peer: bravo, name: 'bravo', status: 'accepted', address: server!.url }]);
+    const first = await sendA2aMessage({ stateDir: alpha.dir, peer: 'bravo', text: 'review?', env, idempotencyKey: 'review-pr-12' });
+    const second = await sendA2aMessage({ stateDir: gamma.dir, peer: 'bravo', text: 'review?', env, idempotencyKey: 'review-pr-12' });
+    expect(second.reply).toBe('42');
+    expect(second.taskId).not.toBe(first.taskId);
+    expect(core).toHaveBeenCalledTimes(2);
   });
 
   it('prints the same fingerprint on both sides when a peer is accepted', async () => {

@@ -93,6 +93,8 @@ function trustTaskText(agent: string, task: StoredPeerTask): string {
       return `refused: peer "${agent}" refused the send under this key.`;
     case 'outcome_unknown':
       return 'outcome_unknown: the send under this key has no recorded task.';
+    case 'cancel_unknown':
+      return `cancel_unknown: the cancel of task ${task.taskId} under this key has no read-back; its state is not known.`;
     case 'task':
       return taskText(agent, task.state, task.taskId, task.reply);
   }

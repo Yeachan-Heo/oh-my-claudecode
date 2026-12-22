@@ -69,8 +69,9 @@ export async function fetchWithAuthRetry(
 }
 
 /**
- * Follow redirects by hand, so the next hop is checked before it is sent. A request that carries a credential is
- * refused (no request goes out) when the redirect leaves its origin or would reach a non-loopback http address.
+ * Follow redirects by hand, so the next hop is checked before it is sent. Every hop must be https, or http on the loopback
+ * interface. A credentialed request never follows to another origin, and a request with a body never follows to another
+ * origin. A refused hop sends nothing.
  */
 async function sendFollowingRedirects(
   agent: A2aAgentEntry,
@@ -92,13 +93,15 @@ async function sendFollowingRedirects(
       throw new Error(`remote agent "${agent.name}" followed more than ${MAX_REDIRECTS} redirects`);
     }
     const next = new URL(location, target);
-    if (credentialed) {
-      if (next.origin !== new URL(target).origin) {
-        throw new A2aRefusal('cross_origin_redirect', `remote agent "${agent.name}" redirected a credentialed request to another origin`);
-      }
-      if (!isAllowedEndpoint(next)) {
-        throw new A2aRefusal('a2a_url_not_https', `remote agent "${agent.name}" redirected a credentialed request to a non-https address`);
-      }
+    const crossOrigin = next.origin !== new URL(target).origin;
+    if (credentialed && crossOrigin) {
+      throw new A2aRefusal('cross_origin_redirect', `remote agent "${agent.name}" redirected a credentialed request to another origin`);
+    }
+    if (!isAllowedEndpoint(next)) {
+      throw new A2aRefusal('a2a_url_not_https', `remote agent "${agent.name}" redirected to a non-https address`);
+    }
+    if (crossOrigin && request.body !== undefined && request.body !== null) {
+      throw new A2aRefusal('cross_origin_redirect', `remote agent "${agent.name}" redirected a request with a body to another origin`);
     }
     await response.body?.cancel();
     target = next.href;
