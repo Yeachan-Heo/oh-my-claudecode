@@ -59,12 +59,26 @@ describe('readRtf code pages of fonts', () => {
 });
 
 describe('pageOf with a table header larger than a page', () => {
-  it('shows a row of a table whose header alone fills a page, without the header', () => {
+  it('reads a row under a header that fills a page as a list of its cells, after the header', () => {
     const doc = newDocument();
     addSheet(doc, 'Arkusz', [['h'.repeat(41_000)], ['wartosc-wiersza']]);
-    const page = pageOf(doc, 1, undefined);
-    expect(page.text).toContain('wartosc-wiersza');
-    expect(page.to).toBe(2);
+    const last = doc.units.length - 1;
+    const page = pageOf(doc, last, undefined);
+    expect(page.text).toContain('- column 1: wartosc-wiersza');
+    expect(page.to).toBe(doc.units.length);
+  });
+
+  it('reaches every part of a header that is larger than a page', () => {
+    const doc = newDocument();
+    addSheet(doc, 'Arkusz', [['h'.repeat(41_000)], ['wartosc-wiersza']]);
+    let text = '';
+    let offset = 0;
+    while (offset < doc.units.length) {
+      const page = pageOf(doc, offset, undefined);
+      text += page.text;
+      offset = page.to;
+    }
+    expect((text.match(/h/g) ?? []).length).toBe(41_000);
   });
 });
 

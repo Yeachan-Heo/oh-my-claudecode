@@ -22,6 +22,7 @@ const BLOCK_NAMES: ReadonlySet<string> = new Set([
   'dd',
   'blockquote',
   'pre',
+  'caption',
   'figcaption',
   'div',
   'section',
@@ -110,7 +111,7 @@ function readBlocks(el: XmlElement, out: Document): void {
     }
     addInline(out, inline);
     inline = '';
-    if (child.name === 'table') addTable(out, tableRows(child));
+    if (child.name === 'table' && !holdsCellBlock(child)) addDataTable(out, child);
     else if (elements(child).some(holdsBlock)) readBlocks(child, out);
     else addBlock(out, child);
   }
@@ -120,6 +121,22 @@ function readBlocks(el: XmlElement, out: Document): void {
 /** Whether an element is a block, or holds one at any depth. */
 function holdsBlock(el: XmlElement): boolean {
   return BLOCK_NAMES.has(el.name) || elements(el).some(holdsBlock);
+}
+
+/**
+ * Whether a cell of the table holds a block, such as a paragraph. A table of that kind is a layout table: it is read block
+ * by block, cell by cell, so that every paragraph has an offset of its own.
+ */
+function holdsCellBlock(table: XmlElement): boolean {
+  return [...descendants(table, 'td'), ...descendants(table, 'th')].some((cell) => elements(cell).some(holdsBlock));
+}
+
+/** A table whose cells hold text only: its caption is a text unit before its rows, which are row units. */
+function addDataTable(out: Document, table: XmlElement): void {
+  for (const caption of elements(table)) {
+    if (caption.name === 'caption') addBlock(out, caption);
+  }
+  addTable(out, tableRows(table));
 }
 
 /** The rows of a table, in order, each as the text of its cells. The row groups (thead, tbody, tfoot) are entered. */

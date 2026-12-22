@@ -1,10 +1,22 @@
 /**
  * The units of a document: the paragraphs, table rows, slides and chapters that document_read reads, and the Markdown
  * they make. A page that holds rows of a table repeats the header row of its sheet, so every page reads as a table.
+ *
+ * A unit never has to be cut to fit a page: a text longer than a page is split into units when it is added, and a row
+ * that would not fit a table of a page, with the header of its sheet, is added as a list of its cells, split the same way.
  */
 
 /** The most units one document may have. A document with more is refused. */
 export const MAX_DOCUMENT_UNITS = 200_000;
+
+/**
+ * The most bytes of the Markdown one page holds, its footer lines excluded (40 KB less 256 bytes for the footer). A unit
+ * of at most this size fits a page on its own.
+ */
+export const PAGE_TEXT_BYTES = 40 * 1024 - 256;
+
+/** The most columns of a row in a Markdown table. A wider row is written as a list of its cells. */
+const MAX_TABLE_COLUMNS = 1024;
 
 export type Unit = { kind: 'text'; text: string } | { kind: 'row'; sheet: number; header: boolean; cells: string[] };
 
@@ -33,9 +45,10 @@ function pushUnit(doc: Document, unit: Unit): void {
   doc.units.push(unit);
 }
 
-/** Adds a text unit. Empty text is not a unit. */
+/** Adds a text unit, or several when the text is longer than a page. Empty text is not a unit. */
 export function addText(doc: Document, text: string): void {
-  if (text !== '') pushUnit(doc, { kind: 'text', text });
+  if (text === '') return;
+  for (const part of splitText(text, PAGE_TEXT_BYTES)) pushUnit(doc, { kind: 'text', text: part });
 }
 
 /**
@@ -49,7 +62,7 @@ export function addSheet(doc: Document, name: string, rows: string[][]): void {
   }
   const sheet = doc.sheets.length;
   doc.sheets.push({ name, header: rows[0] });
-  rows.forEach((cells, index) => pushUnit(doc, { kind: 'row', sheet, header: index === 0, cells }));
+  addRows(doc, sheet, rows);
 }
 
 /**
@@ -60,7 +73,27 @@ export function addTable(doc: Document, rows: string[][]): void {
   if (rows.length === 0) return;
   const sheet = doc.sheets.length;
   doc.sheets.push({ header: rows[0] });
-  rows.forEach((cells, index) => pushUnit(doc, { kind: 'row', sheet, header: index === 0, cells }));
+  addRows(doc, sheet, rows);
+}
+
+/**
+ * Adds the rows of a sheet. A row is a row unit when its table, with the header of the sheet, fits a page and has no more
+ * than MAX_TABLE_COLUMNS columns. Any other row is added as text: a list of its cells.
+ */
+function addRows(doc: Document, sheet: number, rows: string[][]): void {
+  const { name, header } = doc.sheets[sheet];
+  const heading = name === undefined ? '' : `## ${name}\n\n`;
+  const headerBytes = cellsBytes(header);
+  rows.forEach((cells, index) => {
+    const isHeader = index === 0;
+    const width = Math.max(header.length, cells.length);
+    const bytes = isHeader ? tableBytes(1, headerBytes, width) : tableBytes(2, headerBytes + cellsBytes(cells), width);
+    if (width <= MAX_TABLE_COLUMNS && Buffer.byteLength(heading) + bytes <= PAGE_TEXT_BYTES) {
+      pushUnit(doc, { kind: 'row', sheet, header: isHeader, cells });
+    } else {
+      addText(doc, `${heading}${wideRow(cells)}`);
+    }
+  });
 }
 
 /** The Markdown of the units from `from` up to `to` (exclusive). Units are joined by a blank line. */
@@ -75,37 +108,26 @@ export function renderUnits(doc: Document, from: number, to: number): string {
       continue;
     }
     const sheet = doc.sheets[unit.sheet];
-    const heading = sheet.name === undefined ? '' : `## ${sheet.name}\n\n`;
-    if (unit.cells.length > MAX_TABLE_COLUMNS) {
-      parts.push(`${heading}${wideRow(unit.cells)}`);
-      index++;
-      continue;
-    }
     const body: string[][] = [sheet.header];
     while (index < to) {
       const row = doc.units[index];
-      if (row.kind !== 'row' || row.sheet !== unit.sheet || row.cells.length > MAX_TABLE_COLUMNS) break;
+      if (row.kind !== 'row' || row.sheet !== unit.sheet) break;
       if (!row.header) body.push(row.cells);
       index++;
     }
+    const heading = sheet.name === undefined ? '' : `## ${sheet.name}\n\n`;
     parts.push(`${heading}${markdownTable(body)}`);
   }
   return parts.join('\n\n');
 }
 
-/** A row too wide for a table, as a list of its non-empty cells by their column number. */
+/** A row that is not a table row, as a list of its non-empty cells by their column number. */
 function wideRow(cells: string[]): string {
   const lines = cells.flatMap((text, index) =>
     text === '' ? [] : [`- column ${index + 1}: ${escapeLine(text)}`],
   );
   return [`(a row of ${cells.length} columns, written as a list of its cells)`, ...lines].join('\n');
 }
-
-/** The most columns of a row in a Markdown table. A wider row is written as a list of its cells, so that a page keeps its table. */
-const MAX_TABLE_COLUMNS = 1024;
-
-/** The most bytes of the header and the divider of a table. A wider header is not written: a note gives its width instead. */
-const MAX_TABLE_HEADER_BYTES = 64 * 1024;
 
 /** A Markdown table. The first row is the header, and every row is padded to the widest one. */
 export function markdownTable(rows: string[][]): string {
@@ -114,12 +136,52 @@ export function markdownTable(rows: string[][]): string {
   const line = (cells: string[]): string =>
     `| ${Array.from({ length: width }, (_, index) => escapeCell(cells[index] ?? '')).join(' | ')} |`;
   const [header, ...body] = rows;
-  const headerLine = line(header);
   const divider = `| ${Array.from({ length: width }, () => '---').join(' | ')} |`;
-  if (headerLine.length + divider.length > MAX_TABLE_HEADER_BYTES) {
-    return `(a table of ${width} columns is not shown: its header is over 64 KB)`;
+  return [line(header), divider, ...body.map(line)].join('\n');
+}
+
+/** The bytes of the cells of a row, escaped as they are in a table. */
+function cellsBytes(cells: string[]): number {
+  let bytes = 0;
+  for (const cell of cells) bytes += Buffer.byteLength(escapeCell(cell));
+  return bytes;
+}
+
+/**
+ * An upper bound of the bytes of a Markdown table of `rows` rows, with `cells` bytes of cells in all and `width` columns.
+ * It counts the padding of the widest row, the divider and the line breaks.
+ */
+function tableBytes(rows: number, cells: number, width: number): number {
+  return cells + rows * (3 * width + 2) + 6 * width + 1;
+}
+
+/** The text in parts of at most `limit` bytes each, cut between characters. A text within the limit is one part. */
+function splitText(text: string, limit: number): string[] {
+  if (Buffer.byteLength(text) <= limit) return [text];
+  const parts: string[] = [];
+  let part = '';
+  let size = 0;
+  for (const char of text) {
+    const bytes = utf8Bytes(char);
+    if (size + bytes > limit) {
+      parts.push(part);
+      part = '';
+      size = 0;
+    }
+    part += char;
+    size += bytes;
   }
-  return [headerLine, divider, ...body.map(line)].join('\n');
+  parts.push(part);
+  return parts;
+}
+
+/** The bytes of one character in UTF-8. */
+function utf8Bytes(char: string): number {
+  const code = char.codePointAt(0) ?? 0;
+  if (code < 0x80) return 1;
+  if (code < 0x800) return 2;
+  if (code < 0x10000) return 3;
+  return 4;
 }
 
 function escapeLine(text: string): string {
