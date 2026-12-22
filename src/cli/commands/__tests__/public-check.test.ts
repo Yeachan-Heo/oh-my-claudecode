@@ -177,6 +177,26 @@ describe('omc public-check, staged and ranged content', () => {
     expect(logged.join('\n')).not.toContain('notes.md:1');
   });
 
+  it('scans the added lines of the working tree against a revision', () => {
+    write('notes.md', 'see /home/ala/old\n');
+    git(['add', 'notes.md']);
+    git(['commit', '-q', '-m', 'base']);
+    write('notes.md', 'see /home/ala/old\nsee /home/ala/proj/x\n');
+    expect(run({ range: 'HEAD' })).toBe(1);
+    expect(logged.join('\n')).toContain('notes.md:2 local_path');
+    expect(logged.join('\n')).not.toContain('notes.md:1');
+  });
+
+  it('reads a tracked symlink entry that is a plain file on disk as file content', () => {
+    symlinkSync('/home/ala/proj/x', join(repo, 'link.txt'));
+    git(['add', 'link.txt']);
+    git(['commit', '-q', '-m', 'base']);
+    rmSync(join(repo, 'link.txt'));
+    write('link.txt', 'see /home/ala/proj/x\n');
+    expect(run()).toBe(1);
+    expect(logged.join('\n')).toContain('link.txt:1 local_path');
+  });
+
   it('reads the staged paths and added lines under diff.mnemonicPrefix', () => {
     write('notes.md', 'clean\n');
     git(['add', 'notes.md']);
