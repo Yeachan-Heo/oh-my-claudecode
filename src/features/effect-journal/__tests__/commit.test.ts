@@ -3,13 +3,13 @@
  * command line; no real service is called.
  */
 
-import { existsSync, writeFileSync } from 'fs';
+import { existsSync, utimesSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { canonicalJson, effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
 import { PROVIDER_TIMEOUT_MS } from '../provider.js';
-import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../journal.js';
+import { beginEffect, effectRecordPath, readEffectRecord, sha256Hex, transitionEffect } from '../journal.js';
 import {
   RELEASE_INPUT,
   callCounts,
@@ -93,6 +93,38 @@ describe('effect_commit', () => {
 
     expect(await pending).toMatchObject({ ok: true, decision: 'rejected', receipt_id: null, projection: null, replayed: true });
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
+  it('does not move an accept that is still in flight to outcome_unknown', async () => {
+    const c = freshCase();
+    setMode(c, 'gated_accept');
+    const input = { effect_kind: 'release', effect_id: 'e52', args: { tag: 'v1' } };
+    const pending = effectCommit(input, c.options());
+    expect(readEffectRecord(c.stateDir, 'release', 'e52')?.state).toBe('dispatched');
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e52')?.state).toBe('dispatched');
+    expect(callCounts(c).query).toBe(0);
+
+    writeFileSync(join(c.providerDir, 'accept-gate'), '');
+    expect(await pending).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
+    expect(readEffectRecord(c.stateDir, 'release', 'e52')?.state).toBe('accepted');
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
+  it('reclaims an accept fence left by a process that is gone', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e53', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: input.args, session_id: 'session-1' }));
+    beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e53', bindingSha256 });
+    transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e53', bindingSha256, to: 'dispatched' });
+    const fence = `${effectRecordPath(c.stateDir, 'release', 'e53')}.accept.lock`;
+    writeFileSync(fence, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
+    utimesSync(fence, new Date(0), new Date(0));
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e53')?.state).toBe('outcome_unknown');
+    expect(callCounts(c).query).toBe(1);
   });
 
   it('distinguishes strict and explicit guarantees for a weaker-only provider', async () => {
