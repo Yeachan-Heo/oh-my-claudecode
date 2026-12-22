@@ -18,6 +18,10 @@ const isTreeText = (text) => text.split('\n').some(line => TREE_ROW.test(line));
 // The label and the value are quoted, so a word inside them is not the field.
 const isFocusedRow = (line) => FOCUSED.test(line.replace(QUOTED, ''));
 
+const marker = (omitted) => `[tree trimmed: ${omitted} lines omitted]`;
+// Added to a focused row that is cut on its own, when the focused rows alone exceed the budget.
+const ROW_MARK = ' [focused row trimmed]';
+
 // The longest prefix of the text that fits the budget in bytes, cut at a character boundary.
 function cutToBytes(text, budget) {
   let low = 0;
@@ -32,16 +36,17 @@ function cutToBytes(text, budget) {
 
 /**
  * Cuts a text to the budget in bytes. The lines from the start are kept while they fit, then the focused rows that are not yet
- * kept, with one line that says how many lines were cut. Returns the text unchanged when it fits.
+ * kept, with one line that says how many lines were cut. The focused rows stay whole. When they alone exceed the budget, each one
+ * is cut on its own (see trimFocusedRows). Returns the text unchanged when it fits.
  */
 export function trimTree(text, budget = TREE_BUDGET_BYTES) {
   if (bytes(text) <= budget) return text;
   const lines = text.split('\n');
   const focused = lines.flatMap((line, index) => (isFocusedRow(line) ? [index] : []));
-  const marker = (omitted) => `[tree trimmed: ${omitted} lines omitted]`;
   // Room for the marker (its longest form) and for every focused row, so the rows that must stay always fit.
   const reserve = bytes(marker(lines.length))
     + focused.reduce((sum, index) => sum + bytes(lines[index]) + 1, 0);
+  if (reserve > budget) return trimFocusedRows(lines, focused, budget);
 
   let end = 0;
   let used = 0;
@@ -57,8 +62,27 @@ export function trimTree(text, budget = TREE_BUDGET_BYTES) {
   const out = lines.slice(0, end);
   if (omitted > 0) out.push(marker(omitted));
   for (const index of tail) out.push(lines[index]);
-  const result = out.join('\n');
-  return bytes(result) > budget ? cutToBytes(result, budget) : result;
+  return out.join('\n');
+}
+
+// The focused rows, with the marker, do not fit the budget. Only the focused rows are kept. Each one is kept whole when it fits its
+// share of the budget, and is otherwise cut on its own and marked with ROW_MARK. Rows that cannot hold their mark are left out,
+// and the marker counts every line that is not kept.
+function trimFocusedRows(lines, focused, budget) {
+  const headOf = (keep) => (keep < lines.length ? marker(lines.length - keep) : '');
+  const slotOf = (keep) => Math.floor((budget - (headOf(keep) ? bytes(headOf(keep)) + 1 : 0)) / keep);
+  let keep = focused.length;
+  while (keep > 0 && slotOf(keep) < bytes(ROW_MARK) + 2) keep -= 1;
+  const head = headOf(keep);
+  const slot = keep > 0 ? slotOf(keep) : 0;
+  const rows = focused.slice(0, keep).map((index) => fitRow(lines[index], slot));
+  return (head ? [head, ...rows] : rows).join('\n');
+}
+
+// The row, or its first part with ROW_MARK, in at most `slot` bytes counting its newline.
+function fitRow(line, slot) {
+  if (bytes(line) + 1 <= slot) return line;
+  return cutToBytes(line, slot - 1 - bytes(ROW_MARK)) + ROW_MARK;
 }
 
 // The driver's error codes for a missing window and for a permission that is not granted.

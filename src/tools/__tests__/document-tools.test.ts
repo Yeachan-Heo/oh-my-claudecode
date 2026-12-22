@@ -219,6 +219,73 @@ describe('document_read on xlsx files', () => {
     expect(result.text).toContain('## Data');
     expect(result.text).toContain('| 1 | x |');
   });
+
+  it('keeps the gaps between cells, so every value sits under its column', async () => {
+    const workbook = `${XML_HEAD}<workbook ${SS_NS} ${REL_NS}><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+    const sheet = `${XML_HEAD}<worksheet ${SS_NS}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="C1" t="inlineStr"><is><t>c</t></is></c></row><row r="2"><c r="B2"><v>2</v></c></row></sheetData></worksheet>`;
+    const path = writeFile(
+      'gaps.xlsx',
+      buildZip([
+        { name: 'xl/workbook.xml', data: workbook },
+        {
+          name: 'xl/_rels/workbook.xml.rels',
+          data: rels([{ id: 'rId1', type: `${REL_TYPE}/worksheet`, target: 'worksheets/sheet1.xml' }]),
+        },
+        { name: 'xl/worksheets/sheet1.xml', data: sheet },
+      ]),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| a |  | c |');
+    expect(result.text).toContain('|  | 2 |  |');
+  });
+
+  it('opens a large sheet whose table is within the cell limit', async () => {
+    const columns = 'ABCDEFGHIJ';
+    const rowsXml = Array.from({ length: 200 }, (_, r) =>
+      `<row r="${r + 1}">${[...columns].map((col) => `<c r="${col}${r + 1}"><v>${r + 1}</v></c>`).join('')}</row>`,
+    ).join('');
+    const workbook = `${XML_HEAD}<workbook ${SS_NS} ${REL_NS}><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+    const sheet = `${XML_HEAD}<worksheet ${SS_NS}><sheetData>${rowsXml}</sheetData></worksheet>`;
+    const path = writeFile(
+      'large.xlsx',
+      buildZip([
+        { name: 'xl/workbook.xml', data: workbook },
+        {
+          name: 'xl/_rels/workbook.xml.rels',
+          data: rels([{ id: 'rId1', type: `${REL_TYPE}/worksheet`, target: 'worksheets/sheet1.xml' }]),
+        },
+        { name: 'xl/worksheets/sheet1.xml', data: sheet },
+      ]),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('## Data');
+    expect(result.text).toContain('| 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |');
+    expect(result.text).toContain('| 200 | 200 | 200 | 200 | 200 | 200 | 200 | 200 | 200 | 200 |');
+  });
+
+  it('refuses a sheet whose padded table is over the cell limit, before the table is built', async () => {
+    // Each row holds one value in column XFD, so every row is padded to 16384 cells.
+    const rowsXml = Array.from({ length: 200 }, (_, r) => `<row r="${r + 1}"><c r="XFD${r + 1}"><v>1</v></c></row>`).join('');
+    const workbook = `${XML_HEAD}<workbook ${SS_NS} ${REL_NS}><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+    const sheet = `${XML_HEAD}<worksheet ${SS_NS}><sheetData>${rowsXml}</sheetData></worksheet>`;
+    const path = writeFile(
+      'wide.xlsx',
+      buildZip([
+        { name: 'xl/workbook.xml', data: workbook },
+        {
+          name: 'xl/_rels/workbook.xml.rels',
+          data: rels([{ id: 'rId1', type: `${REL_TYPE}/worksheet`, target: 'worksheets/sheet1.xml' }]),
+        },
+        { name: 'xl/worksheets/sheet1.xml', data: sheet },
+      ]),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('Sheet Data is too large');
+    expect(result.text).toContain('the limit is 2000000');
+  });
 });
 
 describe('document_read on pptx files', () => {
