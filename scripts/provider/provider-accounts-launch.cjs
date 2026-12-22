@@ -25,7 +25,7 @@ const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/profile.cjs');
 const accounts = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
-const { claudeConfigDirEnvOf, configDirOf, isAnthropicUrl, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
+const { claudeConfigDirEnvOf, configDirOf, isAnthropicUrl, keysNaming, withoutGatewayEnv, withoutVariables } = require('./lib/env.cjs');
 const { isInlineJson, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -107,14 +107,17 @@ const userSettings = readSettingsObject(join(configDirOf(process.env, homedir())
 if (userSettings && userSettings.apiKeyHelper) fail(2, 'the user settings file has an apiKeyHelper, which turns the subscription login off; start aborted');
 // The env block of a settings file is applied by Claude Code over the process environment, which the scrub below does not reach: a credential variable there
 // turns the subscription login off as well. The name is printed, the value never.
-const credentialEnvName = (file) => (file && file.env && typeof file.env === 'object' ? CREDENTIAL_VARIABLES.find((name) => Object.prototype.hasOwnProperty.call(file.env, name)) : undefined);
+const credentialEnvName = (file) => (file && file.env && typeof file.env === 'object' ? keysNaming(file.env, CREDENTIAL_VARIABLES)[0] : undefined);
 if (userSettings && credentialEnvName(userSettings)) fail(2, `the user settings file sets ${credentialEnvName(userSettings)} in its env block, which turns the subscription login off; start aborted`);
 
+// The options are the arguments before a `--` terminator: the text after it is the prompt for claude and no option (see takeResume).
+const terminator = argv.indexOf('--');
+const optionArgs = terminator < 0 ? argv : argv.slice(0, terminator);
 // Only the separate form `--settings <file>` is read; `--settings=<file>` would skip the apiKeyHelper check, so it is refused.
-if (argv.some((a) => a.startsWith('--settings='))) fail(2, 'use --settings <file> with a separate argument, not --settings=<file>; start aborted');
-const at = argv.indexOf('--settings');
-if (at >= 0 && (at + 1 >= argv.length || argv[at + 1] === '')) fail(2, '--settings has no file; start aborted');
-const source = at >= 0 ? argv[at + 1] : null;
+if (optionArgs.some((a) => a.startsWith('--settings='))) fail(2, 'use --settings <file> with a separate argument, not --settings=<file>; start aborted');
+const at = optionArgs.indexOf('--settings');
+if (at >= 0 && (at + 1 >= optionArgs.length || optionArgs[at + 1] === '')) fail(2, '--settings has no file; start aborted');
+const source = at >= 0 ? optionArgs[at + 1] : null;
 // A --settings value that is JSON text (after white space, as Claude Code reads it) is the settings itself, not a file: it gets no copy file name of its own.
 const inlineJson = source !== null && isInlineJson(source);
 const fileSource = source !== null && !inlineJson ? source : null;
@@ -160,7 +163,8 @@ function runChild(claude, args, env, cleanup) {
 // The gateway keys leave the child environment (withoutGatewayEnv), and no settings file the child reads (user, local, project, --settings) may set an
 // apiKeyHelper, a credential variable or a foreign base URL in its env block: Claude Code applies that block over the environment.
 function startProcessResume(profile) {
-  for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) {
+  // The names match as keysNaming matches them: on win32 a variable keeps the letter case it was set with.
+  for (const name of keysNaming(process.env, ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'])) {
     if ((process.env[name] ?? '').trim() !== '') fail(2, `${name} is set and would take precedence over the account token; start aborted`);
   }
   const refusal = subscriptionSettingsRefusal({ configDir: configDirOf(process.env, homedir()), projectDir: process.cwd(), settingsArgs: argv });
@@ -175,7 +179,7 @@ function startProcessResume(profile) {
   const keyVariables = accountsOf(profile).map((item) => item.key.env).filter(Boolean);
   const configDir = configDirOf(process.env, homedir());
   const env = {
-    ...withoutVariables(withoutGatewayEnv(process.env), keyVariables),
+    ...withoutVariables(withoutGatewayEnv(process.env), [...keyVariables, ...CREDENTIAL_VARIABLES]),
     CLAUDE_CODE_OAUTH_TOKEN: read.key,
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
     ...claudeConfigDirEnvOf(process.env, homedir()),
@@ -234,7 +238,7 @@ sweepSessionCopies();
 // name from its file name and a hash of its full path (two files with one name in different directories get two copies); without --settings the copy is
 // per process: session-<pid>.json, or background-<pid>.json for a background start.
 const sourcePath = fileSource ? resolve(fileSource) : null;
-const background = argv.includes('--bg');
+const background = optionArgs.includes('--bg');
 const copy = sourcePath !== null && inSettingsDir(sourcePath)
   ? sourcePath
   : fileSource
@@ -263,7 +267,6 @@ if (!fileSource) console.error(`provider-accounts-launch: settings copy of this 
 
 const args = [...argv];
 // Without --settings the copy flag goes before a `--` terminator: after it, claude reads --settings as prompt text and the session loses the gateway.
-const terminator = argv.indexOf('--');
 if (at >= 0) args[at + 1] = copy;
 else args.splice(terminator < 0 ? args.length : terminator, 0, '--settings', copy);
 if (resume.account !== null) args.unshift('--resume', resume.session);
@@ -273,6 +276,5 @@ if (resume.account !== null) args.unshift('--resume', resume.session);
 const removeSessionCopy = () => { if (!fileSource && !background) { try { unlinkSync(copy); } catch { /* already gone */ } } };
 const removeUnstartedCopy = () => { if (!fileSource) { try { unlinkSync(copy); } catch { /* already gone */ } } };
 const configDir = configDirOf(process.env, homedir());
-const env = { ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', ...claudeConfigDirEnvOf(process.env, homedir()), OMC_CLAUDE_CONFIG_DIR: configDir };
-for (const name of CREDENTIAL_VARIABLES) delete env[name];
+const env = withoutVariables({ ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', ...claudeConfigDirEnvOf(process.env, homedir()), OMC_CLAUDE_CONFIG_DIR: configDir }, CREDENTIAL_VARIABLES);
 runChild(claude, args, env, { unstarted: removeUnstartedCopy, ended: removeSessionCopy });

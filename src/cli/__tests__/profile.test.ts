@@ -654,6 +654,34 @@ describe('omc profile export / import', () => {
     }
   });
 
+  it('imports a regular file whose name contains " link to "', async () => {
+    const staging = join(tempRoot, 'staging');
+    mkdirSync(join(staging, 'praca'), { recursive: true });
+    writeFileSync(join(staging, 'praca', 'settings.json'), '{}');
+    writeFileSync(join(staging, 'praca', 'a link to b.txt'), 'NOTATKA');
+    const archive = join(tempRoot, 'linkname.tgz');
+    execFileSync('tar', ['-czf', archive, '-C', staging, 'praca']);
+
+    const result = await runProfile(['import', archive, '--name', 'druga']);
+
+    expect(result.code).toBe(0);
+    expect(readFileSync(join(profileDir('druga'), 'a link to b.txt'), 'utf8')).toBe('NOTATKA');
+  });
+
+  it('refuses a hard link whose name contains " link to " and writes nothing', async () => {
+    const staging = join(tempRoot, 'staging');
+    mkdirSync(join(staging, 'praca'), { recursive: true });
+    writeFileSync(join(staging, 'praca', 'settings.json'), '{}');
+    linkSync(join(staging, 'praca', 'settings.json'), join(staging, 'praca', 'a link to b.txt'));
+    const archive = join(tempRoot, 'hardlink-name.tgz');
+    execFileSync('tar', ['-czf', archive, '-C', staging, 'praca']);
+
+    const result = await runProfile(['import', archive]);
+
+    expect(result.code).toBe(1);
+    expect(existsSync(profileDir('praca'))).toBe(false);
+  });
+
   it('refuses an archive that contains a hard link and writes nothing', async () => {
     const staging = join(tempRoot, 'staging');
     mkdirSync(join(staging, 'praca'), { recursive: true });

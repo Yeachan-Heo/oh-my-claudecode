@@ -437,10 +437,18 @@ function checkArchive(archive: string): string {
     tops.add(entry.split('/')[0]);
   }
   if (tops.size !== 1) throw new ProfileError('Archive must contain exactly one top-level profile directory.', 1);
+  // The verbose listing has one line per name, in the same order. An entry line ends with its name; a hard link adds " link to <target>" after it,
+  // and its target is never checked, so it is refused.
   const types = listArchive(archive, '-tvzf');
-  for (const line of types) {
-    // A hard link is refused by its "link to" line, since its target is never checked and some tar builds do not mark it with the h type.
-    if ((line[0] !== '-' && line[0] !== 'd') || line.includes(' link to ')) {
+  if (types.length !== names.length) throw new ProfileError('Archive listing does not match its entries; refusing to import.', 1);
+  const linkTo = ' link to ';
+  const occurrences = (text: string) => text.split(linkTo).length - 1;
+  for (let i = 0; i < types.length; i++) {
+    // Some tar builds do not mark a hard link with the h type, so the text decides too. A regular file may hold " link to " in its name: the text
+    // counts only when the name holds it as many times.
+    const line = types[i];
+    const plain = (line[0] === '-' || line[0] === 'd') && line.endsWith(names[i]) && occurrences(line) === occurrences(names[i]);
+    if (!plain) {
       throw new ProfileError('Archive contains a link or special file; refusing to import.', 1);
     }
   }

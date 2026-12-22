@@ -102,6 +102,14 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.argv).toEqual(['--resume', session, '--', '--session', 'text', '--resume-on']);
   });
 
+  it('(U5) --settings and --settings= after a `--` terminator are prompt text: no settings file is read from them and claude gets them intact', () => {
+    const f = fixture({ transport: 'process' });
+    const session = '11111111-2222-4333-8444-555555555555';
+    const r = f.run(['--resume-on', 'main', '--session', session, '--', '--settings', 'missing.json', '--settings=/nope', '--bg']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.argv).toEqual(['--resume', session, '--', '--settings', 'missing.json', '--settings=/nope', '--bg']);
+  });
+
   it('(U6) --resume-on with the process transport: the key variables of every account leave the child environment, the leased token stays', () => {
     const f = fixture({ transport: 'process', accounts: [
       { id: 'main', label: 'main', type: 'oauth-token', key: { env: 'ACC_MAIN_TOKEN' } },

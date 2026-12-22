@@ -236,19 +236,22 @@ function isForeignProvider(env) {
 // carries a leased account token takes none of them: the token would go through the gateway or to another address (the default is Anthropic).
 const GATEWAY_ENV = Object.freeze(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
 
-// `env` without the gateway keys; the same object when it holds none of them.
-function withoutGatewayEnv(env) {
-  if (!GATEWAY_ENV.some((name) => name in env)) return env;
-  const copy = { ...env };
-  for (const name of GATEWAY_ENV) delete copy[name];
-  return copy;
+// The keys of `object` that name one of `names`. On win32 a name matches a variable of any letter case: the environment of Windows is case-insensitive,
+// and a copy of it keeps the case the variable was set with (a settings env block is read the same way).
+function keysNaming(object, names) {
+  const same = process.platform === 'win32' ? (a, b) => a.toUpperCase() === b.toUpperCase() : (a, b) => a === b;
+  return Object.keys(object).filter((key) => names.some((name) => same(name, key)));
 }
 
-// `env` without the named variables (the account key variables of a profile); the same object when it holds none of them. On win32 a name matches a
-// variable of any letter case: the environment of Windows is case-insensitive, and a copy of it keeps the case the variable was set with.
+// `env` without the gateway keys; the same object when it holds none of them.
+function withoutGatewayEnv(env) {
+  return withoutVariables(env, GATEWAY_ENV);
+}
+
+// `env` without the named variables (the account key variables of a profile); the same object when it holds none of them. A name matches as keysNaming
+// matches it.
 function withoutVariables(env, names) {
-  const same = process.platform === 'win32' ? (a, b) => a.toUpperCase() === b.toUpperCase() : (a, b) => a === b;
-  const present = Object.keys(env).filter((key) => names.some((name) => same(name, key)));
+  const present = keysNaming(env, names);
   if (present.length === 0) return env;
   const copy = { ...env };
   for (const key of present) delete copy[key];
@@ -292,4 +295,5 @@ module.exports = {
   isForeignProvider,
   withoutGatewayEnv,
   withoutVariables,
+  keysNaming,
 };
