@@ -834,8 +834,56 @@ mkdir "$lock_dir"
 run_locked echo never
 assert_equals "lock without flock: a held lock stops after the timeout" "1" "$LOCK_RC"
 assert_contains "lock without flock: the timeout is reported" "error|Failed to acquire lock after 1s" "$LOCK_OUT"
+assert_contains "lock without flock: the message names the lock directory and the rmdir command" "rmdir -- \"${lock_dir}\"" "$LOCK_OUT"
 assert_equals "lock without flock: a lock held by someone else is kept" "yes" "$([[ -d "$lock_dir" ]] && echo yes || echo no)"
 rmdir "$lock_dir"
+
+# ── recorded Claude Code panes ────────────────────────────────────────────────
+
+source "${PSM_LIB_DIR}/tmux.sh"
+
+echo ""
+echo "=== recorded Claude Code panes: the input box is ready, dialogs and shells are not ==="
+
+RECORDED_PANES="${SCRIPT_DIR}/../../../src/team/__tests__/fixtures/pane-frames/claude"
+
+# Recordings (paths under claude/) that show Claude's input prompt ready to type into. Every other
+# recording is expected not to match. A busy screen counts when its empty input box is drawn.
+recorded_pane_is_ready() {
+    case "$1" in
+        2.1.142/idle-bypass.txt|2.1.142/idle-gutter.txt) return 0 ;;
+        2.1.325/busy-*.txt|2.1.325/done*.txt|2.1.325/idle*.txt) return 0 ;;
+        2.1.328/idle-after-fullscreen-renderer.txt) return 0 ;;
+        synthetic/loading-in-scrollback.txt|synthetic/output-quoting-first-run-dialogs.txt) return 0 ;;
+        unversioned/idle-welcome-greater-than.txt) return 0 ;;
+    esac
+    return 1
+}
+
+# Prints the recordings whose result differs from the expectation, under the current locale.
+recorded_pane_mismatches() {
+    local file rel pane expected got
+    while IFS= read -r file; do
+        rel="${file#"$RECORDED_PANES"/}"
+        expected=1
+        if recorded_pane_is_ready "$rel"; then expected=0; fi
+        pane="$(cat "$file")"
+        got=1
+        if _psm_pane_has_claude_prompt "$pane" claude; then got=0; fi
+        if [[ "$got" != "$expected" ]]; then echo "$rel"; fi
+    done < <(find "$RECORDED_PANES" -type f -name '*.txt' | sort)
+}
+
+assert_equals "recordings are present" "yes" "$(find "$RECORDED_PANES" -type f -name '*.txt' | grep -q . && echo yes || echo no)"
+assert_equals "recorded panes: every result matches the expectation" "" "$(recorded_pane_mismatches)"
+assert_equals "recorded panes: every result matches under LC_ALL=C" "" "$(export LC_ALL=C; recorded_pane_mismatches)"
+
+frame_pane="$(cat "${RECORDED_PANES}/2.1.325/idle.txt")"
+if _psm_pane_has_claude_prompt "$frame_pane" zsh; then
+    fail "recorded input box in a zsh pane is not the prompt" "matched"
+else
+    pass "recorded input box in a zsh pane is not the prompt"
+fi
 
 echo "Results: ${PASS} passed, ${FAIL} failed"
 

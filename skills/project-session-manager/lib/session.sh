@@ -28,7 +28,7 @@ psm_with_lock() {
     (
         until mkdir -- "$lock_dir" 2>/dev/null; do
             if (( waited >= timeout )); then
-                echo "error|Failed to acquire lock after ${timeout}s" >&2
+                echo "error|Failed to acquire lock after ${timeout}s. If no psm command is running, remove the stale lock with: rmdir -- \"${lock_dir}\"" >&2
                 exit 1
             fi
             sleep 1
