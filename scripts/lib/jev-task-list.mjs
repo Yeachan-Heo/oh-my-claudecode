@@ -1192,9 +1192,14 @@ export function readJournal(since, limit, env = process.env) {
   // A checkpoint above the head is a journal that was wiped or restored: the numbering restarted, so the reader resyncs.
   if (since > top || (since < top && (floor === 0 || since + 1 < floor))) return { truncated: true, since, floor, head: top, records: [] };
   const records = [];
+  let next = since + 1;
   for (const name of names) {
     if (numberOf(name) <= since) continue;
     if (records.length >= limit) break;
+    // The numbers run without a gap on disk. A number above the next one is a record that a parallel append numbered first and is still linking
+    // (the listing is not a snapshot): the batch stops before it and the next read returns it. Pruning removes only the oldest records.
+    if (numberOf(name) !== next) break;
+    next += 1;
     const { record } = readRecord(join(dir, name));
     if (!record) {
       // A listed record that cannot be read (pruned after the listing, or corrupt) is a hole: the batch never runs past it. With no record

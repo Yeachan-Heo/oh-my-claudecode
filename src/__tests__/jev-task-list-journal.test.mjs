@@ -299,4 +299,25 @@ describe('retention of the event journal', () => {
     expect(L.readJournal(40, 100, environment)).toMatchObject({ truncated: true, since: 40, floor: 0, head: 50, records: [] });
     expect(L.readJournal(50, 100, environment)).toMatchObject({ truncated: false, since: 50, floor: 0, head: 50, records: [] });
   });
+
+  it('stops a read before a number that is not on disk yet, and returns it with the next read', () => {
+    const c = fresh();
+    seedJournal(c, 5, [1, 2, 3, 5]);
+    const environment = envFor(c);
+
+    expect(L.readJournal(3, 100, environment)).toMatchObject({ truncated: false, since: 3, head: 5, records: [] });
+
+    seedJournal(c, 5, [1, 2, 3, 4, 5]);
+    expect(L.readJournal(3, 100, environment).records.map((r) => r.seq)).toEqual([4, 5]);
+  });
+
+  it('keeps reading from the oldest record that a row floor leaves', () => {
+    const c = fresh();
+    seedJournal(c, 8, [4, 5, 6, 7, 8]);
+    const environment = envFor(c);
+
+    expect(L.readJournal(3, 100, environment)).toMatchObject({ truncated: false, floor: 4, head: 8 });
+    expect(L.readJournal(3, 100, environment).records.map((r) => r.seq)).toEqual([4, 5, 6, 7, 8]);
+    expect(L.readJournal(2, 100, environment)).toMatchObject({ truncated: true, since: 2, floor: 4 });
+  });
 });
