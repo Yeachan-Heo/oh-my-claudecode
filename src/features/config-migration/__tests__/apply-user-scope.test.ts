@@ -258,7 +258,8 @@ describe('config migration user scope', () => {
     const registryApplied = readBytes(registryPath);
     const claudeApplied = readBytes(claudePath);
 
-    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    // The user removed alpha and also edited other. A removal alone leaves the registry as apply found it, which is the state before.
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin', cwd: '/work/other' } }));
     writeFileSync(claudePath, JSON.stringify({ mcpServers: {} }));
 
     const result = rollbackMigration(id, testRoot);
@@ -417,14 +418,20 @@ describe('config migration user scope', () => {
     expect(existsSync(manifestPath)).toBe(false);
   });
 
-  it('refuses the whole user scope when the registry file the user deleted is gone, and finishes once it is restored', () => {
+  it('refuses the whole user scope when the registry the user deleted held other before apply, and finishes once it is restored', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
     const { id, manifestPath } = applyUser();
     const registryApplied = readBytes(registryPath);
     rmSync(registryPath);
 
     const result = rollbackMigration(id, testRoot);
 
-    expect(result.refused).toEqual([{ target: registryPath, name: 'alpha', reason: 'changed-since-apply' }]);
+    // Deleting the file leaves no entries, so both servers the registry held after apply are named.
+    expect(result.refused).toEqual(expect.arrayContaining([
+      { target: registryPath, name: 'other', reason: 'changed-since-apply' },
+      { target: registryPath, name: 'alpha', reason: 'changed-since-apply' },
+    ]));
+    expect(result.refused).toHaveLength(2);
     expect(existsSync(manifestPath)).toBe(true);
 
     writeFileSync(registryPath, registryApplied as Buffer);
@@ -432,7 +439,7 @@ describe('config migration user scope', () => {
 
     expect(retry.refused).toEqual([]);
     expect(retry.removed).toEqual(['alpha']);
-    expect(existsSync(registryPath)).toBe(false);
+    expect(readJson(registryPath)).toEqual({ other: { command: 'other-bin' } });
     expect(readJson(claudePath)).toEqual({ numStartups: 1 });
     expect(existsSync(manifestPath)).toBe(false);
   });
