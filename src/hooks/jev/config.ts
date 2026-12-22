@@ -140,7 +140,9 @@ export type JevCoreConfig = Pick<
 
 export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfig {
   const raw = env.OMC_JEV?.trim();
-  const masterOff = raw === 'off';
+  // OMC_JEV_SESSION_STRICT=1 turns on the stricter reading (the same switch as scripts/jev-resolve.mjs jevSessionStrict): see the entries below.
+  const strict = env.OMC_JEV_SESSION_STRICT?.trim() === '1';
+  const masterOff = strict ? raw?.toLowerCase() === 'off' : raw === 'off';
   const points = new Set<string>();
   const activatedPoints = new Set<string>();
   const offPoints = new Set<string>();
@@ -151,16 +153,21 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
   const profile = env.OMC_JEV_PROFILE?.trim() || null;
   const profileNames = profile === null ? undefined : profilePoints(profile);
   if (!masterOff) for (const name of profileNames ?? []) points.add(name);
-  if (raw && raw !== 'off') {
+  if (raw && !masterOff) {
     for (const entry of raw.split(',')) {
       const token = entry.trim();
       if (!token) continue;
       const colon = token.lastIndexOf(':');
       const name = colon === -1 ? token : token.slice(0, colon);
+      const suffix = colon === -1 ? '' : token.slice(colon + 1);
+      const offSuffix = suffix.trim().toLowerCase(); // `point: off` is off, with the spaces trimmed as before
+      const modifier = strict ? offSuffix : suffix.toLowerCase();
+      // Strict: only active, shadow and off are modifiers; an entry with any other suffix is ignored.
+      if (strict && colon !== -1 && !['active', 'shadow', 'off'].includes(modifier)) continue;
       if (name === 'intent') continue;
-      const isActive = colon !== -1 && token.slice(colon + 1) === 'active';
-      const isOff = colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === 'off';
-      const isShadow = colon !== -1 && token.slice(colon + 1) === 'shadow';
+      const isActive = modifier === 'active';
+      const isOff = offSuffix === 'off';
+      const isShadow = modifier === 'shadow';
       if (name === 'all') {
         if (isOff) {
           // `all:off` withdraws the wildcard instead of enabling it.
@@ -169,6 +176,8 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
         } else {
           allPoints = true;
           if (isActive) activateAll = true;
+          // Strict: the last `all` entry decides, so a bare `all` or `all:shadow` clears an earlier `all:active`.
+          else if (strict) activateAll = false;
         }
       } else if (isOff) {
         points.delete(name);
@@ -178,8 +187,10 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
       } else {
         offPoints.delete(name);
         points.add(name);
+        // Strict: the last entry of the name wins, so a bare or `point:shadow` entry as the last one clears an earlier activation;
+        // a `point:shadow` entry as the last one pins the point to shadow in both readings.
         if (isActive) activatedPoints.add(name);
-        // The last entry of the name wins: only a `point:shadow` entry as the last one pins it to shadow.
+        else if (strict) activatedPoints.delete(name);
         if (isShadow) shadowPoints.add(name);
         else shadowPoints.delete(name);
       }
