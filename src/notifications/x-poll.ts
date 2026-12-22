@@ -1,7 +1,9 @@
 /**
- * X (Twitter) mention adapter for reply routing. It reads the mentions of the bot account, answers mentions from the
- * owner's allowFrom with `claude -p`, and posts the answer as a reply. Guest mode (off by default) lets other authors
- * ask a read-only agent, a few times a day per author. The access token is sent only to the API and never logged.
+ * X (Twitter) mention adapter for reply routing. It reads the mentions of the bot account and posts the answers as
+ * replies. A mention from the owner's allowFrom runs `claude -p` in the owner's working directory, with the owner's
+ * settings and session. Every other run is isolated: no tools, no settings, no hooks, no slash commands, no session kept
+ * on disk, and the text goes on stdin with its `@` neutralized. Guest mode (off by default) lets other authors ask such
+ * a run, a few times a day per author. The access token is sent only to the API and never logged.
  */
 
 import { execFile } from "child_process";
@@ -23,7 +25,7 @@ export interface XPollOptions {
   allowFrom: string[];
   /** Maximum reads of the mentions endpoint per day */
   dailyReadLimit: number;
-  /** Guest mode: mentions from other authors run a read-only agent in an empty directory */
+  /** Guest mode: mentions from other authors run an isolated agent that has no tools */
   guests: { enabled: boolean; perAuthorPerDay: number };
   /** Counters, the last seen mention id and the agent session of each author */
   stateFile: string;
@@ -37,9 +39,13 @@ export interface XPollOptions {
 interface XPollState {
   day: string;
   reads: number;
+  /** False until the first poll has run; that poll only sets sinceId. */
+  baselined: boolean;
   sinceId?: string;
   guestRuns: Record<string, number>;
   sessions: Record<string, string>;
+  /** Ids of the answers the owner's runs posted (capped). A reply to one of them keeps the owner's tools. */
+  ownPosts: string[];
 }
 
 interface XTweet {
@@ -49,15 +55,55 @@ interface XTweet {
   referenced_tweets?: Array<{ type: string; id: string }>;
 }
 
+interface XFeed {
+  data?: XTweet[];
+  includes?: { tweets?: XTweet[] };
+  meta?: { next_token?: string };
+}
+
+/** The outcome of one `claude -p` call: its stdout, or the reason it failed. */
+interface ClaudeRun {
+  stdout: string;
+  failure?: string;
+}
+
 const X_TEXT_LIMIT = 280;
+const URL_WEIGHT = 23;
+// Code point ranges that X weighs as 1; every other code point weighs 2 (twitter-text, weighted character count).
+const WEIGHT_ONE_RANGES: Array<[number, number]> = [
+  [0, 4351],
+  [8192, 8205],
+  [8208, 8223],
+  [8242, 8247],
+];
 const CLAUDE_TIMEOUT_MS = 300_000;
+const OWN_POSTS_LIMIT = 500;
+// Flags of an isolated run, the set the repo's isolated call uses (scripts/provider/lib/claude-child.cjs): no built-in
+// tools (--allowedTools would only skip the permission prompt and leave the owner's settings in place), no MCP servers,
+// no settings, no slash commands, no session written to disk.
+const ISOLATED_ARGS = [
+  "-p",
+  "--output-format",
+  "json",
+  "--tools",
+  "",
+  "--strict-mcp-config",
+  "--mcp-config",
+  '{"mcpServers":{}}',
+  "--setting-sources",
+  "",
+  "--no-session-persistence",
+  "--disable-slash-commands",
+  "--permission-mode",
+  "plan",
+];
 
 function dayOf(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
 function readState(path: string, now: Date): XPollState {
-  const fresh: XPollState = { day: dayOf(now), reads: 0, guestRuns: {}, sessions: {} };
+  const fresh: XPollState = { day: dayOf(now), reads: 0, baselined: false, guestRuns: {}, sessions: {}, ownPosts: [] };
   let saved: Partial<XPollState>;
   try {
     saved = JSON.parse(readFileSync(path, "utf-8")) as Partial<XPollState>;
@@ -68,9 +114,11 @@ function readState(path: string, now: Date): XPollState {
   return {
     day: fresh.day,
     reads: sameDay ? (saved.reads ?? 0) : 0,
+    baselined: saved.baselined === true,
     sinceId: saved.sinceId,
     guestRuns: sameDay ? (saved.guestRuns ?? {}) : {},
     sessions: saved.sessions ?? {},
+    ownPosts: saved.ownPosts ?? [],
   };
 }
 
@@ -101,6 +149,18 @@ function referencedOf(tweet: XTweet, included: Map<string, XTweet>): XTweet[] {
     .filter((found): found is XTweet => found !== undefined);
 }
 
+/**
+ * True when a mention replies to or quotes a post that is neither the owner's nor an answer the owner's runs posted.
+ * A referenced post that X did not include counts as someone else's.
+ */
+function quotesOthers(tweet: XTweet, included: Map<string, XTweet>, state: XPollState, options: XPollOptions): boolean {
+  return (tweet.referenced_tweets ?? []).some((reference) => {
+    if (state.ownPosts.includes(reference.id)) return false;
+    const found = included.get(reference.id);
+    return found === undefined || !options.allowFrom.includes(found.author_id);
+  });
+}
+
 /** The mention, then the posts it replies to or quotes, oldest first: the context the agent gets. Quoted posts are data. */
 function contextOf(tweet: XTweet, included: Map<string, XTweet>): string {
   const related = referencedOf(tweet, included).map(
@@ -114,56 +174,141 @@ function newerId(current: string | undefined, candidate: string): string {
   return current;
 }
 
+/** X's weight of one code point. */
+function weightOf(codePoint: number): number {
+  return WEIGHT_ONE_RANGES.some(([low, high]) => codePoint >= low && codePoint <= high) ? 1 : 2;
+}
+
+/** The answer as units of X's weight: each URL is one unit of URL_WEIGHT, every other code point is one unit. */
+function unitsOf(answer: string): Array<{ text: string; weight: number }> {
+  return Array.from(answer.matchAll(/https?:\/\/\S+|[\s\S]/gu), (match) => {
+    const text = match[0];
+    const isUrl = text.startsWith("http://") || text.startsWith("https://");
+    return { text, weight: isUrl ? URL_WEIGHT : weightOf(text.codePointAt(0) ?? 0) };
+  });
+}
+
+/** An isolated run's text comes from other authors: a fullwidth commercial at keeps `@path` from being read as a file. */
+function neutralize(prompt: string): string {
+  return prompt.replace(/@/g, "＠");
+}
+
+/** The environment of an isolated run: the caller's, without the provider variables, with the OMC hooks off. */
+function isolatedEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, DISABLE_OMC: "1", CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1" };
+  for (const key of Object.keys(env)) if (key.startsWith("ANTHROPIC_")) delete env[key];
+  return env;
+}
+
+function failureOf(error: { killed?: boolean; code?: unknown; signal?: unknown }): string {
+  if (error.killed === true) return "timeout";
+  if (typeof error.code === "number") return `exit ${error.code}`;
+  return String(error.code ?? error.signal ?? "error");
+}
+
+/** Runs `command` with the prompt on stdin, so no text of the prompt is read as an argument. Never rejects. */
+function callClaude(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv | undefined,
+  cwd: string,
+  prompt: string,
+): Promise<ClaudeRun> {
+  return new Promise((resolve) => {
+    const child = execFile(command, args, { cwd, env, timeout: CLAUDE_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+      resolve(error ? { stdout: "", failure: failureOf(error) } : { stdout });
+    });
+    // A child that exits before it reads the prompt has already given its result; the write error adds nothing.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(prompt);
+  });
+}
+
+/** The result text of a run, or undefined after logging why it failed. The log holds no prompt, output or token. */
+function answerOf(run: ClaudeRun): string | undefined {
+  if (run.failure !== undefined) return failed(run.failure);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(run.stdout);
+  } catch {
+    return failed("unreadable output");
+  }
+  const result = parsed as { is_error?: unknown; result?: unknown } | null;
+  if (result === null || typeof result !== "object" || result.is_error === true || typeof result.result !== "string") {
+    return failed("no result text");
+  }
+  return result.result.trim();
+}
+
+function failed(reason: string): undefined {
+  console.error(`[x-poll] agent run failed: ${reason}`);
+  return undefined;
+}
+
 /**
- * Runs the agent for one mention and resolves with its answer; a failed run answers nothing.
- * `restricted` runs get no built-in tools and no MCP servers. A guest always gets a new session in a new directory: a
- * session is looked up under the directory it was made in, so a guest session cannot be resumed.
+ * Runs the agent for one mention and resolves with its answer; a failed run answers nothing, and its reason is logged.
+ * An owner's run resumes the owner's session in the owner's directory. An isolated run (another author's mention, or an
+ * owner's mention that quotes someone else) gets a fresh directory and keeps no session, so no later run resumes it.
  */
-function runAgent(
+async function runAgent(
   options: XPollOptions,
   state: XPollState,
   authorId: string,
   prompt: string,
-  guest: boolean,
   restricted: boolean,
 ): Promise<string> {
-  const known = guest ? undefined : state.sessions[authorId];
+  if (restricted) {
+    // The directory is removed after the run: the run sees no project files and leaves nothing behind.
+    const cwd = mkdtempSync(join(tmpdir(), "omc-x-isolated-"));
+    try {
+      const run = await callClaude(options.claudeCommand, ISOLATED_ARGS, isolatedEnv(), cwd, neutralize(prompt));
+      return answerOf(run) ?? "";
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }
+  const known = state.sessions[authorId];
   const sessionId = known ?? randomUUID();
-  if (!guest) state.sessions[authorId] = sessionId;
+  state.sessions[authorId] = sessionId;
   const sessionArgs = known === undefined ? ["--session-id", sessionId] : ["--resume", sessionId];
-  // A restricted run answers in text only: --tools "" empties the built-in tools, --strict-mcp-config starts no MCP server.
-  // (--allowedTools would only skip the permission prompt for these tools, and would leave the owner's settings in place.)
-  const toolArgs = restricted ? ["--tools", "", "--strict-mcp-config"] : [];
-  const cwd = guest ? mkdtempSync(join(tmpdir(), "omc-x-guest-")) : options.ownerCwd;
-
-  return new Promise((resolve) => {
-    execFile(
-      options.claudeCommand,
-      ["-p", ...toolArgs, ...sessionArgs, prompt],
-      { cwd, timeout: CLAUDE_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
-      (error, stdout) => {
-        if (guest) rmSync(cwd, { recursive: true, force: true });
-        // A failed run drops the stored session: a session that never started, or one that cannot be resumed, would fail
-        // every later mention of this author.
-        if (error && !guest) delete state.sessions[authorId];
-        resolve(error ? "" : stdout.trim());
-      },
-    );
-  });
+  const run = await callClaude(options.claudeCommand, ["-p", "--output-format", "json", ...sessionArgs], undefined, options.ownerCwd, prompt);
+  const answer = answerOf(run);
+  // A failed run drops the stored session: a session that never started, or one that cannot be resumed, would fail
+  // every later mention of this author.
+  if (answer === undefined) delete state.sessions[authorId];
+  return answer ?? "";
 }
 
-/** The answer in parts of at most 280 characters, each part a reply to the part before it. */
-async function postAnswer(options: XPollOptions, inReplyTo: string, answer: string): Promise<void> {
-  const characters = Array.from(answer);
+/**
+ * The answer in parts of at most 280 weighted characters, each part a reply to the part before it. Returns the ids of
+ * the posted parts, so the caller can recognise its own answers later.
+ */
+async function postAnswer(options: XPollOptions, inReplyTo: string, answer: string): Promise<string[]> {
+  const parts: string[] = [];
+  let current = "";
+  let weight = 0;
+  for (const unit of unitsOf(answer)) {
+    if (current !== "" && weight + unit.weight > X_TEXT_LIMIT) {
+      parts.push(current);
+      current = "";
+      weight = 0;
+    }
+    current += unit.text;
+    weight += unit.weight;
+  }
+  if (current !== "") parts.push(current);
+
+  const ids: string[] = [];
   let parent = inReplyTo;
-  for (let start = 0; start < characters.length; start += X_TEXT_LIMIT) {
-    const part = characters.slice(start, start + X_TEXT_LIMIT).join("");
+  for (const part of parts) {
     const body = (await xRequest(options, "/2/tweets", {
       method: "POST",
       body: JSON.stringify({ text: part, reply: { in_reply_to_tweet_id: parent } }),
     })) as { data: { id: string } };
     parent = body.data.id;
+    ids.push(parent);
   }
+  return ids;
 }
 
 /**
@@ -172,32 +317,38 @@ async function postAnswer(options: XPollOptions, inReplyTo: string, answer: stri
  */
 export async function pollXMentions(options: XPollOptions): Promise<void> {
   const state = readState(options.stateFile, options.now());
-  if (state.reads >= options.dailyReadLimit) return;
+  const tweets: XTweet[] = [];
+  const included = new Map<string, XTweet>();
+  let token: string | undefined;
+  // Every page of new mentions is read before any is answered. X lists the newest first, so stopping after one page
+  // would move sinceId past the older mentions on the pages not read. Each page counts against the daily limit.
+  do {
+    if (state.reads >= options.dailyReadLimit) return;
+    // Counted before the request: X charges every read, a failed one included.
+    state.reads++;
+    writeState(options.stateFile, state);
+    const params = new URLSearchParams({
+      "tweet.fields": "author_id,conversation_id,referenced_tweets",
+      expansions: "referenced_tweets.id",
+      max_results: "100",
+    });
+    if (state.sinceId !== undefined) params.set("since_id", state.sinceId);
+    if (token !== undefined) params.set("pagination_token", token);
+    const page = (await xRequest(options, `/2/users/${options.botUserId}/mentions?${params}`, { method: "GET" })) as XFeed;
+    tweets.push(...(page.data ?? []));
+    for (const tweet of page.includes?.tweets ?? []) included.set(tweet.id, tweet);
+    token = page.meta?.next_token;
+  } while (token !== undefined);
 
-  // Counted before the request: X charges every read, a failed one included.
-  state.reads++;
-  writeState(options.stateFile, state);
-  const params = new URLSearchParams({
-    "tweet.fields": "author_id,conversation_id,referenced_tweets",
-    expansions: "referenced_tweets.id",
-    max_results: "100",
-  });
-  if (state.sinceId !== undefined) params.set("since_id", state.sinceId);
-  // Ten was too few: a burst of mentions could push the owner's mention out of the window before the next poll.
-  const feed = (await xRequest(options, `/2/users/${options.botUserId}/mentions?${params}`, { method: "GET" })) as {
-    data?: XTweet[];
-    includes?: { tweets?: XTweet[] };
-  };
-
-  // The first poll only sets the baseline: mentions written before the first poll run no agent.
-  if (state.sinceId === undefined) {
-    for (const tweet of feed.data ?? []) state.sinceId = newerId(state.sinceId, tweet.id);
+  // The first poll only sets the baseline: mentions written before it run no agent. Also when it finds nothing.
+  if (!state.baselined) {
+    for (const tweet of tweets) state.sinceId = newerId(state.sinceId, tweet.id);
+    state.baselined = true;
     writeState(options.stateFile, state);
     return;
   }
 
-  const included = new Map((feed.includes?.tweets ?? []).map((tweet) => [tweet.id, tweet]));
-  for (const tweet of [...(feed.data ?? [])].reverse()) {
+  for (const tweet of [...tweets].reverse()) {
     state.sinceId = newerId(state.sinceId, tweet.id);
     const owner = options.allowFrom.includes(tweet.author_id);
     if (!owner) {
@@ -209,11 +360,15 @@ export async function pollXMentions(options: XPollOptions): Promise<void> {
     // The count is written before the agent runs, so a crash in the run cannot leave it uncounted.
     writeState(options.stateFile, state);
 
-    // An owner's mention that quotes a post by someone else runs without tools too: the quoted text is not the owner's.
-    const quotesOthers = referencedOf(tweet, included).some((found) => !options.allowFrom.includes(found.author_id));
-    const answer = await runAgent(options, state, tweet.author_id, contextOf(tweet, included), !owner, !owner || quotesOthers);
+    const restricted = !owner || quotesOthers(tweet, included, state, options);
+    const answer = await runAgent(options, state, tweet.author_id, contextOf(tweet, included), restricted);
     writeState(options.stateFile, state);
-    if (answer !== "") await postAnswer(options, tweet.id, answer);
+    if (answer === "") continue;
+    const posted = await postAnswer(options, tweet.id, answer);
+    if (!restricted) {
+      state.ownPosts = [...state.ownPosts, ...posted].slice(-OWN_POSTS_LIMIT);
+      writeState(options.stateFile, state);
+    }
   }
   writeState(options.stateFile, state);
 }
