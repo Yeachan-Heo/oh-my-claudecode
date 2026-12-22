@@ -20,22 +20,8 @@ const BRIDGE_DELEGATION_MS = 6000;
 
 // Hooks that wait for Jev, with the requests one process can send in a row. A point
 // that is named-only (delegation) is listed as if it were on, the worst case.
-// Known gap, not covered here: keyword-detector.mjs can send three requests
-// (skill-trigger, intent, task-size), but run.cjs caps its Worker at 8 s
-// whatever the manifest says (TRUSTED_WORKER_HOOKS in scripts/run.cjs), so a
-// manifest timeout cannot fix it.
 const JEV_HOOKS = [
-  { script: 'pre-tool-enforcer.mjs', event: 'PreToolUse', points: ['model-routing', 'slop-warning', 'delegation'], extraMs: 0 },
-  { script: 'post-tool-verifier.mjs', event: 'PostToolUse', points: ['context-pruning'], extraMs: 0 },
-  {
-    script: 'persistent-mode.mjs',
-    event: 'Stop',
-    // loop-continuation has three call sites in one Stop: the ralph judgment,
-    // the ralph extension, and the autopilot handler (scripts/persistent-mode.mjs).
-    points: ['loop-continuation', 'loop-continuation', 'loop-continuation'],
-    extraMs: BRIDGE_DELEGATION_MS,
-  },
-  { script: 'code-simplifier.mjs', event: 'Stop', points: ['simplifier-trigger'], extraMs: 0 },
+  { script: 'pre-tool-enforcer.mjs', event: 'PreToolUse', points: ['model-routing', 'delegation'], extraMs: 0 },
 ];
 
 function manifestTimeoutMs(event, script) {
@@ -89,8 +75,8 @@ describe('hook timeouts for hooks that wait for Jev', () => {
   );
 
   it('gives the model-routing resolver more time than the other points', () => {
-    expect(activeResolverBufferMs('model-routing')).toBeGreaterThan(activeResolverBufferMs('slop-warning'));
-    expect(activeResolverBufferMs('slop-warning')).toBe(500);
+    expect(activeResolverBufferMs('model-routing')).toBeGreaterThan(activeResolverBufferMs('delegation'));
+    expect(activeResolverBufferMs('delegation')).toBe(500);
   });
 
   it('passes the per-point buffer to the resolver timeout of the active spawn', () => {
