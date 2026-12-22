@@ -2,7 +2,7 @@ import { spawnSync } from 'child_process';
 import { realpathSync } from 'fs';
 import { existsSync } from 'fs';
 import { homedir } from 'os';
-import { isAbsolute, join, normalize, sep, win32 as win32Path } from 'path';
+import { isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
@@ -506,10 +506,18 @@ export function validateCliAvailable(agentType: CliAgentType): void {
   if (agentType === 'openhands') assertOpenhandsSettings();
 }
 
-/** The settings file OpenHands CLI reads its model and key from: OPENHANDS_PERSISTENCE_DIR when set, else ~/.openhands. */
+/**
+ * OPENHANDS_PERSISTENCE_DIR resolved against the leader's cwd. The preflight and the worker both take this path: the worker may
+ * start elsewhere, and its launch environment carries no other copy of a relative value.
+ */
+function openhandsPersistenceDir(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env.OPENHANDS_PERSISTENCE_DIR?.trim();
+  return value ? resolve(value) : undefined;
+}
+
+/** The settings file OpenHands CLI reads its model and key from: the persistence directory when set, else ~/.openhands. */
 function openhandsSettingsPath(): string {
-  const dir = process.env.OPENHANDS_PERSISTENCE_DIR?.trim() || join(homedir(), '.openhands');
-  return join(dir, 'agent_settings.json');
+  return join(openhandsPersistenceDir(process.env) ?? join(homedir(), '.openhands'), 'agent_settings.json');
 }
 
 /**
@@ -732,6 +740,11 @@ export function getWorkerEnv(
         }
       }
     }
+  }
+
+  if (agentType === 'openhands') {
+    const persistenceDir = openhandsPersistenceDir(env);
+    if (persistenceDir) workerEnv.OPENHANDS_PERSISTENCE_DIR = persistenceDir;
   }
 
   return workerEnv;

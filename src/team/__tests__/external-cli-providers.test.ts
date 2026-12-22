@@ -1,18 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
-import { delimiter, join } from 'path';
+import { delimiter, join, relative } from 'path';
 import { validateTeamConfig } from '../../config/loader.js';
 import {
   buildWorkerArgv,
   getContract,
   getPromptModeArgs,
+  getWorkerEnv,
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
   resolveValidatedBinaryPath,
   validateCliAvailable,
 } from '../model-contract.js';
 import { validateRevisionedTeamConfig } from '../monitor.js';
+import { buildProviderEnvironment } from '../worker-launch-ack.js';
 import { parseWorkerLaunchBinaryAttestationFailure } from '../runtime-record-schemas.generated.js';
 import { buildResolvedRoutingSnapshot, resolveRoleAssignment } from '../stage-router.js';
 import { BUILTIN_AGENT_TYPES } from '../providers.js';
@@ -147,6 +149,23 @@ describe('external CLI providers opencode, blackbox and openhands', () => {
     vi.stubEnv('OPENHANDS_PERSISTENCE_DIR', persistence);
     vi.stubEnv('PATH', `${binDir}${delimiter}${process.env.PATH ?? ''}`);
     expect(() => validateCliAvailable('openhands')).not.toThrow();
+  });
+
+  it('gives the openhands worker the resolved OPENHANDS_PERSISTENCE_DIR and no other provider one', () => {
+    const persistence = homeDir('omc-team-oh-worker-');
+    writeFileSync(join(persistence, 'agent_settings.json'), '{}', 'utf8');
+    const binDir = writeFakeBinary(homeDir('omc-team-oh-worker-bin-'), 'openhands');
+    // Relative on purpose: the preflight and the worker must both resolve it against the leader's cwd.
+    vi.stubEnv('OPENHANDS_PERSISTENCE_DIR', relative(process.cwd(), persistence));
+    vi.stubEnv('PATH', `${binDir}${delimiter}${process.env.PATH ?? ''}`);
+    expect(() => validateCliAvailable('openhands')).not.toThrow();
+
+    // The launch path: getWorkerEnv -> provider_env -> buildProviderEnvironment -> the openhands process env.
+    const workerEnv = getWorkerEnv('team-a', 'worker-1', 'openhands', process.env);
+    expect(workerEnv.OPENHANDS_PERSISTENCE_DIR).toBe(persistence);
+    expect(buildProviderEnvironment(workerEnv, process.env, 'linux').OPENHANDS_PERSISTENCE_DIR).toBe(persistence);
+    expect(getWorkerEnv('team-a', 'worker-1', 'opencode', process.env)).not.toHaveProperty('OPENHANDS_PERSISTENCE_DIR');
+    expect(getWorkerEnv('team-a', 'worker-1', 'claude', process.env)).not.toHaveProperty('OPENHANDS_PERSISTENCE_DIR');
   });
 
   it('refuses openhands on the launch path without agent_settings.json', () => {
