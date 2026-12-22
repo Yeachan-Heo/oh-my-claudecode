@@ -4,16 +4,29 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createDaemonState, runPrWatchCycle, type PrWatchCycleContext } from '../daemon.js';
 import type { GhRunner } from '../gh.js';
-import { addWatch, claimPending, readRecord, recordPostedComments } from '../store.js';
+import { addWatch, claimPending, readRecord, recordPostedComments, type PrKey } from '../store.js';
 
 const RATE_OK = JSON.stringify({ resources: { core: { remaining: 4000 }, graphql: { remaining: 4000 } } });
 const RATE_LOW = JSON.stringify({ resources: { core: { remaining: 4000 }, graphql: { remaining: 50 } } });
+const GITHUB_12: PrKey = { host: 'github.com', owner: 'acme', repo: 'app', number: 12 };
+const URL_12 = 'https://github.com/acme/app/pull/12';
 
 interface Script {
   checks: string;
+  /** Issue comments. Served in pages of 100, like the API, so a comment past the first page is reachable. */
   comments: unknown[];
   rate: string;
+  /** A host whose rate_limit endpoint answers with an error (a GitHub Enterprise host with the endpoint disabled). */
+  rateDisabledHost?: string;
   head: string;
+}
+
+function stamp(seconds: number): string {
+  return new Date(Date.UTC(2026, 11, 19, 10) + seconds * 1000).toISOString();
+}
+
+function commentRow(id: number, login: string, body: string, updatedAt: string) {
+  return { id, html_url: `https://github.com/acme/app/pull/12#issuecomment-${id}`, user: { login }, body, updated_at: updatedAt };
 }
 
 /** A gh stand-in: answers from the mutable script and records every call. */
@@ -22,12 +35,25 @@ function scriptedGh(script: Script) {
   const run = (async (args: string[]) => {
     const joined = args.join(' ');
     calls.push(joined);
-    if (joined === 'api rate_limit') return { code: 0, stdout: script.rate, stderr: '' };
+    if (joined.endsWith(' rate_limit')) {
+      if (script.rateDisabledHost && joined.includes(`--hostname ${script.rateDisabledHost} `)) {
+        return { code: 1, stdout: '', stderr: 'HTTP 404' };
+      }
+      return { code: 0, stdout: script.rate, stderr: '' };
+    }
     if (joined.startsWith('pr view ')) {
-      return { code: 0, stdout: JSON.stringify({ state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'UNSTABLE', reviewDecision: '', headRefOid: script.head }), stderr: '' };
+      return {
+        code: 0,
+        stdout: JSON.stringify({ state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'UNSTABLE', reviewDecision: '', headRefOid: script.head }),
+        stderr: '',
+      };
     }
     if (joined.startsWith('pr checks ')) return { code: 0, stdout: script.checks, stderr: '' };
-    if (joined.includes('/issues/') || joined.includes('/pulls/')) return { code: 0, stdout: JSON.stringify(script.comments), stderr: '' };
+    if (/\/issues\/\d+\/comments/.test(joined)) {
+      const page = Number(/page=(\d+)/.exec(joined)?.[1] ?? 1);
+      return { code: 0, stdout: JSON.stringify(script.comments.slice((page - 1) * 100, page * 100)), stderr: '' };
+    }
+    if (/\/pulls\/\d+\/(comments|reviews)/.test(joined)) return { code: 0, stdout: '[]', stderr: '' };
     throw new Error(`unexpected gh call: ${joined}`);
   }) as GhRunner;
   return { run, calls };
@@ -40,7 +66,7 @@ describe('runPrWatchCycle', () => {
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'pr-watch-cycle-'));
     logged = [];
-    addWatch({ owner: 'acme', repo: 'app', number: 12, url: 'https://github.com/acme/app/pull/12', cwd: '/w/app', nowMs: 1 }, root);
+    addWatch({ ...GITHUB_12, url: URL_12, cwd: '/w/app', nowMs: 1 }, root);
   });
 
   afterEach(() => {
@@ -78,9 +104,9 @@ describe('runPrWatchCycle', () => {
 
   it('turns comments from other logins into one comments event and skips the session own comments', async () => {
     const comments = [
-      { id: 1, html_url: 'https://github.com/acme/app/pull/12#issuecomment-1', user: { login: 'alice' }, body: 'first', updated_at: '2026-12-19T10:00:01Z' },
-      { id: 2, html_url: 'https://github.com/acme/app/pull/12#issuecomment-2', user: { login: 'bob' }, body: 'second', updated_at: '2026-12-19T10:00:02Z' },
-      { id: 3, html_url: 'https://github.com/acme/app/pull/12#issuecomment-3', user: { login: 'me' }, body: 'mine', updated_at: '2026-12-19T10:00:03Z' },
+      commentRow(1, 'alice', 'first', stamp(1)),
+      commentRow(2, 'bob', 'second', stamp(2)),
+      commentRow(3, 'me', 'mine', stamp(3)),
     ];
     recordPostedComments('https://github.com/acme/app/pull/12#issuecomment-3', root);
     const gh = scriptedGh({ checks: '[]', comments, rate: RATE_OK, head: 'abc123' });
@@ -91,15 +117,71 @@ describe('runPrWatchCycle', () => {
     expect(events[0].summary).not.toContain('mine');
   });
 
+  it('reads the comment cursor: a second cycle sends since= and gives no event for the same comments', async () => {
+    const script: Script = { checks: '[]', comments: [commentRow(1, 'alice', 'first', stamp(1))], rate: RATE_OK, head: 'abc123' };
+    const gh = scriptedGh(script);
+    const state = createDaemonState();
+    await runPrWatchCycle(context(gh.run), state);
+    expect(claimPending('/w/app', 's1', root).map((e) => e.kind)).toEqual(['comments']);
+    await runPrWatchCycle(context(gh.run), state);
+    expect(gh.calls.filter((c) => c.includes('/issues/12/comments') && c.includes('since='))).toHaveLength(1);
+    expect(claimPending('/w/app', 's1', root)).toEqual([]);
+  });
+
+  it('gives only the comment that is new since the last cycle', async () => {
+    const script: Script = { checks: '[]', comments: [commentRow(1, 'alice', 'first', stamp(1))], rate: RATE_OK, head: 'abc123' };
+    const gh = scriptedGh(script);
+    const state = createDaemonState();
+    await runPrWatchCycle(context(gh.run), state);
+    claimPending('/w/app', 's1', root);
+    script.comments.push(commentRow(2, 'bob', 'second', stamp(2)));
+    await runPrWatchCycle(context(gh.run), state);
+    const events = claimPending('/w/app', 's1', root);
+    expect(events.map((e) => e.kind)).toEqual(['comments']);
+    expect(events[0].summary).toContain('second');
+    expect(events[0].summary).not.toContain('first');
+  });
+
+  it('does not wake the session when a comment already handled is edited', async () => {
+    const script: Script = { checks: '[]', comments: [commentRow(1, 'bot', 'progress 1', stamp(1))], rate: RATE_OK, head: 'abc123' };
+    const gh = scriptedGh(script);
+    const state = createDaemonState();
+    await runPrWatchCycle(context(gh.run), state);
+    expect(claimPending('/w/app', 's1', root)).toHaveLength(1);
+    script.comments[0] = commentRow(1, 'bot', 'progress 2', stamp(300));
+    await runPrWatchCycle(context(gh.run), state);
+    expect(claimPending('/w/app', 's1', root)).toEqual([]);
+  });
+
+  it('reads every page of comments, so a comment past the first hundred is delivered', async () => {
+    const comments = Array.from({ length: 101 }, (_, i) => commentRow(i + 1, 'bot', `note ${i + 1}`, stamp(i)));
+    const gh = scriptedGh({ checks: '[]', comments, rate: RATE_OK, head: 'abc123' });
+    await runPrWatchCycle(context(gh.run), createDaemonState());
+    const events = claimPending('/w/app', 's1', root);
+    expect(events).toHaveLength(1);
+    expect(events[0].summary).toContain('101 new');
+    expect(events[0].summary).toContain('issuecomment-101');
+    expect(gh.calls.some((c) => c.includes('page=2'))).toBe(true);
+  });
+
   it('polls a rotating window when more PRs are watched than the limit', async () => {
-    addWatch({ owner: 'acme', repo: 'app', number: 13, url: 'https://github.com/acme/app/pull/13', cwd: '/w/app', nowMs: 2 }, root);
-    addWatch({ owner: 'acme', repo: 'app', number: 14, url: 'https://github.com/acme/app/pull/14', cwd: '/w/app', nowMs: 3 }, root);
+    addWatch({ ...GITHUB_12, number: 13, url: 'https://github.com/acme/app/pull/13', cwd: '/w/app', nowMs: 2 }, root);
+    addWatch({ ...GITHUB_12, number: 14, url: 'https://github.com/acme/app/pull/14', cwd: '/w/app', nowMs: 3 }, root);
     const gh = scriptedGh({ checks: '[]', comments: [], rate: RATE_OK, head: 'abc123' });
     const state = createDaemonState();
     await runPrWatchCycle(context(gh.run, { limit: 2 }), state);
     await runPrWatchCycle(context(gh.run, { limit: 2 }), state);
     const polled = new Set(gh.calls.filter((c) => c.startsWith('pr view ')).map((c) => c.split(' ')[2]));
     expect(polled.size).toBe(3);
-    expect(readRecord('acme', 'app', 14, root)?.lastState).toBe('OPEN');
+    expect(readRecord({ ...GITHUB_12, number: 14 }, root)?.lastState).toBe('OPEN');
+  });
+
+  it('polls a GitHub Enterprise PR on its own host, and a host without rate_limit does not stop the cycle', async () => {
+    addWatch({ host: 'ghe.example.com', owner: 'acme', repo: 'app', number: 7, url: 'https://ghe.example.com/acme/app/pull/7', cwd: '/w/app', nowMs: 2 }, root);
+    const gh = scriptedGh({ checks: '[]', comments: [], rate: RATE_OK, rateDisabledHost: 'ghe.example.com', head: 'abc123' });
+    const result = await runPrWatchCycle(context(gh.run), createDaemonState());
+    expect(result.polled).toBe(2);
+    expect(gh.calls).toContain('api --hostname ghe.example.com repos/acme/app/issues/7/comments?per_page=100&page=1');
+    expect(gh.calls).toContain('api --hostname github.com repos/acme/app/issues/12/comments?per_page=100&page=1');
   });
 });
