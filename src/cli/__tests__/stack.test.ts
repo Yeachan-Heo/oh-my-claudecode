@@ -135,6 +135,34 @@ describe('omc stack status', () => {
     expect(text).toContain('blockers: checks:FAILURE');
   });
 
+  it('does not count a cancelled run that a later run of the same check replaced', async () => {
+    const head = commit('a.txt', 'one');
+    fakePr('feat/one', {
+      title: 'One', state: 'OPEN', baseRefName: 'main', headRefName: 'feat/one', headRefOid: head,
+      statusCheckRollup: [
+        { __typename: 'CheckRun', name: 'build', workflowName: 'CI', conclusion: 'CANCELLED', startedAt: '2026-12-20T10:00:00Z' },
+        { __typename: 'CheckRun', name: 'build', workflowName: 'CI', conclusion: 'SUCCESS', startedAt: '2026-12-20T11:00:00Z' },
+      ],
+      reviewDecision: '', mergeable: 'MERGEABLE',
+    });
+    const text = await runStatus(['--branch', 'feat/one']);
+    expect(text).not.toContain('checks:FAILURE');
+  });
+
+  it('counts a cancelled run that is newer than a passing run of the same check', async () => {
+    const head = commit('a.txt', 'one');
+    fakePr('feat/one', {
+      title: 'One', state: 'OPEN', baseRefName: 'main', headRefName: 'feat/one', headRefOid: head,
+      statusCheckRollup: [
+        { __typename: 'CheckRun', name: 'build', workflowName: 'CI', conclusion: 'SUCCESS', startedAt: '2026-12-20T10:00:00Z' },
+        { __typename: 'CheckRun', name: 'build', workflowName: 'CI', conclusion: 'CANCELLED', startedAt: '2026-12-20T11:00:00Z' },
+      ],
+      reviewDecision: '', mergeable: 'MERGEABLE',
+    });
+    const text = await runStatus(['--branch', 'feat/one']);
+    expect(text).toContain('blockers: checks:FAILURE');
+  });
+
   it('counts a cancelled check run as a checks blocker', async () => {
     const head = commit('a.txt', 'one');
     fakePr('feat/one', {

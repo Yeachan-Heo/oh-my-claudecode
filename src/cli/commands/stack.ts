@@ -26,13 +26,23 @@ Options:
   --branch B   Layer branch (default: current branch)
   --prompt     Print the sync prompt when the layer is actionable`;
 
+interface PrCheck {
+  __typename?: string;
+  name?: string;
+  context?: string;
+  workflowName?: string;
+  startedAt?: string;
+  conclusion?: string;
+  state?: string;
+}
+
 interface PrView {
   title: string;
   state: string;
   baseRefName: string;
   headRefName: string;
   headRefOid: string;
-  statusCheckRollup?: Array<{ __typename?: string; conclusion?: string; state?: string }>;
+  statusCheckRollup?: PrCheck[];
   reviewDecision?: string;
   mergeable?: string;
 }
@@ -67,9 +77,28 @@ function mergeBaseOf(a: string, b: string): string | null {
 const FAILED_CHECK_CONCLUSIONS = new Set(['FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STALE', 'STARTUP_FAILURE']);
 const FAILED_STATUS_STATES = new Set(['FAILURE', 'ERROR']);
 
+function startedAtOf(check: PrCheck): number {
+  const time = Date.parse(check.startedAt ?? '');
+  return Number.isNaN(time) ? 0 : time;
+}
+
+/**
+ * The latest entry of each check, by workflow and name: a rerun or a cancel-in-progress leaves the older run in the
+ * rollup next to the newer one, and only the newer one counts. A tie keeps the later entry.
+ */
+function latestChecks(rollup: PrCheck[]): PrCheck[] {
+  const latest = new Map<string, PrCheck>();
+  for (const check of rollup) {
+    const key = JSON.stringify([check.__typename ?? '', check.workflowName ?? '', check.name ?? check.context ?? '']);
+    const previous = latest.get(key);
+    if (previous === undefined || startedAtOf(check) >= startedAtOf(previous)) latest.set(key, check);
+  }
+  return [...latest.values()];
+}
+
 function blockersOf(child: PrView): string[] {
   const blockers: string[] = [];
-  for (const check of child.statusCheckRollup ?? []) {
+  for (const check of latestChecks(child.statusCheckRollup ?? [])) {
     const failedStatus = check.state !== undefined && FAILED_STATUS_STATES.has(check.state);
     const failedRun = check.conclusion !== undefined && FAILED_CHECK_CONCLUSIONS.has(check.conclusion);
     if (failedStatus || failedRun) blockers.push('checks:FAILURE');
