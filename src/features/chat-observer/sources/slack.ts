@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ChatEvent, ChatSource } from '../types.js';
+import type { ChatWindow } from '../windows.js';
 
 /**
  * Public Slack channels through an internal app's bot token. The app is invited to each channel by hand; the observer
@@ -15,7 +16,7 @@ const REQUIRED_SCOPES = ['channels:history', 'channels:read'];
 const OPTIONAL_SCOPES = ['users:read', 'users:read.email', 'reactions:read'];
 const ALLOWED_SCOPES = new Set([...REQUIRED_SCOPES, ...OPTIONAL_SCOPES]);
 const HISTORY_LIMIT = 200;
-/** Pages of history read per channel and poll: 50 pages of 200 messages. */
+/** Pages read per call (history or replies) and poll: 50 pages of 200 messages. */
 const HISTORY_MAX_PAGES = 50;
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -63,13 +64,36 @@ export interface SlackCheck {
   botName: string;
 }
 
+/**
+ * What a source has read of one channel, in epoch milliseconds: the newest top-level message and the newest message of
+ * each thread. Messages at or before these times are not read again.
+ */
+export interface SlackChannelProgress {
+  top?: number;
+  /** Keyed by the thread's root timestamp. */
+  threads: Record<string, number>;
+}
+
+/** Progress per channel id. */
+export type SlackProgress = Record<string, SlackChannelProgress>;
+
 interface SlackMessage {
   ts: string;
   thread_ts?: string;
   reply_count?: number;
+  latest_reply?: string;
   user?: string;
   text?: string;
   subtype?: string;
+}
+
+interface SlackChannelInfo {
+  id: string;
+  name: string;
+  is_private?: boolean;
+  is_archived?: boolean;
+  is_member?: boolean;
+  is_ext_shared?: boolean;
 }
 
 const defaultSlackFetch: SlackFetch = async (url, init) => {
@@ -118,6 +142,20 @@ function apiError(code: string): SlackError {
   }
 }
 
+async function channelInfo(fetchImpl: SlackFetch, token: string, id: string): Promise<SlackChannelInfo> {
+  const info = await callSlack(fetchImpl, token, 'conversations.info', { channel: id });
+  const channel = info.body.channel as SlackChannelInfo | undefined;
+  if (!channel) throw new SlackError('api_error', { error: 'no_channel' });
+  return channel;
+}
+
+/** Refuses a channel the observer never reads: private, shared with another organisation, or archived. */
+function refuseUnreadable(channel: SlackChannelInfo): void {
+  if (channel.is_private) throw new SlackError('channel_private', { channel: channel.name });
+  if (channel.is_ext_shared) throw new SlackError('channel_external', { channel: channel.name });
+  if (channel.is_archived) throw new SlackError('archived', { channel: channel.name });
+}
+
 /**
  * Checks the token and the channels before a source is added or a turn reads: token kind, scopes, installation, and
  * each channel's visibility and membership. Sends nothing to Slack when the token kind is already wrong.
@@ -142,11 +180,8 @@ export async function checkSlackSource(input: { token: string; channelIds: strin
   const channels: SlackChannel[] = [];
   const notMember: string[] = [];
   for (const id of input.channelIds) {
-    const info = await callSlack(fetchImpl, input.token, 'conversations.info', { channel: id });
-    const channel = info.body.channel as { id: string; name: string; is_private?: boolean; is_archived?: boolean; is_member?: boolean; is_ext_shared?: boolean };
-    if (channel.is_private) throw new SlackError('channel_private', { channel: channel.name });
-    if (channel.is_ext_shared) throw new SlackError('channel_external', { channel: channel.name });
-    if (channel.is_archived) throw new SlackError('archived', { channel: channel.name });
+    const channel = await channelInfo(fetchImpl, input.token, id);
+    refuseUnreadable(channel);
     if (!channel.is_member) notMember.push(channel.name);
     channels.push({ id: channel.id, name: channel.name });
   }
@@ -156,87 +191,132 @@ export async function checkSlackSource(input: { token: string; channelIds: strin
 
 const toMs = (ts: string): number => Math.round(Number(ts) * 1000);
 const toSeconds = (ms: number): string => (ms / 1000).toFixed(6);
+const byTime = (a: SlackMessage, b: SlackMessage): number => toMs(a.ts) - toMs(b.ts);
 /** Subtypes that are not someone's message. File shares and broadcast replies are messages and stay. */
 const SYSTEM_SUBTYPES = new Set([
   'bot_message', 'channel_join', 'channel_leave', 'channel_topic', 'channel_purpose', 'channel_name', 'channel_archive', 'channel_unarchive', 'tombstone',
 ]);
 const isSystemMessage = (message: SlackMessage): boolean => message.subtype !== undefined && SYSTEM_SUBTYPES.has(message.subtype);
 
+function progressOf(progress: SlackProgress, channelId: string): SlackChannelProgress {
+  const existing = progress[channelId];
+  if (existing) return existing;
+  const created: SlackChannelProgress = { threads: {} };
+  progress[channelId] = created;
+  return created;
+}
+
+/** Reads every page of a cursor-paged method, up to the page cap. Slack lists each page in the order of the method. */
+async function readPages(
+  fetchImpl: SlackFetch,
+  token: string,
+  method: string,
+  params: Record<string, string>,
+  label: string,
+  log: ((message: string) => void) | undefined,
+): Promise<SlackMessage[]> {
+  const messages: SlackMessage[] = [];
+  let cursor: string | undefined;
+  for (let page = 1; ; page += 1) {
+    const pageParams = cursor === undefined ? params : { ...params, cursor };
+    const response = await callSlack(fetchImpl, token, method, pageParams);
+    messages.push(...((response.body.messages as SlackMessage[] | undefined) ?? []));
+    const next = (response.body.response_metadata as { next_cursor?: unknown } | undefined)?.next_cursor;
+    if (response.body.has_more !== true || typeof next !== 'string' || next === '') break;
+    if (page === HISTORY_MAX_PAGES) {
+      log?.(`${label} stopped after ${HISTORY_MAX_PAGES} pages; older messages are not read.`);
+      break;
+    }
+    cursor = next;
+  }
+  return messages;
+}
+
 /**
  * The events of one channel since `windowStart`: top-level messages, and each thread started inside the window with
- * its replies. A thread started before the window is not read, even when it gets replies later. `seen` keeps an
- * event from being sent twice across turns. Events go to `deliver` message by message, so a call that fails later in
- * the poll keeps the events read before it.
+ * its replies. A thread started before the window is not read, even when it gets replies later. `progress` is advanced
+ * as events are delivered, so a message is not delivered twice in one run; the stored progress is the observer's
+ * business (see SlackSource.markStored). Events go to `deliver` message by message, so a call that fails later in the
+ * poll keeps the events read before it.
  */
 export async function collectThreadEvents(input: {
   token: string;
   channel: SlackChannel;
   windowStart: number;
   fetch?: SlackFetch;
-  seen: Set<string>;
+  progress: SlackProgress;
   deliver: (event: ChatEvent) => void;
   log?: (message: string) => void;
 }): Promise<void> {
   const fetchImpl = input.fetch ?? defaultSlackFetch;
   const { channel, windowStart } = input;
-  // Newest first, page by page; the reader works from the oldest.
-  const messages: SlackMessage[] = [];
-  let cursor: string | undefined;
-  for (let page = 1; ; page += 1) {
-    const params: Record<string, string> = { channel: channel.id, oldest: toSeconds(windowStart), limit: String(HISTORY_LIMIT) };
-    if (cursor !== undefined) params.cursor = cursor;
-    const history = await callSlack(fetchImpl, input.token, 'conversations.history', params);
-    messages.push(...((history.body.messages as SlackMessage[] | undefined) ?? []));
-    const next = (history.body.response_metadata as { next_cursor?: unknown } | undefined)?.next_cursor;
-    if (history.body.has_more !== true || typeof next !== 'string' || next === '') break;
-    if (page === HISTORY_MAX_PAGES) {
-      input.log?.(`Reading #${channel.name} stopped after ${HISTORY_MAX_PAGES} pages; older messages are not read.`);
-      break;
-    }
-    cursor = next;
-  }
-  messages.reverse();
-  // A message's events are delivered once its replies call has succeeded; each key joins `seen` when its event is delivered.
-  const emit = (batch: SlackMessage[], thread: string | undefined): void => {
+  const progress = progressOf(input.progress, channel.id);
+
+  // Delivers one stream's messages in time order. Progress moves past a message once its event is delivered, so a
+  // delivery that throws is read again on the next poll; a message with no event (system message, empty text) moves it at once.
+  const deliverStream = (batch: SlackMessage[], thread: string | undefined): void => {
     for (const message of batch) {
-      // A top-level message and the same message read inside its thread are two events, so the key carries the thread.
-      const key = `${channel.id}:${thread ?? ''}:${message.ts}`;
-      if (input.seen.has(key) || !message.text) continue;
-      input.deliver({
-        chatId: channel.id,
-        chatName: channel.name,
-        thread,
-        author: message.user ?? '',
-        ts: toMs(message.ts),
-        text: message.text,
-        kind: 'message',
-        id: message.ts,
-        direct: false,
-      });
-      // Marked seen only once delivered: an event whose delivery throws is read again on the next poll.
-      input.seen.add(key);
+      const ts = toMs(message.ts);
+      if (!isSystemMessage(message) && message.text) {
+        input.deliver({
+          chatId: channel.id,
+          chatName: channel.name,
+          thread,
+          author: message.user ?? '',
+          ts,
+          text: message.text,
+          kind: 'message',
+          id: message.ts,
+          direct: false,
+        });
+      }
+      if (thread === undefined) progress.top = Math.max(progress.top ?? ts, ts);
+      else progress.threads[thread] = Math.max(progress.threads[thread] ?? ts, ts);
     }
   };
 
-  for (const message of messages) {
-    if (isSystemMessage(message) || toMs(message.ts) < windowStart) continue;
-    // Replies come with their thread's root; a reply that shows at the top level is skipped here.
+  // Newest first, page by page; the reader works from the oldest.
+  const history = await readPages(
+    fetchImpl,
+    input.token,
+    'conversations.history',
+    { channel: channel.id, oldest: toSeconds(windowStart), limit: String(HISTORY_LIMIT) },
+    `Reading #${channel.name}`,
+    input.log,
+  );
+  history.sort(byTime);
+
+  for (const message of history) {
+    // A reply shows at the top level too; it is read with its thread's root.
     if (message.thread_ts && message.thread_ts !== message.ts) continue;
-    if (!message.reply_count || message.reply_count === 0) {
-      emit([message], undefined);
+    if (toMs(message.ts) < windowStart) continue;
+    if (!message.reply_count) {
+      if (isSystemMessage(message) || (progress.top !== undefined && toMs(message.ts) <= progress.top)) continue;
+      deliverStream([message], undefined);
       continue;
     }
-    let replies: { body: Record<string, unknown> };
+    // A thread is asked again only when Slack says it got a reply after the last one read.
+    const known = progress.threads[message.ts];
+    if (known !== undefined && message.latest_reply !== undefined && toMs(message.latest_reply) <= known) continue;
+    let replies: SlackMessage[];
     try {
-      replies = await callSlack(fetchImpl, input.token, 'conversations.replies', { channel: channel.id, ts: message.ts });
+      replies = await readPages(
+        fetchImpl,
+        input.token,
+        'conversations.replies',
+        { channel: channel.id, ts: message.ts, limit: String(HISTORY_LIMIT) },
+        `Reading a thread in #${channel.name}`,
+        input.log,
+      );
     } catch (error) {
       // Slack refuses this thread (its root was deleted, say): the threads after it are still read, and the next poll asks again.
       if (!(error instanceof SlackError) || error.reason !== 'api_error') throw error;
       input.log?.(`Skipping a thread in #${channel.name}: ${String(error.detail.error)}.`);
       continue;
     }
-    emit(
-      ((replies.body.messages as SlackMessage[] | undefined) ?? []).filter(reply => !isSystemMessage(reply) && toMs(reply.ts) >= windowStart),
+    replies.sort(byTime);
+    deliverStream(
+      replies.filter(reply => toMs(reply.ts) >= windowStart && (known === undefined || toMs(reply.ts) > known)),
       message.ts,
     );
   }
@@ -247,34 +327,50 @@ export interface SlackSourceOptions {
   channels: SlackChannel[];
   windowStart: number;
   pollMs: number;
+  /** The progress saved by earlier runs of this source. */
+  progress: SlackProgress;
+  /** Saves the stored progress; called with a copy after each window the observer stored. */
+  saveProgress: (progress: SlackProgress) => void;
   fetch?: SlackFetch;
   log: (message: string) => void;
 }
 
 /**
- * Polls the channels until `stop()`. A channel that turned private, was archived or was deleted is stopped and not
- * asked again. A rate limit waits for the time Slack gives. Other failures are logged and the next turn tries again.
+ * Polls the channels until `stop()`. A channel that turned private, shared with another organisation, archived or was
+ * deleted is stopped and not asked again. A rate limit waits for the time Slack gives. Other failures are logged and the
+ * next turn tries again.
+ *
+ * Two progress records: `read` (this run, moved as events are delivered) keeps a message from being delivered twice
+ * while its window is open; `stored` (moved by markStored once the observer stored the window) is what a restart
+ * resumes from. A window that was never stored is read again after a restart.
  */
 export class SlackSource implements ChatSource {
   readonly id = 'slack';
   private stopped = false;
   private readonly abort = new AbortController();
-  private readonly seen = new Set<string>();
+  private readonly read: SlackProgress;
+  private readonly stored: SlackProgress;
 
-  constructor(private readonly options: SlackSourceOptions) {}
+  constructor(private readonly options: SlackSourceOptions) {
+    this.read = structuredClone(options.progress);
+    this.stored = structuredClone(options.progress);
+  }
 
   async start(onEvent: (event: ChatEvent) => void): Promise<void> {
+    const fetchImpl = this.options.fetch ?? defaultSlackFetch;
     let channels = [...this.options.channels];
     while (!this.stopped && channels.length > 0) {
       for (const channel of [...channels]) {
         if (this.stopped) return;
         try {
+          // A channel can change while the source runs (shared with another organisation, archived), so it is checked every turn.
+          refuseUnreadable(await channelInfo(fetchImpl, this.options.token, channel.id));
           await collectThreadEvents({
             token: this.options.token,
             channel,
             windowStart: this.options.windowStart,
             fetch: this.options.fetch,
-            seen: this.seen,
+            progress: this.read,
             deliver: onEvent,
             log: this.options.log,
           });
@@ -286,7 +382,9 @@ export class SlackSource implements ChatSource {
             const seconds = Number(error.detail.retry_after_s) || this.options.pollMs / 1000;
             this.options.log(`Slack limited the reads; waiting ${seconds}s.`);
             await this.sleep(seconds * 1000);
-          } else if (error.reason === 'channel_private' || error.reason === 'archived' || error.reason === 'channel_not_found') {
+          } else if (
+            error.reason === 'channel_private' || error.reason === 'channel_external' || error.reason === 'archived' || error.reason === 'channel_not_found'
+          ) {
             this.options.log(`Stopped #${channel.name}: ${error.reason}.`);
             channels = channels.filter(candidate => candidate.id !== channel.id);
           } else if (error.reason === 'not_in_channel') {
@@ -298,6 +396,17 @@ export class SlackSource implements ChatSource {
       }
       if (!this.stopped) await this.sleep(this.options.pollMs);
     }
+  }
+
+  /** Moves the stored progress past the messages of a window the observer stored, and saves it. */
+  markStored(window: ChatWindow): void {
+    const progress = progressOf(this.stored, window.chatId);
+    for (const line of window.lines) {
+      if (line.kind !== 'message') continue;
+      if (window.thread === undefined) progress.top = Math.max(progress.top ?? line.ts, line.ts);
+      else progress.threads[window.thread] = Math.max(progress.threads[window.thread] ?? line.ts, line.ts);
+    }
+    this.options.saveProgress(structuredClone(this.stored));
   }
 
   async stop(): Promise<void> {
