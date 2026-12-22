@@ -28,6 +28,8 @@ import { telegramTools } from './telegram-tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
 import { conflictTools } from './conflict-tools.js';
 import { roomTools } from './room-tools.js';
 
