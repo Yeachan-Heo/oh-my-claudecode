@@ -193,7 +193,7 @@ function hookRules(ctx: CheckContext, section: NonNullable<PolicyDocument['hooks
       findings.push(finding(
         'policy/hooks-required-missing',
         'policy.jsonc:hooks.requireCommands',
-        `no hook command contains "${required}"`,
+        `no hook command in the settings files contains "${required}"; hooks that enabled plugins bring in are not read`,
         `Add a hook that runs "${required}" to .claude/settings.json`,
       ));
     }

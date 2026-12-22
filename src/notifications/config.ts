@@ -425,17 +425,13 @@ function fillFileBlocksFromEnv(config: NotificationConfig, env: NodeJS.ProcessEn
     };
   }
   if (merged.telegram) {
+    // botToken and chatId are required strings in the type, so a value the env lacks keeps the file's value (??).
+    const botToken = merged.telegram.botToken || env.OMC_TELEGRAM_BOT_TOKEN || env.OMC_TELEGRAM_NOTIFIER_BOT_TOKEN;
+    const chatId =
+      merged.telegram.chatId || env.OMC_TELEGRAM_CHAT_ID || env.OMC_TELEGRAM_NOTIFIER_CHAT_ID || env.OMC_TELEGRAM_NOTIFIER_UID;
     merged = {
       ...merged,
-      telegram: {
-        ...merged.telegram,
-        botToken: merged.telegram.botToken || env.OMC_TELEGRAM_BOT_TOKEN || env.OMC_TELEGRAM_NOTIFIER_BOT_TOKEN,
-        chatId:
-          merged.telegram.chatId ||
-          env.OMC_TELEGRAM_CHAT_ID ||
-          env.OMC_TELEGRAM_NOTIFIER_CHAT_ID ||
-          env.OMC_TELEGRAM_NOTIFIER_UID,
-      },
+      telegram: { ...merged.telegram, botToken: botToken ?? merged.telegram.botToken, chatId: chatId ?? merged.telegram.chatId },
     };
   }
   if (merged["slack-bot"]) {
