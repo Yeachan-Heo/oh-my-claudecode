@@ -1,6 +1,6 @@
 /**
  * Judgment-point registry (data module) - the single declarative source for the
- * Jev judgment points: questions per sending path, per-point status, excerpt
+ * Jev judgment points: questions, per-point status, excerpt
  * limits, request priorities and the machine-level request thresholds.
  *
  * This file is data plus the pure rule that derives a profile's points from
@@ -16,7 +16,7 @@
  *
  * A question set is the object sent as `questions` of one resolver call, in
  * resolver-call order (`questionSets`). Points whose copies are identical
- * share one literal between their variants.
+ * share one literal between points.
  *
  * Statuses (`experimental | retired`) and the calibration
  * model version are recorded per point; the calibration model is "not

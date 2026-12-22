@@ -38,8 +38,6 @@
  * - OMC_JEV_LOG_CONTEXT=1: shadow-log lines carry the ids of the hook call
  *   (see scripts/jev-resolve.mjs) and a request_id, and their `jev` and
  *   confidence answer the first question only
- * - OMC_JEV_QUIET=1: silence the env-activation stderr warning (hook
- *   processes are one-shot, so warn-once-per-process degrades to warn-every)
  *
  * Per-point activation defaults to shadow. A point runs active when listed in
  * the compile-time ACTIVATED_POINTS, activated via env (point:active suffix,

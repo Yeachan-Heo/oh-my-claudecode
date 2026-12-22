@@ -2,7 +2,7 @@
  * Answers of the local Jev decision server (`omc jev-onnx serve`). Pure functions with no imports: they read the
  * questions of a Jev request, build the labels and the text a classifier scores, and turn the probabilities it returns
  * into the answer the API returns. The shapes are the ones the hook readers take
- * and the hook readers take (scripts/lib/jev-answers.mjs: noulIsYes, scoreOf, choiceOf).
+ * (scripts/lib/jev-answers.mjs: scoreOf, choiceOf).
  *
  * A score answer is the expected zero-based index of the ordered criteria, sum of i * p(i), so it lies in 0..n-1.
  */

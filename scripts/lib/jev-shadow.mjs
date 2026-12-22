@@ -437,7 +437,7 @@ export function sweepStaleTempDirs(maxAgeMs = 24 * 60 * 60 * 1000) {
  *   (`answers` maps every question name to its answer; read multi-question
  *   points by name, never by position)
  * - Off mode: returns undefined
- * An opted-in point dispatches in shadow mode if waitForAnswer is false or
+ * An opted-in point dispatches in shadow mode if
  * the shared breaker is open and covers the point.
  * Falls back to undefined (caller uses heuristic) on timeout/error/parse-failure.
  * permissionMode is the hook input's permission_mode; it travels in the
@@ -445,7 +445,7 @@ export function sweepStaleTempDirs(maxAgeMs = 24 * 60 * 60 * 1000) {
  * pointer ({expanded, unexpanded}) is the pointer telemetry of the
  * request; it travels in the request file only when given.
  */
-export function recordJevShadow({ point, state, questions, heuristic, permissionMode, toolUseId, pointer, waitForAnswer = true }) {
+export function recordJevShadow({ point, state, questions, heuristic, permissionMode, toolUseId, pointer }) {
   const mode = jevModeFor(point, process.env, permissionMode);
   if (mode === "off") return undefined;
   // Opt-in shared breaker: the resolver holds the call back itself and logs
@@ -455,7 +455,7 @@ export function recordJevShadow({ point, state, questions, heuristic, permission
   const openBreaker = breakerSettings && jevBreaker.readBreaker(breakerSettings);
   const heldBack = Boolean(openBreaker);
   if (heldBack) armOutageNotice(breakerSettings, openBreaker);
-  const spawnMode = heldBack || !waitForAnswer ? "shadow" : mode;
+  const spawnMode = heldBack ? "shadow" : mode;
 
   // Throttled best-effort sweep of stale temp directories (once per hour)
   // This cleans up leftovers from killed resolvers that couldn't clean themselves
@@ -727,23 +727,16 @@ function rememberJevModel(point, parsed) {
  * for the same point passes the earlier request's id as `requestId`. Only with OMC_JEV_APPLIED_LOG=1; never throws.
  * The line names the served model itself (`jev_model`): the model of the point's last answer in
  * this process (by `requestId` where the ids travel), `null` when the response named none, and no
- * field at all when no request of the point was answered here (a marker-only line). An explicit
- * `servedModel` (a string or null, the model of the answer the row applies)
- * replaces the point's last answer: a caller that keeps the row for later, until further requests
- * for the point have been answered, names the model of its own answer this way. `extra` holds
+ * field at all when no request of the point was answered here (a marker-only line). `extra` holds
  * further top-level fields of the line. `fallbackLogDir` is the
  * directory used when the hook has no Jev log directory (a line written
  * without a Jev request, such as a `use` marker's).
  */
-export function recordJevApplied(point, applied, requestId = lastRequestIds.get(point), extra = {}, fallbackLogDir = undefined, servedModel = undefined) {
+export function recordJevApplied(point, applied, extra = {}, fallbackLogDir = undefined) {
+  const requestId = lastRequestIds.get(point);
   if (!isJevAppliedLogEnabled(process.env)) return;
   const byRequest = typeof requestId === "string" ? modelsByRequestId.get(requestId) : undefined;
-  const served =
-    servedModel !== undefined
-      ? servedModel
-      : byRequest !== undefined
-        ? byRequest
-        : lastModelByPoint.get(point);
+  const served = byRequest !== undefined ? byRequest : lastModelByPoint.get(point);
   appendJevLogLine("applied.jsonl", {
     ts: new Date().toISOString(),
     point,

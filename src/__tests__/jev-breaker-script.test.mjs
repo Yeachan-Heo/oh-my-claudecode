@@ -1337,7 +1337,7 @@ describe('active hook and its resolver process', () => {
   it('a resolver killed after the hook limit leaves a degraded row with how it ended, and no missing-response count', async () => {
     const env = preloadEnv('hang');
     const output = await runEnforcer('session-a', env);
-    expect(output.hookSpecificOutput.additionalContext).toContain('SLOP WARNING'); // the twin decided
+    expect(output.hookSpecificOutput.additionalContext).toContain('SLOP WARNING'); // the hook's own warning survives a killed resolver
     const rows = await waitForRows(env, 1);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'degraded', reason: 'resolver-timeout' });
@@ -1366,7 +1366,7 @@ describe('active hook and its resolver process', () => {
     const env = preloadEnv('delay', { OMC_JEV_ENDPOINT: stub.endpoint, TEST_RESOLVER_DELAY_MS: '5500' });
     openBreakerFile(env, 4);
     const output = await runEnforcer('session-a', env);
-    expect(output.hookSpecificOutput.additionalContext).toContain('SLOP WARNING'); // the twin decided, the hook did not wait
+    expect(output.hookSpecificOutput.additionalContext).toContain('SLOP WARNING'); // the hook's own warning is not held back for the resolver
     const rows = await waitForRows(env, 1);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ point: 'model-routing', mode: 'shadow' });

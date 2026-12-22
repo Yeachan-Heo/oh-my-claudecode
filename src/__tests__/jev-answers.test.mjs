@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { comparePair } from '../../scripts/jev-eval.mjs';
-import { NOUL_YES_THRESHOLD, choiceOf, noulAsBoolean, noulIsYes, noulProbability, scoreOf } from '../../scripts/lib/jev-answers.mjs';
+import { NOUL_YES_THRESHOLD, choiceOf, noulAsBoolean, noulProbability, scoreOf } from '../../scripts/lib/jev-answers.mjs';
 import { NOUL_YES_THRESHOLD as REGISTRY_NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -24,7 +24,7 @@ describe('Noul threshold', () => {
   });
 
   it('reads a missing answer as not yes', () => {
-    expect(noulIsYes(undefined)).toBe(false);
+    expect(noulAsBoolean(undefined) === true).toBe(false);
   });
 });
 
@@ -43,7 +43,7 @@ describe('Noul probability below, at and above the threshold', () => {
     ['above', 0.51, true],
   ])('reads a probability %s the threshold on both sides', (_position, noul, yes) => {
     const answer = noulAnswer(noul);
-    expect(noulIsYes(answer)).toBe(yes);
+    expect(noulAsBoolean(answer) === true).toBe(yes);
     expect(noulAsBoolean(answer)).toBe(yes);
     expect(comparePair(true, answer)).toBe(yes);
     expect(comparePair(false, answer)).toBe(!yes);
@@ -58,7 +58,7 @@ describe('Noul probability at the bounds of 0-1', () => {
     const answer = noulAnswer(noul);
     expect(noulProbability(answer)).toBe(noul);
     expect(noulAsBoolean(answer)).toBe(yes);
-    expect(noulIsYes(answer)).toBe(yes);
+    expect(noulAsBoolean(answer) === true).toBe(yes);
     expect(comparePair(true, answer)).toBe(yes);
     expect(comparePair(false, answer)).toBe(!yes);
   });
@@ -70,7 +70,7 @@ describe('Noul boolean', () => {
     [false, false],
   ])('reads the boolean %s as %s on both sides', (noul, yes) => {
     const answer = noulAnswer(noul);
-    expect(noulIsYes(answer)).toBe(yes);
+    expect(noulAsBoolean(answer) === true).toBe(yes);
     expect(noulAsBoolean(answer)).toBe(yes);
     expect(noulProbability(answer)).toBe(yes ? 1 : 0);
   });
@@ -78,17 +78,17 @@ describe('Noul boolean', () => {
 
 describe('Noul value missing, not finite or outside 0-1', () => {
   it('reads a missing value as no, and as null in the eval shape', () => {
-    expect(noulIsYes({ type: 'noul' })).toBe(false);
+    expect(noulAsBoolean({ type: 'noul' }) === true).toBe(false);
     expect(noulAsBoolean({ type: 'noul' })).toBeNull();
     expect(comparePair(true, { type: 'noul' })).toBeNull();
   });
 
   it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0.01, 1.01, 1.5, 2, -0.2, '0.9'])('reads %s as no on the script side and as null in the eval shape, with no probability on the script side', (noul) => {
     const answer = noulAnswer(noul);
-    expect(noulIsYes(answer)).toBe(false);
+    expect(noulAsBoolean(answer) === true).toBe(false);
     expect(noulAsBoolean(answer)).toBeNull();
     expect(noulProbability(answer)).toBeUndefined();
-    // noulIsYes maps an unreadable value to no; jev-eval, the one script caller, reads it as null and compares nothing.
+    // jev-eval, the one script caller, reads an unreadable value as null and compares nothing.
     expect(comparePair(true, answer)).toBeNull();
     expect(comparePair(false, answer)).toBeNull();
   });
@@ -106,9 +106,9 @@ describe('answers the local decision server marks truncated', () => {
     const cut = { type: 'noul', noul: 0.9, truncated: true };
     expect(noulProbability(cut)).toBeUndefined();
     expect(noulAsBoolean(cut)).toBeNull();
-    expect(noulIsYes(cut)).toBe(false);
+    expect(noulAsBoolean(cut) === true).toBe(false);
     expect(comparePair(true, cut)).toBeNull();
-    expect(noulIsYes({ ...cut, truncated: false })).toBe(true);
+    expect(noulAsBoolean({ ...cut, truncated: false }) === true).toBe(true);
   });
 
   it('reads a truncated choice and score as unreadable', () => {

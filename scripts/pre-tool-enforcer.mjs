@@ -1482,7 +1482,6 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
           recordJevApplied(
             'model-routing',
             { subagent_type: originalInput.subagent_type || null, cause: JEV_APPLIED_CAUSES.marker, ...refusedLine },
-            undefined,
             {},
             join(stateDir, 'jev'),
           );
@@ -1566,7 +1565,7 @@ function flushJevRouting(output) {
       // output; values the call already had (explicit) or the agent definition gives (heuristic) are listed, not required.
       const decided = (entry) => entry && entry.source !== 'explicit' && entry.source !== 'heuristic';
       if ((decided(model) && sent.model !== model.to) || (decided(effort) && sent.effort !== effort.to)) return;
-      recordJevApplied('model-routing', { subagent_type, cause, ...markerLine, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, undefined, {}, fallbackLogDir);
+      recordJevApplied('model-routing', { subagent_type, cause, ...markerLine, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, {}, fallbackLogDir);
       return;
     }
     const carried = {
@@ -1574,7 +1573,7 @@ function flushJevRouting(output) {
       ...(effort && sent.effort === effort.to ? { effort } : {}),
     };
     if (carried.model || carried.effort) {
-      recordJevApplied('model-routing', { subagent_type, ...carried, ...(telemetry ? { cause: cause ?? JEV_APPLIED_CAUSES.jev, ...(refusedLine ?? {}) } : {}) }, undefined, {});
+      recordJevApplied('model-routing', { subagent_type, ...carried, ...(telemetry ? { cause: cause ?? JEV_APPLIED_CAUSES.jev, ...(refusedLine ?? {}) } : {}) }, {});
     }
   } catch {
     // The applied log is advisory: it must never cost the hook its output.

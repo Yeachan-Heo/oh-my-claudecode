@@ -15,7 +15,7 @@
 // a degraded row has none), an answer to the first question of --questions, and a `state`. The first question is the first name in
 // the order of Object.keys: an array index (a whole number without leading zeros, 0 to 4294967294, such as "1") comes first, in
 // ascending order; the other names follow in file order. Each such row is sent, with the same questions, to both endpoints.
-// The log holds no question-set id, only the answer names: a row of another question set (for example a model-routing call whose `use` marker settles one of its two questions, so its row holds only the other answer)
+// The log holds no question-set id, only the answer names: a row of another question set (for example a model-routing call whose `use` marker settles the `effort` question, so its row holds only the `model-tier` answer, which is the first question of the file and is replayed)
 // does not answer that first question, so it is counted as other
 // question set and not replayed.
 // The state is the one the log holds. The hook masks it before the log line is written, but that mask is not verified to cover

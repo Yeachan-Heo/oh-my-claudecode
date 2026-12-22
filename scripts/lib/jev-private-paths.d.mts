@@ -1,4 +1,4 @@
-/** Types of jev-private-paths.mjs (the TypeScript resolver imports it). */
+/** Types of jev-private-paths.mjs. */
 
 /** What a private path becomes. */
 export const PRIVATE_PATH_MARKER: string;

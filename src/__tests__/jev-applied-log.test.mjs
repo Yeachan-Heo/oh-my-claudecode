@@ -178,7 +178,7 @@ describe('OMC_JEV_PROFILE and the Jev log directory of the applied lines', () =>
     const script = `
       import { recordJevApplied, setJevHookContext } from ${JSON.stringify(JEV_SHADOW_URL)};
       await setJevHookContext({ session_id: 'session-9', cwd: '/work' });
-      recordJevApplied('model-routing', { action: { from: 'warn', to: 'none' } }, undefined, {}, ${JSON.stringify(join(context.root, 'fallback'))});
+      recordJevApplied('model-routing', { action: { from: 'warn', to: 'none' } }, {}, ${JSON.stringify(join(context.root, 'fallback'))});
     `;
     execFileSync(NODE, ['--input-type=module', '-e', script], { cwd: context.cwd, env, timeout: 30_000, stdio: 'pipe' });
   }

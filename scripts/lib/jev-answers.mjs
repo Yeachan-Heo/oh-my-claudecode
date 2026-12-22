@@ -1,6 +1,6 @@
 /**
  * Readers of Jev answers: Noul (probability of yes), Choice and Score. One
- * definition of each, shared by the scripts and the TypeScript client. Pure
+ * definition of each, shared by the scripts. Pure
  * functions with no imports; the types are in jev-answers.d.mts.
  *
  * The readers look at the fields of an answer only. A caller that needs the
@@ -31,11 +31,6 @@ export function noulProbability(answer) {
 export function noulAsBoolean(answer) {
   const probability = noulProbability(answer);
   return probability === undefined ? null : probability >= NOUL_YES_THRESHOLD;
-}
-
-/** A Noul answer as yes: an unreadable value (missing, not finite, or outside 0-1) reads as no. */
-export function noulIsYes(answer) {
-  return noulAsBoolean(answer) === true;
 }
 
 /** The choice of an answer in lower case, or undefined when it has none. */

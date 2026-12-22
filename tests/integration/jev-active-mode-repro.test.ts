@@ -107,10 +107,7 @@ describe("jev active-mode subprocess repro", () => {
         requests.push(entry);
         console.log("[jev repro request]", entry);
         const question = Object.keys(body.questions)[0];
-        const answer =
-          body.questions[question].type === "noul"
-            ? { type: "noul", noul: false, confidence: confidenceAnswer }
-            : { type: "choice", choice, confidence: confidenceAnswer };
+        const answer = { type: "choice", choice, confidence: confidenceAnswer };
         const sendResponse = () => {
           if (response.destroyed) return;
           response.writeHead(status, {
