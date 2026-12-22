@@ -363,7 +363,7 @@ describe('recordJevShadow with OMC_JEV_LOG_CONTEXT', () => {
   it('rotates shadow.jsonl before its own line with OMC_JEV_LOG_MAX_MB', async () => {
     const dir = freshDir();
     mkdirSync(join(dir, 'log'), { recursive: true });
-    const before = (JSON.stringify({ ts: '2026-11-01T00:00:00.000Z', point: 'intent', mode: 'shadow', pad: 'x'.repeat(80) }) + '\n').repeat(12_000);
+    const before = (JSON.stringify({ ts: '2026-11-01T00:00:00.000Z', point: 'model-routing', mode: 'shadow', pad: 'x'.repeat(80) }) + '\n').repeat(12_000);
     writeFileSync(join(dir, 'log', 'shadow.jsonl'), before);
     const exit = preload('exit-6.cjs', 'process.exit(6);\n');
     await runRecord({ cwd: dir, resolverPreload: exit, env: baseEnv(dir, { OMC_JEV_ENDPOINT: 'http://127.0.0.1:1', OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_LOG_CONTEXT: '1', OMC_JEV_LOG_MAX_MB: '1' }) });
