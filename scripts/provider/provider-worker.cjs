@@ -35,7 +35,7 @@ const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
 const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv } = require('./lib/env.cjs');
-const { settingsArgFiles, subscriptionSettingsFiles, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
+const { subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -533,8 +533,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       const filled = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
       const credential = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].find(filled);
       if (credential) refuse(`${credential} is set in the environment and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
-      // The settings files of the child (user, local, project and the --settings files of its arguments) must not take the token away.
-      const refusal = subscriptionSettingsRefusal(subscriptionSettingsFiles({ configDir, projectDir: gitCwd, settingsFiles: settingsArgFiles(finalArgs) }));
+      // The settings sources of the child (user, local, project and the --settings values of its arguments) must not take the token away.
+      const refusal = subscriptionSettingsRefusal({ configDir, projectDir: gitCwd, settingsArgs: finalArgs });
       if (refusal) refuse(refusal, RESULT.ABORTED_BAD_CONFIG, 2);
     }
     const taken = takeAccount();
