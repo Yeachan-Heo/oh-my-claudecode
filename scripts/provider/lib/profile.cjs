@@ -8,8 +8,7 @@
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { isAbsolute, join, resolve } = require('node:path');
-const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
-const { PROVIDER_CATALOG_ID, catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf, providerCatalogEntry, readPins, writePins } = require('./model-catalog.cjs');
+const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf, PROVIDER_CATALOG_ID, providerCatalogEntry, readPins, writePins } = require('./model-catalog.cjs');
 const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
