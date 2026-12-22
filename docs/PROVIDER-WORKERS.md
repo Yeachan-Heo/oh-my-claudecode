@@ -295,6 +295,8 @@ Copies of settings files are named `provider-*.json`, `worker-*.json`, `doctor-*
 
 Set `OMC_WORKER_BINARY_ATTEST=1` to record the identity of each worker CLI binary (real path, dev:ino, owner, mode, and every directory and symlink the launch path passes through, the filesystem root included) at preflight and, before a worker pane is allocated, to refuse a spawn when that identity changed, when the binary is writable by its group or others, or when a directory above it is world-writable, or group-writable while its group is not the user's private group (the group whose gid is the user's uid; root has none). A sticky directory is never refused. A symlink of the path must be owned by root or the user, because its owner can replace it even in a sticky directory, and a chain of more than 40 links is refused. The rule keys on the group's gid, so it refuses a group-writable directory on any system whose users have a primary group that is not named after their uid. On macOS the primary group is `staff`, so a directory above the binary that `staff` or `admin` can write is refused even when only the owner is a member. On Linux the same happens for a user whose primary group is shared, such as `users`. Root has no private group, so for root every group-writable directory above the binary is refused. Recovery relaunches of a dead worker are not checked by this change; with the switch on, a recovery relaunch keeps its previous behaviour until the recovery change lands. On Windows nothing is attested: every check returns `skipped_platform`, so the switch records and enforces no binary identity there. The default is off.
 
+Set `OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1` to refuse a persisted worker launch descriptor, and a `resolvedBinaryPath` given to `buildWorkerArgv`, whose binary (or the file it links to) sits under `/tmp`, the `var` temp directory, `/private/tmp`, the macOS `/private/var` temp directory or `/dev/shm`. The error names the untrusted location. It is off by default: a descriptor saved by an earlier run resumes with the binary it names, as before. A launch that resolves its binary afresh is refused for these locations whatever the switch says.
+
 Modes of `provider-worker.cjs`, chosen from the environment:
 
 1. `OMC_PROVIDER_SETTINGS_FILE` is set (a child process of a provider session): `--settings <that file>` is added at the end of the arguments (before `--` when present). A missing file exits with 3.
@@ -365,6 +367,25 @@ All switches below are off by default; without them the consultation behaves as 
 
 Exit codes: 0 delivered, 1 error of `claude` or an answer without the JSON result, 2 refusal (empty question, event, model, environment, path, limit, queue, role), 3 final gate not passed, 124 time limit, 127 no `claude` binary or it cannot start.
 
+## External review gate (`omc extragoal`)
+
+`omc extragoal review --base <branch> --provider <codex|gemini>` judges a finished branch against its merge-base. A reviewer from another model family runs in a fresh read-only session (`omc ask <provider> --read-only`). The command builds the input itself, with the `final` profile of the advisor (`GO` or `STOP`, the control token, and `file:line` citations that must point at shown lines). The verdict is read from the captured stdout of the provider, not from the Markdown artifact. Only a run that exited 0 gives a verdict: when the provider run fails, its stdout is not read, and the result is exit 11.
+
+Rounds: round 1 plus at most two re-sign rounds. Rounds 2 and 3 need `--dispositions <file.json>` with a `fixed` commit or a `rebutted` text for every earlier concern. The state is kept under `.omc/state/extragoal/<repo hash>/<branch>-<name>.json`, one file per repository and branch; `omc extragoal status` prints it. The state is written atomically. Reviews of one branch run one at a time: a review that finds another one running exits 2, and so does a state file that is not valid JSON.
+
+The gate runs `omc ask` with `OMC_ASK_ARTIFACT_JSON=1`. The advisor script then writes the provider's own run next to the Markdown artifact, as `<same name>.json` with `provider`, `exitCode`, `stdout` and `stderr`; the gate reads the verdict from its `stdout` and prints the end of its `stderr` when the run fails. A plain `omc ask` writes no such file.
+
+| Exit | Meaning |
+|---|---|
+| 0 | approved: GO with at least one valid citation; a file with no content lines in the diff (a mode-only change, an empty file) is cited at line 1, a deleted file at its old line numbers |
+| 2 | configuration error: bad arguments, default branch, uncommitted changes, missing dispositions, provider not allowed, an unreadable round state, another review of the branch running |
+| 10 | changes requested: STOP |
+| 11 | no valid verdict: format, token, citations, a stale diff (the reviewer changed the tree), or a provider run that exited non-zero; the round is not used |
+| 12 | secret-like text in the diff: the provider was not called (the file is never sent; there is no waiver) |
+| 13 | round limit reached: escalate to the user |
+| 14 | review incomplete: a changed file is not shown to the reviewer in full (diff over the per-file budget, dropped, cut to the input budget, binary, a tracked file under `.omc/state` or `.omc/artifacts`, not named), or the whole prompt is over 100 000 bytes; the provider was not called and the files are named on stderr |
+
+Providers: `codex` and `gemini` have a verified read-only mode. `claude` is the authoring family and needs `--allow-same-family`; other providers are refused with exit 2, because `omc ask` runs the reviewer read-only only for codex, gemini and claude. The prompt is passed as one argument. The whole prompt, reviewer role included, must be at most 100 000 bytes; a larger one is not sent (exit 14). The input cap `OMC_PROVIDER_ADVISOR_CAP_INPUT` counts characters, not bytes. Tracked changes under `.omc/state` and `.omc/artifacts` are not part of the review and are refused with exit 14. The gate is not supported on Windows yet: a Windows command line holds about 32 000 characters.
 ## Account sessions (login mode)
 
 `scripts/provider/provider-accounts-launch.cjs` starts a Claude Code session on the subscription login of the host, with the requests sent through the local gateway of the profile (the account pool, `accountPool.enabled`). Start it with the profile named in the environment:
