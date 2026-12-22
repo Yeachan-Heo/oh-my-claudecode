@@ -305,6 +305,13 @@ describe('visual-qa tui-check', () => {
     expect(JSON.parse(result.stdout)).toEqual({ findings: [{ line: 3, rule: 'border-misaligned' }] });
   });
 
+  it('reports a line whose right border moved by more than one cell', () => {
+    const file = write('wide-shift.txt', ['│ ab   │', '│ cd   │', '│ 한글   │', ''].join('\n'));
+    const result = run(['tui-check', file, '--json']);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toEqual({ findings: [{ line: 3, rule: 'border-misaligned' }] });
+  });
+
   it('counts CJK characters as two columns against --cols', () => {
     const file = write('cjk.txt', '│ 日本語 │\n');
     expect(run(['tui-check', file, '--cols', '10', '--json']).code).toBe(0);

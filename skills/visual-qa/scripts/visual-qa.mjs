@@ -320,9 +320,10 @@ function blockReferences(scans) {
   return references;
 }
 
-// Heuristic checks for a saved TUI pane. A framed line whose border sits one cell off a column of its block's
-// reference is reported once as a misaligned border. A reference column with no frame character on the line is
-// not enough: a shorter panel or an inner frame that ends above the line is normal.
+// Heuristic checks for a saved TUI pane. A framed line with a border outside the columns of its block's
+// reference is reported once as a misaligned border, whatever the distance the border moved. A reference column
+// with no frame character on the line is not enough on its own: a shorter panel or an inner frame that ends above
+// the line is normal.
 function tuiFindings(text, cols) {
   const findings = [];
   const lines = text.split('\n').map((raw) => (raw.endsWith('\r') ? raw.slice(0, -1) : raw));
@@ -334,8 +335,8 @@ function tuiFindings(text, cols) {
     if (cols !== null && width > cols) findings.push({ line: number, rule: 'overflow' });
     if (line.includes(REPLACEMENT_CHAR)) findings.push({ line: number, rule: 'replacement-char' });
     const reference = references[index];
-    const shifted = (column) => !frame.has(column) && (frame.has(column - 1) || frame.has(column + 1));
-    if (reference && [...reference].some(shifted)) {
+    const missing = reference && [...reference].some((column) => !frame.has(column));
+    if (missing && [...frame].some((column) => !reference.has(column))) {
       findings.push({ line: number, rule: 'border-misaligned' });
     }
   });
