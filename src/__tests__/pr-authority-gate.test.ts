@@ -128,6 +128,7 @@ beforeAll(() => {
   git(stackedRepo, 'commit', '-q', '-m', 'dev');
   git(stackedRepo, 'update-ref', 'refs/remotes/origin/dev', 'HEAD');
   git(stackedRepo, 'checkout', '-q', '-B', 'stacked', 'refs/remotes/origin/dev');
+  mkdirSync(join(stackedRepo, 'src'), { recursive: true });
   writeFileSync(join(stackedRepo, 'src', 'b.ts'), 'export const b = 2;\n');
   git(stackedRepo, 'add', 'src/b.ts');
   git(stackedRepo, 'commit', '-q', '-m', 'stacked');
