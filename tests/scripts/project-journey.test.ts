@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -151,20 +151,47 @@ describe('build-timeline.mjs', () => {
   });
 
   it('lists decision trail and verification ledger rows from the state directory', () => {
-    const state = join(parent, '.omc', 'state');
+    const state = join(parent, '.omc', 'demo-id', 'state');
     mkdirSync(state, { recursive: true });
     writeFileSync(
       join(state, 'verification-ledger.tsv'),
       'ts\tkind\tref\tsha\tverdict\tevidence\tverifier\n2026-12-16T12:00:00Z\tverify\t\t\tunit-test-verified\tnpm test passed\t\n',
     );
-    writeFileSync(join(state, 'decision-trail-main.tsv'), '2026-12-17T08:00:00Z\tchose the export format\twhy: markdown first\n');
+    writeFileSync(join(state, 'decision-trail-main.tsv'), 'ts\ttask\tdecision\trejected\tevidence\n2026-12-17T08:00:00Z\t{"taskSlug":"main","runId":"r1"}\tchose the export format\tfree-form notes\twhy: markdown first\n');
+    // The legacy location of the trails, from before the project directories.
+    mkdirSync(join(parent, '.omc', 'state'), { recursive: true });
+    writeFileSync(join(parent, '.omc', 'state', 'decision-trail-old.tsv'), 'ts\ttask\tdecision\trejected\tevidence\n2026-12-17T09:00:00Z\t{"taskSlug":"old","runId":"r0"}\tkept the old parser\t\tlegacy row\n');
     const out = join(root, 'out');
     const result = run(TIMELINE, ['--out', out], parent);
     expect(result.status, result.stderr).toBe(0);
     const text = readFileSync(join(out, 'timeline.md'), 'utf-8');
     expect(text).toContain('12:00 verify unit-test-verified: npm test passed');
-    expect(text).toContain('08:00 decision chose the export format | why: markdown first');
-    expect((JSON.parse(result.stdout) as Summary).events).toBe(9);
+    expect(text).toContain('08:00 decision chose the export format | free-form notes | why: markdown first');
+    expect(text).toContain('09:00 decision kept the old parser | legacy row');
+    expect(text).not.toContain('taskSlug');
+    expect((JSON.parse(result.stdout) as Summary).events).toBe(10);
+  });
+
+  it('keeps the memory-tagged blocks and the values split over lines out of the timeline', () => {
+    writeTranscript('-parent-proj', 's4.jsonl', [
+      userPrompt('2026-12-18T09:00:00Z', parent, 's4', '<private>PRIVATE-NOTE</private>Here is the token:\n\nabc foo hunter2secret'),
+    ]);
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out], parent);
+    expect(result.status, result.stderr).toBe(0);
+    const text = readFileSync(join(out, 'timeline.md'), 'utf-8');
+    expect(text).toContain('session S3 start: Here is the token:');
+    expect(text).not.toContain('PRIVATE-NOTE');
+    expect(text).not.toContain('hunter2secret');
+  });
+
+  it('runs through a symbolic link to the script', () => {
+    const link = join(root, 'timeline-link.mjs');
+    symlinkSync(TIMELINE, link);
+    const out = join(root, 'out');
+    const result = run(link, ['--out', out], parent);
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(out, 'timeline.md'))).toBe(true);
   });
 
   it('asks for consent above 100000 estimated tokens', () => {
@@ -296,6 +323,17 @@ describe('split-weeks.mjs', () => {
     expect(run(WEEKS, [tl, '--verify', out], root).status).toBe(1);
   });
 
+  it('refuses to overwrite a README it did not write and keeps the notes beside the week files', () => {
+    const { tl, out } = writeDemo();
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, 'README.md'), '# My notes\n');
+    writeFileSync(join(out, '2026-W10-retro.md'), 'my retro\n');
+    const result = run(WEEKS, [tl, '--out', out], root);
+    expect(result.status).toBe(1);
+    expect(readFileSync(join(out, 'README.md'), 'utf-8')).toBe('# My notes\n');
+    expect(readFileSync(join(out, '2026-W10-retro.md'), 'utf-8')).toBe('my retro\n');
+  });
+
   it('clips the carry-forward block to 350 words', () => {
     const digest = join(root, 'digest.md');
     const words = Array.from({ length: 351 }, (_, index) => `w${index}`);
@@ -349,7 +387,7 @@ describe('year-review.mjs', () => {
     mkdirSync(work, { recursive: true });
     const result = run(YEAR, ['--year', '2026'], work);
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain('brak danych');
+    expect(result.stdout).toContain('no data: no sessions in 2026');
     expect(existsSync(join(work, '.omc', 'journey', 'year-2026.html'))).toBe(false);
   });
 
@@ -358,6 +396,11 @@ describe('year-review.mjs', () => {
     // The year boundary: a prompt at 23:59 on the last day of 2025 and one at midnight on 1 January 2027 are outside 2026.
     writeTranscript('-parent-proj', 'edge-before.jsonl', [userPrompt('2025-12-31T23:59:00Z', parent, 'eb', 'EDGE-BEFORE')]);
     writeTranscript('-parent-proj', 'edge-after.jsonl', [userPrompt('2027-01-01T00:00:00Z', parent, 'ea', 'EDGE-AFTER')]);
+    // Commits around the year boundary: the two after midnight on 1 January 2026 count, the two outside 2026 do not.
+    commitAt(parent, 'edge-1.txt', 'edge before', '2025-12-31T23:30:00Z');
+    commitAt(parent, 'edge-2.txt', 'edge first', '2026-01-01T00:30:00Z');
+    commitAt(parent, 'edge-3.txt', 'edge second', '2026-01-01T01:00:00Z');
+    commitAt(parent, 'edge-4.txt', 'edge after', '2027-01-01T00:30:00Z');
     const work = join(root, 'work');
     mkdirSync(work, { recursive: true });
     const result = run(YEAR, ['--year', '2026'], work);
@@ -369,8 +412,8 @@ describe('year-review.mjs', () => {
     expect(result.stdout).toContain('projects: 1\n');
     expect(result.stdout).toContain('busiest_day: 2026-02-01 (1)\n');
     expect(result.stdout).toContain('longest_streak_days: 1\n');
-    // The three fixture commits of 2026 (the parent repository's commits are dated 16 and 17 December 2026).
-    expect(result.stdout).toContain('commits: 3\n');
+    // The three fixture commits of 2026 and the two edge commits inside it.
+    expect(result.stdout).toContain('commits: 5\n');
   });
 
   it('labels the commit figure as commits of the repositories, not as the owner\'s commits', () => {
@@ -379,6 +422,21 @@ describe('year-review.mjs', () => {
     mkdirSync(work, { recursive: true });
     expect(run(YEAR, ['--year', '2026'], work).status).toBe(0);
     expect(readFileSync(join(work, '.omc', 'journey', 'year-2026.html'), 'utf-8')).toContain('<th>Commits in the repositories</th>');
+  });
+
+  it('counts the usage of the subagent transcripts of a counted session', () => {
+    writeYear();
+    mkdirSync(join(claudeDir, 'projects', '-parent-proj', 'y1', 'subagents'), { recursive: true });
+    writeFileSync(
+      join(claudeDir, 'projects', '-parent-proj', 'y1', 'subagents', 'agent-1.jsonl'),
+      `${JSON.stringify(assistantText('2026-02-01T10:06:00Z', parent, 'y1', 'sa1', 'Subagent work', { input_tokens: 7, output_tokens: 2 }, true))}\n`,
+    );
+    const work = join(root, 'work');
+    mkdirSync(work, { recursive: true });
+    const result = run(YEAR, ['--year', '2026'], work);
+    expect(result.status, result.stderr).toBe(0);
+    // The session's own usage (4 input, 2 output) and the subagent transcript (7 input, 2 output).
+    expect(result.stdout).toContain('tokens: 15\n');
   });
 
   it('does not count a removed worktree as a project and reports its transcript as unplaced', () => {
