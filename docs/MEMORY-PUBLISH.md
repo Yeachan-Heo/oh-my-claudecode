@@ -42,7 +42,9 @@ itself (`too_large`, `validation`, `slug`, `content`, `frontmatter`) skips that 
 
 For Notion, a block batch that fails archives its page and the entry is retried. While the blocks of a long page are sent, its queue file
 names the page; a retry archives that page only when the page is the one the entry was writing. Any other row with the same key is left
-as it is, whatever its block count.
+as it is, whatever its block count. Before the create call of a page longer than 100 blocks, the queue file names it `pending`. If the answer
+to that call is lost after Notion made the page (a timeout, a 502 or a 504), the next attempt archives the page it finds under the key and
+creates the page again, so no page cut to its first batch is taken as done.
 
 Run the drain yourself with `omc memory publish drain`. It honours `OMC_MEMORY_PUBLISH` and `OMC_MEMORY_PUBLISH_EXCLUDE`: with publishing
 off it prints `published 0, skipped 0` and sends nothing.

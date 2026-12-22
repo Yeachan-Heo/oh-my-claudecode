@@ -24,6 +24,11 @@ export const NOTION_MAX_REQUEST_BYTES = 500_000;
 const NOTION_MAX_RETRY_AFTER_MS = 5 * 60_000;
 /** Attempts after the first for one block batch, before the page is archived and the entry retried. */
 const NOTION_BLOCK_RETRIES = 3;
+/**
+ * The `notionPage` of an entry whose create call with more than one batch of blocks is in flight, or whose answer was lost. Notion may
+ * already hold that page, so the next attempt archives whatever it finds under the key.
+ */
+const PENDING_PAGE = 'pending';
 
 const EXPORT_KEY = 'Export Key';
 const PROPERTIES = {
@@ -251,6 +256,9 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
 
   async function createPage(entry: PublishEntry, exportKey: string, current: Schema, progress?: PublishProgress): Promise<void> {
     const blocks = blocksOf(entry.body);
+    // Recorded before the create call: if its answer is lost (a timeout, a 502 or 504) after Notion made the page, the next attempt finds
+    // the page by its key and archives it, instead of taking a page cut to its first batch as done.
+    if (blocks.length > NOTION_BLOCK_BATCH) progress?.({ notionPage: PENDING_PAGE });
     const created = await request('POST', '/pages', {
       parent: { database_id: options.databaseId },
       properties: pageProperties(entry, exportKey, current),
@@ -294,11 +302,12 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
           await createPage(entry, exportKey, current, progress);
           return { kind: 'done' };
         }
-        // Only the page this entry was writing (its queue file names it) is archived. Any other row is left as it is, whatever its blocks.
-        if (existing !== entry.notionPage) return { kind: 'done' };
+        // Only the page this entry was writing is archived: the page its queue file names, or the page under the key when its create call was
+        // pending, which this entry began. Any other row is left as it is, whatever its blocks.
+        if (existing !== entry.notionPage && entry.notionPage !== PENDING_PAGE) return { kind: 'done' };
         await request('PATCH', `/pages/${existing}`, { archived: true });
         progress?.({ notionPage: undefined });
-        return { kind: 'retry', reason: `Notion page ${exportKey} was left half written by an earlier attempt; it is archived for a retry` };
+        return { kind: 'retry', reason: `Notion page ${exportKey} was left by an earlier attempt that did not finish; it is archived for a retry` };
       } catch (error) {
         return notionFailure(error, false);
       }

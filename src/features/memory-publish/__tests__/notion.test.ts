@@ -67,8 +67,9 @@ function sinkFor(options: { autoCreate?: boolean; sleep?: (ms: number) => Promis
   });
 }
 
+/** Every request that changes Notion: not a GET, and not the POST that looks a page up by its key, which only reads. */
 function writes(): Recorded[] {
-  return requests.filter(request => request.method !== 'GET');
+  return requests.filter(request => request.method !== 'GET' && request.path !== `/v1/databases/${DATABASE}/query`);
 }
 
 beforeEach(async () => {
@@ -152,11 +153,18 @@ describe('notion sink', () => {
     expect(writes()).toHaveLength(0);
   });
 
-  it('records its page before the next block batch, and clears the record once every block is in', async () => {
+  it('marks pending before the create call, records its page before the next block batch, and clears the record once every block is in', async () => {
     const progress = vi.fn();
     const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
     expect(await sinkFor().publish(entry({ body }), progress)).toEqual({ kind: 'done' });
-    expect(progress.mock.calls).toEqual([[{ notionPage: 'page-1' }], [{ notionPage: undefined }]]);
+    expect(progress.mock.calls).toEqual([[{ notionPage: 'pending' }], [{ notionPage: 'page-1' }], [{ notionPage: undefined }]]);
+  });
+
+  it('marks nothing pending for a page that fits in one batch', async () => {
+    const progress = vi.fn();
+    const body = Array.from({ length: 100 }, (_, index) => `line ${index}`).join('\n');
+    expect(await sinkFor().publish(entry({ body }), progress)).toEqual({ kind: 'done' });
+    expect(progress).not.toHaveBeenCalled();
   });
 
   it('leaves a row alone and writes nothing, whatever its children hold', async () => {
@@ -226,6 +234,40 @@ describe('notion sink', () => {
     expect(await sinkFor().publish(entry({ body }))).toMatchObject({ kind: 'retry' });
     const archived = writes().find(request => request.path === '/v1/pages/page-1');
     expect(archived?.body).toEqual({ archived: true });
+  });
+
+  it('archives a page whose create answer was lost, and creates it whole on the attempt after', async () => {
+    // Notion stores the page, but the answer to its create call never arrives: the client gets a 504 and the page holds one batch of blocks.
+    let lost = false;
+    let archived = false;
+    responder = request => {
+      if (request.method === 'POST' && request.path === '/v1/pages' && !lost) {
+        lost = true;
+        return { status: 504, body: {} };
+      }
+      if (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`) {
+        return { status: 200, body: { results: lost && !archived ? [{ id: 'page-1' }] : [] } };
+      }
+      if (request.method === 'PATCH' && request.path === '/v1/pages/page-1') {
+        archived = true;
+        return { status: 200, body: {} };
+      }
+      return defaultResponder(request);
+    };
+    // The progress record stands in for the queue file: each patch is merged into the entry the next attempt reads.
+    const state: { notionPage?: string } = {};
+    const progress = (patch: { notionPage?: string }) => Object.assign(state, patch);
+    const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
+
+    expect(await sinkFor().publish(entry({ body }), progress)).toMatchObject({ kind: 'retry' });
+    expect(state).toEqual({ notionPage: 'pending' });
+
+    expect(await sinkFor().publish(entry({ body, notionPage: state.notionPage }), progress)).toMatchObject({ kind: 'retry' });
+    expect(writes().find(request => request.path === '/v1/pages/page-1')?.body).toEqual({ archived: true });
+    expect(state.notionPage).toBeUndefined();
+
+    expect(await sinkFor().publish(entry({ body, notionPage: state.notionPage }), progress)).toEqual({ kind: 'done' });
+    expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(2);
   });
 
   it('cuts a property over 200,000 characters to 200,000', async () => {

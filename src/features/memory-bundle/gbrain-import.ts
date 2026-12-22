@@ -235,7 +235,8 @@ const APPENDED_SEPARATOR = '\n\n---\n\n## Update (';
  */
 function contentOf(title: string, body: string, previous: string | undefined): string {
   const head = `\n# ${title}\n\n${body}\n`;
-  const at = previous === undefined ? -1 : previous.indexOf(APPENDED_SEPARATOR);
+  if (previous === undefined) return head;
+  const at = previous.indexOf(APPENDED_SEPARATOR);
   if (at === -1) return head;
   return `${head.trimEnd()}${previous.slice(at).trimEnd()}\n`;
 }
