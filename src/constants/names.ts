@@ -40,6 +40,8 @@ export const TOOL_CATEGORIES = {
   AGENT: 'agent',
   ACP: 'acp',
   BINARY: 'binary',
+  SANDBOX: 'sandbox',
+  EFFECT: 'effect',
   ARTIFACT: 'artifact',
   REVIEW: 'review',
   SECRETS: 'secrets',
