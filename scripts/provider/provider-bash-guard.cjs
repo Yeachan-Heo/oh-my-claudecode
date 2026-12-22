@@ -38,9 +38,10 @@
 // A program word that a glob, a brace or an expansion spells as a stop word or an environment word (k?ll, print?nv, {printenv,}, $CMD in the program position) is refused (programDenial).
 // A literal stop word is refused in any position, so a command holding one is refused whole. Generic refusals of globs, braces, expansions, pipes, xargs, find -exec, wrappers with an expansion
 // and nested shells were removed: a command that uses them passes unless it names a stop word or an environment word, and the residuals are listed in docs/PROVIDER-WORKERS.md (Account sessions).
-const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
+const nodePath = require('node:path');
+const { basename, dirname, isAbsolute, join, normalize, resolve } = nodePath;
 const { homedir } = require('node:os');
-const { realpathSync } = require('node:fs');
+const { lstatSync, readdirSync, readlinkSync, realpathSync } = require('node:fs');
 const { GUARD_BLOCKED } = require('./lib/profile.cjs');
 const { COMMAND_NAMES } = require('./lib/settings.cjs');
 
@@ -104,7 +105,7 @@ function guardConfig(env = process.env) {
   };
 }
 
-const WRAPPERS = new Set(['env', 'exec', 'sudo', 'nohup', 'command', 'time', 'nice', 'stdbuf', 'setsid', 'xargs', 'timeout', 'builtin', 'ionice', 'chrt', 'taskset', 'script', 'eval', 'doas', 'su', 'unshare', 'watch', 'flock', 'strace', 'ltrace']);
+const WRAPPERS = new Set(['env', 'exec', 'sudo', 'nohup', 'command', 'time', 'nice', 'stdbuf', 'setsid', 'xargs', 'gxargs', 'timeout', 'gtimeout', 'gnice', 'builtin', 'busybox', 'coproc', 'ionice', 'chrt', 'taskset', 'script', 'eval', 'doas', 'su', 'runuser', 'unshare', 'watch', 'flock', 'strace', 'ltrace', 'chroot', 'nsenter', 'pkexec', 'systemd-run', 'firejail', 'bwrap', 'setpriv', 'prlimit', 'numactl', 'fakeroot', 'unbuffer', 'caffeinate', 'arch', 'sg', 'parallel', 'sem']);
 const SHELL_WORDS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'coproc', 'time']);
 const OPTIONS_WITH_ARGUMENT = new Set(['-u', '-g', '-C', '-D', '-s', '-k', '-n', '-p', '-t', '-h', '-U', '-r', '-R', '-T', '-S', '-c']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
@@ -370,12 +371,42 @@ const ANSI_C_SPAN = /\$'((?:[^'\\]|\\[\s\S])*)'/g; // every escape is read, also
 const ANSI_C_ESCAPE = /\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|c([\s\S])|([\s\S]))/g;
 // The numeric escapes (\0, \101, \x41, \u41, \u0041, \U6b, \U00000041; \u and \U take one to four and one to eight hex digits, as Bash reads them) are decoded to the character they name, and a NUL is dropped: Bash drops it while it joins the word (k$'\0'ill runs kill).
 // A control escape (\cX) and a value above U+10FFFF stay as written; the residuals are named in docs/HOOKS.md.
-const ANSI_C_NAMED = { n: '\n', t: '\t', r: '\r', e: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
+const ANSI_C_NAMED = { n: '\n', t: '\t', r: '\r', e: '\x1b', E: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
 const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (whole, oct, hex, u4, u8, cc, e) => { // the characters the process receives for the body of one $'...' span; a NUL stays as a NUL char
-  const code = oct !== undefined ? parseInt(oct, 8) : hex !== undefined ? parseInt(hex, 16) : u4 !== undefined ? parseInt(u4, 16) : u8 !== undefined ? parseInt(u8, 16) : cc !== undefined ? cc.charCodeAt(0) & 0x1f : -1;
+  // A numeric escape names one byte, so a value above 255 wraps ($'\400' is the NUL byte, as Bash writes it), and a backslash before a backslash, an apostrophe,
+  // a double quote or a question mark is that character (\' is '): the two rules the delimiter and the flags of a word depend on.
+  const code = oct !== undefined ? (parseInt(oct, 8) & 0xff) : hex !== undefined ? (parseInt(hex, 16) & 0xff) : u4 !== undefined ? parseInt(u4, 16) : u8 !== undefined ? parseInt(u8, 16) : cc !== undefined ? cc.charCodeAt(0) & 0x1f : -1;
   if (code >= 0) return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+  if (e === '\\' || e === "'" || e === '"' || e === '?') return e;
   return e in ANSI_C_NAMED ? ANSI_C_NAMED[e] : `\\${e}`;
 });
+// Bash writes the numeric escapes of an ANSI-C word as bytes: in a UTF-8 locale $'E\xc3\xa9F' names the bytes E C3 A9 F, the bytes of the delimiter line EéF.
+// Decode the word to bytes, end it at the first NUL and read the result as UTF-8. Bytes that are not UTF-8 are ambiguous and throw (the guard denies fail-closed).
+const decodeAnsiCUtf8 = (body) => {
+  const bytes = [];
+  const pushText = (text) => { for (const byte of Buffer.from(text, 'utf8')) bytes.push(byte); };
+  let last = 0;
+  for (const match of body.matchAll(ANSI_C_ESCAPE)) {
+    pushText(body.slice(last, match.index));
+    last = match.index + match[0].length;
+    const [whole, oct, hex, u4, u8, cc, e] = match;
+    if (oct !== undefined) bytes.push(parseInt(oct, 8) & 0xff);
+    else if (hex !== undefined) bytes.push(parseInt(hex, 16) & 0xff);
+    else if (u4 !== undefined || u8 !== undefined) {
+      const code = parseInt(u4 ?? u8, 16);
+      pushText(code <= 0x10ffff ? String.fromCodePoint(code) : whole);
+    } else if (cc !== undefined) bytes.push(cc.charCodeAt(0) & 0x1f);
+    else if (e === '\\' || e === "'" || e === '"' || e === '?') bytes.push(e.charCodeAt(0));
+    else if (e in ANSI_C_NAMED) pushText(ANSI_C_NAMED[e]);
+    else pushText(`\\${e}`);
+  }
+  pushText(body.slice(last));
+  const nul = bytes.indexOf(0);
+  const buffer = Buffer.from(nul >= 0 ? bytes.slice(0, nul) : bytes);
+  const text = buffer.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(buffer)) throw new Error('ambiguous ANSI-C word (the decoded bytes are not UTF-8)');
+  return text;
+};
 // The worker channel of the team mode, as OMC renders it to a worker (src/team/worker-bootstrap.ts, src/team/runtime-v2.ts): the whole instruction is `omc` or `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`,
 // `team api`, one verb of the closed list of the verbs a worker is told to call, `--input` with ONE word (in single quotes, or in double quotes without $ and backtick, a backslash only before " or \) and
 // optionally `--json`, and nothing else. Only that instruction is exempt from the kill text rule and the tmux rule; every other rule reads it.
@@ -384,8 +415,308 @@ const TEAM_API_CHANNEL = new RegExp(`^(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge
 // An instruction that starts like the worker channel but is not exactly its form: the refusal of the built program name gets the advice that fits `omc team api` (it takes the JSON as the --input word only, not as a file).
 const TEAM_API_PREFIX = /^(?:omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api(?![\w-])/;
 const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel (omc team api) but is not exactly its form, so the guard reads it as any other command and refuses a word that an expansion or a glob builds ($, backtick, * ? [ {, ~ inside the word); omc team api takes the JSON only as the word behind --input, not as a file; instead put the JSON in single quotes (omc team api <verb> --input '{"team_name":"t",...}' [--json], one verb of: ${TEAM_API_VERBS.join(', ')}) and run no other command in the same instruction; the JSON in double quotes passes only without $ and backtick`;
-const GLUE = '\x1f'; // the byte the whitespace of a quoted span becomes, so the span stays one word
-const keepWord = (span) => (/\s/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? span.replace(/\s/g, GLUE) : span);
+const QUOTED_ESC = '\uE1FF'; // escapes whitespace and shell metacharacters inside a quoted or escaped span
+const EMPTY_QUOTE = '\x1e'; // an empty quoted argument: kept as a word so argv positions stay aligned
+const QUOTED_META = /[;&|(){}`$<>]/;
+// `case` and `esac` are reserved words only where a command starts, and the keywords before a command keep that position: `echo esac` and `cat > esac` pass `esac`
+// as an argument, and popping the case there would let the `)` of the next pattern close the substitution (case x in y) echo esac ;; x) cp src .git/config;; esac).
+// `for` and `select` keep no command position after them: the word that follows is the loop variable (`for esac in ...`), so it is no reserved word
+// (the reserved-word position of scripts/lib/shell-parse.mjs leaves `for` out for the same reason).
+const CASE_KEYWORDS = new Set(['case', 'in', 'esac', 'if', 'then', 'elif', 'else', 'fi', 'while', 'until', 'do', 'done', 'time', 'coproc', '!', '{', '}']);
+// The end of a `${...}` parameter expansion: its word may hold `)` and `}` as data (${x:-)}, ${x:-$(a)}), so the matching `}` is found with the quoted spans and the
+// escapes of the word skipped, and no substitution boundary is read inside it.
+function parameterExpansionEnd(source, openBrace) {
+  let brackets = 0;
+  for (let k = openBrace; k < source.length; k++) {
+    const e = source[k];
+    if (e === '\\') { k++; continue; }
+    if (e === '$' && source[k + 1] === '(') { k = commandSubEnd(source, k + 1); continue; } // a nested command holds its own } and )
+    if (e === '$' && source[k + 1] === '{') { k = parameterExpansionEnd(source, k + 1); continue; }
+    if (e === "'") { let m = k + 1; while (m < source.length && source[m] !== "'") m++; k = m; continue; }
+    if (e === '"') { let m = k + 1; while (m < source.length) { if (source[m] === '\\') { m += 2; continue; } if (source[m] === '"') break; m++; } k = m; continue; }
+    if (e === '{') brackets++;
+    else if (e === '}') { brackets--; if (brackets === 0) return k; }
+  }
+  return source.length;
+}
+function commandSubEnd(source, open) {
+  if (source[open + 1] === '(') return arithmeticEnd(source, open); // $((...)) is an arithmetic expansion, not a command list
+  let level = 0;
+  let quote = null;
+  let word = '';
+  let inWord = false;
+  let cmdPos = true; // the next word starts a command
+  let redirectTarget = false; // the next word is the target of a `<` or `>`: no reserved word
+  const cases = []; // a case pattern's closing ) does not close the command substitution
+  const heredocs = [];
+  const flushWord = () => {
+    if (!word) return;
+    const c = cases[cases.length - 1];
+    const target = redirectTarget;
+    redirectTarget = false;
+    if (target) { word = ''; cmdPos = false; return; }
+    if (word === 'case' && cmdPos) { cases.push({ phase: 'subject' }); cmdPos = true; word = ''; return; }
+    if (c && c.phase === 'subject') { // the subject of the case is consumed before any keyword test: case esac in ... has the subject esac
+      if (word === 'in') c.phase = 'pattern';
+      else cmdPos = false;
+      word = '';
+      return;
+    }
+    if (c && word === 'esac' && cmdPos) cases.pop();
+    cmdPos = cmdPos && CASE_KEYWORDS.has(word);
+    word = '';
+  };
+  for (let j = open; j < source.length; j++) {
+    const d = source[j];
+    if (quote) {
+      if (quote === '"' && d === '\\') { j++; continue; }
+      if (quote === '"' && d === '$' && source[j + 1] === '{') { j = parameterExpansionEnd(source, j + 1); continue; }
+      if (quote === '"' && d === '$' && source[j + 1] === '(') {
+        const close = commandSubEnd(source, j + 1);
+        if (close >= source.length) return source.length;
+        j = close;
+        continue;
+      }
+      if (quote === '"' && d === '`') {
+        let k = j + 1;
+        while (k < source.length) { if (source[k] === '\\') { k += 2; continue; } if (source[k] === '`') break; k++; }
+        if (k >= source.length) return source.length;
+        j = k;
+        continue;
+      }
+      if (d === quote) quote = null;
+      continue;
+    }
+    if (d === '(' && source[j + 1] === '(') { // ((...)) is an arithmetic command: its << and >> are shifts, not heredocs
+      flushWord();
+      const end = arithmeticEnd(source, j);
+      if (end >= source.length) return source.length;
+      j = end;
+      inWord = false;
+      cmdPos = true;
+      continue;
+    }
+    if (d === '\n') {
+      flushWord();
+      inWord = false;
+      cmdPos = true;
+      let bodyStart = j + 1;
+      while (heredocs.length) {
+        const h = heredocs.shift();
+        const scan = scanHeredoc(source, bodyStart, h);
+        if (!scan.found) return source.length;
+        j = scan.lineEnd;
+        bodyStart = scan.nextStart;
+      }
+      continue;
+    }
+    if (d === '\\') { if (source[j + 1] !== '\n') { inWord = true; word = ''; cmdPos = false; } j++; continue; } // a continuation joins the halves of a word (ca<newline>se is case); an escaped character starts an ordinary word, not a reserved keyword
+    if (/[A-Za-z0-9_]/.test(d)) { word += d; inWord = true; continue; }
+    if (d === ' ' || d === '\t' || d === '\r') { flushWord(); inWord = false; continue; }
+    // a word is a reserved word only when it ends at a blank, a newline or an operator: the prefix of `esac-ignored` is no keyword, so a word that continues is dropped
+    if (/[ \t\n;&|()<>]/.test(d)) flushWord(); else { word = ''; cmdPos = false; }
+    // `$'...'` is its own quoting: an escaped apostrophe (\') continues the span, so the single quotes of ANSI-C are not the ordinary ones here. An unquoted
+    // single quote inside the span would otherwise close the quote state and let a literal `)` end the substitution (echo "$(echo $'\')'; cp src .git/config)").
+    if (d === '$' && source[j + 1] === "'") {
+      let k = j + 2;
+      while (k < source.length) { if (source[k] === '\\') { k += 2; continue; } if (source[k] === "'") break; k++; }
+      j = k < source.length ? k : source.length - 1;
+      inWord = true;
+      continue;
+    }
+    // The word of a parameter expansion holds `)` and `}` as data (${x:-)}): its end is the matching `}`, so a substitution boundary is not read there.
+    if (d === '$' && source[j + 1] === '{') {
+      j = parameterExpansionEnd(source, j + 1);
+      inWord = true;
+      continue;
+    }
+    if (d === "'" || d === '"') { quote = d; inWord = true; continue; }
+    if (!inWord && d === '#') { const nl = source.indexOf('\n', j); if (nl < 0) return source.length; j = nl - 1; continue; }
+    if (d === '<' && source[j + 1] === '<' && source[j + 2] === '<') { j += 2; inWord = false; continue; }
+    if (d === '<' && source[j + 1] === '<') {
+      const wordInfo = readHeredocWord(source, j + 2);
+      if (wordInfo.present) heredocs.push({ delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
+      j = wordInfo.end - 1;
+      inWord = false;
+      continue;
+    }
+    // The three terminators of a case body reopen the pattern list: `;;`, `;&` (fall through to the next body) and `;;&` (continue matching). After each one the `)` of the
+    // next pattern belongs to the case, not to the substitution: without the reset it closed the substitution and the body ran outside the analysis.
+    if (d === ';' && (source[j + 1] === ';' || source[j + 1] === '&')) { const c = cases[cases.length - 1]; if (c) c.phase = 'pattern'; j++; inWord = false; cmdPos = true; continue; }
+    if (d === '(') { level++; inWord = false; cmdPos = true; continue; }
+    if (d === ')') {
+      const c = cases[cases.length - 1];
+      if (c && c.phase === 'pattern') { c.phase = 'body'; inWord = false; cmdPos = true; continue; }
+      level--;
+      if (level === 0) return j;
+      inWord = false;
+      cmdPos = true;
+      continue;
+    }
+    if (/[;&|]/.test(d)) cmdPos = true;
+    if (d === '<' || d === '>') { cmdPos = true; redirectTarget = true; }
+    inWord = !/[;&|()<>]/.test(d);
+  }
+  return source.length;
+}
+// The end of a (( )) arithmetic command or $(( )) arithmetic expansion at its first '(': nested parentheses, substitutions and backticks are skipped, so
+// the << and >> shifts of the expression are no here-document redirection.
+function arithmeticEnd(source, start) {
+  let depth = 0;
+  let quote = null;
+  for (let j = start; j < source.length; j++) {
+    const d = source[j];
+    if (quote) {
+      if (quote === '"' && d === '\\') { j++; continue; }
+      if (d === quote) quote = null;
+      continue;
+    }
+    if (d === '\\') { j++; continue; }
+    if (d === "'" || d === '"') { quote = d; continue; }
+    if (d === '$' && source[j + 1] === '(') { const close = commandSubEnd(source, j + 1); if (close >= source.length) return source.length; j = close; continue; }
+    if (d === '`') { let k = j + 1; while (k < source.length) { if (source[k] === '\\') { k += 2; continue; } if (source[k] === '`') break; k++; } if (k >= source.length) return source.length; j = k; continue; }
+    if (d === '(') depth++;
+    else if (d === ')') { depth--; if (depth === 0) return j; }
+  }
+  return source.length;
+}
+function scanHeredoc(source, bodyStart, h) {
+  let p = bodyStart;
+  let logicalStart = p;
+  let logical = '';
+  while (p <= source.length) {
+    const q = source.indexOf('\n', p);
+    const lineEnd = q < 0 ? source.length : q;
+    const line = source.slice(p, lineEnd);
+    if (h.expand) {
+      let bs = 0;
+      while (bs < line.length && line[line.length - 1 - bs] === '\\') bs++;
+      if (bs % 2 === 1 && q >= 0) { logical += line.slice(0, -1); p = q + 1; continue; }
+    }
+    logical += line;
+    if ((h.stripTabs ? logical.replace(/^\t+/, '') : logical) === h.delim) return { found: true, bodyEnd: logicalStart, lineEnd, nextStart: lineEnd < source.length ? lineEnd + 1 : source.length };
+    if (q < 0) break;
+    logical = '';
+    logicalStart = lineEnd + 1;
+    p = logicalStart;
+  }
+  return { found: false, bodyEnd: source.length, lineEnd: source.length, nextStart: source.length };
+}
+function readHeredocWord(source, start) {
+  let j = start;
+  let stripTabs = false;
+  while (source[j] === '\\' && source[j + 1] === '\n') j += 2; // the operator itself may be split by a continuation: <<<newline>- reads <<-
+  if (source[j] === '-') { stripTabs = true; j++; }
+  while (source[j] === '\\' && source[j + 1] === '\n') j += 2;
+  while (j < source.length && (source[j] === ' ' || source[j] === '\t')) j++;
+  const wordStart = j; // the end of the word: an empty quoted delimiter (`<<''`) is a delimiter, a missing word is none
+  let delim = '';
+  let quoted = false;
+  const readDouble = () => {
+    while (j < source.length && source[j] !== '"') {
+      if (source[j] === '\\' && j + 1 < source.length) {
+        const next = source[j + 1];
+        if (next === '\n') { j += 2; continue; }
+        if ('$`"\\'.includes(next)) delim += next;
+        else { delim += '\\'; delim += next; }
+        j += 2; continue;
+      }
+      delim += source[j]; j++;
+    }
+    if (j < source.length) j++;
+  };
+  while (j < source.length && !/[ \t\n;&|<>()]/.test(source[j])) {
+    const c = source[j];
+    if (c === '$') {
+      // a line continuation between the dollar and its quote is removed before the quoting starts (<<$<newline>'EOF' opens the quoted heredoc EOF)
+      let n = j + 1;
+      while (source[n] === '\\' && source[n + 1] === '\n') n += 2;
+      if (source[n] === "'") {
+        quoted = true;
+        let k = n + 1;
+        while (k < source.length) {
+          if (source[k] === '\\') { k += 2; continue; }
+          if (source[k] === "'") break;
+          k++;
+        }
+        const inner = source.slice(n + 1, k < source.length ? k : source.length);
+        // Bash ends the word at the first decoded NUL, so the delimiter is the text before it: <<$'EOF\0junk' opens a heredoc that ends on EOF.
+        delim += decodeAnsiCUtf8(inner);
+        j = k < source.length ? k + 1 : source.length;
+        continue;
+      }
+      if (source[n] === '"') { quoted = true; j = n + 1; readDouble(); continue; }
+    }
+    if (c === "'" || c === '"') {
+      quoted = true;
+      const qch = c;
+      j++;
+      if (qch === '"') readDouble();
+      else {
+        while (j < source.length && source[j] !== "'") { delim += source[j]; j++; }
+        if (j < source.length) j++;
+      }
+      continue;
+    }
+    if (c === '\\' && j + 1 < source.length) {
+      const next = source[j + 1];
+      if (next === '\n') { j += 2; continue; } // line continuation joins the word and does not quote it
+      quoted = true;
+      delim += next;
+      j += 2;
+      continue;
+    }
+    delim += c; j++;
+  }
+  return { delim, quoted, stripTabs, present: j > wordStart, end: j };
+}
+function doubleQuoteEnd(source, start) {
+  let end = start + 1;
+  while (end < source.length) {
+    const c = source[end];
+    if (c === '\\') { end += 2; continue; }
+    if (c === '$' && source[end + 1] === '(') { const close = commandSubEnd(source, end + 1); end = close < source.length ? close + 1 : source.length; continue; }
+    if (c === '`') {
+      let j = end + 1;
+      while (j < source.length) { if (source[j] === '\\') { j += 2; continue; } if (source[j] === '`') break; j++; }
+      end = j < source.length ? j + 1 : source.length;
+      continue;
+    }
+    if (c === '"') break;
+    end++;
+  }
+  return end;
+}
+const protectQuoted = (span) => {
+  let out = '';
+  for (const ch of span) out += (/\s/.test(ch) || ch === QUOTED_ESC || ch === EMPTY_QUOTE || ch === '\x1f' || QUOTED_META.test(ch)) ? `${QUOTED_ESC}${ch.codePointAt(0).toString(16)},` : ch;
+  return out;
+};
+const escapeMarkers = (text) => String(text).replace(/[\uE1FF\x1e\x1f]/g, (ch) => `${QUOTED_ESC}${ch.codePointAt(0).toString(16)},`);
+const restoreQuoted = (word) => {
+  let out = '';
+  for (let i = 0; i < word.length;) {
+    if (word[i] === QUOTED_ESC) {
+      const end = word.indexOf(',', i + 1);
+      if (end > i + 1) { out += String.fromCodePoint(parseInt(word.slice(i + 1, end), 16)); i = end + 1; continue; }
+    }
+    if (word[i] === EMPTY_QUOTE) { i++; continue; }
+    out += word[i++];
+  }
+  return out;
+};
+const WORD_DELIMITER = /[\s;&|`(){}<>\n]/;
+const standaloneEmptyQuote = (start, end, whole) => {
+  let left = start - 1;
+  while (left >= 0) {
+    if (whole[left] === "'" || whole[left] === '"') { left--; continue; }
+    if (whole[left] === '$' && (whole[left + 1] === "'" || whole[left + 1] === '"')) { left--; continue; } // the $ of the span before it: $''$'' is one empty word
+    break;
+  }
+  let right = end;
+  while (right < whole.length && (whole[right] === "'" || whole[right] === '"')) right++;
+  return (left < 0 || WORD_DELIMITER.test(whole[left])) && (right >= whole.length || WORD_DELIMITER.test(whole[right]));
+};
 // ---- tmux: a text rule, no reading of shell syntax ----
 // The text the shell hands to the programs (no quotes, no backslashes, no line continuations, ANSI C decoded), in any letter case: when it holds `tmux` (or one of the verbs kill-server, kill-session and
 // kill-window, which a program name that an expansion builds can run) the command is refused unless the whole
@@ -634,11 +965,11 @@ const statementPrints = (statement) => {
   return CREDENTIAL_ENV_PRINTERS.has(name) && printsEnvironment(name, words.slice(at + 1));
 };
 // A here-document with a quoted delimiter holds no expansion: its body is removed before the text is read as commands or as expansions. A body that a shell
-// reads (bash <<'EOF', cat <<'EOF' | sh) is read again as a shell body (shellHeredocBodies), so its commands are judged.
+// reads (bash <<'EOF', cat <<'EOF' | sh) is read again as a shell body (quotedHeredocBodies), so its commands are judged.
 const QUOTED_HEREDOC = /<<-?\s*(['"])(\w+)\1[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g;
 const withoutQuotedHeredocs = (quoted) => quoted.replace(QUOTED_HEREDOC, '');
 const SHELL_LINE = /(?:^|[\s;&|(/])(?:bash|sh|zsh|dash|ksh|eval|source)(?=[\s;&|)]|$)/;
-const shellHeredocBodies = (quoted) => {
+const quotedHeredocBodies = (quoted) => {
   const bodies = [];
   for (const m of quoted.matchAll(QUOTED_HEREDOC)) {
     const lineStart = quoted.lastIndexOf('\n', m.index) + 1;
@@ -711,7 +1042,7 @@ const credentialEnvHit = (plain, quoted, depth = 0) => {
   // An unterminated quote: the rest of the text is judged unquoted as well, so a quote cannot hide a command (fail-closed).
   const statements = first.open ? [...first.statements, ...commandStatements(withoutQuotedHeredocs(quoted).replace(/["']/g, '')).statements] : first.statements;
   if (statements.some(statementPrints)) return CREDENTIAL_ENV_MESSAGE;
-  for (const body of [...shellBodies(quoted), ...shellHeredocBodies(quoted)]) {
+  for (const body of [...shellBodies(quoted), ...quotedHeredocBodies(quoted)]) {
     const inner = credentialEnvHit(body.replace(/["'\\]/g, ''), body, depth + 1);
     if (inner !== null) return inner;
   }
@@ -769,6 +1100,12 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
   const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw, config); if (t) return t; }
+  if (!channel) { // a heredoc fed to a shell is a script, and so is the -c operand of a shell or the command of a find action, with its quoting kept
+    for (const body of shellHeredocBodies(raw)) { const w = reason(body, config, depth + 1); if (w) return w; }
+    for (const script of shellScriptOperands(raw)) { const w = reason(script, config, depth + 1); if (w) return w; }
+    for (const script of sedCommandTexts(raw)) { const w = reason(script, config, depth + 1); if (w) return w; }
+    for (const action of findActionTexts(raw)) { const w = reason(action, config, depth + 1); if (w) return w; }
+  }
   const joined = raw.replace(/\\\n/g, ''); // a backslash before a newline is removed with the newline (kill \<newline>-9 -1 runs kill -9 -1)
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, ''); // cla""ude, \claude, 'claude': the words the programs receive
   const plainWin = decodeAnsiC(joined).replace(/["']/g, ''); // the same words with the backslashes kept: in a Windows path (C:\Windows\System32\taskkill.exe) the program name stays whole
@@ -799,12 +1136,14 @@ function reason(command, config = guardConfig(), depth = 0) {
   // Every rule above reads the whole text, message included.
   const gitCommitTag = /\bgit\b[^;&|\n]*\b(?:commit|tag)\b/.test(plain);
   const commandText = gitCommitTag ? decodeAnsiC(joined.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1')).replace(/["'\\]/g, '') : plain;
-  const segments = commandText.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
+  const segments = normalizeRedirects(commandText).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   for (const segment of segments) {
     const t = segment.trim().split(/\s+/).filter(Boolean);
     for (let n = 0; n < 16 && t.length; n++) {
       const p = t[0];
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(p) || SHELL_WORDS.has(p)) { t.shift(); continue; }
+      if (/^\d+$/.test(p) && t[1] !== undefined && REDIRECT_WORD.test(t[1])) { t.shift(); continue; } // the fd number of a redirect (writeCheckText keeps `2>` as `2` and `>`)
+      if (REDIRECT_WORD.test(p)) { t.shift(); if (!redirectTargetAttached(p) && t.length) t.shift(); continue; }
       if (WRAPPERS.has(base(p))) {
         t.shift();
         while (t.length && (/^-/.test(t[0]) || /^\d+[smhd]?$/.test(t[0]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]))) { const o = t.shift(); if (OPTIONS_WITH_ARGUMENT.has(o) && t.length) t.shift(); }
@@ -833,7 +1172,6 @@ function reason(command, config = guardConfig(), depth = 0) {
     }
     const args = t.slice(1);
     if (PACKAGE_RUNNERS.has(name) && args.some((x) => /claude-code|anthropic-ai\/claude/.test(x))) return 'starting claude and its wrappers (claude-code through a package manager)';
-    if (SHELLS.has(name)) { const k = t.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x)); if (k >= 0 && t[k + 1]) { const w = reason(t.slice(k + 1).join(' '), config, depth + 1); if (w) return w; } }
     for (const x of args) if (!READERS.has(name) && isClaudeBinary(x, config)) return 'starting claude and its wrappers (a binary path in the command)'; // arguments of a file reader are not checked for a binary
   }
   return null;
@@ -841,48 +1179,1012 @@ function reason(command, config = guardConfig(), depth = 0) {
 
 const blockedCommand = (command, config) => reason(command, config) !== null;
 
+// A redirect writes to its target instead of passing the words on, and a file-descriptor copy (2>&1, <&-) writes no file at all: both are skipped with their target
+// where the program word of a segment is looked for, so `2>/dev/null bash -c '...'` reads the nested shell and `2>&1 claude` reads claude. The copy is dropped before
+// the split at `&`, whose target number would otherwise lead the next segment (2>&1 claude -p x leaves `1 claude -p x`), and the both-streams forms `&>word` and
+// `>&word` are written as the plain output redirect, so their target is read as a redirect target (writeCheckText separates `<`, `>`, `>>` from the words around them).
+const REDIRECT_WORD = /^\d*(?:<<<|<<|<>|<|>>|>)/;
+const redirectTargetAttached = (word) => { const m = REDIRECT_WORD.exec(word); return Boolean(m) && word.length > m[0].length; };
+const normalizeRedirects = (text) => String(text)
+  .replace(/\d*\s*[<>]\s*&\s*(?:\d+-?|-)(?![\w.-])/g, ' ')
+  .replace(/&>>/g, '>>')
+  .replace(/&>/g, '>')
+  .replace(/>\s*&/g, '>');
+
+const FIND_ACTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+// The command words of the find actions (-exec, -execdir, -ok, -okdir); an action ends at its `;` or `+` word, and find runs the command, so the words are read as a
+// command of their own (find . -exec bash -c 'echo changed > .git/config' \; writes the configuration through the nested shell).
+// A word written back as one shell word: a plain word stays as it is, any other is quoted so that a re-parse reads it as the same argument.
+const quoteWord = (word) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+const findActionCommands = (words) => {
+  const out = [];
+  for (let i = 0; i < words.length; i++) {
+    if (!FIND_ACTIONS.has(words[i])) continue;
+    const action = [];
+    let j = i + 1;
+    for (; j < words.length && words[j] !== ';' && words[j] !== '\\;' && words[j] !== '+'; j++) action.push(words[j]);
+    // every word keeps its own argv boundary in the join: a script operand that holds spaces or quotes stays one operand of the nested shell
+    if (action.length) out.push(action.map(quoteWord).join(' '));
+    i = j;
+  }
+  return out;
+};
+
+// The argument list without its redirections, their descriptors and their targets: a redirection of the shell call itself is no operand, so the script behind -c is
+// still the next argument (bash -c 2>/dev/null 'script').
+const withoutRedirects = (words) => {
+  const out = [];
+  for (let i = 0; i < words.length; i++) {
+    if (/^\d+$/.test(words[i]) && words[i + 1] !== undefined && REDIRECT_WORD.test(words[i + 1])) continue;
+    if (REDIRECT_WORD.test(words[i])) { if (!redirectTargetAttached(words[i])) i++; continue; } // a quoted operand never reaches this test: its `<` is a marker, not a redirect
+    out.push(words[i]);
+  }
+  return out;
+};
+// The wrappers whose command follows positional operands, and the options that consume the next word as their value (the same counts as
+// GIT_WRAPPERS in scripts/lib/shell-wrappers.mjs): flock and script take a lock or output operand, timeout and chrt a duration or priority,
+// taskset a CPU mask. Without the operand skip `flock lock bash -c script` names `lock` instead of the shell.
+const WRAPPER_SPECS = {
+  timeout: { skip: 1, val: new Set(['-s', '--signal', '-k', '--kill-after']) },
+  gtimeout: { skip: 1, val: new Set(['-s', '--signal', '-k', '--kill-after']) },
+  chrt: { skip: 1, val: new Set(['-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline']) },
+  taskset: { skip: 1, val: new Set() },
+  flock: { skip: 1, val: new Set(['-E', '--conflict-exit-code', '-w', '--timeout']) },
+  script: { skip: 1, val: new Set(['-E', '--echo', '-I', '--log-in', '-O', '--log-out', '-B', '--log-io', '-T', '--log-timing']) },
+  chroot: { skip: 1, val: new Set(['--userspec', '--groups']) },
+  sg: { skip: 1, val: new Set() },
+  nsenter: { skip: 0, val: new Set(['-t', '--target', '-S', '--setuid', '-G', '--setgid', '-w', '--wd', '--root']) },
+  pkexec: { skip: 0, val: new Set(['--user']) },
+  'systemd-run': { skip: 0, val: new Set(['-u', '--unit', '-p', '--property', '--description', '--slice', '--working-directory', '--setenv', '--uid', '--gid', '--nice', '--on-calendar', '--timer-property', '--service-type']) },
+  bwrap: { skip: 0, val: new Set(['--bind', '--dev-bind', '--ro-bind', '--tmpfs', '--proc', '--dev', '--chdir', '--setenv', '--uid', '--gid', '--unshare-user-try']) },
+  setpriv: { skip: 0, val: new Set(['--reuid', '--regid', '--clear-groups', '--inh-caps', '--ambient-caps', '--bounding-set', '--selinux-label', '--apparmor-profile']) },
+  prlimit: { skip: 0, val: new Set(['--pid', '--output']) },
+  numactl: { skip: 0, val: new Set(['--membind', '--cpunodebind', '--physcpubind', '--preferred', '--interleave']) },
+};
+// The options of a wrapper whose value is a command text (GIT_WRAPPERS in scripts/lib/shell-wrappers.mjs): script -c runs the text through a shell, and the
+// command string is judged as a command, not hidden as an option value.
+const WRAPPER_TEXT_OPTIONS = {
+  env: { short: 'S', long: ['--split-string'] },
+  flock: { short: 'c', long: ['--command'] },
+  script: { short: 'c', long: ['--command'] },
+  su: { short: 'c', long: ['--command'] },
+  runuser: { short: 'c', long: ['--command'] },
+  sg: { short: 'c', long: ['--command'] },
+};
+const WRAPPER_JOINED = new Set(['watch', 'sg', 'parallel', 'sem']); // the words after the options are one shell text (GIT_WRAPPERS.watch.joined)
+const BWRAP_BIND_OPTIONS = new Set(['--bind', '--dev-bind', '--ro-bind']);
+// The program word of a statement, after its assignments, shell words, wrappers and their options (the same skip as the scans below: a wrapper option may take its
+// operand, so `timeout 5 bash -c ...`, `flock lock bash -c ...` and `sudo -u root bash -c ...` name the shell, not the duration, the lock file or the user).
+const programWordInfo = (words) => {
+  const texts = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || SHELL_WORDS.has(w)) continue;
+    if (WRAPPERS.has(base(w))) {
+      const wrapper = base(w);
+      const spec = WRAPPER_SPECS[wrapper];
+      const textSpec = WRAPPER_TEXT_OPTIONS[wrapper];
+      let shellText = false;
+      let positional = spec ? spec.skip : 0;
+      i++;
+      while (i < words.length) {
+        const option = words[i];
+        const eq = option.indexOf('=');
+        const optName = eq > 0 ? option.slice(0, eq) : option;
+        if (textSpec) {
+          if (eq > 0 && textSpec.long.includes(optName)) { texts.push(option.slice(eq + 1)); i++; continue; }
+          if (textSpec.long.includes(option)) { if (i + 1 < words.length) texts.push(words[i + 1]); i += 2; continue; }
+          if (textSpec.short && option.startsWith('-') && !option.startsWith('--')) {
+            const cluster = option.slice(1);
+            const at = cluster.indexOf(textSpec.short);
+            if (at >= 0 && !(wrapper === 'script' && cluster.slice(0, at).includes('t'))) {
+              const attached = cluster.slice(at + 1);
+              if (attached) texts.push(attached);
+              else if (i + 1 < words.length) { texts.push(words[i + 1]); i++; }
+              i++;
+              continue;
+            }
+          }
+        }
+        if (/^-/.test(option)) {
+          i++;
+          // sudo -s/-i/--login/--shell makes the remaining words a shell text (sudo -s 'echo changed > .git/config'); it is a flag, not an option value
+          if (wrapper === 'sudo' && (/^-[A-Za-z]*[is][A-Za-z]*$/.test(option) || option === '--login' || option === '--shell')) { shellText = true; continue; }
+          // the options of command, builtin and time are flags, whatever the same letter means to another wrapper (command -p bash -c 'script')
+          const takesValue = eq <= 0 && (OPTIONS_WITH_ARGUMENT.has(option) || (spec && spec.val.has(option)));
+          if (takesValue && i < words.length && wrapper !== 'command' && wrapper !== 'builtin' && wrapper !== 'time') {
+            i++;
+            if (wrapper === 'bwrap' && BWRAP_BIND_OPTIONS.has(option) && i < words.length) i++; // these bwrap options take source and destination
+          }
+          continue;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(option)) { i++; continue; }
+        if (spec) {
+          if (positional > 0) { positional--; i++; continue; }
+          break;
+        }
+        if (/^\d+[smhd]?$/.test(option)) { i++; continue; }
+        break;
+      }
+      if (shellText || WRAPPER_JOINED.has(wrapper)) {
+        if (i < words.length) texts.push(words.slice(i).join(' '));
+        return { name: '', index: -1, texts };
+      }
+      i--;
+      continue;
+    }
+    return { name: base(w), index: i, texts };
+  }
+  return { name: '', index: -1, texts };
+};
+const programWord = (words) => programWordInfo(words).name;
+// A shell option before the -- terminator asks for a command string (-c); after -- the words are positional parameters (`bash -s -- -c` reads stdin).
+const shellHasCommandOption = (words) => {
+  const info = programWordInfo(words);
+  if (!SHELLS.has(info.name) || info.index < 0) return false;
+  for (let i = info.index + 1; i < words.length; i++) {
+    const w = words[i];
+    if (w === '--') return false;
+    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(w)) return true;
+    if (w === '-' || w === '+') continue;
+    if (/^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(w) || /^--(?:rcfile|init-file)$/.test(w)) i++;
+  }
+  return false;
+};
+// The segments of the scan text: the operators that start a new command (a substitution, a pipe, a case arm) end one.
+const SCAN_SEGMENTS = /&&|\|\||\$\(|<<<|[;|&\n(){}`]/;
+// The script operands of the shells in a command, with their quoting kept: a shell with -c runs its operand as a script, and the operand may itself be a shell chain. The
+// operands are read from writeCheckText(), where the quoting of a word is a marker, so a quoted `<` is no redirect and a quoted script stays one operand.
+const shellScriptOperands = (command) => {
+  let text;
+  try { text = normalizeRedirects(writeCheckText(command)); } catch { return []; }
+  const out = [];
+  for (const segment of text.split(SCAN_SEGMENTS)) {
+    // an option word may carry its redirect (bash -c</dev/null script): the two parts are read apart
+    const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean).flatMap((w) => {
+      const m = /^(-[A-Za-z]+)(\d*(?:<<<|<<|<>|<|>>|>).*)$/.exec(w);
+      return m ? [m[1], m[2]] : [w];
+    }));
+    const plain = words.map(restoreQuoted);
+    const info = programWordInfo(plain);
+    out.push(...info.texts);
+    if (info.name === 'rsync' && info.index >= 0) out.push(...rsyncRemoteShellOperands(plain.slice(info.index + 1)));
+    if (!SHELLS.has(info.name) || info.index < 0) continue;
+    let k = -1;
+    for (let at = info.index + 1; at < plain.length; at++) {
+      const w = plain[at];
+      if (w === '--') break; // the words after -- are positional parameters, not shell options (`bash -s -- -c`)
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(w)) { k = at; break; }
+      if (w === '-' || w === '+') continue;
+      if (/^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(w) || /^--(?:rcfile|init-file)$/.test(w)) at++; // an option takes its own operand; the operand is no -c option
+    }
+    if (k < 0) continue;
+    // each -o or -O flag of the option word takes its own operand before the script (bash -co pipefail 'script')
+    let index = k + 1;
+    for (const ch of plain[k].slice(1)) if (ch === 'o' || ch === 'O') index++;
+    while (index < plain.length) {
+      const word = plain[index];
+      if (word === '--') { index++; break; } // end of the shell options: the next word is the script also when it starts with - or +
+      if (!/^[+-]/.test(word)) break; // a + option turns a shell flag off (bash -c +e 'script')
+      index++;
+      if (/^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(word) || /^--(?:rcfile|init-file)$/.test(word)) index++; // an option of the shell that follows -c takes its own operand (bash -c -o pipefail 'script', -eo too)
+    }
+    if (index < plain.length) out.push(plain[index]);
+  }
+  return out;
+};
+// The commands of the find actions in a command, as quoted text: the same protected words as above, so a nested shell of the action keeps its script operand.
+const findActionTexts = (command) => {
+  let text;
+  try { text = normalizeRedirects(writeCheckText(command)); } catch { return []; }
+  const out = [];
+  for (const segment of text.split(SCAN_SEGMENTS)) {
+    const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean)).map(restoreQuoted);
+    if (programWord(words) !== 'find') continue;
+    out.push(...findActionCommands(words));
+  }
+  return out;
+};
+// GNU sed's e command runs a shell command; its literal source is judged as a nested command.
+const sedCommandTexts = (command) => {
+  let text;
+  try { text = normalizeRedirects(writeCheckText(command)); } catch { return []; }
+  const out = [];
+  for (const segment of text.split(SCAN_SEGMENTS)) {
+    const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean).flatMap((w) => {
+      const m = /^(-[A-Za-z]+)(\d*(?:<<<|<<|<>|<|>>|>).*)$/.exec(w);
+      return m ? [m[1], m[2]] : [w];
+    }));
+    const plain = words.map(restoreQuoted);
+    const info = programWordInfo(plain);
+    if (info.name !== 'sed' || info.index < 0) continue;
+    out.push(...sedExpressionCommands(plain.slice(info.index + 1)));
+  }
+  return out;
+};
+// The body and end of a backtick substitution starting at its opening backtick; the body has Bash's one-level unescaping of \\, \` and \$.
+function backtickSpan(source, start) {
+  let end = start + 1;
+  while (end < source.length) {
+    if (source[end] === '\\') { end += 2; continue; }
+    if (source[end] === '`') break;
+    end++;
+  }
+  const closed = end < source.length;
+  return { body: source.slice(start + 1, closed ? end : source.length).replace(/\\([\\`$])/g, '$1'), end: closed ? end : source.length };
+}
+// The body and end of a $( ) substitution at `dollar`, with backslash-newline removed before the opening parenthesis; null when the dollar starts no substitution.
+function commandSubSpan(source, dollar) {
+  let open = dollar + 1;
+  while (source[open] === '\\' && source[open + 1] === '\n') open += 2;
+  if (source[open] !== '(') return null;
+  const close = commandSubEnd(source, open);
+  return { body: source.slice(open + 1, close < source.length ? close : source.length), end: close };
+}
+// A heredoc or a here-string written for a shell is a script: `bash <<'EOF' ... EOF` and `bash <<<'echo hi'` run the text as stdin, so the text is scanned as a
+// command of its own. The heredocs are found with the reader of the text scanner; the statement before the operator is read to its program word (wrappers and redirects
+// skipped) to know whether a shell receives the text (cat <<EOF prints it, no script). Command substitutions and backticks run inside double quotes and inside the
+// body of an unquoted heredoc, whatever command receives the text, so their command lists and fed sources are scanned recursively.
+function shellHeredocBodies(command, depth = 0) {
+  if (depth > 8) throw new Error('command substitution nesting limit reached');
+  const source = String(command);
+  const bodies = [];
+  const collect = (text) => { if (text) for (const body of shellHeredocBodies(text, depth + 1)) bodies.push(body); };
+  // The substitutions of an expandable span: a double-quoted word (`quote` is `"`) or the body of an unquoted here-document (no quote). Returns the index of the closing quote, or the end.
+  const scanExpansion = (text, start, quote) => {
+    for (let p = start; p < text.length; p++) {
+      const c = text[p];
+      if (c === '\\') { p++; continue; }
+      if (c === '`') { const span = backtickSpan(text, p); collect(span.body); p = span.end; continue; }
+      if (c === '$') {
+        let open = p + 1;
+        while (text[open] === '\\' && text[open + 1] === '\n') open += 2;
+        if (text[open] === '(' && text[open + 1] === '(') {
+          const end = arithmeticEnd(text, open);
+          scanExpansion(text.slice(open + 2, end < text.length ? end - 1 : text.length), 0, null);
+          p = end < text.length ? end : text.length;
+          continue;
+        }
+        const span = commandSubSpan(text, p); if (span) { collect(span.body); p = span.end; continue; }
+      }
+      if (quote && c === quote) return p;
+    }
+    return text.length;
+  };
+  // The inner list of a group that ends the statement: its redirection feeds every command of the group (`{ bash; } <<'EOF'`).
+  const lastGroupInner = (text) => {
+    let depth = 0;
+    let start = -1;
+    let quote = null;
+    for (let k = 0; k < text.length; k++) {
+      const c = text[k];
+      if (quote) {
+        if (quote === '"' && c === '\\') { k++; continue; }
+        if (c === quote) quote = null;
+        continue;
+      }
+      if (c === '\\') { k++; continue; }
+      if (c === "'" || c === '"') { quote = c; continue; }
+      if (c === '$' && text[k + 1] === '(') { const close = commandSubEnd(text, k + 1); if (close >= text.length) return null; k = close; continue; }
+      if ((c === '<' || c === '>') && text[k + 1] === '(') { const close = commandSubEnd(text, k + 1); if (close >= text.length) return null; k = close; continue; }
+      if (c === '{' || c === '(') { if (depth === 0) start = k; depth++; continue; }
+      if (c === '}' || c === ')') {
+        if (depth === 0) continue;
+        depth--;
+        if (depth === 0 && !text.slice(k + 1).trim()) return text.slice(start + 1, k);
+      }
+    }
+    return null;
+  };
+  // A shell without -c reads its script from standard input; source and its . alias do too when their file is standard input (`source /dev/stdin <<EOF`).
+  const readsStdinScript = (words) => {
+    const info = programWordInfo(words);
+    if (SHELLS.has(info.name)) return !shellHasCommandOption(words);
+    if (info.name !== 'source' && info.name !== '.') return false;
+    return words.slice(info.index + 1).some((w) => w === '/dev/stdin' || w === '/dev/fd/0' || w === '/proc/self/fd/0');
+  };
+  const withoutContinuations = (text) => String(text).replace(/\\\r?\n/g, '');
+  // A receiver is read through the same quote masking as the command scan, so whitespace inside an assignment or quoted word does not split it.
+  const protectedReceiver = (text) => {
+    try { return writeCheckText(withoutContinuations(text)); } catch { return withoutContinuations(text); }
+  };
+  const receiverWords = (segment) => withoutRedirects(segment.trim().split(/[\s(){}]+/).filter(Boolean)).map(restoreQuoted);
+  const commandsReadScript = (inner) => {
+    for (const segment of protectedReceiver(inner).split(/[\n;&|{}()]+/)) {
+      if (readsStdinScript(receiverWords(segment))) return true;
+    }
+    return false;
+  };
+  const stripTrailingRedirects = (text) => {
+    let trimmed = text.trim();
+    for (;;) {
+      const match = /(?:^|\s)\d*(?:<<<|<<|<>|<|>>|>|>&|<&|&>>|&>)\s*(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s;&|<>()]+)?$/.exec(trimmed);
+      if (!match) return trimmed;
+      trimmed = trimmed.slice(0, match.index).trimEnd();
+    }
+  };
+  const readsScript = (list) => {
+    const text = withoutContinuations(list);
+    const trimmed = text.trim();
+    const receiver = stripTrailingRedirects(trimmed);
+    if (/[})]$/.test(receiver)) {
+      const inner = lastGroupInner(receiver);
+      if (inner !== null) return { words: [inner.trim() || 'true'], shell: commandsReadScript(inner) };
+    }
+    if (/(?:^|\s)(?:fi|done|esac)$/.test(receiver)) return { words: [receiver], shell: commandsReadScript(receiver) };
+    const words = receiverWords(protectedReceiver(trimmed).split(/[\n;&|]/).pop());
+    return { words, shell: readsStdinScript(words) };
+  };
+  // the receiver is the command of the statement, before the operator or, when the redirect leads the statement (<<'EOF' bash), behind its delimiter word
+  const receives = (before, after) => {
+    const head = readsScript(before);
+    return programWord(head.words) ? head.shell : readsScript(after).shell;
+  };
+  const precededByEscape = (text, index) => {
+    let backslashes = 0;
+    for (let k = index - 1; k >= 0 && text[k] === '\\'; k--) backslashes++;
+    return backslashes % 2 === 1;
+  };
+  let lineStart = 0;
+  let heredocs = []; // the heredocs opened on the current line: their bodies follow the newline, in that order
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\\') { i++; continue; }
+    if (ch === "'") { // a single-quoted span is data: no operator, comment or substitution starts inside it
+      for (i++; i < source.length && source[i] !== "'"; i++);
+      continue;
+    }
+    if (ch === '"') { // a double-quoted span hides the operators and comments, but its $( ) and ` ` run
+      i = scanExpansion(source, i + 1, '"');
+      continue;
+    }
+    if (ch === '#' && (i === lineStart || (/[ \t;&|()]/.test(source[i - 1]) && !precededByEscape(source, i - 1)))) { // a comment runs to the end of the line; an escaped blank is part of the word, not a boundary (`echo \\ #`)
+      const nl = source.indexOf('\n', i);
+      if (nl < 0) break;
+      i = nl - 1;
+      continue;
+    }
+    if (ch === '\n') {
+      let bodyStart = i + 1;
+      let lineEnd = i;
+      for (const open of heredocs) {
+        const scan = scanHeredoc(source, bodyStart, open.heredoc);
+        const body = source.slice(bodyStart, scan.found ? scan.bodyEnd : source.length); // Bash warns on a missing delimiter but still executes the lines it read as the body
+        if (open.shell) bodies.push(body);
+        if (open.heredoc.expand) scanExpansion(body, 0); // $( ) and ` ` in an unquoted here-document run even when the text goes to cat
+        if (!scan.found) { lineEnd = source.length; break; }
+        bodyStart = scan.nextStart;
+        lineEnd = scan.lineEnd;
+      }
+      heredocs = [];
+      lineStart = lineEnd + 1;
+      i = lineEnd;
+      continue;
+    }
+    if (ch === '`') { const span = backtickSpan(source, i); collect(span.body); i = span.end; continue; }
+    if (ch === '$') {
+      let open = i + 1;
+      while (source[open] === '\\' && source[open + 1] === '\n') open += 2;
+      if (source[open] === '(' && source[open + 1] === '(') {
+        const end = arithmeticEnd(source, open);
+        scanExpansion(source.slice(open + 2, end < source.length ? end - 1 : source.length), 0, null);
+        i = end < source.length ? end : source.length;
+        continue;
+      }
+      const span = commandSubSpan(source, i); if (span) { collect(span.body); i = span.end; continue; }
+    }
+    if (ch === '(' && source[i + 1] === '(') { // an arithmetic command: its << and >> are shifts, not heredocs
+      const end = arithmeticEnd(source, i);
+      scanExpansion(source.slice(i + 2, end < source.length ? end - 1 : source.length), 0, null);
+      i = end < source.length ? end : source.length;
+      continue;
+    }
+    if ((ch === '<' || ch === '>') && source[i + 1] === '(') { // a process substitution runs its command list
+      const close = commandSubEnd(source, i + 1);
+      collect(source.slice(i + 2, close < source.length ? close : source.length));
+      i = close;
+      continue;
+    }
+    if (ch !== '<' || source[i + 1] !== '<') continue;
+    if (source[i + 2] === '<') { // a here-string is literal text: its word (quoted or bare) is the script the shell reads
+      let j = i + 3;
+      while (source[j] === ' ' || source[j] === '\t') j++;
+      const operandStart = j;
+      // the operand is the concatenation of its quoted spans and bare characters (<<<'a''b' is the word ab)
+      let word = '';
+      for (let k = j; k < source.length; k++) {
+        const c = source[k];
+        if (c === '$') {
+          let n = k + 1;
+          while (source[n] === '\\' && source[n + 1] === '\n') n += 2;
+          if (source[n] === "'") {
+            let m = n + 1;
+            while (m < source.length) { if (source[m] === '\\') { m += 2; continue; } if (source[m] === "'") break; m++; }
+            word += decodeAnsiCUtf8(source.slice(n + 1, m < source.length ? m : source.length));
+            k = m < source.length ? m : source.length;
+            j = m < source.length ? m + 1 : source.length;
+            continue;
+          }
+          if (source[n] === '"') { k = n - 1; continue; } // $"" is a double-quoted word: parse the quote on the next turn
+        }
+        if (c === "'") { k++; while (k < source.length && source[k] !== "'") { word += source[k]; k++; } j = Math.min(k + 1, source.length); continue; }
+        if (c === '"') {
+          k++;
+          while (k < source.length && source[k] !== '"') {
+            if (source[k] === '\\' && k + 1 < source.length) {
+              const next = source[k + 1];
+              if (next === '\n') { k += 2; continue; }
+              word += '$`"\\'.includes(next) ? next : `\\${next}`; // in double quotes a backslash escapes only $ ` " \ (and the newline), so `echo \#` keeps its backslash
+              k += 2;
+              continue;
+            }
+            word += source[k];
+            k++;
+          }
+          j = Math.min(k + 1, source.length);
+          continue;
+        }
+        if (c === '\\' && k + 1 < source.length) { word += source[k + 1]; k++; j = k + 1; continue; }
+        if (/[ \t\n;&|<>()]/.test(c)) { j = k; break; }
+        word += c;
+        j = k + 1;
+      }
+      if (word && receives(source.slice(lineStart, i), source.slice(j))) bodies.push(word);
+      collect(source.slice(operandStart, j)); // substitutions in the word run before the here-string reaches its receiver
+      i = j - 1;
+      continue;
+    }
+    const wordInfo = readHeredocWord(source, i + 2);
+    if (!wordInfo.present) continue;
+    const newline = source.indexOf('\n', wordInfo.end);
+    heredocs.push({
+      heredoc: { delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted },
+      shell: receives(source.slice(lineStart, i), source.slice(wordInfo.end, newline < 0 ? source.length : newline)),
+    });
+    i = wordInfo.end - 1;
+  }
+  return bodies;
+}
+
 // Protected supervision configuration of the worker: host settings (<config dir>/settings*.json), hooks (<config dir>/hooks/), plugins
 // (<config dir>/plugins, includes the OMC plugin directory) and the OMC jev state. A process stopped by the guard could switch the supervision off
 // with a write; reading these files is not blocked (except the credential files above). Expands ~, $HOME and ${HOME}; `home` can be given (tests).
 const WRITE_COMMANDS = new Set(['tee', 'cp', 'mv', 'rm', 'rmdir', 'mkdir', 'touch', 'truncate', 'install', 'dd', 'rsync', 'ln', 'chmod', 'chown', 'chattr', 'patch', 'shred', 'unlink']);
+// The real location of a path: every existing component is resolved through its symlinks, `..` is applied to the real location, and a missing component stays as written.
+// A link is followed also when its target does not exist yet (a dangling link): a new file through it is judged where it lands. Only ENOENT and ENOTDIR from lstat
+// mean a missing component; another error, or more than MAX_LINK_HOPS links, throws (the callers deny). The path is not normalized with join or resolve first:
+// that would collapse `..` before the link is followed.
+const MAX_LINK_HOPS = 40;
+// `deps` is for tests only: the path module (a Windows probe on another platform), lstat, readlink and the working directory.
+function canonicalPath(path, { pathApi = nodePath, lstat = lstatSync, readlink = readlinkSync, cwd = process.cwd } = {}) {
+  const separators = pathApi.sep === '\\' ? /[\\/]+/ : /\/+/; // a backslash is an ordinary character of a name on POSIX
+  const currentDir = cwd();
+  const qualify = (p) => {
+    if (pathApi.sep !== '\\' || !pathApi.isAbsolute(p)) return p;
+    const root = pathApi.parse(p).root;
+    if (/^[A-Za-z]:/.test(root) || root.startsWith('\\\\') || root.startsWith('//')) return p;
+    const cwdRoot = pathApi.parse(currentDir).root; // a root-relative path resolves against the complete current root (drive or UNC share)
+    return cwdRoot ? `${cwdRoot}${p}` : p;
+  };
+  const absolute = pathApi.isAbsolute(path) ? qualify(path) : `${currentDir}/${path}`;
+  let current = pathApi.parse(absolute).root; // the platform root is kept: `/`, or `C:\` on Windows
+  const pending = absolute.slice(current.length).split(separators).filter(Boolean);
+  let hops = 0;
+  while (pending.length) {
+    const part = pending.shift();
+    if (part === '.') continue;
+    if (part === '..') { current = pathApi.dirname(current); continue; }
+    const next = pathApi.join(current, part);
+    let stat;
+    try { stat = lstat(next); } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      current = next; // a missing component: kept as written
+      continue;
+    }
+    if (!stat.isSymbolicLink()) { current = next; continue; }
+    if (++hops > MAX_LINK_HOPS) throw new Error(`too many symbolic links in ${path}`);
+    const link = qualify(readlink(next));
+    if (pathApi.isAbsolute(link)) current = pathApi.parse(link).root; // a relative target is resolved from the directory of the link, which is `current`
+    pending.unshift(...(pathApi.isAbsolute(link) ? link.slice(current.length) : link).split(separators).filter(Boolean));
+  }
+  return current;
+}
+// The two forms of a path that the rules compare: the lexical one (~ and $HOME expanded, `..` collapsed as written) and the real one (links followed).
+// A protected file or directory that is itself a link (a dotfiles layout) is matched by its own name in the lexical form and by its target in the real form.
+const formsOf = (path) => [resolve(path), canonicalPath(path)];
+const pathForms = (path, home) => formsOf(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home));
+const isSettingsName = (name) => name.startsWith('settings') && name.endsWith('.json');
+// A settings file of a config directory that is itself a link (a dotfiles layout): the real file it points to is protected too, whatever its directory.
+// A missing config directory has no settings files; any other read error throws (the caller denies).
+function linkedSettingsTargets(configDirs) {
+  return configDirs.flatMap((dir) => {
+    let names;
+    try { names = readdirSync(dir); } catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []; throw error; }
+    return names.filter(isSettingsName).filter((name) => lstatSync(join(dir, name)).isSymbolicLink()).map((name) => canonicalPath(join(dir, name)));
+  });
+}
 function writesSupervision(path, home = homedir()) {
-  let p;
-  try { p = resolve(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
-  const configDirs = [join(home, '.claude')];
-  if (process.env.CLAUDE_CONFIG_DIR) configDirs.push(resolve(process.env.CLAUDE_CONFIG_DIR));
-  const name = basename(p);
-  if (configDirs.some((dir) => dirname(p) === dir) && name.startsWith('settings') && name.endsWith('.json')) return true;
-  const protectedDirs = [...configDirs.flatMap((dir) => [join(dir, 'hooks'), join(dir, 'plugins')]), join(homedir(), '.omc', 'state', 'jev')];
-  return protectedDirs.some((dir) => p === dir || p.startsWith(`${dir}/`));
+  try {
+    const forms = pathForms(path, home);
+    const configDirs = [join(home, '.claude')];
+    if (process.env.CLAUDE_CONFIG_DIR) configDirs.push(resolve(process.env.CLAUDE_CONFIG_DIR));
+    const dirs = configDirs.flatMap(formsOf);
+    if (forms.some((p) => isSettingsName(basename(p)) && dirs.includes(dirname(p)))) return true;
+    const linkedTargets = linkedSettingsTargets(configDirs);
+    if (forms.some((p) => linkedTargets.includes(p))) return true;
+    const protectedDirs = [...configDirs.flatMap((dir) => [join(dir, 'hooks'), join(dir, 'plugins')]), join(homedir(), '.omc', 'state', 'jev')].flatMap(formsOf);
+    return forms.some((p) => protectedDirs.some((dir) => p === dir || p.startsWith(`${dir}/`)));
+  } catch { return true; } // an unparsable path or a link that cannot be followed: denial (fail-closed)
 }
 // A write to a .git component through Bash (echo >> .git/hooks/pre-commit, cp into .git/config, echo > .git/info/exclude): the blocks of .git/.claude/.omc
 // in the file-tool rule cover only file tools, and a hook written by the worker would run at the lead's next commit. A `.git` component in the path (after
 // expanding ~ and $HOME) is a denial; the file names .gitignore and .gitattributes (allowed in work) pass.
 function writesGit(path, home = homedir()) {
-  let p;
-  try { p = resolve(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
-  return p.split('/').includes('.git');
+  try { return pathForms(path, home).some((p) => p.split('/').includes('.git')); } catch { return true; } // an unparsable path or a link that cannot be followed: denial (fail-closed)
 }
 // Directories added by the guard configuration (extraProtectedPaths) are protected like the supervision configuration.
 function inExtraPaths(path, config, home = homedir()) {
   if (!config.extraPaths.length) return false;
-  let p;
-  try { p = resolve(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
-  return config.extraPaths.some((dir) => { const d = resolve(String(dir).replace(/^~(?=\/|$)/, home)); return p === d || p.startsWith(`${d}/`); });
+  try {
+    const forms = pathForms(path, home);
+    const dirs = config.extraPaths.flatMap((dir) => formsOf(String(dir).replace(/^~(?=\/|$)/, home)));
+    return forms.some((p) => dirs.some((d) => p === d || p.startsWith(`${d}/`)));
+  } catch { return true; } // an unparsable path or a link that cannot be followed: denial (fail-closed)
+}
+// The path operands of sed: the -f script file and the target files; the -e expression and the script text (the first non-option when no -e/-f
+// is given) are not filesystem paths, so a long substitution script is not passed to the fail-closed path resolver.
+const SED_LONG_OPTIONS = ['binary', 'debug', 'expression', 'file', 'follow-symlinks', 'help', 'in-place', 'line-length', 'null-data', 'posix', 'quiet', 'regexp-extended', 'sandbox', 'separate', 'silent', 'unbuffered', 'version', 'zero-terminated'];
+// Write destinations inside a sed script: `w FILE` / `W FILE` commands and the `w FILE` / `W FILE` substitution flag.
+function sedExpressionParts(script) {
+  const text = String(script);
+  const targets = [];
+  const commands = [];
+  let i = 0;
+  const space = (c) => c === ' ' || c === '\t';
+  const skipSpaces = () => { while (i < text.length && space(text[i])) i++; };
+  const readFilename = () => {
+    skipSpaces();
+    const start = i;
+    while (i < text.length && text[i] !== '\n' && text[i] !== '\r' && text[i] !== ';') i++;
+    const name = text.slice(start, i).trim();
+    if (name) targets.push(name);
+  };
+  const skipToDelimiter = (delim, bracket = false) => {
+    let inBracket = false;
+    let bracketClass = null;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === '\\') { i += 2; continue; }
+      if (!inBracket && c === delim) { i++; return true; } // the active delimiter wins before a bracket-expression opener
+      if (bracket) {
+        if (!inBracket && c === '[') {
+          inBracket = true;
+          i++;
+          if (text[i] === '^') i++;
+          if (text[i] === ']') i++; // a leading ] is literal in a bracket expression
+          continue;
+        }
+        if (inBracket) {
+          if (!bracketClass && c === '[' && (text[i + 1] === ':' || text[i + 1] === '=' || text[i + 1] === '.')) { bracketClass = text[i + 1]; i += 2; continue; }
+          if (bracketClass) {
+            if (c === bracketClass && text[i + 1] === ']') { bracketClass = null; i += 2; continue; }
+            i++;
+            continue;
+          }
+          if (c === ']') { inBracket = false; i++; continue; }
+          i++;
+          continue;
+        }
+      }
+      i++;
+    }
+    return false;
+  };
+  const skipAddress = () => {
+    const c = text[i];
+    if (c === '/') { i++; return skipToDelimiter('/', true); }
+    if (c === '\\') { const delim = text[i + 1]; if (!delim) return false; i += 2; return skipToDelimiter(delim, true); }
+    if (c === '$' || /[0-9]/.test(c)) {
+      while (i < text.length && (text[i] === '$' || /[0-9]/.test(text[i]))) i++;
+      if (text[i] === '~') { i++; while (i < text.length && /[0-9]/.test(text[i])) i++; }
+      return true;
+    }
+    return false;
+  };
+  while (i < text.length) {
+    while (i < text.length && (space(text[i]) || text[i] === ';' || text[i] === '\n' || text[i] === '\r')) i++;
+    if (i >= text.length) break;
+    skipSpaces();
+    if (skipAddress()) {
+      skipSpaces();
+      if (text[i] === ',') { i++; skipSpaces(); skipAddress(); skipSpaces(); }
+    }
+    if (text[i] === '!') { i++; skipSpaces(); }
+    if (i >= text.length) break;
+    const cmd = text[i];
+    if (cmd === '#') { while (i < text.length && text[i] !== '\n') i++; continue; }
+    if (cmd === 'w' || cmd === 'W') { i++; readFilename(); continue; }
+    if (cmd === 's') {
+      const delim = text[i + 1];
+      if (!delim || delim === '\\' || delim === '\n' || delim === '\r') { i++; continue; }
+      i += 2;
+      if (!skipToDelimiter(delim, true)) break;
+      const replacementStart = i;
+      if (!skipToDelimiter(delim)) break;
+      const replacement = text.slice(replacementStart, i - 1);
+      const flagsStart = i;
+      while (i < text.length && !space(text[i]) && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r' && text[i] !== 'w' && text[i] !== 'W') i++;
+      const flags = text.slice(flagsStart, i);
+      if (flags.includes('e') && replacement.trim()) commands.push(replacement.trim()); // GNU sed s///e runs the pattern space, here the literal replacement text
+      if (text[i] === 'w' || text[i] === 'W') { i++; readFilename(); } // the filename extends to the end of the command, including spaces
+      continue;
+    }
+    if (cmd === 'y') {
+      const delim = text[i + 1];
+      if (!delim || delim === '\\' || delim === '\n' || delim === '\r') { i++; continue; }
+      i += 2;
+      if (!skipToDelimiter(delim) || !skipToDelimiter(delim)) break;
+      continue;
+    }
+    if (cmd === 'a' || cmd === 'i' || cmd === 'c') { i++; while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
+    if (cmd === 'e') { // GNU sed runs the rest of the line as a shell command
+      i++;
+      const start = i;
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+      const command = text.slice(start, i).trim();
+      if (command) commands.push(command);
+      continue;
+    }
+    if (cmd === 'r' || cmd === 'R') { i++; readFilename(); continue; }
+    if (cmd === 'b' || cmd === 't' || cmd === 'T' || cmd === ':') { i++; while (i < text.length && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
+    i++;
+  }
+  return { targets, commands };
+}
+const sedExpressionWriteTargets = (script) => sedExpressionParts(script).targets;
+function sedParsedArgs(args) {
+  const positionals = [];
+  const filePaths = [];
+  const scripts = [];
+  let hasScriptOption = false;
+  let afterOptions = false;
+  let inPlaceSuffix = null;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!afterOptions && arg === '--') { afterOptions = true; continue; }
+    if (!afterOptions && arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const raw = arg.slice(2, eq < 0 ? undefined : eq);
+      const matches = SED_LONG_OPTIONS.filter((option) => option.startsWith(raw));
+      const option = raw && matches.length === 1 ? matches[0] : raw; // GNU getopt_long accepts a unique abbreviation
+      if (option === 'expression') { hasScriptOption = true; if (eq >= 0) scripts.push(arg.slice(eq + 1)); else if (i + 1 < args.length) scripts.push(args[++i]); continue; }
+      if (option === 'file') { hasScriptOption = true; if (eq >= 0) filePaths.push(arg.slice(eq + 1)); else if (i + 1 < args.length) filePaths.push(args[++i]); continue; }
+      if (option === 'in-place') { inPlaceSuffix = eq >= 0 ? arg.slice(eq + 1) : ''; continue; }
+      if (option === 'line-length' && eq < 0 && i + 1 < args.length) i++;
+      continue;
+    }
+    if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (ch === 'e') { hasScriptOption = true; if (j + 1 < arg.length) scripts.push(arg.slice(j + 1)); else if (i + 1 < args.length) scripts.push(args[++i]); break; }
+        if (ch === 'f') { hasScriptOption = true; if (j + 1 < arg.length) filePaths.push(arg.slice(j + 1)); else if (i + 1 < args.length) filePaths.push(args[++i]); break; }
+        if (ch === 'l') { if (j + 1 === arg.length && i + 1 < args.length) i++; break; }
+        if (ch === 'i') { inPlaceSuffix = arg.slice(j + 1); break; } // an optional suffix attached to -i is not an option
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+  // With any -e/-f option the positional operands are files (GNU sed permutes options); otherwise the first positional is the script.
+  const targets = hasScriptOption ? positionals : positionals.slice(1);
+  if (!hasScriptOption && positionals.length) scripts.push(positionals[0]);
+  const scriptTargets = scripts.flatMap(sedExpressionWriteTargets);
+  const backupTargets = inPlaceSuffix ? targets.map((target) => (inPlaceSuffix.includes('*') ? inPlaceSuffix.split('*').join(target) : `${target}${inPlaceSuffix}`)) : [];
+  return { scripts, paths: [...filePaths, ...targets, ...scriptTargets, ...backupTargets] };
+}
+const sedPathOperands = (args) => sedParsedArgs(args).paths;
+const sedExpressionCommands = (args) => sedParsedArgs(args).scripts.flatMap((script) => sedExpressionParts(script).commands);
+// Convert a Bash command to the text the heuristic scans: quoted whitespace stays in its word, empty quoted spans disappear
+// unless they are the whole word, escaped whitespace stays in its word, and unquoted redirect operators are separated from words.
+function doubleQuotedText(content, depth) {
+  if (depth >= 8) throw new Error('command substitution nesting limit reached');
+  let out = '';
+  for (let k = 0; k < content.length; k++) {
+    const c = content[k];
+    if (c === '\\') {
+      const next = content[k + 1];
+      if (next === undefined) { out += protectQuoted('\\'); continue; }
+      if (next === '\n') { k++; continue; }
+      if ('$`"\\'.includes(next)) { out += protectQuoted(next); k++; continue; }
+      out += protectQuoted('\\') + protectQuoted(next); // a backslash before an ordinary character stays literal inside double quotes
+      k++;
+      continue;
+    }
+    if (c === '$') {
+      // the dollar and the parenthesis of a substitution may be separated by line continuations, which Bash removes ($\<newline>( runs the substitution)
+      let open = k + 1;
+      while (content[open] === '\\' && content[open + 1] === '\n') open += 2;
+      if (content[open] === '(' && content[open + 1] === '(') {
+        const end = arithmeticEnd(content, open);
+        const inner = content.slice(open + 2, end < content.length ? end - 1 : content.length);
+        out += doubleQuotedText(inner, depth + 1);
+        k = end < content.length ? end : content.length - 1;
+        continue;
+      }
+      if (content[open] === '(') {
+        const j = commandSubEnd(content, open);
+        const body = content.slice(open + 1, j < content.length ? j : content.length);
+        out += ` ; ${writeCheckText(body, depth + 1)} ; `;
+        k = j < content.length ? j : content.length - 1;
+        continue;
+      }
+    }
+    if (c === '`') {
+      let j = k + 1;
+      for (; j < content.length; j++) { if (content[j] === '\\') { j++; continue; } if (content[j] === '`') break; }
+      // Bash removes one backslash before a backslash, a dollar or a backtick of the body before it runs it (\` inside backticks starts a nested substitution)
+      const body = content.slice(k + 1, j < content.length ? j : content.length).replace(/\\([\\`$])/g, '$1');
+      out += ` ; ${writeCheckText(body, depth + 1)} ; `;
+      k = j < content.length ? j : content.length - 1;
+      continue;
+    }
+    out += protectQuoted(c);
+  }
+  return out;
+}
+function writeCheckText(command, depth = 0) {
+  const source = String(command);
+  let out = '';
+  let inWord = false;
+  const heredocs = [];
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\n') {
+      out += '\n';
+      let bodyStart = i + 1;
+      while (heredocs.length) {
+        const h = heredocs.shift();
+        const scan = scanHeredoc(source, bodyStart, h);
+        if (scan.found) {
+          const body = source.slice(bodyStart, scan.bodyEnd);
+          out += h.expand ? doubleQuotedText(body, depth) : protectQuoted(body);
+          out += '\n';
+          i = scan.lineEnd;
+          bodyStart = scan.nextStart;
+        } else {
+          const body = source.slice(bodyStart);
+          out += h.expand ? doubleQuotedText(body, depth) : protectQuoted(body);
+          i = source.length;
+          break;
+        }
+      }
+      inWord = false;
+      continue;
+    }
+    if (!inWord && ch === '#') {
+      const q = source.indexOf('\n', i);
+      const end = q < 0 ? source.length : q;
+      out += protectQuoted(source.slice(i, end));
+      i = end - 1;
+      continue;
+    }
+    if (ch === '(' && source[i + 1] === '(') { // arithmetic command: << and >> are shifts
+      const end = arithmeticEnd(source, i);
+      const inner = source.slice(i + 2, end < source.length ? end - 1 : source.length);
+      out += ` ${doubleQuotedText(inner, depth)} `;
+      i = end < source.length ? end : source.length - 1;
+      inWord = false;
+      continue;
+    }
+    if (ch === '<' && source[i + 1] === '<' && source[i + 2] === '<') {
+      let j = i + 3;
+      while (j < source.length && source[j] === '<') j++;
+      out += ` ${protectQuoted(source.slice(i, j))} `;
+      i = j - 1;
+      inWord = false;
+      continue;
+    }
+    if (ch === '<' && source[i + 1] === '<') {
+      const wordInfo = readHeredocWord(source, i + 2);
+      if (wordInfo.present) heredocs.push({ delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
+      out += ` ${protectQuoted(source.slice(i, wordInfo.end))} `;
+      i = wordInfo.end - 1;
+      inWord = false;
+      continue;
+    }
+    if (ch === '$') {
+      let quoteAt = i + 1;
+      while (source[quoteAt] === '\\' && source[quoteAt + 1] === '\n') quoteAt += 2; // Bash removes a continuation between $ and its quote
+      if (source[quoteAt] === "'") {
+        let end = quoteAt + 1;
+        while (end < source.length) {
+          if (source[end] === '\\') { end += 2; continue; }
+          if (source[end] === "'") break;
+          end++;
+        }
+        if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
+        const value = decodeAnsiCBody(source.slice(quoteAt + 1, end)).replace(/\u0000[\s\S]*$/, ''); // Bash ends the word at the first decoded NUL ($'-n\0e' passes -n), so the flags a program reads are the text before it
+        out += value.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : protectQuoted(value);
+        i = end;
+        inWord = true;
+        continue;
+      }
+      if (source[quoteAt] === '"') { // locale quoting ($"bash") is a double-quoted word: the $ is not part of the program name
+        const end = doubleQuoteEnd(source, quoteAt);
+        if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
+        const content = source.slice(quoteAt + 1, end);
+        out += content.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : doubleQuotedText(content, depth);
+        i = end;
+        inWord = true;
+        continue;
+      }
+    }
+    if (ch === '`') {
+      let end = i + 1;
+      for (; end < source.length; end++) { if (source[end] === '\\') { end++; continue; } if (source[end] === '`') break; }
+      if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
+      // unquoted backticks run what they name, after Bash removes one backslash before a backslash, a dollar or a backtick (\` starts a nested substitution)
+      const body = source.slice(i + 1, end).replace(/\\([\\`$])/g, '$1');
+      out += ` ; ${writeCheckText(body, depth + 1)} ; `;
+      i = end;
+      inWord = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      let end = i + 1;
+      if (ch === '"') end = doubleQuoteEnd(source, i);
+      else while (end < source.length && source[end] !== "'") end++;
+      if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
+      const content = source.slice(i + 1, end);
+      out += content.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : ch === '"' ? doubleQuotedText(content, depth) : protectQuoted(content);
+      i = end;
+      inWord = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < source.length) {
+      const next = source[i + 1];
+      if (next !== '\n') { out += protectQuoted(next); inWord = true; } // a line continuation disappears
+      i++;
+      continue;
+    }
+    if (ch === '>') {
+      let end = i + 1;
+      while (end < source.length && source[end] === '>') end++;
+      out += ` ${source.slice(i, end)} `;
+      i = end - 1;
+      inWord = false;
+      continue;
+    }
+    if (ch === '<' && source[i + 1] !== '(') { // input redirects are separated from words too (`bash</dev/null -c script`), but process substitution `<(` stays one token
+      let end = i + 1;
+      if (source[end] === '&' || source[end] === '>') end++;
+      out += ` ${source.slice(i, end)} `;
+      i = end - 1;
+      inWord = false;
+      continue;
+    }
+    out += escapeMarkers(ch);
+    if (ch === ' ' || ch === '\t') inWord = false;
+    else if (/[;&|()<>]/.test(ch)) inWord = false;
+    else inWord = true;
+  }
+  return out;
+}
+const RSYNC_PATH_OPTIONS = new Set(['--backup-dir', '--compare-dest', '--copy-dest', '--early-input', '--exclude-from', '--files-from', '--include-from', '--link-dest', '--log-file', '--only-write-batch', '--partial-dir', '--password-file', '--read-batch', '--rsync-path', '--temp-dir', '--write-batch']);
+const RSYNC_DATA_OPTIONS = new Set(['--exclude', '--include', '--filter', '--out-format', '--log-file-format', '--log-format', '--chmod', '--usermap', '--groupmap', '--chown', '--suffix', '--rsh', '--max-size', '--min-size', '--bwlimit', '--timeout', '--contimeout', '--compress-level', '--compress-choice', '--skip-compress', '--block-size', '--port', '--sockopts', '--max-delete', '--modify-window', '--checksum-choice', '--checksum-seed', '--iconv', '--info', '--debug', '--stderr', '--protocol', '--address', '--outbuf', '--copy-as', '--stop-after', '--stop-at', '--time-limit', '--max-alloc']);
+const RSYNC_SHORT_PATH_OPTIONS = new Set(['T']);
+const RSYNC_SHORT_DATA_OPTIONS = new Set(['@', 'B', 'e', 'f']);
+function rsyncForwardedOperands(value, depth) {
+  if (!value || depth >= 4) return [];
+  const text = String(value);
+  if (text.startsWith('--') && text.includes('=')) return rsyncPathOperands([text], depth + 1);
+  return rsyncPathOperands(text.trim().split(/[ \t]+/).filter(Boolean), depth + 1);
+}
+function rsyncPathOperands(args, depth = 0) {
+  const operands = [];
+  let afterOptions = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!afterOptions && arg === '--') { afterOptions = true; continue; }
+    if (!afterOptions && arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const option = arg.slice(0, eq < 0 ? undefined : eq);
+      if (option === '--remote-option') {
+        const value = eq >= 0 ? arg.slice(eq + 1) : i + 1 < args.length ? args[++i] : '';
+        operands.push(...rsyncForwardedOperands(value, depth));
+        continue;
+      }
+      if (RSYNC_PATH_OPTIONS.has(option)) {
+        if (eq >= 0) operands.push(arg.slice(eq + 1));
+        else if (i + 1 < args.length) operands.push(args[++i]);
+        continue;
+      }
+      if (RSYNC_DATA_OPTIONS.has(option)) { if (eq < 0 && i + 1 < args.length) i++; continue; }
+      if (eq >= 0) operands.push(arg.slice(eq + 1)); // an unknown option value is still checked as a possible path
+      continue;
+    }
+    if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (ch === 'M') {
+          const value = j + 1 < arg.length ? arg.slice(j + 1) : i + 1 < args.length ? args[++i] : '';
+          operands.push(...rsyncForwardedOperands(value, depth));
+          break;
+        }
+        if (RSYNC_SHORT_PATH_OPTIONS.has(ch)) {
+          if (j + 1 < arg.length) operands.push(arg.slice(j + 1));
+          else if (i + 1 < args.length) operands.push(args[++i]);
+          break;
+        }
+        if (RSYNC_SHORT_DATA_OPTIONS.has(ch)) { if (j + 1 === arg.length && i + 1 < args.length) i++; break; }
+      }
+      continue;
+    }
+    operands.push(arg);
+  }
+  return operands;
+}
+// rsync -e/--rsh names a local command that rsync runs as the remote shell (GIT_WRAPPERS has no table for it).
+function rsyncRemoteShellOperands(args) {
+  const out = [];
+  let afterOptions = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!afterOptions && arg === '--') { afterOptions = true; continue; }
+    if (!afterOptions && arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const option = arg.slice(0, eq < 0 ? undefined : eq);
+      if (option === '--rsh') {
+        if (eq >= 0) out.push(arg.slice(eq + 1));
+        else if (i + 1 < args.length) out.push(args[++i]);
+        continue;
+      }
+      if (RSYNC_PATH_OPTIONS.has(option) || RSYNC_DATA_OPTIONS.has(option)) {
+        if (eq < 0 && i + 1 < args.length) i++;
+      }
+      continue;
+    }
+    if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (ch === 'e') {
+          const attached = arg.slice(j + 1);
+          if (attached) out.push(attached);
+          else if (i + 1 < args.length) out.push(args[++i]);
+          break;
+        }
+        if (RSYNC_SHORT_PATH_OPTIONS.has(ch) || RSYNC_SHORT_DATA_OPTIONS.has(ch)) {
+          if (j + 1 === arg.length && i + 1 < args.length) i++;
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+function writeCommandPathOperands(name, args) {
+  if (name === 'sed') return sedPathOperands(args);
+  if (name === 'rsync') return rsyncPathOperands(args);
+  if (name === 'dd') return [...args, ...args.filter((x) => /^of=/.test(x)).map((x) => x.slice(3))]; // dd names its destination of=FILE, so the word alone carries no path
+  return args;
 }
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
-function bashWritesSupervision(command, config = guardConfig()) {
-  const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q) => keepWord(q)).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
-  const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
+function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
+  let text;
+  try { text = writeCheckText(command); } catch { return 'shell command nesting deeper than the analysis limit of the guard'; }
+  // a heredoc, a here-string, a -c operand or a find action fed to a shell is a script, not text
+  const scripts = [...shellHeredocBodies(command), ...shellScriptOperands(command), ...sedCommandTexts(command)];
+  if (scripts.length) {
+    if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
+    for (const script of scripts) { const nested = bashWritesSupervision(script, config, depth + 1); if (nested) return nested; }
+  }
+  for (const action of findActionTexts(command)) { const nested = bashWritesSupervision(action, config, depth + 1); if (nested) return nested; }
+  const segments = normalizeRedirects(text).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {
-    const t = segment.trim().split(/\s+/).filter(Boolean);
+    const t = segment.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]+/).filter(Boolean).map(restoreQuoted);
     if (!t.length) continue;
-    const name = base(t[0]);
-    const writes = WRITE_COMMANDS.has(name) || (name === 'sed' && t.some((x) => /^-{1,2}i/.test(x)));
-    if (writes && t.slice(1).some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
-    if (writes && t.slice(1).some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
     for (let i = 0; i < t.length; i++) {
       const m = t[i].match(/^(\d*)(>>|>)(.*)$/);
       if (m) {
@@ -891,6 +2193,40 @@ function bashWritesSupervision(command, config = guardConfig()) {
         if (target && writesGit(target)) return `write to a .git component of the repository (redirect to ${target}); a hook written by the worker would run at the lead's next commit`;
       }
     }
+    let u = t;
+    for (let n = 0; n < 16 && u.length; n++) {
+      const p = u[0];
+      if (isAssignment(p) || SHELL_WORDS.has(p)) { u = u.slice(1); continue; }
+      if (/^\d+$/.test(p) && u[1] !== undefined && REDIRECT_WORD.test(u[1])) { u = u.slice(1); continue; } // the fd number of a redirect (writeCheckText keeps `2>` as `2` and `>`)
+      if (REDIRECT_WORD.test(p)) { u = u.slice(1); if (!redirectTargetAttached(p) && u.length) u = u.slice(1); continue; }
+      if (base(p) === 'eval') {
+        if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
+        const source = u.slice(1);
+        while (source.length && restoreQuoted(source[0]) === '--') source.shift(); // eval consumes its option terminator, it is no part of the source
+        const nested = bashWritesSupervision(source.join(' '), config, depth + 1);
+        if (nested) return nested;
+        u = [];
+        break;
+      }
+      if (WRAPPERS.has(base(p))) {
+        const wrapper = base(p);
+        u = u.slice(1);
+        while (u.length && (/^-/.test(u[0]) || /^\d+[smhd]?$/.test(u[0]) || isAssignment(u[0]))) {
+          const o = u[0];
+          u = u.slice(1);
+          if (wrapper !== 'command' && OPTIONS_WITH_ARGUMENT.has(o) && u.length) u = u.slice(1);
+        }
+        continue;
+      }
+      break;
+    }
+    if (!u.length) continue;
+    const name = base(u[0]);
+    const args = u.slice(1);
+    const writes = WRITE_COMMANDS.has(name) || (name === 'sed' && args.some((x) => /^-{1,2}i/.test(x)));
+    const pathArgs = writeCommandPathOperands(name, args);
+    if (writes && pathArgs.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
+    if (writes && pathArgs.some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
   }
   return null;
 }
@@ -936,18 +2272,30 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   if (!raw) return null;
   const root = taskDirectory(env);
   const base = root || (config.scope === 'credentials' ? process.cwd() : null); // an account session resolves a relative path against the directory of the hook
-  const absolute = isAbsolute(raw) ? raw : base ? join(base, raw) : null;
+  const absolute = isAbsolute(raw) ? raw : base ? `${base}/${raw}` : null; // not join: it would collapse `..` before a link in the path is followed
   if (!absolute) return null;
-  let path; try { path = realpathSync(absolute); } catch { path = normalize(absolute); }
-  if (config.fileCredentials.some((re) => re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
+  const lexical = resolve(absolute);
+  const path = canonicalPath(absolute);
+  // both forms: a credential file that is itself a link is matched by its own name (lexical) and by its target (real)
+  if (config.fileCredentials.some((re) => re.test(lexical) || re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
   if (config.scope === 'credentials') { // an account session: the path rules are the executor's, but a parent of a credential file is refused
     if (config.protectedPaths.some((entry) => reaches(path, entry))) return 'a directory that holds credential files (the login of the host, the provider key and profile files, the gateway token, the accounts directory); read the file by its own name';
     return null;
   }
   if (!root) return null; // a session without executor variables: no path restriction (credentials checked above); writes to the supervision and .git are blocked by the write rule in guardResponse
-  if (!underDirectory(path, root)) return `path outside the task directory (${root})`;
-  const relative = path.slice(String(root).replace(/\/+$/, '').length).replace(/^\/+/, '');
-  if (relative.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x))) return 'path in a .git, .claude or .omc directory (shared repository state and session configuration; the task directory only)';
+  // The boundary is not derived from the pathname of the task directory on every request: a worker that can write its parent could swap the directory for a link (mv, ln -s)
+  // and move the boundary to wherever the link points. It is the canonical root pinned by the trusted setup (OMC_PROVIDER_FILE_ROOT_REAL), else the root as written: a task
+  // directory that is a link, or lies under one, is then refused unless it is pinned, as before the canonical form of a path was compared.
+  const pinned = typeof env.OMC_PROVIDER_FILE_ROOT_REAL === 'string' && env.OMC_PROVIDER_FILE_ROOT_REAL ? env.OMC_PROVIDER_FILE_ROOT_REAL : null;
+  const boundary = pinned ? resolve(pinned) : resolve(root);
+  if (!underDirectory(path, boundary)) return `path outside the task directory (${root})`;
+  const hasForbidden = (candidate, base) => {
+    if (!underDirectory(candidate, base)) return false;
+    const relative = candidate.slice(base.replace(/\/+$/, '').length).replace(/^\/+/, '');
+    return relative.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x));
+  };
+  const lexicalBoundary = resolve(root);
+  if (hasForbidden(path, boundary) || hasForbidden(lexical, lexicalBoundary) || hasForbidden(lexical, boundary)) return 'path in a .git, .claude or .omc directory (shared repository state and session configuration; the task directory only)';
   return null;
 }
 
@@ -997,7 +2345,7 @@ function installFailClosed() {
   process.stdin.on('error', () => crashResponse());
 }
 
-module.exports = { blockedCommand, reason, guardConfig, guardResponse, writesSupervision, writesGit, bashWritesSupervision, gitWriteReason, fileReason, FILE_TOOLS, installFailClosed };
+module.exports = { canonicalPath, blockedCommand, reason, guardConfig, guardResponse, writesSupervision, writesGit, bashWritesSupervision, gitWriteReason, fileReason, FILE_TOOLS, installFailClosed };
 
 if (require.main === module) {
   if (process.env.OMC_PROVIDER === 'test-fail-closed') { installFailClosed(); process.nextTick(() => { throw new Error('simulated guard failure'); }); } // failure test mode (deny from the handler)
