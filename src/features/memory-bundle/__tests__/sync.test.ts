@@ -115,4 +115,55 @@ describe('omc memory sync', () => {
     expect((await loadProjectMemory(a))?.customNotes.map((entry) => entry.content)).toEqual([local]);
     expect((await loadProjectMemory(b))?.customNotes).toHaveLength(1);
   });
+
+  it('takes a page that changed on one device only, without a conflict copy', async () => {
+    const a = tempDir('omc-sync-base-a-');
+    const b = tempDir('omc-sync-base-b-');
+    writePage(a, page('base.md', 'v1\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect((await readAllPages(b)).find((entry) => entry.filename === 'base.md')?.content).toBe('v1\n');
+
+    writePage(a, page('base.md', 'v2\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect((await readAllPages(b)).find((entry) => entry.filename === 'base.md')?.content).toBe('v2\n');
+    expect(existsSync(join(getOmcRoot(b), 'state', 'memory-sync', 'conflicts'))).toBe(false);
+  });
+
+  it('keeps the local version when both devices changed a page to the same updated time, and converges on the next sync', async () => {
+    const a = tempDir('omc-sync-tie-a-');
+    const b = tempDir('omc-sync-tie-b-');
+    writePage(a, page('tie.md', 'v0\n', '2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    writePage(a, page('tie.md', 'A tie\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    writePage(b, page('tie.md', 'B tie\n', '2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    expect((await readAllPages(b)).find((entry) => entry.filename === 'tie.md')?.content).toBe('B tie\n');
+    const conflicts = join(getOmcRoot(b), 'state', 'memory-sync', 'conflicts');
+    expect(readdirSync(conflicts).map((name) => readFileSync(join(conflicts, name), 'utf8')).join('\n')).toContain('A tie');
+
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect((await readAllPages(a)).find((entry) => entry.filename === 'tie.md')?.content).toBe('B tie\n');
+  });
+
+  it('makes a new device id when the id on disk was made on another host, and keeps the old device folder', async () => {
+    const a = tempDir('omc-sync-host-');
+    await writeProjectMemory(a, [note('host note')]);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    const file = join(getOmcRoot(a), 'state', 'device-id');
+    const oldId = readFileSync(file, 'utf8').split('\n')[0];
+    writeFileSync(file, `${oldId}\nanother-host\n`);
+
+    logged.length = 0;
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(errored.concat(logged).join('\n')).toContain('another-host');
+    const newId = readFileSync(file, 'utf8').split('\n')[0];
+    expect(newId).not.toBe(oldId);
+    expect(readdirSync(shared)).toEqual(expect.arrayContaining([oldId, newId]));
+  });
 });

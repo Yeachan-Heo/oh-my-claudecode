@@ -317,7 +317,14 @@ export interface RestoreResult {
  * Restores the memory set from a snapshot: first a pre-restore snapshot of the current state, then the files the snapshot holds are
  * written and the memory files it does not hold are removed. The snapshot is verified before anything is written.
  */
-export async function restoreMemoryBackup(options: { projectRoot: string; name: string; env?: NodeJS.ProcessEnv; now?: Date }): Promise<RestoreResult> {
+export async function restoreMemoryBackup(options: {
+  projectRoot: string;
+  name: string;
+  env?: NodeJS.ProcessEnv;
+  now?: Date;
+  /** Restore a snapshot taken in another project (its project identifier differs). */
+  otherProject?: boolean;
+}): Promise<RestoreResult> {
   const projectRoot = projectRootOf(options.projectRoot);
   const omcRoot = getOmcRoot(projectRoot);
   const match = SNAPSHOT_NAME.exec(options.name);
@@ -325,6 +332,10 @@ export async function restoreMemoryBackup(options: { projectRoot: string; name: 
   const path = join(snapshotDir(omcRoot), `${options.name}.ndjson`);
   if (!existsSync(path)) throw new Error(`no snapshot ${options.name}`);
   const parsed = parseBackup(readFileSync(path, 'utf8'));
+  const here = getProjectIdentifier(projectRoot, options.env ?? process.env);
+  if (parsed.header.projectId !== here && options.otherProject !== true) {
+    throw new Error(`snapshot ${options.name} was taken in project ${parsed.header.projectId}, this project is ${here}; restore it with --other-project to take it over`);
+  }
 
   const targets = new Map<string, string>();
   for (const file of parsed.files) {

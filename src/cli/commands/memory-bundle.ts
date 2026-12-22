@@ -68,7 +68,9 @@ export async function memoryExportCommand(options: MemoryExportOptions): Promise
     const priorId = bundleIdOf(existing);
     if (existing.size > 0 && priorId === null) throw new Error(`${out} holds files that are not a memory bundle; give an empty folder`);
     const bundleId = priorId ?? randomUUID();
-    const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId });
+    const skipped: string[] = [];
+    const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId, skipped });
+    for (const item of skipped) console.error(`skipped, not carried into the bundle: ${item}`);
     if (options.jsonFile !== undefined) {
       writeFileSync(resolve(options.jsonFile), bundleToJson(files), { mode: 0o600 });
     } else {

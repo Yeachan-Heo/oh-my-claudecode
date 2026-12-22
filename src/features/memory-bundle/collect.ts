@@ -8,13 +8,13 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join, resolve, sep } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
 import { readAllPages } from '../../hooks/wiki/storage.js';
 import type { WikiPage } from '../../hooks/wiki/types.js';
-import { getOmcRoot, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeNotepadPath, OmcPaths } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
   eventsDbPath,
@@ -38,6 +38,8 @@ export interface CollectOptions {
   masked?: boolean;
   /** Read the observations and summaries (default true). */
   events?: boolean;
+  /** Receives what the bundle does not carry, as `path: reason`. */
+  skipped?: string[];
 }
 
 /** The ISO time of a stored time (epoch milliseconds or an ISO string); the epoch when it cannot be read. */
@@ -107,9 +109,9 @@ function fileTime(path: string): string {
   return statSync(path).mtime.toISOString();
 }
 
-/** The folder of the project skills. */
+/** The folder of the project skills: `.omc/skills` under the root of the working tree, also when OMC_STATE_DIR moves the state. */
 export function skillsDirOf(projectRoot: string): string {
-  return join(getOmcRoot(projectRoot), 'skills');
+  return join(projectRoot, OmcPaths.SKILLS);
 }
 
 /** The file of the skill with this id. Throws when the id would place it outside the skills folder. */
@@ -120,16 +122,56 @@ export function skillPathOf(projectRoot: string, id: string): string {
   return path;
 }
 
-function skillElements(projectRoot: string): BundleElement[] {
-  const dir = skillsDirOf(projectRoot);
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((name) => name.endsWith('.md'))
-    .sort()
-    .map((name) => {
-      const path = join(dir, name);
-      return { kind: 'skill', id: name.replace(/\.md$/, ''), updated: fileTime(path), body: readFileSync(path, 'utf8'), meta: {} };
-    });
+/** The skill folders the learner reads under the project root, in its order. */
+const SKILL_ROOTS = [OmcPaths.SKILLS, join('.agents', 'skills')];
+/** How deep the skill folders are searched; the learner's MAX_RECURSION_DEPTH. */
+const SKILL_DEPTH = 10;
+
+/**
+ * The bundle id of a skill file: its path under its skill folder without `.md`, the separators made `--`. The same file has the same id
+ * on every device, and the id is a file name the bundle and the skill folder can hold. Empty when nothing is left.
+ */
+function skillIdOf(relativePath: string): string {
+  return relativePath.slice(0, -'.md'.length).split(sep).join('--').replace(/[^A-Za-z0-9._-]/g, '-').replace(/\.{2,}/g, '.');
+}
+
+/**
+ * The skill files the learner finds under the project root: `.md` files at any depth of the skill folders, read as the learner reads them.
+ * A symbolic link named like a skill is not followed; it is added to `skipped`, with the other entries the bundle cannot carry.
+ */
+function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: string; path: string }> {
+  const found: Array<{ id: string; path: string }> = [];
+  for (const rel of SKILL_ROOTS) {
+    const root = join(projectRoot, rel);
+    const walk = (dir: string, depth: number): void => {
+      if (depth > SKILL_DEPTH || !existsSync(dir)) return;
+      const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const entry of entries) {
+        const path = join(dir, entry.name);
+        if (entry.isSymbolicLink()) {
+          if (entry.name.endsWith('.md')) skipped.push(`${path}: symbolic link`);
+        } else if (entry.isDirectory()) {
+          walk(path, depth + 1);
+        } else if (entry.isFile() && entry.name.endsWith('.md')) {
+          const id = skillIdOf(relative(root, path));
+          if (id === '') skipped.push(`${path}: no bundle id`);
+          else found.push({ id, path });
+        }
+      }
+    };
+    walk(root, 0);
+  }
+  return found;
+}
+
+function skillElements(projectRoot: string, skipped: string[]): BundleElement[] {
+  return projectSkillFiles(projectRoot, skipped).map(({ id, path }) => ({
+    kind: 'skill',
+    id,
+    updated: fileTime(path),
+    body: readFileSync(path, 'utf8'),
+    meta: {},
+  }));
 }
 
 function notepadElement(projectRoot: string): BundleElement | null {
@@ -196,7 +238,7 @@ export async function collectElements(projectRoot: string, options: CollectOptio
     ...(memory?.customNotes ?? []).map(noteElement),
     ...(memory?.userDirectives ?? []).map(directiveElement),
     ...pages.map(wikiElement),
-    ...skillElements(projectRoot),
+    ...skillElements(projectRoot, options.skipped ?? []),
     ...(notepad ? [notepad] : []),
     ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
   ];
@@ -207,10 +249,10 @@ export async function collectElements(projectRoot: string, options: CollectOptio
  * The bundle files of the memory set of `projectRoot`: one concept file per element, the indexes and the log. Element ids are
  * unique within their folder; a repeated id gets a numeric suffix.
  */
-export async function buildMemoryBundle(options: { projectRoot: string; bundleId: string; now?: Date }): Promise<Map<string, string>> {
+export async function buildMemoryBundle(options: { projectRoot: string; bundleId: string; now?: Date; skipped?: string[] }): Promise<Map<string, string>> {
   const at = (options.now ?? new Date()).toISOString();
   const files = new Map<string, string>();
-  for (const element of await collectElements(options.projectRoot)) {
+  for (const element of await collectElements(options.projectRoot, { skipped: options.skipped })) {
     const dir = KIND_DIR[element.kind];
     let id = element.id;
     for (let n = 2; files.has(`${dir}/${id}.md`); n++) id = `${element.id}-${n}`;

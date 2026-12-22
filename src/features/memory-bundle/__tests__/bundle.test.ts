@@ -1,12 +1,12 @@
 /**
  * Sub-step a of the memory bundle: export, offline lint and import of the project memory set.
  */
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../../../cli/commands/memory-bundle.js';
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
-import { writePage } from '../../../hooks/wiki/storage.js';
+import { deletePage, readAllPages, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
@@ -253,5 +253,103 @@ describe('omc memory export, lint and import', () => {
     writeFileSync(join(bundle, 'wiki', 'review.md'), readFileSync(join(bundle, 'skills', 'review.md'), 'utf8'));
     expect(await memoryLintCommand(bundle, {})).toBe(2);
     expect(logged.join('\n')).toContain('duplicate_id');
+  });
+
+  const pageOf = (filename: string, content: string) => ({
+    filename,
+    frontmatter: {
+      title: filename, tags: [], created: '2026-12-01T00:00:00.000Z', updated: '2026-12-05T00:00:00.000Z',
+      sources: [], links: [], category: 'reference' as const, confidence: 'high' as const, schemaVersion: 1,
+    },
+    content,
+  });
+
+  it('spares a page changed locally when a later prune finds it gone from the bundle', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-spare-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    writePage(dest, pageOf('alpha.md', 'Edited here\n'));
+    expect(deletePage(src, 'alpha.md')).toBeTruthy();
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 0');
+    expect((await readAllPages(dest)).find((entry) => entry.filename === 'alpha.md')?.content).toBe('Edited here\n');
+  });
+
+  it('prunes only the pages the import created, and keeps a page the import only overwrote', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-owned-');
+    writePage(dest, pageOf('alpha.md', 'Mine\n'));
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(deletePage(src, 'alpha.md')).toBeTruthy();
+    expect(deletePage(src, 'beta.md')).toBeTruthy();
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 1');
+    const names = (await readAllPages(dest)).map((entry) => entry.filename);
+    expect(names).toContain('alpha.md');
+    expect(names).not.toContain('beta.md');
+  });
+
+  it('prunes the pages of every earlier import of one bundle, not only those of the last import', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-sum-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(deletePage(src, 'beta.md')).toBeTruthy();
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(deletePage(src, 'alpha.md')).toBeTruthy();
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 2');
+    expect(await readAllPages(dest)).toHaveLength(0);
+  });
+
+  it('exports the skills the learner reads, nested and in .agents/skills, and imports them into the skills folder', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.omc', 'skills', 'deploy', 'SKILL.md'), '# deploy\n');
+    writeText(join(src, '.agents', 'skills', 'lint.md'), '# lint\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const skills = [...readBundleDir(bundle).keys()].filter((path) => path.startsWith('skills/')).sort();
+    expect(skills).toEqual(['skills/deploy--SKILL.md', 'skills/lint.md', 'skills/review.md']);
+
+    const dest = tempDir('omc-bundle-skills-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(existsSync(join(dest, '.omc', 'skills', 'deploy--SKILL.md'))).toBe(true);
+    expect(existsSync(join(dest, '.omc', 'skills', 'lint.md'))).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('reports a symbolic link named like a skill as skipped and leaves it out of the bundle', async () => {
+    await fixtureProject(src);
+    symlinkSync(join(src, '.omc', 'skills', 'review.md'), join(src, '.omc', 'skills', 'linked.md'));
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(errored.join('\n')).toContain('linked.md: symbolic link');
+    expect([...readBundleDir(bundle).keys()]).not.toContain('skills/linked.md');
+  });
+
+  it('reads the skills of the project root when OMC_STATE_DIR moves the state', async () => {
+    vi.stubEnv('OMC_STATE_DIR', join(target, 'central'));
+    try {
+      await fixtureProject(src);
+      const bundle = join(target, 'B');
+      expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+      expect(readBundleDir(bundle).has('skills/review.md')).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

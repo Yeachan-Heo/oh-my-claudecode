@@ -22,6 +22,8 @@ export interface MemoryBackupScope {
   now?: Date;
   /** Write only when the newest snapshot is at least one interval old (the session-start launch). */
   ifDue?: boolean;
+  /** Restore a snapshot taken in another project (its project identifier differs from this project's). */
+  otherProject?: boolean;
 }
 
 function projectOf(scope: MemoryBackupScope): string {
@@ -73,7 +75,7 @@ export async function memoryBackupStatusCommand(scope: MemoryBackupScope = {}): 
 /** `omc memory restore <snapshot>`: a pre-restore snapshot first, then the snapshot's memory set replaces the current one. */
 export async function memoryRestoreCommand(name: string, scope: MemoryBackupScope = {}): Promise<number> {
   try {
-    const result = await restoreMemoryBackup({ projectRoot: projectOf(scope), name, env: scope.env, now: scope.now });
+    const result = await restoreMemoryBackup({ projectRoot: projectOf(scope), name, env: scope.env, now: scope.now, otherProject: scope.otherProject === true });
     console.log(`restored ${result.restored} files from ${name}, removed ${result.removed}`);
     console.log(`pre-restore snapshot: ${result.preRestore}`);
     return 0;
@@ -101,7 +103,8 @@ export function registerMemoryBackupCommands(memoryCmd: Command): void {
       process.exitCode = await memoryBackupStatusCommand({ project: options.project });
     });
   withProject(memoryCmd.command('restore <snapshot>').description('Restore the memory set from a snapshot (a pre-restore snapshot is taken first)'))
-    .action(async (snapshot: string, options: { project?: string }) => {
-      process.exitCode = await memoryRestoreCommand(snapshot, { project: options.project });
+    .option('--other-project', 'Restore a snapshot taken in another project (refused otherwise)')
+    .action(async (snapshot: string, options: { project?: string; otherProject?: boolean }) => {
+      process.exitCode = await memoryRestoreCommand(snapshot, { project: options.project, otherProject: options.otherProject });
     });
 }

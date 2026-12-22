@@ -848,7 +848,7 @@ omc session discover --no-rtk
 - Subagent transcripts are reported apart as `podagenci` and do not change the main totals
 ### `omc memory export|lint|import|sync`
 
-A portable memory bundle of the project memory set: custom notes, user directives, wiki pages, project skills (`.omc/skills`), the notepad, and the observations and summaries of the events database.
+A portable memory bundle of the project memory set: custom notes, user directives, wiki pages, project skills (`.omc/skills` and `.agents/skills`, at any depth: `review/SKILL.md` is the skill `review--SKILL`; a symbolic link is left out and printed), the notepad, and the observations and summaries of the events database.
 
 ```bash
 omc memory export --out ./bundle              # or --json-file memory.json
@@ -888,7 +888,7 @@ omc memory restore <snapshot>
 - A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. `list` marks a snapshot whose verification fails as `BAD`.
 - Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7).
 - With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24). `status` exits 1 when the newest is older than two intervals or fails its verification. `backup run --if-due` writes only when the newest is due, under a snapshot lock; session start runs it that way. A snapshot covers the whole project, also when the command or the session runs from a subdirectory.
-- `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot.
+- `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot. A snapshot taken in another project (its project identifier differs) is refused, and the error names both identifiers; `restore <snapshot> --other-project` takes it over, for example after the project was moved. The snapshot keeps the flat `.omc/skills/*.md` files only; nested skills and `.agents/skills` are in the bundle, not in snapshots.
 ### `omc backup`
 
 Export, verify, restore, and compare a copy of the OMC state (`.omc` or the centralized state directory) and its configuration (the user and project `omc.jsonc`/`config.jsonc` files and `.omc-config.json`).
