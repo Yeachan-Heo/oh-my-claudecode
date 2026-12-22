@@ -77,9 +77,12 @@ export class ChatObserver {
     }
     if (this.options.onlyChats.length > 0 && !this.options.onlyChats.includes(event.chatId)) return;
     const key = windowKey(event);
+    const delivery = this.deliveryOf(run);
     // A live event that finds no open window starts a live window, even where a history window was closed by an unsend.
-    if (!this.deliveryOf(run).replay && !this.collector.isOpen(key)) this.historyKeys.delete(key);
-    this.enqueue(this.collector.add(event, now), now, this.deliveryOf(run));
+    if (!delivery.replay && !this.collector.isOpen(key)) this.historyKeys.delete(key);
+    // A window a history event opens stays a history read until it is handed over, also when a live tick closes it.
+    if (delivery.replay) this.historyKeys.add(key);
+    this.enqueue(this.collector.add(event, now), now, delivery);
   }
 
   /** Check the open windows against the clock. Call this every few seconds while a live source runs. */
@@ -187,6 +190,7 @@ export class ChatObserver {
 export async function runSource(source: ChatSource, observer: ChatObserver, run: RunOptions = {}): Promise<void> {
   let history = run.replay === true;
   const live: RunOptions = { ...run, replay: false };
+  const past: RunOptions = { ...run, replay: true };
   const timer = setInterval(() => {
     if (!history) observer.tick(undefined, live);
   }, run.tickMs ?? TICK_MS);
@@ -196,9 +200,10 @@ export async function runSource(source: ChatSource, observer: ChatObserver, run:
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   const deliver = (event: ChatEvent): void => {
-    if (history) {
-      observer.tickKey(windowKey(event), event.ts, run);
-      observer.accept(event, event.ts, run);
+    // An event the source flags as history is one even after the run went live (see ChatEvent.history).
+    if (history || event.history) {
+      observer.tickKey(windowKey(event), event.ts, past);
+      observer.accept(event, event.ts, past);
     } else {
       observer.accept(event, undefined, live);
     }

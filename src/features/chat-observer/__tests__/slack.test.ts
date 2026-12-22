@@ -537,6 +537,48 @@ describe('Slack threads', () => {
     expect(trace).toEqual(['Thread 1', 'Thread 2', 'Thread 3', 'Thread 4', 'caught-up']);
   });
 
+  it('hands the threads of a channel read after the history read over as history, past the queue limit, while the other channel runs live', async () => {
+    const base = Math.floor(Date.now() / 1000) - 3600;
+    // Channel B fails three polls, so the history read ends without it; its 25 threads come on the fourth poll.
+    const threads = Array.from({ length: 25 }, (_, i) => ({ ts: `${base + i}.000100`, thread_ts: `${base + i}.000100`, reply_count: 1, user: 'U2', text: `Late thread ${i}` }));
+    let aPolls = 0;
+    let bPolls = 0;
+    const { fetch } = slackApi({
+      'conversations.info': (url) => ({ body: publicChannel(url.searchParams.get('channel') ?? '', url.searchParams.get('channel') === 'C1' ? 'general' : 'random') }),
+      'conversations.history': (url) => {
+        if (url.searchParams.get('channel') === 'C1') {
+          aPolls += 1;
+          // Channel A gets a new message on its fourth poll, after the history read has ended: a live message.
+          const messages = aPolls === 4 ? [{ ts: String(Date.now() / 1000), user: 'U1', text: 'Live in A' }] : [];
+          return { body: { ok: true, has_more: false, messages } };
+        }
+        bPolls += 1;
+        if (bPolls <= 3) return { body: { ok: false, error: 'internal_error' } };
+        return { body: { ok: true, has_more: false, messages: [...threads].reverse() } };
+      },
+      'conversations.replies': (url) => ({ body: { ok: true, messages: threads.filter(thread => thread.ts === url.searchParams.get('ts')) } }),
+    });
+    const handled: ChatWindow[] = [];
+    const observer = new ChatObserver({
+      sourceId: 'slack', windows: DEFAULT_WINDOW_OPTIONS, includeDirect: false, onlyChats: [], handle: async window => { handled.push(window); }, log: () => undefined,
+    });
+    const source = new SlackSource({
+      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }, { id: 'C2', name: 'random' }], windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch, log: () => undefined,
+    });
+    const run = runSource(source, observer, { replay: true, tickMs: 5 });
+    try {
+      // The late threads are handed over while the run continues: the queue limit of 20 live windows does not apply.
+      await until(() => handled.filter(window => window.chatId === 'C2').length === 25, 3000);
+      expect(handled.filter(window => window.chatId === 'C2').flatMap(window => window.lines.map(line => line.text)).sort())
+        .toEqual(threads.map(thread => thread.text).sort());
+    } finally {
+      await source.stop();
+      await run;
+    }
+    // Channel A's message is live: its window is handed over by the stop, not by the history read.
+    expect(handled.filter(window => window.chatId === 'C1').flatMap(window => window.lines.map(line => line.text))).toEqual(['Live in A']);
+  });
+
   it('calls onCaughtUp once a channel that keeps failing has failed three polls in a row, so a quiet channel is handed over before the stop', async () => {
     const handled: ChatWindow[] = [];
     let staleReads = 0;

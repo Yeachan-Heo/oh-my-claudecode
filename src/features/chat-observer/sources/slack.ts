@@ -372,6 +372,8 @@ export class SlackSource implements ChatSource {
     // Channels read without an error in some poll, and the polls each channel failed in a row.
     const readOnce = new Set<string>();
     const failures = new Map<string, number>();
+    // Channels not read cleanly when the history read ends: their events are history until their first clean read.
+    const late = new Set<string>();
     while (!this.stopped && channels.length > 0) {
       for (const channel of [...channels]) {
         if (this.stopped) return;
@@ -388,11 +390,12 @@ export class SlackSource implements ChatSource {
             progress: this.read,
             deliver: this.track(event => {
               delivered += 1;
-              onEvent(event);
+              onEvent(late.has(channel.id) ? { ...event, history: true } : event);
             }),
             log: this.options.log,
           });
           readOnce.add(channel.id);
+          late.delete(channel.id);
           failures.delete(channel.id);
         } catch (error) {
           if (delivered > 0) failures.delete(channel.id);
@@ -418,6 +421,7 @@ export class SlackSource implements ChatSource {
       const settled = channels.every(channel => readOnce.has(channel.id) || (failures.get(channel.id) ?? 0) >= HISTORY_FAILURE_LIMIT);
       if (settled && !this.stopped && !historyRead) {
         historyRead = true;
+        for (const channel of channels) if (!readOnce.has(channel.id)) late.add(channel.id);
         onCaughtUp?.();
       }
       if (!this.stopped) await this.sleep(this.options.pollMs);

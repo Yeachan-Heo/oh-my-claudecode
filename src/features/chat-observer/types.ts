@@ -24,6 +24,11 @@ export interface ChatEvent {
   targetId?: string;
   /** True for a one-to-one chat; those are skipped unless the observer is asked for them. */
   direct: boolean;
+  /**
+   * Set by a source on an event of a history read that comes after the live run started: the channel's history was not
+   * read yet when the run went live. The observer hands its window over as a history read.
+   */
+  history?: boolean;
 }
 
 /**
