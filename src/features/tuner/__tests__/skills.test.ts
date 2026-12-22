@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getGlobalSkillsDirPath } from '../../../hooks/learner/constants.js';
+import { getClaudeConfigDir } from '../../../utils/config-dir.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { appendReplayEvent } from '../../../hooks/subagent-tracker/session-replay.js';
 import { revertSkill, tuneSkills } from '../skills.js';
@@ -254,5 +256,34 @@ describe('skill tuner', () => {
 
     expect(report.lines.join('\n')).toMatch(/frontmatter changed outside the description/);
     expect(readFileSync(file, 'utf8')).toBe(OLD_BODY);
+  });
+
+  it('user and global skills are not tuned: no model call, and their files stay as they were', async () => {
+    setTunerMode(box.project, 'on');
+    const userFile = join(getClaudeConfigDir(), 'skills', 'omc-learned', 'usertip.md');
+    const globalFile = join(getGlobalSkillsDirPath(), 'globaltip.md');
+    const userText = skillText('usertip', 'Old user body.');
+    const globalText = skillText('globaltip', 'Old global body.');
+    mkdirSync(dirname(userFile), { recursive: true });
+    writeFileSync(userFile, userText);
+    mkdirSync(dirname(globalFile), { recursive: true });
+    writeFileSync(globalFile, globalText);
+    appendReplayEvent(box.project, 'sess1', { agent: 'system', event: 'skill_activated', skill_name: 'usertip', skill_source: 'user' });
+    appendReplayEvent(box.project, 'sess1', { agent: 'system', event: 'skill_activated', skill_name: 'globaltip', skill_source: 'global' });
+    writeTranscript(box, 'sess1', [
+      { role: 'user', text: 'Use the usertip skill for the flaky test', ts: new Date(NOW - HOUR).toISOString() },
+      { role: 'user', text: 'Use the globaltip skill instead', ts: new Date(NOW - HOUR / 2).toISOString() },
+    ]);
+    setAnswer(box, NEW_BODY);
+
+    const report = await tuneSkills({ directory: box.project, now: NOW });
+
+    // The files exist in the sandbox, so the check below is not empty.
+    expect(existsSync(userFile)).toBe(true);
+    expect(existsSync(globalFile)).toBe(true);
+    expect(report.calls).toBe(0);
+    expect(readCalls(box)).toHaveLength(0);
+    expect(readFileSync(userFile, 'utf8')).toBe(userText);
+    expect(readFileSync(globalFile, 'utf8')).toBe(globalText);
   });
 });
