@@ -811,9 +811,25 @@ describe('wire translation units', () => {
     const chat = wire.prepareRequest('chat-completions', { ...RESP, messages: [{ role: 'user', content: [{ type: 'text', text: 'read' }, doc] }] }, new wire.ToolIds());
     expect(JSON.stringify(chat.body.messages)).toContain('has no equivalent in this wire format; its content was not sent');
     expect(JSON.stringify(chat.body.messages)).toContain('document');
+    expect(JSON.stringify(chat.body.messages)).not.toContain('AAAA');
     expect(JSON.stringify(chat.body.messages)).toContain('read');
     const responses = wire.prepareRequest('responses', { ...RESP, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: [doc] }] }] }, new wire.ToolIds());
     expect(JSON.stringify(responses.body.input)).toContain('its content was not sent');
+    expect(JSON.stringify(responses.body.input)).not.toContain('AAAA');
+  });
+
+  it('a fragment without an index that repeats the id of an indexed call goes to that call, not to a new block', () => {
+    const translator = wire.createStreamTranslator('chat-completions', { model: 'm', ids: new wire.ToolIds() });
+    let text = translator.start();
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_0', function: { name: 'Read', arguments: '{"a":' } }] } }] })}\n\n`);
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ id: 'call_0', function: { arguments: '1}' } }] } }] })}\n\n`);
+    text += translator.push(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+    text += translator.push('data: [DONE]\n\n');
+    const events = eventsOf(text);
+    const starts = events.filter((e) => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use');
+    expect(starts).toHaveLength(1);
+    const input = events.filter((e) => e.event === 'content_block_delta' && e.data.index === starts[0].data.index).map((e) => e.data.delta.partial_json).join('');
+    expect(JSON.parse(input)).toEqual({ a: 1 });
   });
 
   it('two calls with one provider id and two indexes are two blocks, each with its own arguments', () => {

@@ -1276,7 +1276,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const c = await startSilence('s1', (res) => {
       res.flushHeaders();
       res.write(chatFrame({ content: 'hello' }));
-    }, 400);
+    }, 2000);
     const answer = await streamAnswer(c);
     expect(answer.status).toBe(200);
     expect(answer.text).toContain('hello');
@@ -1301,11 +1301,24 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
   it('(S3) a translated stream that never sends a chunk ends with an error event after the silence limit', async () => {
     const c = await startSilence('s3', (res) => {
       res.flushHeaders();
-    }, 400);
+    }, 2000);
     const answer = await streamAnswer(c);
     expect(answer.status).toBe(200);
     expect(answer.text).toContain('upstream stream went silent');
     expect(answer.text).not.toContain('message_stop');
+  });
+
+  it('(S5) a translated stream that sends its stop reason but no [DONE] and keeps the connection open ends at once, with message_stop and without the silence error', async () => {
+    const c = await startSilence('s5', (res) => {
+      res.flushHeaders();
+      res.write(chatFrame({ content: 'hello' }));
+      res.write(chatFrame({}, 'stop'));
+    }, 20000);
+    const answer = await streamAnswer(c);
+    expect(answer.text).toContain('hello');
+    expect(answer.text).toContain('"stop_reason":"end_turn"');
+    expect(answer.text).toContain('message_stop');
+    expect(answer.text).not.toContain('went silent');
   });
 
   it('(S4) chunks shorter than the silence limit, together longer than it, do not end the answer early', async () => {
@@ -1323,8 +1336,8 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
         res.write(chatFrame({}, 'stop'));
         res.write('data: [DONE]\n\n');
         res.end();
-      }, 150);
-    }, 400);
+      }, 400);
+    }, 2000);
     const answer = await streamAnswer(c);
     for (const word of words) expect(answer.text).toContain(`${word} `);
     expect(answer.text).toContain('message_stop');
