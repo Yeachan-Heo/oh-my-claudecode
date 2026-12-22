@@ -498,10 +498,14 @@ describe('T3d a published session is removed through the production provider map
     expect(existsSync(join(root, '.omc', 'artifacts', 'session-abc.json'))).toBe(false);
   });
 
-  it('is not registered without OMC_PUBLISH=1, so the delete is refused and the receipt is kept', async () => {
+  it('is registered without OMC_PUBLISH=1, so a published session can still be removed', async () => {
+    const fake = cloudflareFake();
+    vi.stubGlobal('fetch', fake.fetchFn);
     const providers = artifactProviders({ ...CLOUD_ENV, OMC_PUBLISH: '' });
-    await expect(deleteArtifact('session-abc', { root, providers })).rejects.toThrow('is not configured');
-    expect(existsSync(receiptFile())).toBe(true);
+    const result = await deleteArtifact('session-abc', { root, providers });
+    expect(result).toContain('Deleted session-abc from Cloudflare Pages');
+    expect(fake.calls.map((call) => `${call.method} ${call.path}`)).toEqual(['DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-1']);
+    expect(existsSync(receiptFile())).toBe(false);
   });
 });
 
