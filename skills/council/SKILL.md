@@ -29,7 +29,7 @@ The task text never goes into the command line. Write it to a file with the writ
    - `quorum`: `met`, `valid`, `blind_seats`.
    - `seats[]`: each seat's `provider`, `status` (`valid`, `blind`, `failed`), `grounding`, and for a panel its `persona` and `answer`.
    - `chair`: the synthesizing seat and its grounding status.
-   - `vetoes[]` (panel only): each veto with its `persona` and `reason`. `ratified[]` (panel only) lists every veto-role seat with its `verdict` (`approve`, `reject`, another word from its answer, or `none` when the call failed or no VERDICT line exists); the chair seat and a blind seat are marked and never veto.
+   - `vetoes[]` (panel only): each veto with its `persona` and `reason`. `ratified[]` (panel only) lists every veto-role seat with its `verdict` (`approve`, `reject`, another word from its answer, or `none` when the call failed, no VERDICT line exists or no chair synthesis was written); the chair seat and a blind seat are marked and never veto.
 5. Read the synthesis in `<dir>/chair.txt`. Stderr of failed dispatches is in `<dir>/stderr/<seat>.log`. Per-dispatch bytes and time are in `<dir>/usage.jsonl`.
 
 `omc council status --run-dir <dir>` prints `running` or `done` with the status, without blocking.
