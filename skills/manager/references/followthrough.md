@@ -23,7 +23,7 @@ Read this when the owner corrects work, or asks where a request stands. It adds 
 - An explicit session id or owner correction wins. Otherwise reuse the session that owns the subject.
 - Before preserving an earlier route, check that it really owned the subject. A handoff shows where a message went,
   not who owns its subject.
-- Find the owner with `omc_coordinator_list_sessions` and `omc tasks`. Read the original delivery receipt first.
+- Find the owner with `omc_coordinator_list_sessions`. `omc tasks --session <id>` lists the tasks of one session that is already known, and only with `OMC_TASK_LIST=1`; without it the list is empty. Read the original delivery receipt first.
   Reuse a correction already delivered to the right session. Do not resend it because a read receipt is missing.
 - A misroute is not erased by a corrected handoff. Send a short ownership correction to the old session when needed,
   and do not claim that the old request was cancelled.

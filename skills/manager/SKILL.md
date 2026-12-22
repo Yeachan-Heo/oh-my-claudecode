@@ -50,13 +50,13 @@ Periodic reports use the stored window. Run them with:
 node "${CLAUDE_SKILL_DIR}/scripts/report.mjs" periodic --root <dir>... --cadence 1d [--state-dir <dir>] [--commit]
 ```
 
-- The first run without state only records the current time; no window is reported yet.
+- The first run without state only records the current time; no window is reported yet. Run it with `--commit`: without it nothing is stored and every later run starts over.
 - Later runs report the newest full cadence window and list missed ones as `missed_cadence`.
 - `--commit` stores the reported window end as `lastEnd` with its zone in `report-state.json`, in `--state-dir` or else
   in `state/manager` under the OMC state root (the git root or the workspace of the working directory).
   Commit once per reported window. If delivery of the printed result fails, deliver that same result again;
   do not run the command a second time with `--commit`.
-- A run in another zone than the stored one is refused: pass the same `--tz`. Outside git and workspaces the default
+- A run in another zone than the stored one is refused: pass the same `--tz`. A run with another `--cadence` or another set of `--root` is refused too: pass its own `--state-dir`. Outside git and workspaces the default
   state is shared under `~/.omc`; pass `--state-dir` to keep it apart. Before the default moved to the OMC state root, the
   state was read from `.omc/state/manager` in the working directory; that file is not read now, so move it to the state
   root or pass `--state-dir` with its path.
@@ -75,7 +75,7 @@ Use this when the owner corrects work that another session already owns. The ful
 1. Name the subject, the responsible session and who may decide. Verify these before sending anything.
 2. Check the current external state (open PR, CI, merged or closed) with read-only commands before asking the owner.
 3. Send the correction to the owning session with the original request attached. Do not repeat a request that was already delivered.
-4. Show a team plan (`omc_coordinator_delegate_plan`) only after the owner confirms it.
+4. Call `omc_coordinator_delegate_plan` only after the owner confirms the start: it starts a new background planning session (ralplan) in the given `cwd`; this is a real run, not a display of a plan.
 
 With the coordinator tools (`omc_coordinator_list_sessions`, `omc_coordinator_send_prompt`,
 `omc_coordinator_delegate_plan`) you may route. Without them, read files only and say which tool is missing.
