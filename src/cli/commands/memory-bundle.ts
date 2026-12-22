@@ -237,6 +237,8 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
       const bin = normalizeGbrainBin(env.OMC_GBRAIN_BIN ?? 'gbrain');
       const ownPrefix = normalizeGbrainPrefix(env.OMC_GBRAIN_SLUG_PREFIX ?? 'omc');
       if (bin === null || ownPrefix === null) throw new Error('OMC_GBRAIN_BIN or OMC_GBRAIN_SLUG_PREFIX is not valid');
+      // Refused rather than guessed: an --apply with --dry-run must not write the pages the dry run was asked to only report.
+      if (options.apply === true && options.dryRun === true) throw new Error('--apply and --dry-run cannot be given together');
       if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1)) {
         throw new Error('--limit must be a whole number of at least 1');
       }
@@ -254,7 +256,7 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
         console.log('preview only: nothing written; add --apply to take in up to the limit');
         return 0;
       }
-      console.log(`wrote ${report.wikiPagesWritten} wiki pages, ${report.skippedEmpty} empty skipped, ${report.failed} could not be read`);
+      console.log(`wrote ${report.wikiPagesWritten} wiki pages, ${report.skippedEmpty} empty skipped, ${report.failed} could not be read, ${report.titleTaken} skipped: title held by another page`);
       return 0;
     }
     throw new Error(`unknown source: ${from}`);

@@ -3,14 +3,28 @@
  * `gbrain get --json`. A preview only counts; `--apply` writes pages, oldest update first, up to a limit. The state file
  * `<omcRoot>/state/memory-import/gbrain.json` records every page taken in, by source, slug and update time, so a repeat run takes the
  * next pages and a changed page is taken again. Pages under the publish prefix are never read: they are this project's own exports.
+ *
+ * A written page carries the sources tag `import:gbrain:<digest>` of its gbrain page. A later run replaces that page when gbrain changed
+ * it. A page of another origin under the same title is never touched: the gbrain page is written beside it, under a title that ends with
+ * the gbrain slug. Five `gbrain get` failures in a row stop the import.
  * The design follows claude-mem's gbrain import (src/integrations/gbrain-import, Apache-2.0).
  */
 import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { type GbrainCommandRunner, runGbrainCommand } from '../memory-publish/gbrain.js';
-import { ingestKnowledge } from '../../hooks/wiki/ingest.js';
+import {
+  appendLogUnsafe,
+  extractWikiLinkNames,
+  listPages,
+  readPage,
+  resolvePageFilename,
+  updateIndexUnsafe,
+  withWikiLock,
+  writePageUnsafe,
+} from '../../hooks/wiki/storage.js';
+import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter } from '../../hooks/wiki/types.js';
+import { type GbrainCommandResult, type GbrainCommandRunner, runGbrainCommand } from '../memory-publish/gbrain.js';
 import { normalizedDigest } from './imported.js';
 
 /** Pages taken per run when `--limit` is not given. */
@@ -19,6 +33,9 @@ export const GBRAIN_IMPORT_DEFAULT_LIMIT = 50;
 export const GBRAIN_IMPORT_MAX_CHARS = 16_000;
 /** Rows per `gbrain list` call. A full page means there may be more. */
 const LIST_PAGE_SIZE = 100;
+/** Failed `gbrain get` calls in a row that stop the import: a broken brain would otherwise take one 30 s timeout per page. */
+const READ_FAILURE_LIMIT = 5;
+const IMPORT_TAGS = ['imported', 'gbrain'];
 
 export interface GbrainImportOptions {
   projectRoot: string;
@@ -34,6 +51,7 @@ export interface GbrainImportOptions {
 }
 
 export interface GbrainImportReport {
+  /** Rows of the listing, complete or not. */
   listed: number;
   /** Pages under the publish prefix. */
   own: number;
@@ -45,6 +63,8 @@ export interface GbrainImportReport {
   skippedEmpty: number;
   /** Pages whose `gbrain get` failed; they are not recorded, so a later run tries them again. */
   failed: number;
+  /** Pages not written: both the title and `<title> (<slug>)` are held by pages of another origin. Recorded, so they are not retried. */
+  titleTaken: number;
 }
 
 interface ListedPage {
@@ -59,8 +79,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseListRows(json: unknown): ListedPage[] {
-  if (!Array.isArray(json)) throw new Error('gbrain list --json did not print a list of pages');
+/** The complete rows of one listing page. A row without a slug or an update time cannot be taken in or used as a cursor. */
+function parseListRows(json: unknown[]): ListedPage[] {
   const rows: ListedPage[] = [];
   for (const raw of json) {
     if (!isRecord(raw)) continue;
@@ -80,6 +100,12 @@ function parseListRows(json: unknown): ListedPage[] {
   return rows;
 }
 
+/** Why a gbrain command failed, in one line. */
+function failureOf(result: GbrainCommandResult): string {
+  if (result.timedOut) return 'timed out';
+  return result.stderr.trim().slice(0, 300) || `exit ${result.exitCode ?? result.spawnCode ?? 'unknown'}`;
+}
+
 async function listAll(options: GbrainImportOptions, run: GbrainCommandRunner): Promise<ListedPage[]> {
   const pages: ListedPage[] = [];
   let after: { updated: string; slug: string } | undefined;
@@ -89,11 +115,17 @@ async function listAll(options: GbrainImportOptions, run: GbrainCommandRunner): 
     if (options.type) args.push('--type', options.type);
     if (options.slugPrefix) args.push('--slug-prefix', options.slugPrefix);
     const result = await run(options.bin, args, '');
-    if (result.exitCode !== 0) throw new Error(`gbrain list failed: ${result.stderr.trim().slice(0, 300) || `exit ${result.exitCode}`}`);
-    const rows = parseListRows(parseJson(result.stdout));
+    if (result.exitCode !== 0) throw new Error(`gbrain list failed: ${failureOf(result)}`);
+    const json = parseJson(result.stdout);
+    if (!Array.isArray(json)) throw new Error('gbrain list --json did not print a list of pages');
+    const rows = parseListRows(json);
     pages.push(...rows);
-    if (rows.length < LIST_PAGE_SIZE) return pages;
+    // A full page means there may be more. The count is of the raw rows: an incomplete row is not taken in, but the page is still full.
+    if (json.length < LIST_PAGE_SIZE) return pages;
     const last = rows[rows.length - 1];
+    if (last === undefined) {
+      throw new Error('gbrain list returned a full page with no complete row; stopping, so that no page is skipped silently');
+    }
     if (after && after.updated === last.updated && after.slug === last.slug) {
       throw new Error('gbrain list did not move past the last page; stopping instead of listing forever');
     }
@@ -118,6 +150,11 @@ function isOwn(slug: string, prefix: string): boolean {
 
 function keyOf(page: ListedPage): string {
   return normalizedDigest(`gbrain\n${page.sourceId}\n${page.slug}\n${page.updated}`);
+}
+
+/** The sources tag of one gbrain page: a wiki page written from it carries this tag. */
+function sourceTagOf(page: ListedPage): string {
+  return `import:gbrain:${normalizedDigest(`${page.sourceId}\n${page.slug}`).slice(0, 12)}`;
 }
 
 function stateFile(projectRoot: string): string {
@@ -156,24 +193,28 @@ interface FetchedPage {
   timeline: string;
 }
 
-async function fetchPage(options: GbrainImportOptions, run: GbrainCommandRunner, page: ListedPage): Promise<FetchedPage | null> {
+type FetchOutcome = { page: FetchedPage } | { error: string };
+
+async function fetchPage(options: GbrainImportOptions, run: GbrainCommandRunner, page: ListedPage): Promise<FetchOutcome> {
   const args = ['get', page.slug, '--json'];
   if (page.sourceId) args.push('--source-id', page.sourceId);
   const result = await run(options.bin, args, '');
-  if (result.exitCode !== 0) return null;
+  if (result.exitCode !== 0) return { error: failureOf(result) };
   let json: unknown;
   try {
     json = JSON.parse(result.stdout);
   } catch {
-    return null;
+    return { error: 'gbrain get did not print JSON' };
   }
-  if (!isRecord(json)) return null;
+  if (!isRecord(json)) return { error: 'gbrain get did not print a page' };
   return {
-    title: typeof json.title === 'string' ? json.title : '',
-    type: typeof json.type === 'string' ? json.type : page.type,
-    tags: Array.isArray(json.tags) ? json.tags.filter((tag): tag is string => typeof tag === 'string') : [],
-    compiledTruth: typeof json.compiled_truth === 'string' ? json.compiled_truth : '',
-    timeline: typeof json.timeline === 'string' ? json.timeline : '',
+    page: {
+      title: typeof json.title === 'string' ? json.title : '',
+      type: typeof json.type === 'string' ? json.type : page.type,
+      tags: Array.isArray(json.tags) ? json.tags.filter((tag): tag is string => typeof tag === 'string') : [],
+      compiledTruth: typeof json.compiled_truth === 'string' ? json.compiled_truth : '',
+      timeline: typeof json.timeline === 'string' ? json.timeline : '',
+    },
   };
 }
 
@@ -185,13 +226,71 @@ function pageText(page: FetchedPage, slug: string): string {
   return text.length > GBRAIN_IMPORT_MAX_CHARS ? `${text.slice(0, GBRAIN_IMPORT_MAX_CHARS)}\n[truncated]\n` : text;
 }
 
+/**
+ * Writes one gbrain page under its title. The page under that title is replaced only when this gbrain page wrote it (its sources hold the
+ * tag). Any other page under the title, written by hand, by another import, or unreadable, is left alone, and the gbrain page goes under
+ * `<title> (<gbrain slug>)`. When that name is taken by a page that is not this gbrain page's own, nothing is written: `title-taken`.
+ * A replaced page keeps its creation time and its other frontmatter; its content is replaced, not appended to.
+ */
+function placePage(root: string, title: string, page: ListedPage, body: string, now: string): 'written' | 'title-taken' {
+  const tag = sourceTagOf(page);
+  return withWikiLock(root, () => {
+    const names = new Set(listPages(root));
+    const isThisPage = (name: string): boolean => readPage(root, name)?.frontmatter.sources.includes(tag) === true;
+    const plain = resolvePageFilename(root, title);
+    let target = { name: plain, title };
+    if (names.has(plain) && !isThisPage(plain)) {
+      const suffixedTitle = `${title} (${page.slug})`;
+      const suffixed = resolvePageFilename(root, suffixedTitle);
+      if (names.has(suffixed) && !isThisPage(suffixed)) return 'title-taken';
+      target = { name: suffixed, title: suffixedTitle };
+    }
+    const existing = names.has(target.name) ? readPage(root, target.name) : null;
+    const links = [...new Set(extractWikiLinkNames(body).map(name => resolvePageFilename(root, name)))];
+    const frontmatter: WikiPageFrontmatter = existing
+      ? { ...existing.frontmatter, tags: [...new Set([...existing.frontmatter.tags, ...IMPORT_TAGS])], updated: now, links }
+      : {
+        title: target.title,
+        tags: [...IMPORT_TAGS],
+        created: now,
+        updated: now,
+        sources: [tag],
+        links,
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      };
+    const next: WikiPage = { filename: target.name, frontmatter, content: `\n# ${target.title}\n\n${body}\n` };
+    writePageUnsafe(root, next);
+    updateIndexUnsafe(root);
+    appendLogUnsafe(root, {
+      timestamp: now,
+      operation: 'ingest',
+      pagesAffected: [target.name],
+      summary: existing
+        ? `Replaced "${target.title}" with the gbrain page ${page.slug}`
+        : `Created "${target.title}" from the gbrain page ${page.slug}`,
+    });
+    return 'written';
+  });
+}
+
 /** Lists the gbrain pages and, with `apply`, takes in the new ones up to the limit. A preview writes nothing. */
 export async function importGbrainPages(options: GbrainImportOptions): Promise<GbrainImportReport> {
   const run = options.run ?? runGbrainCommand;
   const listed = await listAll(options, run);
   const file = stateFile(options.projectRoot);
   const known = readState(file, options.apply);
-  const report: GbrainImportReport = { listed: listed.length, own: 0, known: 0, fresh: 0, wikiPagesWritten: 0, skippedEmpty: 0, failed: 0 };
+  const report: GbrainImportReport = {
+    listed: listed.length,
+    own: 0,
+    known: 0,
+    fresh: 0,
+    wikiPagesWritten: 0,
+    skippedEmpty: 0,
+    failed: 0,
+    titleTaken: 0,
+  };
   const fresh: ListedPage[] = [];
   for (const page of listed) {
     if (isOwn(page.slug, options.ownPrefix)) {
@@ -207,32 +306,38 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
 
   const limit = options.limit ?? Number.POSITIVE_INFINITY;
   let taken = 0;
+  let readFailures = 0;
   for (const page of fresh) {
     if (taken >= limit) break;
     const fetched = await fetchPage(options, run, page);
-    if (fetched === null) {
+    if ('error' in fetched) {
       report.failed += 1;
+      readFailures += 1;
+      if (readFailures >= READ_FAILURE_LIMIT) {
+        throw new Error(`gbrain get failed ${readFailures} times in a row; the import stopped (last error: ${fetched.error})`);
+      }
       continue;
     }
+    readFailures = 0;
     taken += 1;
     const key = keyOf(page);
-    if (fetched.compiledTruth.trim() === '' && fetched.timeline.trim() === '') {
+    if (fetched.page.compiledTruth.trim() === '' && fetched.page.timeline.trim() === '') {
       report.skippedEmpty += 1;
     } else {
-      const title = fetched.title || page.title || page.slug;
-      ingestKnowledge(options.projectRoot, {
-        title,
-        content: pageText(fetched, page.slug),
-        tags: ['imported', 'gbrain'],
-        category: 'reference',
-        sources: [`import:gbrain:${normalizedDigest(`${page.sourceId}\n${page.slug}`).slice(0, 12)}`],
-      });
-      report.wikiPagesWritten += 1;
+      const outcome = placePage(
+        options.projectRoot,
+        fetched.page.title || page.title || page.slug,
+        page,
+        pageText(fetched.page, page.slug),
+        new Date().toISOString(),
+      );
+      if (outcome === 'title-taken') report.titleTaken += 1;
+      else report.wikiPagesWritten += 1;
     }
-    // Recorded after each page, so a run that stops partway keeps what it took in.
+    // Recorded after each page, so a run that stops partway keeps what it took in. A page left as title-taken is recorded too: it is
+    // not retried until gbrain changes it, so it cannot block the pages after it.
     known.add(key);
     writeState(file, known);
   }
   return report;
 }
-
