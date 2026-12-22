@@ -85,20 +85,21 @@ afterEach(() => {
 });
 
 describe('standalone server graceful shutdown', () => {
-  it('stops the ssh children before the first await, and closes the debug sessions after the other cleanup', async () => {
+  it('stops the ssh children before the first await, and starts closing the debug sessions right after them', async () => {
     const shutdown = await loadShutdown();
     const pending = shutdown('SIGTERM');
-    // Nothing before this point awaits: the ssh children are already stopped.
+    // Nothing before this point awaits: the ssh children are stopped and the debug close has started.
     expect(mocks.terminateActiveSshProcesses).toHaveBeenCalledTimes(1);
+    expect(mocks.shutdownDebugSessions).toHaveBeenCalledTimes(1);
     await pending;
 
     const sshOrder = mocks.terminateActiveSshProcesses.mock.invocationCallOrder[0];
+    const debugOrder = mocks.shutdownDebugSessions.mock.invocationCallOrder[0];
     const bridgeOrder = mocks.cleanupOwnedBridgeSessions.mock.invocationCallOrder[0];
     const lspOrder = mocks.closeLspOnShutdown.mock.invocationCallOrder[0];
-    const debugOrder = mocks.shutdownDebugSessions.mock.invocationCallOrder[0];
-    expect(sshOrder).toBeLessThan(bridgeOrder);
+    expect(sshOrder).toBeLessThan(debugOrder);
+    expect(debugOrder).toBeLessThan(bridgeOrder);
     expect(bridgeOrder).toBeLessThan(lspOrder);
-    expect(lspOrder).toBeLessThan(debugOrder);
     expect(process.exit).toHaveBeenCalledWith(0);
   });
 
@@ -112,6 +113,19 @@ describe('standalone server graceful shutdown', () => {
     expect(mocks.closeLspOnShutdown).toHaveBeenCalledTimes(1);
     expect(mocks.serverClose).toHaveBeenCalledTimes(1);
     expect(process.exit).toHaveBeenCalledWith(0);
+  });
+
+  it('runs the bridge, LSP and server cleanup while shutdownDebugSessions has not settled', async () => {
+    mocks.shutdownDebugSessions.mockReturnValue(new Promise(() => undefined));
+    const shutdown = await loadShutdown();
+    void shutdown('SIGTERM');
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    expect(mocks.cleanupOwnedBridgeSessions).toHaveBeenCalledTimes(1);
+    expect(mocks.closeLspOnShutdown).toHaveBeenCalledTimes(1);
+    expect(mocks.serverClose).toHaveBeenCalledTimes(1);
+    // The exit waits for the debug close, so the forced exit at the deadline is the only way out while it hangs.
+    expect(process.exit).not.toHaveBeenCalled();
   });
 
   it('stops the ssh children again at the forced exit after 5 s', async () => {

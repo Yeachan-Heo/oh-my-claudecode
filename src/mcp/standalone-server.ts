@@ -128,6 +128,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
   } catch {
     // Best-effort — do not block exit
   }
+  // A debug adapter started by the debug tool is a child process too; close it with the server. The close runs
+  // alongside the cleanup below, so its disconnect (up to 2 s) does not take the budget of that cleanup.
+  const debugClosed = shutdownDebugSessions().catch(() => {
+    // Best-effort — do not block exit
+  });
   try {
     await cleanupOwnedBridgeSessions();
   } catch {
@@ -143,13 +148,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   } catch {
     // Best-effort — MCP transport cleanup
   }
-  // A debug adapter started by the debug tool is a child process too; close it with the server. It runs after the
-  // cleanup above: its disconnect can wait up to 2 s, and that wait must not take the budget of the cleanup.
-  try {
-    await shutdownDebugSessions();
-  } catch {
-    // Best-effort — do not block exit
-  }
+  await debugClosed;
   terminateActiveGhProcesses();
   process.exit(0);
 }
