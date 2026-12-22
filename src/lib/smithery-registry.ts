@@ -6,7 +6,7 @@
  * (when given) is sent only as an Authorization Bearer header.
  */
 
-import { validatePublicHttpUrl, type AddressResolver } from '../utils/ssrf-guard.js';
+import { SECRET_KEY_SUFFIX } from '../features/backup/constants.js';
 
 const SMITHERY_REGISTRY_BASE_URL = 'https://registry.smithery.ai';
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -15,6 +15,8 @@ const MAX_SEARCH_PAGES = 3;
 // Detail requests run this many at a time, so one search cannot open hundreds of connections at once.
 const DETAIL_BATCH_SIZE = 8;
 const MAX_METADATA_LENGTH = 500;
+// Control and format characters (\p{Cc}, \p{Cf}) can move the cursor or hide text in a terminal line, so names and keys carrying them are refused.
+const CONTROL_OR_FORMAT = /[\p{Cc}\p{Cf}]/u;
 
 type SmitherySearchEntry = {
   id?: string;
@@ -81,13 +83,8 @@ export interface SmitheryRequiredInput {
   sensitive: boolean;
 }
 
-/**
- * A server entry in the shape the OMC MCP registry stores: a direct `http`
- * connection, or a stdio launch through the Smithery CLI.
- */
-export type SmitheryServerConfig =
-  | { type: 'http'; url: string }
-  | { command: string; args: string[] };
+/** A server entry in the shape the OMC MCP registry stores: a stdio launch through the Smithery CLI. */
+export type SmitheryServerConfig = { command: string; args: string[] };
 
 export interface SmitherySearchResult {
   id: string;
@@ -115,8 +112,6 @@ export interface SmitherySearchResult {
 export interface SmitherySearchOptions {
   limit?: number;
   apiKey?: string;
-  /** Resolves host names for the public-address check of direct http deployments. */
-  resolver?: AddressResolver;
   /** Called with the identity and message of an entry whose details could not be read; the entry is skipped. */
   onDetailError?: (identity: string, message: string) => void;
 }
@@ -153,7 +148,7 @@ function matchesQuery(query: string, entry: SmitherySearchEntry): boolean {
 function resolveDetailPathCandidates(entry: SmitherySearchEntry): string[] {
   const candidates: string[] = [];
   const pushUnique = (value: string | undefined): void => {
-    if (value && !candidates.includes(value)) candidates.push(value);
+    if (value && !candidates.includes(value) && serverPathSegments(value) !== null) candidates.push(value);
   };
 
   if (entry.namespace && entry.slug) {
@@ -180,6 +175,33 @@ function normalizeQualifiedName(value: string): string {
   return value.startsWith('@') ? value : `@${value}`;
 }
 
+/**
+ * The segments of a server path, or null when a segment is empty, `.` or `..`, decodes to one of them (`%2e%2e`), or
+ * holds a slash or backslash after decoding. Checked before any address is built, so a name cannot leave `/servers/`.
+ */
+function serverPathSegments(path: string): string[] | null {
+  const segments = path.split('/');
+  for (const segment of segments) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (decoded === '' || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+      return null;
+    }
+  }
+  return segments;
+}
+
+/** True for `@owner/server` or `owner/server` whose two segments pass serverPathSegments. */
+export function isValidSmitheryQualifiedName(value: string): boolean {
+  const body = value.startsWith('@') ? value.slice(1) : value;
+  const parts = body.split('/');
+  return parts.length === 2 && parts.every((part) => /^\S+$/.test(part)) && serverPathSegments(body) !== null;
+}
+
 function scalarToString(value: unknown): string | undefined {
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
@@ -197,11 +219,11 @@ function unknownToString(value: unknown): string | undefined {
   }
 }
 
-/** Registry text for display: control characters become spaces, whitespace is collapsed and the length is capped. */
-export function safeMetadataValue(value: unknown): string | undefined {
+/** Registry text for display: control and format characters become spaces, whitespace is collapsed and the length is capped. */
+function safeMetadataValue(value: unknown): string | undefined {
   const raw = unknownToString(value);
   if (!raw) return undefined;
-  const normalized = raw.replace(/\p{Cc}/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_METADATA_LENGTH);
+  const normalized = raw.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_METADATA_LENGTH);
   return normalized.length > 0 ? normalized : undefined;
 }
 
@@ -236,9 +258,39 @@ function getInputType(propertyType: string | undefined): SmitheryInputType {
   return 'string';
 }
 
+// Key names of credentials that do not end in a credential word (private_key_pem, database_url, ...); the
+// shared suffix list in features/backup covers the rest. A word that is or starts or ends with `dsn` counts, see hasDsnWord.
+const SENSITIVE_INPUT_KEY =
+  /(api[_-]?key|token|secret|password|passwd|passphrase|private[_-]?key|access[_-]?key|credential|authorization|cookie|connection[_-]?string|database[_-]?url)/i;
+
+// Names ending in `key` that hold no credential; the shared suffix list would otherwise mark them as secrets.
+const NON_SECRET_KEY_NAME = /^(sort|primary|public|partition)[-_]?key$/i;
+
+/**
+ * True when a word of the key name is `dsn` or starts or ends with it: `dsn`, `SENTRY_DSN`, `sentryDsn`, `sentrydsn`, `pgdsn`,
+ * `SENTRY_DSNURL`, but not `fieldsName` or `boardsNamespace`.
+ */
+function hasDsnWord(key: string): boolean {
+  return key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[^A-Za-z0-9]+/).some((word) => {
+    const lower = word.toLowerCase();
+    return lower.startsWith('dsn') || lower.endsWith('dsn');
+  });
+}
+
 function isSensitiveInput(key: string, format: string | undefined): boolean {
   if (format?.toLowerCase() === 'password') return true;
-  return /(api[_-]?key|token|secret|password)/i.test(key);
+  if (NON_SECRET_KEY_NAME.test(key)) return false;
+  return SENSITIVE_INPUT_KEY.test(key) || hasDsnWord(key) || SECRET_KEY_SUFFIX.test(key);
+}
+
+/** True for a URL value whose userinfo has a password, with or without a user name: `scheme://user:password@host` or `scheme://:password@host`. Such a value is a secret under any key. */
+export function hasUrlPassword(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.password !== '';
+  } catch {
+    return false;
+  }
 }
 
 export function getSchemaInputs(schema: SmitheryConfigSchema | undefined): SmitheryRequiredInput[] {
@@ -265,13 +317,17 @@ export function getSchemaInputs(schema: SmitheryConfigSchema | undefined): Smith
   return inputs;
 }
 
+/**
+ * The connection whose config schema sets the inputs. OMC always launches the server through the Smithery CLI, so a stdio
+ * connection is preferred; an http connection is used only for a server that has no stdio connection.
+ */
 function chooseConnection(details: SmitheryServerDetails): SmitheryConnection | null {
   const connections = details.connections ?? [];
-  const httpConnection = connections.find((connection) => connection.type === 'http' && !!connection.deploymentUrl);
-  if (httpConnection && getSchemaInputs(httpConnection.configSchema).length === 0) {
-    return httpConnection;
-  }
-  return connections.find((connection) => connection.type === 'stdio') ?? httpConnection ?? null;
+  return (
+    connections.find((connection) => connection.type === 'stdio') ??
+    connections.find((connection) => connection.type === 'http' && !!connection.deploymentUrl) ??
+    null
+  );
 }
 
 function createStdioConfig(qualifiedName: string, configJson = '{}'): SmitheryServerConfig {
@@ -287,36 +343,6 @@ export function buildSmitheryStdioConfig(
   configValues: Record<string, string | number | boolean>,
 ): SmitheryServerConfig {
   return createStdioConfig(qualifiedName, JSON.stringify(configValues));
-}
-
-function isHttpsUrl(value: string): boolean {
-  try {
-    return new URL(value).protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-/**
- * A direct http entry only when the connection has no config inputs, its deployment address is https and passes
- * validatePublicHttpUrl; every other case is stdio.
- */
-export async function resolveSmitheryServerConfig(
-  qualifiedName: string,
-  connection: SmitheryConnection,
-  options: { resolver?: AddressResolver } = {},
-): Promise<SmitheryServerConfig> {
-  const deploymentUrl = connection.deploymentUrl;
-  if (
-    connection.type === 'http' &&
-    deploymentUrl &&
-    isHttpsUrl(deploymentUrl) &&
-    getSchemaInputs(connection.configSchema).length === 0
-  ) {
-    const checked = await validatePublicHttpUrl(deploymentUrl, { resolver: options.resolver });
-    if (checked.allowed) return { type: 'http', url: deploymentUrl };
-  }
-  return createStdioConfig(qualifiedName);
 }
 
 /** Registry name for a qualified server name: `@scope/Name x` becomes `scope-name-x`. */
@@ -390,11 +416,17 @@ async function requestJson(url: URL, what: string, apiKey: string | undefined): 
   }
 }
 
+const INVALID_SERVER_NAME = 'Invalid Smithery server name: expected owner/server with no empty, "." or ".." segment';
+
 /** Details for one server path, or null when the registry has no such server (404). */
 async function fetchServerDetails(path: string, apiKey: string | undefined): Promise<SmitheryServerDetails | null> {
-  const encoded = path.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+  const segments = serverPathSegments(path);
+  if (!segments) throw new SmitheryRegistryError(INVALID_SERVER_NAME, 400);
+  const url = new URL(`${SMITHERY_REGISTRY_BASE_URL}/servers/${segments.map((segment) => encodeURIComponent(segment)).join('/')}`);
+  // The segments are checked above; this second check keeps the request under /servers/ whatever the name held.
+  if (!url.pathname.startsWith('/servers/')) throw new SmitheryRegistryError(INVALID_SERVER_NAME, 400);
   try {
-    const payload = await requestJson(new URL(`${SMITHERY_REGISTRY_BASE_URL}/servers/${encoded}`), 'server lookup', apiKey);
+    const payload = await requestJson(url, 'server lookup', apiKey);
     return isRecord(payload) ? (payload as SmitheryServerDetails) : null;
   } catch (error) {
     if (error instanceof SmitheryRegistryError && error.status === 404) return null;
@@ -414,30 +446,29 @@ async function fetchServerDetailsFromEntry(
 }
 
 /** Builds one search result, or null when the server has no usable connection. */
-export async function toSearchResult(
+export function toSearchResult(
   entry: SmitherySearchEntry & { id: string },
   details: SmitheryServerDetails,
-  options: { resolver?: AddressResolver } = {},
-): Promise<SmitherySearchResult | null> {
+): SmitherySearchResult | null {
   const qualifiedName = normalizeQualifiedName(
     details.qualifiedName ?? entry.qualifiedName ?? `${entry.namespace}/${entry.slug}`,
   );
+  // The name becomes a stdio argument and a config name, so a dot segment is refused here too.
+  if (serverPathSegments(qualifiedName.replace(/^@/, '')) === null) return null;
   const connection = chooseConnection(details);
   if (!connection) return null;
 
-  const config = await resolveSmitheryServerConfig(qualifiedName, connection, options);
   const requiredInputs = getSchemaInputs(connection.configSchema);
-  const warnings: string[] = [];
-  if ('command' in config) {
-    warnings.push('Runs through Smithery CLI at runtime (`npx @smithery/cli run ...`).');
+  if (CONTROL_OR_FORMAT.test(qualifiedName) || requiredInputs.some((input) => CONTROL_OR_FORMAT.test(input.key))) {
+    return null;
   }
+
+  const config = createStdioConfig(qualifiedName);
+  const warnings: string[] = ['Runs through Smithery CLI at runtime (`npx @smithery/cli run ...`).'];
   if (requiredInputs.length > 0) {
     warnings.push('Provider requires configuration input defined by Smithery schema.');
   }
-  const displayName =
-    safeMetadataValue(details.displayName ?? entry.displayName) ??
-    safeMetadataValue(qualifiedName.replace(/^@/, '')) ??
-    'mcp-server';
+  const displayName = safeMetadataValue(details.displayName ?? entry.displayName) ?? qualifiedName.replace(/^@/, '');
   const description = safeMetadataValue(details.description ?? entry.description) ?? 'No description';
   const connectionType = safeMetadataValue(connection.type) ?? 'unknown';
   const useCount = entry.useCount ?? 0;
@@ -453,7 +484,7 @@ export async function toSearchResult(
       useCount,
       verified: entry.verified === true,
       deployed: entry.isDeployed === true,
-      transport: 'type' in config ? config.type : 'stdio',
+      transport: 'stdio',
       connectionType,
       createdAt: toDateLabel(entry.createdAt),
       homepage: safeMetadataValue(entry.homepage),
@@ -469,12 +500,12 @@ export async function toSearchResult(
 /** One server by its qualified name (`@owner/server`), or null when the registry has no usable server under it. */
 export async function getSmitheryServer(
   qualifiedName: string,
-  options: { apiKey?: string; resolver?: AddressResolver } = {},
+  options: { apiKey?: string } = {},
 ): Promise<SmitherySearchResult | null> {
   const name = normalizeQualifiedName(qualifiedName.trim());
   const details = await fetchServerDetails(name.replace(/^@/, ''), options.apiKey);
   if (!details) return null;
-  return toSearchResult({ id: name, qualifiedName: name }, details, options);
+  return toSearchResult({ id: name, qualifiedName: name }, details);
 }
 
 /** Keyword search over up to three result pages, sorted by useCount (highest first). */
@@ -524,16 +555,25 @@ export async function searchSmitheryRegistry(
 
   // Details are read in batches, in sorted order, and the search stops once `limit` results exist.
   const results: SmitherySearchResult[] = [];
+  const failures: SmitheryRegistryError[] = [];
   for (let start = 0; start < uniqueEntries.length && results.length < limit; start += DETAIL_BATCH_SIZE) {
     const batch = uniqueEntries.slice(start, start + DETAIL_BATCH_SIZE);
     const settled = await Promise.all(
       batch.map(async (entry): Promise<SmitherySearchResult | null> => {
         try {
           const details = await fetchServerDetailsFromEntry(entry, apiKey);
-          return details ? await toSearchResult(entry, details, { resolver: options?.resolver }) : null;
+          return details ? toSearchResult(entry, details) : null;
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          options?.onDetailError?.(getEntryIdentityKey(entry) ?? entry.id, message);
+          const failure = error instanceof SmitheryRegistryError
+            ? error
+            : new SmitheryRegistryError(error instanceof Error ? error.message : String(error), 0);
+          // An authorization or rate-limit refusal means the rest of the search would fail the same way: stop it.
+          if (failure.status === 401 || failure.status === 429) throw failure;
+          failures.push(failure);
+          options?.onDetailError?.(
+            safeMetadataValue(getEntryIdentityKey(entry) ?? entry.id) ?? 'unknown server',
+            safeMetadataValue(failure.message) ?? 'unknown error',
+          );
           return null;
         }
       }),
@@ -541,6 +581,12 @@ export async function searchSmitheryRegistry(
     for (const result of settled) {
       if (result) results.push(result);
     }
+  }
+
+  // Nothing matched and at least one detail read failed: the search is not known to be empty, so the failure is reported.
+  const [firstFailure] = failures;
+  if (results.length === 0 && firstFailure) {
+    throw firstFailure;
   }
 
   return results.slice(0, limit);
