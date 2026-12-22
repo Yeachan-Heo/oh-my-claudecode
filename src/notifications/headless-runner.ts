@@ -13,6 +13,18 @@ import { atomicWriteJsonSync } from "../lib/atomic-write.js";
 
 export const DEFAULT_ALLOWED_TOOLS: readonly string[] = ["Read", "Grep", "Glob"];
 
+/** A tool as `--tools` names it: a plain name, with no pattern and no list separator. */
+export const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
+
+/** Built-in tools that read files. They get one rule over the run directory, never a bare name. */
+const FILE_READ_TOOLS: ReadonlySet<string> = new Set(["Read", "Grep", "Glob"]);
+const RUN_DIRECTORY_READS = "Read(./**)";
+
+/** The `--allowedTools` value: reads only inside the run directory, every other tool by its name. */
+function permissionRules(tools: readonly string[]): string {
+  return [...new Set(tools.map((tool) => (FILE_READ_TOOLS.has(tool) ? RUN_DIRECTORY_READS : tool)))].join(",");
+}
+
 const CLAUDE_TIMEOUT_MS = 300_000;
 const CLAUDE_MAX_BUFFER = 1024 * 1024;
 const ERROR_DETAIL_LIMIT = 600;
@@ -27,7 +39,7 @@ export interface HeadlessRunOptions {
   sessionsFile: string;
   /** The Claude Code command: `claude` in production, a stub in tests */
   claudeCommand: string;
-  /** Tools the run may use without asking. Widened only by configuration. */
+  /** Tools the run may use without asking, by name. Read, Grep and Glob read only inside `cwd`. Widened only by configuration. */
   allowedTools?: readonly string[];
   /** Aborting kills the run. An aborted run records no session and forgets none. */
   signal?: AbortSignal;
@@ -49,12 +61,13 @@ interface SessionRecord {
  * first run leaves no record and the next event starts over with a new uuid. A resumed session whose run fails is
  * forgotten too: the next event starts a new session instead of retrying one that may no longer exist.
  *
- * Throws before any run for an unreadable sessions file or a tool name that is empty or contains a comma.
+ * Throws before any run for an unreadable sessions file or a tool entry that is not a plain tool name: a pattern such as
+ * Bash(git log:*) is refused, because `--tools` takes names only.
  */
 export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRunResult> {
   const tools = options.allowedTools ?? DEFAULT_ALLOWED_TOOLS;
   for (const tool of tools) {
-    if (tool.length === 0 || tool.includes(",")) throw new Error(`headless runner: invalid tool name ${JSON.stringify(tool)}`);
+    if (!TOOL_NAME.test(tool)) throw new Error(`headless runner: invalid tool name ${JSON.stringify(tool)}`);
   }
 
   const cwd = resolve(options.cwd);
@@ -70,7 +83,7 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
     "--tools",
     toolList,
     "--allowedTools",
-    toolList,
+    permissionRules(tools),
     "--permission-mode",
     "dontAsk",
     "--permission-prompts",

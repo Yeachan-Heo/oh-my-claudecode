@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { delimiter } from "path";
+import { mkdirSync, writeFileSync } from "fs";
+import { delimiter, join } from "path";
 import { channelsCommand } from "../commands/channels.js";
+import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 import { createGithubFixture, githubComment, githubThread, type GithubFixture } from "../../notifications/__tests__/platforms/github-fixtures.js";
 
 let fx: GithubFixture;
@@ -18,6 +20,11 @@ beforeEach(() => {
   process.env.OMC_HOME = fx.dir;
   process.env.OMC_CHANNEL_GITHUB = "1";
   process.exitCode = undefined;
+  // A channel that has run before: connected long before the fixtures, and the issue they name.
+  fx.setFixture("repos/acme/app/issues/12", { id: 1012, title: "Issue", body: "", user: { login: "alice", type: "User" }, created_at: "2026-12-19T00:00:00Z" });
+  const stateDir = join(getGlobalOmcStateRoot(), "channels", "github", "omcbot");
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(stateDir, "poll.json"), JSON.stringify({ connectedAt: "2000-01-01T00:00:00.000Z", cursor: null, seen: [] }));
 });
 
 afterEach(() => {
@@ -78,7 +85,17 @@ describe("omc channels github", () => {
     await channelsCommand().parseAsync(["github", "--bot", "omcbot", "--allow", "alice", "--allowed-tools", "Read", "--once"], { from: "user" });
 
     expect(fx.claudeCalls()).toHaveLength(1);
-    expect(fx.claudeCalls()[0]).toEqual(expect.arrayContaining(["--tools", "Read", "--allowedTools", "Read"]));
+    expect(fx.claudeCalls()[0]).toEqual(expect.arrayContaining(["--tools", "Read", "--allowedTools", "Read(./**)"]));
+  });
+
+  it("refuses an --allowed-tools entry that is a pattern, before gh is called", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await channelsCommand().parseAsync(["github", "--bot", "omcbot", "--allowed-tools", "Bash(git log:*)", "--once"], { from: "user" });
+
+    expect(errors).toHaveBeenCalledWith('--allowed-tools takes tool names, not patterns: "Bash(git log:*)"');
+    expect(process.exitCode).toBe(1);
+    expect(fx.ghCalls()).toEqual([]);
   });
 
   it("refuses a bot login that GitHub would not accept", async () => {

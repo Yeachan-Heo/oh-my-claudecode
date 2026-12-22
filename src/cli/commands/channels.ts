@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'child_process';
 import { Command } from 'commander';
-import { DEFAULT_ALLOWED_TOOLS } from '../../notifications/headless-runner.js';
+import { DEFAULT_ALLOWED_TOOLS, TOOL_NAME } from '../../notifications/headless-runner.js';
 import { pollGithubOnce, runGithubChannel, type GithubChannelOptions } from '../../notifications/platforms/github.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
 
@@ -33,7 +33,7 @@ export function channelsCommand(): Command {
     .description('Answer GitHub mentions, review requests and assignments with one headless Claude run per route')
     .requiredOption('--bot <login>', 'GitHub login the bot answers to; a request names it as @<login>')
     .option('--allow <logins>', 'comma-separated logins whose requests are answered (default: none)', '')
-    .option('--allowed-tools <list>', 'comma-separated tools a run may use without asking', DEFAULT_ALLOWED_TOOLS.join(','))
+    .option('--allowed-tools <list>', 'comma-separated tool names a run may use without asking; Read, Grep and Glob read only the run directory', DEFAULT_ALLOWED_TOOLS.join(','))
     .option('--interval <seconds>', 'seconds between polls', '60')
     .option('--once', 'poll once, print the decisions as JSON and exit')
     .action((options: GithubCommandOptions) => runGithub(options));
@@ -71,6 +71,11 @@ async function runGithub(options: GithubCommandOptions): Promise<void> {
   const tools = splitList(options.allowedTools);
   if (tools.length === 0) {
     fail('--allowed-tools needs at least one tool');
+    return;
+  }
+  const badTool = tools.find((tool) => !TOOL_NAME.test(tool));
+  if (badTool !== undefined) {
+    fail(`--allowed-tools takes tool names, not patterns: ${JSON.stringify(badTool)}`);
     return;
   }
   const seconds = Number(options.interval);

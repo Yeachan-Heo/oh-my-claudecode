@@ -88,7 +88,7 @@ describe("headless runner", () => {
       "--tools",
       "Read,Grep,Glob",
       "--allowedTools",
-      "Read,Grep,Glob",
+      "Read(./**)",
       "--permission-mode",
       "dontAsk",
       "--permission-prompts",
@@ -114,7 +114,7 @@ describe("headless runner", () => {
       "--tools",
       "Read,Grep,Glob",
       "--allowedTools",
-      "Read,Grep,Glob",
+      "Read(./**)",
       "--permission-mode",
       "dontAsk",
       "--permission-prompts",
@@ -167,11 +167,12 @@ describe("headless runner", () => {
   it("passes only the tools it is given, comma-joined, to --tools and --allowedTools", async () => {
     await runHeadlessTurn({ ...options, allowedTools: ["Read", "Edit"] });
 
-    expect(calls()[0]).toEqual(expect.arrayContaining(["--tools", "Read,Edit", "--allowedTools", "Read,Edit"]));
+    expect(calls()[0]).toEqual(expect.arrayContaining(["--tools", "Read,Edit", "--allowedTools", "Read(./**),Edit"]));
   });
 
-  it("refuses a tool name that would split into two tools", () => {
+  it("refuses a tool entry that is not a plain tool name, so a pattern or a list never reaches --tools", () => {
     expect(() => runHeadlessTurn({ ...options, allowedTools: ["Read,Bash"] })).toThrow();
+    expect(() => runHeadlessTurn({ ...options, allowedTools: ["Bash(git log:*)"] })).toThrow();
     expect(() => runHeadlessTurn({ ...options, allowedTools: [""] })).toThrow();
     expect(calls()).toEqual([]);
   });
