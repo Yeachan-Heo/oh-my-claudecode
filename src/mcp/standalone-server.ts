@@ -24,10 +24,10 @@ import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
-import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
@@ -41,8 +41,8 @@ type StandaloneCallToolRequestRegistrar = (
   handler: StandaloneCallToolHandler,
 ) => void;
 
-// Opt-in groups add one instructions line each; the default server sends no instructions.
-const instructions = optInInstructions(process.env);
+// Opt-in groups with a registered tool add one index line naming them; the default server sends no instructions.
+const instructions = optInInstructions(getEnabledTools(process.env.OMC_DISABLE_TOOLS));
 // The ssh group changes its tool description while the server runs (the host list), so it declares listChanged.
 const sshGroupEnabled = isToolGroupEnabled(
   TOOL_CATEGORIES.SSH,
