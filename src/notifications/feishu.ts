@@ -258,14 +258,16 @@ export async function replyText(options: {
   parentMessageId: string;
   text: string;
   token: string;
+  /** Idempotency key: Lark does not send a second message with the same key */
+  uuid?: string;
 }): Promise<string | undefined> {
-  const { domain, parentMessageId, text, token } = options;
+  const { domain, parentMessageId, text, token, uuid } = options;
   const body = await callFeishu(
     `${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages/${encodeURIComponent(parentMessageId)}/reply`,
     {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ msg_type: "text", content: JSON.stringify({ text }) }),
+      body: JSON.stringify({ msg_type: "text", content: JSON.stringify({ text }), uuid }),
     },
   );
   const messageId = (body.data as { message_id?: unknown } | undefined)?.message_id;
@@ -347,9 +349,15 @@ export interface DocComment {
   comment_id: string;
   user_id?: string;
   reply_list?: { replies?: DocCommentReply[] };
+  /** True when the replies of the comment go past the first page; `page_token` reads the next one */
+  has_more?: boolean;
+  page_token?: string;
 }
 
-/** All comments of one document, following the pages. `fileType` is the Drive type, for example "docx". */
+/**
+ * All comments of one document, following the pages, and the replies of each comment past its first page.
+ * `fileType` is the Drive type, for example "docx".
+ */
 export async function listDocComments(options: {
   domain: FeishuDomain;
   token: string;
@@ -370,6 +378,20 @@ export async function listDocComments(options: {
     comments.push(...(data.items ?? []));
     pageToken = data.has_more === true ? data.page_token : undefined;
   } while (pageToken);
+  for (const comment of comments) {
+    let replyPage = comment.has_more === true ? comment.page_token : undefined;
+    const replies = ((comment.reply_list ??= {}).replies ??= []);
+    while (replyPage !== undefined) {
+      const params = new URLSearchParams({ file_type: fileType, page_size: String(PAGE_SIZE), page_token: replyPage });
+      const body = await callFeishu(
+        `${FEISHU_BASE_URL[domain]}/open-apis/drive/v1/files/${encodeURIComponent(fileToken)}/comments/${encodeURIComponent(comment.comment_id)}/replies?${params}`,
+        { method: "GET", headers: { Authorization: `Bearer ${token}` } },
+      );
+      const data = (body.data ?? {}) as { items?: DocCommentReply[]; has_more?: boolean; page_token?: string };
+      replies.push(...(data.items ?? []));
+      replyPage = data.has_more === true ? data.page_token : undefined;
+    }
+  }
   return comments;
 }
 

@@ -1,10 +1,11 @@
 /**
  * Comments of cloud documents as inbox events of kind "doc_comment". Every reply of a comment is one event, keyed by its
- * reply id, so a repeated read adds nothing. Only replies by an authorized open_id are taken.
+ * reply id, so a repeated read adds nothing. Only replies by an authorized open_id are taken. The event keeps the id of
+ * its comment, which `docs reply` answers.
  */
 
 import { listDocComments, replyDocComment, type DocComment, type DocCommentReply, type FeishuDomain } from "./feishu.js";
-import { captureItem, type CapturedLarkEvent } from "./lark-inbox.js";
+import { advanceItem, captureItem, markProcessing, readItem, type CapturedLarkEvent, type LarkInboxItem } from "./lark-inbox.js";
 
 function replyText(reply: DocCommentReply): string {
   return (reply.content?.elements ?? []).map((element) => element.text_run?.text ?? "").join("");
@@ -33,6 +34,7 @@ export function docCommentEvents(options: {
         senderId,
         text: replyText(reply),
         createTimeMs: Number(reply.create_time ?? 0) * 1000,
+        commentId: comment.comment_id,
       });
     }
   }
@@ -59,7 +61,7 @@ export async function syncDocComments(options: {
 
 /**
  * Adds a reply to a comment and reads the comment back. `verified` is true only when the reply id is found in the
- * comment's replies.
+ * comment's replies. A failed readback keeps the reply id and says why, so the caller never sends the reply again.
  */
 export async function replyDocCommentVerified(options: {
   domain: FeishuDomain;
@@ -68,14 +70,56 @@ export async function replyDocCommentVerified(options: {
   fileType: string;
   commentId: string;
   text: string;
-}): Promise<{ replyId: string; verified: boolean }> {
+}): Promise<{ replyId: string; verified: boolean; readbackError?: string }> {
   const replyId = await replyDocComment(options);
   if (replyId === undefined) throw new Error("Lark did not return the id of the comment reply");
-  const comments = await listDocComments(options);
-  const verified = comments.some(
-    (comment) =>
-      comment.comment_id === options.commentId &&
-      (comment.reply_list?.replies ?? []).some((reply) => reply.reply_id === replyId),
-  );
-  return { replyId, verified };
+  try {
+    const comments = await listDocComments(options);
+    const verified = comments.some(
+      (comment) =>
+        comment.comment_id === options.commentId &&
+        (comment.reply_list?.replies ?? []).some((reply) => reply.reply_id === replyId),
+    );
+    return { replyId, verified };
+  } catch (error) {
+    return { replyId, verified: false, readbackError: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Replies to the comment of a doc_comment item. The item moves captured -> processing -> replied and becomes acked once
+ * the reply reads back. An item whose reply was sent but not verified stays replied, and a second reply to it is refused.
+ */
+export async function replyDocItem(options: {
+  stateDir: string;
+  route: string;
+  messageId: string;
+  domain: FeishuDomain;
+  token: string;
+  fileType: string;
+  text: string;
+}): Promise<LarkInboxItem> {
+  const { stateDir, route, messageId, domain, token, fileType, text } = options;
+  const existing = readItem(stateDir, route, messageId);
+  if (existing === null) throw new Error(`no inbox item ${messageId} on route ${route}`);
+  if (existing.kind !== "doc_comment" || existing.commentId === undefined) {
+    throw new Error(`inbox item ${messageId} is a ${existing.kind}; only doc_comment items get a comment reply`);
+  }
+  const item = existing.state === "captured" ? markProcessing(stateDir, route, messageId) : existing;
+  if (item.state !== "processing") throw new Error(`inbox item ${messageId} is ${item.state}; reply needs processing`);
+
+  const result = await replyDocCommentVerified({
+    domain,
+    token,
+    fileToken: item.chatId,
+    fileType,
+    commentId: existing.commentId,
+    text,
+  });
+  advanceItem(stateDir, route, messageId, "processing", "replied", { replyMessageId: result.replyId });
+  if (!result.verified) {
+    const why = result.readbackError === undefined ? "" : `: ${result.readbackError}`;
+    throw new Error(`the reply ${result.replyId} to comment ${existing.commentId} did not read back${why}; the item stays replied`);
+  }
+  return advanceItem(stateDir, route, messageId, "replied", "acked");
 }

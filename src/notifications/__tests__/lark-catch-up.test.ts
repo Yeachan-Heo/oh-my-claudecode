@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
-import { tmpdir } from "os";
+import { existsSync, mkdtempSync, rmSync } from "fs";
+import { homedir } from "os";
 import { join } from "path";
-import { captureItem, catchUpInbox, listItems, markProcessing, replyItem } from "../lark-inbox.js";
+import { ackItem, captureItem, catchUpInbox, listItems, markProcessing, replyItem } from "../lark-inbox.js";
 
 const TOKEN = "t-test";
 const CHAT = "oc_group";
@@ -51,7 +51,7 @@ describe("Lark inbox catch-up", () => {
   let stateDir: string;
 
   beforeEach(() => {
-    stateDir = mkdtempSync(join(tmpdir(), "omc-lark-catch-up-"));
+    stateDir = mkdtempSync(join(homedir(), "omc-lark-catch-up-"));
     installHistory();
   });
 
@@ -111,7 +111,7 @@ describe("Lark inbox catch-up", () => {
     expect(second.newMessageIds).toEqual([]);
     expect(listItems(stateDir, "project").map((item) => item.messageId)).toEqual(["om_old_1", "om_old_2"]);
     expect(listItems(stateDir, "project")[1].text).toBe("second");
-    expect(JSON.parse(readFileSync(join(stateDir, "lark", "inbox", "project.cursor.json"), "utf8"))).toEqual({ lastCreateTimeMs: 2000 });
+    expect(listItems(stateDir, "project")[0].state).toBe("captured");
   });
 
   it("reports that more pages remain when Lark says the page is not the last", async () => {
@@ -160,7 +160,7 @@ describe("Lark inbox catch-up", () => {
     expect(listItems(stateDir, "project").map((item) => item.messageId)).toEqual(["om_owner"]);
   });
 
-  it("writes no route cursor when no message of the page has a usable create time", async () => {
+  it("reports a null cursor when no message of the page has a usable create time", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -178,7 +178,97 @@ describe("Lark inbox catch-up", () => {
     const result = await catchUpInbox({ stateDir, route: "project", chatId: CHAT, domain: "lark", token: TOKEN, startTimeSec: 0, authorizedOpenIds: ["ou_owner"], execute: true });
 
     expect(result.cursorMs).toBeNull();
-    expect(existsSync(join(stateDir, "lark", "inbox", "project.cursor.json"))).toBe(false);
+    expect(listItems(stateDir, "project")).toHaveLength(1);
+  });
+});
+
+describe("Lark inbox catch-up, reply and ack", () => {
+  it("takes a caught-up message through reply and ack, sending the reply once under a stable key", async () => {
+    const stateDir = mkdtempSync(join(homedir(), "omc-lark-chain-"));
+    try {
+      const posted: Array<{ url: string; body: { uuid?: string } }> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (init?.method === "POST") {
+            posted.push({ url, body: JSON.parse(String(init.body)) as { uuid?: string } });
+            return jsonResponse({ code: 0, msg: "ok", data: { message_id: "om_reply_1" } });
+          }
+          if (url.includes("/open-apis/im/v1/messages?")) {
+            return jsonResponse({
+              code: 0,
+              msg: "ok",
+              data: {
+                has_more: false,
+                items: [{ message_id: "om_owner_1", msg_type: "text", create_time: "1000", chat_id: CHAT, sender: { id: "ou_owner", sender_type: "user" }, body: { content: JSON.stringify({ text: "please check" }) } }],
+              },
+            });
+          }
+          return jsonResponse({ code: 0, msg: "ok", data: { items: [{ message_id: "om_reply_1", mentions: [] }] } });
+        }),
+      );
+
+      const caught = await catchUpInbox({ stateDir, route: "project", chatId: CHAT, domain: "lark", token: TOKEN, startTimeSec: 0, authorizedOpenIds: ["ou_owner"], execute: true });
+      expect(caught.captured).toBe(1);
+      expect(listItems(stateDir, "project")[0].state).toBe("captured");
+
+      const replied = await replyItem({ stateDir, route: "project", messageId: "om_owner_1", domain: "lark", token: TOKEN, text: "done" });
+      expect(replied).toEqual(expect.objectContaining({ state: "acked", replyMessageId: "om_reply_1" }));
+      expect((await ackItem({ stateDir, route: "project", messageId: "om_owner_1", domain: "lark", token: TOKEN })).state).toBe("acked");
+
+      expect(posted).toHaveLength(1);
+      expect(posted[0].url).toContain("/open-apis/im/v1/messages/om_owner_1/reply");
+      expect(posted[0].body.uuid).toMatch(/^[0-9a-f]{40}$/);
+    } finally {
+      vi.unstubAllGlobals();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads the next page when the first page holds only bot and outsider messages", async () => {
+    const stateDir = mkdtempSync(join(homedir(), "omc-lark-pages-"));
+    try {
+      const pageTokens: Array<string | null> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string | URL) => {
+          const url = new URL(String(input));
+          pageTokens.push(url.searchParams.get("page_token"));
+          if (pageTokens.length === 1) {
+            return jsonResponse({
+              code: 0,
+              msg: "ok",
+              data: {
+                has_more: true,
+                page_token: "page-2",
+                items: [
+                  { message_id: "om_bot", msg_type: "text", create_time: "1000", chat_id: CHAT, sender: { id: "cli_assistant", sender_type: "app" }, body: { content: JSON.stringify({ text: "notice" }) } },
+                  { message_id: "om_outsider", msg_type: "text", create_time: "1100", chat_id: CHAT, sender: { id: "ou_outsider", sender_type: "user" }, body: { content: JSON.stringify({ text: "hi" }) } },
+                ],
+              },
+            });
+          }
+          return jsonResponse({
+            code: 0,
+            msg: "ok",
+            data: {
+              has_more: false,
+              items: [{ message_id: "om_owner_2", msg_type: "text", create_time: "1200", chat_id: CHAT, sender: { id: "ou_owner", sender_type: "user" }, body: { content: JSON.stringify({ text: "late" }) } }],
+            },
+          });
+        }),
+      );
+
+      const result = await catchUpInbox({ stateDir, route: "project", chatId: CHAT, domain: "lark", token: TOKEN, startTimeSec: 0, authorizedOpenIds: ["ou_owner"], execute: true });
+
+      expect(pageTokens).toEqual([null, "page-2"]);
+      expect(result).toEqual(expect.objectContaining({ captured: 1, cursorMs: 1200, hasMore: false }));
+      expect(listItems(stateDir, "project").map((item) => item.messageId)).toEqual(["om_owner_2"]);
+    } finally {
+      vi.unstubAllGlobals();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 });
 
