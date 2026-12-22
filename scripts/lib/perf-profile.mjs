@@ -8,6 +8,8 @@
 // an argv array for the caller to run; summarizeProfile reads parsed JSON.
 
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
+const { maskSpecific } = createRequire(import.meta.url)('../provider/lib/redact.cjs');
 
 export class PerformanceInputError extends Error {}
 
@@ -637,19 +639,40 @@ export function retainerReport(text, className, { depth = RETAINER_DEPTH } = {})
   return { class: className, samples };
 }
 
-const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
-const SECRET_TEXT = /\b((?:sk|pk|ghp|gho|ghu|ghs|ghr|github_pat|xox[abposr]|AKIA|ASIA)[-_])[A-Za-z0-9_-]{8,}/g;
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
 const DISPLAY_TEXT_CAP = 200;
 
 /**
- * Makes a name from a heap snapshot safe for text output: control and bidi
- * characters are escaped, token-shaped values are masked, and the result is capped.
+ * Masks credential-shaped values in a heap snapshot string with the patterns of
+ * scripts/provider/lib/redact.cjs. The match runs on the text without control,
+ * zero-width and bidi characters, so one of them in front of a token or inside it
+ * cannot split the token. Text without a credential shape is returned unchanged.
+ */
+function maskHeapText(value) {
+  const raw = String(value);
+  const plain = raw.replace(UNSAFE_TEXT, '');
+  const masked = maskSpecific(plain);
+  return masked === plain ? raw : masked;
+}
+
+/**
+ * Makes a name from a heap snapshot safe for text output: credential-shaped values
+ * are masked first, then control and bidi characters are escaped, then the result is capped.
  * Snapshot strings can come from untrusted code, so they are never printed raw.
  */
 function printableName(value) {
-  const escaped = String(value).replace(UNSAFE_TEXT, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
-  const masked = escaped.replace(SECRET_TEXT, '$1***');
-  return masked.length > DISPLAY_TEXT_CAP ? `${masked.slice(0, DISPLAY_TEXT_CAP)}...` : masked;
+  const escaped = maskHeapText(value).replace(UNSAFE_TEXT, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return escaped.length > DISPLAY_TEXT_CAP ? `${escaped.slice(0, DISPLAY_TEXT_CAP)}...` : escaped;
+}
+
+/** The --json result with the masking of text output applied to every string in it. */
+export function maskHeapResult(value) {
+  if (typeof value === 'string') return maskHeapText(value);
+  if (Array.isArray(value)) return value.map(maskHeapResult);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskHeapResult(item)]));
+  }
+  return value;
 }
 
 function formatTable(header, rows) {
