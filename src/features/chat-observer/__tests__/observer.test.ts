@@ -306,6 +306,78 @@ describe('history read of a source', () => {
   });
 });
 
+describe('history read reaches the caught-up point', () => {
+  it('hands over every quiet window at the caught-up, past the live queue limit, before the run turns live', async () => {
+    let now = T0 + 60 * 60_000;
+    const handled: ChatWindow[] = [];
+    let allHanded!: () => void;
+    const done = new Promise<void>(resolve => {
+      allHanded = resolve;
+    });
+    const observer = new ChatObserver({
+      sourceId: 'slack',
+      windows: DEFAULT_WINDOW_OPTIONS,
+      includeDirect: false,
+      onlyChats: [],
+      handle: async window => {
+        handled.push(window);
+        if (handled.length === 25) allHanded();
+      },
+      log: () => {},
+      now: () => now,
+    });
+    const source: ChatSource = {
+      id: 'slack',
+      start: async (onEvent, onCaughtUp) => {
+        for (let i = 0; i < 25; i += 1) onEvent(event({ id: `m${i}`, ts: T0 + i, thread: `root-${i}` }));
+        onCaughtUp?.();
+        await Promise.race([done, new Promise(resolve => setTimeout(resolve, 2_000))]);
+      },
+      stop: async () => {},
+    };
+    await runSource(source, observer, { replay: true, tickMs: 1 });
+    expect(handled).toHaveLength(25);
+  });
+
+  it('keeps the history hand-over of a window still open at the caught-up, so the live limit does not refuse it', async () => {
+    let now = T0 + 60_000;
+    const handled: ChatWindow[] = [];
+    const logs: string[] = [];
+    let allHanded!: () => void;
+    const done = new Promise<void>(resolve => {
+      allHanded = resolve;
+    });
+    const observer = new ChatObserver({
+      sourceId: 'slack',
+      windows: DEFAULT_WINDOW_OPTIONS,
+      includeDirect: false,
+      onlyChats: [],
+      handle: async window => {
+        handled.push(window);
+        if (handled.length === 21) allHanded();
+      },
+      log: message => logs.push(message),
+      now: () => now,
+    });
+    const source: ChatSource = {
+      id: 'slack',
+      start: async (onEvent, onCaughtUp) => {
+        // Recent by the wall clock, so its window is still open at the caught-up.
+        onEvent(event({ id: 'h1', ts: T0, chatId: 'chat-h', chatName: 'History' }));
+        onCaughtUp?.();
+        // Twenty live windows fill the live limit; the history window is handed over in the same tick, before them.
+        for (let i = 0; i < 20; i += 1) onEvent(event({ id: `l${i}`, ts: now, chatId: `chat-${i}`, chatName: `Chat ${i}` }));
+        now = T0 + 60 * 60_000;
+        await Promise.race([done, new Promise(resolve => setTimeout(resolve, 2_000))]);
+      },
+      stop: async () => {},
+    };
+    await runSource(source, observer, { replay: true, tickMs: 1 });
+    expect(handled).toHaveLength(21);
+    expect(logs.filter(message => message.includes('queue is full'))).toEqual([]);
+  });
+});
+
 describe('model call failures and masking', () => {
   it('throws with the reason when the model call failed, instead of taking the window for NONE', async () => {
     const run = async () => ({ code: 1, signal: null, stdout: '', stderr: 'Not logged in', timedOut: false, error: null });

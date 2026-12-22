@@ -129,6 +129,16 @@ export class WindowCollector {
     return handed;
   }
 
+  /** The keys of the chats and threads that have an open window. */
+  openKeys(): string[] {
+    return [...this.states].filter(([, state]) => state.open !== null).map(([key]) => key);
+  }
+
+  /** Whether the chat or thread has an open window. */
+  isOpen(key: string): boolean {
+    return Boolean(this.states.get(key)?.open);
+  }
+
   private stateOf(key: string): ChatState {
     let state = this.states.get(key);
     if (!state) {

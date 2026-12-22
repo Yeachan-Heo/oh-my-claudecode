@@ -52,6 +52,8 @@ export class ChatObserver {
   private pumping = false;
   private idleWaiters: Array<() => void> = [];
   private abandonedCount = 0;
+  /** Keys of the chats and threads whose open window was opened by a history read: handed over as a history read too. */
+  private readonly historyKeys = new Set<string>();
 
   constructor(private readonly options: ChatObserverOptions) {
     this.collector = new WindowCollector(options.windows);
@@ -74,6 +76,9 @@ export class ChatObserver {
       return;
     }
     if (this.options.onlyChats.length > 0 && !this.options.onlyChats.includes(event.chatId)) return;
+    const key = windowKey(event);
+    // A live event that finds no open window starts a live window, even where a history window was closed by an unsend.
+    if (!this.deliveryOf(run).replay && !this.collector.isOpen(key)) this.historyKeys.delete(key);
     this.enqueue(this.collector.add(event, now), now, this.deliveryOf(run));
   }
 
@@ -90,6 +95,16 @@ export class ChatObserver {
   tickKey(key: string, now: number, run: RunOptions = {}): void {
     this.lastSeen = now;
     this.enqueue(this.collector.tickKey(key, now), now, this.deliveryOf(run));
+  }
+
+  /**
+   * Called once a history read has delivered its history. The windows quiet on the wall clock are handed over now, as
+   * history reads. The windows still open stay open, and their later hand-over is a history read too, so the live queue
+   * limit does not refuse them.
+   */
+  catchUp(run: RunOptions): void {
+    this.tick(this.clock(), run);
+    for (const key of this.collector.openKeys()) this.historyKeys.add(key);
   }
 
   /** Hand over every open window, for a clean shutdown. */
@@ -112,7 +127,10 @@ export class ChatObserver {
 
   private enqueue(windows: ChatWindow[], now: number, delivery: Delivery): void {
     if (windows.length === 0) return;
-    for (const window of windows) this.queue.push(window, now, delivery);
+    for (const window of windows) {
+      const historic = this.historyKeys.delete(window.key);
+      this.queue.push(window, now, { replay: delivery.replay || historic, onStored: delivery.onStored });
+    }
     this.kick();
   }
 
@@ -162,8 +180,9 @@ export class ChatObserver {
 /**
  * Runs a source until it stops (Ctrl+C or SIGTERM stops it). A live run checks the open windows every few seconds on
  * the wall clock. A history run (`replay`) takes the clock from each event instead, so a backfill closes its windows
- * as the chat did; when the source reports that its history is read (the `onCaughtUp` callback), the run becomes live
- * and the wall clock takes over, so a quiet chat is still handed over. The windows still open at the end are handed over once.
+ * as the chat did; when the source reports that its history is read (the `onCaughtUp` callback), the quiet windows are
+ * handed over as history (see ChatObserver.catchUp), the run becomes live and the wall clock takes over. The windows still
+ * open at the end are handed over once.
  */
 export async function runSource(source: ChatSource, observer: ChatObserver, run: RunOptions = {}): Promise<void> {
   let history = run.replay === true;
@@ -186,6 +205,7 @@ export async function runSource(source: ChatSource, observer: ChatObserver, run:
   };
   try {
     await source.start(deliver, () => {
+      if (history) observer.catchUp(run);
       history = false;
     });
   } finally {
@@ -200,7 +220,9 @@ export async function runSource(source: ChatSource, observer: ChatObserver, run:
 /** Replays events in file order: the clock is the event time, and every window closes as the chat would close it. */
 export async function replayEvents(events: ChatEvent[], observer: ChatObserver): Promise<void> {
   for (const event of events) {
-    observer.tickKey(windowKey(event), event.ts);
+    // A message outside a thread closes every window the file has moved past; a thread reply closes only its own window.
+    if (event.thread === undefined) observer.tick(event.ts);
+    else observer.tickKey(windowKey(event), event.ts);
     observer.accept(event, event.ts);
   }
   observer.drain();
