@@ -438,8 +438,9 @@ export async function notify(
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
     // a pane: a chat reply to it would otherwise be typed into that shell.
+    // A series that failed after some parts went out still registers those parts, so a reply to them reaches the session.
     if (
-      result.anySuccess &&
+      result.results.some((r) => replyMessageIds(r).length > 0) &&
       payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {

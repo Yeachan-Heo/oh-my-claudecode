@@ -127,6 +127,7 @@ describe("files past the limit are reported", () => {
       const parts = await renderInboundParts(files, {
         inboxDir: join(dir, "inbox"),
         maxBytes: 1024,
+        maxVoiceChars: 500,
         transcribe: async () => "",
       });
 
@@ -153,7 +154,7 @@ describe("a web page is not saved as a file", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>sign in</html>", { status: 200, headers: { "content-type": "text/html; charset=utf-8" } })));
     try {
       const files = discordInboundFiles([{ id: "1", filename: "photo.jpg", url: "https://cdn.example/photo.jpg", content_type: "image/jpeg" }]);
-      const parts = await renderInboundParts(files, { inboxDir: join(dir, "inbox"), maxBytes: 1024, transcribe: async () => "" });
+      const parts = await renderInboundParts(files, { inboxDir: join(dir, "inbox"), maxBytes: 1024, maxVoiceChars: 500, transcribe: async () => "" });
 
       expect(parts).toEqual(["[attachment: unavailable]"]);
       expect(existsSync(join(dir, "inbox", "photo.jpg"))).toBe(false);

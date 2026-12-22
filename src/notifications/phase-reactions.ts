@@ -125,6 +125,11 @@ export interface FollowOptions {
   progressPath: string;
   /** Rows written before this time (ms since the epoch) belong to earlier turns and are skipped. */
   since: number;
+  /**
+   * False for a reply written into a turn already running (an answer to AskUserQuestion, or /stop): its rows are that
+   * turn's rows, with no start row first. Default true.
+   */
+  awaitStart?: boolean;
   /** Receives the phase of each row that has one, in the order the rows were written. */
   setPhase: (phase: Phase) => void;
   /** How often the file is read. Default 300 ms. */
@@ -142,14 +147,14 @@ export const POINTER_WAIT_MS = 30_000;
 /**
  * Reads the progress file of a turn and reports the phase of each row of the turn, in file order. The turn's rows
  * start at its start row written at or after `since`: rows before it belong to an earlier turn and are not taken.
- * The follow ends at the end, error or interrupt row, or when the file has not grown for `idleTimeoutMs`. A long turn
+ * The follow ends at the end, error or interrupt row, at the start row of the next turn, or when the file has not grown for `idleTimeoutMs`. A long turn
  * that keeps writing rows is followed to its end. Returns the function that ends the follow early.
  */
 export function followTurnPhases(options: FollowOptions): () => void {
   const idleMs = options.idleTimeoutMs ?? FOLLOW_IDLE_MS;
   let offset = 0;
   let partial = "";
-  let started = false;
+  let started = options.awaitStart === false;
   let stopped = false;
   let lastActivity = Date.now();
   const stop = (): void => {
@@ -171,11 +176,17 @@ export function followTurnPhases(options: FollowOptions): () => void {
     for (const line of lines) {
       const row = parseRow(line);
       if (row === null || !isSinceTurn(row, options.since)) continue;
-      if (!started) {
-        // Rows of an earlier turn that is still running can follow `since`; they wait for this turn's start row.
-        if (row.kind === "start") started = true;
+      if (row.kind === "start") {
+        // A start row after this turn's own start: the turn ended without an end, error or interrupt row, and the next turn began.
+        if (started) {
+          stop();
+          return;
+        }
+        started = true;
         continue;
       }
+      // Rows of an earlier turn that is still running can follow `since`; they wait for this turn's start row.
+      if (!started) continue;
       const phase = phaseOfRow(row);
       if (phase !== null) options.setPhase(phase);
       if (TURN_END_KINDS.has(row.kind)) {

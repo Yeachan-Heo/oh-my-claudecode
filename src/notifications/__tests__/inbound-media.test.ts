@@ -29,6 +29,7 @@ afterEach(() => {
 const options = (maxBytes: number = 20 * MB) => ({
   inboxDir: inbox,
   maxBytes,
+  maxVoiceChars: 500,
   transcribe: async () => "",
 });
 
@@ -108,7 +109,7 @@ describe("renderInboundParts", () => {
     expect(existsSync(join(inbox, "broken.png"))).toBe(false);
   });
 
-  it("takes at most INBOUND_MAX_FILES files", async () => {
+  it("keeps INBOUND_MAX_FILES files and says how many it skipped", async () => {
     const files: InboundFile[] = Array.from({ length: INBOUND_MAX_FILES + 2 }, (_, index) => ({
       name: `f${index}.txt`,
       download: async (dest: string) => writeFileSync(dest, "x"),
@@ -116,7 +117,17 @@ describe("renderInboundParts", () => {
 
     const parts = await renderInboundParts(files, options());
 
-    expect(parts).toHaveLength(INBOUND_MAX_FILES);
+    expect(parts).toHaveLength(INBOUND_MAX_FILES + 1);
+    expect(parts[parts.length - 1]).toBe("[attachment: skipped 2]");
+  });
+
+  it("cuts a voice transcript to maxVoiceChars", async () => {
+    const parts = await renderInboundParts(
+      [{ name: "long.ogg", mime: "audio/ogg", download: async (dest) => writeFileSync(dest, "x") }],
+      { ...options(), transcribe: async () => "w".repeat(2000) },
+    );
+
+    expect(parts).toEqual([`[voice] ${"w".repeat(500)}`]);
   });
 });
 
@@ -147,7 +158,7 @@ describe("discordInboundFiles", () => {
 });
 
 describe("slackInboundFiles", () => {
-  it("downloads Slack files with the bot token and takes at most 8 of them", async () => {
+  it("downloads Slack files with the bot token and maps every one of them", async () => {
     const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(Buffer.from("SLACK")));
     vi.stubGlobal("fetch", fetchMock);
     const files = Array.from({ length: 10 }, (_, index) => ({
@@ -160,7 +171,7 @@ describe("slackInboundFiles", () => {
 
     const mapped = slackInboundFiles(files, "xoxb-test");
 
-    expect(mapped).toHaveLength(8);
+    expect(mapped).toHaveLength(10);
     await mapped[0].download(join(inbox, "n0.txt"), 20 * MB);
     const init = fetchMock.mock.calls[0][1] as { headers: Record<string, string> };
     expect(init.headers.Authorization).toBe("Bearer xoxb-test");

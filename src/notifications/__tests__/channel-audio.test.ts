@@ -89,6 +89,7 @@ describe("renderInboundParts with audio", () => {
       {
         inboxDir: inbox,
         maxBytes: 20 * 1024 * 1024,
+        maxVoiceChars: 500,
         transcribe: async (audioPath: string) => {
           expect(existsSync(audioPath)).toBe(true);
           return stt.text;
@@ -104,7 +105,7 @@ describe("renderInboundParts with audio", () => {
     stt.text = "";
     const parts = await inbound.renderInboundParts(
       [{ name: "quiet.mp3", mime: "audio/mpeg", download: async (dest) => writeFileSync(dest, "x") }],
-      { inboxDir: join(home, "inbox-quiet"), maxBytes: 1024, transcribe: async () => "" },
+      { inboxDir: join(home, "inbox-quiet"), maxBytes: 1024, maxVoiceChars: 500, transcribe: async () => "" },
     );
 
     expect(parts).toEqual([]);

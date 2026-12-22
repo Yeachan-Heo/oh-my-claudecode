@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ReplyListenerDaemonConfig, ReplyListenerState } from "../reply-listener.js";
 import type { SessionMapping } from "../session-registry.js";
+import { reactionEmoji } from "../phase-reactions.js";
 
 // One fake Telegram endpoint. getUpdates returns the queued batches; getFile and the file download serve the bytes;
 // sendMessage succeeds. Every request is recorded.
@@ -56,6 +57,8 @@ vi.mock("https", async () => {
           const file = Object.values(telegram.files).find((entry) => entry.filePath === filePath);
           if (!file) return answer(callback, 404, Buffer.alloc(0));
           answer(callback, 200, file.body);
+        } else if (path.includes("/reactions.")) {
+          answer(callback, 200, json({ ok: true }));
         } else if (path.includes("/setMessageReaction")) {
           answer(callback, 200, json({ ok: true, result: true }));
         } else if (path.includes("/sendMessage")) {
@@ -74,6 +77,12 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
   capturePaneContent: () => "$ ready",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
+}));
+
+const mockTmuxExec = vi.fn((_args: string[], _options?: unknown) => "");
+vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../cli/tmux-utils.js")>()),
+  tmuxExec: (args: string[], options?: unknown) => mockTmuxExec(args, options),
 }));
 
 const TOKEN = "123456:ABC_def-GHI";
@@ -281,6 +290,150 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  /**
+   * The hook side of a turn that an injected reply reaches without starting one (an AskUserQuestion answer, or /stop):
+   * the pointer and the rows are written when the first key goes to the pane.
+   */
+  function rowsOnKeys(progress: string, rows: Array<Record<string, unknown>>): void {
+    mockTmuxExec.mockImplementationOnce(() => {
+      mkdirSync(join(home, "state", "channel-stream"), { recursive: true });
+      writeFileSync(pointerFile(), JSON.stringify({ progressPath: progress }));
+      const at = new Date().toISOString();
+      writeFileSync(progress, `${rows.map((row) => JSON.stringify({ ts: at, ...row })).join("\n")}\n`);
+      return "";
+    });
+  }
+
+  /** Answers `content` from an authorized user to the Discord message `refId`, registered with `event`. Returns the reaction requests. */
+  async function answerOnDiscord(
+    refId: string,
+    event: "ask-user-question" | "session-idle",
+    content: string,
+    expected: number,
+  ): Promise<string[]> {
+    rmSync(pointerFile(), { force: true });
+    registry.registerMessage({
+      platform: "discord-bot",
+      messageId: refId,
+      sessionId: "s1",
+      tmuxPaneId: "%42",
+      tmuxSessionName: "main",
+      event,
+      askUserQuestionOptionCount: 0,
+      createdAt: new Date().toISOString(),
+      projectPath: project,
+    } satisfies SessionMapping);
+    const messages = [
+      { id: `r-${refId}`, author: { id: "u1", username: "ala" }, content, message_reference: { message_id: refId }, attachments: [] },
+    ];
+    const calls: Array<{ method: string; url: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: { method?: string }) => {
+        calls.push({ method: init?.method ?? "GET", url });
+        const body = url.endsWith("/messages?limit=10") ? messages : {};
+        return { ok: true, status: 200, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body) } as unknown as Response;
+      }),
+    );
+    try {
+      const config = { ...daemonConfig(), discordBotToken: "bot-token", discordChannelId: "C1", authorizedDiscordUserIds: ["u1"] };
+      await reply.pollDiscord(config, daemonState(), new reply.RateLimiter(60));
+      const reactions = () =>
+        calls
+          .filter((call) => call.url.includes("/reactions/"))
+          .map((call) => `${call.method} ${decodeURIComponent(call.url.split("/reactions/")[1].replace("/@me", ""))}`);
+      await waitUntil(() => reactions().length >= expected);
+      return reactions();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+
+  it("shows the phases of an AskUserQuestion answer, which enters the running turn, and ends on the check mark", async () => {
+    rowsOnKeys(join(home, "progress-ask.jsonl"), [{ kind: "tool", tool: "Read" }, { kind: "end" }]);
+
+    expect(await answerOnDiscord("d-89", "ask-user-question", "2", 5)).toEqual(["PUT 📥", "DELETE 📥", "PUT 👀", "DELETE 👀", "PUT ✅"]);
+  });
+
+  it("shows /stop as Stopped in place of the injection confirmation", async () => {
+    process.env.OMC_REPLY_STOP = "1";
+    try {
+      rowsOnKeys(join(home, "progress-stop.jsonl"), [{ kind: "interrupt" }]);
+
+      expect(await answerOnDiscord("d-90", "session-idle", "/stop", 3)).toEqual([
+        "PUT 📥",
+        "DELETE 📥",
+        `PUT ${reactionEmoji("discord-bot", "stopped")}`,
+      ]);
+    } finally {
+      delete process.env.OMC_REPLY_STOP;
+    }
+  });
+
+  it("shows the phases of a reply taken through the ingress queue with OMC_CHANNELS_OPS=1", async () => {
+    process.env.OMC_CHANNELS_OPS = "1";
+    try {
+      rmSync(pointerFile(), { force: true });
+      turnStartsOnInjection(join(home, "progress-ops.jsonl"), ["Read", "Edit"], "end");
+      telegram.batches.push([
+        { update_id: 19, message: { message_id: 919, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: "go on" } },
+      ]);
+
+      await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+      await reply.drainIngressQueue(daemonConfig(), daemonState());
+      const reactions = () => telegram.requests.filter((request) => request.path.includes("/setMessageReaction"));
+      await waitUntil(() => reactions().length >= 2);
+
+      expect(reactions().map((request) => JSON.parse(request.body).reaction[0].emoji)).toEqual(["👀", "👌"]);
+    } finally {
+      delete process.env.OMC_CHANNELS_OPS;
+    }
+  });
+
+  it("shows the phases of a Slack reply's turn with Slack reactions", async () => {
+    const progress = join(home, "progress-slack.jsonl");
+    rmSync(pointerFile(), { force: true });
+    mkdirSync(join(home, "state", "channel-stream"), { recursive: true });
+    writeFileSync(pointerFile(), JSON.stringify({ progressPath: progress }));
+    const injectedAt = Date.now();
+    const at = new Date().toISOString();
+    writeFileSync(
+      progress,
+      [{ kind: "start" }, { kind: "tool", tool: "Read" }, { kind: "end" }].map((row) => JSON.stringify({ ts: at, ...row })).join("\n") + "\n",
+    );
+    const mapping = {
+      platform: "slack-bot",
+      messageId: "1700.1",
+      sessionId: "s1",
+      tmuxPaneId: "%42",
+      tmuxSessionName: "main",
+      event: "session-idle",
+      createdAt: at,
+      projectPath: project,
+    } satisfies SessionMapping;
+
+    reply.followPhaseReactions(
+      { ...daemonConfig(), slackBotToken: "xoxb-test", slackChannelId: "C2" },
+      "slack-bot",
+      "1700.1",
+      mapping,
+      injectedAt,
+      "go on",
+    );
+    const slackReactions = () =>
+      telegram.requests
+        .filter((request) => request.path.includes("/reactions."))
+        .map((request) => `${request.path.split("/").pop()} ${request.body.match(/inbox_tray|eyes|white_check_mark/)?.[0]}`);
+    await waitUntil(() => slackReactions().length >= 4);
+
+    expect(slackReactions()).toEqual([
+      "reactions.remove inbox_tray",
+      "reactions.add eyes",
+      "reactions.remove eyes",
+      "reactions.add white_check_mark",
+    ]);
   });
 });
 

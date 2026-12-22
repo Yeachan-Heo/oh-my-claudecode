@@ -48,6 +48,8 @@ export interface InboundOptions {
   inboxDir: string;
   /** Largest file taken, in bytes. */
   maxBytes: number;
+  /** Longest transcript kept, in characters; a longer transcript is cut. The file paths are never cut. */
+  maxVoiceChars: number;
   /** Turns a downloaded audio file into its text; empty when nothing was said. Rejects when it cannot. */
   transcribe(audioPath: string): Promise<string>;
 }
@@ -96,7 +98,7 @@ async function transcribeInbound(file: InboundFile, options: InboundOptions): Pr
     const audioPath = join(workDir, `audio${extname(safeFileName(file.name)).toLowerCase()}`);
     await file.download(audioPath, options.maxBytes);
     const text = await options.transcribe(audioPath);
-    return text === "" ? [] : [`[voice] ${text}`];
+    return text === "" ? [] : [`[voice] ${text.slice(0, options.maxVoiceChars)}`];
   } catch {
     return ["[voice: unavailable]"];
   } finally {
