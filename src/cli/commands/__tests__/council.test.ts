@@ -71,7 +71,7 @@ describe('omc council command: option mapping and the dry-run summary', () => {
     await councilCommand().parseAsync(
       [
         'run', 'Should the cache ship?',
-        '--goal', 'review', '--depth', 'standard', '--members', '3',
+        '--goal', 'review', '--depth', 'deep', '--members', '5',
         '--persona', 'verifier', '--providers', 'codex,gemini', '--max-calls', '5', '--dry-run',
       ],
       { from: 'user' },
@@ -81,13 +81,18 @@ describe('omc council command: option mapping and the dry-run summary', () => {
     const request = JSON.parse(readFileSync(join(runDir, 'request.json'), 'utf8'));
     expect(request).toMatchObject({
       mode: 'council',
-      roster: ['codex', 'gemini', 'codex'],
-      panel: { goal: 'review', depth: 'standard', quorumMin: 2, personas: ['verifier', 'advisor', 'advisor'] },
+      roster: ['codex', 'gemini', 'codex', 'gemini', 'codex'],
+      panel: {
+        goal: 'review',
+        depth: 'deep',
+        quorumMin: 2,
+        personas: ['verifier', 'advisor', 'advisor', 'advisor', 'advisor'],
+      },
     });
     const preflight = JSON.parse(readFileSync(join(runDir, 'preflight.json'), 'utf8'));
-    // Three advice, three critique, one chair and one ratification by the verifier.
-    expect(preflight).toMatchObject({ goal: 'review', depth: 'standard', members: 3, maxCalls: 5, totalCalls: 8, exceeded: true });
-    expect(preflight.seats.map((seat: { provider: string }) => seat.provider)).toEqual(['codex', 'gemini', 'codex']);
+    // Five advice, five critique, five revision, one chair and one ratification by the verifier.
+    expect(preflight).toMatchObject({ goal: 'review', depth: 'deep', members: 5, maxCalls: 5, totalCalls: 17, exceeded: true });
+    expect(preflight.seats.map((seat: { provider: string }) => seat.provider)).toEqual(['codex', 'gemini', 'codex', 'gemini', 'codex']);
     expect(JSON.parse(readFileSync(join(runDir, 'summary.json'), 'utf8')).status).toBe('dry-run');
   });
 
@@ -134,7 +139,7 @@ describe('omc council command: option mapping and the dry-run summary', () => {
 
     const { out } = captureConsole();
     await councilCommand().parseAsync(
-      ['run', 'Should the cache ship?', '--mode', 'debate', '--rounds', '2', '--critique', 'blinded', '--words', '150'],
+      ['run', 'Should the cache ship?', '--mode', 'debate', '--rounds', '3', '--critique', 'blinded', '--words', '150'],
       { from: 'user' },
     );
     expect(process.exitCode).toBe(0);
@@ -143,7 +148,7 @@ describe('omc council command: option mapping and the dry-run summary', () => {
     expect(request).toMatchObject({
       mode: 'debate',
       roster: ['codex', 'gemini'],
-      debate: { rounds: 2, style: 'quick', critique: 'blinded', words: 150 },
+      debate: { rounds: 3, style: 'quick', critique: 'blinded', words: 150 },
     });
     expect((await waitCouncilRun({ runDir, timeoutSec: 60, pollMs: 100 })).exitCode).toBe(0);
     const summary = JSON.parse(readFileSync(join(runDir, 'summary.json'), 'utf8'));
