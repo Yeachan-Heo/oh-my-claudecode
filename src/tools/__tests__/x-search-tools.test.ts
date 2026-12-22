@@ -2,7 +2,7 @@
  * The x_search tool (OMC_ENABLE_TOOLS=x with an xAI key): argument checks, the call to the xAI client and the degraded
  * flag. The client is replaced by a fake, so no request leaves the test and no real key is used.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { callXSearch } from '../x-read/client.js';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { xSearchPayload, xSearchTools } from '../x-search-tools.js';
@@ -127,6 +127,8 @@ describe('handler', () => {
     expect(result.isError).toBeFalsy();
     expect(text).toContain('"answer": "Answer text"');
     expect(text).toContain('"degraded": false');
+    expect(text).toContain('--- UNTRUSTED CLI RESPONSE (x_search:x) ---');
+    expect(text).toContain('--- END UNTRUSTED CLI RESPONSE ---');
   });
 
   it('is an error when the final answer is empty, and says so', async () => {
@@ -213,5 +215,43 @@ describe('x_search argument checks', () => {
 
   it('does not tell the model to put from:handle into the query', () => {
     expect(xSearchTools[0].description).not.toContain('from:handle');
+  });
+});
+
+describe('callXSearch timeout', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps a call with a 180 s timeout open past 60 s, and gives up at 180 s', async () => {
+    vi.useFakeTimers();
+    vi.stubEnv('OMC_X_API_KEY', 'test-key');
+    // A fetch that never answers: it fails only when its signal aborts.
+    vi.stubGlobal(
+      'fetch',
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    );
+    const real = await vi.importActual<typeof import('../x-read/client.js')>('../x-read/client.js');
+    let outcome: string | undefined;
+    const pending = real
+      .callXSearch({ input: 'q', tools: [], model: 'grok-test', timeoutMs: 180_000 })
+      .then(
+        () => {
+          outcome = 'resolved';
+        },
+        (error: Error) => {
+          outcome = error.message;
+        },
+      );
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(outcome).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await pending;
+    expect(outcome).toBe('xAI did not answer within 180 s');
   });
 });
