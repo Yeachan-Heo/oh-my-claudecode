@@ -2078,6 +2078,25 @@ describe('PR fleet recovery of interrupted effects', () => {
     expect(() => listFleetPrs(ctxAt(runner, T0), PR_REPO)).toThrow(message);
   });
 
+  it('does not put omc:needs-human back when a sweep finds a stop whose label a person removed after a failed comment', () => {
+    const fake = fakeGh(() => T0);
+    recordFleetRound(ctxAt(fake.runner, T0), { repo: PR_REPO, pr: 12, round: 1, verdict: 'failed' });
+    recordFleetRound(ctxAt(fake.runner, T0), { repo: PR_REPO, pr: 12, round: 2, verdict: 'failed' });
+    expect(() =>
+      recordFleetRound(ctxAt(failWhere(withListing(fake), isComment), T0), { repo: PR_REPO, pr: 12, round: 3, verdict: 'failed' }),
+    ).toThrow(/gh pr comment failed/);
+    expect(registry()).toMatchObject({ escalationApplied: false, labelApplied: true, needsHumanAt: iso(T0) });
+    // A person removes omc:needs-human by hand: the stop is rearmed, so the sweep must not add the label back.
+    fake.labels.get(12)?.delete(FLEET_NEEDS_HUMAN_LABEL);
+    const addsBefore = fake.calls.filter(isAddNeeds).length;
+
+    sweepFleetPrs(ctxAt(withListing(fake), T0 + 4 * DAY), PR_REPO);
+
+    expect(fake.calls.filter(isAddNeeds)).toHaveLength(addsBefore);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    expect(registry()).toMatchObject({ escalationApplied: false, needsHumanAt: null });
+  });
+
   it('fails the sweep without touching labels when a later listing page errors', () => {
     const fake = fakeGh(() => T0);
     stop(fake.runner, 12, T0);

@@ -458,25 +458,7 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
       // The other root may have added the label but lost its comment: finish that escalation here.
       return adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted, true);
     }
-    if (stored && stored.needsHumanAt !== null && !labels.has(FLEET_NEEDS_HUMAN_LABEL)) {
-      // A stop whose comment is on GitHub but whose label is gone was rearmed elsewhere: this registry follows.
-      // A stop that never reached GitHub keeps its record, so the failed label or comment still gets its retry.
-      const evidence = latestEscalationCommentAt(ctx, input.repo, input.pr);
-      // Only a comment written for this stop is evidence of a rearm: an older generation's marker is not. An imported
-      // stop dates its notification by GitHub's clock; a local one can only be compared with its own stop time.
-      const stopMark = Date.parse(stored.notifiedAt ?? stored.needsHumanAt);
-      const since = stopMark - COMMENT_CLOCK_TOLERANCE_MS;
-      // A label this root applied and that is now gone was removed by a rearm, notification or not.
-      let rearmed = stored.labelApplied === true || (evidence !== null && evidence >= since);
-      if (!rearmed) {
-        // The registry write acknowledging the label add can fail after the label landed. GitHub's timeline then
-        // still records the add followed by the rearm's removal, which proves the stop was handled elsewhere.
-        rearmed = labelWasRemovedSince(ctx, input.repo, input.pr, since);
-      }
-      if (rearmed) {
-        storeRearmed(ctx, key, stored, ctx.now);
-      }
-    }
+    if (stored) followRemoteRearm(ctx, key, stored, labels);
     if (!stored) {
       ensureFleetLabels(ctx, input.repo);
       editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
@@ -974,7 +956,11 @@ function finishPendingStops(ctx: FleetContext, repo: string, outcomes: SweepOutc
         const current = readFleetState(ctx.stateDir).prs[key];
         if (current?.rearmPending === true) finishRearmIntent(ctx, key, current);
         const next = readFleetState(ctx.stateDir).prs[key];
-        if (next && next.needsHumanAt !== null && next.escalationApplied === false) applyEscalation(ctx, key, next, true);
+        // A stop whose label a person removed was rearmed: putting the label back would undo that rearm.
+        if (next && next.needsHumanAt !== null && next.escalationApplied === false
+          && !followRemoteRearm(ctx, key, next, readPrLabels(ctx, entry.repo, entry.pr))) {
+          applyEscalation(ctx, key, next, true);
+        }
       }, lockTimeoutMs);
     } catch (error) {
       if (!(error instanceof FleetError)) throw error;
@@ -982,6 +968,31 @@ function finishPendingStops(ctx: FleetContext, repo: string, outcomes: SweepOutc
     }
   }
   return held;
+}
+
+/**
+ * Follows a rearm that a person or another state root made: a stop whose label is gone was rearmed when this root applied
+ * the label, when GitHub shows a comment written for the stop, or when GitHub's timeline removed the label after it.
+ * A stop that never reached GitHub keeps its record, so its failed label or comment still gets its retry.
+ * Returns true when the rearm was stored.
+ */
+function followRemoteRearm(ctx: FleetContext, key: string, stored: FleetEntry, labels: ReadonlySet<string>): boolean {
+  if (stored.needsHumanAt === null || labels.has(FLEET_NEEDS_HUMAN_LABEL)) return false;
+  const evidence = latestEscalationCommentAt(ctx, stored.repo, stored.pr);
+  // Only a comment written for this stop is evidence of a rearm: an older generation's marker is not. An imported
+  // stop dates its notification by GitHub's clock; a local one can only be compared with its own stop time.
+  const stopMark = Date.parse(stored.notifiedAt ?? stored.needsHumanAt);
+  const since = stopMark - COMMENT_CLOCK_TOLERANCE_MS;
+  // A label this root applied and that is now gone was removed by a rearm, notification or not.
+  let rearmed = stored.labelApplied === true || (evidence !== null && evidence >= since);
+  if (!rearmed) {
+    // The registry write acknowledging the label add can fail after the label landed. GitHub's timeline then
+    // still records the add followed by the rearm's removal, which proves the stop was handled elsewhere.
+    rearmed = labelWasRemovedSince(ctx, stored.repo, stored.pr, since);
+  }
+  if (!rearmed) return false;
+  storeRearmed(ctx, key, stored, ctx.now);
+  return true;
 }
 
 /** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
