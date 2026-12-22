@@ -280,6 +280,19 @@ describe("concurrent retry", () => {
     expect(await (await sendWithKey(base, secret, "retry-1")).json()).toMatchObject({ success: true, message_id: "12" });
     expect(telegram).toHaveBeenCalledTimes(2);
   });
+
+  it("sends again after the sender throws for the same key, and does not keep the rejected send", async () => {
+    const telegram = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("platform unreachable"))
+      .mockResolvedValueOnce({ platform: "telegram", success: true, messageId: "13" });
+    const senders = { telegram, discord: vi.fn(), slack: vi.fn() } as unknown as ConnectorSenders;
+    const { base } = await start({ enrollToken: "tok", senders });
+    const { secret } = (await (await enroll(base, "tok")).json()) as { secret: string };
+    expect((await sendWithKey(base, secret, "throw-1")).status).toBe(500);
+    expect(await (await sendWithKey(base, secret, "throw-1")).json()).toMatchObject({ success: true, message_id: "13" });
+    expect(telegram).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("inbound", () => {
