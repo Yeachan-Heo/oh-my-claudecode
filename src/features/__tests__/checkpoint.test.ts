@@ -343,6 +343,33 @@ describe("snapshots seeded from the real index", () => {
     expect(git(dir, ["status", "--porcelain"])).toBe("");
   });
 
+  it.skipIf(process.platform === "win32")("reads exclusion names literally under any inherited pathspec environment", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "leave-out"));
+    writeFileSync(join(dir, "leave-out", "private.txt"), "private\n");
+    git(dir, ["add", "leave-out"]);
+    commit(dir, "add excluded tracked path");
+    writeFileSync(join(dir, "a*b"), "pattern\n");
+    writeFileSync(join(dir, "aXb"), "kept\n");
+    writeFileSync(join(dir, "Secret.txt"), "kept\n");
+    for (const name of ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"]) {
+      const previous = process.env[name];
+      process.env[name] = "1";
+      try {
+        const id = createCheckpoint(dir, `inherited ${name}`, { exclude: ["leave-out", "a*b", "secret.txt"] });
+        const files = checkpointFiles(dir, id);
+        expect(files).toContain("base.txt");
+        expect(files).toContain("aXb");
+        expect(files).toContain("Secret.txt");
+        expect(files).not.toContain("leave-out/private.txt");
+        expect(files).not.toContain("a*b");
+      } finally {
+        if (previous === undefined) delete process.env[name];
+        else process.env[name] = previous;
+      }
+    }
+  });
+
   it("keeps a submodule that is not checked out", () => {
     const dir = makeRepo();
     // As after a clone without --recurse-submodules: a gitlink and an empty directory.

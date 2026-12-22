@@ -200,6 +200,66 @@ describe('local_worktree sandbox provider', () => {
     expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);
     expect(provider.list().branches).toEqual([]);
   });
+  it('cleans a nested branch after an outer destroy across state-root settings', () => {
+    const stateParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-cross-root-branch-'));
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const outer = provider.fork(snapshot.snapshot_id);
+      process.env.OMC_STATE_DIR = stateParent;
+      const nestedProvider = createLocalWorktreeProvider(outer.location);
+      const nestedSnapshot = nestedProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const nestedBranch = nestedProvider.fork(nestedSnapshot.snapshot_id);
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+
+      expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+      expect(nestedProvider.destroy(nestedBranch.branch_isolation_id)).toBe(true);
+      expect(existsSync(nestedBranch.location)).toBe(false);
+      expect(git(repo, ['worktree', 'list', '--porcelain', '-z'])).not.toContain(nestedBranch.location);
+      expect(nestedProvider.release(nestedSnapshot.snapshot_id)).toBe(true);
+      expect(provider.release(snapshot.snapshot_id)).toBe(true);
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      rmSync(stateParent, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('releases a cross-root nested snapshot when the process cwd was inside the removed checkout', () => {
+    const stateParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-cross-root-cwd-'));
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    const originalCwd = process.cwd();
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const outer = provider.fork(snapshot.snapshot_id);
+      process.env.OMC_STATE_DIR = stateParent;
+      const nestedProvider = createLocalWorktreeProvider(outer.location);
+      const nestedSnapshot = nestedProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+
+      process.chdir(outer.location);
+      expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+      expect(nestedProvider.release(nestedSnapshot.snapshot_id)).toBe(true);
+      process.chdir(originalCwd);
+      expect(provider.release(snapshot.snapshot_id)).toBe(true);
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+    } finally {
+      try {
+        process.chdir(originalCwd);
+      } catch {
+        // Already restored.
+      }
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      rmSync(stateParent, { recursive: true, force: true });
+    }
+  });
+
   it('refuses to destroy a branch whose location is a link to another checkout', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });

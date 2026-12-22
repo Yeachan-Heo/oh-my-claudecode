@@ -69,6 +69,18 @@ function git(args: readonly string[], options: GitOptions = {}): string {
   return gitBytes(args, options).toString("utf8").trim();
 }
 
+/**
+ * The environment for the calls that take exclusion names. An inherited GIT_LITERAL_PATHSPECS turns the `:(exclude)`
+ * magic into plain text, and GIT_ICASE_PATHSPECS matches a name against its case variants, which no magic overrides, so
+ * both are dropped here. GIT_GLOB_PATHSPECS and GIT_NOGLOB_PATHSPECS stay: the `:(literal)` magic on each name overrides them.
+ */
+function exclusionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const scoped = { ...env };
+  delete scoped.GIT_LITERAL_PATHSPECS;
+  delete scoped.GIT_ICASE_PATHSPECS;
+  return scoped;
+}
+
 /** Whether the repository uses a sparse checkout, whose cone refuses a staged path outside it. */
 function isSparseCheckout(toplevel: string): boolean {
   try {
@@ -214,17 +226,20 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
     // the excludes the ignore rules do not already cover need it, and only those can be visited and trip the staging.
     const exclusions = (exclude ?? [])
       .filter((path) => !isIgnored(toplevel, path))
-      .map((path) => `:(exclude)${path}`);
+      .map((path) => `:(exclude,literal)${path}`);
     git(["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...(exclusions.length > 0 ? [".", ...exclusions] : [])], {
       cwd: toplevel,
-      env: tmpIndexEnv,
+      env: exclusionEnv(tmpIndexEnv),
     });
     if (sparse) restoreSkippedEntries(toplevel, tmpIndexEnv);
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
     // by name.
     if (exclude && exclude.length > 0) {
-      const excluded = gitBytes(["ls-files", "-z", "--", ...exclude], { cwd: toplevel, env: tmpIndexEnv });
+      const excluded = gitBytes(["ls-files", "-z", "--", ...exclude.map((path) => `:(literal)${path}`)], {
+        cwd: toplevel,
+        env: exclusionEnv(tmpIndexEnv),
+      });
       if (excluded.length > 0) {
         gitBytes(["update-index", "--force-remove", "-z", "--stdin"], { cwd: toplevel, env: tmpIndexEnv, input: excluded });
       }
