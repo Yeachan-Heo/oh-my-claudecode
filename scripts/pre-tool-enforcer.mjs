@@ -3215,9 +3215,13 @@ const PATCH_UNDO_TOOL = /(^|__)apply_patch_undo$/;
 // the path, as it is for the parser, so the guard and the writer resolve the same text.
 const PATCH_HEADERS = ['*** Add File:', '*** Update File:', '*** Delete File:', '*** Move to:'];
 
-/** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
+// The resolve tool of the opt-in conflict group (src/tools/conflict-tools.ts) writes the file named in its `path` argument, which
+// it resolves from the working directory. It is not in PATCH_WRITE_TOOL: that pattern takes the paths from the git root.
+const CONFLICT_WRITE_TOOL = /(^|__)conflict_resolve$/;
+
+/** Every write tool the guards below check: the built-in writers, the patch and text tools, and conflict_resolve of the opt-in groups. */
 function isWriteTool(toolName) {
-  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName);
+  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName) || CONFLICT_WRITE_TOOL.test(toolName);
 }
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';

@@ -61,10 +61,17 @@ function unknownScope(project: string): never {
   throw new Error(`Unknown project scope: ${project} (use current or all)`);
 }
 
+// The transcripts of the current project, found the way `omc session search` finds them: the worktree root, and also the
+// directory the command runs in when it is below the root (Claude Code keeps a session under the encoded name of that directory).
+function currentProjectTargets(workingDirectory: string) {
+  const root = resolveToWorktreeRoot(workingDirectory);
+  return buildCurrentProjectTargets(root, workingDirectory === root ? [root] : [root, workingDirectory]);
+}
+
 // Transcript files of the scope, one per session. The scope is the current project (default) or all projects.
 export function listSessionTranscripts(scope: TranscriptScope): SessionTranscriptRef[] {
   const targets = scope.project === undefined || scope.project === 'current'
-    ? buildCurrentProjectTargets(resolveToWorktreeRoot(validateWorkingDirectory(scope.workingDirectory)))
+    ? currentProjectTargets(validateWorkingDirectory(scope.workingDirectory))
     : scope.project === 'all'
       ? buildAllProjectTargets()
       : unknownScope(scope.project);

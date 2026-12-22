@@ -346,6 +346,16 @@ describe('omc session usage', () => {
     expect(plain.sessions[0].models['model-a'].input_tokens).toBe(11);
   });
 
+  it('finds a session that was started in a subdirectory of the project, as search does', async () => {
+    const subdir = join(repoRoot, 'scripts');
+    writeJsonl(join(root, 'claude', 'projects', encodeProjectPath(subdir), `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: subdir, json: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions[0].sessionId).toBe(SESSION);
+  });
+
   it('exits 1 with session not found for an unknown session', async () => {
     const logger = newLogger();
     expect(await sessionUsageCommand({ session: 'missing-session', workingDirectory: repoRoot }, logger)).toBe(1);

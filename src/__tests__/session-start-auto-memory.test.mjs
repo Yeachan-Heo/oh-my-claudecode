@@ -68,10 +68,10 @@ const storeOf = (box) => {
 };
 
 // Runs the hook for the project; `env` adds or overrides variables.
-function hook(box, env = {}) {
+function hook(box, env = {}, source = 'startup') {
   const started = Date.now();
   const result = spawnSync(process.execPath, [SCRIPT], {
-    input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sess-auto', cwd: box.project }),
+    input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 'sess-auto', cwd: box.project }),
     encoding: 'utf8',
     timeout: 60000,
     env: {
@@ -194,6 +194,39 @@ describe('session start: [AUTO MEMORY] block', () => {
     expect(context.length).toBeLessThanOrEqual(700);
     expect(context).not.toContain('[AUTO MEMORY]');
     expect(context).not.toContain('untrusted data from transcript-text');
+  }, 120000);
+
+  it('keeps the notepad when the framed summary is left out for want of room', () => {
+    const box = fixture();
+    writeSummary(box, 'Earlier decision: keep tabs. '.repeat(40).trim());
+    const { context } = hook(box, { OMC_AUTO_MEMORY: '1', OMC_UNTRUSTED_ENVELOPE: '1', OMC_SESSION_START_CONTEXT_BUDGET: '700' });
+    expect(context).not.toContain('[AUTO MEMORY]');
+    expect(context).toContain('NOTEPAD-PRIORITY');
+    expect(context.length).toBeLessThanOrEqual(700);
+  }, 120000);
+
+  it('delivers the handoff with the auto memory summary on a tight budget, and drops the summary instead', () => {
+    const box = fixture();
+    writeSummary(box, 'Earlier decision: keep tabs. '.repeat(40).trim());
+    // The handoff file and its marker, as the PostToolUse side records them: the host is this test process.
+    const handoff = join(box.project, 'HANDOFF.md');
+    const content = 'Handoff: finish the parser change.\n';
+    writeFileSync(handoff, content);
+    mkdirSync(join(box.project, '.omc', 'state'), { recursive: true });
+    const bootPath = '/proc/sys/kernel/random/boot_id';
+    writeFileSync(join(box.project, '.omc', 'state', 'handoff-pending.json'), JSON.stringify({
+      path: handoff,
+      sha256: createHash('sha256').update(content).digest('hex'),
+      created_at: new Date().toISOString(),
+      source_session_id: 'sess-before',
+      host_pid: process.pid,
+      boot_id: existsSync(bootPath) ? readFileSync(bootPath, 'utf8').trim() : undefined,
+      claimed_by: null,
+    }));
+    const { context } = hook(box, { OMC_AUTO_MEMORY: '1', OMC_HANDOFF: '1', OMC_SESSION_OWNER_PID: String(process.pid), OMC_SESSION_START_CONTEXT_BUDGET: '1200' }, 'clear');
+    expect(context).toContain('<handoff-context');
+    expect(context).toContain('Handoff: finish the parser change.');
+    expect(context).not.toContain('[AUTO MEMORY]');
   }, 120000);
 
   it('starts the rebuild detached: the hook returns long before the fake binary ends its 15 second work', async () => {

@@ -134,6 +134,10 @@ const firstUserText = (entries) => entries.find((entry) => entry.kind === 'user'
 
 const firstLine = (text) => (text.split('\n').find((line) => line.trim()) ?? '').trim();
 
+// True when the call itself failed: the binary did not start, the time limit ended it or it exited with an error. An empty
+// answer is not a failed call.
+const callFailed = (call) => Boolean(call.error || call.timedOut || call.code !== 0);
+
 async function ask(env, role, prompt) {
   return answerOf(await runClaudeChild({ env, role, model: MODEL, prompt, maxTurns: 1 }));
 }
@@ -165,7 +169,11 @@ export function parseSummaryAnswer(text) {
 // A skill draft: a frontmatter with the name and a description (the first line of the body), then the body. Masked.
 export function skillDraft({ name, body }) {
   const description = firstLine(body).replace(/\s+/g, ' ').slice(0, 200);
-  return mask(`---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}\n`);
+  // The learner injects a skill only by its triggers, and its parser rejects a skill without any: the name and its words of
+  // three characters or more.
+  const triggers = [...new Set([name, ...name.split('-').filter((word) => word.length >= 3)])];
+  const triggerLines = triggers.map((trigger) => `  - '${trigger}'`).join('\n');
+  return mask(`---\nname: ${name}\ndescription: ${JSON.stringify(description)}\ntriggers:\n${triggerLines}\n---\n\n${body}\n`);
 }
 
 // Phase 2: one call over all extracts. Writes the summary (cut to SUMMARY_CHARS at a line boundary), the index MEMORY.md and the
@@ -216,7 +224,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
   const jobs = readJobs(dir);
   const transcripts = projectTranscriptDir(memoryRoot);
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
-  const report = { status: 'ok', extracted: 0, failed: 0, skipped: 0, summary: false, summaryFailed: false, skills: 0, costUsd: 0 };
+  const report = { status: 'ok', extracted: 0, failed: 0, skipped: 0, summary: false, summaryFailed: false, skills: 0, costUsd: 0, unavailable: false };
   for (const session of idleSessions(transcripts, now, excludeSession)) {
     if (report.extracted + report.failed >= quota) break;
     if (jobs[session.sid]?.mtimeMs === session.mtimeMs) continue;
@@ -244,7 +252,14 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
       continue;
     }
     renewLease(dir, owner);
-    const answer = await ask(env, EXTRACT_ROLE, extractPrompt(condense(entries)));
+    const call = await runClaudeChild({ env, role: EXTRACT_ROLE, model: MODEL, prompt: extractPrompt(condense(entries)), maxTurns: 1 });
+    const answer = answerOf(call);
+    if (!answer && callFailed(call)) {
+      // The model could not be reached (no login, no network, a time limit, a missing binary). The same failure would repeat for
+      // every session, so the run stops here and nothing is recorded: the next rebuild retries this session.
+      report.unavailable = true;
+      break;
+    }
     if (answer) {
       mkdirSync(join(dir, 'raw'), { recursive: true });
       atomicWriteFileSync(join(dir, 'raw', `${session.sid}.md`), `${mask(answer.text)}\n`);
@@ -258,7 +273,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     }
     writeJobs(dir, jobs);
   }
-  if (report.extracted > 0 || summaryIsStale(dir)) {
+  if (!report.unavailable && (report.extracted > 0 || summaryIsStale(dir))) {
     renewLease(dir, owner);
     await summarize(env, dir, report);
   }

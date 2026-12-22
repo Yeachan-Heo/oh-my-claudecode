@@ -216,9 +216,27 @@ describe('auto memory pipeline: model call and files', () => {
     expect(second.status).toBe(0);
     expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
   });
+  it('stops at a call that could not start, records no failure, and the next rebuild reads the session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'waiting', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], { OMC_CLAUDE_CHILD_BIN: join(box.root, 'no-such-claude') }).status).toBe(0);
+    expect(existsSync(join(storeOf(box, box.project), 'jobs.json'))).toBe(false);
+    expect(rebuild(box, box.project).status).toBe(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'waiting.md'))).toBe(true);
+  });
 });
 
 describe('auto memory pipeline: skill drafts and CLI commands', () => {
+  it('gives a promoted skill draft the triggers the learner needs to load it', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const summary = 'Build notes.\nSKILLS:\n## release-checklist\nRun the tests before tagging.\n';
+    expect(rebuild(box, box.project, [], { FAKE_SUMMARY: summary }).status).toBe(0);
+    expect(run(box, ['skills', 'promote', 'release-checklist', '--project', box.project]).status).toBe(0);
+    const promoted = readFileSync(join(box.project, '.omc', 'skills', 'release-checklist.md'), 'utf8');
+    expect(promoted).toMatch(/^triggers:\n  - 'release-checklist'\n  - 'release'\n  - 'checklist'$/m);
+  });
+
   it('writes skill drafts to skills/ outside .omc/skills, lists them, promotes one once, and masks the drafts', () => {
     const box = sandbox();
     writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
