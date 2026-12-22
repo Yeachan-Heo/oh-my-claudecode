@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "fs";
@@ -221,6 +222,127 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     exitPlanMode(other, "s-other", { filePath: shared });
 
     expect(planBlockOf(start(fx, "s-other-ptr", "startup"))).toBe("");
+  });
+
+  it("does not read a symlink in the plans directory whose target lies outside the plan directories", () => {
+    const outside = join(fx.root, "outside", "secret.md");
+    writePlan(outside, "# Secret\n\nSECRET-BODY\n");
+    writePlan(join(fx.plansDir, "older.md"), "# Older\n\nOLD-BODY\n", 3 * HOUR_MS);
+    symlinkSync(outside, join(fx.plansDir, "p.md"));
+
+    const json = start(fx, "s-symlink-dir", "startup");
+    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
+  });
+
+  it("does not remind of a symlinked plan that the ExitPlanMode pointer names when its target lies outside", () => {
+    const outside = join(fx.root, "outside", "secret.md");
+    writePlan(outside, "# Secret\n\nSECRET-BODY\n");
+    const link = join(fx.plansDir, "linked.md");
+    mkdirSync(fx.plansDir, { recursive: true });
+    symlinkSync(outside, link);
+    exitPlanMode(fx, "s-writer-link", { filePath: link });
+
+    const json = start(fx, "s-symlink-ptr", "startup");
+    expect(planBlockOf(json)).toBe("");
+    expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
+  });
+
+  it("does not read a boulder plan reached through a symlinked parent directory that leads outside", () => {
+    const outsideDir = join(fx.root, "outside");
+    writePlan(join(outsideDir, "secret.md"), "# Secret\n\nSECRET-BODY\n");
+    writePlan(join(fx.plansDir, "older.md"), "# Older\n\nOLD-BODY\n", 3 * HOUR_MS);
+    symlinkSync(outsideDir, join(fx.plansDir, "d"));
+    mkdirSync(join(fx.project, ".omc"), { recursive: true });
+    writeFileSync(
+      join(fx.project, ".omc", "boulder.json"),
+      JSON.stringify({ active_plan: join(fx.plansDir, "d", "secret.md"), session_ids: [], active: true }),
+    );
+
+    const json = start(fx, "s-symlink-parent", "startup");
+    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
+  });
+
+  it("does not remind of a boulder plan that is a regular file outside the plan directories", () => {
+    const outside = join(fx.root, "outside", "notes.md");
+    writePlan(outside, "# Notes\n\nOUTSIDE-BODY\n");
+    writePlan(join(fx.plansDir, "older.md"), "# Older\n\nOLD-BODY\n", 3 * HOUR_MS);
+    mkdirSync(join(fx.project, ".omc"), { recursive: true });
+    writeFileSync(
+      join(fx.project, ".omc", "boulder.json"),
+      JSON.stringify({ active_plan: outside, session_ids: [], active: true }),
+    );
+
+    const json = start(fx, "s-boulder-outside", "startup");
+    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(additionalContextOf(json)).not.toContain("OUTSIDE-BODY");
+  });
+
+  it("does not remind of a regular file outside the plan directories that the ExitPlanMode pointer names", () => {
+    const outside = join(fx.root, "outside", "notes.md");
+    writePlan(outside, "# Notes\n\nOUTSIDE-BODY\n");
+    exitPlanMode(fx, "s-writer-outside", { filePath: outside });
+
+    const json = start(fx, "s-outside-ptr", "startup");
+    expect(planBlockOf(json)).toBe("");
+    expect(additionalContextOf(json)).not.toContain("OUTSIDE-BODY");
+  });
+
+  it("does not read plans from a plans directory that is a symlink to a directory outside the project", () => {
+    const outsidePlans = join(fx.root, "outside", "plans");
+    writePlan(join(outsidePlans, "secret.md"), "# Secret\n\nSECRET-BODY\n");
+    mkdirSync(join(fx.project, ".omc"), { recursive: true });
+    symlinkSync(outsidePlans, fx.plansDir);
+    writeFileSync(
+      join(fx.project, ".omc", "boulder.json"),
+      JSON.stringify({ active_plan: join(fx.plansDir, "secret.md"), session_ids: [], active: true }),
+    );
+
+    const json = start(fx, "s-symlink-plansdir", "startup");
+    expect(planBlockOf(json)).toBe("");
+    expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
+  });
+
+  it("reminds of a symlink in the plans directory that points to a plan inside it", () => {
+    const real = join(fx.plansDir, "real.md");
+    writePlan(real, "# Real\n\nBODY-REAL\n");
+    const alias = join(fx.plansDir, "alias.md");
+    symlinkSync(real, alias);
+    mkdirSync(join(fx.project, ".omc"), { recursive: true });
+    writeFileSync(
+      join(fx.project, ".omc", "boulder.json"),
+      JSON.stringify({ active_plan: alias, session_ids: [], active: true }),
+    );
+
+    const block = planBlockOf(start(fx, "s-symlink-inside", "startup"));
+    expect(block).toContain(alias);
+    expect(block).toContain("BODY-REAL");
+  });
+
+  it("skips a dangling symlink in the plans directory", () => {
+    writePlan(join(fx.plansDir, "older.md"), "# Older\n\nOLD-BODY\n", 3 * HOUR_MS);
+    symlinkSync(join(fx.root, "missing", "gone.md"), join(fx.plansDir, "gone.md"));
+
+    const block = planBlockOf(start(fx, "s-dangling", "startup"));
+    expect(block).toContain("OLD-BODY");
+    expect(block).not.toContain("gone.md");
+  });
+
+  it("does not read a boulder plan that is a symlink to a file outside the plan directories", () => {
+    const outside = join(fx.root, "outside", "secret.md");
+    writePlan(outside, "# Secret\n\nSECRET-BODY\n");
+    writePlan(join(fx.plansDir, "older.md"), "# Older\n\nOLD-BODY\n", 3 * HOUR_MS);
+    symlinkSync(outside, join(fx.plansDir, "linked.md"));
+    mkdirSync(join(fx.project, ".omc"), { recursive: true });
+    writeFileSync(
+      join(fx.project, ".omc", "boulder.json"),
+      JSON.stringify({ active_plan: join(fx.plansDir, "linked.md"), session_ids: [], active: true }),
+    );
+
+    const json = start(fx, "s-boulder-link", "startup");
+    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
   });
 
   it("records the ExitPlanMode plan from tool_response.filePath, else from tool_input.planFilePath", () => {

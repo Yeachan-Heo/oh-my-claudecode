@@ -24,10 +24,14 @@ import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
+// Detached skill-curator run (OMC_SKILL_CURATOR=1): argv flag and the child's overall deadline.
+const SKILL_CURATOR_FLAG = '--run-skill-curator';
+const SKILL_CURATOR_DEADLINE_MS = 3000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1493,6 +1497,57 @@ async function refreshUpdateCacheAndExit() {
   process.exit(0);
 }
 
+// Skill curator (OMC_SKILL_CURATOR=1): a detached child checks the run schedule and, when a pass is due, runs it. The
+// session start neither waits for the child nor adds any context. Only startup and resume spawn it.
+function runSkillCuratorInBackground(source, sessionId) {
+  const runPass = shouldSpawnSkillCuratorChild(process.env, source);
+  const registerOnly = !runPass && shouldRegisterSkillCuratorSession(process.env, source);
+  if (!runPass && !registerOnly) return;
+  try {
+    const child = spawn(process.execPath, [__filename, SKILL_CURATOR_FLAG], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: {
+        ...process.env,
+        OMC_HOOK_BACKGROUND_CHILD: '1',
+        OMC_SKILL_CURATOR_SESSION_ID: sessionId || '',
+        // The event time, not the child's later start, keeps a SessionEnd race attached to this session start.
+        OMC_SKILL_CURATOR_STARTED_AT: String(Date.now()),
+        OMC_SKILL_CURATOR_REGISTER_ONLY: registerOnly ? '1' : '0',
+      },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The curator is best-effort and must never affect hook output.
+  }
+}
+
+// Detached child entrypoint: one schedule check and at most one curation pass, then exit.
+async function runSkillCuratorAndExit() {
+  const deadline = setTimeout(() => process.exit(0), SKILL_CURATOR_DEADLINE_MS);
+  deadline.unref();
+  try {
+    // Loads only the committed learner module; the curator re-export is feature-detected until the next release build.
+    const learner = await import(
+      pathToFileURL(join(__dirname, '..', 'dist', 'hooks', 'learner', 'index.js')).href
+    );
+    const sessionId = process.env.OMC_SKILL_CURATOR_SESSION_ID || undefined;
+    const startedAt = Number(process.env.OMC_SKILL_CURATOR_STARTED_AT);
+    const now = Number.isFinite(startedAt) && startedAt > 0 ? startedAt : Date.now();
+    if (process.env.OMC_SKILL_CURATOR_REGISTER_ONLY === '1') {
+      if (typeof learner.registerSkillCuratorSession === 'function') learner.registerSkillCuratorSession(sessionId, now);
+    } else if (typeof learner.runSkillCuratorAtSessionStart === 'function') {
+      learner.runSkillCuratorAtSessionStart(now, sessionId);
+    }
+  } catch {
+    // dist/ is missing or the pass failed: a detached child has nowhere to report it.
+  }
+  clearTimeout(deadline);
+  process.exit(0);
+}
+
 // Check if HUD is properly installed (with retry for race conditions)
 async function checkHudInstallation(retryCount = 0) {
   const hudDir = join(configDir, 'hud');
@@ -1813,6 +1868,7 @@ async function main() {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
       refreshUpdateCacheInBackground();
+      runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
       // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
       // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
       const noWorkspaceSessionId = data.session_id || data.sessionId || '';
@@ -1846,6 +1902,7 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    runSkillCuratorInBackground(data.source, sessionId);
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1): after these sources the host may have dropped the earlier tool
     // results, so no file counts as still in the conversation.
     if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
@@ -2486,6 +2543,8 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
   stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, toolFailureCleanupMaxLifetimeMs(stabilizationMs, Number(process.argv[5])))
     .catch(() => {})
     .finally(() => process.exit(0));
+} else if (process.argv[2] === SKILL_CURATOR_FLAG) {
+  runSkillCuratorAndExit();
 } else {
   main();
 }

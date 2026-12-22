@@ -251,7 +251,7 @@ function runGitStatus(
   const rows: string[] = [];
   let outputTruncated = false;
   const overflow: CategoryCounts = { tracked: 0, untracked: 0, ignored: 0 };
-  for (const line of raw.split("\n")) {
+  for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (rows.length < MAX_EVIDENCE_ENTRIES) {

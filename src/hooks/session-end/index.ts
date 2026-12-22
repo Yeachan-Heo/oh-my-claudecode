@@ -12,6 +12,7 @@ import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, re
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
+import { replayFileName } from '../subagent-tracker/session-replay.js';
 import {
   AGENT_YIELD_DIRS,
   agentResultRetentionDays,
@@ -21,6 +22,7 @@ import {
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
 import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
+import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 
 export interface SessionEndInput {
@@ -394,6 +396,8 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
     try {
       const stateFiles = fs.readdirSync(stateDir);
       for (const file of stateFiles) {
+        // With an ending session id, only that session's replay log is transient; other sessions' logs stay.
+        if (endingSessionId && file.startsWith('agent-replay-') && file !== replayFileName(endingSessionId)) continue;
         if (transientPatterns.some(p => p.test(file))) {
           try {
             fs.unlinkSync(path.join(stateDir, file));
@@ -661,8 +665,8 @@ export function cleanupModeStates(directory: string, sessionId?: string): { file
  * Without this, the HUD keeps showing stale mode/mission info after session end.
  *
  * When sessionId is provided, only removes missions whose source is 'session'
- * and whose id contains the sessionId. When sessionId is omitted, removes all
- * session-sourced missions.
+ * and whose id is `session:<sessionId>` or starts with `session:<sessionId>:`.
+ * When sessionId is omitted, removes all session-sourced missions.
  */
 export function cleanupMissionState(directory: string, sessionId?: string): number {
   const missionStatePath = path.join(getOmcRoot(directory), 'state', 'mission-state.json');
@@ -690,7 +694,7 @@ export function cleanupMissionState(directory: string, sessionId?: string): numb
       // If sessionId provided, only remove missions for this session
       if (sessionId) {
         const missionId = typeof mission.id === 'string' ? mission.id : '';
-        return !(missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`) || missionId.endsWith(`-${sessionId}`));
+        return !(missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`));
       }
 
       // No sessionId: remove all session-sourced missions
@@ -926,10 +930,11 @@ export function exportSessionSummary(directory: string, metrics: SessionMetrics)
 
 
 
-export async function cleanupSessionPython(directory: string, sessionId: string): Promise<void> {
-  const manifest = prepareCoreManifest(directory, sessionId, {});
-  const transcriptPath = typeof manifest?.actions['python-cleanup'].payload.transcriptPath === 'string'
-    ? manifest.actions['python-cleanup'].payload.transcriptPath : '';
+export async function cleanupSessionPython(directory: string, sessionId: string, fallbackTranscriptPath = ''): Promise<void> {
+  // Read the existing job only: preparing a core manifest here with an empty payload would overwrite the transcript path the session wrote.
+  const job = readSessionEndJob(directory, sessionId);
+  const jobTranscriptPath = job?.actions['python-cleanup']?.payload.transcriptPath;
+  const transcriptPath = typeof jobTranscriptPath === 'string' && jobTranscriptPath !== '' ? jobTranscriptPath : fallbackTranscriptPath;
   const sessionIds = await extractPythonReplSessionIdsFromTranscript(transcriptPath);
   if (sessionIds.length > 0) {
     await cleanupBridgeSessions(sessionIds, { gracePeriodMs: 500, sigtermGraceMs: 500, finalWaitMs: 250, parallel: true });
@@ -938,7 +943,7 @@ export async function cleanupSessionPython(directory: string, sessionId: string)
 
 /** Compatibility export; durable ownership is handled by the manifest worker. */
 export async function processSessionEndCleanupWorker(payload: SessionEndCleanupWorkerPayload): Promise<void> {
-  await cleanupSessionPython(payload.directory, payload.sessionId);
+  await cleanupSessionPython(payload.directory, payload.sessionId, payload.transcriptPath);
 }
 
 export async function cleanupSessionReplies(sessionId: string): Promise<void> {
@@ -1045,6 +1050,7 @@ function buildDurableSessionEndPayload(directory: string, input: SessionEndInput
 
 export async function processSessionEnd(input: SessionEndInput): Promise<HookOutput> {
   return withProjectIdentifierScope(async () => {
+    recordSkillCuratorSessionEnd(input.session_id, Date.now());
     const directory = resolveToWorktreeRoot(input.cwd);
 
     // Stale-unfinished-PRD warning (#3669): surface the divergence at session end
