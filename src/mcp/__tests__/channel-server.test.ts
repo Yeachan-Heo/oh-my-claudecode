@@ -4,7 +4,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,6 +19,7 @@ import {
 const fault = vi.hoisted(() => ({
   rename: (_from: string, _to: string): NodeJS.ErrnoException | null => null,
   read: (_path: string): NodeJS.ErrnoException | null => null,
+  utimes: (_path: string): NodeJS.ErrnoException | null => null,
 }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -33,6 +34,11 @@ vi.mock('node:fs', async (importOriginal) => {
       const error = fault.rename(String(from), String(to));
       if (error) throw error;
       return actual.renameSync(from, to);
+    },
+    utimesSync: (path: string, atime: Date, mtime: Date) => {
+      const error = fault.utimes(String(path));
+      if (error) throw error;
+      return actual.utimesSync(path, atime, mtime);
     },
   };
 });
@@ -76,6 +82,7 @@ describe('omc-channel server', () => {
   afterEach(() => {
     fault.rename = () => null;
     fault.read = () => null;
+    fault.utimes = () => null;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -256,6 +263,32 @@ describe('omc-channel server', () => {
     expect(existsSync(queued)).toBe(true);
     expect(Math.abs(statSync(queued).mtimeMs - written.getTime())).toBeLessThan(1000);
     expect(received).toHaveLength(0);
+  });
+
+  it('delivers the next entry when the mtime of a claim cannot be set, and puts the failed entry back', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'first', meta: { kind: 'note' } }));
+    writeFileSync(join(inbox, 'b.json'), JSON.stringify({ content: 'second', meta: { kind: 'note' } }));
+    fault.utimes = (path) => (path.includes('a.json.') && path.endsWith('.claim') ? errno('EPERM') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+    expect((received[0].params as { content: string }).content).toBe('second');
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['b.json']);
+    expect(readdirSync(inbox).filter((name) => name.endsWith('.json'))).toEqual(['a.json']);
+  });
+
+  it('moves a link to a missing file to done/ once the link is older than a day', async () => {
+    const { server, received } = await connect();
+    const link = join(inbox, 'dangling.json');
+    symlinkSync(join(inbox, 'missing-target'), link);
+    const old = new Date(Date.now() - 25 * 60 * 60_000);
+    lutimesSync(link, old, old);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+
+    expect(received).toHaveLength(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['dangling.json']);
   });
 
   it('moves an unparseable entry to done/ without a notification', async () => {

@@ -2,7 +2,7 @@ import type { ServerNotification } from '@modelcontextprotocol/sdk/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, type Stats, statSync, unlinkSync, utimesSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, type Stats, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { registerStandaloneShutdownHandlers, type ShutdownProcessLike } from './standalone-shutdown.js';
 
@@ -96,7 +96,14 @@ export async function deliverChannelInbox(server: Server, inboxDir: string): Pro
       console.error(`[omc-channel] ${name} cannot be read now: ${errorText(error)}; it stays in the inbox`);
       // The entry goes back with the mtime it was queued with: the stale bound counts from when it was written, so a read that keeps
       // failing ends in done/ after a day.
-      if (queued) utimesSync(claim, queued.atime, queued.mtime);
+      if (queued) {
+        try {
+          utimesSync(claim, queued.atime, queued.mtime);
+        } catch (restoreError) {
+          // The entry goes back anyway. Without its queued mtime its stale bound restarts from the acquisition time.
+          console.error(`[omc-channel] ${name} mtime cannot be restored: ${errorText(restoreError)}; it stays in the inbox`);
+        }
+      }
       renameSync(claim, path);
       continue;
     }
@@ -139,7 +146,8 @@ function rejectionOf(inboxDir: string, name: string, path: string): string | nul
     return 'tracked by git';
   }
   try {
-    if (Date.now() - statSync(path).mtimeMs > STALE_ENTRY_MS) return 'older than a day';
+    // lstat: the age of a link is its own. statSync would follow it to a file that may be gone, and the entry would never age out.
+    if (Date.now() - lstatSync(path).mtimeMs > STALE_ENTRY_MS) return 'older than a day';
   } catch {
     // gone already: the claim finds nothing and skips it
   }
