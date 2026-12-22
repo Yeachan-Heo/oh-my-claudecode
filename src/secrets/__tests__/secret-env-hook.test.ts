@@ -93,6 +93,8 @@ describe('PreToolUse with env secrets', () => {
       'oh-my-claudecode secret proxy --names PROT_HOOK -- curl https://api.example.com/x',
       'omc-cli secret get STRIPE_KEY --nonce abc',
       '"omc" "secret" "get" STRIPE_KEY --nonce abc',
+      'echo pre`omc secret proxy --names PROT_HOOK -- curl https://api.example.com/x`',
+      '"v`omc secret get K --nonce n`"',
       'node bridge/cli.cjs secret proxy --names PROT_HOOK -- curl https://api.example.com/x',
     ]) {
       const { out } = hookFor(command, true);
@@ -121,7 +123,7 @@ describe('PreToolUse with env secrets', () => {
     expect(hookSpecific(next.out).permissionDecision).toBe('ask');
   });
 
-  it('refuses the wrapper through a PowerShell shim or in any letter case, and allows a commit message that names it', () => {
+  it('refuses the wrapper through a PowerShell shim or in any letter case, and refuses a commit message that names it', () => {
     for (const command of ['& omc.ps1 secret proxy --names PROT_HOOK -- curl https://api.example.com/x', 'OMC.cmd secret get STRIPE_KEY --nonce abc']) {
       const { out } = runHook({ tool_name: 'PowerShell', tool_input: { command } }, true);
       expect(hookSpecific(out).permissionDecision, command).toBe('deny');

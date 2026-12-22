@@ -8,7 +8,6 @@ import * as os from "os";
 import * as path from "path";
 import { copyHookLibDir } from "./helpers/hook-lib.js";
 import { provisionStandaloneStateLockBridge } from "../installer/index.js";
-// @ts-expect-error the hook helper module has no type declarations
 import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
 
 const WORKTREE = process.cwd();

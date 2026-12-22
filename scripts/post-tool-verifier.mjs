@@ -1369,6 +1369,18 @@ function maskStoredSecretsIn(value, literals) {
   return value;
 }
 
+// Masks the text fields of a task list call. Its keys, status and taskId are the list's own vocabulary, so a stored value that is part of
+// one of them (such as "progress" in "in_progress") is left alone.
+function maskListText(value, literals) {
+  if (literals.length === 0) return value;
+  if (Array.isArray(value)) return value.map(item => maskListText(item, literals));
+  if (value !== null && typeof value === 'object') {
+    const textFields = new Set(['content', 'subject', 'description', 'note', 'phase', 'append', 'done', 'drop', 'start']);
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, textFields.has(key) ? maskStoredSecretsIn(item, literals) : maskListText(item, literals)]));
+  }
+  return value;
+}
+
 async function agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals) {
   if (process.env.OMC_AGENT_YIELD !== '1' || (toolName !== 'Agent' && toolName !== 'Task')) return undefined;
   const agentId = typeof rawResponse?.agentId === 'string' ? rawResponse.agentId : '';
@@ -1461,7 +1473,7 @@ async function main() {
         if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) {
           // The list keeps the call with the stored literals masked first: its own rules would turn a literal into a masked token (sk-***)
           // before the reply could find it.
-          const listInput = maskStoredSecretsIn(toolInput, secretLiterals);
+          const listInput = maskListText(toolInput, secretLiterals);
           listRecord = lib.recordListCall({ ...data, tool_input: listInput }, await lib.hookEnv(data));
           if (lib.LIST_TOOL_RE.test(toolName)) {
             // A call the list does not take is named first. Without a saved list the call is judged on an empty one, and a call that carries items

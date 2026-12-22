@@ -45,7 +45,7 @@ export function hasSecretMarker(command) {
 
 /** The refusal for a command the model wrote with `omc secret get` or `omc secret proxy` (not `doctor`), or null. */
 export function denyModelSecretGet(command) {
-  if (typeof command !== 'string' || !MODEL_HOOK_ONLY.test(commandWords(command))) return null;
+  if (typeof command !== 'string' || !commandWordForms(command).some((form) => MODEL_HOOK_ONLY.test(form))) return null;
   return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead. Text that only names these commands, such as a commit message, goes in a file: pass the file, for example git commit -F <file>.';
 }
 
@@ -229,10 +229,11 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
   return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(replaced)}` };
 }
 
-// The words a shell runs, for the check of a model command: the quotes and the backticks are removed, so "omc" and a backtick
-// inside a word read as the bare command. Quoted text is not exempt: a commit message that names these commands is refused too.
-function commandWords(command) {
-  return command.replace(/["'`]/g, '');
+// The words a shell runs, for the check of a model command, in two forms: the quotes and apostrophes are removed, or the quotes, apostrophes
+// and backticks are removed, so "omc" and a backtick inside a word read as the bare command. A check that matches either form refuses it.
+// Quoted text is not exempt: a commit message that names these commands is refused too.
+function commandWordForms(command) {
+  return [command.replace(/["']/g, ''), command.replace(/["'`]/g, '')];
 }
 
 // An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed.

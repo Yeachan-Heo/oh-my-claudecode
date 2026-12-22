@@ -153,6 +153,13 @@ describe('PostToolUse with secrets stored', () => {
     expect(JSON.stringify(out)).not.toContain(VALUE);
   });
 
+  it('masks a stored value in the text of a task, and keeps the status of the task', () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'PROGRESS_KEY', kind: 'env', value: 'progress', allowedHosts: [] });
+    const out = postHook({ ok: true }, true, { tool_name: 'mcp__t__task_list', tool_input: { items: [{ content: 'deploy progress', status: 'in_progress', taskId: 'T-7' }] } }, { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(home, 'task-list') });
+    expect(JSON.stringify(out)).toContain('In progress: 1. deploy [REDACTED]');
+    expect(JSON.stringify(out)).not.toContain('deploy progress');
+  });
+
   it('masks a stored value in the reply of the task list tool, which the model reads in place of its output', () => {
     const out = postHook({ ok: true }, true, { tool_name: 'mcp__t__task_list', tool_input: { items: [{ content: `deploy with ${VALUE}`, status: 'pending' }] } }, { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(home, 'task-list') });
     expect(JSON.stringify(out)).toContain('[REDACTED]');
