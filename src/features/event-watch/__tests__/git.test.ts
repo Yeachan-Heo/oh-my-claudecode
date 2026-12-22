@@ -2,8 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NotifyLike, WatchNotifyData } from '../emit.js';
+import { readGitSnapshot } from '../git.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from '../loop.js';
 import type { WatchEventName } from '../types.js';
 
@@ -19,7 +20,7 @@ let calls: Call[];
 
 const notifyFake: NotifyLike = async (event, data) => {
   calls.push({ event, data });
-  return null;
+  return { anySuccess: true };
 };
 
 function git(args: string[]): string {
@@ -88,5 +89,30 @@ describe('event-watch git observer', () => {
     expect(calls[0].event).toBe('git-branch');
     expect(calls[0].data.contextSummary).toContain('switched to x');
     await watcher.close();
+  });
+
+  it('reports a return to a branch it already left, without a new commit, as a new event', async () => {
+    const watcher = createWatcher(options(), deps());
+    await watcher.tick(0);
+    git(['checkout', '-q', '-b', 'x']);
+    await watcher.tick(15_000);
+    git(['checkout', '-q', 'main']);
+    await watcher.tick(30_000);
+    git(['checkout', '-q', 'x']);
+    await watcher.tick(45_000);
+    expect(calls.map((call) => call.data.contextSummary)).toEqual(expect.arrayContaining(['switched to x', 'switched to main']));
+    expect(calls).toHaveLength(3);
+    expect(new Set(calls.map((call) => call.data.eventId)).size).toBe(3);
+    await watcher.close();
+  });
+
+  it('logs the reason when a watched path is not a readable repository', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await readGitSnapshot(join(root, 'not-a-repo'))).toBeNull();
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('not-a-repo'));
+    } finally {
+      errors.mockRestore();
+    }
   });
 });

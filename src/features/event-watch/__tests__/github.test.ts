@@ -11,6 +11,13 @@ if [ -f "$FAKE_GH_DIR/fail" ]; then
   echo "To get started with GitHub CLI, please run: gh auth login" >&2
   exit 4
 fi
+case "$*" in
+  *--json*)
+    case "$*" in
+      *"--json number,state,title,updatedAt,closedAt"*|*"--json databaseId,status,conclusion,startedAt"*) ;;
+      *) echo "Unknown JSON field" >&2; exit 1 ;;
+    esac ;;
+esac
 case "$1" in
   pr) cat "$FAKE_GH_DIR/pr.json" ;;
   run) cat "$FAKE_GH_DIR/run.json" ;;
@@ -76,14 +83,14 @@ describe('event-watch GitHub polling', () => {
   });
 
   it('reports a workflow run when its conclusion appears', async () => {
-    writeGh([], [{ databaseId: 9, status: 'in_progress', conclusion: '' }]);
+    writeGh([], [{ databaseId: 9, status: 'in_progress', conclusion: '', startedAt: '2026-12-22T10:00:00Z' }]);
     const state = createGithubState();
     const { events, emit } = collector();
     await observeGithub('x/y', state, emit);
-    writeGh([], [{ databaseId: 9, status: 'completed', conclusion: 'success' }]);
+    writeGh([], [{ databaseId: 9, status: 'completed', conclusion: 'success', startedAt: '2026-12-22T10:00:00Z' }]);
     await observeGithub('x/y', state, emit);
     expect(events.map((event) => event.event)).toEqual(['github-run']);
-    expect(events[0].eventId).toBe('gh:x/y:run:9:success');
+    expect(events[0].eventId).toBe('gh:x/y:run:9:started:2026-12-22T10:00:00Z:success');
   });
 
   it('fails fatally when gh is not logged in on the first poll', async () => {
@@ -122,10 +129,10 @@ describe('event-watch GitHub webhook mapping', () => {
   it('maps a completed workflow_run webhook to a github-run event', () => {
     const event = githubWebhookEvent('workflow_run', {
       repository: { full_name: 'x/y' },
-      workflow_run: { id: 9, status: 'completed', conclusion: 'success' },
+      workflow_run: { id: 9, status: 'completed', conclusion: 'success', run_started_at: '2026-12-22T10:00:00Z' },
     });
     expect(event?.event).toBe('github-run');
-    expect(event?.eventId).toBe('gh:x/y:run:9:success');
+    expect(event?.eventId).toBe('gh:x/y:run:9:started:2026-12-22T10:00:00Z:success');
   });
 
   it('returns null for other webhook kinds', () => {

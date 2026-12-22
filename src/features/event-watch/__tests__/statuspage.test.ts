@@ -33,6 +33,26 @@ describe('event-watch GitHub status observer', () => {
     expect(events[0].detail).toContain('major_outage');
   });
 
+  it('reports a change again on the next read when the first attempt was not delivered', async () => {
+    let current = statusResponse('operational', '2026-12-18T10:00:00Z');
+    const fetchFn = (async () => current.clone()) as unknown as typeof fetch;
+    const state = createStatusState();
+    let calls = 0;
+    const emit = async (): Promise<unknown> => {
+      calls += 1;
+      return calls !== 1;
+    };
+
+    await observeGithubStatus(state, emit, fetchFn);
+    current = statusResponse('major_outage', '2026-12-18T10:05:00Z');
+    await observeGithubStatus(state, emit, fetchFn);
+    expect(state.status).toBe('operational');
+    await observeGithubStatus(state, emit, fetchFn);
+    await observeGithubStatus(state, emit, fetchFn);
+    expect(calls).toBe(2);
+    expect(state.status).toBe('major_outage');
+  });
+
   it('rejects when the status endpoint answers with an error', async () => {
     const fetchFn = (async () => new Response('nope', { status: 503 })) as unknown as typeof fetch;
     await expect(observeGithubStatus(createStatusState(), async () => true, fetchFn)).rejects.toThrow(/503/);

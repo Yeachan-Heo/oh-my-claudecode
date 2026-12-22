@@ -56,6 +56,27 @@ describe('event-watch tmux observer', () => {
     expect(keyword[0].detail).not.toContain('abcdefghijklmnop1234');
   });
 
+  it('reports a keyword line that is not the last line of the pane', async () => {
+    const state = createTmuxState();
+    const { events, emit } = collector();
+    await observeTmuxPanes(state, [{ id: '%4', content: 'ready' }], 0, options, emit);
+    await observeTmuxPanes(state, [{ id: '%4', content: 'deploy failed\n> \n[status bar]' }], 15_000, options, emit);
+    expect(events.map((event) => event.event)).toEqual(['tmux-keyword']);
+    expect(events[0].detail).toContain('deploy failed');
+  });
+
+  it('gives a line that shows up again later a new id, so it is reported again', async () => {
+    const state = createTmuxState();
+    const { events, emit } = collector();
+    await observeTmuxPanes(state, [{ id: '%5', content: 'ready' }], 0, options, emit);
+    await observeTmuxPanes(state, [{ id: '%5', content: 'ready\ndeploy failed' }], 15_000, options, emit);
+    await observeTmuxPanes(state, [{ id: '%5', content: 'ready' }], 30_000, options, emit);
+    await observeTmuxPanes(state, [{ id: '%5', content: 'ready\ndeploy failed' }], 45_000, options, emit);
+    const keyword = events.filter((event) => event.event === 'tmux-keyword');
+    expect(keyword).toHaveLength(2);
+    expect(keyword[0].eventId).not.toBe(keyword[1].eventId);
+  });
+
   it('reports nothing for a keyword that is already in the first tail seen', async () => {
     const state = createTmuxState();
     const { events, emit } = collector();

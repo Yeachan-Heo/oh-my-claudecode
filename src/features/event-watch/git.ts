@@ -23,6 +23,8 @@ interface StoredGitState {
   head: string;
   branch: string;
   dirtyFiles: number;
+  /** Count of observed HEAD or branch changes. Absent in state written before this field existed. */
+  changes?: number;
 }
 
 type GitStateFile = Record<string, StoredGitState>;
@@ -44,7 +46,8 @@ export async function readGitSnapshot(repo: string): Promise<GitSnapshot | null>
     const shortHead = await git(repo, ['rev-parse', '--short', 'HEAD']);
     const branch = await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']);
     const subject = await git(repo, ['log', '-1', '--format=%s']);
-    const status = await git(repo, ['status', '--porcelain']);
+    // --no-optional-locks: the status refresh must not take index.lock while the user runs git add or commit.
+    const status = await git(repo, ['--no-optional-locks', 'status', '--porcelain']);
     return {
       head,
       shortHead,
@@ -52,7 +55,8 @@ export async function readGitSnapshot(repo: string): Promise<GitSnapshot | null>
       subject: subject.slice(0, SUBJECT_MAX_CHARS),
       dirtyFiles: status === '' ? 0 : status.split('\n').length,
     };
-  } catch {
+  } catch (error) {
+    console.error(`[event-watch] git ${repo}: cannot read the repository, skipped this pass: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`);
     return null;
   }
 }
@@ -84,22 +88,26 @@ export async function observeGitRepos(repos: readonly string[], stateFile: strin
     const snapshot = await readGitSnapshot(repo);
     if (snapshot === null) continue;
     const previous = state[repo];
-    state[repo] = { head: snapshot.head, branch: snapshot.branch, dirtyFiles: snapshot.dirtyFiles };
+    const headChanged = previous !== undefined && snapshot.head !== previous.head;
+    const branchChanged = previous !== undefined && snapshot.branch !== previous.branch && snapshot.branch !== 'HEAD';
+    // Each observed change takes the next count, so returning to a known commit or branch is a new event.
+    const changes = (previous?.changes ?? 0) + (headChanged || branchChanged ? 1 : 0);
+    state[repo] = { head: snapshot.head, branch: snapshot.branch, dirtyFiles: snapshot.dirtyFiles, changes };
     if (previous === undefined) continue;
 
     const projectName = basename(repo);
-    if (snapshot.head !== previous.head) {
+    if (headChanged) {
       await emit({
         event: 'git-commit',
-        eventId: `git:${repo}:${snapshot.head}`,
+        eventId: `git:${repo}:${snapshot.head}:${changes}`,
         projectName,
         detail: `${snapshot.shortHead} ${snapshot.subject}`,
       });
     }
-    if (snapshot.branch !== previous.branch && snapshot.branch !== 'HEAD') {
+    if (branchChanged) {
       await emit({
         event: 'git-branch',
-        eventId: `git:${repo}:branch:${snapshot.branch}:${snapshot.head}`,
+        eventId: `git:${repo}:branch:${snapshot.branch}:${snapshot.head}:${changes}`,
         projectName,
         detail: `switched to ${snapshot.branch}`,
       });

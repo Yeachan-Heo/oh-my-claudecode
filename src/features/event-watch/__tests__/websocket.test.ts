@@ -176,4 +176,100 @@ describe('event-watch websocket subscriptions', () => {
     expect(seen.filter((line) => line.startsWith('{'))).toEqual(['{"/id":1}']);
     expect(seen).toContain('no-home');
   });
+
+  it('reports a repeated frame without an adapter id once within the window', async () => {
+    const gate = JSON.stringify({ type: 'gate', id: 1 });
+    const port = await serveFrames([gate, gate]);
+    const adapterFile = join(dir, 'adapter.mjs');
+    const seenFile = join(dir, 'seen.txt');
+    writeFileSync(adapterFile, ADAPTER_SOURCE);
+    const events: WatchEvent[] = [];
+    const emit = async (event: WatchEvent): Promise<unknown> => {
+      events.push(event);
+      return true;
+    };
+    const subscription = startSubscription(
+      {
+        name: 'gate',
+        endpointEnv: 'GATE_WS_URL',
+        filter: { pointer: '/type', value: 'gate' },
+        projection: ['/id'],
+        adapter: [process.execPath, adapterFile, seenFile],
+      },
+      { env: { GATE_WS_URL: `ws://127.0.0.1:${port}/` }, emit, WebSocketCtor: TestWebSocket },
+    );
+    await vi.waitFor(() => expect(readFileSync(seenFile, 'utf8').split('\n').filter((line) => line.startsWith('{'))).toHaveLength(2), { timeout: 15_000 });
+    subscription.close();
+    expect(events).toHaveLength(1);
+  });
+
+  it('takes the event id from the id the adapter returns', async () => {
+    const port = await serveFrames([JSON.stringify({ type: 'gate', id: 1 })]);
+    const adapterFile = join(dir, 'adapter-id.mjs');
+    writeFileSync(adapterFile, "process.stdout.write(JSON.stringify({ type: 'gate', payload: { id: 1 }, id: 'gate-1' }));\n");
+    const events: WatchEvent[] = [];
+    const emit = async (event: WatchEvent): Promise<unknown> => {
+      events.push(event);
+      return true;
+    };
+    const subscription = startSubscription(
+      {
+        name: 'gate',
+        endpointEnv: 'GATE_WS_URL',
+        filter: { pointer: '/type', value: 'gate' },
+        projection: ['/id'],
+        adapter: [process.execPath, adapterFile],
+      },
+      { env: { GATE_WS_URL: `ws://127.0.0.1:${port}/` }, emit, WebSocketCtor: TestWebSocket },
+    );
+    await vi.waitFor(() => expect(events).toHaveLength(1), { timeout: 15_000 });
+    subscription.close();
+    expect(events[0].eventId).toBe('ws:gate:gate-1');
+  });
+
+  it('retries a connection that cannot be opened and a dropped one, waiting 1 s and then 2 s', () => {
+    vi.useFakeTimers();
+    try {
+      let constructions = 0;
+      const sockets: Array<{ onclose: ((event: unknown) => void) | null }> = [];
+      class FlakySocket implements WsLike {
+        onopen: ((event: unknown) => void) | null = null;
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onclose: ((event: unknown) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
+
+        constructor() {
+          constructions += 1;
+          if (constructions === 1) throw new Error('refused');
+          sockets.push(this);
+        }
+
+        close(): void {
+          this.onclose = null;
+        }
+      }
+      const subscription = startSubscription(
+        {
+          name: 'gate',
+          endpointEnv: 'GATE_WS_URL',
+          filter: { pointer: '/type', value: 'gate' },
+          projection: ['/id'],
+          adapter: [process.execPath, '-e', ''],
+        },
+        { env: { GATE_WS_URL: 'ws://127.0.0.1:1/' }, emit: async () => true, WebSocketCtor: FlakySocket, log: () => undefined },
+      );
+      vi.advanceTimersByTime(999);
+      expect(constructions).toBe(1);
+      vi.advanceTimersByTime(1);
+      expect(constructions).toBe(2);
+      sockets[0].onclose?.({});
+      vi.advanceTimersByTime(1_999);
+      expect(constructions).toBe(2);
+      vi.advanceTimersByTime(1);
+      expect(constructions).toBe(3);
+      subscription.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

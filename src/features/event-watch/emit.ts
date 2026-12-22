@@ -49,6 +49,6 @@ export async function emitWatchEvent(
   }
   if (isDelivered(result)) return true;
   releaseEventId(event.eventId, dir);
-  console.error(`[event-watch] ${event.eventId}: not delivered, will be retried on the next observation`);
+  console.error(`[event-watch] ${event.eventId}: not delivered (no notification platform sent it; check the OMC_* switches), will be retried on the next observation`);
   return false;
 }

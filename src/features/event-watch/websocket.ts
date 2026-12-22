@@ -7,6 +7,8 @@ const MAX_ADAPTER_OUTPUT_BYTES = 8 * 1024;
 const ADAPTER_TIMEOUT_MS = 10_000;
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
+/** Identical frames without an adapter id are reported once within this window. */
+const FRAME_DEDUP_WINDOW_MS = 60_000;
 
 export type SubscriptionState = 'connecting' | 'open' | 'closed' | 'unsupported' | 'missing-endpoint';
 
@@ -65,14 +67,24 @@ export function passesFilter(frame: unknown, filter: SubscriptionConfig['filter'
 export interface AdapterOutput {
   type: string;
   payload: unknown;
+  /** The event's own identity, when the adapter names one. */
+  id?: string;
 }
+
+/** The adapter's object, or the reason it gave none. */
+export type AdapterResult = { ok: true; output: AdapterOutput } | { ok: false; reason: string };
 
 function parseAdapterOutput(text: string): AdapterOutput | null {
   try {
     const parsed: unknown = JSON.parse(text);
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const record = parsed as { type?: unknown; payload?: unknown };
-    return typeof record.type === 'string' && 'payload' in record ? { type: record.type, payload: record.payload } : null;
+    const record = parsed as { type?: unknown; payload?: unknown; id?: unknown };
+    if (typeof record.type !== 'string' || !('payload' in record)) return null;
+    return {
+      type: record.type,
+      payload: record.payload,
+      ...(typeof record.id === 'string' ? { id: record.id } : {}),
+    };
   } catch {
     return null;
   }
@@ -81,9 +93,9 @@ function parseAdapterOutput(text: string): AdapterOutput | null {
 /**
  * Runs an adapter with the projection on stdin. Its environment is empty; the
  * program `node` means the running Node binary. Output over 8 KB, a timeout, a
- * failure or a malformed object gives null.
+ * failure (exit code or signal) or a malformed object gives a result with the reason.
  */
-export function runAdapter(argv: readonly string[], input: unknown): Promise<AdapterOutput | null> {
+export function runAdapter(argv: readonly string[], input: unknown): Promise<AdapterResult> {
   return new Promise((resolve) => {
     const [program = '', ...args] = argv;
     const child = spawn(program === 'node' ? process.execPath : program, args, {
@@ -94,7 +106,11 @@ export function runAdapter(argv: readonly string[], input: unknown): Promise<Ada
     const chunks: Buffer[] = [];
     let size = 0;
     let overflow = false;
-    const timer = setTimeout(() => child.kill('SIGKILL'), ADAPTER_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, ADAPTER_TIMEOUT_MS);
     child.stdin.on('error', () => undefined);
     child.stdout.on('data', (chunk: Buffer) => {
       size += chunk.length;
@@ -105,14 +121,26 @@ export function runAdapter(argv: readonly string[], input: unknown): Promise<Ada
       }
       chunks.push(chunk);
     });
-    child.on('error', () => {
+    child.on('error', (error) => {
       clearTimeout(timer);
-      resolve(null);
+      resolve({ ok: false, reason: `could not start: ${error.message}` });
     });
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
-      // A non-zero exit (or a signal, code null) means the adapter failed, even when it printed a valid object.
-      resolve(overflow || code !== 0 ? null : parseAdapterOutput(Buffer.concat(chunks).toString('utf8')));
+      if (overflow) {
+        resolve({ ok: false, reason: `printed more than ${MAX_ADAPTER_OUTPUT_BYTES} bytes` });
+        return;
+      }
+      if (timedOut) {
+        resolve({ ok: false, reason: `did not finish within ${ADAPTER_TIMEOUT_MS / 1000} s` });
+        return;
+      }
+      if (code !== 0) {
+        resolve({ ok: false, reason: signal !== null ? `ended by ${signal}` : `exited with code ${code}` });
+        return;
+      }
+      const output = parseAdapterOutput(Buffer.concat(chunks).toString('utf8'));
+      resolve(output === null ? { ok: false, reason: 'printed no object with a type and a payload' } : { ok: true, output });
     });
     child.stdin.end(JSON.stringify(input));
   });
@@ -146,6 +174,32 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
   let timer: NodeJS.Timeout | null = null;
   let attempts = 0;
   let closed = false;
+  /** Hash of each recent frame without an adapter id, with the time it was reported. */
+  const recentFrames = new Map<string, number>();
+
+  const report = (text: string, output: AdapterOutput): void => {
+    let eventId: string;
+    if (output.id !== undefined) {
+      eventId = `ws:${config.name}:${output.id}`;
+    } else {
+      const now = Date.now();
+      const hash = createHash('sha256').update(text).digest('hex');
+      for (const [key, seen] of recentFrames) {
+        if (now - seen >= FRAME_DEDUP_WINDOW_MS) recentFrames.delete(key);
+      }
+      if (recentFrames.has(hash)) return;
+      recentFrames.set(hash, now);
+      eventId = `ws:${config.name}:${hash}:${now}`;
+    }
+    void deps.emit({
+      event: 'ws-event',
+      eventId,
+      projectName: config.name,
+      detail: `${output.type}: ${JSON.stringify(output.payload)}`,
+    }).catch((error: unknown) => {
+      log(`[event-watch] subscription ${config.name}: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  };
 
   const handleFrame = (text: string): void => {
     let frame: unknown;
@@ -156,14 +210,12 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
     }
     if (!passesFilter(frame, config.filter)) return;
     runAdapter(config.adapter, projectFrame(frame, config.projection))
-      .then(async (output) => {
-        if (output === null) return;
-        await deps.emit({
-          event: 'ws-event',
-          eventId: `ws:${config.name}:${createHash('sha256').update(text).digest('hex')}`,
-          projectName: config.name,
-          detail: `${output.type}: ${JSON.stringify(output.payload)}`,
-        });
+      .then((result) => {
+        if (!result.ok) {
+          log(`[event-watch] subscription ${config.name}: adapter ${result.reason}; the frame gives no event`);
+          return;
+        }
+        report(text, result.output);
       })
       .catch((error: unknown) => {
         log(`[event-watch] subscription ${config.name}: ${error instanceof Error ? error.message : String(error)}`);

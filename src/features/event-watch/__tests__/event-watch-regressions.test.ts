@@ -1,9 +1,19 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { withFileLockSync } from '../../../lib/file-lock.js';
 import { isEventWatchEvent } from '../../../notifications/config.js';
 import { emitWatchEvent } from '../emit.js';
 import { createGithubState, githubWebhookEvent, observeGithub } from '../github.js';
+import { claimEventId } from '../register.js';
 import { FatalWatchError, type WatchEvent } from '../types.js';
 import { runAdapter } from '../websocket.js';
+
+vi.mock('../../../lib/file-lock.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/file-lock.js')>();
+  return { ...actual, withFileLockSync: vi.fn(actual.withFileLockSync) };
+});
 
 /** Ids are unique per run: the claimed-ids file lives in the isolated state directory and persists across tests. */
 function uniqueId(name: string): string {
@@ -20,6 +30,26 @@ function prBody(action: string, state: string, merged: boolean, closedAt: string
     repository: { full_name: 'o/r' },
     pull_request: { number: 7, title: 'title', state, merged, closed_at: closedAt },
   };
+}
+
+interface GhAnswers {
+  prs?: unknown[];
+  runs?: unknown[];
+  view?: unknown;
+}
+
+/** A gh stand-in that answers from the object at call time, so a test can change what the next poll sees. */
+function fakeGh(answers: GhAnswers): (args: string[]) => Promise<string> {
+  return async (args: string[]): Promise<string> => {
+    if (args[0] === 'pr') return JSON.stringify(answers.prs ?? []);
+    if (args[0] === 'run' && args[1] === 'view') return JSON.stringify(answers.view ?? {});
+    return JSON.stringify(answers.runs ?? []);
+  };
+}
+
+function collectIds(): { ids: string[]; emit: (event: WatchEvent) => Promise<unknown> } {
+  const ids: string[] = [];
+  return { ids, emit: async (event) => { ids.push(event.eventId); return true; } };
 }
 
 describe('emitWatchEvent delivery', () => {
@@ -66,25 +96,63 @@ describe('emitWatchEvent delivery', () => {
     await emitWatchEvent(watchEvent(id, 'export API_KEY=abc123 failed'), notifyFn as never);
     expect(sentText).not.toContain('abc123');
   });
+
+  it('waits up to 5 s for the claim lock instead of failing at once', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-claim-'));
+    try {
+      expect(claimEventId('test:claim-lock', dir)).toBe(true);
+      expect(withFileLockSync).toHaveBeenCalledWith(join(dir, 'claimed-events.lock'), expect.any(Function), { timeoutMs: 5000 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('event ids and the GitHub observer', () => {
-  it('reports a re-run of a finished workflow run as a new event with the attempt in its id', async () => {
-    const state = createGithubState();
-    const emitted: WatchEvent[] = [];
-    let attempt = 1;
-    const ghExec = async (args: string[]): Promise<string> =>
-      args[0] === 'pr'
-        ? '[]'
-        : JSON.stringify([{ databaseId: 123, status: 'completed', conclusion: 'failure', attempt }]);
-    const emit = async (event: WatchEvent): Promise<unknown> => {
-      emitted.push(event);
-      return true;
+  it('reports a re-run of a finished workflow run as a new event, because its attempt started later', async () => {
+    const answers: GhAnswers = {
+      runs: [{ databaseId: 123, status: 'completed', conclusion: 'failure', startedAt: '2026-12-22T10:00:00Z' }],
     };
-    await observeGithub('o/r', state, emit, ghExec);
-    attempt = 2;
-    await observeGithub('o/r', state, emit, ghExec);
-    expect(emitted.map((event) => event.eventId)).toEqual(['gh:o/r:run:123:attempt:2:failure']);
+    const state = createGithubState();
+    const { ids, emit } = collectIds();
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    answers.runs = [{ databaseId: 123, status: 'completed', conclusion: 'failure', startedAt: '2026-12-22T12:00:00Z' }];
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    expect(ids).toEqual(['gh:o/r:run:123:started:2026-12-22T12:00:00Z:failure']);
+  });
+
+  it('reads a run that was not finished and left the list by id, and reports its end', async () => {
+    const started = '2026-12-22T10:00:00Z';
+    const answers: GhAnswers = {
+      runs: [{ databaseId: 9, status: 'in_progress', conclusion: '', startedAt: started }],
+    };
+    const state = createGithubState();
+    const { ids, emit } = collectIds();
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    answers.runs = [];
+    answers.view = { databaseId: 9, status: 'completed', conclusion: 'success', startedAt: started };
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    expect(ids).toEqual([`gh:o/r:run:9:started:${started}:success`]);
+  });
+
+  it('gives a reopened pull request the time it was reopened, so each reopening is its own event', async () => {
+    const answers: GhAnswers = {
+      prs: [{ number: 7, state: 'OPEN', title: 't', updatedAt: '2026-12-20T10:00:00Z', closedAt: null }],
+    };
+    const state = createGithubState();
+    const { ids, emit } = collectIds();
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    answers.prs = [{ number: 7, state: 'CLOSED', title: 't', updatedAt: '2026-12-21T10:00:00Z', closedAt: '2026-12-21T10:00:00Z' }];
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    answers.prs = [{ number: 7, state: 'OPEN', title: 't', updatedAt: '2026-12-22T10:00:00Z', closedAt: null }];
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    answers.prs = [{ number: 7, state: 'CLOSED', title: 't', updatedAt: '2026-12-23T10:00:00Z', closedAt: '2026-12-23T10:00:00Z' }];
+    await observeGithub('o/r', state, emit, fakeGh(answers));
+    expect(ids).toEqual([
+      'gh:o/r:pr:7:CLOSED:2026-12-21T10:00:00Z',
+      'gh:o/r:pr:7:OPEN:2026-12-22T10:00:00Z',
+      'gh:o/r:pr:7:CLOSED:2026-12-23T10:00:00Z',
+    ]);
   });
 
   it('ends the watcher only when gh is missing or not logged in, and retries other failures', async () => {
@@ -114,24 +182,38 @@ describe('event ids and the GitHub observer', () => {
     expect(second?.eventId).not.toBe(first?.eventId);
   });
 
-  it('puts the run attempt from a webhook into the id, matching the polling observer', () => {
+  it('gives a reopening from the webhook the id the polling observer uses, apart from the first opening', () => {
+    const repository = { full_name: 'o/r' };
+    const pullRequest = { number: 7, state: 'open', merged: false, title: 't', closed_at: null };
+    const opened = githubWebhookEvent('pull_request', { action: 'opened', repository, pull_request: { ...pullRequest, updated_at: '2026-12-20T10:00:00Z' } });
+    const reopened = githubWebhookEvent('pull_request', { action: 'reopened', repository, pull_request: { ...pullRequest, updated_at: '2026-12-22T10:00:00Z' } });
+    expect(opened?.eventId).toBe('gh:o/r:pr:7:OPEN');
+    expect(reopened?.eventId).toBe('gh:o/r:pr:7:OPEN:2026-12-22T10:00:00Z');
+  });
+
+  it('puts the start of the run attempt from a webhook into the id, matching the polling observer', () => {
     const event = githubWebhookEvent('workflow_run', {
       repository: { full_name: 'o/r' },
-      workflow_run: { id: 123, status: 'completed', conclusion: 'failure', run_attempt: 2 },
+      workflow_run: { id: 123, status: 'completed', conclusion: 'failure', run_started_at: '2026-12-22T11:00:00Z' },
     });
-    expect(event?.eventId).toBe('gh:o/r:run:123:attempt:2:failure');
+    expect(event?.eventId).toBe('gh:o/r:run:123:started:2026-12-22T11:00:00Z:failure');
   });
 });
 
 describe('websocket adapter exit status', () => {
-  it('gives no output when the adapter exits with an error, prints too much, or prints a valid object and succeeds', async () => {
+  it('gives the object only when the adapter exits with code 0 and prints a valid object', async () => {
     const ok = [process.execPath, '-e', 'process.stdout.write(JSON.stringify({ type: "gate", payload: { id: "prod" } }))'];
-    expect(await runAdapter(ok, {})).toEqual({ type: 'gate', payload: { id: 'prod' } });
+    expect(await runAdapter(ok, {})).toEqual({ ok: true, output: { type: 'gate', payload: { id: 'prod' } } });
     const failing = [process.execPath, '-e', 'process.stdout.write(JSON.stringify({ type: "gate", payload: 1 })); process.exit(1)'];
-    expect(await runAdapter(failing, {})).toBeNull();
+    expect(await runAdapter(failing, {})).toEqual({ ok: false, reason: 'exited with code 1' });
     const loud = [process.execPath, '-e', 'process.stdout.write("x".repeat(9000))'];
-    expect(await runAdapter(loud, {})).toBeNull();
+    expect(await runAdapter(loud, {})).toEqual({ ok: false, reason: 'printed more than 8192 bytes' });
   });
+
+  it('gives the reason when the adapter does not finish within 10 s', async () => {
+    const hang = [process.execPath, '-e', 'setTimeout(() => {}, 60000)'];
+    expect(await runAdapter(hang, {})).toEqual({ ok: false, reason: 'did not finish within 10 s' });
+  }, 20_000);
 });
 
 describe('event-watch chat replies', () => {
