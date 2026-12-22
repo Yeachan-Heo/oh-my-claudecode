@@ -30,8 +30,8 @@ export interface RecallInput {
   env?: NodeJS.ProcessEnv;
   now?: number;
   /**
-   * The fast answer of the async hook: approved items and the external source only. No wiki search, judge, reranker or
-   * hint, so it finishes at once; the worker of the async mode gives the full answer later.
+   * The synchronous part of the async hook, which runs on every prompt beside the worker: approved items, reminders and
+   * the external source only. No wiki search, judge, reranker or hint, so it finishes at once.
    */
   deterministic?: boolean;
   /**
@@ -64,6 +64,13 @@ interface FreeHit {
   id: string;
   title: string;
   text: string;
+}
+
+/** The ids that memory utility attenuated (OMC_MEMORY_UTILITY=1): left out of automatic recall, never deleted. */
+export function attenuatedIds(root: string, env: NodeJS.ProcessEnv = process.env): Set<string> {
+  return new Set(
+    utilityEnabled(env) ? [...utilityEffects(root)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
+  );
 }
 
 export function dedupedRecently(state: RecallState, id: string): boolean {
@@ -183,9 +190,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const stored = readState(input.root, input.sessionId);
   const state: RecallState = { ...stored, turn: stored.turn + 1 };
   // Memory utility (OMC_MEMORY_UTILITY=1): an attenuated item is left out of automatic recall, never deleted.
-  const attenuated = new Set(
-    utilityEnabled(env) ? [...utilityEffects(input.root)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
-  );
+  const attenuated = attenuatedIds(input.root, env);
   const allCandidates = await loadApprovedCandidates(input.root, now);
   const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id));
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));

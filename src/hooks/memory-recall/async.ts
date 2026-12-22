@@ -1,16 +1,19 @@
 /**
  * Background delivery of the recall hook (OMC_MEMORY_RECALL_DELIVERY=async, with OMC_MEMORY_RECALL=on).
  *
- * The prompt hook starts one detached worker per prompt and waits a short time (OMC_RECALL_WAIT_MS) for it. The worker
- * writes its answer into a handle file per session. The hook delivers the answer when it is in time, and otherwise its own
- * fast answer (recall.ts, deterministic); the answer of a late worker is delivered at the next PostToolUse, once.
+ * The prompt hook always runs the synchronous part (recall.ts, deterministic: reminders about changed or removed items,
+ * the external source, the turn counter and the approved items), and starts one detached worker per prompt. The worker
+ * selects the items of the prompt and settles the session's handle with them. The hook delivers those items when the
+ * worker settles within OMC_RECALL_WAIT_MS, and otherwise the next PostToolUse of the main thread delivers them. An item
+ * counts as injected only when it is delivered, and an item that was injected within the dedupe window is never delivered
+ * again. The worker does not run the wiki search, the judge, the reranker or the hints: async delivery has none of them.
  * A new prompt stops the worker of the previous prompt, but only when the process still has the start identity recorded
  * in the handle: a PID that was reused by another process is never signalled.
  */
 
 import { createHash, randomUUID } from 'crypto';
 import { spawn } from 'child_process';
-import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'fs';
 import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { strictProcessStartIdentityForPlatform } from '../../team/team-owner-epoch.js';
@@ -19,7 +22,7 @@ import { loadApprovedCandidates, overlapScore, wordsOf, type Candidate } from '.
 import { recalledBlock, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, recallGate, recallMode, sanitizeQuery } from './gate.js';
 import { appendRecallFailed } from './log.js';
-import { dedupedRecently, MAX_ITEMS, MIN_HIT } from './recall.js';
+import { attenuatedIds, dedupedRecently, MAX_ITEMS, MIN_HIT } from './recall.js';
 import { readState, writeState } from './state.js';
 import { selectWithModel, selectorModel, type ModelRunner } from './selector.js';
 
@@ -28,16 +31,22 @@ const MAX_WAIT_MS = 5000;
 const POLL_MS = 10;
 const PREVIEW_CHARS = 220;
 
-/** The handle of one session: the last prompt's worker, its answer when settled, and whether that answer is delivered. */
+/** One item the worker selected: delivered later, never before the synchronous part has settled. */
+export interface RecallItem {
+  id: string;
+  sha256: string;
+  preview: string;
+  text: string;
+}
+
+/** The handle of one session: the last prompt's worker and, once it has settled, the items it selected. */
 export interface RecallHandle {
   runId: string;
   pid: number | null;
   procStart: string | null;
   startedAt: string;
   settledAt: string | null;
-  consumed: boolean;
-  /** The framed text to inject, or null when the worker found nothing. */
-  context: string | null;
+  items: RecallItem[];
 }
 
 /** OMC_MEMORY_RECALL_DELIVERY: async only when set to async; anything else is sync. */
@@ -70,11 +79,17 @@ export function recallHandlePath(root: string, sessionId: string): string {
   return join(getOmcRoot(root), 'state', 'recall', `${digest}.json`);
 }
 
+// The claim file of one run: created once, by the process that delivers the run's items.
+function claimPathOf(path: string, runId: string): string {
+  return path.replace(/\.json$/, `.${runId}.delivered`);
+}
+
 function readHandle(path: string): RecallHandle | null {
   if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<RecallHandle>;
-    return typeof parsed.runId === 'string' ? (parsed as RecallHandle) : null;
+    if (typeof parsed.runId !== 'string') return null;
+    return { ...(parsed as RecallHandle), items: Array.isArray(parsed.items) ? parsed.items : [] };
   } catch {
     return null;
   }
@@ -89,9 +104,33 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+// The worker leads its own process group (it is detached), so the group takes its claude child with it. Off POSIX, or when
+// the group is gone, only the worker itself is signalled.
+function killWorker(pid: number): void {
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(-pid, 'SIGTERM');
+      return;
+    } catch {
+      // No group of that id: signal the process alone.
+    }
+  }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    // The worker already ended.
+  }
+}
+
+// Stops the worker of a handle, but only when the process still has the start identity the handle recorded.
+function stopWorker(handle: RecallHandle | null): void {
+  if (!handle?.pid || !handle.procStart) return;
+  if (strictProcessStartIdentityForPlatform(handle.pid) === handle.procStart) killWorker(handle.pid);
+}
+
 /**
- * Starts the worker of a prompt and returns its run id. The worker of the previous prompt is stopped first, but only
- * when the process still has the start identity the handle recorded. The worker reads the prompt from its stdin.
+ * Starts the worker of a prompt and returns its run id. The worker of the previous prompt is stopped first, and the
+ * previous handle's claim is dropped. The worker reads the prompt from its stdin.
  */
 export function startRecallWorker(input: {
   root: string;
@@ -102,19 +141,10 @@ export function startRecallWorker(input: {
 }): string {
   const path = recallHandlePath(input.root, input.sessionId);
   const previous = readHandle(path);
-  if (previous?.pid && previous.procStart) {
-    if (strictProcessStartIdentityForPlatform(previous.pid) === previous.procStart) {
-      try {
-        process.kill(previous.pid, 'SIGTERM');
-      } catch {
-        // The worker already ended.
-      }
-    }
-  }
+  stopWorker(previous);
+  if (previous) rmSync(claimPathOf(path, previous.runId), { force: true });
   const runId = randomUUID();
-  writeHandle(path, {
-    runId, pid: null, procStart: null, startedAt: new Date().toISOString(), settledAt: null, consumed: false, context: null,
-  });
+  writeHandle(path, { runId, pid: null, procStart: null, startedAt: new Date().toISOString(), settledAt: null, items: [] });
   const child = spawn(process.execPath, [input.workerScript], {
     detached: true,
     stdio: ['pipe', 'ignore', 'ignore'],
@@ -122,7 +152,7 @@ export function startRecallWorker(input: {
     env: { ...input.env, OMC_RECALL_WORKER: '1' },
   });
   child.on('error', () => {
-    // A worker that cannot start leaves its handle unsettled; the hook answers with the deterministic result.
+    // A worker that cannot start leaves its handle unsettled; the hook answers with the synchronous result.
   });
   child.stdin?.on('error', () => {
     // The worker closed its stdin early: it is not reading the prompt, so it cannot answer.
@@ -139,39 +169,67 @@ export function startRecallWorker(input: {
 }
 
 /**
- * Waits up to waitMs for the worker of runId. Ready when the worker settled (its answer, possibly none) and marks the
- * answer delivered. Not ready when the time is up or another prompt has taken the handle.
+ * Ends the session's recall without a new prompt worker: the worker of the last prompt is stopped and its items are
+ * dropped. Used for a prompt that the recall does not serve, so that an earlier answer is not delivered in its turn.
+ */
+export function cancelRecallWorker(root: string, sessionId: string): void {
+  const path = recallHandlePath(root, sessionId);
+  const previous = readHandle(path);
+  stopWorker(previous);
+  if (previous) rmSync(claimPathOf(path, previous.runId), { force: true });
+  rmSync(path, { force: true });
+}
+
+/**
+ * Waits up to waitMs for the worker of runId. Ready when the worker has settled (with its items, possibly none). Not
+ * ready when the time is up or another prompt has taken the handle. Waiting marks nothing: delivery does that.
  */
 export async function waitForRecallWorker(input: {
   root: string;
   sessionId: string;
   runId: string;
   waitMs: number;
-}): Promise<{ ready: true; context: string | null } | { ready: false }> {
+}): Promise<{ ready: true } | { ready: false }> {
   const path = recallHandlePath(input.root, input.sessionId);
   const deadline = Date.now() + input.waitMs;
   for (;;) {
     const handle = readHandle(path);
     if (handle?.runId !== input.runId) return { ready: false };
-    if (handle.settledAt !== null) {
-      if (!handle.consumed) writeHandle(path, { ...handle, consumed: true });
-      return { ready: true, context: handle.context };
-    }
+    if (handle.settledAt !== null) return { ready: true };
     if (Date.now() >= deadline) return { ready: false };
     await sleep(POLL_MS);
   }
 }
 
+// Claims the delivery of a run: exactly one process creates its claim file, so two PostToolUse hooks that read the same
+// handle together deliver its items once.
+function claimDelivery(path: string, runId: string): boolean {
+  try {
+    closeSync(openSync(claimPathOf(path, runId), 'wx'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * The answer of the session's worker, once: null unless the worker settled with a text that was not delivered yet.
- * Called at PostToolUse. The text is delivered from then on only as the `consumed` mark is set.
+ * The items of the session's worker that are due now, unframed, or null. Called after the synchronous part of the prompt
+ * (the hook) and at PostToolUse. An item that was injected within the dedupe window is left out. The items that remain
+ * are recorded as injected here, the only moment an item of the worker counts as injected.
  */
-export function takeRecallAnswer(root: string, sessionId: string): string | null {
+export function deliverRecallAnswer(root: string, sessionId: string): string | null {
   const path = recallHandlePath(root, sessionId);
   const handle = readHandle(path);
-  if (!handle || handle.settledAt === null || handle.consumed || handle.context === null) return null;
-  writeHandle(path, { ...handle, consumed: true });
-  return handle.context;
+  if (!handle || handle.settledAt === null || handle.items.length === 0) return null;
+  if (!claimDelivery(path, handle.runId)) return null;
+  const state = readState(root, sessionId);
+  const fresh = handle.items.filter(item => !dedupedRecently(state, item.id));
+  if (fresh.length === 0) return null;
+  const block = recalledBlock(fresh.map((item): MemoryItem => ({ id: item.id, text: item.text })));
+  if (block === '') return null;
+  for (const item of fresh) state.injected[item.id] = { turn: state.turn, sha256: item.sha256, preview: item.preview };
+  writeState(root, sessionId, state);
+  return block;
 }
 
 // The approved items the worker may inject without a model: the pool scored by shared words.
@@ -185,27 +243,16 @@ function scoredCandidates(pool: Candidate[], query: string): Candidate[] {
     .map(hit => hit.candidate);
 }
 
-/** Records the injected items in the dedupe state, the same way the prompt hook does. */
-function recordInjected(root: string, sessionId: string, items: Candidate[]): void {
-  const state = readState(root, sessionId);
-  const turn = state.turn + 1;
-  const injected = { ...state.injected };
-  for (const item of items) {
-    injected[item.id] = { turn, sha256: item.sha256, preview: cpSlice(item.text, PREVIEW_CHARS) };
-  }
-  writeState(root, sessionId, { ...state, turn, injected });
-}
-
 /**
- * The worker process: computes the answer for one prompt and settles the handle with it. Writes nothing when another
- * prompt has taken the handle, and records a recall_failed row when it cannot give an answer.
+ * The worker process: selects the items of one prompt and settles the handle with them. Records nothing as injected
+ * (delivery does that), writes nothing when another prompt has taken the handle, and records a recall_failed row when
+ * the model selector cannot answer.
  */
 export async function runRecallWorker(input: {
   root: string;
   sessionId: string;
   prompt: string;
   runId: string;
-  envelope: (text: string) => string;
   /** The model of OMC_MEMORY_SELECTOR=model; without it the model selector cannot answer. */
   runModel?: ModelRunner;
   now?: number;
@@ -213,40 +260,38 @@ export async function runRecallWorker(input: {
   const path = recallHandlePath(input.root, input.sessionId);
   if (readHandle(path)?.runId !== input.runId) return;
   const now = input.now ?? Date.now();
-  let context: string | null = null;
+  let items: RecallItem[] = [];
   const pastOK = recallGate() === 'always' || isPastQuestion(input.prompt);
   if (pastOK) {
     const query = sanitizeQuery(input.prompt);
     const state = readState(input.root, input.sessionId);
-    const pool = (await loadApprovedCandidates(input.root, now)).filter(candidate => !dedupedRecently(state, candidate.id));
-    let items: Candidate[];
+    const attenuated = attenuatedIds(input.root);
+    const pool = (await loadApprovedCandidates(input.root, now))
+      .filter(candidate => !attenuated.has(candidate.id) && !dedupedRecently(state, candidate.id));
+    let chosen: Candidate[];
     if (selectorModel()) {
       const selection = input.runModel
         ? await selectWithModel(query, pool, input.runModel)
         : { ok: false as const, reason: 'no-answer' as const };
       if (!selection.ok) {
         recordRecallFailed(input.root, input.sessionId, selection.reason, now);
-        items = [];
+        chosen = [];
       } else {
-        items = selection.ids.flatMap(id => pool.filter(candidate => candidate.id === id));
+        chosen = selection.ids.flatMap(id => pool.filter(candidate => candidate.id === id));
       }
     } else {
-      items = scoredCandidates(pool, query);
+      chosen = scoredCandidates(pool, query);
     }
-    if (items.length > 0) {
-      const block = recalledBlock(items.map((item): MemoryItem => ({ id: item.id, text: item.text })));
-      if (block !== '') {
-        context = input.envelope(block);
-        recordInjected(input.root, input.sessionId, items);
-      }
-    }
+    items = chosen.map(candidate => ({
+      id: candidate.id, sha256: candidate.sha256, preview: cpSlice(candidate.text, PREVIEW_CHARS), text: candidate.text,
+    }));
   }
   const current = readHandle(path);
   if (current?.runId !== input.runId) return;
-  writeHandle(path, { ...current, settledAt: new Date(now).toISOString(), context });
+  writeHandle(path, { ...current, settledAt: new Date(now).toISOString(), items });
 }
 
-/** Records a worker failure in the recall log. The caller settles the handle without a context. */
+/** Records a worker failure in the recall log. The caller settles the handle without items. */
 export function recordRecallFailed(root: string, sessionId: string, reason: string, now: number = Date.now()): void {
   appendRecallFailed(root, { ts: new Date(now).toISOString(), session_id: sessionId, event: 'recall_failed', reason });
 }

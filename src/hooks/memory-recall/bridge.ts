@@ -6,10 +6,10 @@
  */
 
 import { preCompactText, postCompactClear, runRecall } from './recall.js';
-import { recallMode } from './gate.js';
+import { isNoRecallTurn, isUserPrompt, recallMode } from './gate.js';
 import {
-  isRecallWorker, recallAsyncOn, recallHandlePath, recallWaitMs, runRecallWorker, startRecallWorker,
-  takeRecallAnswer, waitForRecallWorker,
+  cancelRecallWorker, deliverRecallAnswer, isRecallWorker, recallAsyncOn, recallHandlePath, recallWaitMs, runRecallWorker,
+  startRecallWorker, waitForRecallWorker,
 } from './async.js';
 import { recallFailedLogPath } from './log.js';
 import type { ModelRunner } from './selector.js';
@@ -61,6 +61,11 @@ export async function recallDeterministic(target: HookTarget & { prompt: string 
 /** Whether the prompt hook runs in async delivery: OMC_MEMORY_RECALL_DELIVERY=async with the recall switch on. */
 export { recallAsyncOn, recallWaitMs };
 
+/** Whether the recall serves this prompt at all: the user's own words, and not the no-recall line. The same gates as runRecall. */
+export function recallEligible(prompt: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return isUserPrompt(prompt) && !isNoRecallTurn(prompt, env);
+}
+
 /** True inside the background worker, where the hook answers nothing (no recursion). */
 export function recallWorkerGuard(env: NodeJS.ProcessEnv = process.env): boolean {
   return isRecallWorker(env);
@@ -74,18 +79,26 @@ export function recallAsyncStart(input: HookTarget & { prompt: string; workerScr
   });
 }
 
-/** Waits for the worker of a prompt for waitMs; `ready` with its framed text (or null) once it has settled. */
+/** Waits for the worker of a prompt for waitMs; `ready` once it has settled. Delivery is recallAsyncDeliver. */
 export function recallAsyncWait(input: HookTarget & { runId: string; waitMs: number }) {
   return waitForRecallWorker({
     root: resolveProjectMemoryRoot(input.cwd), sessionId: input.sessionId, runId: input.runId, waitMs: input.waitMs,
   });
 }
 
-/** The worker body: settles the handle of one prompt. `envelope` frames the text as untrusted data. */
+/** Drops the worker and the items of the last prompt: for a prompt the recall does not serve. */
+export function recallAsyncCancel(target: HookTarget): void {
+  try {
+    cancelRecallWorker(resolveProjectMemoryRoot(target.cwd), target.sessionId);
+  } catch {
+    // Fail-open: a handle that cannot be removed is settled or superseded by the next prompt.
+  }
+}
+
+/** The worker body: settles the handle of one prompt with its items. */
 export async function recallAsyncRun(input: HookTarget & {
   prompt: string;
   runId: string;
-  envelope: (text: string) => string;
   runModel?: ModelRunner;
 }): Promise<void> {
   try {
@@ -94,7 +107,6 @@ export async function recallAsyncRun(input: HookTarget & {
       sessionId: input.sessionId,
       prompt: input.prompt,
       runId: input.runId,
-      envelope: input.envelope,
       runModel: input.runModel,
     });
   } catch {
@@ -102,10 +114,10 @@ export async function recallAsyncRun(input: HookTarget & {
   }
 }
 
-/** The answer of the session's worker, delivered once. Read at PostToolUse. */
-export function recallAsyncTake(target: HookTarget): string | null {
+/** The items of the session's worker that are due, unframed, delivered once. Called by the hook and at PostToolUse. */
+export function recallAsyncDeliver(target: HookTarget): string | null {
   try {
-    return takeRecallAnswer(resolveProjectMemoryRoot(target.cwd), target.sessionId);
+    return deliverRecallAnswer(resolveProjectMemoryRoot(target.cwd), target.sessionId);
   } catch {
     return null;
   }

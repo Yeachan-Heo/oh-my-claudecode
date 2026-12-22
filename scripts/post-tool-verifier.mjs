@@ -1730,8 +1730,9 @@ async function main() {
 
     const response = { continue: true };
     const hookOutput = {};
-    // The answer of the background recall worker (async delivery), once: it follows the message of this tool call.
-    const pendingRecall = takePendingRecall(directory, sessionId);
+    // The items of the background recall worker (async delivery), once: they follow the message of this tool call. A call inside a
+    // subagent never takes them: the answer belongs to the main thread.
+    const pendingRecall = data.agent_id || data.agentId ? null : await takePendingRecall(directory, sessionId);
     const additionalContext = [combineMessages(composed.message, listOutput?.additionalContext), yieldMessage, pendingRecall].filter(Boolean).join('\n\n');
     if (additionalContext) hookOutput.additionalContext = additionalContext;
 

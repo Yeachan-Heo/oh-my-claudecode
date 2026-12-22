@@ -9040,6 +9040,8 @@ async function memoryFlush($, cfg) {
   try {
     // A host without model.fork cannot answer: no request, no cycle mark and no record, so the switch does nothing there.
     if (typeof $.model?.fork !== 'function') return;
+    // An off-record session sends nothing and leaves no record, also not the facts of this cycle (offRecordSession).
+    if (await offRecordSession($, cfg)) return;
     const usage = await $.session.usage();
     const tokens = usage?.context?.tokens;
     if (!Number.isFinite(tokens) || tokens <= 0 || !cfg.memoryDir) return;
@@ -9280,11 +9282,9 @@ async function promptSectionRow($, cfg, event, id, fields) {
   if (typeof sessionId !== 'string' || sessionId === '') return;
   const key = `${sessionId}\n${event}\n${id}`;
   if (session.promptSectionRows.has(key)) return;
+  // appendLine re-reads the file and retries, so concurrent sections do not drop each other's rows; the key counts once the row is in.
+  await appendLine($, `${cfg.promptSectionDir}/${safeName(sessionId)}.jsonl`, JSON.stringify({ event, id, ...fields }));
   session.promptSectionRows.add(key);
-  const path = `${cfg.promptSectionDir}/${safeName(sessionId)}.jsonl`;
-  let held = '';
-  try { const read = await $.fs.read(path); if (typeof read === 'string') held = read; } catch { held = ''; }
-  await $.fs.write(path, `${held}${JSON.stringify({ event, id, ...fields })}\n`);
 }
 
 /** Registers the handlers; the session state starts fresh. */

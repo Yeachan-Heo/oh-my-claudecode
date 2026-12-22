@@ -163,16 +163,19 @@ describe('memory recall delivered in the background (OMC_MEMORY_RECALL_DELIVERY=
   it('stops the worker of the previous prompt when a new prompt starts, and its result is never delivered', async () => {
     const cwd = tempDir('recall-async-restart-');
     writeRollbackPage(cwd);
-    const env = asyncEnv(fakeClaude(cwd, { seconds: 4, ids: ['wiki:deploy-rollback'] }));
+    // The first worker sleeps 60 s: it can only end early by the signal of the second prompt.
+    const env = asyncEnv(fakeClaude(cwd, { seconds: 60, ids: ['wiki:deploy-rollback'] }));
     runHook(recallPayload(cwd, 'async-2', PAST_PROMPT), env);
     const firstPid = readHandle(cwd, 'async-2').pid;
     expect(firstPid).toBeGreaterThan(0);
 
-    const second = runHook(recallPayload(cwd, 'async-2', `${PAST_PROMPT} jeszcze raz`), env);
+    const second = runHook(recallPayload(cwd, 'async-2', `${PAST_PROMPT} jeszcze raz`), asyncEnv(fakeClaude(cwd, { seconds: 0, ids: [] })));
     expect(second.status).toBe(0);
-    const secondHandle = readHandle(cwd, 'async-2');
-    expect(secondHandle.pid).not.toBe(firstPid);
+    expect(readHandle(cwd, 'async-2').pid).not.toBe(firstPid);
     expect(await pollUntil(() => !alive(firstPid), 5_000)).toBeTruthy();
+    // The stopped worker never settles the handle: only the second prompt's worker does.
+    expect(await pollUntil(() => readHandle(cwd, 'async-2')?.settledAt)).toBeTruthy();
+    expect(additionalContextOf(runPostTool(cwd, 'async-2', env).stdout)).not.toContain('wiki:deploy-rollback');
   });
 
   it('never signals a live process whose start identity differs from the one in the handle', async () => {
@@ -188,7 +191,10 @@ describe('memory recall delivered in the background (OMC_MEMORY_RECALL_DELIVERY=
     }));
     const hook = runHook(recallPayload(cwd, 'async-3', PAST_PROMPT), asyncEnv(fakeClaude(cwd, { seconds: 1, ids: [] })));
     expect(hook.status).toBe(0);
-    expect(alive(foreign.pid)).toBe(true);
+    // A child that received a signal is reaped in the event loop, and then its signal code is set. Yield the loop first.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(foreign.signalCode).toBeNull();
+    expect(foreign.exitCode).toBeNull();
   });
 
   it.each([
@@ -201,9 +207,71 @@ describe('memory recall delivered in the background (OMC_MEMORY_RECALL_DELIVERY=
     const hook = runHook(recallPayload(cwd, 'async-4', PAST_PROMPT), env);
     expect(hook.status).toBe(0);
     expect(await pollUntil(() => readHandle(cwd, 'async-4')?.settledAt)).toBeTruthy();
-    expect(readHandle(cwd, 'async-4').context).toBeNull();
+    expect(readHandle(cwd, 'async-4').items).toEqual([]);
     expect(additionalContextOf(runPostTool(cwd, 'async-4', env).stdout)).not.toContain('recalled-memory');
     expect(readFileSync(bridge.recallFailedLogPath(cwd), 'utf-8')).toContain('"event":"recall_failed"');
+  });
+
+  it('starts no worker for a prompt the recall does not serve: the no-recall line, a slash command, a host message', () => {
+    const cwd = tempDir('recall-async-gate-');
+    writeRollbackPage(cwd);
+    const env = {
+      ...asyncEnv(fakeClaude(cwd, { seconds: 0, ids: ['wiki:deploy-rollback'] })),
+      OMC_MEMORY_RECALL_GATE: 'always',
+      OMC_OFF_RECORD: '1',
+    };
+    for (const prompt of [`omc: no-recall ${PAST_PROMPT}`, `/memory ${PAST_PROMPT}`, `<task-notification>${PAST_PROMPT}</task-notification>`]) {
+      expect(runHook(recallPayload(cwd, 'gate-1', prompt), env).status).toBe(0);
+      expect(readHandle(cwd, 'gate-1')).toBeNull();
+    }
+  });
+
+  it('does not count a late worker item as injected when no tool call delivers it', async () => {
+    const cwd = tempDir('recall-async-late-');
+    writeRollbackPage(cwd);
+    runHook(recallPayload(cwd, 'late-1', PAST_PROMPT), asyncEnv(fakeClaude(cwd, { seconds: 1, ids: ['wiki:deploy-rollback'] })));
+    expect(await pollUntil(() => readHandle(cwd, 'late-1')?.settledAt)).toBeTruthy();
+    // The turn had no tool call, so the item was never shown. The next prompt must still receive it.
+    const next = runHook(recallPayload(cwd, 'late-1', `${PAST_PROMPT} znowu`), { ...asyncEnv(fakeClaude(cwd, { seconds: 0, ids: ['wiki:deploy-rollback'] })), OMC_RECALL_WAIT_MS: '5000' });
+    expect(additionalContextOf(next.stdout)).toContain('Procedura cofnięcia wdrożenia po błędzie');
+  });
+
+  it('injects a selected item once: the synchronous part and the worker agree, and PostToolUse does not repeat it', () => {
+    const cwd = tempDir('recall-async-once-');
+    writePage(cwd, {
+      filename: 'deploy-steps.md',
+      content: 'Steps.',
+      frontmatter: {
+        title: 'Steps', tags: [], created: '2026-12-01T00:00:00.000Z', updated: '2026-12-01T00:00:00.000Z',
+        sources: [], links: [], category: 'decision', confidence: 'high', schemaVersion: 1,
+        recall: true, recall_summary: 'deploy steps',
+      },
+    });
+    const env = { ...asyncEnv(fakeClaude(cwd, { seconds: 0, ids: ['wiki:deploy-steps'] })), OMC_RECALL_WAIT_MS: '5000' };
+    const hook = runHook(recallPayload(cwd, 'once-1', 'jak ustaliliśmy wcześniej, jak zrobić deploy?'), env);
+    expect(hook.status).toBe(0);
+    expect(additionalContextOf(hook.stdout).split('wiki:deploy-steps').length - 1).toBe(1);
+    expect(additionalContextOf(runPostTool(cwd, 'once-1', env).stdout)).not.toContain('wiki:deploy-steps');
+  });
+
+  it('leaves the delivery to the main thread: a PostToolUse of a subagent does not take it', async () => {
+    const cwd = tempDir('recall-async-agent-');
+    writeRollbackPage(cwd);
+    const env = asyncEnv(fakeClaude(cwd, { seconds: 0, ids: ['wiki:deploy-rollback'] }));
+    runHook(recallPayload(cwd, 'agent-1', PAST_PROMPT), env);
+    expect(await pollUntil(() => readHandle(cwd, 'agent-1')?.settledAt)).toBeTruthy();
+    const inSubagent = spawnSync(NODE, [POST_SCRIPT], {
+      cwd,
+      encoding: 'utf-8',
+      input: JSON.stringify({
+        hook_event_name: 'PostToolUse', tool_name: 'Read', tool_input: { file_path: join(cwd, 'notes.txt') },
+        tool_response: 'hello', session_id: 'agent-1', agent_id: 'sub-1', cwd,
+      }),
+      env: { ...process.env, ...env },
+      timeout: 20_000,
+    });
+    expect(additionalContextOf(inSubagent.stdout)).not.toContain('wiki:deploy-rollback');
+    expect(additionalContextOf(runPostTool(cwd, 'agent-1', env).stdout)).toContain('wiki:deploy-rollback');
   });
 
   it('without the delivery switch injects the sync result and writes no handle file', () => {

@@ -63,17 +63,25 @@ async function frame(text) {
   return envelope ? envelope.untrustedEnvelopeAround(text, 'file-content') : text;
 }
 
-// Async delivery (OMC_MEMORY_RECALL_DELIVERY=async): the worker of this prompt answers if it settles within the wait; otherwise
-// the fast answer of the hook is injected now, and the worker's answer comes at the next PostToolUse.
+// Async delivery (OMC_MEMORY_RECALL_DELIVERY=async): the synchronous part always answers now. The worker's items join it when the
+// worker settles within the wait; otherwise they come at the next PostToolUse.
 async function promptContext(bridge, target) {
   if (!bridge.recallAsyncOn(process.env)) {
     const text = await bridge.recallForPrompt(target);
     return text ? frame(text) : null;
   }
+  // A prompt the recall does not serve (a slash command, a host message, the no-recall line) starts no worker and delivers nothing.
+  if (!bridge.recallEligible(target.prompt, process.env)) {
+    bridge.recallAsyncCancel(target);
+    return null;
+  }
   const runId = bridge.recallAsyncStart({ ...target, workerScript: WORKER_SCRIPT, env: process.env });
-  const answer = await bridge.recallAsyncWait({ ...target, runId, waitMs: bridge.recallWaitMs(process.env) });
-  if (answer.ready) return answer.context;
-  const text = await bridge.recallDeterministic(target);
+  const [fast, settled] = await Promise.all([
+    bridge.recallDeterministic(target),
+    bridge.recallAsyncWait({ ...target, runId, waitMs: bridge.recallWaitMs(process.env) }),
+  ]);
+  const delivered = settled.ready ? bridge.recallAsyncDeliver(target) : null;
+  const text = [fast, delivered].filter(Boolean).join('\n\n');
   return text ? frame(text) : null;
 }
 
