@@ -24,7 +24,7 @@ The `tracker` command exists only when `OMC_TRACKER=1` is set in the environment
 2. Write the draft body, and the stack frames one per line when you have them, to files. Run `omc tracker dupcheck --title "$(cat "$title_file")" --body-file <body> [--frames <frames>] [--component <name>] [--path <path>] [--repo <owner/name>] --json`. Without `--repo` the current repository is searched.
 3. Read `verdict` and `epistemic`:
    - `duplicate_of`: `items[0]` is the duplicate. Offer a comment on it instead of a new issue.
-   - `fix_in_flight`: an open pull request closes the issue or mentions the path. Report that pull request first.
+   - `fix_in_flight`: an open pull request closes the duplicate. Report that pull request first. A pull request that only mentions the `--path` is listed with confidence 0.5 and does not change the verdict.
    - `related`: list the items. Do not call them duplicates.
    - `none`: no shared evidence. A new issue is reasonable.
    - `unknown`: gh failed. Report `warning`. Never treat this as `none`.

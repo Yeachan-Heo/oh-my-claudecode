@@ -37,6 +37,19 @@ describe('tracker-triage skill', () => {
     expect(text).toContain('bisect reads only git');
   });
 
+  it('describes fix_in_flight, the error codes and the calibration as the code computes them', () => {
+    const text = readFileSync(SKILL_FILE, 'utf8');
+    const reference = readFileSync(join(SKILL_DIR, 'references', 'dupcheck.md'), 'utf8');
+
+    expect(text).toContain('closes the duplicate');
+    expect(text).not.toContain('closes the issue or mentions the path');
+    expect(reference).toContain('leaves the verdict as it is');
+    expect(reference).toContain('an errno name or `ERR_*`');
+    expect(reference).not.toContain('E[A-Z]{3,}');
+    expect(reference).toContain('does not name the same original');
+    expect(reference).not.toContain('first referenced issue');
+  });
+
   it('keeps SKILL.md small and every referenced file present and small', () => {
     const text = readFileSync(SKILL_FILE, 'utf8');
     expect(Buffer.byteLength(text)).toBeLessThan(SKILL_MAX_BYTES);
@@ -58,7 +71,9 @@ describe('issue-create duplicate step', () => {
     expect(text).toContain('OMC_TRACKER=1');
     expect(text).toContain('echo "$OMC_TRACKER"');
     expect(text).toContain('omc tracker dupcheck');
-    expect(text).toContain('--title "$(cat <title file>)" --body-file <draft file> --repo "<repo>" --json');
+    expect(text).toContain('--title "$(cat <title file>)" --body-file <draft file> --json');
+    expect(text).toContain('only when the user gave `--repo`');
+    expect(text).not.toContain('--body-file <draft file> --repo "<repo>" --json');
     expect(text).toContain('gh issue list --repo <repo>');
   });
 });

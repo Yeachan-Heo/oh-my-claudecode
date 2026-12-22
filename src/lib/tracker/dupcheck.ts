@@ -53,7 +53,7 @@ export interface DupcheckResult {
 }
 
 export interface DupcheckInput extends Draft {
-  /** Path the fix would change: an open pull request that mentions it counts as a fix in flight. */
+  /** Path the fix would change: an open pull request that mentions it is listed with confidence 0.5. */
   path?: string;
 }
 
