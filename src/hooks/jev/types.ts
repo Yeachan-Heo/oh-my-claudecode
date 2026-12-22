@@ -5,9 +5,6 @@
  * (judgment point, heuristic twin, shadow mode, degraded mode).
  */
 
-/** The judgment points declared by the TypeScript hooks. */
-export type JudgmentPointName = 'model-routing';
-
 /**
  * TypeSafe question shapes. The API rejects any other casing with HTTP 400,
  * so these literals are the wire values.
