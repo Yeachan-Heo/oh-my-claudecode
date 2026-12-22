@@ -10,6 +10,8 @@ const BATCH_HARD_EXIT_FACTOR = 3;
 // Keep module loading and synchronous state reads off the SessionStart event loop.
 process.once('message', async ({ step, options, deadline, budgetMs }) => {
   let result = null;
+  // Set by the batch step: the notice is cleared only after the hook has taken its line.
+  let confirm = null;
   if (step === 'batch') {
     setTimeout(() => process.exit(0), budgetMs * BATCH_HARD_EXIT_FACTOR).unref();
   }
@@ -30,7 +32,9 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
     } else if (step === 'batch') {
       // The batch collect reads its own state root from the profile; it needs no state root of the advisory steps.
       const { batchAutocollectLine } = await import('./batch-autocollect.mjs');
-      result = await batchAutocollectLine({ directory: options.directory, budgetMs });
+      const notice = await batchAutocollectLine({ directory: options.directory, budgetMs });
+      result = notice?.line ?? null;
+      confirm = notice?.confirm ?? null;
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {
@@ -45,4 +49,14 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
     // Advisory failures must not suppress restore or the sibling's output.
   }
   if (process.connected) process.send(result, () => {});
+  // The parent answers with an ack only while it still waits for this line. Without it (the parent stopped listening) the notice stays.
+  if (confirm !== null && process.connected) {
+    await new Promise((done) => {
+      process.once('disconnect', done);
+      process.once('message', async (message) => {
+        if (message?.ack === true) await confirm();
+        if (process.connected) process.disconnect();
+      });
+    });
+  }
 });
