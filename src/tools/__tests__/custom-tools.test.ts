@@ -38,10 +38,10 @@ function writeModule(dir: string, file: string, source: string): void {
 }
 
 /** Loads the custom tools with the given environment; the project directory is the temporary root. */
-async function load(env: Record<string, string>): Promise<void> {
+async function load(env: Record<string, string>, cwd = root): Promise<void> {
   configureCustomTools({
     env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir, ...env },
-    cwd: root,
+    cwd,
     reserved: builtinToolNames(),
     log: (line) => logs.push(line),
   });
@@ -123,6 +123,15 @@ export default () => ({
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain('project_tool');
 
     await load({ OMC_ENABLE_TOOLS: 'custom', OMC_TRUST_PROJECT_TOOLS: '1', ...project });
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('project_tool');
+  });
+
+  it('loads the worktree .omc/tools when the working directory is a subdirectory of the worktree', async () => {
+    writeModule(join(root, '.omc', 'tools'), 'project_tool.mjs', ECHO_UPPER.replace('echo_upper', 'project_tool'));
+    const subdirectory = join(root, 'packages', 'app');
+    mkdirSync(subdirectory, { recursive: true });
+
+    await load({ OMC_ENABLE_TOOLS: 'custom', OMC_TRUST_PROJECT_TOOLS: '1' }, subdirectory);
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('project_tool');
   });
 

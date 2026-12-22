@@ -12,7 +12,7 @@ import { delimiter, join, resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { z } from 'zod';
 import type { ToolDef } from '../../mcp/tool-registry.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { getGlobalOmcConfigPath } from '../../utils/paths.js';
 import { commandTool } from './command-tool.js';
 import {
@@ -21,7 +21,6 @@ import {
   CUSTOM_LOAD_LIMIT_MS,
   DESCRIPTION_LIMIT,
   NAME_PATTERN,
-  errorResult,
   frameCustomResult,
   framedErrorResult,
   withCallLimit,
@@ -52,11 +51,11 @@ export function configuredToolDirs(env: CustomToolsEnv = process.env, cwd: strin
 
 /**
  * The directories read for custom tools: the global OMC tools directory, the directories of OMC_CUSTOM_TOOLS_PATHS, and
- * the tools directory of the project's OMC root (getOmcRoot) only when OMC_TRUST_PROJECT_TOOLS=1.
+ * the tools directory of the OMC root of the worktree that holds cwd, only when OMC_TRUST_PROJECT_TOOLS=1.
  */
 export function customToolDirs(env: CustomToolsEnv = process.env, cwd: string = process.cwd()): string[] {
   const dirs = [getGlobalOmcConfigPath('tools'), ...configuredToolDirs(env, cwd)];
-  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(getOmcRoot(cwd, env), 'tools'));
+  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(getOmcRoot(resolveToWorktreeRoot(cwd), env), 'tools'));
   return dirs;
 }
 
@@ -135,7 +134,7 @@ function moduleTool(spec: ModuleSpec): ToolDef {
     handler: async (args) => {
       const parsed = object.safeParse(args);
       if (!parsed.success) {
-        return errorResult(parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '));
+        return framedErrorResult(parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '), spec.name);
       }
       try {
         const text = await withCallLimit(spec.name, async () => String(await spec.handler(parsed.data)));
