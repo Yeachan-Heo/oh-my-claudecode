@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { adaptCommand } from '../adapt.js';
 
@@ -88,6 +89,24 @@ describe('omc adapt switch', () => {
     process.env.OMC_ADAPT = 'true';
     expect(await adaptCommand('herdr', 'status', { json: true, cwd })).toBe(2);
     expect(logged).toEqual([]);
+  });
+});
+
+describe('omc adapt state root', () => {
+  it('reads the state the herdr bridge wrote in the git worktree when run from a subdirectory without OMC_STATE_DIR', async () => {
+    delete process.env.OMC_STATE_DIR;
+    const repo = join(tmp, 'repo');
+    const sub = join(repo, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    execFileSync('git', ['init', '-q', repo]);
+    const seqDir = join(repo, '.omc', 'adapters', 'herdr', 'seq');
+    mkdirSync(seqDir, { recursive: true });
+    writeFileSync(join(seqDir, 'omc-runtime.json'), JSON.stringify({ seq: 7, updated_at: '2026-12-19T10:00:00Z' }));
+    process.env.HERDR_ENV = '1';
+    process.env.HERDR_PANE_ID = 'w1:p1';
+    expect(await adaptCommand('herdr', 'status', { json: true, cwd: sub })).toBe(0);
+    expect(JSON.parse(output()).seq).toBe(7);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 });
 

@@ -1307,7 +1307,7 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 
 `OMC_HERDR_BRIDGE=1` makes OMC report its lifecycle to the Herdr pane that hosts the session: `working`, `blocked` or `idle`. It acts only inside a Herdr pane (`HERDR_ENV=1` with a well-formed `HERDR_PANE_ID`) and only through a Herdr binary named by an absolute `HERDR_BIN_PATH`, or a `HERDR_SOCKET_PATH`. Without the switch the hooks start no bridge process.
 
-With the switch on, the existing hooks report. A hook waits at most 250 ms for its report. Before that wait, two steps run and the wait does not cut them short: the state root lookup (up to three git calls) and the sequence lock, which waits at most 100 ms. A report whose sequence lock is not taken is not sent. By default only a Bash permission prompt is reported as `blocked`; the other prompts need the Notification registration below.
+With the switch on, the existing hooks report. A hook waits at most 250 ms for each Herdr transport (the socket, then the CLI fallback), so a report can take about 500 ms in all. Before that wait, two steps run and the wait does not cut them short: the state root lookup (up to three git calls) and the sequence lock, which waits at most 100 ms. A report whose sequence lock is not taken is not sent. By default only a Bash permission prompt is reported as `blocked`; the other prompts need the Notification registration below.
 
 | Event | Script | Reported state |
 |-------|--------|----------------|

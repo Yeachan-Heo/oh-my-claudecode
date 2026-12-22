@@ -27,6 +27,7 @@ import {
   repliesSince,
   replyKey,
   GhError,
+  assertPublicRepo,
   issueMetadata,
   parseGithubIssueUrl,
   searchRepositories,
@@ -99,6 +100,11 @@ export async function installCheck(options: { json?: boolean; env?: NodeJS.Proce
 }
 
 /** A failed gh call: a missing binary exits 2 like a missing agent-reach, anything else exits 1. */
+/** An ISO time as UTC with whole seconds, the form GitHub's since filter takes. */
+function toUtcSeconds(value: string): string {
+  return new Date(Math.floor(Date.parse(value) / 1000) * 1000).toISOString().replace('.000Z', 'Z');
+}
+
 function ghFailure(error: unknown): CommandResult {
   if (error instanceof GhError && error.missing) return fail(error.message, 2);
   return fail(error instanceof Error ? error.message : String(error));
@@ -115,6 +121,7 @@ export async function githubPublicProbe(options: {
   const ref = parseGithubIssueUrl(options.url);
   if (!ref) return fail('probe needs an https://github.com/<owner>/<repo>/issues/<n> or /pull/<n> URL');
   try {
+    await assertPublicRepo(ref, env);
     const meta = await issueMetadata(ref, env);
     if (options.json) return ok(`${JSON.stringify({ ok: true, boundary: 'logged_in_read', ...meta }, null, 2)}\n`);
     return ok(
@@ -179,14 +186,16 @@ export async function githubReplyMonitor(options: {
   if (options.since !== undefined && Number.isNaN(Date.parse(options.since))) {
     return fail('--since must be an ISO time, for example 2026-12-01T00:00:00Z');
   }
+  // Stored and sent as UTC with whole seconds, the form of GitHub's since filter. A time without a zone is read in the local zone.
+  const explicit = options.since === undefined ? undefined : toUtcSeconds(options.since);
   // An explicit --since later than the saved cursor replaces it. An earlier one never moves the cursor back, so nothing repeats.
-  const explicit = options.since;
   const since = explicit !== undefined && (saved === null || Date.parse(explicit) > Date.parse(saved.since)) ? explicit : (saved?.since ?? null);
   if (since === null) return fail('no cursor yet: pass --since <ISO time> on the first run');
   const start = since;
   // The keys of the saved cursor second apply only while the cursor is the saved one.
   const seenAtStart = saved !== null && start === saved.since ? saved.seenAtSince : [];
   try {
+    await assertPublicRepo(ref, env);
     // The snapshot boundary is taken before the first fetch. A reply created after it is left for the next poll, so a list
     // fetched later cannot advance the cursor past a reply that a list fetched earlier did not see.
     const boundary = new Date().toISOString();

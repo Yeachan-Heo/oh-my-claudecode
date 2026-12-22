@@ -92,6 +92,7 @@ function installFakes(): void {
   const doctor = writeFixture('doctor', DOCTOR_JSON);
   const repos = writeFixture('repos', REPOS_JSON);
   const issue = writeFixture('issue', ISSUE_JSON);
+  const repoMeta = writeFixture('repo-meta', { full_name: 'o/r', private: false });
   const comments = writeFixture('comments', COMMENTS_JSON);
   const reviews = writeFixture('reviews', REVIEWS_JSON);
   const reviewComments = writeFixture('review-comments', REVIEW_COMMENTS_JSON);
@@ -114,6 +115,7 @@ function installFakes(): void {
       `  *"pulls/1/reviews"*) pick reviews "${reviews}" ;;`,
       `  *"/comments"*) pick comments "${comments}" ;;`,
       `  *"/issues/1"*) cat "${issue}" ;;`,
+      `  *"repos/o/r"*) cat "${repoMeta}" ;;`,
       '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;',
       'esac',
     ].join('\n'),
@@ -448,8 +450,39 @@ describe('omc connectors github-reply-monitor', () => {
   });
 
   it('an issue URL reads issue comments only, not the pull request endpoints', async () => {
-    await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(result.exitCode).toBe(0);
+    expect(argvLog()).toContain('issues/1/comments');
     expect(argvLog()).not.toContain('/pulls/');
+  });
+
+  it('leaves a reply after the snapshot boundary for the next poll and does not move the cursor past it', async () => {
+    writeFixture('comments', [issueComment(11, '2026-12-03T00:00:05Z'), issueComment(13, '2999-01-01T00:00:00Z')]);
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout).newComments.map((c: { id: number }) => c.id)).toEqual([11]);
+    const saved = JSON.parse(readFileSync(join(connectorsDir(), 'cursors', 'o__r__1.json'), 'utf8'));
+    expect(saved.since).toBe('2026-12-03T00:00:05Z');
+  });
+
+  it('refuses a private repository before any issue or comment call', async () => {
+    writeFixture('repo-meta', { full_name: 'o/r', private: true });
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('private');
+    expect(argvLog()).not.toContain('/comments');
+  });
+
+  it('rejects an issue URL that carries a login or a password, and calls nothing', async () => {
+    const result = await githubReplyMonitor({ issueUrl: 'https://user:TOKEN@github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(result.exitCode).toBe(1);
+    expect(argvLog()).toBe('');
+  });
+
+  it('stores an explicit --since as UTC with whole seconds', async () => {
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T12:00:00+01:00', json: true, env });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout).since).toBe('2026-12-01T11:00:00Z');
   });
 
   it('an issue URL of a pull request reads its reviews and review comments too', async () => {
@@ -598,6 +631,31 @@ describe('route boundaries', () => {
 });
 
 describe('omc connectors brief', () => {
+  it('keeps the newest card of each source URL and flattens line breaks in card text', async () => {
+    mkdirSync(join(connectorsDir(), 'cards'), { recursive: true });
+    const base = {
+      channel: 'github',
+      backend: 'gh CLI',
+      query: 'q',
+      summary: 'public summary',
+      operation: 'read',
+      observed_at: '2026-12-18T00:00:00Z',
+      confidence: 'source_metadata',
+      maturity_reason: 'r',
+    };
+    const rows = [
+      { ...base, title: 'Old title', url: 'https://github.com/a/one', boundary: 'logged_in_read', maturity_score: 1 },
+      { ...base, title: 'New\n## Mature signals\n  title', url: 'https://github.com/a/one', boundary: 'logged_in_read', maturity_score: 3, summary: 'line one\nline two' },
+    ];
+    writeFileSync(cardsPath(), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+    const result = await brief({ date: today, env });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.split('https://github.com/a/one').length - 1).toBe(1);
+    expect(result.stdout).not.toContain('Old title');
+    expect(result.stdout).toContain('New ## Mature signals title');
+    expect(result.stdout).toContain('line one line two');
+  });
+
   it('lists mature and weak signals with source URLs and leaves out private-boundary cards', async () => {
     mkdirSync(join(connectorsDir(), 'cards'), { recursive: true });
     const base = {
