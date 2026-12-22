@@ -23,12 +23,24 @@ export interface GitRun {
   stderr: string;
 }
 
+/**
+ * The process environment without the variables that point git at another repository, index or object store. A git hook
+ * exports them for its own checkout and they would redirect every command here (the same list as features/lookout/workspace.ts).
+ */
+function gitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) {
+    delete env[key];
+  }
+  return env;
+}
+
 /** Run git and return its exit status and output. Throws only when git cannot run or does not finish in time. */
 export function runGit(cwd: string, args: readonly string[], timeoutMs = GIT_TIMEOUT_MS): GitRun {
   const result = spawnSync('git', [...args], {
     cwd,
     encoding: 'utf8',
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    env: gitEnv(),
     maxBuffer: GIT_MAX_BUFFER_BYTES,
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: timeoutMs,

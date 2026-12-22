@@ -10,7 +10,7 @@
  * OMC state root.
  */
 
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -107,8 +107,9 @@ function configuredRefspecs(repo: string, plan: IntegrationPlan): Map<string, st
     if (mapping !== null) addRefspec(mapping.remote, mapping.refspec);
   }
 
+  // A destination under refs/heads/ is a local branch; a forced fetch into it would overwrite the integration branch.
   const upstream = integrationUpstream(repo, plan.integration_branch);
-  if (upstream !== null) {
+  if (upstream !== null && !upstream.trackingRef.startsWith('refs/heads/')) {
     addRefspec(upstream.remote, upstream.refspec);
   }
   return refspecsByRemote;
@@ -503,6 +504,22 @@ function confirmCheckoutOwnership(repo: string, checkout: string, ref: string): 
 }
 
 /**
+ * Whether a rebase or a bisect in the worktree at `path` works on `branch`. Git lists such a worktree as detached, so the
+ * branch listing cannot show it; the state lives in the worktree's own git directory.
+ */
+function isOperationOnBranch(path: string, branch: string): boolean {
+  const gitDir = resolve(path, git(path, ['rev-parse', '--git-dir']));
+  for (const dir of ['rebase-merge', 'rebase-apply']) {
+    const headName = join(gitDir, dir, 'head-name');
+    if (existsSync(headName) && readFileSync(headName, 'utf8').trim() === `refs/heads/${branch}`) {
+      return true;
+    }
+  }
+  const bisectStart = join(gitDir, 'BISECT_START');
+  return existsSync(bisectStart) && readFileSync(bisectStart, 'utf8').trim() === branch;
+}
+
+/**
  * Move the integration branch to the candidate. Both the unchecked-out and the checked-out branch move with a
  * compare-and-swap update-ref against the expected old head, so a concurrent commit made while the candidate or
  * checks were running is never dropped. A branch checked out in a clean worktree that Git confirms as its own also
@@ -516,7 +533,19 @@ function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: s
   if (resolveOptionalCommit(repo, ref) !== expectedOldSha) {
     throw new IntegrationBranchError('integration branch changed while the candidate was being built; rerun sync');
   }
-  const checkout = listWorktrees(repo).find((entry) => entry.branch === ref);
+  const worktrees = listWorktrees(repo);
+  const checkouts = worktrees.filter((entry) => entry.branch === ref);
+  if (checkouts.length > 1) {
+    throw new IntegrationBranchError(`integration branch \`${branch}\` is checked out in more than one worktree`);
+  }
+  for (const entry of worktrees) {
+    if (existsSync(entry.path) && isOperationOnBranch(entry.path, branch)) {
+      throw new IntegrationBranchError(
+        `a rebase or bisect in ${entry.path} works on integration branch \`${branch}\``,
+      );
+    }
+  }
+  const checkout: WorktreeEntry | undefined = checkouts[0];
   if (checkout !== undefined) {
     confirmCheckoutOwnership(repo, checkout.path, ref);
     if (git(checkout.path, ['status', '--porcelain', '--untracked-files=all']) !== '') {
@@ -558,6 +587,9 @@ export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
   const status = integrationBranchStatus({ repoPath: repo, refreshRemotes: options.refreshRemotes });
   const execute = options.execute === true;
   if (!status.sync_required) {
+    if (options.candidateRef !== undefined) {
+      throw new IntegrationBranchError('integration branch is already in sync; `--candidate-ref` was not applied');
+    }
     const integrationSha = status.resolved.integration.sha;
     return {
       ok: true,

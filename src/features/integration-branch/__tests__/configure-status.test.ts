@@ -91,7 +91,7 @@ describe('configure', () => {
     expect(() => configure(repo, ['main'])).toThrow(/must be ignored/);
   });
 
-  it('refuses a different plan without --replace and resets the receipt with it', () => {
+  it('refuses a different plan without --replace and replaces it with --replace', () => {
     const repo = scenarioRepo();
     configure(repo);
     expect(() => configure(repo, ['b'])).toThrow(/--replace/);
